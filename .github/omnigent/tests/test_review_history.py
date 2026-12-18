@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 try:
     import review_history
     from review_history import BOT_MARKER, canonical_finding_body, format_review_history
-    from review_incremental import latest_reviewed_revision, revision_marker
+    from review_incremental import latest_reviewed_revision, publication_findings, revision_marker
     from review_metrics import history_summary
     from review_publish import FINDING_FEEDBACK_PROMPT
     from test_finding_publication import HEAD_SHA, FakeGitHub, finding, publish
@@ -410,11 +410,22 @@ class ReviewHistoryTest(unittest.TestCase):
     def test_identical_claims_on_different_lines_survive_conversation_fallback(self):
         # GIVEN: Neither changed line has an inline anchor in the fixture patch.
         github = FakeGitHub()
-        publish(github, [finding("Blocker1", line=77), finding("Blocker2", line=98)])
+        entries = [dict(finding(f"Blocker{i}", line=line), side="LEFT")
+                   for i, line in enumerate((77, 98), 1)]
+        publish(github, publication_findings(entries, "incremental"))
         bodies = [item["body"].removeprefix(BOT_MARKER).lstrip() for item in github.issues
                   if "ai-review-finding" in item["body"]]
         self.assertEqual(len(bodies), 2)
 
+        history = format_review_history(_comments(*bodies))
+        self.assertEqual(history.stats["selected_blocker"], 2)
+        for line in (77, 98):
+            self.assertIn(f"`file.rs:{line}` (previous reviewed head)", history.text)
+
+        # Legacy fallback comments have no visible location. Only their markers distinguish them.
+        bodies = [
+            body.split("\n", 1)[0] + "\n" + body[body.index("**[Blocker"):] for body in bodies
+        ]
         # WHEN: The next fetch includes a duplicate of one discussion.
         result = format_review_history(_comments(*bodies, bodies[0]))
 
@@ -444,7 +455,7 @@ class ReviewHistoryTest(unittest.TestCase):
             publish(
                 github, [finding("Blocker1", body, line=900)],
                 run_url=f"https://github.com/example/project/actions/runs/{run}",
-                review=f"## Summary\nAssessment {run}.\n" + revision_marker("b" * 40, HEAD_SHA),
+                assessment=f"Assessment {run}.",
             )
         document = _comments(
             *(item["body"].removeprefix(BOT_MARKER).lstrip() for item in github.issues)

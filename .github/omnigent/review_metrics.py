@@ -9,14 +9,15 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import yaml
 
 from review_events import CHECKER_ROLE, REVIEWER, guide_key, record, roles
 from review_history import MAX_HISTORY_CHARS
-from review_incremental import FULL_REASONS
+from review_incremental import DECLARATIONS, FULL_REASONS
+from source_context import REPOSITORIES, SOURCE_TOOLS
 
 PATCH_KIND = {"full": "full", "incremental": "update", "metadata_only": "none"}
 TRIGGERS = {"pull_request_target", "issue_comment", "workflow_dispatch"}
@@ -35,6 +36,7 @@ def record_preparation(selection, *, base, head, github_base, full, description,
         "scope", trigger=os.getenv("GITHUB_EVENT_NAME"),
         forced=os.getenv("FORCE_FULL_REVIEW") == "true",
         mode=selection.mode, reason=selection.reason, base=base, head=head,
+        files=selection.file_count, changed=selection.line_count, declaration=selection.declaration,
         previous=selection.previous_head, stacked=base != github_base, full=size(full),
         code=size(selection.diff), description=size(description), history=size(history),
         root=size(root),
@@ -162,13 +164,7 @@ def guidance_summary(events, mode):
     # reviewers could create apparent coverage that neither reviewer actually received.
     reads = [e for e in events if e.get("event") == "source"
              and e.get("repository") == "guidance" and e.get("tool") == "read_source_file"]
-    errors = sum(e.get("status") == "error" for e in reads)
-    lines += [
-        "",
-        "Reader observations span all sessions. Pages cannot establish who read a guide.",
-        "",
-        f"Observed calls {len(reads)} | Errors {errors}",
-    ]
+    lines += ["", "Reader observations span all sessions. Pages cannot establish who read a guide."]
     guides = [e for e in events if e.get("event") == "guide"]
     for guide in guides:
         name, scopes = guide.get("name"), guide.get("scopes")
@@ -184,6 +180,35 @@ def guidance_summary(events, mode):
                      f"single reads from start through EOF {whole}")
     if isinstance(selected, int) and selected > len(guides):
         lines.append(f"- {selected - len(guides)} more guides omitted from this list.")
+    return lines
+
+
+def source_summary(events):
+    """Aggregate returned text by tool and repository across all reviewer sessions."""
+    groups = defaultdict(list)
+    observed = [event for event in events if event.get("event") == "source"]
+    for event in observed:
+        tool = label(event.get("tool"), SOURCE_TOOLS)
+        repository = label(event.get("repository"), REPOSITORIES)
+        groups[tool, repository].append(event)
+
+    lines = ["", "### Source tool results", ""]
+    if not groups:
+        return lines + ["No calls observed. Source volume unknown."]
+    lines += [
+        "Run totals include retries. Session identity and repeated reads are unknown.",
+        "A cursor means more lines are available. A limit can also produce a cursor or error.", "",
+        "Tool | Repository | Calls | Returned chars | Errors | Cursors | Limits reached",
+        "---|---|---:|---:|---:|---:|---:",
+    ]
+    for (tool, repository), calls in [*sorted(groups.items()), (("All tools", "All"), observed)]:
+        lengths = [number(call, "chars") for call in calls]
+        chars = UNKNOWN if UNKNOWN in lengths else sum(lengths)
+        errors = sum(call.get("status") == "error" for call in calls)
+        cursors = sum(call.get("status") == "cursor" for call in calls)
+        limits = sum(call.get("limited") is True for call in calls)
+        lines.append(f"{tool} | {repository} | {len(calls)} | {chars} | "
+                     f"{errors} | {cursors} | {limits}")
     return lines
 
 
@@ -226,6 +251,8 @@ def summary(events):
     scope = next((e for e in events if e.get("event") == "scope"), {})
     mode = label(scope.get("mode"), PATCH_KIND)
     kind = PATCH_KIND.get(mode, UNKNOWN)
+    reason = label(scope.get("reason"), REASONS)
+    category = label(scope.get("declaration"), DECLARATIONS) if reason == "rust_declaration" else "n/a"
     base, previous, head = (revision(scope.get(k)) for k in ("base", "previous", "head"))
     start = previous if mode == "incremental" else base
     code_range = "none" if mode == "metadata_only" else f"{start}...{head}"
@@ -237,7 +264,10 @@ def summary(events):
         "## AI review inputs",
         f"Trigger `{label(scope.get('trigger'), TRIGGERS)}` | "
         f"Full override {flag(scope, 'forced')} | Mode `{mode}` | "
-        f"Reason `{label(scope.get('reason'), REASONS)}`",
+        f"Reason `{reason}`",
+        "",
+        f"Update files {number(scope, 'files')} | Added and removed lines {number(scope, 'changed')} | "
+        f"Rust match `{category}`",
         "",
         f"Effective base `{base}` | GitHub base differs {flag(scope, 'stacked')} | "
         f"Previous head `{previous}` | Head `{head}`",
@@ -291,6 +321,19 @@ def summary(events):
             lines.append("Orchestrator reported incomplete review. Failed roles " +
                          (", ".join(missing) or UNKNOWN))
     history = next((e for e in events if e.get("event") == "history"), {})
+    report = next((e for e in events if e.get("event") == "report"), {})
+    publication = next((e for e in events if e.get("event") == "publication"), {})
+    check = next((e for e in events if e.get("event") == "check"), {})
+    lines += [
+        "", "### Review publication", "",
+        f"Validated report chars {number(report, 'length')} | "
+        f"Truncated stream copies {number(report, 'replays')} | "
+        f"In scope {number(report, 'findings')} | Out of scope {number(report, 'notes')}",
+        "",
+        f"Check summary chars {number(check, 'length')} | "
+        f"Comment publication complete {flag(publication, 'complete')}",
+    ]
+    lines.extend(source_summary(events))
     lines.extend(result_summary(events))
     lines.extend(history_summary(history, history_copies if attempts else UNKNOWN))
     lines.extend(guidance_summary(events, mode))

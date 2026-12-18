@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import codecs
 import json
 from pathlib import Path, PurePosixPath
-import re
 from typing import NamedTuple
+
+from review_diff import file_sections, section_paths
 
 
 class Guidance(NamedTuple):
@@ -85,64 +85,9 @@ def parse_patch_paths(diff: str) -> list[tuple[str | None, str | None]]:
     """Return old/new paths in patch order. A pair of missing paths marks an invalid section."""
     return [
         section_paths(section)
-        for section in re.split(r"(?=^diff --git )", diff, flags=re.M)
+        for section in file_sections(diff)
         if section.strip()
     ]
-
-
-def section_paths(section: str) -> tuple[str | None, str | None]:
-    """Read Git file headers, including moves and binary changes without a unified hunk."""
-    headers = section.split("\n@@", 1)[0].split("\n")
-    try:
-        for prefix in ("rename", "copy"):
-            old = _header_value(headers, prefix + " from ")
-            new = _header_value(headers, prefix + " to ")
-            if old or new:
-                return old or "", new or ""
-        old = _header_value(headers, "--- ")
-        new = _header_value(headers, "+++ ")
-        if old or new:
-            return _without_prefix(old, "a/"), _without_prefix(new, "b/")
-
-        # Git leaves spaces unquoted. For a binary or mode-only change with no move records,
-        # the same path appears twice, so the separator is exactly in the middle.
-        if headers[0].startswith("diff --git "):
-            names = headers[0].removeprefix("diff --git ")
-            middle = len(names) // 2
-            if names[middle:middle + 1] == " ":
-                old = _without_prefix(_decode_path(names[:middle]), "a/")
-                new = _without_prefix(_decode_path(names[middle + 1:]), "b/")
-                if old == new:
-                    if any(h.startswith("new file mode ") for h in headers):
-                        old = None
-                    if any(h.startswith("deleted file mode ") for h in headers):
-                        new = None
-                    return old, new
-    except (UnicodeError, ValueError):
-        pass
-    return None, None
-
-
-def _header_value(headers: list[str], prefix: str) -> str | None:
-    for header in headers:
-        if header.startswith(prefix):
-            return _decode_path(header[len(prefix):].split("\t", 1)[0])
-    return None
-
-
-def _decode_path(name: str) -> str:
-    if not name.startswith('"'):
-        return name
-    if not re.fullmatch(r'"(?:[^"\\]|\\(?:[0-3][0-7]{2}|[abfnrtv"\\]))*"', name):
-        raise ValueError("incomplete quoted path")
-    # Git quotes non-ASCII path bytes as octal escapes, including each byte of a UTF-8 sequence.
-    return codecs.escape_decode(name[1:-1].encode())[0].decode()
-
-
-def _without_prefix(name: str | None, prefix: str) -> str | None:
-    if name == "/dev/null":
-        return None
-    return name[len(prefix):] if name and name.startswith(prefix) else ""
 
 
 def _file_paths(record: dict) -> tuple[str | None, str | None]:
