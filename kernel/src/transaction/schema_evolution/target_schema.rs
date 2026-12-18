@@ -215,7 +215,9 @@ fn evolve_schema(
         );
         Ok(())
     })?;
-    let diff = SchemaDiff::try_new(current_schema, target).map_err(invalid_schema_error)?;
+    let mode = context.column_mapping_mode;
+    let diff =
+        SchemaDiff::try_new(current_schema, mode, target, mode).map_err(invalid_schema_error)?;
     validate_schema_diff(context, &diff)?;
 
     let evolved_schema = Arc::new(target.clone());
@@ -731,7 +733,8 @@ mod tests {
         .unwrap();
 
         // WHEN: the changes of the fields that stay are checked
-        let diff = SchemaDiff::try_new(&current, &target).unwrap();
+        let mode = ColumnMappingMode::Name;
+        let diff = SchemaDiff::try_new(&current, mode, &target, mode).unwrap();
         let result = validate_schema_diff(&evolution_context(&[], false), &diff);
 
         // THEN: the change is rejected
@@ -780,7 +783,9 @@ mod tests {
         };
 
         // WHEN: the diff's error becomes the error of the schema change
-        let error = invalid_schema_error(SchemaDiff::try_new(current, target).unwrap_err());
+        let mode = ColumnMappingMode::Name;
+        let error =
+            invalid_schema_error(SchemaDiff::try_new(current, mode, target, mode).unwrap_err());
 
         // THEN: the message names the invalid schema and holds the validator's message once
         assert_eq!(

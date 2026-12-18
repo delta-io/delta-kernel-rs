@@ -167,33 +167,53 @@ pub(crate) enum SchemaSide {
 }
 
 impl SchemaDiff {
-    /// Computes the difference between `before` and `after`, two schemas of a table with column
-    /// mapping.
+    /// Computes the difference between `before`, a schema of a table in the column mapping mode
+    /// `before_mode`, and `after`, a schema of the same table in the mode `after_mode`.
     ///
-    /// The fields of the two schemas are paired in two passes:
+    /// The fields of the two schemas are paired in passes, which depend on the two modes:
+    ///
+    /// | before \ after | `none`  | `name`        | `id`          |
+    /// |----------------|---------|---------------|---------------|
+    /// | `none`         | path    | path          | no pass       |
+    /// | `name`         | no pass | ID, then path | no pass       |
+    /// | `id`           | no pass | ID, then path | ID, then path |
     ///
     /// - ID: fields with the same column mapping ID are paired, wherever they are.
     /// - Path: the fields that are not paired yet are paired if they have the same physical field
-    ///   path: the physical names of the field and its ancestors, and the array element, map key,
-    ///   and map value steps between them. Readers find data in `name` mode, and statistics in both
-    ///   modes, by physical path, so a field on the same physical path is the same column.
+    ///   path: the physical names of the field and its ancestors, which without column mapping are
+    ///   the names, and the array element, map key, and map value steps between them. Readers find
+    ///   data in `name` mode, and statistics in both modes, by physical path, so a field on the
+    ///   same physical path is the same column.
+    /// - No pass: after the change, readers look up the columns of the data files written before by
+    ///   other keys. Turning column mapping off makes them find columns by name, and `id` mode
+    ///   makes them find columns by field ID, which data files written without column mapping, or
+    ///   before an upgrade from no column mapping to `name` mode, do not have. No field is paired,
+    ///   so the diff removes every top-level field of `before`, adds every top-level field of
+    ///   `after`, and has no updates.
     ///
     /// A column keeps its ID and its physical path for its whole life, but a replace of the table
     /// (for example `REPLACE ... CLONE`) can change either. A pair whose ID, physical name, or
     /// parent differs is an update with [`FieldChangeKind::IdChanged`],
-    /// [`FieldChangeKind::PhysicalNameChanged`], or [`FieldChangeKind::ParentChanged`]. A field
-    /// that is not paired is removed or added.
+    /// [`FieldChangeKind::PhysicalNameChanged`], or [`FieldChangeKind::ParentChanged`]; IDs and
+    /// physical names are compared only when both modes use column mapping. A field that is not
+    /// paired is removed or added.
     ///
-    /// Each schema is first checked with the same validation that the schema of every table
-    /// version passes, and must not hold metadata columns.
+    /// Each schema is first checked with the same validation for its mode that the schema of every
+    /// table version passes, and must not hold metadata columns.
     pub(crate) fn try_new(
         before: &StructType,
+        before_mode: ColumnMappingMode,
         after: &StructType,
+        after_mode: ColumnMappingMode,
     ) -> KernelResult<Self, SchemaDiffError> {
-        for (side, schema) in [(SchemaSide::Before, before), (SchemaSide::After, after)] {
-            validate_table_schema(schema).map_err(|source| SchemaDiffError { side, source })?;
+        for (side, schema, mode) in [
+            (SchemaSide::Before, before, before_mode),
+            (SchemaSide::After, after, after_mode),
+        ] {
+            validate_table_schema(schema, mode)
+                .map_err(|source| SchemaDiffError { side, source })?;
         }
-        Ok(FieldPairs::new(before, after).into_diff())
+        Ok(FieldPairs::new(before, before_mode, after, after_mode).into_diff())
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -264,26 +284,48 @@ impl SchemaDiff {
     }
 }
 
-/// The column mapping mode in which both schemas are validated and their columns named. `name`
-/// and `id` mode validate and name the columns of a schema alike.
-const MODE: ColumnMappingMode = ColumnMappingMode::Name;
-
-/// Checks a schema of a table for column mapping, and that it holds no metadata column. The
-/// construction of a [`StructType`] rejects nested metadata columns.
-fn validate_table_schema(schema: &StructType) -> KernelResult<()> {
+/// Checks a schema of a table for its column mapping mode, and that it holds no metadata column.
+/// The construction of a [`StructType`] rejects nested metadata columns.
+fn validate_table_schema(schema: &StructType, mode: ColumnMappingMode) -> KernelResult<()> {
     if let Some(field) = schema.fields().find(|field| field.is_metadata_column()) {
         return Err(KernelError::schema(format!(
             "Table schema must not contain metadata columns. Found metadata column: '{}'",
             field.name()
         )));
     }
-    MakePhysical::validate_read_column_mapping(MODE, schema)
+    MakePhysical::validate_read_column_mapping(mode, schema)
+}
+
+/// Which pairing passes [`SchemaDiff::try_new`] runs for a pair of modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Passes {
+    by_id: bool,
+    by_path: bool,
+}
+
+impl Passes {
+    fn for_modes(before_mode: ColumnMappingMode, after_mode: ColumnMappingMode) -> Self {
+        use ColumnMappingMode::{Id, Name, None};
+        let (by_id, by_path) = match (before_mode, after_mode) {
+            // Without column mapping, the data files store a field under its name. Turning on
+            // `name` mode keeps the names as physical names.
+            (None, None) | (None, Name) => (false, true),
+            // In `name` and `id` mode, every column has an ID and a physical name. Data files
+            // written in `id` mode have field IDs, so switching to `name` mode keeps them readable.
+            (Name, Name) | (Id, Name) | (Id, Id) => (true, true),
+            // Readers find the columns of the data files written before by other keys afterwards.
+            (None, Id) | (Name, None) | (Name, Id) | (Id, None) => (false, false),
+        };
+        Self { by_id, by_path }
+    }
 }
 
 /// The fields of two schemas and how they are paired.
 struct FieldPairs<'a> {
     before: SchemaIndex<'a>,
     after: SchemaIndex<'a>,
+    /// Whether both schemas use column mapping, so that IDs and physical names are compared.
+    column_mapping: bool,
     /// For each field of `after`, the position of its counterpart in `before`.
     after_to_before: Vec<Option<usize>>,
     /// For each field of `before`, the position of its counterpart in `after`.
@@ -292,19 +334,31 @@ struct FieldPairs<'a> {
 
 impl<'a> FieldPairs<'a> {
     /// Indexes both schemas and pairs their fields as [`SchemaDiff::try_new`] describes.
-    fn new(before: &'a StructType, after: &'a StructType) -> Self {
+    fn new(
+        before: &'a StructType,
+        before_mode: ColumnMappingMode,
+        after: &'a StructType,
+        after_mode: ColumnMappingMode,
+    ) -> Self {
         // One set of physical paths for both schemas, so that the same path has the same number.
         let mut physical_paths = PhysicalPaths::default();
-        let before = SchemaIndex::new(before, &mut physical_paths);
-        let after = SchemaIndex::new(after, &mut physical_paths);
+        let before = SchemaIndex::new(before, before_mode, &mut physical_paths);
+        let after = SchemaIndex::new(after, after_mode, &mut physical_paths);
         let mut pairs = Self {
+            column_mapping: before_mode != ColumnMappingMode::None
+                && after_mode != ColumnMappingMode::None,
             after_to_before: vec![None; after.fields.len()],
             before_to_after: vec![None; before.fields.len()],
             before,
             after,
         };
-        pairs.pair_by(|indexed| indexed.field.column_mapping_id());
-        pairs.pair_by(|indexed| Some(indexed.physical_path));
+        let passes = Passes::for_modes(before_mode, after_mode);
+        if passes.by_id {
+            pairs.pair_by(|indexed| indexed.field.column_mapping_id());
+        }
+        if passes.by_path {
+            pairs.pair_by(|indexed| Some(indexed.physical_path));
+        }
         pairs
     }
 
@@ -389,9 +443,11 @@ impl<'a> FieldPairs<'a> {
     fn update(&self, before_position: usize, after_position: usize) -> Option<UpdatedField> {
         let before = &self.before.fields[before_position];
         let after = &self.after.fields[after_position];
-        let physical_name_changed =
-            before.field.physical_name(MODE) != after.field.physical_name(MODE);
-        let id_changed = before.field.column_mapping_id() != after.field.column_mapping_id();
+        let physical_name_changed = self.column_mapping
+            && before.field.physical_name(self.before.mode)
+                != after.field.physical_name(self.after.mode);
+        let id_changed = self.column_mapping
+            && before.field.column_mapping_id() != after.field.column_mapping_id();
         let parent_changed = before.steps != after.steps
             || match (before.parent, after.parent) {
                 (None, None) => false,
@@ -443,6 +499,7 @@ impl<'a> FieldPairs<'a> {
 
 /// The struct fields of a schema in depth-first order, a field before the fields nested in it.
 struct SchemaIndex<'a> {
+    mode: ColumnMappingMode,
     fields: Vec<IndexedField<'a>>,
 }
 
@@ -459,8 +516,13 @@ struct IndexedField<'a> {
 }
 
 impl<'a> SchemaIndex<'a> {
-    fn new(schema: &'a StructType, physical_paths: &mut PhysicalPaths<'a>) -> Self {
+    fn new(
+        schema: &'a StructType,
+        mode: ColumnMappingMode,
+        physical_paths: &mut PhysicalPaths<'a>,
+    ) -> Self {
         let mut indexer = Indexer {
+            mode,
             physical_paths,
             fields: Vec::new(),
             parent: None,
@@ -468,6 +530,7 @@ impl<'a> SchemaIndex<'a> {
         };
         indexer.transform_struct(schema);
         Self {
+            mode,
             fields: indexer.fields,
         }
     }
@@ -530,6 +593,8 @@ impl<'a> PhysicalPaths<'a> {
 /// Collects the struct fields of a schema into a [`SchemaIndex`]. The fields of variant and file
 /// types are fixed by the protocol and not collected.
 struct Indexer<'a, 'p> {
+    /// The column mapping mode that names the physical paths.
+    mode: ColumnMappingMode,
     physical_paths: &'p mut PhysicalPaths<'a>,
     fields: Vec<IndexedField<'a>>,
     /// The position of the struct field whose type the walk is in, `None` at the top level.
@@ -554,7 +619,7 @@ impl<'a> SchemaTransform<'a> for Indexer<'a, '_> {
         let parent_path = self.parent.map(|parent| self.fields[parent].physical_path);
         let physical_path =
             self.physical_paths
-                .intern(parent_path, &self.steps, field.physical_name(MODE));
+                .intern(parent_path, &self.steps, field.physical_name(self.mode));
         self.fields.push(IndexedField {
             field,
             parent: self.parent,
@@ -775,8 +840,8 @@ mod tests {
 
     use super::DataTypePathStep::{ArrayElement, MapKey, MapValue};
     use super::FieldChangeKind::{
-        IdChanged, MetadataChanged, NullabilityLoosened, ParentChanged, PhysicalNameChanged,
-        Renamed,
+        IdChanged, MetadataChanged, NullabilityLoosened, NullabilityTightened, ParentChanged,
+        PhysicalNameChanged, Renamed,
     };
     use super::*;
     use crate::expressions::column_name;
@@ -837,7 +902,7 @@ mod tests {
             (create_field_with_id("name", DataType::STRING, false, 2)),
         };
 
-        let diff = SchemaDiff::try_new(&schema, &schema).unwrap();
+        let diff = diff_in_name_mode(&schema, &schema).unwrap();
         assert!(diff.is_empty());
         assert!(!diff.has_breaking_changes());
     }
@@ -853,7 +918,7 @@ mod tests {
             (create_field_with_id("name", DataType::STRING, false, 2)),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
         assert_eq!(diff.added_fields.len(), 1);
         assert_eq!(diff.removed_fields.len(), 0);
         assert_eq!(diff.updated_fields.len(), 0);
@@ -874,7 +939,7 @@ mod tests {
             (create_field_with_id("required_field", DataType::STRING, false, 2)),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
         assert_eq!(diff.added_fields.len(), 1);
         assert_eq!(diff.removed_fields.len(), 0);
         assert_eq!(diff.updated_fields.len(), 0);
@@ -893,7 +958,7 @@ mod tests {
             (create_field_with_id("optional_field", DataType::STRING, true, 2)),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
         assert_eq!(diff.added_fields.len(), 1);
         assert_eq!(diff.removed_fields.len(), 0);
         assert_eq!(diff.updated_fields.len(), 0);
@@ -916,7 +981,7 @@ mod tests {
                 .add_metadata([("custom", MetadataValue::String("new_value".to_string()))])),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -1018,7 +1083,7 @@ mod tests {
         };
 
         // CASE 1: Adding a parent struct - only parent should be reported, not nested fields
-        let diff = SchemaDiff::try_new(&without_user, &with_user).unwrap();
+        let diff = diff_in_name_mode(&without_user, &with_user).unwrap();
 
         assert_eq!(diff.added_fields.len(), 1);
         assert_eq!(diff.added_fields[0].after_path, column_name!("user"));
@@ -1029,7 +1094,7 @@ mod tests {
         assert!(diff.has_breaking_changes()); // Adding non-nullable struct field is breaking
 
         // CASE 2: Removing a parent struct - only parent should be reported, not nested fields
-        let diff = SchemaDiff::try_new(&with_user, &without_user).unwrap();
+        let diff = diff_in_name_mode(&with_user, &without_user).unwrap();
 
         assert_eq!(diff.removed_fields.len(), 1);
         assert_eq!(diff.removed_fields[0].before_path, column_name!("user"));
@@ -1057,7 +1122,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
         assert_eq!(diff.added_fields.len(), 1);
         assert_eq!(diff.added_fields[0].after_path, column_name!("items"));
 
@@ -1098,7 +1163,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         // Should see the nested field changes but NOT a type change on the parent struct
         assert_eq!(diff.added_fields.len(), 1);
@@ -1159,7 +1224,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         // Should only see the nested field rename, not a change to the array container
         assert_eq!(diff.added_fields.len(), 0);
@@ -1220,7 +1285,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         // Should see: existing changed, existing_struct changed, existing_struct.old_name->new_name
         // renamed, new_struct added
@@ -1264,7 +1329,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
         assert_eq!(diff.updated_fields.len(), 1);
@@ -1301,7 +1366,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
         assert_eq!(diff.added_fields.len(), 1);
         assert_eq!(diff.removed_fields.len(), 0);
         assert_eq!(diff.updated_fields.len(), 0);
@@ -1356,7 +1421,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
         assert_eq!(diff.updated_fields.len(), 1);
@@ -1399,7 +1464,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         let (top_added, _, top_updated) = diff.top_level_changes();
         let (nested_added, _, nested_updated) = diff.nested_changes();
@@ -1448,7 +1513,7 @@ mod tests {
             (create_field_with_id("created_at", DataType::TIMESTAMP, false, 6)),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         // Check totals
         assert_eq!(diff.added_fields.len(), 2);
@@ -1510,7 +1575,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 1);
         assert_eq!(diff.removed_fields.len(), 1);
@@ -1558,7 +1623,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         // The field has one type change, at the element of its inner array
         assert_eq!(diff.added_fields.len(), 0);
@@ -1588,7 +1653,7 @@ mod tests {
             (create_field_with_id("items", ArrayType::new(DataType::INTEGER, false), false, 1)),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -1633,7 +1698,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -1674,7 +1739,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -1715,7 +1780,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -1756,7 +1821,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -1790,7 +1855,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -1823,7 +1888,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -1871,7 +1936,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 1);
         assert_eq!(diff.removed_fields.len(), 1);
@@ -1929,7 +1994,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -1970,7 +2035,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -2015,7 +2080,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -2056,7 +2121,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -2093,7 +2158,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -2148,7 +2213,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         // Should see the nested key field renamed
         assert_eq!(diff.added_fields.len(), 0);
@@ -2242,7 +2307,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 1);
         assert_eq!(diff.removed_fields.len(), 1);
@@ -2327,7 +2392,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -2383,7 +2448,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 1);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -2464,7 +2529,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -2541,7 +2606,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 1);
         assert_eq!(diff.removed_fields.len(), 1);
@@ -2623,7 +2688,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -2691,7 +2756,7 @@ mod tests {
             )),
         };
 
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.removed_fields.len(), 0);
@@ -2712,6 +2777,19 @@ mod tests {
             (create_field_with_id(first.0, DataType::INTEGER, true, first.1)),
             (create_field_with_id(second.0, DataType::INTEGER, true, second.1)),
         }
+    }
+
+    /// Diffs two schemas of a table in column mapping mode `name`.
+    fn diff_in_name_mode(
+        before: &StructType,
+        after: &StructType,
+    ) -> KernelResult<SchemaDiff, SchemaDiffError> {
+        SchemaDiff::try_new(
+            before,
+            ColumnMappingMode::Name,
+            after,
+            ColumnMappingMode::Name,
+        )
     }
 
     /// Asserts that `result` is the validator's error for the schema on `side`, with a message
@@ -2812,7 +2890,7 @@ mod tests {
         let after = StructType::try_new([after]).unwrap();
 
         // WHEN: the schemas are compared
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         // THEN: the field has exactly the expected changes, at their positions in its type
         assert_diff(
@@ -2996,17 +3074,18 @@ mod tests {
         SchemaSide::After,
         "Table schema must not contain metadata columns. Found metadata column: 'row_index'",
     )]
-    fn test_a_schema_that_is_invalid_for_column_mapping_is_an_error(
+    fn test_a_schema_that_is_invalid_for_its_mode_is_an_error(
         #[case] before: StructType,
         #[case] after: StructType,
         #[case] side: SchemaSide,
         #[case] message: &str,
+        #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
     ) {
         // GIVEN: a schema with a metadata column, a field without its field ID or physical name, a
         // field ID that occurs twice, or a physical name that occurs twice in a struct, also in a
         // field that only that schema has
         // WHEN: the schemas are compared
-        let result = SchemaDiff::try_new(&before, &after);
+        let result = SchemaDiff::try_new(&before, mode, &after, mode);
 
         // THEN: that schema is invalid
         assert_invalid_schema(result, side, message);
@@ -3058,7 +3137,7 @@ mod tests {
         let after = with_metadata(after_metadata);
 
         // WHEN: the schemas are compared
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = diff_in_name_mode(&before, &after).unwrap();
 
         // THEN: the metadata change lists exactly the keys that differ
         let updated = match keys {
@@ -3688,12 +3767,324 @@ mod tests {
         #[case] before: StructType,
         #[case] after: StructType,
         #[case] expected: Expected,
+        #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
     ) {
-        // GIVEN: two schemas with column mapping
+        // GIVEN: two schemas in the same mode with column mapping
         // WHEN: the schemas are compared
-        let diff = SchemaDiff::try_new(&before, &after).unwrap();
+        let diff = SchemaDiff::try_new(&before, mode, &after, mode).unwrap();
 
         // THEN: the diff holds exactly the expected entries
         assert_diff(&diff, &expected);
+    }
+
+    // === Column mapping modes ===
+
+    /// A field whose physical name is its name, so that it is stored under the same key in every
+    /// mode.
+    fn stored_under_its_name(name: &str, data_type: impl Into<DataType>, id: i64) -> StructField {
+        mapped_as(name, data_type, id, name)
+    }
+
+    #[rstest]
+    #[case::none_to_none(ColumnMappingMode::None, ColumnMappingMode::None, true)]
+    #[case::name_to_name(ColumnMappingMode::Name, ColumnMappingMode::Name, true)]
+    #[case::id_to_id(ColumnMappingMode::Id, ColumnMappingMode::Id, true)]
+    #[case::none_to_name(ColumnMappingMode::None, ColumnMappingMode::Name, true)]
+    #[case::none_to_id(ColumnMappingMode::None, ColumnMappingMode::Id, false)]
+    #[case::name_to_none(ColumnMappingMode::Name, ColumnMappingMode::None, false)]
+    #[case::name_to_id(ColumnMappingMode::Name, ColumnMappingMode::Id, false)]
+    #[case::id_to_none(ColumnMappingMode::Id, ColumnMappingMode::None, false)]
+    #[case::id_to_name(ColumnMappingMode::Id, ColumnMappingMode::Name, true)]
+    fn test_mode_pairs_that_do_not_keep_field_identity_replace_every_top_level_field(
+        #[case] before_mode: ColumnMappingMode,
+        #[case] after_mode: ColumnMappingMode,
+        #[case] keeps_field_identity: bool,
+    ) {
+        // GIVEN: the same schema on both sides, stored under the same keys in every mode
+        let schema = schema! {
+            (stored_under_its_name("a", DataType::INTEGER, 1)),
+            (stored_under_its_name("s", schema! {
+                (stored_under_its_name("x", DataType::INTEGER, 3)),
+            }, 2)),
+        };
+
+        // WHEN: the schemas are compared under a pair of modes
+        let diff = SchemaDiff::try_new(&schema, before_mode, &schema, after_mode).unwrap();
+
+        // THEN: the pairs that keep field identity see no change; every other pair removes and
+        // adds every top-level field, in schema order, and has no updates
+        let expected = if keeps_field_identity {
+            expect(&[], &[], vec![], false)
+        } else {
+            expect(&[("a", "a"), ("s", "s")], &["a", "s"], vec![], false)
+        };
+        assert_diff(&diff, &expected);
+    }
+
+    #[rstest]
+    #[case::kept_name(mapped_as("a", DataType::INTEGER, 1, "a"), expect(&[], &[], vec![], false))]
+    #[case::renamed(
+        mapped_as("b", DataType::INTEGER, 1, "a"),
+        expect(&[], &[], vec![("a", "b", vec![Renamed])], false)
+    )]
+    #[case::stored_under_another_name(
+        mapped_as("a", DataType::INTEGER, 1, "col-1"),
+        expect(&[("a", "a")], &["a"], vec![], false)
+    )]
+    fn test_turning_on_name_mode_keeps_fields_stored_under_their_names(
+        #[case] after_field: StructField,
+        #[case] expected: Expected,
+    ) {
+        // GIVEN: a field without column mapping and its version after `name` mode is turned on
+        let before = schema! { (StructField::nullable("a", DataType::INTEGER)) };
+        let after = schema! { (after_field) };
+
+        // WHEN: the schemas are compared
+        let diff = SchemaDiff::try_new(
+            &before,
+            ColumnMappingMode::None,
+            &after,
+            ColumnMappingMode::Name,
+        )
+        .unwrap();
+
+        // THEN: the name before is paired with the physical name after, and the column mapping
+        // annotations are not a metadata change
+        assert_diff(&diff, &expected);
+    }
+
+    #[rstest]
+    #[case::missing_id(
+        schema! { (stored_as("a", DataType::INTEGER, "a")) },
+        "field 'a' lacks the delta.columnMapping.id annotation"
+    )]
+    #[case::shared_physical_name(
+        schema! {
+            (mapped_as("a", DataType::INTEGER, 1, "a")),
+            (mapped_as("b", DataType::INTEGER, 2, "a")),
+        },
+        "Duplicate `delta.columnMapping.physicalName`"
+    )]
+    fn test_turning_on_name_mode_checks_the_schema_after(
+        #[case] after: StructType,
+        #[case] message: &str,
+    ) {
+        // GIVEN: a schema without column mapping, and a schema in `name` mode in which a field
+        // lacks its field ID or two fields share a physical name
+        let before = schema! {
+            (StructField::nullable("a", DataType::INTEGER)),
+            (StructField::nullable("b", DataType::INTEGER)),
+        };
+
+        // WHEN: the schemas are compared
+        let result = SchemaDiff::try_new(
+            &before,
+            ColumnMappingMode::None,
+            &after,
+            ColumnMappingMode::Name,
+        );
+
+        // THEN: the schema after is rejected
+        assert_invalid_schema(result, SchemaSide::After, message);
+    }
+
+    #[test]
+    fn test_turning_on_name_mode_ignores_stale_annotations_before() {
+        // GIVEN: a schema without column mapping whose field carries a stale physical name, and
+        // the same field in `name` mode with its name as physical name
+        let before = schema! { (field("a", DataType::INTEGER, 7)) };
+        let after = schema! { (mapped_as("a", DataType::INTEGER, 7, "a")) };
+
+        // WHEN: the schemas are compared
+        let diff = SchemaDiff::try_new(
+            &before,
+            ColumnMappingMode::None,
+            &after,
+            ColumnMappingMode::Name,
+        )
+        .unwrap();
+
+        // THEN: the field is paired by its name
+        assert_diff(&diff, &expect(&[], &[], vec![], false));
+    }
+
+    #[test]
+    fn test_switching_from_id_to_name_mode_pairs_fields_by_id() {
+        // GIVEN: a field that moves out of its struct and a field that is renamed
+        let before = schema! {
+            (field("s", int_struct("x", 2), 1)),
+            (field("a", DataType::INTEGER, 3)),
+        };
+        let after = schema! {
+            (field("s", schema! {}, 1)),
+            (field("b", DataType::INTEGER, 3)),
+            (field("x", DataType::INTEGER, 2)),
+        };
+
+        // WHEN: the schemas are compared across the change of the mode
+        let diff = SchemaDiff::try_new(
+            &before,
+            ColumnMappingMode::Id,
+            &after,
+            ColumnMappingMode::Name,
+        )
+        .unwrap();
+
+        // THEN: the fields are paired by ID, as within one mode
+        let expected = expect(
+            &[],
+            &[],
+            vec![("s.x", "x", vec![ParentChanged]), ("a", "b", vec![Renamed])],
+            true,
+        );
+        assert_diff(&diff, &expected);
+    }
+
+    #[rstest]
+    #[case::added_and_removed_fields(
+        schema! { nullable "a": INTEGER, nullable "b": STRING },
+        schema! { nullable "a": INTEGER, not_null "c": STRING },
+        expect(&[("c", "c")], &["b"], vec![], true),
+    )]
+    #[case::a_rename_is_a_removal_and_an_addition(
+        schema! { nullable "a": INTEGER },
+        schema! { nullable "renamed": INTEGER },
+        expect(&[("renamed", "renamed")], &["a"], vec![], false),
+    )]
+    #[case::a_change_of_case_is_a_removal_and_an_addition(
+        schema! { nullable "a": INTEGER },
+        schema! { nullable "A": INTEGER },
+        expect(&[("A", "A")], &["a"], vec![], false),
+    )]
+    #[case::type_and_nullability_changes(
+        schema! { not_null "a": INTEGER, nullable "b": INTEGER },
+        schema! { nullable "a": LONG, not_null "b": INTEGER },
+        expect(
+            &[],
+            &[],
+            vec![
+                (
+                    "a",
+                    "a",
+                    vec![NullabilityLoosened, type_changed(&[], DataType::INTEGER, DataType::LONG)],
+                ),
+                ("b", "b", vec![NullabilityTightened]),
+            ],
+            true,
+        ),
+    )]
+    #[case::nested_struct_is_compared_field_by_field(
+        schema! { nullable "s": { nullable "x": INTEGER, nullable "y": INTEGER } },
+        schema! { nullable "s": { nullable "x": LONG, nullable "z": INTEGER } },
+        expect(
+            &[("s.z", "s.z")],
+            &["s.y"],
+            vec![("s.x", "s.x", vec![type_changed(&[], DataType::INTEGER, DataType::LONG)])],
+            true,
+        ),
+    )]
+    #[case::array_and_map_positions(
+        schema! {
+            (StructField::nullable("list", array(schema! { nullable "x": INTEGER }, true))),
+            (StructField::nullable(
+                "map",
+                map(schema! { nullable "k": INTEGER }, schema! { nullable "v": INTEGER }, true),
+            )),
+        },
+        schema! {
+            (StructField::nullable(
+                "list",
+                array(schema! { nullable "x": INTEGER, nullable "y": INTEGER }, true),
+            )),
+            (StructField::nullable(
+                "map",
+                map(schema! { nullable "k": LONG }, schema! { nullable "w": INTEGER }, true),
+            )),
+        },
+        expect(
+            &[("list.element.y", "list.element.y"), ("map.value.w", "map.value.w")],
+            &["map.value.v"],
+            vec![(
+                "map.key.k",
+                "map.key.k",
+                vec![type_changed(&[], DataType::INTEGER, DataType::LONG)],
+            )],
+            true,
+        ),
+    )]
+    #[case::field_moved_to_another_struct_is_removed_and_added(
+        schema! {
+            nullable "s": { nullable "x": INTEGER },
+            nullable "t": { nullable "y": INTEGER },
+        },
+        schema! {
+            nullable "s": {},
+            nullable "t": { nullable "y": INTEGER, nullable "x": INTEGER },
+        },
+        expect(&[("t.x", "t.x")], &["s.x"], vec![], false),
+    )]
+    fn test_changes_without_column_mapping(
+        #[case] before: StructType,
+        #[case] after: StructType,
+        #[case] expected: Expected,
+    ) {
+        // GIVEN: two schemas without column mapping
+        // WHEN: the schemas are compared, pairing fields by name
+        let diff = SchemaDiff::try_new(
+            &before,
+            ColumnMappingMode::None,
+            &after,
+            ColumnMappingMode::None,
+        )
+        .unwrap();
+
+        // THEN: a rename is a removal and an addition, and the other changes are as with column
+        // mapping
+        assert_diff(&diff, &expected);
+    }
+
+    #[test]
+    fn test_stale_annotations_without_column_mapping_are_accepted() {
+        // GIVEN: two schemas without column mapping whose fields carry stale annotations that
+        // would be a duplicate field ID and physical name with column mapping
+        let before =
+            schema! { (field("a", DataType::INTEGER, 1)), (field("b", DataType::INTEGER, 1)) };
+        let after =
+            schema! { (field("a", DataType::INTEGER, 1)), (field("c", DataType::INTEGER, 1)) };
+
+        // WHEN: the schemas are compared without column mapping
+        let diff = SchemaDiff::try_new(
+            &before,
+            ColumnMappingMode::None,
+            &after,
+            ColumnMappingMode::None,
+        )
+        .unwrap();
+
+        // THEN: the fields are paired by name, and the annotations are not checked
+        assert_diff(&diff, &expect(&[("c", "c")], &["b"], vec![], false));
+    }
+
+    #[rstest]
+    #[case::name_to_none(ColumnMappingMode::Name, ColumnMappingMode::None)]
+    #[case::id_to_none(ColumnMappingMode::Id, ColumnMappingMode::None)]
+    fn test_replacing_every_field_is_breaking_only_for_a_required_field_after(
+        #[case] before_mode: ColumnMappingMode,
+        #[case] after_mode: ColumnMappingMode,
+        #[values(true, false)] after_nullable: bool,
+    ) {
+        // GIVEN: a required field before, and the same field, required or not, after a change of
+        // the mode that replaces every field
+        let before = schema! { (create_field_with_id("a", DataType::INTEGER, false, 1)) };
+        let after = schema! { (create_field_with_id("a", DataType::INTEGER, after_nullable, 1)) };
+
+        // WHEN: the schemas are compared
+        let diff = SchemaDiff::try_new(&before, before_mode, &after, after_mode).unwrap();
+
+        // THEN: only the added field decides whether the diff is breaking
+        assert_diff(
+            &diff,
+            &expect(&[("a", "a")], &["a"], vec![], !after_nullable),
+        );
     }
 }
