@@ -2267,7 +2267,7 @@ async fn incremental_update_lists_after_amt_hint_version(
             .await
             .unwrap();
     }
-    put_amt_last_checkpoint_hint(&store, 2, 3, true, one_column_schema(), true).await;
+    put_amt_last_checkpoint_hint(&store, 2, 3, true, None, one_column_schema(), true).await;
     let engine = non_plan_engine(store.clone());
     let base = Snapshot::builder_for(table_root.clone())
         .build(&engine)
@@ -2311,7 +2311,7 @@ async fn incremental_update_before_manifest_commit_keeps_hint_checkpoint_action(
             .await
             .unwrap();
     }
-    put_amt_last_checkpoint_hint(&store, 2, 5, true, one_column_schema(), true).await;
+    put_amt_last_checkpoint_hint(&store, 2, 5, true, None, one_column_schema(), true).await;
     let engine = non_plan_engine(store);
     let base = Snapshot::builder_for(table_root)
         .at_version(3)
