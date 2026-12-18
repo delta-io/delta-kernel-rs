@@ -1,6 +1,11 @@
 //! FFI interface for the delta kernel
 //!
 //! Exposes that an engine needs to call from C/C++ to interface with kernel
+//!
+//! Fallible C exports report operation-body unwinds as [`error::FFIKernelError::InternalError`].
+//! This does not roll back side effects. Callbacks must not unwind.
+//! A file-read iterator that panics while advancing and a DV writer that panics while writing
+//! cannot be reused. Free the handle and discard any incomplete output.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 // we re-allow panics in tests
@@ -67,7 +72,7 @@ pub mod error;
 pub mod rest_engine;
 #[cfg(feature = "default-engine-base")]
 pub mod table_changes;
-use error::{AllocateError, ErrorAllocators, ExternResult, IntoExternResult};
+use error::{AllocateError, ErrorAllocators, ExternResult};
 #[cfg(feature = "delta-kernel-unity-catalog")]
 pub mod delta_kernel_unity_catalog;
 pub mod expressions;
@@ -489,13 +494,13 @@ pub struct ExclusiveRustString;
 /// this call returns.
 ///
 /// Caller is responsible for passing a valid KernelStringSlice
+#[catch_panics(error_allocator = unsafe { error_allocators })]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn allocate_kernel_string(
     kernel_str: KernelStringSlice,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<Handle<ExclusiveRustString>> {
-    let result = allocate_kernel_string_impl(kernel_str);
-    unsafe { result.into_extern_result(&*error_allocators) }
+    allocate_kernel_string_impl(kernel_str)
 }
 
 fn allocate_kernel_string_impl(
@@ -877,6 +882,7 @@ pub struct ExclusiveEngineBuilder;
 /// requirements for the lifetime of the returned builder and any engine built from it.
 /// Caller is responsible for passing a valid path pointer.
 #[cfg(feature = "default-engine-base")]
+#[catch_panics(error_allocator = unsafe { error_allocators })]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_engine_builder(
     path: KernelStringSlice,
@@ -884,8 +890,7 @@ pub unsafe extern "C" fn get_engine_builder(
 ) -> ExternResult<Handle<ExclusiveEngineBuilder>> {
     let error_allocators = unsafe { *error_allocators };
     let url = unsafe { unwrap_and_parse_path_as_url(path) };
-    let result = get_engine_builder_impl(url, error_allocators);
-    unsafe { result.into_extern_result(&error_allocators) }
+    get_engine_builder_impl(url, error_allocators)
 }
 
 #[cfg(feature = "default-engine-base")]
@@ -928,6 +933,7 @@ pub unsafe extern "C" fn free_engine_builder(builder: Handle<ExclusiveEngineBuil
 /// is consumed unconditionally and must not be used or freed after this call. On error, the
 /// builder is dropped.
 #[cfg(feature = "default-engine-base")]
+#[catch_panics(error_allocator = unsafe { builder.as_ref().error_allocators })]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn builder_with_option(
     builder: Handle<ExclusiveEngineBuilder>,
@@ -935,9 +941,7 @@ pub unsafe extern "C" fn builder_with_option(
     value: KernelStringSlice,
 ) -> ExternResult<Handle<ExclusiveEngineBuilder>> {
     let mut builder = unsafe { builder.into_inner() };
-    let error_allocators = builder.error_allocators;
-    let result = builder_with_option_impl(&mut builder, key, value).map(|_| builder.into());
-    unsafe { result.into_extern_result(&error_allocators) }
+    builder_with_option_impl(&mut builder, key, value).map(|_| builder.into())
 }
 #[cfg(feature = "default-engine-base")]
 fn builder_with_option_impl(
@@ -1029,6 +1033,7 @@ pub unsafe extern "C" fn builder_with_io_concurrency(
 /// the callback must be safe to invoke from any thread concurrently (see
 /// [`rest_engine::CAuthHeaderCallback`]).
 #[cfg(feature = "default-engine-base")]
+#[catch_panics(error_allocator = unsafe { builder.as_ref().error_allocators })]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn builder_with_rest_object_store(
     builder: Handle<ExclusiveEngineBuilder>,
@@ -1037,11 +1042,8 @@ pub unsafe extern "C" fn builder_with_rest_object_store(
     context: NullableCvoid,
 ) -> ExternResult<Handle<ExclusiveEngineBuilder>> {
     let mut builder = unsafe { builder.into_inner() };
-    let error_allocators = builder.error_allocators;
-    let result =
-        builder_with_rest_object_store_impl(&mut builder, endpoint_config, callback, context)
-            .map(|_| builder.into());
-    unsafe { result.into_extern_result(&error_allocators) }
+    builder_with_rest_object_store_impl(&mut builder, endpoint_config, callback, context)
+        .map(|_| builder.into())
 }
 
 #[cfg(feature = "default-engine-base")]
@@ -1073,20 +1075,20 @@ fn builder_with_rest_object_store_impl(
 /// Caller must pass a valid engine builder handle. The handle is consumed before any fallible work
 /// and must not be used or freed after this call, regardless of the result.
 #[cfg(feature = "default-engine-base")]
+#[catch_panics(error_allocator = unsafe { builder.as_ref().error_allocators })]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn builder_build(
     builder: Handle<ExclusiveEngineBuilder>,
 ) -> ExternResult<Handle<SharedExternEngine>> {
     let builder_box = unsafe { builder.into_inner() };
-    let result = get_default_engine_impl(
+    get_default_engine_impl(
         builder_box.url,
         builder_box.options,
         builder_box.object_store_backend,
         builder_box.multithreaded_executor_config,
         builder_box.io_config,
         builder_box.error_allocators,
-    );
-    unsafe { result.into_extern_result(&builder_box.error_allocators) }
+    )
 }
 
 /// Creates a default engine for `path` and retains a copy of its error allocation callbacks.
@@ -1099,6 +1101,7 @@ pub unsafe extern "C" fn builder_build(
 /// for this call. Its callbacks and context must satisfy [`ErrorAllocators`]'s requirements for
 /// the lifetime of the returned engine. `path` must reference readable memory for its length.
 #[cfg(feature = "default-engine-base")]
+#[catch_panics(error_allocator = unsafe { error_allocators })]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_default_engine(
     path: KernelStringSlice,
@@ -1106,8 +1109,7 @@ pub unsafe extern "C" fn get_default_engine(
 ) -> ExternResult<Handle<SharedExternEngine>> {
     let error_allocators = unsafe { *error_allocators };
     let url = unsafe { unwrap_and_parse_path_as_url(path) };
-    let result = get_default_default_engine_impl(url, error_allocators);
-    unsafe { result.into_extern_result(&error_allocators) }
+    get_default_default_engine_impl(url, error_allocators)
 }
 
 // get the default version of the default engine :)
@@ -1576,6 +1578,7 @@ impl From<FfiHistoryCommitType> for HistoryCommitType {
 /// # Safety
 ///
 /// Caller is responsible for passing a valid `log_root` string slice and a valid engine handle.
+#[catch_panics(error_allocator = unsafe { engine.as_ref() })]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_earliest_commit(
     engine: Handle<SharedExternEngine>,
@@ -1585,13 +1588,12 @@ pub unsafe extern "C" fn get_earliest_commit(
 ) -> ExternResult<Version> {
     let engine_ref = unsafe { engine.as_ref() };
     let log_root = unsafe { unwrap_and_parse_path_as_url(log_root) };
-    let result = get_earliest_commit_impl(
+    get_earliest_commit_impl(
         engine_ref,
         log_root,
         earliest_ratified_commit_version,
         commit_type,
-    );
-    unsafe { result.into_extern_result(&engine_ref) }
+    )
 }
 
 fn get_earliest_commit_impl(
@@ -1640,6 +1642,7 @@ impl From<CommitAt> for FfiCommitAt {
 /// # Safety
 ///
 /// Caller is responsible for passing a valid snapshot handle and a valid engine handle.
+#[catch_panics(error_allocator = unsafe { engine.as_ref() })]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn latest_version_as_of(
     snapshot: Handle<SharedSnapshot>,
@@ -1649,14 +1652,13 @@ pub unsafe extern "C" fn latest_version_as_of(
 ) -> ExternResult<FfiCommitAt> {
     let engine_ref = unsafe { engine.as_ref() };
     let snapshot = unsafe { snapshot.as_ref() };
-    let result = kernel_latest_version_as_of(
+    kernel_latest_version_as_of(
         snapshot,
         engine_ref.engine().as_ref(),
         timestamp,
         commit_type.into(),
     )
-    .map(FfiCommitAt::from);
-    unsafe { result.into_extern_result(&engine_ref) }
+    .map(FfiCommitAt::from)
 }
 
 /// Get the first commit (version and timestamp) within `snapshot`'s version range with a
@@ -1670,6 +1672,7 @@ pub unsafe extern "C" fn latest_version_as_of(
 /// # Safety
 ///
 /// Caller is responsible for passing a valid snapshot handle and a valid engine handle.
+#[catch_panics(error_allocator = unsafe { engine.as_ref() })]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn first_version_after(
     snapshot: Handle<SharedSnapshot>,
@@ -1679,14 +1682,13 @@ pub unsafe extern "C" fn first_version_after(
 ) -> ExternResult<FfiCommitAt> {
     let engine_ref = unsafe { engine.as_ref() };
     let snapshot = unsafe { snapshot.as_ref() };
-    let result = kernel_first_version_after(
+    kernel_first_version_after(
         snapshot,
         engine_ref.engine().as_ref(),
         timestamp,
         commit_type.into(),
     )
-    .map(FfiCommitAt::from);
-    unsafe { result.into_extern_result(&engine_ref) }
+    .map(FfiCommitAt::from)
 }
 
 /// Get the logical schema of the specified snapshot
