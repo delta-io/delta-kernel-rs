@@ -68,11 +68,12 @@ add_test(NAME read_projected_column_mapping COMMAND ${TestRunner} ${DatPath}/col
 add_test(NAME read_interval_year_month_schema COMMAND ${TestRunner}
   ../../../../acceptance/workloads/interval_types_intv_001_interval_ym_basic/delta/
   ${ExpectedPath}/interval-year-month-schema-data.expected "-cid,period -s")
-# This fixture has YEAR, MONTH, and YEAR TO MONTH fields. The -s option prints both the snapshot
-# and scan schemas, exercising each qualifier through both visitor paths.
+# This fixture has YEAR, MONTH, and YEAR TO MONTH fields. Column selection exercises the inbound
+# schema visitor; -s also prints the snapshot and scan schemas through the outbound visitor.
 add_test(NAME read_interval_year_month_all_qualifiers_schema_and_scan COMMAND ${TestRunner}
   "${IntervalYearMonthNarrowedPath}"
-  ${ExpectedPath}/interval-year-month-narrowed-schema.expected "-s" schema-only)
+  ${ExpectedPath}/interval-year-month-narrowed-schema.expected
+  "-cid,year_period,month_period,year_to_month_period -s" schema-only)
 add_test(NAME snapshot_visit_metadata COMMAND ${TestRunner} ${KernelTestPath}/partition_cm/none/ ${ExpectedPath}/snapshot-metadata.expected -m)
 add_test(NAME commit_range_commit_files_basic_partitioned
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/read-table-testing/run_commit_range_commit_files_test.sh"
