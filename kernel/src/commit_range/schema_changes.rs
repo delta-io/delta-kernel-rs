@@ -1,24 +1,27 @@
 //! [`SchemaChange`]: how a commit changed the schema of its table.
 
-use crate::KernelResult;
 use crate::expressions::ColumnName;
-use crate::schema::diff::{FieldChangeKind, SchemaDiff, UpdatedField, position_path};
+use crate::schema::diff::{
+    DataTypePathStep, FieldChangeKind, SchemaDiff, SchemaDiffError, UpdatedField,
+};
 use crate::schema::{DataType, StructType};
 use crate::table_features::ColumnMappingMode;
+use crate::{KernelError, KernelResult};
 
 /// A change that a commit made to the schema of its table.
 ///
-/// A column is the same column before and after a commit if the table's data files store it
-/// under the same name. Its name in the schema does not decide that: a column can be renamed
-/// without touching the data files, and a column that was dropped and added back under the same
-/// name is a new column that older data files do not hold. The first is reported as a
-/// [`SchemaChange::RenameColumn`], the second as a [`SchemaChange::DropColumn`] and a
-/// [`SchemaChange::AddColumn`], even though the schema names the same columns before and after.
-/// On a table that cannot rename columns, a field whose name changes, even if only in case, is
-/// reported as a [`SchemaChange::DropColumn`] and a [`SchemaChange::AddColumn`]. A nested field is
-/// the same field only under the same parent: if a commit replaces a struct, for example by giving
-/// it a new column mapping ID and physical name, the struct is dropped and added with all its
-/// fields, even those that keep their own ID and physical name.
+/// A column is the same column before and after a commit if the table's data files store it under
+/// the same name and, when both schemas use column mapping, with the same column mapping ID. Its
+/// name in the schema does not decide that: a column can be renamed without touching the data
+/// files, and a column that was dropped and added back under the same name is a new column that
+/// older data files do not hold. The first is reported as a [`SchemaChange::RenameColumn`], the
+/// second as a [`SchemaChange::DropColumn`] and a [`SchemaChange::AddColumn`], even though the
+/// schema names the same columns before and after. On a table that cannot rename columns, a field
+/// whose name changes, even if only in case, is reported as a [`SchemaChange::DropColumn`] and a
+/// [`SchemaChange::AddColumn`]. A nested field is the same field only under the same parent: if a
+/// commit replaces a struct, for example by giving it a new column mapping ID and physical name,
+/// the struct is dropped and added, and so is each field inside it that keeps its own ID and
+/// physical name, at its own paths.
 ///
 /// Some commits change how the table's data files store its columns. After such a commit, data
 /// files written before it may not be readable as the columns of the schema after it, and
@@ -27,12 +30,14 @@ use crate::table_features::ColumnMappingMode;
 /// its name or type changed.
 ///
 /// Paths use the field names from before the commit, even if the commit also renamed the field
-/// or one of its ancestors: a change to `a.x` stays `a.x` when `a` is renamed to `b`. Array
-/// elements and map keys and values use the segments `element`, `key`, and `value`, both as the
-/// target of a change (`tags.element` for a changed element type) and on the way to a nested
-/// field (`tags.element.id`). The changes describe the difference between two schemas; they are
-/// not a sequence to apply in order. The order of the fields of a struct is not part of that
-/// difference: a commit that only reorders fields changes nothing.
+/// or one of its ancestors: a change to `a.x` stays `a.x` when `a` is renamed to `b`. Only the
+/// [`SchemaChange::AddColumn`] of a column that moved or got a new column mapping ID or physical
+/// name uses its path after the commit. Array elements and map keys and values use the segments
+/// `element`, `key`, and `value`, both as the target of a change (`tags.element` for a changed
+/// element type) and on the way to a nested field (`tags.element.id`). The changes describe the
+/// difference between two schemas; they are not a sequence to apply in order. The order of the
+/// fields of a struct is not part of that difference: a commit that only reorders fields changes
+/// nothing.
 ///
 /// The changes are only reported: which changes a reader of the commits tolerates is up to
 /// the connector.
@@ -84,16 +89,19 @@ impl SchemaChange {
 /// Returns the changes between the schema `before`, of a table with the column mapping mode
 /// `before_mode`, and the schema `after`, of the same table with the mode `after_mode`.
 ///
-/// [`SchemaDiff::try_new`] decides which fields keep their identity, including across a change of
-/// the mode, and fails only if a schema is invalid for its mode. The order of the fields of a
-/// struct is not compared, and changes to field metadata are not reported.
+/// [`SchemaDiff::try_new`] pairs the fields of the two schemas, including across a change of the
+/// mode, and fails only if a schema is invalid for its mode. A pair whose column mapping ID,
+/// physical name, or parent differs is a new column: it is dropped and added, and its other changes
+/// are not reported. The order of the fields of a struct is not compared, and changes to field
+/// metadata are not reported.
 pub(super) fn diff_schemas(
     before: &StructType,
     before_mode: ColumnMappingMode,
     after: &StructType,
     after_mode: ColumnMappingMode,
 ) -> KernelResult<Vec<SchemaChange>> {
-    let diff = SchemaDiff::try_new(before, before_mode, after, after_mode)?;
+    let diff = SchemaDiff::try_new(before, before_mode, after, after_mode)
+        .map_err(invalid_schema_error)?;
     let dropped = diff
         .removed_fields
         .into_iter()
@@ -111,15 +119,52 @@ pub(super) fn diff_schemas(
     Ok(dropped.chain(added).chain(updated).collect())
 }
 
-/// The changes of an updated field, at the paths from before the commit. Changes to field
-/// metadata are not reported.
-fn update_changes(update: UpdatedField) -> impl Iterator<Item = SchemaChange> {
+/// The error for a schema that [`SchemaDiff::try_new`] rejects: the message of the failed check,
+/// with the schema it is about.
+fn invalid_schema_error(error: SchemaDiffError) -> KernelError {
+    match error.source.without_backtrace() {
+        KernelError::Schema(message) => KernelError::schema(format!(
+            "Invalid schema {} the commit: {message}",
+            error.side
+        )),
+        _ => error.source,
+    }
+}
+
+/// Whether an update pairs two different columns in the context of a CommitSummary. A new column
+/// mapping ID, physical name, or parent are reported as a new column.
+fn is_new_column(update: &UpdatedField) -> bool {
+    update.changes.iter().any(|change| {
+        matches!(
+            change,
+            FieldChangeKind::PhysicalNameChanged
+                | FieldChangeKind::IdChanged
+                | FieldChangeKind::ParentChanged
+        )
+    })
+}
+
+/// The changes of an updated field. A new column is dropped at its path before the commit and
+/// added at its path after it. The other changes are at the paths from before the commit, and
+/// changes to field metadata are not reported.
+fn update_changes(update: UpdatedField) -> Vec<SchemaChange> {
+    if is_new_column(&update) {
+        return vec![
+            SchemaChange::DropColumn {
+                column: update.before_path,
+            },
+            SchemaChange::AddColumn {
+                column: update.after_path,
+                nullable: update.after.is_nullable(),
+            },
+        ];
+    }
     let column = update.before_path;
     let new_name = update.after.name().clone();
     update
         .changes
         .into_iter()
-        .filter_map(move |change| match change {
+        .filter_map(|change| match change {
             FieldChangeKind::Renamed => Some(SchemaChange::RenameColumn {
                 column: column.clone(),
                 new_name: new_name.clone(),
@@ -130,27 +175,36 @@ fn update_changes(update: UpdatedField) -> impl Iterator<Item = SchemaChange> {
             FieldChangeKind::NullabilityTightened => Some(SchemaChange::SetNotNull {
                 column: column.clone(),
             }),
-            FieldChangeKind::MetadataChanged => None,
             FieldChangeKind::TypeChanged {
                 position,
                 before,
                 after,
             } => Some(SchemaChange::ChangeColumnType {
-                column: position_path(&column, &position),
+                column: path_with_steps(&column, &position),
                 old_type: before,
                 new_type: after,
             }),
             FieldChangeKind::ContainerNullabilityLoosened { position } => {
                 Some(SchemaChange::SetNullable {
-                    column: position_path(&column, &position),
+                    column: path_with_steps(&column, &position),
                 })
             }
             FieldChangeKind::ContainerNullabilityTightened { position } => {
                 Some(SchemaChange::SetNotNull {
-                    column: position_path(&column, &position),
+                    column: path_with_steps(&column, &position),
                 })
             }
+            FieldChangeKind::MetadataChanged { .. }
+            | FieldChangeKind::PhysicalNameChanged
+            | FieldChangeKind::IdChanged
+            | FieldChangeKind::ParentChanged => None,
         })
+        .collect()
+}
+
+/// The path of the type that `steps` lead to from the type of the field at `path`.
+fn path_with_steps(path: &ColumnName, steps: &[DataTypePathStep]) -> ColumnName {
+    path.join(&ColumnName::new(steps.iter().map(|step| step.as_str())))
 }
 
 #[cfg(test)]
@@ -403,10 +457,71 @@ mod tests {
         ])],
         vec![
             drop_column(&["s"]),
+            drop_column(&["s", "x"]),
+            add(&["s"], mapped_int("x", 2)),
             add(&[], mapped_struct("s", 4, vec![
                 mapped_int("x", 2),
                 mapped(StructField::nullable("y", DataType::STRING), 5),
             ])),
+        ],
+    )]
+    #[case::new_physical_name_for_an_id_is_a_new_column(
+        vec![mapped_int("a", 1)],
+        vec![stored_as("a", 1, "other")],
+        vec![drop_column(&["a"]), add(&[], stored_as("a", 1, "other"))],
+    )]
+    #[case::new_id_on_a_physical_name_is_a_new_column(
+        vec![mapped_int("a", 1)],
+        vec![stored_as("a", 2, "col-1")],
+        vec![drop_column(&["a"]), add(&[], stored_as("a", 2, "col-1"))],
+    )]
+    #[case::identity_change_and_rename_is_only_a_drop_and_an_add(
+        vec![mapped_int("a", 1)],
+        vec![stored_as("b", 1, "other")],
+        vec![drop_column(&["a"]), add(&[], stored_as("b", 1, "other"))],
+    )]
+    #[case::parent_with_a_new_id_is_dropped_and_added_and_its_child_renamed(
+        vec![mapped_struct("s", 1, vec![mapped_int("x", 2), mapped_int("y", 3)])],
+        vec![mapped(
+            StructField::nullable(
+                "s",
+                StructType::try_new([mapped_int("x", 2), mapped_int("z", 3)]).unwrap(),
+            ),
+            4,
+        )
+        .add_metadata([("delta.columnMapping.physicalName", "col-1")])],
+        vec![
+            drop_column(&["s"]),
+            rename(&["s", "y"], "z"),
+            add(
+                &[],
+                mapped(
+                    StructField::nullable(
+                        "s",
+                        StructType::try_new([mapped_int("x", 2), mapped_int("z", 3)]).unwrap(),
+                    ),
+                    4,
+                )
+                .add_metadata([("delta.columnMapping.physicalName", "col-1")]),
+            ),
+        ],
+    )]
+    #[case::field_moved_into_a_renamed_parent_is_added_at_its_path_after_the_commit(
+        vec![mapped_struct("a", 1, vec![]), mapped_int("x", 2)],
+        vec![mapped_struct("b", 1, vec![mapped_int("x", 2)])],
+        vec![rename(&["a"], "b"), drop_column(&["x"]), add(&["b"], mapped_int("x", 2))],
+    )]
+    #[case::field_inside_a_type_that_changes_its_kind_is_dropped_and_added(
+        vec![mapped_struct("s", 1, vec![mapped_int("x", 2)])],
+        vec![mapped_array_of_struct("s", 1, vec![mapped_int("x", 2)])],
+        vec![
+            change_type(
+                &["s"],
+                StructType::try_new([mapped_int("x", 2)]).unwrap(),
+                ArrayType::new(StructType::try_new([mapped_int("x", 2)]).unwrap(), true),
+            ),
+            drop_column(&["s", "x"]),
+            add(&["s", "element"], mapped_int("x", 2)),
         ],
     )]
     #[case::field_metadata_change_is_not_reported(
@@ -474,11 +589,23 @@ mod tests {
         assert_same_changes(&changes, &expected);
     }
 
+    #[test]
+    fn switching_from_id_mode_to_name_mode_keeps_every_column() {
+        // GIVEN: a schema whose columns keep their IDs and physical names
+        let nested = mapped_struct("s", 2, vec![stored_as("x", 3, "x")]);
+        let schema = StructType::try_new([stored_as("a", 1, "a"), nested]).unwrap();
+
+        // WHEN: the table switches from `id` to `name` mode
+        let changes = diff_schemas(&schema, ID, &schema, NAME).unwrap();
+
+        // THEN: the columns are paired by ID, so nothing changes
+        assert_same_changes(&changes, &[]);
+    }
+
     #[rstest]
     #[case::turned_off_from_name_mode(NAME, NONE)]
     #[case::turned_off_from_id_mode(ID, NONE)]
     #[case::name_mode_to_id_mode(NAME, ID)]
-    #[case::id_mode_to_name_mode(ID, NAME)]
     #[case::turned_on_in_id_mode(NONE, ID)]
     fn other_column_mapping_mode_change_replaces_every_top_level_column(
         #[case] before_mode: ColumnMappingMode,
