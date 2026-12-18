@@ -1280,7 +1280,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    pub(in crate::snapshot) mod catalog_managed_tests {
+    pub(crate) mod catalog_managed_tests {
         use rstest::rstest;
         use test_utils::{
             TestAction, actions_to_string, actions_to_string_catalog_managed, add_commit,
@@ -1297,7 +1297,7 @@ pub(super) mod tests {
         use crate::table_features::TableFeature;
         use crate::utils::try_parse_uri;
 
-        pub(in crate::snapshot) fn create_log_path(table_root: &str, commit_path: Path) -> LogPath {
+        pub(crate) fn create_log_path(table_root: &str, commit_path: Path) -> LogPath {
             let table_url = try_parse_uri(table_root).expect("Failed to parse table root");
             let commit_url = table_url.join(commit_path.as_ref()).unwrap();
             let file_meta = FileMeta {
@@ -1310,7 +1310,7 @@ pub(super) mod tests {
 
         /// Creates an in-memory engine, store, and table root with an initial catalog-managed
         /// commit at version 0 (protocol + metadata).
-        pub(in crate::snapshot) async fn setup_catalog_managed_test()
+        pub(crate) async fn setup_catalog_managed_test()
         -> (Arc<SyncEngine>, Arc<DynObjectStore>, String) {
             let (engine, store, table_root) = setup_test();
             let actions = vec![TestAction::Metadata];
