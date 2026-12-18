@@ -959,8 +959,7 @@ impl Snapshot {
             + self
                 .table_configuration()
                 .metadata()
-                .schema_string()
-                .capacity();
+                .schema_string_capacity();
         #[cfg(feature = "declarative-plans")]
         let size = size
             + self
@@ -4345,13 +4344,11 @@ mod tests {
         let schema_str_delta = snap_wide
             .table_configuration()
             .metadata()
-            .schema_string()
-            .capacity()
+            .schema_string_capacity()
             - snap_small
                 .table_configuration()
                 .metadata()
-                .schema_string()
-                .capacity();
+                .schema_string_capacity();
         let heap_delta = snap_wide.estimated_owned_heap_size_bytes()
             - snap_small.estimated_owned_heap_size_bytes();
         // Tables differ only in schemaString, so heap_delta should be approximately the
