@@ -39,8 +39,10 @@ def new_record():
         "repository": os.environ["GITHUB_REPOSITORY"], "pr_number": int(os.environ["PR_NUMBER"]),
         "base": os.environ["BASE_SHA"], "head": os.environ["HEAD_SHA"], "scoped_base": None,
         "workflow_sha": os.environ["GITHUB_SHA"],
-        "run": {key: int(os.environ[f"GITHUB_RUN_{key.upper()}"])
-                for key in ("number", "id", "attempt")},
+        "run": {
+            "number": int(os.environ["GITHUB_RUN_NUMBER"]), "id": int(os.environ["GITHUB_RUN_ID"]),
+            "attempt": int(os.environ["ASSESSMENT_ATTEMPT"]),
+        },
     }
     versions = {"model": os.environ["MODEL"], "rubric": RUBRIC_VERSION, "policy": POLICY_VERSION}
     return {"schema_version": 1, "status": "unavailable", "revision": revision,

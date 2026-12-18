@@ -45,7 +45,9 @@ def _explanation(record, previous):
     count = record["reviewer_count"]
     old = previous.get("count")
     key = next(key for key in CRITERIA if record["minimums"][key] == count)
-    if old is not None and old > count:
+    # A positive count needs a citation for a current winner. At zero the former winner
+    # explains which restriction disappeared.
+    if old and count == 0:
         key = previous["decisive"]
     if key == "security":
         citation = record["kaizen"]["security"]["evidence"][0]
@@ -59,7 +61,8 @@ def _explanation(record, previous):
     if not any(c.isalnum() for c in reason):
         reason = CRITERIA[key]
     escaped = "".join(c if c.isalnum() or c == " " else f"&#{ord(c)};" for c in reason)
-    criterion = CRITERIA[key].lower()
+    label = CRITERIA[key]
+    criterion = label[0].lower() + label[1:]
     if key in SCORES:
         criterion += f" {record['change'][key]}/5"
     if count == 0:

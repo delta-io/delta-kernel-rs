@@ -61,7 +61,7 @@ class GoldenTest(unittest.TestCase):
         patch = "@@ -0,0 +1,10000 @@\n" + "+assertion\n" * 10_000
         snapshot = changed("tools/ast-grep/tests/__snapshots__/case.yml", patch)
         rename = dict(changed("xtask/tests/expected.rs", ""), previous_filename=GOLDEN,
-                      status="renamed", additions=0, deletions=0)
+                      status="renamed", additions=0, deletions=0, metadata_only=True)
         fragments = []
 
         def summarize(prompt, packet, schema):
@@ -101,6 +101,19 @@ class GoldenTest(unittest.TestCase):
     def test_missing_patch_cannot_be_replaced_by_a_summary(self):
         with self.assertRaises(ValueError):
             summarize_tests([changed(GOLDEN, "")], Mock(return_value={"findings": [finding()]}))
+
+    def test_empty_golden_and_long_unicode_quotes_preserve_coverage(self):
+        empty = dict(changed(GOLDEN, ""), status="added", additions=0, deletions=0,
+                     metadata_only=True)
+        line = "é" * 149
+        test = changed("tests/test_output.py", f"@@ -1 +1 @@\n-{line}\n+{line}!")
+        call = Mock(return_value={"findings": [
+            finding("0", before_lines=None, after_lines=None), finding("1")]})
+        remaining, findings = summarize_tests([empty, test], call)
+        self.assertEqual(remaining, [])
+        self.assertEqual([f["path"] for f in findings], [GOLDEN, test["path"]])
+        self.assertTrue(findings[1]["after_truncated"])
+        self.assertTrue(("+" + line).startswith(findings[1]["after"]))
 
     def test_moves_between_production_and_tests_keep_the_raw_patch(self):
         for old, new in [(GOLDEN, "xtask/src/error.rs"), ("xtask/src/error.rs", GOLDEN)]:

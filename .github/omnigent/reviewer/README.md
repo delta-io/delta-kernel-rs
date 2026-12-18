@@ -326,23 +326,28 @@ Changing the scoring instructions requires a `RUBRIC_VERSION` bump and fresh mod
 ```
 
 [The classifier](../classifier/assess.py) reads the PR description, file changes, trusted guidance
-and human discussion. It excludes bots and command-only messages. Changes to golden files
+and human discussion. It excludes bots and command-only messages. Changes to text golden files
 (expected test outputs) get a separate review of tests in batches. The final call receives
-the validated summaries and the remaining patches. A second attempt can clarify an inconsistent
-readiness judgment. The Actions summary records calls, reuse, policy and publication outcomes.
+the validated summaries and the remaining patches. A binary change, including a compressed
+test archive, makes the count unavailable because GitHub omits its contents from the diff.
+A second attempt can clarify an inconsistent readiness judgment. The Actions summary records
+calls, reuse, policy and publication outcomes.
 
 When the diff, base, guidance, model and rubric match a validated prior run, the classifier
-keeps the change scores and API and persistence decisions. New discussion refreshes remaining
-work and security. Missing or expired history triggers a fresh assessment. Python reapplies
-the current policy in either case.
+keeps the change scores and API and persistence decisions. New discussion, including a
+correction in a reply or the PR description, refreshes only remaining work and security.
+Missing or expired history triggers a fresh assessment. Python reapplies the current policy
+in either case.
 
 [The publisher](../classifier/publish.py) checks the verified revision, scope and evidence
 again. A closed or draft PR, superseded run, cancellation or failure before a verdict leaves the
 prior report alone. If evidence is incomplete, a model fails or the artifact is invalid, the
 report says **Reviewer count unavailable** and the publisher removes the count label. Check the
-Actions summary if a write fails. The next verdict reconciles manual label edits. Classifier
-failures cannot reverse a verdict. Verification ignores only the marked Conversation report
-from `github-actions[bot]`. Human replies still count as feedback.
+Actions summary if a write fails. Rerunning just the publisher retries the same assessment
+after rechecking the PR. Rerun classification to generate a new assessment. The next verdict
+reconciles manual label edits. Classifier failures cannot reverse a verdict. Verification
+ignores only the marked Conversation report from `github-actions[bot]`. Human replies still
+count as feedback.
 
 **Repository setup.** Create the labels `human-reviewers: 0`, `human-reviewers: 1` and
 `human-reviewers: 2` with the description "Experimental reviewer count from the last verdict.

@@ -30,10 +30,10 @@ CHANGE = dict(complexity=1, risk=2, uncertainty=1, public_api="unchanged",
               persisted_data=False, security="none")
 
 
-def answer(**changes):
+def answer(path=PATH, **changes):
     change = CHANGE | changes
     status = change.pop("security")
-    source = {"path": PATH, "url": "", "reason": "Only the wording of the error changes."}
+    source = {"path": path, "url": "", "reason": "Only the wording of the error changes."}
     return {
         "change": change,
         "evidence": {key: source.copy() for key in change},
@@ -155,7 +155,8 @@ class HandoffTest(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {
             "GITHUB_REPOSITORY": REPO, "PR_NUMBER": "7", "GITHUB_SHA": WORKFLOW,
             "HEAD_SHA": HEAD, "BASE_SHA": BASE, "GITHUB_RUN_NUMBER": "12",
-            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_RUN_ID": "123", "MODEL": "test-model",
+            "GITHUB_RUN_ATTEMPT": "1", "ASSESSMENT_ATTEMPT": "1",
+            "GITHUB_RUN_ID": "123", "MODEL": "test-model",
             "ASSESSMENT_PATH": str(self.path), "DOWNLOAD": "success", "VERDICT": "withheld",
             "DEFAULT_BRANCH": "main", "GITHUB_OUTPUT": str(root / "output"),
             "GITHUB_STEP_SUMMARY": str(self.summary),
@@ -216,6 +217,21 @@ class HandoffTest(unittest.TestCase):
         self.assertIn("new mode 100755", self.model.call_args.args[1]["files"][0]["headers"])
         self.github.diff = self.github.diff.rsplit("\n", 1)[0]
         self.assertIsNone(self.assess()["reviewer_count"])
+
+    def test_empty_files_require_the_empty_blob_and_matching_mode_header(self):
+        path = "tools/__init__.py"
+        for status, mode, index in [("added", "new", "0000000..e69de29"),
+                                    ("removed", "deleted", "e69de29..0000000")]:
+            with self.subTest(status=status):
+                self.github.files[0].update(filename=path, status=status, additions=0, deletions=0)
+                header = f"diff --git a/{path} b/{path}\n{mode} file mode 100644\n"
+                self.github.diff = header + f"index {index}\n"
+                value = answer(path=path)
+                self.assertEqual(self.assess(value)["status"], "ok")
+                self.github.diff = header + "index " + index.replace("e69de29", "a030442")
+                self.assertIsNone(self.assess(value)["reviewer_count"])
+                self.github.diff = f"diff --git a/{path} b/{path}\nindex {index}\n"
+                self.assertIsNone(self.assess(value)["reviewer_count"])
 
     def test_directory_guidance_survives_a_large_root_guide(self):
         with patch("classifier.evidence.discover_guidance") as discover:
@@ -298,16 +314,20 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 1"})
 
         # WHEN: The change grows, then the author splits the complex behavior out.
-        for number, score, old, count in ((13, 4, 1, 2), (14, 2, 2, 1)):
+        for number, score, old, count in ((13, 4, 1, 2), (14, 1, 2, 1)):
             os.environ.update(GITHUB_RUN_NUMBER=str(number), GITHUB_RUN_ID=str(number + 200))
             self.github.diff += f"\n context {number}"
-            self.assess(answer(complexity=score))
+            value = answer(complexity=score, public_api="additive")
+            value["evidence"]["public_api"]["reason"] = "Adds a public method."
+            self.assess(value)
             body = self.publish()
 
             # THEN: The same comment explains the change. Only the classifier label moves.
             self.assertIn(f"changed from {old} to {count}", body)
             self.assertEqual(self.github.labels, {"unrelated", f"human-reviewers: {count}"})
             self.assertIn(f"**Highest applicable count** | **{count}**", body)
+        self.assertIn("[Adds a public method]", body)
+        self.assertIn("additive public API, changed from 2 to 1", body)
         self.assertEqual(sum(method == "PATCH" for method, _ in self.github.writes), 2)
 
     def test_collapsed_report_ties_and_escaped_text(self):
@@ -394,17 +414,25 @@ class HandoffTest(unittest.TestCase):
             download.assert_called_once()
 
     def test_older_run_or_attempt_never_overwrites_a_newer_report(self):
-        os.environ.update(GITHUB_RUN_ATTEMPT="2")
+        os.environ.update(GITHUB_RUN_ATTEMPT="2", ASSESSMENT_ATTEMPT="2")
         self.assess()
         self.publish()
         self.github.writes.clear()
         for number, attempt in [(12, 1), (11, 99)]:
-            os.environ.update(GITHUB_RUN_NUMBER=str(number), GITHUB_RUN_ATTEMPT=str(attempt))
+            os.environ.update(GITHUB_RUN_NUMBER=str(number), ASSESSMENT_ATTEMPT=str(attempt))
             publisher.main()
             assess.main()
         self.assertEqual(self.github.writes, [])
         self.assertEqual(self.model.call_count, 1)
         self.assertIn("Skipped", self.summary.read_text())
+
+    def test_publisher_only_retry_uses_the_attempt_that_assessed_the_change(self):
+        self.assess(answer(public_api="additive"))
+        first = self.publish()
+        os.environ.update(GITHUB_RUN_ATTEMPT="2", ASSESSMENT_ATTEMPT="1")
+        self.assertEqual(self.publish(), first)
+        self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 1"})
+        self.assertEqual(self.model.call_count, 1)
 
     def test_changed_pr_evidence_discards_result_before_writing(self):
         self.assess()
@@ -524,8 +552,12 @@ class WorkflowTest(unittest.TestCase):
         upload = next(s for s in classify["steps"] if "upload-artifact" in s.get("uses", ""))
         download = next(s for s in publish["steps"] if s.get("id") == "download")
         self.assertEqual(upload["with"]["name"], download["with"]["name"])
+        self.assertEqual(classify["outputs"]["attempt"], "${{ github.run_attempt }}")
+        self.assertEqual(classify["env"]["ASSESSMENT_ATTEMPT"], "${{ github.run_attempt }}")
+        self.assertEqual(publish["env"]["ASSESSMENT_ATTEMPT"],
+                         "${{ needs.classify.outputs.attempt || github.run_attempt }}")
         self.assertEqual(upload["with"]["name"],
                          "classification-pr-${{ needs.authorize.outputs.pr_number }}"
-                         "-${{ github.run_id }}-${{ github.run_attempt }}")
+                         "-${{ github.run_id }}-${{ env.ASSESSMENT_ATTEMPT }}")
         self.assertTrue(download["continue-on-error"])
         self.assertNotIn("run-id", download["with"])

@@ -438,6 +438,9 @@ jobs:
       actions: read
     outputs:
       skip: ${{ steps.assess.outputs.skip }}
+      attempt: ${{ github.run_attempt }}
+    env:
+      ASSESSMENT_ATTEMPT: ${{ github.run_attempt }}
     steps:
       - *check-gateway
       - name: Restrict egress to reviewer and artifact services
@@ -483,7 +486,7 @@ jobs:
         if: steps.assess.outputs.skip != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: &classification-artifact classification-pr-${{ needs.authorize.outputs.pr_number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: &classification-artifact classification-pr-${{ needs.authorize.outputs.pr_number }}-${{ github.run_id }}-${{ env.ASSESSMENT_ATTEMPT }}
           path: ${{ runner.temp }}/assessment.json
           if-no-files-found: error
       - name: Report a failed classification job
@@ -502,6 +505,10 @@ jobs:
     concurrency:
       group: ai-verdict-classification-${{ needs.authorize.outputs.pr_number }}
       queue: max
+    # Rerunning only this job increments github.run_attempt without creating another artifact.
+    # If classification failed before producing outputs, look only in the current attempt.
+    env:
+      ASSESSMENT_ATTEMPT: ${{ needs.classify.outputs.attempt || github.run_attempt }}
     permissions:
       contents: read
       actions: read

@@ -97,10 +97,9 @@ def _fragments(file):
     if not isinstance(file.get("url"), str) or not file["url"].strip():
         raise ValueError("Missing test URL")
     patch = file.get("patch")
-    rename = (file.get("status") == "renamed" and file.get("previous_filename")
-              and file.get("additions") == file.get("deletions") == 0)
-    mode_change = file.get("mode_only") and file.get("additions") == file.get("deletions") == 0
-    if not isinstance(patch, str) or (not patch.strip() and not rename and not mode_change):
+    metadata_only = (file.get("metadata_only")
+                     and file.get("additions") == file.get("deletions") == 0)
+    if not isinstance(patch, str) or (not patch.strip() and not metadata_only):
         raise ValueError("Missing test patch")
     metadata = {key: value for key, value in file.items() if key != "patch"}
     metadata["patch_sha256"] = hashlib.sha256(patch.encode()).hexdigest()
@@ -147,8 +146,12 @@ def _validate(batch, reply):
         result = dict(row)
         for side, sign in (("before", "-"), ("after", "+")):
             quote = _quote(lines, row[f"{side}_lines"], sign)
-            result[side] = quote.encode()[:300].decode(errors="ignore")
-            if result[side] != quote:
+            # Budget the serialized quote, since JSON can expand one character to 12 bytes.
+            excerpt = quote[:300]
+            while len(json.dumps(excerpt)) - 2 > 300:
+                excerpt = excerpt[:len(excerpt) * 9 // 10]
+            result[side] = excerpt
+            if excerpt != quote:
                 result[f"{side}_truncated"] = True
         if len(json.dumps(result)) > 1_600:
             raise ValueError("Test finding and quotes exceed the output limit")

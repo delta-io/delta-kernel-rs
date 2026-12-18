@@ -103,6 +103,19 @@ def _raw_diff(endpoint):
     return result.stdout.decode("utf-8")
 
 
+def _empty_file(status, headers):
+    # Empty files have no hunks. A zero line count alone could also mean a missing patch.
+    modes = {"added": "new", "removed": "deleted"}
+    if status not in modes:
+        return False
+    index = re.search(rf"^{modes[status]} file mode [0-7]+\n"
+                      r"index ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})$", headers, re.M)
+    if not index:
+        return False
+    absent, blob = index.groups() if status == "added" else index.groups()[::-1]
+    return not absent.strip("0") and "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391".startswith(blob)
+
+
 def _change(github, repo, base, pr, coverage):
     head = pr["head"]["sha"]
     endpoint = f"repos/{repo}/compare/{base}...{head}"
@@ -141,7 +154,8 @@ def _change(github, repo, base, pr, coverage):
         patch = (separator + hunks).removeprefix("\n")
         previous = entry.get("previous_filename")
         mode_change = re.search(r"^old mode [0-7]+\nnew mode [0-7]+$", headers, re.M)
-        if ((not patch and status != "renamed" and not mode_change)
+        if ((not patch and status != "renamed" and not mode_change
+             and not _empty_file(status, headers))
                 or (status == "renamed" and not previous)
                 or patch.count("\n+") != entry["additions"]
                 or patch.count("\n-") != entry["deletions"]
@@ -150,8 +164,8 @@ def _change(github, repo, base, pr, coverage):
         file = {"path": path, "status": status, "patch": patch, "headers": headers,
                 "additions": entry["additions"], "deletions": entry["deletions"],
                 "url": link(merge_base if status == "removed" else head, path)}
-        if mode_change and not patch:
-            file["mode_only"] = True
+        if not patch:
+            file["metadata_only"] = True
         if previous:
             file.update(previous_filename=previous, previous_url=link(merge_base, previous))
         files.append(file)
