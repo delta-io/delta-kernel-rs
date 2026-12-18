@@ -463,6 +463,7 @@ jobs:
       - *install-clis
       - name: Assess the full scoped change
         id: assess
+        working-directory: .github/omnigent
         timeout-minutes: 14
         env:
           GH_TOKEN: ${{ github.token }}
@@ -477,7 +478,7 @@ jobs:
           GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
         run: |
           export ANTHROPIC_BASE_URL="${GATEWAY_BASE_URL%/}/anthropic"
-          python3 .github/omnigent/classifier.py
+          python3 -m classifier.assess
       - name: Save assessment for this attempt
         if: steps.assess.outputs.skip != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -524,7 +525,8 @@ jobs:
           MODEL: ${{ vars.MODEL }}
           DOWNLOAD: ${{ steps.download.outcome }}
           ASSESSMENT_PATH: ${{ runner.temp }}/classification/assessment.json
-        run: python3 .github/omnigent/classifier_publish.py
+        working-directory: .github/omnigent
+        run: python3 -m classifier.publish
       - name: Report a failed publication job
         if: failure()
         run: echo 'Reviewer count publication failed.' >> "$GITHUB_STEP_SUMMARY"

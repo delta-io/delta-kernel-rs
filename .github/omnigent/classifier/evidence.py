@@ -11,7 +11,7 @@ from review_guidance import discover_guidance, section_paths
 from review_scope import resolve_review_base
 from verdict import fingerprint, pr_problem, read_comments
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 THREADS = """query($owner:String!, $name:String!, $number:Int!, $endCursor:String) {
   repository(owner:$owner, name:$name) { pullRequest(number:$number) {
     reviewThreads(first:100, after:$endCursor) {

@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 try:
-    from classifier_golden import summarize_tests
+    from classifier.golden import summarize_tests
 finally:
     sys.path.pop(0)
 

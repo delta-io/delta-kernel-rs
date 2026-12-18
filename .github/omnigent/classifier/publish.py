@@ -7,13 +7,14 @@ import re
 import unicodedata
 from urllib.parse import quote
 
-from classifier import (
-    FAILURES, MAX_RECORD_BYTES, RUN_MARKER, new_record, report, summary, validate_record,
-)
-from classifier_evidence import Superseded, collect, current_pr
-from classifier_policy import Policy
 from finding_publication import GitHub
 from verdict import CLASSIFICATION_MARKER, fingerprint
+
+from .evidence import Superseded, collect, current_pr
+from .policy import Policy
+from .record import (
+    FAILURES, MAX_RECORD_BYTES, RUN_MARKER, new_record, report, summary, validate_record,
+)
 
 LABELS = {count: f"human-reviewers: {count}" for count in range(3)}
 CRITERIA = {

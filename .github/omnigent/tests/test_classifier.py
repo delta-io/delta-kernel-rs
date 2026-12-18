@@ -10,15 +10,17 @@ import sys
 import tempfile
 import unittest
 from dataclasses import asdict, replace
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import classifier
-import classifier_publish as publisher
-from classifier_policy import Policy, reviewer_count, reviewer_minimums
+from classifier import assess, publish as publisher
+from classifier.policy import Policy, reviewer_count, reviewer_minimums
+from finding_publication import PublicationError
 
 HEAD, BASE, WORKFLOW = "a" * 40, "b" * 40, "c" * 40
 REPO = "delta-io/delta-kernel-rs"
@@ -117,7 +119,7 @@ class GitHubFixture:
         if "/compare/" in endpoint:
             return {"files": self.files, "merge_base_commit": {"sha": BASE}}
         if "/attempts/" in endpoint:
-            raise classifier.PublicationError("Expired history")
+            raise PublicationError("Expired history")
         if "actions/runs?" in endpoint:
             return {"workflow_runs": [], "total_count": 0}
         if "pulls?state=closed" in endpoint:
@@ -158,11 +160,11 @@ class HandoffTest(unittest.TestCase):
             "DEFAULT_BRANCH": "main", "GITHUB_OUTPUT": str(root / "output"),
             "GITHUB_STEP_SUMMARY": str(self.summary),
         }))
-        self.enterContext(patch("classifier_evidence._raw_diff",
+        self.enterContext(patch("classifier.evidence._raw_diff",
                                 side_effect=lambda endpoint: self.github.diff))
-        self.enterContext(patch.object(classifier, "GitHub", return_value=self.github))
+        self.enterContext(patch.object(assess, "GitHub", return_value=self.github))
         self.enterContext(patch.object(publisher, "GitHub", return_value=self.github))
-        self.model = self.enterContext(patch.object(classifier, "run_model"))
+        self.model = self.enterContext(patch.object(assess, "run_model"))
 
     @staticmethod
     def response(value):
@@ -172,7 +174,7 @@ class HandoffTest(unittest.TestCase):
 
     def assess(self, value=None):
         self.model.return_value = self.response(answer() if value is None else value)
-        classifier.main()
+        assess.main()
         return json.loads(self.path.read_text())
 
     def publish(self):
@@ -216,7 +218,7 @@ class HandoffTest(unittest.TestCase):
         self.assertIsNone(self.assess()["reviewer_count"])
 
     def test_directory_guidance_survives_a_large_root_guide(self):
-        with patch("classifier_evidence.discover_guidance") as discover:
+        with patch("classifier.evidence.discover_guidance") as discover:
             discover.return_value.guides = {"ffi/AGENTS.md": ["ffi"]}
             discover.return_value.gaps = []
             self.assess()
@@ -229,8 +231,8 @@ class HandoffTest(unittest.TestCase):
         # GIVEN: The PR has a parent and includes its changes in GitHub's cumulative count.
         parent = "f" * 40
         self.github.pr.update(changed_files=4)
-        with patch("classifier_evidence.resolve_review_base", return_value=parent), \
-                patch("classifier_evidence._raw_diff", return_value=self.github.diff) as diff:
+        with patch("classifier.evidence.resolve_review_base", return_value=parent), \
+                patch("classifier.evidence._raw_diff", return_value=self.github.diff) as diff:
             record = self.assess()
             self.publish()
 
@@ -334,7 +336,7 @@ class HandoffTest(unittest.TestCase):
         self.publish()
         old.update(policy=asdict(Policy(complexity_for_two=5)), reviewer_count=1)
         old["minimums"]["complexity"] = 1
-        self.enterContext(patch.object(classifier, "_download", return_value=(old, WORKFLOW)))
+        self.enterContext(patch("classifier.record._download", return_value=(old, WORKFLOW)))
         os.environ.update(GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
 
         # WHEN: An unchanged verdict uses today's policy without another model call.
@@ -353,6 +355,44 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(updated["kaizen"]["rating"], 3)
         self.assertEqual(updated["model_calls"], 1)
 
+    def test_only_default_branch_history_from_the_marked_attempt_is_reused(self):
+        # GIVEN: The marked report points to an archived assessment from the same PR.
+        self.assess()
+        self.publish()
+        archive = BytesIO()
+        with ZipFile(archive, "w") as artifact:
+            artifact.writestr("assessment.json", self.path.read_bytes())
+        info = dict(path=".github/workflows/ai-verdict.yml", repository={"full_name": REPO},
+                    head_repository={"full_name": REPO}, head_branch="main", head_sha=WORKFLOW,
+                    event="workflow_dispatch", run_number=12, run_attempt=1, id=123)
+        item = dict(id=876, name="classification-pr-7-123-1", expired=False,
+                    size_in_bytes=len(archive.getvalue()))
+        read = self.github.read
+
+        def history(endpoint):
+            prefix = f"repos/{REPO}/actions/runs/123"
+            if endpoint == f"{prefix}/attempts/1":
+                return info
+            if endpoint == f"{prefix}/artifacts?name=classification-pr-7-123-1":
+                return {"artifacts": [item]}
+            return read(endpoint)
+
+        # WHEN: The workflow inspects the previous attempt before downloading the zip.
+        os.environ.update(GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
+        with patch.object(self.github, "read", side_effect=history), \
+                patch("classifier.record.subprocess.run") as download:
+            download.return_value.stdout = archive.getvalue()
+            self.assertEqual(self.assess()["reuse"], "full")
+            self.assertEqual(download.call_args.args[0][-1],
+                             f"repos/{REPO}/actions/artifacts/876/zip")
+
+            # THEN: A preview branch, wrong attempt or expired artifact forces a fresh judgment.
+            for target, edits in [(info, {"head_branch": "preview"}), (info, {"run_attempt": 2}),
+                                  (item, {"expired": True})]:
+                with patch.dict(target, edits):
+                    self.assertEqual(self.assess()["reuse"], "none")
+            download.assert_called_once()
+
     def test_older_run_or_attempt_never_overwrites_a_newer_report(self):
         os.environ.update(GITHUB_RUN_ATTEMPT="2")
         self.assess()
@@ -361,7 +401,7 @@ class HandoffTest(unittest.TestCase):
         for number, attempt in [(12, 1), (11, 99)]:
             os.environ.update(GITHUB_RUN_NUMBER=str(number), GITHUB_RUN_ATTEMPT=str(attempt))
             publisher.main()
-            classifier.main()
+            assess.main()
         self.assertEqual(self.github.writes, [])
         self.assertEqual(self.model.call_count, 1)
         self.assertIn("Skipped", self.summary.read_text())
@@ -436,6 +476,14 @@ class WorkflowTest(unittest.TestCase):
     def setUp(self):
         path = Path(__file__).resolve().parents[2] / "workflows/ai-verdict.yml"
         self.jobs = yaml.safe_load(path.read_text())["jobs"]
+
+    def test_entry_points_import_with_only_the_standard_library(self):
+        for job, module in (("classify", "assess"), ("publish_classification", "publish")):
+            step, = (step for step in self.jobs[job]["steps"]
+                     if f"python3 -m classifier.{module}" in step.get("run", ""))
+            root = Path(__file__).resolve().parents[3]
+            subprocess.run([sys.executable, "-ES", "-c", f"import classifier.{module}"],
+                           cwd=root / step["working-directory"], check=True)
 
     def test_only_completed_verdict_paths_reach_classification(self):
         job = self.jobs["classify"]

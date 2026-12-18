@@ -3,6 +3,7 @@
 [`ai-review.yml`](../../workflows/ai-review.yml) runs an orchestrator model and specialist review
 models. Python prepares their inputs and output requests; workflow steps create GitHub comments
 and Checks. This document defines those responsibilities and the text exchanged.
+See the [workflow map](../README.md) for how review, verdict and classification fit together.
 For changes to the reviewer, see the [authoring guide](../AGENTS.md).
 Contributor disclosures belong in [`AI_POLICY.md`](../../../AI_POLICY.md).
 
@@ -246,7 +247,7 @@ exact revisions. Expanding it shows every minimum. Bold rows tie for the highest
 
 ### Classification policy
 
-[The model rubric](../classifier_policy.py) scores the full PR, excluding inherited stack changes,
+[The model rubric](../classifier/policy.py) scores the full PR, excluding inherited stack changes,
 even after an incremental review. Complexity rates the design change, risk rates the consequences
 of a mistake, and uncertainty rates how hard it is to establish the impact. Each runs from 1 to 5.
 Python applies the inclusive settings in `Policy` and takes the largest row minimum.
@@ -290,7 +291,7 @@ PYTHONPATH=.github/omnigent python3 - <<'PY'
 import json
 from dataclasses import replace
 from pathlib import Path
-from classifier_policy import Policy, reviewer_minimums
+from classifier.policy import Policy, reviewer_minimums
 
 record = json.loads(Path("assessment.json").read_text())
 policy = Policy(**record["policy"])
@@ -324,7 +325,7 @@ Changing the scoring instructions requires a `RUBRIC_VERSION` bump and fresh mod
                     edit report and reconcile labels
 ```
 
-[The classifier](../classifier.py) reads the PR description, file changes, trusted guidance
+[The classifier](../classifier/assess.py) reads the PR description, file changes, trusted guidance
 and human discussion. It excludes bots and command-only messages. Changes to golden files
 (expected test outputs) get a separate review of tests in batches. The final call receives
 the validated summaries and the remaining patches. A second attempt can clarify an inconsistent
@@ -335,7 +336,7 @@ keeps the change scores and API and persistence decisions. New discussion refres
 work and security. Missing or expired history triggers a fresh assessment. Python reapplies
 the current policy in either case.
 
-[The publisher](../classifier_publish.py) checks the verified revision, scope and evidence
+[The publisher](../classifier/publish.py) checks the verified revision, scope and evidence
 again. A closed or draft PR, superseded run, cancellation or failure before a verdict leaves the
 prior report alone. If evidence is incomplete, a model fails or the artifact is invalid, the
 report says **Reviewer count unavailable** and the publisher removes the count label. Check the
