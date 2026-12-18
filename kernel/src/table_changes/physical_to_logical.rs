@@ -135,7 +135,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::expressions::Expression;
+    use crate::expressions::{Expression, UnaryExpressionOp};
     use crate::scan::PhysicalPredicate;
     use crate::scan::state::DvInfo;
     use crate::scan::state_info::StateInfo;
@@ -197,6 +197,7 @@ mod tests {
             eligible_physical_stats_columns: HashSet::new(),
             skip_row_transforms: false,
             dv_normalization_root: None,
+            stats_json_op: UnaryExpressionOp::TO_JSON,
         }
     }
 
@@ -423,6 +424,7 @@ mod tests {
             eligible_physical_stats_columns: HashSet::new(),
             skip_row_transforms: false,
             dv_normalization_root: None,
+            stats_json_op: UnaryExpressionOp::TO_JSON,
         };
 
         let result = get_cdf_transform_expr(&scan_file, &state_info, &physical_schema);
