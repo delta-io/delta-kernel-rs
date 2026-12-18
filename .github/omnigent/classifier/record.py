@@ -22,7 +22,7 @@ from verdict import fingerprint, is_classification_report
 
 from .evidence import Superseded, author_identity, lines_changed
 from .policy import POLICY_VERSION, Policy, recommendation
-from .rubric import RUBRIC_VERSION, validate
+from .rubric import RUBRIC_VERSION, policy_inputs, validate
 
 MAX_RECORD_BYTES = 2_000_000
 RUN_MARKER = "<!-- classification-run "
@@ -156,12 +156,9 @@ def _validate_record(record, revision, versions, policy):
     if (author != author_identity(author)
             or (author is None and record["author_write_access"] is not None)):
         raise ValueError("Invalid author identity")
-    change = record["change"].copy()
-    if change.pop("security") != record["kaizen"]["security"]["status"]:
-        raise ValueError("Inconsistent security assessment")
-    checked = validate({"change": change, "evidence": record["evidence"],
-                        "kaizen": record["kaizen"]}, record["sources"])
-    expected = recommendation(record["change"], policy,
+    answer = {key: record[key] for key in ("change", "evidence", "kaizen")}
+    checked = validate(answer, record["sources"])
+    expected = recommendation(policy_inputs(checked), policy,
                               author_write_access=record["author_write_access"],
                               lines_changed=lines_changed(record["sources"]))
     decision = {key: record[key] for key in expected}

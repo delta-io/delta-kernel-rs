@@ -122,6 +122,7 @@ class RecordTest(AssessmentTestCase):
         ambiguous = '{"reviewer_count": 2, ' + json.dumps(record)[1:]
         for contents in ("{", "[]", ambiguous, json.dumps(dict(record, reviewer_count=2)),
                          json.dumps(dict(record, schema_version=True)),
+                         json.dumps(dict(record, change=dict(record["change"], security="none"))),
                          json.dumps(dict(record, versions=dict(record["versions"], rubric=1)))):
             self.path.write_text(contents)
             self.assertEqual(read_assessment(new_record())["reason"], "artifact")
