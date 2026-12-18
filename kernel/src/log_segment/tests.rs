@@ -3506,6 +3506,43 @@ async fn commits_since() {
     assert_eq!(log_segment.commits_since_log_compaction_or_checkpoint(), 1);
 }
 
+#[cfg(debug_assertions)]
+#[rstest]
+#[case::checkpoint(LogSegment::commits_since_checkpoint)]
+#[case::compaction(LogSegment::commits_since_log_compaction_or_checkpoint)]
+#[tokio::test]
+#[should_panic(expected = "exceeds log segment end version 2")]
+async fn commit_count_invariant_detects_checkpoint_after_end(
+    #[case] count: fn(&LogSegment) -> u64,
+) {
+    // GIVEN: An internally inconsistent segment, bypassing construction-time validation.
+    let mut segment = create_segment_for(LogSegmentConfig {
+        published_commit_versions: &[0, 1, 2],
+        ..Default::default()
+    })
+    .await;
+    segment.checkpoint_version = Some(3);
+
+    // WHEN/THEN: The count's invariant diagnoses the state before unsigned subtraction.
+    count(&segment);
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "start_v_exclusive (1) is below checkpoint Some(2)")]
+async fn replay_start_invariant_detects_start_before_checkpoint() {
+    // GIVEN: A segment whose history before its checkpoint is not available for replay.
+    let segment = create_segment_for(LogSegmentConfig {
+        published_commit_versions: &[0, 1, 2, 3],
+        checkpoint_version: Some(2),
+        ..Default::default()
+    })
+    .await;
+
+    // WHEN/THEN: An internal caller requesting an earlier replay start trips the invariant.
+    let _ = segment.segment_after_version(1);
+}
+
 /// A log built from `published` commit versions, `checkpoints`, and catalog-supplied `staged`
 /// commit versions, queried up to `end_version` (optionally bounded by `limit`), expecting
 /// `expected` commit versions in the resulting segment.

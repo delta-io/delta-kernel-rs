@@ -50,7 +50,7 @@ use crate::schema::{
     CheckpointFieldKind, DataType, SchemaRef, StructField, StructType, ToSchema as _,
     lazy_schema_ref,
 };
-use crate::utils::require;
+use crate::utils::{invariant_assert, require};
 use crate::{
     DeltaError, Engine, Error, FileMeta, KernelError, KernelResult, KernelResultIterator,
     Predicate, PredicateRef, Result, RowVisitor, StorageHandler, Version,
@@ -1905,7 +1905,7 @@ impl LogSegment {
     pub(crate) fn segment_after_version(&self, start_v_exclusive: Version) -> KernelResult<Self> {
         // A checkpoint above start_v_exclusive would drop the commits between them, since the
         // returned segment keeps only (start_v_exclusive, end] and no checkpoint.
-        debug_assert!(
+        invariant_assert!(
             self.checkpoint_version
                 .is_none_or(|ckpt| start_v_exclusive >= ckpt),
             "segment_after_version: start_v_exclusive ({start_v_exclusive}) is below checkpoint {:?}",
@@ -1966,7 +1966,11 @@ impl LogSegment {
         // we can use 0 as the checkpoint version if there is no checkpoint since `end_version - 0`
         // is the correct number of commits since a checkpoint if there are no checkpoints
         let checkpoint_version = self.checkpoint_version.unwrap_or(0);
-        debug_assert!(checkpoint_version <= self.end_version);
+        invariant_assert!(
+            checkpoint_version <= self.end_version,
+            "checkpoint version {checkpoint_version} exceeds log segment end version {}",
+            self.end_version,
+        );
         self.end_version - checkpoint_version
     }
 
@@ -1994,7 +1998,11 @@ impl LogSegment {
             });
         // we want to subtract off the max of the max compaction end or the checkpoint version
         let to_sub = Version::max(self.checkpoint_version.unwrap_or(0), max_compaction_end);
-        debug_assert!(to_sub <= self.end_version);
+        invariant_assert!(
+            to_sub <= self.end_version,
+            "checkpoint or compaction end version {to_sub} exceeds log segment end version {}",
+            self.end_version,
+        );
         self.end_version - to_sub
     }
 
