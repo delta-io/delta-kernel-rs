@@ -1,0 +1,35 @@
+name = "delta_replay_demo"
+version = "0.1.0"
+defaultTargets = ["ReplayAudit"]
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+
+[[require]]
+name = "delta_protocol"
+path = "../build/protocol"
+
+[[require]]
+name = "aeneas"
+path = "../toolchain/aeneas/backends/lean"
+
+[[lean_lib]]
+name = "ReplayGenerated"
+
+[[lean_lib]]
+name = "ReplayProof"
+
+[[lean_lib]]
+name = "MutableReplay"
+
+[[lean_lib]]
+name = "ReplayAudit"
+
+[[lean_lib]]
+name = "StdEquality"
+srcDir = "../library"
+
+[[lean_lib]]
+name = "StdHashing"
+srcDir = "../library"

@@ -45,7 +45,25 @@ theorem compactActions_latest (actions : List Action) (key : ActionKey) :
   have filtered := compactActions_filter_latest actions (fun _ => true) key
   rw [List.filter_eq_self.mpr (by simp)] at filtered
   -- With every action retained, the projection is the identity.
-  cases latest : latestAction key actions <;> simpa [latest] using filtered
+  cases latest : latestAction key actions <;> simpa [latest, Option.filter] using filtered
+
+/-- Compaction retains at most one action per logical key, including suppressing tombstones. -/
+theorem compactActions_unique (actions : List Action) :
+    ((compactActions actions).map Action.key).Nodup := by
+  induction actions with
+  | nil => simp [compactActions]
+  | cons action rest restUnique =>
+    by_cases noLaterAction : latestAction action.key rest = none
+    · have absent : action.key ∉ (compactActions rest).map Action.key :=
+        (latestAction_eq_none_iff _ _).mp
+          ((compactActions_latest rest action.key).trans noLaterAction)
+      simpa [compactActions, noLaterAction] using And.intro absent restUnique
+    · simpa [compactActions, noLaterAction] using restUnique
+
+/-- Filtering a compacted view cannot introduce a duplicate reconciliation key. -/
+theorem compactActions_filter_unique (actions : List Action) (keep : Action → Bool) :
+    (((compactActions actions).filter keep).map Action.key).Nodup := by
+  exact (List.filter_sublist.map Action.key).nodup (compactActions_unique actions)
 
 /-- Replacing a commit range by its compaction preserves replay from every prior action map. -/
 theorem reconcile_compacted_range (entries : ActionMap) (actions : List Action) :

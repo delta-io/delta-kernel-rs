@@ -121,7 +121,7 @@ theorem identityWriteAllowed_generation {before : Option IdentityMetadata}
     generateIdentityBatch after.config (before.bind IdentityMetadata.highWaterMark)
       write.generated = .ok after.highWaterMark := by
   have checked := allowed
-  simp only [identityWriteAllowed, disabled, Bool.false_eq_true, if_false,
+  simp only [identityWriteAllowed, disabled, Bool.false_eq_true, ite_false,
     Bool.and_eq_true] at checked
   have generation := checked.2.2
   cases result : generateIdentityBatch after.config

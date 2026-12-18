@@ -1,0 +1,33 @@
+{
+  "source_sha256": {
+    "kernel/src/log_replay/mod.rs": "a63e9dba24a8ba07087fde0f9af04aa57cd59639f10057ffc054b4fb88997ded",
+    "kernel/src/log_replay/deduplicator.rs": "26b62c7ce2d983fe9083e045b1db8cda5305f7f4e7c01f333f6165bbb7212e41"
+  },
+  "external_signatures": {
+    "FunsExternal_Template.lean": [
+      "axiom alloc.string.String.Insts.CoreCmpPartialEqString.eq : String \u2192 String \u2192 Result Bool",
+      "axiom alloc.string.String.Insts.CoreHashHash.hash {H : Type _} (corehashHasherInst : core.hash.Hasher H) : String \u2192 H \u2192 Result H",
+      "axiom core.option.Option.Insts.CoreCmpPartialEqOption.eq {T : Type _} (cmpPartialEqInst : core.cmp.PartialEq T T) : Option T \u2192 Option T \u2192 Result Bool",
+      "axiom core.option.Option.Insts.CoreHashHash.hash {T : Type _} {__H : Type _} (hashHashInst : core.hash.Hash T) (hashHasherInst : core.hash.Hasher __H) : Option T \u2192 __H \u2192 Result __H",
+      "axiom std.collections.hash.set.HashSet.contains {T : Type _} {S : Type _} {A : Type _} {Q : Type _} {Clause2_Hasher : Type _} (corecmpEqInst : core.cmp.Eq T) (corehashHashInst : core.hash.Hash T) (corehashBuildHasherInst : core.hash.BuildHasher S Clause2_Hasher) (coreborrowBorrowInst : core.borrow.Borrow T Q) (corehashHashInst1 : core.hash.Hash Q) (corecmpEqInst1 : core.cmp.Eq Q) : std.collections.hash.set.HashSet T S A \u2192 Q \u2192 Result Bool",
+      "axiom std.collections.hash.set.HashSet.insert {T : Type _} {S : Type _} {A : Type _} {Clause2_Hasher : Type _} (corecmpEqInst : core.cmp.Eq T) (corehashHashInst : core.hash.Hash T) (corehashBuildHasherInst : core.hash.BuildHasher S Clause2_Hasher) : std.collections.hash.set.HashSet T S A \u2192 T \u2192 Result (Bool \u00d7 (std.collections.hash.set.HashSet T S A))",
+      "axiom std.hash.random.DefaultHasher.Insts.CoreHashHasher.finish : std.hash.random.DefaultHasher \u2192 Result Std.U64",
+      "axiom std.hash.random.DefaultHasher.Insts.CoreHashHasher.write : std.hash.random.DefaultHasher \u2192 Slice Std.U8 \u2192 Result std.hash.random.DefaultHasher",
+      "axiom std.hash.random.RandomState.Insts.CoreHashBuildHasherDefaultHasher.build_hasher : std.hash.random.RandomState \u2192 Result std.hash.random.DefaultHasher"
+    ],
+    "TypesExternal_Template.lean": [
+      "axiom std.collections.hash.set.HashSet (T : Type _) (S : Type _) (A : Type _) : Type",
+      "axiom std.hash.random.DefaultHasher : Type",
+      "axiom std.hash.random.RandomState : Type",
+      "axiom url.Url : Type"
+    ]
+  },
+  "targets": [
+    "{impl core::cmp::PartialEq for delta_kernel::log_replay::FileActionKey}::eq",
+    "{impl delta_kernel::log_replay::deduplicator::Deduplicator for delta_kernel::log_replay::deduplicator::CheckpointDeduplicator}::check_and_record_seen",
+    "{impl delta_kernel::log_replay::deduplicator::Deduplicator for delta_kernel::log_replay::FileActionDeduplicator}::check_and_record_seen"
+  ],
+  "rustc_args": [
+    "--cfg=delta_kernel_aeneas"
+  ]
+}

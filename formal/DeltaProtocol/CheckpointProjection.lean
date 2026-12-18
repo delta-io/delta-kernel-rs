@@ -94,6 +94,6 @@ theorem CompactedRange.projected_preserves_reconcile {range : CompactedRange}
   have latest := represented key
   cases originalLatest : latestAction key
       ((history.flatMap Commit.actions).map projection.project) <;>
-    simpa [originalLatest] using latest
+    simpa [originalLatest, Option.filter] using latest
 
 end DeltaProtocol

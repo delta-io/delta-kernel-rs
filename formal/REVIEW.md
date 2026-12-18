@@ -1,7 +1,8 @@
 # Review scope and order
 
 The proposed PR adds a pinned, executable protocol specification and a conformance test boundary.
-It changes no production Kernel behavior or public APIs. Start with the
+It also includes experimental Aeneas component proofs, internal Rust factoring for extraction,
+and a verification-only logging configuration. Public APIs are unchanged. Start with the
 [clause-to-evidence checklist](REQUIREMENTS.md), then follow the dependency order below. The
 [gap audit](CONFORMANCE.md) is part of the scope statement, not a future completeness promise.
 
@@ -37,6 +38,13 @@ catalog is separately pinned in `protocol/error-source.json`; it is not taken fr
 The core imports only its own specification modules and Lean libraries. It has no API handles,
 JSON transport, discovery budgets, caches, Rust definitions, or plan operators. Physical-file/SQL
 interpretations and atomic durable storage remain explicit refinement obligations.
+
+The separate [Aeneas proof package](aeneas/README.md) translates selected production Rust methods
+and proves their component contracts. Review its abstraction maps, library models, caller
+assumptions, and extraction-related Rust edits together. Its mutation and maintenance checks hold
+the protocol contract fixed, but establish resilience only for the documented edits. The
+unverified callers and extraction blockers remain explicit; this package does not establish
+end-to-end snapshot refinement. Its [design notes](aeneas/DESIGN.md) explain that boundary.
 
 ## What Lean contributes
 

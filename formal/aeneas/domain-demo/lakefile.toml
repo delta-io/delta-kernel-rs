@@ -1,0 +1,32 @@
+name = "delta_domain_demo"
+version = "0.1.0"
+defaultTargets = ["DemoAudit"]
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+
+[[require]]
+name = "delta_protocol"
+path = "../build/protocol"
+
+[[require]]
+name = "aeneas"
+path = "../toolchain/aeneas/backends/lean"
+
+[[lean_lib]]
+name = "DomainGenerated"
+
+[[lean_lib]]
+name = "DomainProof"
+
+[[lean_lib]]
+name = "DemoAudit"
+
+[[lean_lib]]
+name = "StdEquality"
+srcDir = "../library"
+
+[[lean_lib]]
+name = "StdHashing"
+srcDir = "../library"

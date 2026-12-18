@@ -92,7 +92,7 @@ theorem extendWatermark_bounds (config : IdentityConfig) (value : Int) (threshol
     · have reversed : config.atOrBefore value previous := by
         unfold IdentityConfig.atOrBefore IdentityConfig.precedes at *
         split at progress <;> simp_all only [ite_true, ite_false] <;> omega
-      simp only [extendWatermark, if_neg progress]
+      simp only [extendWatermark, progress, ↓reduceIte]
       exact ⟨reversed, by intro old same; cases same; exact Or.inl rfl⟩
 
 /-- Checks an unordered batch; rejected proposals publish neither values nor watermark. -/

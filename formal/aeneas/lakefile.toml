@@ -1,0 +1,39 @@
+name = "delta_aeneas_refinement"
+version = "0.1.0"
+defaultTargets = ["RefinementAudit"]
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+
+[[require]]
+name = "delta_protocol"
+path = "build/protocol"
+
+[[require]]
+name = "aeneas"
+path = "toolchain/aeneas/backends/lean"
+
+[[lean_lib]]
+name = "Generated"
+
+[[lean_lib]]
+name = "KernelInterface"
+
+[[lean_lib]]
+name = "KernelContracts"
+
+[[lean_lib]]
+name = "CrcRefinement"
+
+[[lean_lib]]
+name = "AbstractionChecks"
+
+[[lean_lib]]
+name = "RefinementAudit"
+
+[[lean_lib]]
+name = "Accounting"
+
+[[lean_lib]]
+name = "LogSegmentContracts"

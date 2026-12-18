@@ -29,14 +29,20 @@ independently of any client's in-memory representation.
 
 The [review guide](REVIEW.md#what-lean-contributes) distinguishes the contribution of proofs from
 ordinary differential bug detection. It also gives a dependency order and separates CI scope from
-opt-in campaigns and preserved counterexamples. The package has four boundaries:
+opt-in campaigns and preserved counterexamples. The package has the following boundaries:
 
 | Location | Responsibility |
 | --- | --- |
 | `DeltaProtocol/` | Protocol definitions and reusable proofs; start with the [proof reading order](#proofs-and-examples). |
 | `Conformance/` | Executable JSON translation and independently supplied artifact validation. |
+| [`aeneas/`](aeneas/README.md) | Experimental proofs about selected extracted Rust components, with explicit library models and caller obligations. |
 | `harness.py`, `test_*.py`, Rust observer | Differential observations, client schedules, and fault tests. |
 | `*_cases.py`, `state_space.py`, `compaction_space.py`, `diagnostics/`, `experiments/` | Bounded research campaigns and preserved findings; unsupported paths require an explicit opt-in experiment. |
+
+The Aeneas experiment uses its own pinned toolchain and leaves the protocol definitions independent
+of Rust. It includes component contracts, extraction checks, and refactor/mutation demonstrations.
+The production caller, decoding, and scheduling gaps documented there prevent a full snapshot
+refinement claim. Its commands run separately from the formal conformance CI matrix below.
 
 ## Build and use
 

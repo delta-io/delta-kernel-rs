@@ -1,0 +1,49 @@
+{
+  "aeneas": {
+    "repository": "https://github.com/AeneasVerif/aeneas",
+    "commit": "5a392f4b80a4d0d05abc240eb2a7fa70622a9a35",
+    "release": "nightly-2026.11.09-5a392f4"
+  },
+  "charon": {
+    "repository": "https://github.com/AeneasVerif/charon",
+    "commit": "454586e9b770231e66d2062993e632dfc06463e2",
+    "rust_toolchain": "nightly-2026-09-17",
+    "build_features": [
+      "rustc"
+    ],
+    "default_features": false
+  },
+  "lean": "leanprover/lean4:v4.35.0",
+  "targets": [
+    "delta_kernel::crc::file_stats::FileStatsDelta::net_files",
+    "delta_kernel::crc::file_stats::FileStatsDelta::net_bytes",
+    "delta_kernel::crc::file_stats::FileStatsDelta::record_add",
+    "delta_kernel::crc::file_stats::FileStatsDelta::record_remove",
+    "delta_kernel::log_segment::commit_versions::first_gap"
+  ],
+  "archives_sha256": {
+    "aeneas-5a392f4-source.tar.gz": "e96ef31bc558da6ad1b8447e98eee046c0d3844f2b16e12647be9e90798f583f",
+    "charon-454586e9-source.tar.gz": "412d57ac0379110e9f7a2d1386a22268549e19b28ac3a71d1a31e7907d9bfb12",
+    "aeneas-macos-aarch64.tar.gz": "b1d5ffeb85646b3a1944977068354a9f0ef257307dc3d391d874f19528b118f9",
+    "lean-build-aeneas-arm64-apple-darwin24.6.0.tar.gz": "3c5e726929e89773c9aacd1c1e150b9a8d821eadefb526cd3214437dd358f922",
+    "lean-4.35.0-darwin_aarch64.tar.zst": "c0c6f34f35ba1dcc5c4a5fd106fefab9eb5e8469712624dd2c868d51b63177c2"
+  },
+  "kernel_commit": "04873a2360471d27d1fb09238627f65fc444e80a",
+  "source_sha256": {
+    "Cargo.toml": "3180abc10c7ee86848b7ab370eb0447a44016f348c2ec096cf8f3c451b7e35bc",
+    "Cargo.lock": "24518faaee834b8e20a8b7f54efecbc7e770eff301ff28346fbb108cfeff9761",
+    "kernel/Cargo.toml": "be032f031e25706861e1237093d146ecc13c19fd939c593abaa3c64a2566ceb7",
+    "kernel/src/crc/file_stats.rs": "a821626df2e9a94cd6f1431aa53c9bddafa64a292c348dd2ac7db0ee5a35bba5",
+    "kernel/src/crc/file_size_histogram.rs": "b784b783a92139ee5e0e1f13cc4eecb0535a34e6f630f076dd526c06c4c42efa",
+    "formal/protocol/PROTOCOL.md": "5027f2051eae8e88bc0feb7b39078a129a0dc11cfce0132faeea6bd846a844f9",
+    "formal/DeltaProtocol/Model.lean": "c8dec761bf6fc8106090a83c8b83e5a2bac4d4adf332c9c7076e07bb646814f7",
+    "formal/DeltaProtocol/Proofs.lean": "95bf9a8a8d9d1f5980572fe5f6d32a9f5ef1447e40f84a86d526ac5da3401cce",
+    "formal/DeltaProtocol/Reconstruction.lean": "47c2d7bdf5459376aed98675a0b71375271cd397ddd6538c9e4b83cbd7ac185e",
+    "kernel/src/log_segment/crc_replay.rs": "4412d1bdf2bb8273c53e5bb85c80dc092b16c267c79faf105c08514b2d9d932e",
+    "kernel/src/log_segment/mod.rs": "1c6f150220b46a474b785fdce7b70365e5c8395de171f25d59cd094a55df3ca5",
+    "kernel/src/log_segment/commit_versions.rs": "10844e450b7b5f868ac4972c7d2cece0966f4fb2dbad8f618c70d1ce43f28419",
+    "formal/DeltaProtocol/Legality.lean": "f9cf5c60ae8cbd0ea07d0ae6cd229b95b962092e8e059541ac9f5906523ad675",
+    "formal/DeltaProtocol/Artifacts.lean": "0e1cffe13ec1a8f9818bb5fe13123b45535c321c7f0cd872c3687f24994c0dc1",
+    "formal/DeltaProtocol/ReplayPlans.lean": "459c5bddc8b76f8c7b475f3be49e2a2b03ca1de294014126626df525496ab026"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "targets": [
+    "delta_kernel::crc::delta::merge_domain_metadata",
+    "delta_kernel::actions::DomainMetadata::is_removed"
+  ],
+  "source_sha256": {
+    "kernel/src/crc/delta.rs": "c0ee41571a9d949bfe9eb78747da055872a39bc8c12635dd2d5bc2005ca7c975",
+    "kernel/src/actions/mod.rs": "e48f420774230d01c0595c0139a4e73f64dda831887a71692ec4bb307fd49235"
+  },
+  "external_interfaces_sha256": {
+    "FunsExternal_Template.lean": "685d0075f0d091ca399c441b4b8f624bcbc4d575c0f80234ab4ab2fef04356ba",
+    "TypesExternal_Template.lean": "75cfd9d9667117cad85d83a14926840a2945f308c9ef6a0a01578c713d5acdbe"
+  }
+}

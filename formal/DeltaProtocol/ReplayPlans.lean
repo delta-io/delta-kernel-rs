@@ -44,6 +44,39 @@ theorem PlanCovers.bounds {cursor target : Nat} {plan : List ReplaySegment}
   | nil => simp
   | cons starts progress within tail bounds => simp only [List.length_cons]; omega
 
+/-- Extending a replay interval at its exact endpoint preserves gap-free, nonoverlapping coverage. -/
+theorem PlanCovers.append {start boundary target : Nat} {earlier later : List ReplaySegment}
+    (first : PlanCovers start boundary earlier) (second : PlanCovers boundary target later) :
+    PlanCovers start target (earlier ++ later) := by
+  induction first with
+  | nil => exact second
+  | cons starts progress within tail extended =>
+    exact .cons starts progress (Nat.le_trans within second.bounds.1) (extended second)
+
+/-- Consecutive authoritative commits cover exactly their version interval.
+This uses only version labels; validity and reconciliation of their actions are separate obligations. -/
+theorem PlanCovers.of_commit_versions (history : List Commit) (start : Nat)
+    (numbered : ∀ i (within : i < history.length), (history[i]).version = start + i) :
+    PlanCovers start (start + history.length) (history.map ReplaySegment.commit) := by
+  induction history generalizing start with
+  | nil => exact .nil start
+  | cons entry rest coveredTail =>
+    have firstVersion : entry.version = start := by
+      have first := numbered 0 (by simp)
+      change entry.version = start + 0 at first
+      exact first
+    have tailVersions : ∀ i (within : i < rest.length), (rest[i]).version = (start + 1) + i := by
+      intro i within
+      have next := numbered (i + 1) (by simpa using Nat.succ_lt_succ within)
+      simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using next
+    have covered := coveredTail (start + 1) tailVersions
+    apply PlanCovers.cons
+    · exact firstVersion
+    · simp [ReplaySegment.next, firstVersion]
+    · simp [ReplaySegment.next, firstVersion]
+    · simpa [ReplaySegment.next, firstVersion, Nat.add_assoc, Nat.add_comm,
+        Nat.add_left_comm] using covered
+
 /-- Finite enumeration of every whole-segment choice, bounded by the number of segments. -/
 def replayPlans (available : List ReplaySegment) : Nat → Nat → Nat → List (List ReplaySegment)
   | 0, cursor, target => if cursor == target then [[]] else []
@@ -72,11 +105,11 @@ theorem replayPlans_sound (available : List ReplaySegment) (fuel cursor target :
       have empty : plan = [] := by simpa [replayPlans, finished] using enumerated
       subst plan
       exact ⟨same ▸ .nil cursor, by simp⟩
-    · simp only [replayPlans, finished, Bool.false_eq_true, if_false] at enumerated
+    · simp only [replayPlans, finished, Bool.false_eq_true, ↓reduceIte] at enumerated
       obtain ⟨segment, present, continuation⟩ := List.mem_flatMap.mp enumerated
       by_cases eligible : (segment.first == cursor && cursor < segment.next &&
           segment.next ≤ target) = true
-      · simp only [eligible, if_true] at continuation
+      · simp only [eligible, ↓reduceIte] at continuation
         obtain ⟨rest, listed, rfl⟩ := List.mem_map.mp continuation
         have facts := eligible
         simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at facts
@@ -105,12 +138,12 @@ theorem replayPlans_complete (available : List ReplaySegment) (fuel : Nat)
     | nil => simp [replayPlans]
     | @cons cursor target segment rest starts progress within tail =>
       have unfinished : cursor ≠ target := by omega
-      simp only [replayPlans, beq_iff_eq, unfinished, if_false]
+      simp only [replayPlans, beq_iff_eq, unfinished, ↓reduceIte]
       apply List.mem_flatMap.mpr
       refine ⟨segment, members segment (by simp), ?_⟩
       have eligible : (segment.first == cursor && cursor < segment.next &&
           segment.next ≤ target) = true := by simp [starts, progress, within]
-      rw [if_pos eligible]
+      simp only [eligible, ↓reduceIte]
       apply List.mem_map.mpr
       refine ⟨rest, ?_, rfl⟩
       apply completeTail tail

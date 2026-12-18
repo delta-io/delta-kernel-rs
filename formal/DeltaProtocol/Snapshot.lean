@@ -42,6 +42,53 @@ def SnapshotOutput.Correct (output : SnapshotOutput) (history : List Commit)
   output.numFiles = (snapshotFileSizes fileSize output.records).length ∧
   output.tableSizeBytes = (snapshotFileSizes fileSize output.records).sum
 
+/-- Reconciliation followed by observation filtering satisfies the snapshot contract for every
+source history. Correct output is proved, not supplied as a premise. -/
+theorem SnapshotResult.of_compactActions (source : List Action)
+    (projection : ActionProjection) (keep : Action → Bool) :
+    SnapshotResult source projection keep
+      ((compactActions (source.map projection.project)).filter keep) := by
+  refine ⟨compactActions_filter_unique _ keep, fun key => ?_⟩
+  rw [compactActions_filter_latest, projection.latest]
+
+/-- Updating a correct prefix view with an ordered tail preserves snapshot correctness.
+The tail is reconciled before filtering, so hidden tombstones still suppress older values. -/
+theorem SnapshotResult.append {earlier records : List Action}
+    {projection : ActionProjection} {keep : Action → Bool}
+    (earlierCorrect : SnapshotResult earlier projection keep records) (tail : List Action) :
+    SnapshotResult (earlier ++ tail) projection keep
+      ((compactActions (records ++ tail.map projection.project)).filter keep) := by
+  refine ⟨compactActions_filter_unique _ keep, fun key => ?_⟩
+  rw [compactActions_filter_latest, latestAction_append, earlierCorrect.2, projection.latest,
+    latestAction_append]
+  cases latestAction key tail <;> simp
+
+/-- Any finite sequence of ordered incremental batches preserves snapshot correctness.
+Induction composes the single-tail proof; empty batches and repeated keys need no special rules. -/
+theorem SnapshotResult.incremental {earlier records : List Action}
+    {projection : ActionProjection} {keep : Action → Bool}
+    (earlierCorrect : SnapshotResult earlier projection keep records)
+    (batches : List (List Action)) :
+    SnapshotResult (earlier ++ batches.flatten) projection keep
+      (batches.foldl (fun current batch =>
+        (compactActions (current ++ batch.map projection.project)).filter keep) records) := by
+  induction batches generalizing earlier records with
+  | nil => simpa using earlierCorrect
+  | cons batch rest remaining =>
+    have restCorrect := remaining (earlierCorrect.append batch)
+    simpa only [List.foldl_cons, List.flatten_cons, List.append_assoc] using restCorrect
+
+/-- Every history has a snapshot view satisfying the record, version, and live-total contract.
+This is existence of a view, not a claim that the history is a legal Delta transaction history. -/
+theorem SnapshotOutput.exists_correct (history : List Commit) (projection : ActionProjection)
+    (keep : Action → Bool) (fileSize : FileKey → String → Nat) :
+    ∃ output : SnapshotOutput, output.Correct history projection keep fileSize := by
+  let records := (compactActions ((history.flatMap Commit.actions).map projection.project)).filter
+    keep
+  exact ⟨⟨history.getLast?.map Commit.version, records,
+    (snapshotFileSizes fileSize records).length, (snapshotFileSizes fileSize records).sum⟩,
+    rfl, SnapshotResult.of_compactActions _ projection keep, rfl, rfl⟩
+
 /-- Correct snapshot records contain an action exactly when it is the retained latest value.
 This derives both completeness and absence of fabricated records from pointwise correctness. -/
 theorem SnapshotResult.member_iff {source records : List Action}

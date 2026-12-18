@@ -108,7 +108,7 @@ theorem TableState.existing_checks_of_metadata_eq {Row : Type} {meaning : Protoc
     (initial : before.ChecksHold meaning) :
     ∀ file payload, before.activeFile file = some payload →
       RowsSatisfy (after.requirements meaning).checks (meaning.rows file payload) := by
-  simpa [TableState.requirements, sameMetadata] using initial
+  simpa [TableState.ChecksHold, TableState.requirements, sameMetadata] using initial
 
 /-- One structural commit satisfying the connected, explicitly modeled writer requirements.
 

@@ -95,7 +95,7 @@ theorem CompactedRange.preserves_reconcile {range : CompactedRange} {history : L
   have latest := representsProjection_sound represented key
   -- A compacted range retains every action kind, including suppressing tombstones.
   cases originalLatest : latestAction key (history.flatMap Commit.actions) <;>
-    simpa [originalLatest] using latest
+    simpa [originalLatest, Option.filter] using latest
 
 /-- CRC fields describe separate projections; optional absence never means an empty collection. -/
 inductive ChecksumField where

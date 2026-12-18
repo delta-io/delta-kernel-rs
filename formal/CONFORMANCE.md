@@ -4,6 +4,11 @@ The current implementation provides partial conformance evidence. It does not co
 table state or snapshot-loading state, and it does not prove the Rust implementation refines the
 Lean specification. Passing the harness is not a complete conformance certification.
 
+The separate [Aeneas experiment](aeneas/README.md) proves contracts about selected extracted Rust
+components. Those results depend on explicit library models and caller preconditions. Decoding,
+complete input delivery, replay scheduling, and caller composition remain unproved; a passing
+component proof does not certify a full snapshot operation or close the gaps below.
+
 The normative reference is the pinned [Delta protocol](protocol/PROTOCOL.md). A client's supported
 capabilities must be supplied explicitly when testing compatibility; its implementation must not
 define the specification. Public catalog errors and protocol rejection requirements are distinct.
