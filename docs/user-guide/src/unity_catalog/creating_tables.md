@@ -79,7 +79,7 @@ table ID.
 ```rust,ignore
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::CommitResult;
-use delta_kernel::KernelError;
+use delta_kernel::{Error, KernelError};
 use delta_kernel_unity_catalog::UCCommitter;
 use unity_catalog_delta_client_api::{Operation, TableIdentifier};
 
@@ -103,12 +103,18 @@ let create_txn = create_table(
 
 let commit_result = match create_txn.commit(&engine, &committer) {
     Ok(result) => result,
-    Err(e) => {
-        // A version 0 conflict is an error, not `CommitResult::Conflicted`, because UC does not
-        // list the winners of version 0. Another writer created the table first. Delete the UC
-        // reservation and fail, or fall through to read the existing table.
-        return Err(e.into());
+    Err(Error::Kernel(error))
+        if matches!(
+            error.without_backtrace(),
+            KernelError::ConflictWinnersUnavailable { .. }
+        ) =>
+    {
+        // `UCCommitter` lists no winners for version 0, so a create-table conflict reaches
+        // this arm instead of `CommitResult::Conflicted`. Delete the UC reservation and fail,
+        // or fall through to read the existing table.
+        return Err("table already exists".into());
     }
+    Err(error) => return Err(error.into()),
 };
 
 let post_commit_snapshot = match commit_result {

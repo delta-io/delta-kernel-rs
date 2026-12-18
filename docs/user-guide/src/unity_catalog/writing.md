@@ -154,11 +154,12 @@ commits itself.
 
 `UCCommitter` lists the winning commits from the published log and the catalog's ratified staged
 commits. When a commit conflicts, `commit` returns `CommitResult::Conflicted` with a
-`ConflictView`. A conflict at version 0 (a table creation race) is an error instead, because
-`UCCommitter` does not list the winners of version 0. Check the table for the winning commits before
-you write again. If the UC client replays a commit request, the first winner can be your own commit.
-For the mitigation, see the
-[`ConflictView` rustdoc](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.ConflictView.html).
+`ConflictView`. If the listing fails, `commit` returns `KernelError::ConflictWinnersUnavailable`.
+The [Creating UC Tables](./creating_tables.md) page shows how to match this error. A conflict at
+version 0 (a table creation race) returns this error too, because `UCCommitter` does not list the
+winners of version 0. Check the table for the winning commits before you write again. If the UC
+client replays a commit request, the first winner can be your own commit. For the mitigation, see
+the [`ConflictView` rustdoc](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.ConflictView.html).
 
 Under the hood, `UCCommitter::commit` does two things for versions >= 1:
 

@@ -38,8 +38,8 @@ use crate::utils::{PhantomType, require};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::version_as_i64;
 use crate::{
-    DataType, Engine, EngineData, FileMeta, KernelResult, KernelResultIterator, Result, Version,
-    WinningCommits,
+    DataType, Engine, EngineData, Error, FileMeta, KernelResult, KernelResultIterator, Result,
+    Version, WinningCommits,
 };
 
 #[cfg(feature = "internal-api")]
@@ -1446,7 +1446,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     }
 
     /// Builds the result of a commit that the committer reported as conflicting at `version`.
-    /// The winning commits are listed first.
+    /// The winning commits are listed first. If the listing fails, Kernel returns the error and
+    /// no view.
     fn conflict_result(
         self,
         engine: &dyn Engine,
@@ -1468,8 +1469,9 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         Ok(CommitResult::Conflicted(ConflictView::new(winners)))
     }
 
-    /// Lists the winning commits of a conflict at `version`. The winners must belong to this
-    /// table and start at `version`.
+    /// Lists the winning commits of a conflict at `version`. Any error from the listing, and
+    /// winners that belong to another table or do not start at `version`, are returned as
+    /// [`KernelError::ConflictWinnersUnavailable`]. Kernel gives no view.
     fn list_conflict_winners(
         &self,
         engine: &dyn Engine,
@@ -1477,26 +1479,31 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         version: Version,
     ) -> Result<WinningCommits> {
         let table_root = self.effective_table_config.table_root();
-        let winners = committer.get_winning_commits(engine, table_root, version)?;
+        let unavailable =
+            |source: Error| KernelError::conflict_winners_unavailable(version, source);
+        let invalid_winners = |message: String| -> Error {
+            unavailable(KernelError::invalid_log_segment(message).into()).into()
+        };
+        let winners = committer
+            .get_winning_commits(engine, table_root, version)
+            .map_err(unavailable)?;
         // The committer builds the winners, so Kernel checks them against the table and version
         // that it asked for.
-        let expected_root = LogRoot::new(table_root.clone())?;
+        let expected_root = LogRoot::new(table_root.clone()).map_err(|e| unavailable(e.into()))?;
         require!(
             winners.table_root() == expected_root.table_root(),
-            KernelError::invalid_log_segment(format!(
+            invalid_winners(format!(
                 "Winning commits belong to table {}, expected {}",
                 winners.table_root(),
                 expected_root.table_root(),
             ))
-            .into()
         );
         require!(
             winners.start_version() == version,
-            KernelError::invalid_log_segment(format!(
+            invalid_winners(format!(
                 "Winning commits start at version {}, expected {version}",
                 winners.start_version(),
             ))
-            .into()
         );
         Ok(winners)
     }
@@ -1671,8 +1678,8 @@ pub struct PostCommitStats {
 /// - [`CommitResult::Conflicted`]: another writer committed at the version this transaction tried
 ///   to commit. The [`ConflictView`] gives the winning commits, starting at that version. Kernel
 ///   lists the winners through [`Committer::get_winning_commits`]. If the listing fails, `commit`
-///   returns that error and gives no view. A resent request can make the transaction's own commit
-///   the first winner, see [`ConflictView`].
+///   returns [`KernelError::ConflictWinnersUnavailable`] and gives no view. A resent request can
+///   make the transaction's own commit the first winner, see [`ConflictView`].
 /// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit. This
 ///   transaction can be retried without rebasing.
 #[derive(Debug)]
@@ -4091,7 +4098,7 @@ mod tests {
                 &result,
                 Err(Error::Kernel(error)) if matches!(
                     error.without_backtrace(),
-                    KernelError::Unsupported(_)
+                    KernelError::ConflictWinnersUnavailable { .. }
                 )
             ),
             "Expected a listing error from the capturing committer, got: {result:?}"

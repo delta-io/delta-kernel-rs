@@ -21,7 +21,9 @@ A catalog-managed write has four phases:
 
 3. HANDLE RESULT
    Committed: get post-commit snapshot, proceed to publish.
-   Conflict: rebase and retry.
+   Conflict: rebase and retry. If the committer cannot list the winning commits, `commit` returns
+   `KernelError::ConflictWinnersUnavailable` instead. See
+   [Implementing a catalog committer](committer.md).
    Retryable: transient I/O error, retry.
 
 4. PUBLISH
@@ -80,8 +82,9 @@ let commit_result = txn.commit(&engine, &committer)?;
 
 The `?` on `txn.commit(&engine, &committer)?` only propagates non-recoverable errors. Successful
 commits, conflicts, and retryable I/O errors arrive as the three variants of
-`CommitResult` in the match below. Everything else (auth errors, catalog protocol
-errors, etc.) bubbles out directly.
+`CommitResult` in the match below. A conflict also leaves through `?` as
+`KernelError::ConflictWinnersUnavailable` when Kernel cannot list the winners. Everything else
+(auth errors, catalog protocol errors, etc.) bubbles out directly.
 
 When `txn.commit()` runs, Kernel:
 

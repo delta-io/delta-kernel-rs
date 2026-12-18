@@ -396,6 +396,22 @@ pub enum KernelError {
         end_version: Version,
     },
 
+    /// The commit at `version` conflicted, but Kernel could not list or validate the winning
+    /// commits. This error is not retryable and gives no winners.
+    ///
+    /// Kernel checks the table and the start version of the winners.
+    ///
+    /// If `with_transaction_id` was set, check whether the first attempt landed before you rebase
+    /// or fail. See [`ConflictView`](crate::transaction::ConflictView).
+    #[error("Could not list or validate the winning commits at version {version}: {source}")]
+    ConflictWinnersUnavailable {
+        /// The version that the attempted commit targets.
+        version: Version,
+        /// The error from `get_winning_commits`, as the committer returned it, or the failed
+        /// check of the listed winners. It can be any `Error`.
+        source: Box<Error>,
+    },
+
     /// The requested start version is unavailable from the queried log segment, though later
     /// versions remain.
     #[error(
@@ -680,6 +696,14 @@ impl KernelError {
 
     pub(crate) fn invalid_log_segment(msg: impl ToString) -> Self {
         Self::InvalidLogSegment(msg.to_string())
+    }
+
+    /// Wraps the error from listing or validating the winners of a conflict at `version`.
+    pub(crate) fn conflict_winners_unavailable(version: Version, source: Error) -> Self {
+        Self::ConflictWinnersUnavailable {
+            version,
+            source: Box::new(source),
+        }
     }
 
     pub fn internal_error(msg: impl ToString) -> Self {
