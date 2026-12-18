@@ -319,6 +319,32 @@ async fn with_schema_adds_drops_and_renames_in_one_commit(
 }
 
 #[tokio::test]
+async fn with_schema_re_adds_a_dropped_column_under_its_name_with_a_new_physical_name() -> Result<()>
+{
+    // GIVEN: a table with data in `name`
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let v0 = cm_table(&table_path, engine.as_ref(), "name", &[])?;
+    let v1 = write_ids(&v0, &engine, vec![1, 2]).await?;
+
+    // WHEN: one commit drops `name` and adds a column `name` with a new ID and physical name
+    let without_name = map_fields(&v1.schema(), |field| {
+        (field.name() != "name").then(|| field.clone())
+    });
+    let re_added = new_field("name", DataType::STRING, true, max_column_id(&v1) + 1);
+    let target = with_field_appended(&without_name, re_added);
+    alter_to(&v1, target.clone(), engine.as_ref())?;
+
+    // THEN: the new column is in the schema, and the old rows read null in it
+    let fresh = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(fresh.schema().as_ref(), &target);
+    assert_eq!(
+        read_rows(&table_path, &engine, &["id", "name"])?,
+        parse_rows(&[r#"{"id": 1, "name": null}"#, r#"{"id": 2, "name": null}"#])
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn with_schema_during_write_exposes_new_schema_to_write_state() -> Result<()> {
     // GIVEN: a table and a target schema with a new column
     let (_temp_dir, table_path, engine) = test_table_setup()?;
@@ -751,9 +777,38 @@ fn wrap_existing_column_in_new_struct(schema: &StructType, max_id: i64) -> Struc
     with_field_appended(&without_id, wrapper)
 }
 
+/// Replaces `s` with a field of a new ID and physical name that keeps its original children.
+fn replace_parent_keeping_its_child(schema: &StructType, max_id: i64) -> StructType {
+    map_field(schema, "s", |field| {
+        new_field("s", field.data_type().clone(), true, max_id + 1)
+    })
+}
+
 fn add_current_default(schema: &StructType, _max_id: i64) -> StructType {
     map_field(schema, "id", |field| {
         field.clone().add_metadata([("CURRENT_DEFAULT", "1")])
+    })
+}
+
+fn rename_and_add_current_default(schema: &StructType, _max_id: i64) -> StructType {
+    map_field(schema, "id", |field| {
+        field
+            .with_name("renamed")
+            .add_metadata([("CURRENT_DEFAULT", "1")])
+    })
+}
+
+fn comment_nested_field(schema: &StructType, _max_id: i64) -> StructType {
+    map_field(schema, "s", |field| {
+        let DataType::Struct(inner) = field.data_type() else {
+            panic!("s is a struct")
+        };
+        let commented = inner
+            .field("a")
+            .unwrap()
+            .clone()
+            .add_metadata([("comment", "c")]);
+        with_data_type(field, StructType::try_new([commented]).unwrap())
     })
 }
 
@@ -771,6 +826,32 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
             ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
             "other",
         )])
+    })
+}
+
+/// Drops `name` and adds it back at the end with a new ID and the same physical name.
+fn re_add_on_the_same_physical_path(schema: &StructType, max_id: i64) -> StructType {
+    let re_added = schema.field("name").unwrap().clone().add_metadata([(
+        ColumnMetadataKey::ColumnMappingId.as_ref(),
+        MetadataValue::Number(max_id + 1),
+    )]);
+    let without_name = map_fields(schema, |field| {
+        (field.name() != "name").then(|| field.clone())
+    });
+    with_field_appended(&without_name, re_added)
+}
+
+/// Drops `s.a` and adds it back in `s` with a new ID and the same physical name.
+fn re_add_nested_on_the_same_physical_path(schema: &StructType, max_id: i64) -> StructType {
+    map_field(schema, "s", |field| {
+        let DataType::Struct(inner) = field.data_type() else {
+            panic!("s is a struct")
+        };
+        let re_added = inner.field("a").unwrap().clone().add_metadata([(
+            ColumnMetadataKey::ColumnMappingId.as_ref(),
+            MetadataValue::Number(max_id + 1),
+        )]);
+        with_data_type(field, StructType::try_new([re_added]).unwrap())
     })
 }
 
@@ -792,9 +873,20 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 #[case::change_string_to_int(change_string_to_int, "type changes are not supported")]
 #[case::move_nested_field_to_root(move_nested_field_to_root, "different parent")]
 #[case::wrap_existing_column_in_new_struct(wrap_existing_column_in_new_struct, "different parent")]
+#[case::replace_parent_keeping_its_child(
+    replace_parent_keeping_its_child,
+    "Cannot move column 's.a' to a different parent field"
+)]
 #[case::add_current_default(add_current_default, "Cannot change the metadata")]
 #[case::add_identity_annotation(add_identity_annotation, "Cannot change the metadata")]
-#[case::change_physical_name(change_physical_name, "inconsistent physical names")]
+#[case::rename_and_add_current_default(
+    rename_and_add_current_default,
+    "Cannot change the metadata of column 'renamed' at 'CURRENT_DEFAULT'"
+)]
+#[case::comment_nested_field(
+    comment_nested_field,
+    "Cannot change the metadata of column 's.a' at 'comment'"
+)]
 #[tokio::test]
 async fn with_schema_rejects_invalid_target(
     #[case] make_target: fn(&StructType, i64) -> StructType,
@@ -803,6 +895,34 @@ async fn with_schema_rejects_invalid_target(
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let v0 = cm_table(&table_path, engine.as_ref(), "name", &[])?;
     let target = make_target(&v0.schema(), max_column_id(&v0));
+    assert_result_error_with_message(build_alter(&v0, target, engine.as_ref()), error_contains);
+    Ok(())
+}
+
+#[rstest]
+#[case::change_physical_name(change_physical_name, "inconsistent physical names")]
+#[case::re_add_on_the_same_physical_path(
+    re_add_on_the_same_physical_path,
+    "Cannot change the column mapping ID of column 'name'"
+)]
+#[case::re_add_nested_on_the_same_physical_path(
+    re_add_nested_on_the_same_physical_path,
+    "Cannot change the column mapping ID of column 's.a'"
+)]
+#[tokio::test]
+async fn with_schema_rejects_a_field_that_is_another_column(
+    #[values("name", "id")] cm_mode: &str,
+    #[case] make_target: fn(&StructType, i64) -> StructType,
+    #[case] error_contains: &str,
+) -> Result<()> {
+    // GIVEN: a table with column mapping
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let v0 = cm_table(&table_path, engine.as_ref(), cm_mode, &[])?;
+
+    // WHEN: the target pairs a field with a column of another physical name or ID
+    let target = make_target(&v0.schema(), max_column_id(&v0));
+
+    // THEN: the target is rejected
     assert_result_error_with_message(build_alter(&v0, target, engine.as_ref()), error_contains);
     Ok(())
 }
