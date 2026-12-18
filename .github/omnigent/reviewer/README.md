@@ -412,12 +412,11 @@ prior report alone. If evidence is incomplete, a model fails or the artifact is 
 report says **Reviewer count unavailable** and the publisher removes the count label. Check the
 Actions summary if a write fails. GitHub updates comments and labels in separate requests.
 The publisher reads labels after the comment write, verifies changes and retries a partial
-update once. Rerunning just the
-publisher retries the same assessment after rechecking the PR. If feedback or code changed,
-request a new verdict. The next verdict also reconciles manual label edits.
+update once. Rerunning just the publisher retries the same assessment after rechecking the PR.
+If feedback or code changed, request a new verdict. The next verdict also reconciles manual label edits.
 Classifier failures cannot reverse a verdict.
-Verification ignores only the marked Conversation report from `github-actions[bot]`. Human replies still
-count as feedback.
+Verification excludes the marked classification report from `github-actions[bot]`.
+Human replies and quotes of the report still count as feedback.
 
 **Repository setup.** Create the labels `human-reviewers: 0`, `human-reviewers: 1` and
 `human-reviewers: 2` with the description "Experimental reviewer count from the last verdict.

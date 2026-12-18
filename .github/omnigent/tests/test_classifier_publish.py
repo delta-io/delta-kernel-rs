@@ -742,3 +742,40 @@ class PublicationTest(AssessmentTestCase):
                 self.assertIn(message, body)
                 self.assertNotIn("raw payload", body)
                 self.assertEqual(self.github.labels, {"unrelated"})
+
+    def test_rebase_with_the_same_patch_refreshes_the_report(self):
+        # GIVEN: The branch forked before the target acquired a new caller.
+        self.github.merge_base = "e" * 40
+        old = self.assess()
+        self.publish()
+
+        # WHEN: Rebasing changes the comparison base and the effect on that caller.
+        self.github.merge_base = BASE
+        self.github.pr["head"]["sha"] = "d" * 40
+        os.environ.update(HEAD_SHA="d" * 40, GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
+        with patch("classifier.record._download", return_value=(old, WORKFLOW)):
+            new = self.assess(answer(public_api="breaking"))
+
+        # THEN: The new revision gets a fresh assessment even though the patch text is identical.
+        self.assertEqual((new["reuse"], new["reviewer_count"]), ("none", 2))
+        self.assertIn("breaking public API, changed from 0 to 2", self.publish())
+
+    def test_duplicate_repairs_a_missing_explanation_from_its_own_assessment(self):
+        # GIVEN: Two verdicts overlap and the first report loses its visible content.
+        first = self.assess(answer(risk=4))
+        os.environ.update(GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
+        second = self.assess()
+        with patch.dict(os.environ, GITHUB_RUN_NUMBER="12", GITHUB_RUN_ID="123"):
+            self.path.write_text(json.dumps(first))
+            body = self.publish()
+        lines = body.splitlines()
+        self.github.reports[0]["body"] = lines[0] + "\n" + lines[-1]
+
+        # WHEN: The second publisher sees an intact marker and label but no visible report.
+        self.path.write_text(json.dumps(second))
+        body = self.publish()
+
+        # THEN: The validated second assessment supplies both the explanation and the label.
+        self.assertIn("0 human reviewers required", body)
+        self.assertIn("/actions/runs/456/attempts/1", body)
+        self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 0"})

@@ -173,12 +173,13 @@ def render(record, previous):
             rows.append("| " + " | ".join(cells) + " |")
         rows.append(f"| **Final classification** | **Highest applicable count** | **{count}** |")
         rows.append("")
-    return "\n".join([
+    visible = "\n".join([
         CLASSIFICATION_MARKER, heading, "", explanation, "",
         "<details>", "<summary>Show evaluation</summary>", "", *rows, links, "",
         "Informational only. GitHub merge rules are unchanged.", "", "</details>",
-        _marker(state),
+        "",
     ])
+    return visible + _marker(dict(state, report_digest=fingerprint(visible)))
 
 
 def _marker(state):
@@ -192,7 +193,10 @@ def publish(github, current):
     issue = f"repos/{repo}/issues/{number}"
     item, previous = report(github, revision)
     record = read_assessment(current)
+    # A marker and a matching label can survive an edit that removed the explanation.
+    visible = item["body"].rpartition(RUN_MARKER)[0] if item else ""
     retain = (_overlap(record, previous)
+              and previous.get("report_digest") == fingerprint(visible)
               and _count_labels(github, issue) == {LABELS.get(previous.get("count"))})
     record = _recheck(github, current, record)
     if item is not None:
@@ -202,7 +206,6 @@ def publish(github, current):
             # an intervening run could replace that answer after this duplicate finishes.
             run = revision["run"]
             if previous["run"] != run:
-                visible, _, _ = item["body"].rpartition(RUN_MARKER)
                 body = visible + _marker(dict(previous, run=run))
                 github.write("PATCH", endpoint, {"body": body})
             if _count_labels(github, issue) == {LABELS[previous["count"]]}:
