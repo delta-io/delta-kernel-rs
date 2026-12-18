@@ -213,16 +213,7 @@ pub trait PlanExecutorExt: PlanExecutor {
     /// into a native map. Duplicate-key results are unspecified. Other collections, decimals, and
     /// timestamps are unsupported, including for empty streams.
     fn execute_plan_into<T: TryFromStructRows>(&self, plan: Plan) -> KernelResult<T> {
-        let schema = <T::Row as ToSchema>::schema_ref();
-        for field in schema.fields() {
-            engine_rows::ensure_supported(field)?;
-        }
-        if &plan.schema != schema {
-            return Err(KernelError::invalid_struct_data(format!(
-                "Plan output schema does not match requested schema.\nExpected:\n{schema}\nActual:\n{}",
-                plan.schema
-            )));
-        }
+        validate_result_schema::<T>(&plan)?;
         T::collect_batches(self.execute_plan(plan)?.into_data()?)
     }
 }
@@ -309,6 +300,20 @@ impl PlanResult {
     fn type_mismatch(&self, expected: &'static str) -> KernelError {
         KernelError::plan_result_type_mismatch(expected, self.variant_name())
     }
+}
+
+pub(crate) fn validate_result_schema<T: TryFromStructRows>(plan: &Plan) -> KernelResult<()> {
+    let schema = <T::Row as ToSchema>::schema_ref();
+    for field in schema.fields() {
+        engine_rows::ensure_supported(field)?;
+    }
+    if &plan.schema != schema {
+        return Err(KernelError::invalid_struct_data(format!(
+            "Plan output schema does not match requested schema.\nExpected:\n{schema}\nActual:\n{}",
+            plan.schema
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
