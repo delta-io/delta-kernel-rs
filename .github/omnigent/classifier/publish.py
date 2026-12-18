@@ -1,20 +1,21 @@
-"""Recheck the read-only assessment and reconcile one report and the three count labels."""
+"""Publish one current recommendation, serialized per PR by the verdict workflow.
+
+    stale revision, scope or discussion -> leave the previous report and labels alone
+    missing or invalid assessment      -> explain why and clear the count
+    valid assessment                   -> update the report and reconcile the label
+"""
 
 import json
-import os
-from pathlib import Path
 import re
+import subprocess
 import unicodedata
 from urllib.parse import quote
 
-from finding_publication import GitHub
+from finding_publication import GitHub, PublicationError
 from verdict import CLASSIFICATION_MARKER, fingerprint
 
 from .evidence import Superseded, collect, current_pr
-from .policy import Policy
-from .record import (
-    FAILURES, MAX_RECORD_BYTES, RUN_MARKER, new_record, report, summary, validate_record,
-)
+from .record import FAILURES, RUN_MARKER, new_record, read_assessment, report, summary
 
 LABELS = {count: f"human-reviewers: {count}" for count in range(3)}
 CRITERIA = {
@@ -39,6 +40,23 @@ def _assessment(change, key):
     applies = (change[key] if key == "persisted_data"
                else change["public_api"] == key.removesuffix("_api"))
     return "Yes" if applies else "No"
+
+
+def _inputs(record):
+    # The discussion digest includes the PR head, target and scoped base. A policy or model
+    # change can legitimately produce a new count even when the PR itself did not change.
+    return fingerprint([record["digests"], record["versions"], record["policy"]])
+
+
+def _already_published(record, previous, labels):
+    # Only publication is serialized. Two overlapping verdicts can both miss the cache.
+    # Keep the first complete publication of identical inputs. A partial write still needs
+    # a validated assessment to reconcile the label, even if the comment already exists.
+    if record["status"] != "ok" or previous.get("run") == record["revision"]["run"]:
+        return False
+    return (previous.get("run") != record.get("prior_run")
+            and previous.get("inputs") == _inputs(record)
+            and labels == {LABELS.get(previous.get("count"))})
 
 
 def _explanation(record, previous):
@@ -93,6 +111,7 @@ def render(record, previous):
         explanation = _explanation(record, previous)
         rows = ["| Criterion | Assessment | Reviewers |", "| --- | --- | ---: |"]
         state["source"] = run
+        state["inputs"] = _inputs(record)
         for key, label in CRITERIA.items():
             minimum = record["minimums"][key]
             cells = [label, _assessment(record["change"], key), str(minimum)]
@@ -110,70 +129,79 @@ def render(record, previous):
     ])
 
 
-def _read_record(github, current, pr):
-    revision = current["revision"]
-    try:
-        path = Path(os.environ["ASSESSMENT_PATH"])
-        if os.environ["DOWNLOAD"] != "success" or path.stat().st_size > MAX_RECORD_BYTES:
-            return current
-        record = json.loads(path.read_bytes())
-        if record["status"] == "unavailable":
-            expected = dict(revision, scoped_base=record["revision"]["scoped_base"])
-            if (type(record["schema_version"]) is not int or record["schema_version"] != 1
-                    or record["versions"] != current["versions"]
-                    or fingerprint(record["revision"]) != fingerprint(expected)
-                    or record["reviewer_count"] is not None or record["reason"] not in FAILURES):
-                return current
-            current["reason"] = record["reason"]
-            if "digests" not in record:
-                return current
-        else:
-            validate_record(record, revision, current["versions"], Policy())
-        packet, sources, digests = collect(github, revision, pr)
-        if (record["revision"]["scoped_base"] != packet["pr"]["scoped_base"]
-                or record["digests"]["discussion"] != digests["discussion"]):
-            raise Superseded()
-        if record["status"] != "ok":
-            return current
-        if record["digests"] != digests or record["sources"] != sources:
-            return current
-        return record
-    except (OSError, KeyError, TypeError, ValueError, AttributeError, RecursionError):
-        return current
-
-
 def publish(github, current):
+    """Apply one workflow attempt unless a newer report or live PR edit superseded it."""
     revision = current["revision"]
     repo, number = revision["repository"], revision["pr_number"]
     issue = f"repos/{repo}/issues/{number}"
-
-    def count_labels():
-        return {label["name"] for page in github.pages(f"{issue}/labels?per_page=100")
-                for label in page if label["name"] in LABELS.values()}
-
     comment_id, previous = report(github, revision)
-    pr = current_pr(github, revision)
-    record = _read_record(github, current, pr)
-    labels = count_labels()
-    body = render(record, previous)
-    live = current_pr(github, revision)
-    if (live["title"], live.get("body")) != (pr["title"], pr.get("body")):
+    record = read_assessment(current)
+    labels = _count_labels(github, issue)
+    if _already_published(record, previous, labels):
         raise Superseded()
+    record = _recheck(github, current, record)
+    body = render(record, previous)
+
     # Write the ordering information first. Even if a label request fails, an older workflow
     # must never restore its own count on a later retry.
     if comment_id is None:
         github.write("POST", f"{issue}/comments", {"body": body})
     else:
         github.write("PATCH", f"repos/{repo}/issues/comments/{comment_id}", {"body": body})
-    desired = LABELS.get(record["reviewer_count"])
-    if desired and desired not in labels:
-        github.write("POST", f"{issue}/labels", {"labels": [desired]})
-    for label in labels - {desired}:
-        github.write("DELETE", f"{issue}/labels/{quote(label, safe='')}", {})
-    expected = {desired} if desired else set()
-    if labels != expected and count_labels() != expected:
-        raise RuntimeError("Count label update was not confirmed")
+    _reconcile_labels(github, issue, labels, record["reviewer_count"])
     return record
+
+
+def _recheck(github, current, record):
+    """Discard stale results. A missing patch on the same revision makes the count unavailable."""
+    revision = current["revision"]
+    pr = current_pr(github, revision)
+    if "digests" not in record:
+        return record
+    try:
+        _, sources, digests = collect(github, revision, pr,
+                                      expected_scope=record["revision"]["scoped_base"])
+    except (PublicationError, subprocess.SubprocessError, OSError, KeyError, TypeError, ValueError):
+        record = dict(current, reason="evidence")
+    else:
+        if record["digests"]["discussion"] != digests["discussion"]:
+            raise Superseded()
+        if record["status"] == "ok" and (record["digests"] != digests
+                                         or record["sources"] != sources):
+            record = current
+
+    # Reading a large diff and paginated discussion can take several requests. Check for a
+    # push, edit, draft conversion or close after those requests, immediately before writing.
+    live = current_pr(github, revision)
+    if (live["title"], live.get("body")) != (pr["title"], pr.get("body")):
+        raise Superseded()
+    return record
+
+
+def _count_labels(github, issue):
+    return {label["name"] for page in github.pages(f"{issue}/labels?per_page=100")
+            for label in page if label["name"] in LABELS.values()}
+
+
+def _reconcile_labels(github, issue, labels, count):
+    """Retry a partial update once, preserving all labels outside the classifier."""
+    desired = LABELS.get(count)
+    expected = {desired} if desired else set()
+    if labels == expected:
+        return
+    for _ in range(2):
+        try:
+            if desired and desired not in labels:
+                github.write("POST", f"{issue}/labels", {"labels": [desired]})
+            for label in labels - expected:
+                github.write("DELETE", f"{issue}/labels/{quote(label, safe='')}", {})
+        except PublicationError:
+            # GitHub may have accepted a write even when its response was lost.
+            pass
+        labels = _count_labels(github, issue)
+        if labels == expected:
+            return
+    raise RuntimeError("Count label update was not confirmed")
 
 
 def main():

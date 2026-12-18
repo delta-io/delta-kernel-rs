@@ -11,6 +11,7 @@ from dataclasses import asdict
 from io import BytesIO
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 from zipfile import BadZipFile, ZipFile
@@ -19,9 +20,7 @@ from finding_publication import PublicationError
 from verdict import fingerprint, is_classification_report
 
 from .evidence import Superseded
-from .policy import (
-    POLICY_VERSION, RUBRIC_VERSION, Policy, reviewer_count, reviewer_minimums, validate,
-)
+from .policy import POLICY_VERSION, RUBRIC_VERSION, Policy, recommendation, validate
 
 MAX_RECORD_BYTES = 2_000_000
 RUN_MARKER = "<!-- classification-run "
@@ -68,29 +67,49 @@ def report(github, revision):
     return item["id"], previous
 
 
-def validate_record(record, revision, versions, policy):
-    """Verify the artifact independently of its filename, including every displayed minimum."""
+def read_assessment(current):
+    """Return this attempt's validated result, defaulting to unavailable on artifact failure."""
+    try:
+        path = Path(os.environ["ASSESSMENT_PATH"])
+        if os.environ["DOWNLOAD"] != "success" or path.stat().st_size > MAX_RECORD_BYTES:
+            return current
+        record = json.loads(path.read_bytes())
+        _validate_record(record, current["revision"], current["versions"], Policy())
+        return record
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        return current
+
+
+def _validate_record(record, revision, versions, policy):
+    """Bind both outcomes to the expected attempt. Recompute every displayed value on success."""
     expected = dict(revision, scoped_base=record["revision"]["scoped_base"])
     if (type(record["schema_version"]) is not int or record["schema_version"] != 1
-            or record["status"] != "ok" or fingerprint(record["revision"]) != fingerprint(expected)
-            or not re.fullmatch("[0-9a-f]{40}", expected["scoped_base"])
-            or fingerprint(record["versions"]) != fingerprint(versions)
-            or any(record["completeness"][k] is not True
-                   for k in ("files", "patches", "discussion"))
-            or record["digests"].keys() != {"diff", "discussion", "guidance"}
-            or not all(re.fullmatch("[0-9a-f]{64}", d) for d in record["digests"].values())
-            or record["policy"] != asdict(policy) or Policy(**record["policy"]) != policy):
+            or fingerprint(record["revision"]) != fingerprint(expected)
+            or fingerprint(record["versions"]) != fingerprint(versions)):
         raise ValueError("Mismatched assessment")
+    # A failure before evidence collection has no scoped base or digests to recheck.
+    if record["status"] == "ok" or "digests" in record:
+        if (not re.fullmatch("[0-9a-f]{40}", expected["scoped_base"])
+                or record["digests"].keys() != {"diff", "discussion", "guidance"}
+                or not all(re.fullmatch("[0-9a-f]{64}", d) for d in record["digests"].values())):
+            raise ValueError("Invalid evidence identifiers")
+    if record["status"] == "unavailable":
+        if record["reviewer_count"] is not None or record["reason"] not in FAILURES:
+            raise ValueError("Invalid failure record")
+        return
+    if (record["status"] != "ok" or Policy(**record["policy"]) != policy
+            or record["policy"] != asdict(policy)
+            or any(record["completeness"][k] is not True
+                   for k in ("files", "patches", "discussion"))):
+        raise ValueError("Incomplete assessment")
     change = record["change"].copy()
     if change.pop("security") != record["kaizen"]["security"]["status"]:
         raise ValueError("Inconsistent security assessment")
     checked = validate({"change": change, "evidence": record["evidence"],
                         "kaizen": deepcopy(record["kaizen"])}, record["sources"])
+    decision = {key: record[key] for key in ("minimums", "reviewer_count")}
     if (checked["kaizen"] != record["kaizen"]
-            or fingerprint(record["minimums"]) != fingerprint(
-                reviewer_minimums(record["change"], policy))
-            or type(record["reviewer_count"]) is not int
-            or record["reviewer_count"] != reviewer_count(record["change"], policy)):
+            or fingerprint(decision) != fingerprint(recommendation(record["change"], policy))):
         raise ValueError("Inconsistent classification")
 
 
@@ -122,7 +141,7 @@ def _download(github, repo, number, run):
 
 
 def cached_assessment(github, current, previous):
-    """Revalidate the last report under its original policy before reusing any judgment."""
+    """Select the judgments a verdict can reuse after checking the original policy and inputs."""
     run = previous.get("source")
     if not run:
         return None
@@ -132,11 +151,14 @@ def cached_assessment(github, current, previous):
         expected = dict(revision, run=run, workflow_sha=sha, head=old["revision"]["head"])
         versions = dict(current["versions"], policy=old["versions"]["policy"])
         digests = dict(current["digests"], discussion=old["digests"]["discussion"])
-        validate_record(old, expected, versions, Policy(**old["policy"]))
-        if (old["revision"]["scoped_base"] != revision["scoped_base"]
+        _validate_record(old, expected, versions, Policy(**old["policy"]))
+        if (old["status"] != "ok" or old["revision"]["scoped_base"] != revision["scoped_base"]
                 or old["digests"] != digests
                 or old["sources"]["files"].keys() != current["sources"]["files"].keys()):
             return None
+        exact = old["digests"] == current["digests"] and old["sources"] == current["sources"]
+        current["reuse"] = "full" if exact else "change"
+        current["reused_from"] = old["revision"]["run"]
         return old
     except (PublicationError, subprocess.SubprocessError, BadZipFile, OSError, ValueError,
             KeyError, TypeError, AttributeError, RuntimeError):

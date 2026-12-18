@@ -1,6 +1,10 @@
-"""Replay fixed model answers and GitHub pages through both verdict follow-up jobs.
+"""Replay developer actions across verdicts and check the visible report and labels.
 
-The fixtures substitute for the network and the CLI. The jobs exchange the actual JSON record.
+    GitHub fixture + fixed model reply -> assess -> assessment.json -> publish
+           ^                                                            |
+           +------------------------ next verdict ----------------------+
+
+The fixture replaces the network and model CLI. The jobs read the same file as in Actions.
 """
 
 import json
@@ -90,6 +94,7 @@ class GitHubFixture:
                    "user": {"login": "author"}, "title": "Clarify error text", "body": "",
                    "state": "open", "draft": False, "changed_files": 1}
         self.files = [{"filename": PATH, "status": "modified", "additions": 1, "deletions": 1}]
+        self.merge_base = BASE
         self.diff = f"diff --git a/{PATH} b/{PATH}\n--- a/{PATH}\n+++ b/{PATH}\n{PATCH}"
         self.comments = []
         self.inline = []
@@ -117,7 +122,7 @@ class GitHubFixture:
         if endpoint.endswith("/pulls/7"):
             return self.pr
         if "/compare/" in endpoint:
-            return {"files": self.files, "merge_base_commit": {"sha": BASE}}
+            return {"files": self.files, "merge_base_commit": {"sha": self.merge_base}}
         if "/attempts/" in endpoint:
             raise PublicationError("Expired history")
         if "actions/runs?" in endpoint:
@@ -426,6 +431,45 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(self.model.call_count, 1)
         self.assertIn("Skipped", self.summary.read_text())
 
+    def test_overlapping_verdicts_keep_the_first_complete_publication(self):
+        # GIVEN: Both requests see an empty history. The model disagrees with itself.
+        first = self.assess(answer(complexity=4))
+        later = {"GITHUB_RUN_NUMBER": "13", "GITHUB_RUN_ID": "456"}
+        with patch.dict(os.environ, later):
+            self.github.comments.append(comment(1, "/verdict"))
+            second = self.assess()
+
+        # WHEN: The first result reaches GitHub while the other verdict is still running.
+        self.path.write_text(json.dumps(first))
+        body = self.publish()
+        self.github.writes.clear()
+        self.path.write_text(json.dumps(second))
+        os.environ.update(later)
+        publisher.main()
+
+        # THEN: Keep the published assessment even though the duplicate has a higher run number.
+        self.assertFalse(self.github.writes)
+        self.assertEqual(self.github.reports[0]["body"], body)
+        self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 2"})
+
+        # If the first publisher posted only the comment, the second must finish with its
+        # own validated result. The count stored in the comment cannot authorize a label.
+        self.github.labels.remove("human-reviewers: 2")
+        self.assertIn("0 human reviewers required", self.publish())
+        self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 0"})
+
+    def test_intervening_report_on_a_different_head_does_not_block_a_new_result(self):
+        first = self.assess()
+        later = {"GITHUB_RUN_NUMBER": "13", "GITHUB_RUN_ID": "456", "HEAD_SHA": "d" * 40}
+        with patch.dict(os.environ, later), patch.dict(self.github.pr["head"], sha="d" * 40):
+            second = self.assess(answer(public_api="additive"))
+        self.path.write_text(json.dumps(first))
+        self.publish()
+        os.environ.update(later)
+        self.github.pr["head"]["sha"] = later["HEAD_SHA"]
+        self.path.write_text(json.dumps(second))
+        self.assertIn("changed from 0 to 1", self.publish())
+
     def test_publisher_only_retry_uses_the_attempt_that_assessed_the_change(self):
         self.assess(answer(public_api="additive"))
         first = self.publish()
@@ -444,6 +488,88 @@ class HandoffTest(unittest.TestCase):
         self.github.comments.append(comment(55, "Please reconsider."))
         publisher.main()
         self.assertFalse(self.github.writes)
+
+    def test_pushes_between_verdicts_and_late_publication_keep_the_last_assessed_head(self):
+        # GIVEN: A verdict at A recommended one reviewer. B finishes assessing before another push.
+        self.assess(answer(public_api="additive"))
+        first = self.publish()
+        middle, latest = "d" * 40, "e" * 40
+        self.github.pr["head"]["sha"] = middle
+        os.environ.update(HEAD_SHA=middle, GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
+        self.github.diff += "\n interacting changes"
+        self.assess(answer(complexity=5))
+
+        # WHEN: The author pushes twice and asks for a new review before B can publish.
+        self.github.writes.clear()
+        self.github.pr["head"]["sha"] = "f" * 40
+        self.github.comments.append(comment(45, "/review"))
+        self.github.pr["head"]["sha"] = latest
+        self.github.diff += "\n API removed"
+        publisher.main()
+        self.assertFalse(self.github.writes)
+        self.assertEqual(self.github.reports[0]["body"], first)
+        self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 1"})
+
+        # THEN: The next verdict compares against A. B never appeared on the PR.
+        os.environ.update(HEAD_SHA=latest, GITHUB_RUN_NUMBER="14", GITHUB_RUN_ID="789")
+        self.assess()
+        body = self.publish()
+        self.assertIn(f"/commit/{latest}", body)
+        self.assertIn("changed from 1 to 0", body)
+        self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 0"})
+
+    def test_rebase_onto_the_same_target_reassesses_when_the_merge_base_changes(self):
+        # The PR originally forked before the target branch acquired a new caller.
+        self.github.merge_base = "e" * 40
+        old = self.assess()
+        self.publish()
+        self.enterContext(patch("classifier.record._download", return_value=(old, WORKFLOW)))
+        self.github.merge_base = BASE
+        self.github.pr["head"]["sha"] = "d" * 40
+        os.environ.update(HEAD_SHA="d" * 40, GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
+        new = self.assess(answer(public_api="breaking"))
+        self.assertEqual((new["reuse"], new["reviewer_count"]), ("none", 2))
+
+    def test_amendment_with_identical_patch_reuses_scores_and_links_the_new_head(self):
+        original = answer(complexity=4)
+        original["evidence"]["complexity"]["url"] = f"https://github.com/{REPO}/blob/{HEAD}/{PATH}"
+        old = self.assess(original)
+        self.publish()
+        self.enterContext(patch("classifier.record._download", return_value=(old, WORKFLOW)))
+
+        amended = "d" * 40
+        self.github.pr["head"]["sha"] = amended
+        os.environ.update(HEAD_SHA=amended, GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
+        new = self.assess()
+        self.assertEqual((new["reuse"], new["reviewer_count"]), ("change", 2))
+        self.assertIn(f"/blob/{amended}/{PATH}", self.publish())
+
+    def test_reply_during_label_lookup_supersedes_the_assessment(self):
+        self.assess()
+        pages = self.github.pages
+
+        def reply(endpoint, *args):
+            if "/labels?" in endpoint:
+                self.github.comments.append(comment(99, "Please check the public contract."))
+            return pages(endpoint, *args)
+
+        with patch.object(self.github, "pages", side_effect=reply):
+            publisher.main()
+        self.assertFalse(self.github.writes)
+
+    def test_parent_diverges_after_assessment_preserves_last_report(self):
+        self.assess()
+        first = self.publish()
+        self.github.writes.clear()
+        with patch("classifier.evidence.resolve_review_base", side_effect=ValueError("diverged")):
+            publisher.main()
+        self.assertFalse(self.github.writes)
+        self.assertEqual(self.github.reports[0]["body"], first)
+
+    def test_incomplete_live_diff_is_an_evidence_failure(self):
+        self.assess()
+        self.github.diff = self.github.diff.rsplit("\n", 1)[0]
+        self.assertIn("full change or human discussion", self.publish())
 
     def test_missing_or_invalid_artifact_clears_only_classifier_labels(self):
         original = self.assess()
@@ -477,6 +603,24 @@ class HandoffTest(unittest.TestCase):
         with patch.object(self.github, "write", return_value=[]), self.assertRaises(SystemExit):
             publisher.main()
         self.assertIn("Publication failed", self.summary.read_text())
+
+    def test_recover_after_only_the_new_label_was_added(self):
+        self.github.labels.add("human-reviewers: 2")
+        write = self.github.write
+        failed = False
+
+        def interrupt_delete(method, endpoint, payload):
+            nonlocal failed
+            if method == "DELETE" and not failed:
+                failed = True
+                raise PublicationError("Connection lost before removing the old label")
+            return write(method, endpoint, payload)
+
+        self.assess()
+        with patch.object(self.github, "write", side_effect=interrupt_delete):
+            self.publish()
+        self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 0"})
+        self.assertEqual(self.github.writes.count(("POST", f"repos/{REPO}/issues/7/labels")), 1)
 
     def test_unchanged_and_manually_edited_labels(self):
         self.assess()

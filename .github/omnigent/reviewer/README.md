@@ -333,9 +333,11 @@ test archive, makes the count unavailable because GitHub omits its contents from
 A second attempt can clarify an inconsistent readiness judgment. The Actions summary records
 calls, reuse, policy and publication outcomes.
 
-When the diff, base, guidance, model and rubric match a validated prior run, the classifier
-keeps the change scores and API and persistence decisions. New discussion, including a
-correction in a reply or the PR description, refreshes only remaining work and security.
+When the diff, target, scoped base, merge base, guidance, model and rubric match a validated
+prior run, the classifier keeps the change scores and API and persistence decisions. An
+amended commit message can reuse the scores. Rebasing the same patch onto new code requires
+a fresh assessment. New discussion, including a correction in a reply or the PR description,
+refreshes only remaining work and security.
 Missing or expired history triggers a fresh assessment. Python reapplies the current policy
 in either case.
 
@@ -343,9 +345,11 @@ in either case.
 again. A closed or draft PR, superseded run, cancellation or failure before a verdict leaves the
 prior report alone. If evidence is incomplete, a model fails or the artifact is invalid, the
 report says **Reviewer count unavailable** and the publisher removes the count label. Check the
-Actions summary if a write fails. Rerunning just the publisher retries the same assessment
-after rechecking the PR. Rerun classification to generate a new assessment. The next verdict
-reconciles manual label edits. Classifier failures cannot reverse a verdict. Verification
+Actions summary if a write fails. GitHub updates comments and labels in separate requests.
+The publisher reads back changed labels and retries a partial update once. Rerunning just the
+publisher retries the same assessment after rechecking the PR. If feedback or code changed,
+request a new verdict. The next verdict also reconciles manual label edits.
+Classifier failures cannot reverse a verdict. Verification
 ignores only the marked Conversation report from `github-actions[bot]`. Human replies still
 count as feedback.
 

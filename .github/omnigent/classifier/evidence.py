@@ -34,20 +34,30 @@ def current_pr(github, revision):
     return pr
 
 
-def collect(github, revision, pr, coverage=None):
+def collect(github, revision, pr, coverage=None, *, expected_scope=None):
     """Return the material inputs and their fingerprints. Incomplete evidence cannot be scored."""
     repo, number = revision["repository"], revision["pr_number"]
-    base = resolve_review_base(pr, repo, github.read)
+    try:
+        base = resolve_review_base(pr, repo, github.read)
+    except ValueError:
+        # A stack parent can diverge while its child's head and target branch stay put.
+        # During publication this invalidates a previously resolved scope.
+        if expected_scope:
+            raise Superseded() from None
+        raise
+    if expected_scope and base != expected_scope:
+        raise Superseded()
     if coverage is None:
         coverage = {}
-    files, guidance, gaps = _change(github, repo, base, pr, coverage)
+    files, merge_base, guidance, gaps = _change(github, repo, base, pr, coverage)
     discussion = _discussion(github, repo, number)
     coverage["discussion"] = True
     identity = {
         "url": f"https://github.com/{repo}/pull/{number}", "author": pr["user"]["login"],
         "title": pr["title"], "body": pr.get("body") or "", "state": pr["state"],
         "draft": pr["draft"], "head": revision["head"], "base": revision["base"],
-        "scoped_base": base, "association": pr.get("author_association") or "unknown",
+        "scoped_base": base, "merge_base": merge_base,
+        "association": pr.get("author_association") or "unknown",
         "team_membership": "unknown",
     }
     paths = {file["previous_filename"]: file["previous_url"]
@@ -59,9 +69,10 @@ def collect(github, revision, pr, coverage=None):
                        and (ROOT / name / "Cargo.toml").is_file()})
     sources = {"files": paths, "discussion": urls, "projects": projects,
                "areas": sorted({path.split("/")[0] for path in paths})}
-    # File links include the commit, which can change even when the full patch is identical.
+    # Amending a commit message changes file links but leaves the patch intact. Rebasing the
+    # same patch onto a different merge base changes the code it applies to.
     diff = [{k: v for k, v in f.items() if k not in ("url", "previous_url")} for f in files]
-    digests = {"diff": fingerprint(diff), "guidance": fingerprint([guidance, gaps]),
+    digests = {"diff": fingerprint([merge_base, diff]), "guidance": fingerprint([guidance, gaps]),
                "discussion": fingerprint([identity, discussion])}
     return ({"completeness": coverage, "pr": identity, "discussion": discussion,
              "files": files, "guidance": guidance,
@@ -176,7 +187,7 @@ def _change(github, repo, base, pr, coverage):
     selection = discover_guidance(ROOT, "", metadata)
     guidance = [{"path": path, "directories": scopes, "text": (ROOT / path).read_text()}
                 for path, scopes in {"AGENTS.md": ["."], **selection.guides}.items()]
-    return files, guidance, selection.gaps
+    return files, merge_base, guidance, selection.gaps
 
 
 def add_context(github, packet, repo):

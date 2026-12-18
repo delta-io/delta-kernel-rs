@@ -113,6 +113,30 @@ It can reuse validated scores when only the discussion changes. See the
 [example report](reviewer/README.md#example-report), [policy](reviewer/README.md#classification-policy)
 and [replay instructions](reviewer/README.md#tune-and-replay).
 
+### What happens when pushes overlap a verdict?
+
+The count describes the last published assessment. Suppose a PR starts at commit A.
+
+```text
+Author                                  Published report
+  |
+  +-- /verdict on A completes --------> A: 1 reviewer
+  |
+  +-- push B, /review, /verdict
+  |       |
+  +-- push C, then D
+  |       |
+  |       +-- B finishes late --------> still A (B is stale)
+  |
+  +-- /review, /verdict on D ---------> D: 0 reviewers, down from 1
+```
+
+The publisher checks the live head and base, stack scope and human discussion before it writes.
+The per-PR publication queue serializes writers. The run number and attempt recorded in the
+comment prevent a late retry from replacing a newer report, even after a force-push back to A.
+If two verdicts assess identical inputs before either publishes, the first matching report
+and label stand. A publisher retry can still repair an incomplete label update.
+
 ## Test a change
 
 Read [AGENTS.md](AGENTS.md) for authoring conventions and [TESTING.md](TESTING.md) for local

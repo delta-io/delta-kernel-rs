@@ -59,8 +59,15 @@ def reviewer_minimums(change, policy):
     }
 
 
+def recommendation(change, policy):
+    """Return the count and the row minimums that explain it."""
+    rows = reviewer_minimums(change, policy)
+    return {"minimums": rows, "reviewer_count": max(rows.values())}
+
+
 def reviewer_count(change, policy):
-    return max(reviewer_minimums(change, policy).values())
+    """Return just the count for a policy replay."""
+    return recommendation(change, policy)["reviewer_count"]
 
 
 RUBRIC = """Assess the whole supplied change and the engineering work that remains.
