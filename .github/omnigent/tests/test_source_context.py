@@ -1,8 +1,14 @@
-"""Tests for the AI review source-context tools."""
+"""Exercise source reads, searches and listings on temporary trees and a local patch.
+
+Call the Python tools directly to verify path confinement, bounded output and per-call metrics
+without starting a reviewer session.
+"""
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import inspect
 import json
 import os
 import sys
@@ -178,6 +184,7 @@ class SourceContextTest(unittest.TestCase):
         self.assertEqual(first, {
             "event": "source", "tool": "read_source_file", "repository": "guidance",
             "status": "cursor", "guide": key, "start": 1, "end": 1, "chars": len(expected),
+            "limited": False,
         })
         self.assertEqual(last, {
             **first, "status": "eof", "start": 3, "end": 3, "chars": len("3\tend\nEnd of file."),
@@ -186,6 +193,100 @@ class SourceContextTest(unittest.TestCase):
         self.assertNotIn("guide", failed)
         self.assertNotIn("missing.md", events.read_text())
         self.assertNotIn(str(self.root), events.read_text())
+
+    def test_reader_and_exported_tool_agree_on_when_to_continue(self):
+        wrapper = Path(__file__).parents[1] / "source_tools/read_source_file.py"
+        reader = next(
+            node for node in ast.parse(wrapper.read_text()).body
+            if isinstance(node, ast.FunctionDef) and node.name == "read_source_file"
+        )
+        description = ast.get_docstring(reader)
+        self.assertEqual(description, inspect.getdoc(source_context.read_source_file))
+        self.assertIn("Stop when you have the evidence", description)
+        self.assertIn("End of file", description)
+        self.assertEqual(ast.literal_eval(reader.args.defaults[-1]), 400)
+        parameters = inspect.signature(source_context.read_source_file).parameters
+        self.assertEqual(parameters["line_count"].default, 400)
+
+    def test_source_events_count_every_call_without_content_or_session_attribution(self):
+        # GIVEN: A short targeted read and a literal query. No session identity is available.
+        (self.roots["delta"] / "reference.md").write_text("first\nπ value\nthird\n")
+        (self.roots["pr"] / "loop").symlink_to("loop")
+        events = self.root / "events"
+        cases = (
+            (source_context.read_source_file, "delta", ("reference.md", 2, 1), "cursor"),
+            (source_context.read_source_file, "delta", ("reference.md", 3, 1), "eof"),
+            (source_context.search_source_code, "delta", ("π value",), "ok"),
+            (source_context.list_source_files, "delta", (), "ok"),
+            (source_context.read_source_file, "pr", ("loop",), "error"),
+            (source_context.list_source_files, "pr", ("loop",), "error"),
+            (source_context.search_source_code, "pr", ("secret", "loop"), "error"),
+            (source_context.list_source_files, "pr", ("missing",), "error"),
+            (source_context.search_source_code, "pr", ("secret", "missing"), "error"),
+            (source_context.read_source_file, "invalid selector", ("missing",), "error"),
+        )
+        # WHEN: Repeat the same calls with measurements enabled.
+        for tool, repository, args, status in cases:
+            with self.subTest(tool=tool.__name__, repository=repository, status=status):
+                expected = tool(repository, *args)
+                with patch.dict(os.environ, {"REVIEW_METRICS": str(events)}):
+                    for _ in range(2):
+                        self.assertEqual(tool(repository, *args), expected)
+
+                # THEN: Each invocation has its own count, even for identical results.
+                observed = [json.loads(line) for line in events.read_text().splitlines()]
+                self.assertEqual(observed, [{
+                    "event": "source", "tool": tool.__name__, "status": status,
+                    "repository": repository if repository in self.roots else "unknown",
+                    "chars": len(expected), "limited": False,
+                }] * 2)
+                events.unlink()
+
+    def test_tool_limits_are_independent_of_status(self):
+        # GIVEN: A file whose second line cannot fit in a read, and enough files to stop a scan.
+        (self.roots["pr"] / "wide").write_text("hit\nhit" + "x" * 40_000)
+        (self.roots["pr"] / "second").write_text("hit\n")
+        (self.roots["pr"] / "large").write_bytes(b"hit" + b"x" * 2_000_000)
+        events = self.root / "events"
+
+        # WHEN: Hit line, file, result, scan and output bounds at their respective call sites.
+        with patch.dict(os.environ, {"REVIEW_METRICS": str(events)}):
+            read = source_context.read_source_file
+            search = source_context.search_source_code
+            results = [
+                read("pr", "wide"), read("pr", "wide", 2), read("pr", "large"),
+                search("pr", "hit", "large"),
+                search("pr", "hit", "wide", 1), search("pr", "hit", "wide"),
+                source_context.list_source_files("pr", max_entries=1),
+            ]
+            with patch.object(source_context, "_MAX_SCANNED_FILES", 1):
+                results.append(search("pr", "no matches"))
+            with patch.object(source_context, "_MAX_OUTPUT_CHARS", 3):
+                results.append(search("pr", "hit", "second"))
+
+        # THEN: A partial page retains its cursor and a rejected read remains an error.
+        self.assertEqual(results[0], "1\thit\nNext line: 2")
+        self.assertIn("Error: file exceeds the 2000000-byte search limit", results[3])
+        self.assertIn("Search limit reached", results[-2])
+        self.assertIn("Output truncated", results[-1])
+        observed = [json.loads(line) for line in events.read_text().splitlines()]
+        self.assertEqual([e["chars"] for e in observed], list(map(len, results)))
+        self.assertTrue(all(e["limited"] for e in observed))
+        self.assertEqual([e["status"] for e in observed], ["cursor"] + ["error"] * 3 + ["ok"] * 5)
+
+    def test_directory_search_reports_skipped_files_once_even_without_matches(self):
+        root = self.roots["pr"]
+        (root / "small").write_text("hit")
+        for name in ("large", "larger"):
+            (root / name).write_text("too large")
+        search = source_context.search_source_code
+        with patch.object(source_context, "_MAX_FILE_BYTES", 3):
+            self.assertEqual(search("pr", "missing", "small"), "")
+            notice = "[Search incomplete: 2 files exceeded the file size limit.]"
+            self.assertEqual(search("pr", "missing"), notice)
+            matches = search("pr", "hit")
+            self.assertEqual(matches.count(notice), 1)
+            self.assertIn("small:1: hit", matches)
 
     def test_failed_telemetry_does_not_break_a_guidance_read(self):
         (self.roots["guidance"] / "AGENTS.md").write_text("rule\n", encoding="utf-8")

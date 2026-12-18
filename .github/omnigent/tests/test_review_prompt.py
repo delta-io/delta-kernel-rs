@@ -33,6 +33,7 @@ class ReviewPromptTest(unittest.TestCase):
         )
         prompt = (
             "+value = '\u00e9'; $(touch should-not-exist); `false`\n" * 20_000
+            + "+first\rstill first\r\n"
             + "\nPYEOF\n'\"; $(touch should-not-exist)\n--debug\n--no-session\n"
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -90,7 +91,7 @@ class ReviewPromptTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(output.read_text(), f"review_status={status or 0}\n")
                     self.assertEqual(
-                        (root / "captured_prompt.txt").read_text(encoding="utf-8"), prompt
+                        (root / "captured_prompt.txt").read_bytes(), prompt.encode("utf-8")
                     )
                     self.assertEqual((root / "review_raw_output.txt").read_text(), "review output\n")
                     self.assertEqual(
@@ -165,6 +166,18 @@ class ReviewPromptTest(unittest.TestCase):
                     self.assertIn("Docs attempts 1", output.read_text())
                     self.assertFalse(events.exists())
 
+    def test_selection_summary_reports_counts_and_only_known_declarations(self):
+        scope = dict(event="scope", mode="full", reason="rust_declaration", files=2, changed=4,
+                     declaration="field_or_parameter")
+        summary = metrics.summary([scope])
+        self.assertIn("Reason `rust_declaration`", summary)
+        self.assertIn("Update files 2 | Added and removed lines 4 | Rust match `field_or_parameter`",
+                      summary)
+        self.assertIn("Rust match `unknown`", metrics.summary([dict(scope, declaration="private")]))
+        over = metrics.summary([dict(scope, reason="line_limit", changed=201)])
+        self.assertIn("Reason `line_limit`", over)
+        self.assertIn("Added and removed lines 201 | Rust match `n/a`", over)
+
     def test_guide_pages_without_session_identity_cannot_prove_maintainer_coverage(self):
         # GIVEN: Both maintainers get a guide. The reader returns noncontiguous pages.
         guide = "ffi/AGENTS.md"
@@ -194,6 +207,32 @@ class ReviewPromptTest(unittest.TestCase):
             self.assertIn("(1 more)", report)
             self.assertLess(max(map(len, events_text.splitlines())), 16384)
             self.assertNotIn(key, report)
+
+    def test_source_totals_count_independent_calls_and_separate_cursors_from_limits(self):
+        # GIVEN: Two identical requests and a third read that reaches the output cap.
+        read = dict(event="source", repository="delta", tool="read_source_file",
+                    status="cursor", chars=150, limited=False)
+        calls = [
+            read, read, dict(read, chars=39900, limited=True),
+            dict(read, repository="pr", status="error", chars=16),
+            dict(read, tool="search_source_code", chars=300, status="ok", limited=True),
+            dict(read, tool="list_source_files", repository="patch", status="ok", chars=11),
+            dict(read, tool="private text", repository="private path", chars=-1),
+        ]
+
+        # WHEN: A caller cannot be identified from the installed wrapper's working directory.
+        summary = metrics.summary(calls)
+
+        # THEN: Count every observation, including errors. Only trusted labels can appear.
+        self.assertIn("read_source_file | delta | 3 | 40200 | 0 | 3 | 1", summary)
+        self.assertIn("read_source_file | pr | 1 | 16 | 1 | 0 | 0", summary)
+        self.assertIn("search_source_code | delta | 1 | 300 | 0 | 0 | 1", summary)
+        self.assertIn("list_source_files | patch | 1 | 11 | 0 | 0 | 0", summary)
+        self.assertIn("unknown | unknown | 1 | unknown", summary)
+        self.assertIn("All tools | All | 7 | unknown | 1 | 4 | 2", summary)
+        self.assertIn("All tools | All | 6 | 40527 | 1 | 3 | 2", metrics.summary(calls[:-1]))
+        self.assertNotIn("private", summary)
+        self.assertIn("Source volume unknown", metrics.summary([]))
 
     def test_result_redelivery_does_not_count_as_a_fresh_retry(self):
         failed = dict(event="result", role="docs-reviewer", valid=False,
