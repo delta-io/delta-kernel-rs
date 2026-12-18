@@ -92,7 +92,7 @@ async fn schema_evolution_while_writing_round_trips_new_column(
     let add_metadata = engine
         .write_parquet(&ArrowEngineData::new(batch), &write_context)
         .await?;
-    transaction.add_files(add_metadata);
+    transaction.stage_file_additions(add_metadata);
 
     let post = transaction
         .commit(engine.as_ref(), &FileSystemCommitter)?
@@ -237,7 +237,7 @@ async fn alter_table_commit_rejects_staged_files(
             Arc::new(StringArray::from(vec!["US", "CA"])),
         ],
     )?;
-    transaction.add_files(
+    transaction.stage_file_additions(
         engine
             .write_parquet(&ArrowEngineData::new(batch), &write_context)
             .await?,
@@ -307,14 +307,14 @@ async fn schema_evolution_during_data_preserving_rewrite(
         ),
         columns,
     )?;
-    transaction.add_files(
+    transaction.stage_file_additions(
         engine
             .write_parquet(&ArrowEngineData::new(batch.clone()), &write_context)
             .await?,
     );
     let scan = before.clone().scan_builder().build()?;
     for metadata in scan.scan_metadata(engine.as_ref())? {
-        transaction.remove_files(metadata?.scan_files);
+        transaction.stage_file_removals(metadata?.scan_files);
     }
 
     let post = transaction
@@ -2151,7 +2151,7 @@ async fn write_with_property_add_emits_metadata() -> delta_kernel::Result<()> {
     let add_metadata = engine
         .write_parquet(&ArrowEngineData::new(batch), &write_context)
         .await?;
-    transaction.add_files(add_metadata);
+    transaction.stage_file_additions(add_metadata);
     let post = transaction
         .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();

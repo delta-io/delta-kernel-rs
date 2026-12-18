@@ -112,11 +112,11 @@ This example writes to an unpartitioned table. For a partitioned table, call
 let write_state = txn.write_state()?;
 let write_context = write_state.write_context_builder().build()?;
 // ... write Parquet files using write_context ...
-txn.add_files(file_metadata);
+txn.stage_file_additions(file_metadata);
 ```
 
 See [Appending Data](../writing/append.md) for the full details on writing
-Parquet files and registering file metadata.
+Parquet files and staging their metadata.
 
 ## Commit and handle the result
 
@@ -291,7 +291,7 @@ let mut txn = snapshot.clone()
 let write_state = txn.write_state()?;
 let write_context = write_state.write_context_builder().build()?;
 // ... write Parquet files using write_context ...
-txn.add_files(file_metadata);
+txn.stage_file_additions(file_metadata);
 
 // 7. Commit, publish, and checkpoint
 match txn.commit(&engine, &committer)? {

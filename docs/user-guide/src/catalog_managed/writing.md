@@ -48,8 +48,8 @@ let snapshot = Snapshot::builder_for(path)
 
 ## Phase 2: Create a transaction and commit
 
-To begin a write, build a transaction, add files, and call `commit()` with your catalog's
-`Committer`:
+Build a transaction, stage the written files' metadata, and pass your catalog's
+`Committer` to `commit()`.
 
 ```rust,ignore
 let committer = MyCatalogCommitter::new(catalog_client.clone(), table_id.clone());
@@ -61,8 +61,7 @@ let mut txn = snapshot
     )
     .build(&engine)?;
 
-// Drive your Parquet writer from the write context, then hand the resulting
-// add-file metadata batch to the transaction. See the
+// Drive your Parquet writer from the write context, then stage the resulting file metadata. See the
 // [Appending data](../writing/append.md) how-to for the full Parquet-writing flow.
 // This example writes to an unpartitioned table. For a partitioned table, call
 // with_partition_values(...) before build().
@@ -70,7 +69,7 @@ let write_state = txn.write_state()?;
 let write_context = write_state.write_context_builder().build()?;
 // ... use write_context to produce add_metadata: Box<dyn EngineData>
 //     matching txn.add_files_schema() ...
-txn.add_files(add_metadata);
+txn.stage_file_additions(add_metadata);
 
 // Commit the transaction. Kernel invokes committer.commit() internally; Phase 3
 // handles the result.

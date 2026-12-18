@@ -514,6 +514,7 @@ jobs:
           from omnigent.tools import ToolManager
           from omnigent.tools.base import ToolContext
           from omnigent.util.reasoning_effort import validate_effort_for_harness
+          from source_context import SOURCE_TOOLS
           from prepare_reviewer import expand_instructions
           from child_task import (
               append_child_task_body,
@@ -659,39 +660,36 @@ jobs:
               print("::error::The declared reviewer roster must match the checked-in agents.")
               sys.exit(1)
 
-          manager = ToolManager(reviewer, workdir=reviewer_root, sandbox_enabled=False)
-          tool_names = set(manager.get_tool_names())
-          if "sys_session_create" in tool_names:
-              print("::error::sys_session_create must not be exposed to the AI reviewer.")
-              sys.exit(1)
-          disabled_tools = {
-              "sys_project_list",
-              "sys_project_update",
-              "sys_session_message",
-              "sys_session_update",
+          # Check the pinned runtime's full inventory so upgrades cannot add tools silently.
+          shared_tools = SOURCE_TOOLS | {
+              "browser_click", "browser_navigate", "browser_screenshot", "browser_snapshot",
+              "browser_type", "load_skill", "sys_call_async", "sys_cancel_async", "sys_cancel_task",
+              "sys_read_inbox", "sys_session_get_history", "sys_session_get_info",
+              "sys_session_list", "sys_session_rename", "ui_open_file",
           }
-          unexpected = sorted(disabled_tools & tool_names)
-          if unexpected:
-              print("::error::The AI reviewer exposes disabled tools: " + ", ".join(unexpected))
-              sys.exit(1)
+          orchestrator_tools = shared_tools | {
+              "sys_list_models", "sys_session_close", "sys_session_send",
+              "sys_timer_cancel", "sys_timer_set",
+          }
 
-          send_schema = next(
-              schema["function"]
-              for schema in manager.get_tool_schemas()
-              if schema["function"]["name"] == "sys_session_send"
-          )
-          allowed_agents = set(
-              send_schema["parameters"]["properties"]["agent"].get("enum", [])
-          )
-          if allowed_agents != checked_in_agents:
-              print("::error::sys_session_send is not restricted to the checked-in roster.")
-              sys.exit(1)
-          if "config_path" in str(manager.get_tool_schemas()):
-              print("::error::A reviewer tool schema exposes arbitrary local agent configs.")
-              sys.exit(1)
+          def check_inventory(agent, manager):
+              names = set(manager.get_tool_names())
+              expected = orchestrator_tools if agent is reviewer else shared_tools
+              if agent.spawn or names != expected:
+                  sys.exit(
+                      f"::error::{agent.name} spawn={agent.spawn}, missing tools "
+                      f"{sorted(expected - names)}, unexpected tools {sorted(names - expected)}"
+                  )
+              schemas = manager.get_tool_schemas()
+              if "config_path" in str(schemas):
+                  sys.exit(f"::error::{agent.name} can load arbitrary agent configs.")
+              if agent is reviewer:
+                  send = next(schema["function"] for schema in schemas
+                              if schema["function"]["name"] == "sys_session_send")
+                  allowed = set(send["parameters"]["properties"]["agent"].get("enum", []))
+                  if allowed != checked_in_agents:
+                      sys.exit("::error::sys_session_send must be restricted to the roster.")
 
-          source_tools = {"list_source_files", "read_source_file", "search_source_code"}
-          forbidden_tools = {"sys_os_edit", "sys_os_shell", "sys_os_write"} | disabled_tools
           with tempfile.TemporaryDirectory() as source_root:
               source_path = pathlib.Path(source_root)
               source_path.joinpath("runtime-probe.txt").write_text("child tool runtime probe\n")
@@ -704,78 +702,59 @@ jobs:
               probe_events = source_path / "probe.jsonl"
               os.environ["REVIEW_METRICS"] = str(probe_events)
 
-              for sub_agent in reviewer.sub_agents:
-                  declared_source_tools = {
-                      tool.name for tool in sub_agent.local_tools if tool.name in source_tools
-                  }
-                  if declared_source_tools != source_tools:
-                      print(
-                          f"::error::{sub_agent.name} source-tool filenames do not match "
-                          "their exported function names."
-                      )
-                      sys.exit(1)
+              # Keep replies small. Omnigent waits for the tool to exit before draining its pipe.
+              probes = [
+                  ("read_source_file", {"repository": "pr", "path": "runtime-probe.txt"},
+                   "child tool runtime probe", "eof", False),
+                  ("read_source_file", {"repository": "delta", "path": "missing"},
+                   "Error:", "error", False),
+                  ("search_source_code", {"repository": "patch", "query": "deleted line"},
+                   "pr_diff.txt:1: -deleted line", "ok", False),
+                  ("read_source_file", {"repository": "patch", "path": "pr_diff.txt"},
+                   "-deleted line", "eof", False),
+                  ("read_source_file", {"repository": "guidance", "path": "AGENTS.md",
+                                        "start_line": guidance_line, "line_count": 1},
+                   guidance_query, "cursor", False),
+                  ("list_source_files", {"repository": "guidance", "path": "AGENTS.md"},
+                   "AGENTS.md", "ok", False),
+                  ("search_source_code", {"repository": "guidance", "path": "AGENTS.md",
+                                          "query": guidance_query, "max_results": 1},
+                   "AGENTS.md:", "ok", True),
+              ]
+              expected_events = []
+              for agent in [reviewer, *reviewer.sub_agents]:
+                  if SOURCE_TOOLS != {tool.name for tool in agent.local_tools}:
+                      sys.exit(f"::error::{agent.name} must export exactly the source tools.")
 
-                  sub_manager = ToolManager(
-                      sub_agent,
-                      # Child sessions use the parent bundle as their runtime workdir.
-                      workdir=reviewer_root,
-                      sandbox_enabled=False,
-                  )
-                  sub_tool_names = set(sub_manager.get_tool_names())
-                  if not source_tools <= sub_tool_names:
-                      print(f"::error::{sub_agent.name} is missing read-only source tools.")
-                      sys.exit(1)
-                  unexpected = sorted(forbidden_tools & sub_tool_names)
-                  if unexpected:
-                      print(
-                          f"::error::{sub_agent.name} exposes forbidden tools: "
-                          + ", ".join(unexpected)
-                      )
-                      sys.exit(1)
-
-                  # Keep probe responses small: Omnigent waits for the tool process to exit
-                  # before draining its response pipe, so a full pipe can deadlock the probe.
-                  probes = [
-                      ("read_source_file", {"repository": "pr", "path": "runtime-probe.txt"},
-                       "child tool runtime probe"),
-                      ("search_source_code", {"repository": "patch", "query": "deleted line"},
-                       "pr_diff.txt:1: -deleted line"),
-                      ("read_source_file", {"repository": "patch", "path": "pr_diff.txt"},
-                       "-deleted line"),
-                      ("read_source_file", {"repository": "guidance", "path": "AGENTS.md",
-                                            "start_line": guidance_line, "line_count": 1},
-                       guidance_query),
-                      ("list_source_files", {"repository": "guidance", "path": "AGENTS.md"},
-                       "AGENTS.md"),
-                      ("search_source_code", {"repository": "guidance", "path": "AGENTS.md",
-                                              "query": guidance_query, "max_results": 1},
-                       "AGENTS.md:"),
-                  ]
+                  # Child sessions can use the parent bundle as their runtime workdir.
+                  manager = ToolManager(agent, workdir=reviewer_root, sandbox_enabled=False)
                   try:
-                      for tool, arguments, expected in probes:
-                          probe = sub_manager.call_tool(
+                      check_inventory(agent, manager)
+                      for tool, arguments, expected, status, limited in probes:
+                          reply = manager.call_tool(
                               tool,
                               json.dumps(arguments),
-                              ToolContext(task_id="runtime-probe", agent_id=sub_agent.name),
+                              ToolContext(task_id="runtime-probe", agent_id=agent.name),
                           )
-                          if expected not in probe or probe.startswith("Error:"):
-                              print(f"::error::{sub_agent.name} cannot execute {tool}: {probe}")
-                              sys.exit(1)
+                          if expected not in reply or reply.startswith("Error:") != (status == "error"):
+                              sys.exit(f"::error::{agent.name} failed the {tool} probe.")
+                          expected_events.append(
+                              (tool, arguments["repository"], len(reply), status, limited)
+                          )
                   finally:
-                      sub_manager.shutdown()
+                      manager.shutdown()
 
               del os.environ["REVIEW_METRICS"]
               try:
                   events = [json.loads(line) for line in probe_events.read_text().splitlines()]
-                  reads = [
-                      e for e in events
-                      if isinstance(e, dict) and e.get("tool") == "read_source_file"
-                      and e.get("repository") == "guidance" and e.get("status") in ("cursor", "eof")
+                  observed = [
+                      (e["tool"], e["repository"], e["chars"], e["status"], e["limited"])
+                      for e in events if e["event"] == "source"
                   ]
-                  if len(reads) != len(reviewer.sub_agents):
-                      print("::warning::Incomplete guidance measurements in the runtime probe.")
-              except (OSError, ValueError):
-                  print("::warning::Guidance measurements unavailable in the runtime probe.")
+                  if observed != expected_events:
+                      print("::warning::Source tool measurements differ from the runtime probe.")
+              except (OSError, ValueError, KeyError, TypeError):
+                  print("::warning::Source tool measurements unavailable in the runtime probe.")
 
           root_guidance_probe = build_root_guidance(
               guidance_root=guidance_root, revision=os.environ["GITHUB_SHA"]
@@ -1080,7 +1059,9 @@ jobs:
           print(
               f"PR description: {len(pr_description):,} characters after GitStack navigation cleanup."
           )
-          full_diff = pathlib.Path("/tmp/pr_diff.txt").read_text(errors="replace")
+          full_diff = pathlib.Path("/tmp/pr_diff.txt").read_bytes().decode(
+              "utf-8", errors="replace"
+          )
           selection = select_review_diff(
               metadata=pr_metadata, history=history_document, full_diff=full_diff,
               review_base_sha=review_base_sha, trusted_bot_logins=trusted_bot_logins,
@@ -1216,7 +1197,7 @@ jobs:
               "run",
               ".github/omnigent/reviewer/",
               "-p",
-              Path("/tmp/orchestrator_task.md").read_text(encoding="utf-8"),
+              Path("/tmp/orchestrator_task.md").read_bytes().decode("utf-8"),
               "--no-session",
           ]
           sys.exit(main())
@@ -1269,8 +1250,9 @@ jobs:
           import sys
 
           sys.path.insert(0, ".github/omnigent")
-          from inline_review import extract_inline_findings
-          from review_incremental import publication_findings, stamp_complete_review
+          from finding_publication import complete_review
+          from inline_review import validate_report
+          from review_incremental import publication_findings
           from review_events import record, roles
           from review_publish import extract_marked_review
 
@@ -1326,49 +1308,35 @@ jobs:
                   "::notice::Truncated review copies ignored in the reviewer output: "
                   f"{start_count - end_count}."
               )
-          if len(body) > 60_000:
-              print("::error::AI review exceeded the 60000-character publication limit.")
-              sys.exit(1)
-          if any(ord(char) < 32 and char not in "\n\t" for char in body):
-              print("::error::AI review contains unsupported control characters.")
-              sys.exit(1)
-
           try:
-              body, findings = extract_inline_findings(body, marker)
+              report = validate_report(body)
           except ValueError as error:
-              print(f"::error::AI finding metadata is invalid: {error}.")
+              print(f"::error::Invalid AI review report ({error}). No findings will be published.")
               sys.exit(1)
-          scope = json.loads(pathlib.Path("/tmp/review_scope.json").read_text())
-          findings = publication_findings(findings, scope["mode"])
-          pathlib.Path("/tmp/inline_findings.json").write_text(json.dumps(findings))
+          record("report", length=len(body), replays=start_count - end_count,
+                 findings=len(report["findings"]), notes=len(report["out_of_scope"]))
 
+          scope = json.loads(pathlib.Path("/tmp/review_scope.json").read_text())
+          report["findings"] = publication_findings(report["findings"], scope["mode"])
           review_base = os.environ["REVIEW_BASE_SHA"]
           head = os.environ["HEAD_SHA"]
           repository = os.environ["REPO"]
           if review_base != os.environ["GITHUB_BASE_SHA"]:
-              body = (
+              report["assessment"] = (
                   f"Reviewed range: [`{review_base}...{head}`]"
                   f"(https://github.com/{repository}/compare/{review_base}...{head}).\n\n"
-                  + body
+                  + report["assessment"]
               )
-          body = stamp_complete_review(body, review_base, head)
-          pathlib.Path("/tmp/review_output.txt").write_text(body + "\n")
+          pathlib.Path("/tmp/review_report.json").write_text(json.dumps(report))
+          # Preserve a readable Check even if App authentication or publication fails.
+          pathlib.Path("/tmp/review_output.txt").write_text(complete_review(report) + "\n")
           PYEOF
-
-          if [ ! -s /tmp/review_output.txt ]; then
-            echo "::error::AI review was incomplete or produced no publishable output."
-            exit 1
-          fi
-
-          delim="REVIEW_$(openssl rand -hex 8)"
-          echo "review_text<<${delim}" >> "$GITHUB_OUTPUT"
-          cat /tmp/review_output.txt >> "$GITHUB_OUTPUT"
-          echo "${delim}" >> "$GITHUB_OUTPUT"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
 
       - name: Mint App token
         id: app-token
         if: >-
-          steps.review.outputs.review_text != '' &&
+          steps.review.outputs.ready == 'true' &&
           vars.OMNIGENT_BOT_APP_ID != ''
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
         with:
@@ -1376,8 +1344,10 @@ jobs:
           private-key: ${{ secrets.OMNIGENT_BOT_APP_KEY }}
 
       - name: Publish review findings and summary
-        if: steps.review.outputs.review_text != ''
+        if: steps.review.outputs.ready == 'true'
         env:
+          REVIEW_BASE_SHA: ${{ steps.context.outputs.review_base_sha }}
+          REVIEW_METRICS: ${{ runner.temp }}/ai-review.jsonl
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           HEAD_SHA: ${{ steps.context.outputs.head_sha }}
           PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
@@ -1391,8 +1361,8 @@ jobs:
           fi
           python3 .github/omnigent/finding_publication.py \
             "${metadata_only[@]}" \
-            --review /tmp/review_output.txt \
-            --findings /tmp/inline_findings.json \
+            --report /tmp/review_report.json \
+            --review-base-sha "$REVIEW_BASE_SHA" \
             --github-pr-patch /tmp/github_pr_diff.txt \
             --pr-change-patch /tmp/pr_diff.txt \
             --head-sha "$HEAD_SHA" \
@@ -1400,8 +1370,7 @@ jobs:
             --repository "$REPO" \
             --pr-number "$PR_NUMBER" \
             --trusted-bot-logins /tmp/trusted_bot_logins.json \
-            --output /tmp/publication_record.json \
-            --check-output /tmp/check-summary.txt
+            --output /tmp/publication_record.json
 
       - name: Publish non-blocking PR check
         continue-on-error: true
@@ -1415,7 +1384,8 @@ jobs:
           HEAD_SHA: ${{ steps.context.outputs.head_sha }}
           PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
           REPO: ${{ github.repository }}
-          REVIEW_READY: ${{ steps.review.outputs.review_text != '' }}
+          REVIEW_METRICS: ${{ runner.temp }}/ai-review.jsonl
+          REVIEW_READY: ${{ steps.review.outputs.ready == 'true' }}
           JOB_CANCELLED: ${{ job.status == 'cancelled' }}
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         run: |
@@ -1423,10 +1393,7 @@ jobs:
 
           if [ "$REVIEW_READY" = "true" ]; then
             title="AI review completed"
-            summary_file=/tmp/check-summary.txt
-            if [ ! -s "$summary_file" ]; then
-              summary_file=/tmp/review_output.txt
-            fi
+            summary_file=/tmp/review_output.txt
           else
             title="AI review unavailable"
             summary_file=/tmp/check-summary.txt
@@ -1461,6 +1428,11 @@ jobs:
                 )
               }
             }' > /tmp/check-run.json
+
+          if [ -n "${REVIEW_METRICS:-}" ]; then
+            jq -c '{event:"check", length:(.output.summary | length)}' /tmp/check-run.json \
+              >> "$REVIEW_METRICS" || echo "::warning::Could not measure the Check summary."
+          fi
 
           if [ "$REVIEW_READY" != "true" ] && [ "$JOB_CANCELLED" != "true" ]; then
             jq '{body: ("<!-- ai-review-unavailable -->\n## AI review unavailable\n\n" +

@@ -217,7 +217,7 @@ impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
         );
         self.validate_catalog_managed_state(&commit_metadata)?;
         Self::validate_no_alter_table_changes(&commit_metadata)?;
-        let staged_commit_path = commit_metadata.staged_commit_path()?;
+        let staged_commit_path = commit_metadata.generate_staged_commit_path()?;
         let committed = write(&staged_commit_path)?;
         debug!("wrote staged commit file: {:?}", committed);
 

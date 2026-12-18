@@ -136,7 +136,7 @@ async fn test_clustering_metadata_extension_survives_create_and_append(
     if with_initial_data {
         let batch = ArrowEngineData::new(simple_id_batch(&schema, vec![0]));
         let context = txn.write_state()?.write_context_builder().build()?;
-        txn.add_files(engine.write_parquet(&batch, &context).await?);
+        txn.stage_file_additions(engine.write_parquet(&batch, &context).await?);
     }
     let snapshot = txn
         .commit(engine.as_ref(), &FileSystemCommitter)?

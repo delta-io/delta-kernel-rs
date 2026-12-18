@@ -26,7 +26,7 @@ async fn checkpoint_protection_allows_writes() -> delta_kernel::Result<()> {
         .build(engine.as_ref())?;
     let context = txn.write_state()?.write_context_builder().build()?;
     let data = ArrowEngineData::new(simple_id_batch(&schema, vec![1, 2, 3]));
-    txn.add_files(engine.write_parquet(&data, &context).await?);
+    txn.stage_file_additions(engine.write_parquet(&data, &context).await?);
     let committed = txn
         .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();

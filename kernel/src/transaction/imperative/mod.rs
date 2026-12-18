@@ -189,13 +189,11 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         self
     }
 
-    /// Add files to include in this transaction. This API generally enables the engine to
-    /// add/append/insert data (files) to the table. Note that this API can be called multiple times
-    /// to add multiple batches.
+    /// Stages a batch of metadata for data files the connector has already written.
     ///
-    /// The base schema and supported optional columns for `add_metadata` are described by
-    /// [`Transaction::add_files_schema`].
-    pub fn add_files(&mut self, add_metadata: Box<dyn EngineData>) {
+    /// Each call appends a batch for inclusion in the commit. See [`Transaction::add_files_schema`]
+    /// for the required metadata and supported optional columns.
+    pub fn stage_file_additions(&mut self, add_metadata: Box<dyn EngineData>) {
         self.staged_data_changes
             .add_files_metadata
             .push(add_metadata.into());
@@ -543,8 +541,8 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// Generates Remove actions from scan file metadata.
     ///
     /// This internal method transforms scan row metadata into Remove actions for the Delta log.
-    /// It's called during commit to process files staged via [`remove_files`] or files being
-    /// updated with new deletion vectors via [`update_deletion_vectors`].
+    /// It's called during commit to process files staged via [`stage_file_removals`] or files being
+    /// updated with new deletion vectors via [`stage_deletion_vector_updates`].
     ///
     /// # Parameters
     ///
@@ -557,8 +555,8 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     ///
     /// An iterator of FilteredEngineData containing Remove actions in the log schema format.
     ///
-    /// [`remove_files`]: Transaction::remove_files
-    /// [`update_deletion_vectors`]: Transaction::update_deletion_vectors
+    /// [`stage_file_removals`]: Transaction::stage_file_removals
+    /// [`stage_deletion_vector_updates`]: Transaction::stage_deletion_vector_updates
     #[instrument(name = "txn.gen_removes", skip_all, err)]
     fn generate_remove_actions<T>(
         &self,
@@ -1001,7 +999,7 @@ mod tests {
     fn stage_data_removal(txn: &mut Transaction, removal: DataRemoval, selection_vector: &[bool]) {
         let data = make_scan_files(selection_vector);
         match removal {
-            DataRemoval::RemoveFile => txn.remove_files(data),
+            DataRemoval::RemoveFile => txn.stage_file_removals(data),
             DataRemoval::DeletionVectorUpdate => {
                 let data = data.into();
                 txn.staged_data_changes.dv_matched_files.push(data)
@@ -1022,9 +1020,9 @@ mod tests {
             data_change,
         )
         .build(&engine)?;
-        transaction.add_files(Box::new(ArrowEngineData::new(create_valid_add_file_batch(
-            false, /* all_nullable */
-        ))));
+        transaction.stage_file_additions(Box::new(ArrowEngineData::new(
+            create_valid_add_file_batch(false /* all_nullable */),
+        )));
 
         let (mut adds, _) = transaction.generate_adds(&engine, 0)?;
         let add = ArrowEngineData::try_from_engine_data(adds.next().expect("Add action")?)?;
@@ -1106,7 +1104,7 @@ mod tests {
             }}
         });
         // WHEN: typed add-files metadata uses the exact schema returned by the new API.
-        transaction.add_files(add_files_metadata_with_stats(
+        transaction.stage_file_additions(add_files_metadata_with_stats(
             &stats_schema,
             &input.to_string(),
         ));

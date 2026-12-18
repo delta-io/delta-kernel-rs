@@ -976,7 +976,7 @@ async fn v2_table_with_domain_metadata_and_txn<E: TaskExecutor>(
         |builder| builder,
     )?;
     for sm in scan.scan_metadata(engine.as_ref())? {
-        txn.remove_files(sm?.scan_files);
+        txn.stage_file_removals(sm?.scan_files);
     }
     snapshot = txn
         .commit(engine.as_ref(), &FileSystemCommitter)?
@@ -1496,7 +1496,7 @@ async fn test_v2_sidecar_preserves_dv_and_row_tracking_on_add() -> delta_kernel:
         true,
         |builder| builder,
     )?;
-    txn.update_deletion_vectors(
+    txn.stage_deletion_vector_updates(
         HashMap::from([(path, dv.clone())]),
         scan_files.into_iter().map(Ok),
     )?;
@@ -1537,7 +1537,7 @@ async fn test_v2_sidecar_preserves_dv_and_row_tracking_on_add() -> delta_kernel:
     assert_eq!(read_i32(&["deletionVector", "offset"]), 7);
     assert_eq!(read_i32(&["deletionVector", "sizeInBytes"]), 42);
     assert_eq!(read_i64(&["deletionVector", "cardinality"]), 1);
-    // `update_deletion_vectors` preserves the original `baseRowId` (0 -- first file) and
+    // `stage_deletion_vector_updates` preserves the original `baseRowId` (0 -- first file) and
     // `defaultRowCommitVersion` (1 -- version that first wrote the file).
     assert_eq!(read_i64(&["baseRowId"]), 0);
     assert_eq!(read_i64(&["defaultRowCommitVersion"]), 1);
@@ -1582,7 +1582,7 @@ async fn test_v2_sidecar_default_hint_splits_at_50k() -> delta_kernel::Result<()
             .iter()
             .map(|p| (p.as_str(), 100, 0, Some(1)))
             .collect();
-        txn.add_files(create_add_files_metadata(&add_files_schema, files)?);
+        txn.stage_file_additions(create_add_files_metadata(&add_files_schema, files)?);
         snapshot = txn
             .commit(engine.as_ref(), &FileSystemCommitter)?
             .unwrap_post_commit_snapshot();

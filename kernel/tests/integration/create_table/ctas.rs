@@ -265,7 +265,7 @@ async fn run_ctas_test(
     let add_meta = engine
         .write_parquet(&ArrowEngineData::new(source_data), &write_context)
         .await?;
-    tgt_txn.add_files(add_meta);
+    tgt_txn.stage_file_additions(add_meta);
 
     let commit_result = tgt_txn.commit(engine.as_ref(), &FileSystemCommitter)?;
     let tgt_snapshot = match commit_result {

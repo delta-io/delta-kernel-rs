@@ -60,7 +60,7 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
     ) -> Result<Transaction<T, Self>>;
 
     /// Stages an add-file metadata batch in the selected execution mode.
-    fn add_files<S: 'static>(
+    fn stage_file_additions<S: 'static>(
         &self,
         txn: &mut Transaction<S, Self>,
         metadata: Box<dyn EngineData>,
@@ -68,7 +68,7 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
     ) -> KernelResult<()>;
 
     /// Stages only the selected scan-metadata rows for removal.
-    fn remove_files(
+    fn stage_file_removals(
         &self,
         txn: &mut Transaction<UpdateTable, Self>,
         metadata: FilteredEngineData,
@@ -115,23 +115,23 @@ impl TransactionTestHelper for Imperative {
         T::build(builder, engine)
     }
 
-    fn add_files<S: 'static>(
+    fn stage_file_additions<S: 'static>(
         &self,
         txn: &mut Transaction<S, Self>,
         metadata: Box<dyn EngineData>,
         _state: &Self::State,
     ) -> KernelResult<()> {
-        txn.add_files(metadata);
+        txn.stage_file_additions(metadata);
         Ok(())
     }
 
-    fn remove_files(
+    fn stage_file_removals(
         &self,
         txn: &mut Transaction<UpdateTable, Self>,
         metadata: FilteredEngineData,
         _state: &Self::State,
     ) -> KernelResult<()> {
-        txn.remove_files(metadata);
+        txn.stage_file_removals(metadata);
         Ok(())
     }
 
@@ -185,23 +185,23 @@ impl TransactionTestHelper for Declarative {
         T::build(builder.with_execution_mode::<Self>(), engine)
     }
 
-    fn add_files<S: 'static>(
+    fn stage_file_additions<S: 'static>(
         &self,
         txn: &mut Transaction<S, Self>,
         metadata: Box<dyn EngineData>,
         state: &Self::State,
     ) -> KernelResult<()> {
-        txn.add_files_ref(retain_metadata(state, "adds", metadata)?)?;
+        txn.stage_file_additions_ref(retain_metadata(state, "adds", metadata)?)?;
         Ok(())
     }
 
-    fn remove_files(
+    fn stage_file_removals(
         &self,
         txn: &mut Transaction<UpdateTable, Self>,
         metadata: FilteredEngineData,
         state: &Self::State,
     ) -> KernelResult<()> {
-        txn.remove_files_ref(retain_metadata(
+        txn.stage_file_removals_ref(retain_metadata(
             state,
             "removes",
             metadata.apply_selection_vector()?,
@@ -290,7 +290,7 @@ pub(super) fn add_dummy_file<S: 'static, M: TransactionTestHelper>(
     txn: &mut Transaction<S, M>,
     state: &M::State,
 ) -> KernelResult<()> {
-    helper.add_files(
+    helper.stage_file_additions(
         txn,
         Box::new(ArrowEngineData::new(dummy_add_file(txn)?)),
         state,

@@ -1231,7 +1231,7 @@ async fn test_materialized_partition_columns_excluded_from_stats()
         )]))
         .build()?;
     let result = engine.write_parquet(&data, &write_context).await?;
-    txn.add_files(result);
+    txn.stage_file_additions(result);
     assert!(
         txn.commit(engine.as_ref(), &FileSystemCommitter)?
             .is_committed()
@@ -1335,7 +1335,7 @@ async fn test_materialize_partition_columns_e2e(
         let add = engine
             .write_parquet(&ArrowEngineData::new(make_batch(d1, d2)), &wc)
             .await?;
-        txn.add_files(add);
+        txn.stage_file_additions(add);
     }
     let snapshot = txn
         .commit(engine.as_ref(), &FileSystemCommitter)?

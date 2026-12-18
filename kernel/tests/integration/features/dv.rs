@@ -220,7 +220,7 @@ async fn test_write_deletion_vectors_end_to_end() -> delta_kernel::Result<()> {
         ],
     )?;
 
-    txn.add_files(add_metadata);
+    txn.stage_file_additions(add_metadata);
     let commit_result = txn.commit(engine.as_ref(), &FileSystemCommitter)?;
     assert!(matches!(commit_result, CommitResult::Committed(_)));
 
@@ -252,7 +252,7 @@ async fn test_write_deletion_vectors_end_to_end() -> delta_kernel::Result<()> {
     let mut dv_map = HashMap::new();
     dv_map.insert(data_file_path_1.clone(), dv_descriptor_1);
 
-    txn.update_deletion_vectors(dv_map, scan_files.into_iter().map(Ok))?;
+    txn.stage_deletion_vector_updates(dv_map, scan_files.into_iter().map(Ok))?;
     let commit_result = txn.commit(engine.as_ref(), &FileSystemCommitter)?;
     assert!(matches!(commit_result, CommitResult::Committed(_)));
 
@@ -293,13 +293,13 @@ async fn test_write_deletion_vectors_end_to_end() -> delta_kernel::Result<()> {
     dv_map2.insert(data_file_path_2.clone(), dv_descriptor_2);
 
     // Test multiple calls
-    txn.update_deletion_vectors(
+    txn.stage_deletion_vector_updates(
         dv_map1,
         get_scan_files(snapshot.clone(), engine.as_ref())?
             .into_iter()
             .map(Ok),
     )?;
-    txn.update_deletion_vectors(
+    txn.stage_deletion_vector_updates(
         dv_map2,
         get_scan_files(snapshot.clone(), engine.as_ref())?
             .into_iter()
@@ -511,7 +511,7 @@ async fn test_dv_update_stats_tight_bound(
     let scan_files = get_scan_files(snapshot, engine.as_ref())?;
     let mut dv_map = HashMap::new();
     dv_map.insert(data_file_path.to_string(), dv_descriptor);
-    txn.update_deletion_vectors(dv_map, scan_files.into_iter().map(Ok))?;
+    txn.stage_deletion_vector_updates(dv_map, scan_files.into_iter().map(Ok))?;
     txn.commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 

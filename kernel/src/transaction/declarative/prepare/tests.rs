@@ -120,7 +120,7 @@ fn assembles_create_actions_with_commit_info_first(
                 .cloned()
                 .map(|action| action.with_tags(json!({"key": "value"})))
                 .collect::<Vec<_>>();
-            txn.add_files_ref(make_ref(&executor, &actions)?)?;
+            txn.stage_file_additions_ref(make_ref(&executor, &actions)?)?;
         }
     }
 
@@ -229,11 +229,11 @@ fn rejects_add_relations_with_different_optional_columns(
     .with_table_properties([("delta.enableRowTracking", row_tracking.to_string())])
     .with_execution_mode::<Declarative>()
     .build(&engine)?;
-    txn.add_files_ref(make_ref(
+    txn.stage_file_additions_ref(make_ref(
         &executor,
         &[add_with_stats("a", Stats::with_num_records(3))],
     )?)?;
-    txn.add_files_ref(make_ref(
+    txn.stage_file_additions_ref(make_ref(
         &executor,
         &[add_with_stats("b", Stats::with_num_records(2)).with_tags(json!({"key": "value"}))],
     )?)?;
@@ -254,7 +254,7 @@ fn assembles_append_without_row_tracking_fields() -> Result<()> {
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_execution_mode::<Declarative>()
         .build(engine.as_ref())?;
-    txn.add_files_ref(make_ref(
+    txn.stage_file_additions_ref(make_ref(
         &executor,
         &[add_with_stats("new.parquet", Stats::with_num_records(3))
             .with_stats_schema(txn.stats_schema()?)],
@@ -318,7 +318,7 @@ fn rejects_invalid_num_records_when_assigning_row_ids(#[case] stats: Stats) -> R
     .with_execution_mode::<Declarative>()
     .build(&engine)?;
     let stats_schema = txn.stats_schema()?;
-    txn.add_files_ref(make_ref(
+    txn.stage_file_additions_ref(make_ref(
         &executor,
         &[
             add_with_stats("valid.parquet", Stats::with_num_records(3))
@@ -408,13 +408,13 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
                 .with_stats_schema(txn.stats_schema()?)],
         )?;
         if add_file {
-            txn.add_files_ref(adds.clone())?;
+            txn.stage_file_additions_ref(adds.clone())?;
         }
         if empty_add_relation {
             let empty_adds = PlanBuilder::relation_source(adds)
                 .filter(Predicate::FALSE)?
                 .build()?;
-            txn.add_files_ref(executor.execute_and_retain("empty_adds", empty_adds)?)?;
+            txn.stage_file_additions_ref(executor.execute_and_retain("empty_adds", empty_adds)?)?;
         }
     }
     let schema = scan_row_schema_with_parsed_columns(
@@ -435,7 +435,7 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
         remove["stats"] = json!(null);
         remove[STATS_PARSED_NAME] = json!({"numRecords": 5});
     }
-    txn.remove_files_ref(stage_rows(&executor, schema, [remove])?)?;
+    txn.stage_file_removals_ref(stage_rows(&executor, schema, [remove])?)?;
 
     // WHEN: A remove, optional add, and optional empty add relation are prepared with domain
     // removals.

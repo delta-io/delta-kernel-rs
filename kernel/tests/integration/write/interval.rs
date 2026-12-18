@@ -95,7 +95,7 @@ mod supported {
         let add_files_metadata = engine
             .write_parquet(&ArrowEngineData::new(data.clone()), &write_context)
             .await?;
-        txn.add_files(add_files_metadata);
+        txn.stage_file_additions(add_files_metadata);
         let snapshot = txn
             .commit(engine.as_ref(), &FileSystemCommitter)?
             .unwrap_post_commit_snapshot();

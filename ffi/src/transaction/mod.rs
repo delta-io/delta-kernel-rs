@@ -5154,7 +5154,7 @@ mod tests {
             add_files_schema,
             vec![(&data_file_path, parquet_len as i64, 1_000_000, Some(4))],
         )?;
-        add_txn.add_files(add_metadata);
+        add_txn.stage_file_additions(add_metadata);
         let _ = add_txn
             .commit(kernel_engine.as_ref(), &FileSystemCommitter)?
             .unwrap_committed();

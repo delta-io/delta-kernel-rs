@@ -204,6 +204,12 @@ message MaxNonNullByAgg {
   delta.kernel.expressions.ColumnName null_sentinel = 2;
   delta.kernel.expressions.ColumnName key = 3;
 }
+// Up to `limit` non-NULL values per group, in unspecified order; a `limit` of 0 always yields
+// empty lists. See `Agg::collect_list`.
+message CollectListAgg {
+  delta.kernel.expressions.ColumnName value = 1;
+  uint32 limit = 2;
+}
 
 message Agg {
   oneof func {
@@ -215,6 +221,7 @@ message Agg {
     CountAgg count = 6;
     CountStarAgg count_star = 7;
     FirstNonNullAgg first_non_null = 8;
+    CollectListAgg collect_list = 9;
   }
 }
 

@@ -4,6 +4,10 @@ description: 'Claude maintainer-level Rust + Delta protocol review.'
 skills: none
 tool_groups:
   projects: false
+  scheduled_tasks: false
+  agent_discovery: false
+  comments: false
+  policies: false
 executor:
   type: omnigent
   model: maintainer-claude
