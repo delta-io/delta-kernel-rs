@@ -32,7 +32,9 @@ use crate::actions::{CheckpointAction, LastManifestCommit};
 use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA_SCHEMA};
 #[cfg(feature = "declarative-plans")]
 use crate::checkpoint::CheckpointInfo;
-use crate::checkpoint::{CheckpointSpec, CheckpointWriter, SelectedCheckpointType};
+use crate::checkpoint::{
+    CheckpointSpec, CheckpointWriter, SelectedCheckpointType, WrittenCheckpointInfo,
+};
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
 #[cfg(feature = "declarative-cdf-in-dev")]
 use crate::commit_range::TableState;
@@ -2163,25 +2165,7 @@ impl Snapshot {
             "duration_ns",
             u64::try_from((end - start).as_nanos()).unwrap_or(u64::MAX),
         );
-        let checkpoint_type = writer.checkpoint_type();
-        writer.finish(engine, &info, write_start)?;
-        let checkpoint_log_path = ParsedLogPath::new(info.file_meta).ok_or_else(|| {
-            KernelError::internal_error("Checkpoint path could not be parsed as a log path")
-        })?;
-        let new_log_segment = self
-            .log_segment
-            .try_new_with_checkpoint(checkpoint_log_path)?;
-        // Carry only an at-version CRC forward: the checkpoint drops the commits below it, so a
-        // stale base could no longer be advanced over them.
-        let mut new_snapshot = Snapshot::new_with_crc(
-            new_log_segment,
-            self.table_configuration().clone(),
-            self.crc_at_version().cloned(),
-            self.built_as_latest,
-            false, /* skipped_new_checkpoints */
-        )?;
-        new_snapshot.retained_checkpoint_type = Some(checkpoint_type);
-        let new_snapshot = Arc::new(new_snapshot);
+        let new_snapshot = writer.finish(engine, &info, write_start)?;
         span.record(
             "size_in_bytes",
             info.last_checkpoint_stats.size_in_bytes as u64,
@@ -2194,6 +2178,38 @@ impl Snapshot {
         span.record("num_actions", info.last_checkpoint_stats.num_actions as u64);
         span.record("num_sidecars", info.num_sidecars);
         Ok((CheckpointWriteResult::Written, new_snapshot))
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn with_new_checkpoint_info(mut self, info: CheckpointInfo) -> SnapshotRef {
+        self.log_segment.last_checkpoint_metadata = Some(info.last_checkpoint().clone());
+        self.checkpoint_info = OnceLock::from(Some(Arc::new(info)));
+        Arc::new(self)
+    }
+
+    pub(crate) fn with_written_checkpoint(
+        &self,
+        info: &WrittenCheckpointInfo,
+        checkpoint_type: SelectedCheckpointType,
+        skipped_new_checkpoints: bool,
+    ) -> Result<Self> {
+        let checkpoint_log_path = ParsedLogPath::new(info.file_meta.clone()).ok_or_else(|| {
+            KernelError::internal_error("Checkpoint path could not be parsed as a log path")
+        })?;
+        let new_log_segment = self
+            .log_segment
+            .try_new_with_checkpoint(checkpoint_log_path)?;
+        // Carry only an at-version CRC forward: the checkpoint drops the commits below it, so a
+        // stale base could no longer be advanced over them.
+        let mut new_snapshot = Snapshot::new_with_crc(
+            new_log_segment,
+            self.table_configuration().clone(),
+            self.crc_at_version().cloned(),
+            self.built_as_latest,
+            skipped_new_checkpoints,
+        )?;
+        new_snapshot.retained_checkpoint_type = Some(checkpoint_type);
+        Ok(new_snapshot)
     }
 
     /// Publishes all catalog commits at this table version. Applicable only to catalog-managed

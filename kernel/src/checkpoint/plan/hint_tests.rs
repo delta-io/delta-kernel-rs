@@ -312,6 +312,7 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     let previous = (state == "predecessor")
         .then(|| file_bytes(&inner, &hint_path))
         .transpose()?;
+    let original_segment = snapshot.log_segment().clone();
     let executor = Arc::new(FailHintWrite {
         inner: inner.require_plan_executor()?,
         already_exists: auto,
@@ -337,7 +338,8 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     assert!(matches!(error, Error::Kernel(error)
         if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
     assert_eq!(file_bytes(&engine, &path)?, data);
-    // THEN: the old hint is unchanged, or no hint was created.
+    // THEN: both the cached and stored hints are unchanged.
+    assert_eq!(snapshot.log_segment(), &original_segment);
     if let Some(previous) = previous {
         assert_eq!(file_bytes(&engine, &hint_path)?, previous);
     } else {
@@ -502,7 +504,10 @@ async fn checkpoint_reports_real_write_and_retry(
         let result = writer.write_declarative_checkpoint(&engine);
         // THEN: failures retain their original error, rather than an error inferred from metrics.
         match outcome {
-            "success" => result?,
+            "success" => {
+                let returned = result?;
+                assert_eq!(Arc::ptr_eq(&snapshot, &returned), scenario == "newer_hint");
+            }
             "file_already_exists" => {
                 assert!(matches!(result.unwrap_err(), Error::Kernel(error)
                     if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));

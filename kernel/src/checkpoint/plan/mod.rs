@@ -24,7 +24,8 @@ use crate::scan::{PartitionValuesOptions, StatsOptions};
 use crate::schema::{SchemaRef, ToSchema};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::{
-    DeltaError, Engine, Error, FileMeta, FileMetaRaw, KernelError, KernelResult, Result, Version,
+    DeltaError, Engine, Error, FileMeta, FileMetaRaw, KernelError, KernelResult, Result,
+    SnapshotRef, Version,
 };
 
 // Maximum allowed checkpoint schema size in UTF-16 code units.
@@ -44,6 +45,9 @@ impl CheckpointWriter {
     /// Fails if this version is checkpointed or the target file exists.
     /// The executor must write hints atomically. If the hint write fails, the checkpoint remains.
     ///
+    /// Returns a new snapshot with the written checkpoint and its metadata cached. If a newer
+    /// hint prevents publication, returns the original snapshot.
+    ///
     /// Emits exactly one [`crate::metrics::MetricEvent::DeclarativeCheckpointWriteCompleted`] for
     /// every outcome, with stage timings, validated output and hint outcome, including partial
     /// state on errors.
@@ -53,7 +57,7 @@ impl CheckpointWriter {
         fields(enable_call_frame, metric_context, version = self.snapshot.version()),
         err
     )]
-    pub fn write_declarative_checkpoint(&self, engine: &dyn Engine) -> Result<()> {
+    pub fn write_declarative_checkpoint(&self, engine: &dyn Engine) -> Result<SnapshotRef> {
         let start = Instant::now();
         let mut report = self.declarative_checkpoint_write_report();
         tracing::Span::current().record("metric_context", tracing::field::debug(&report.ctx));
@@ -62,12 +66,9 @@ impl CheckpointWriter {
                 let executor = executor.as_ref();
                 let metrics = CheckpointMetrics::disabled();
                 match self.write_with_plan(engine, executor, &metrics, &mut report) {
-                    Ok((info, schema)) => self.write_checkpoint_hint(
-                        executor,
-                        &info.last_checkpoint_stats,
-                        schema,
-                        &mut report,
-                    ),
+                    Ok((info, schema)) => {
+                        self.finish_snapshot_checkpoint(executor, &info, schema, &mut report, true)
+                    }
                     Err(error) => Err(error),
                 }
             }
@@ -75,7 +76,7 @@ impl CheckpointWriter {
         };
         report.duration_ns = elapsed_ns(start);
         emit_declarative_checkpoint_write_completed(&report);
-        result.map(drop)
+        result
     }
 
     pub(super) fn declarative_checkpoint_write_report(&self) -> DeclarativeCheckpointWriteReport {
@@ -135,7 +136,7 @@ impl CheckpointWriter {
         executor: &dyn PlanExecutor,
         info: &WrittenCheckpointInfo,
         write_start: Instant,
-    ) -> Result<()> {
+    ) -> Result<SnapshotRef> {
         let mut report = self
             .write_report
             .take()
@@ -144,11 +145,45 @@ impl CheckpointWriter {
             .checkpoint_schema
             .take()
             .ok_or_else(|| KernelError::internal_error("Missing checkpoint schema"))?;
-        let result =
-            self.write_checkpoint_hint(executor, &info.last_checkpoint_stats, schema, &mut report);
+        let result = self.finish_snapshot_checkpoint(executor, info, schema, &mut report, false);
         report.duration_ns = elapsed_ns(write_start);
         emit_declarative_checkpoint_write_completed(&report);
-        result.map(drop)
+        result
+    }
+
+    fn finish_snapshot_checkpoint(
+        &self,
+        executor: &dyn PlanExecutor,
+        info: &WrittenCheckpointInfo,
+        schema: SchemaRef,
+        report: &mut DeclarativeCheckpointWriteReport,
+        standalone: bool,
+    ) -> Result<SnapshotRef> {
+        let snapshot = self.snapshot.with_written_checkpoint(
+            info,
+            self.checkpoint_type(),
+            standalone && self.snapshot.skipped_new_checkpoints(),
+        )?;
+        let hint = self.write_checkpoint_hint(
+            executor,
+            &info.last_checkpoint_stats,
+            schema.clone(),
+            report,
+        )?;
+        let Some(hint) = hint else {
+            return Ok(if standalone {
+                self.snapshot.clone()
+            } else {
+                Arc::new(snapshot)
+            });
+        };
+        Ok(snapshot.with_new_checkpoint_info(CheckpointInfo {
+            checkpoint_type: self.checkpoint_type(),
+            leaf_checkpoint_schema: schema,
+            sidecars: [].into(),
+            size_in_bytes: info.file_meta.size,
+            last_checkpoint: Box::new(hint),
+        }))
     }
 
     fn write_with_plan(

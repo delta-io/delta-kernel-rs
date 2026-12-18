@@ -800,13 +800,19 @@ impl CheckpointWriter {
         info: &WrittenCheckpointInfo,
         #[cfg_attr(not(feature = "declarative-plans"), allow(unused_variables))]
         write_start: Instant,
-    ) -> Result<()> {
+    ) -> Result<SnapshotRef> {
         #[cfg(feature = "declarative-plans")]
         if let Some(executor) = self.executor.clone() {
             return self.finish_with_plan(executor.as_ref(), info, write_start);
         }
+        let snapshot = self.snapshot.clone();
+        let checkpoint_type = self.checkpoint_type();
         self.finalize(engine, &info.last_checkpoint_stats)?;
-        Ok(())
+        Ok(Arc::new(snapshot.with_written_checkpoint(
+            info,
+            checkpoint_type,
+            false,
+        )?))
     }
 
     pub(crate) fn checkpoint_type(&self) -> SelectedCheckpointType {
