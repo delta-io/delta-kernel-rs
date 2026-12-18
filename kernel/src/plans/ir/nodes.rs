@@ -43,6 +43,7 @@ pub enum Operator {
     // TODO(#3517): Unify JSON and Parquet scan/write nodes.
     ScanParquet(ScanParquet),
     ScanJson(ScanJson),
+    ListFiles(ListFiles),
     Values(Values),
     /// Reads all rows of a relation previously retained by the engine. The [`RelationRef`]'s
     /// schema is this node's output schema.
@@ -73,6 +74,42 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "size": LONG,
     not_null "last_modified": LONG,
 };
+
+/// Output schema of [`ListFiles`]: plain decoded `absolute_path` and `relative_path` strings, size
+/// in bytes, `is_dir`, and `last_modified` in milliseconds since the Unix epoch.
+pub static LIST_FILES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null "absolute_path": STRING,
+    not_null "relative_path": STRING,
+    not_null "size": LONG,
+    not_null "is_dir": BOOLEAN,
+    not_null "last_modified": LONG,
+};
+
+/// Recursively lists files and directory entries beneath a hierarchical table-root URL.
+///
+/// # Implementation Contract
+///
+/// - `relative_path` MUST be a plain decoded path relative to `base_url`. `absolute_path` MUST
+///   append it to the decoded base, preserving `scheme:[//authority]` verbatim.
+/// - `is_dir` MUST identify directory rows, whose paths MUST end in `/`.
+/// - `last_modified` MUST be the backend mtime, or `i64::MAX` when unavailable.
+/// - Empty directories MUST be included when reported by the backend. Ordering is unspecified.
+/// - Implementations MUST NOT apply Delta-specific filtering; filtering and URI encoding are
+///   caller-owned.
+#[derive(Debug, Clone)]
+pub struct ListFiles {
+    /// Hierarchical directory URL ending in `/`.
+    pub base_url: Url,
+    /// Declared output schema; builders use [`LIST_FILES_SCHEMA`].
+    pub schema: SchemaRef,
+}
+
+impl ListFiles {
+    /// The declared schema for this operator's output.
+    pub fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+}
 
 /// Writes all rows from one or more input relations to a single newline-delimited JSON file at
 /// `file_path`.
