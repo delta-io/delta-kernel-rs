@@ -430,8 +430,7 @@ fn validate_updated_field(
             // `AnnotationReconciler` examines the annotations of all fields that stay, including
             // changes that the diff does not show.
             FieldChangeKind::MetadataChanged { .. } => validate_current_default(update)?,
-            FieldChangeKind::Renamed
-            | FieldChangeKind::NullabilityLoosened
+            FieldChangeKind::NullabilityLoosened
             | FieldChangeKind::ContainerNullabilityLoosened { .. } => {}
         }
     }
