@@ -7,6 +7,7 @@ use delta_kernel_ffi_macros::catch_panics;
 use rstest::rstest;
 
 use super::catch_panic;
+use crate::engine_funcs::{FileReadResultIterator, free_read_result_iter, read_result_next};
 use crate::error::allocation::{DeltaErrorInfo, KernelErrorInfo};
 use crate::error::{ErrorAllocators, ExternResult, FFIKernelError, IntoExternResult};
 use crate::ffi_test_utils::{
@@ -15,8 +16,8 @@ use crate::ffi_test_utils::{
 };
 use crate::handle::Handle;
 use crate::{
-    ExternEngine, SharedExternEngine, free_engine, get_snapshot_builder, kernel_string_slice,
-    snapshot_builder_build,
+    ExclusiveEngineData, ExternEngine, NullableCvoid, SharedExternEngine, free_engine,
+    free_engine_data, get_snapshot_builder, kernel_string_slice, snapshot_builder_build,
 };
 
 struct PanicOnDrop;
@@ -262,6 +263,46 @@ fn snapshot_builder_keeps_allocator_alive_during_unwind() {
     );
 }
 
+#[test]
+fn read_result_next_retires_iterator_after_panic_but_not_after_error() {
+    extern "C" fn visit(context: NullableCvoid, data: Handle<ExclusiveEngineData>) {
+        unsafe {
+            context.unwrap().cast::<bool>().as_ptr().write(true);
+            free_engine_data(data);
+        }
+    }
+
+    // GIVEN an iterator that first returns an ordinary error, then panics
+    let mut advances = 0;
+    let data = Box::new(std::iter::from_fn(move || {
+        advances += 1;
+        match advances {
+            1 => Some(Err(KernelError::MissingVersion(7))),
+            2 => panic!("iterator panicked after advancing"),
+            _ => panic!("retired iterator advanced"),
+        }
+    }));
+    let engine = error_only_engine_handle();
+    let iterator = FileReadResultIterator::into_handle(data, unsafe { engine.into_inner() });
+    let mut visited = false;
+    let context = Some(std::ptr::NonNull::from(&mut visited).cast());
+    let next = || unsafe { read_result_next(iterator.shallow_copy(), context, visit) };
+
+    // WHEN the connector advances it three times and frees it
+    let (first, second, third) = (next(), next(), next());
+    unsafe { free_read_result_iter(iterator) };
+
+    // THEN only the panic retires it and the visitor is never called
+    assert_error(first, FFIKernelError::MissingVersionError, "7");
+    assert_error(
+        second,
+        FFIKernelError::InternalError,
+        "iterator panicked after advancing",
+    );
+    assert_error(third, FFIKernelError::InternalError, "iterator is retired");
+    assert!(!visited);
+}
+
 #[cfg(feature = "declarative-plans")]
 mod plan_based {
     use std::sync::Arc;
@@ -283,6 +324,10 @@ mod plan_based {
     use crate::handle::Handle;
     use crate::scan::{
         free_scan, scan_builder, scan_builder_build, scan_declarative_metadata_plan,
+    };
+    use crate::transaction::{
+        KernelUpdateTableOperation, free_update_table_txn, new_update_table_txn_builder,
+        update_table_txn_builder_build,
     };
     use crate::{
         ExternEngine, OptionalValue, SharedExternEngine, free_engine, free_snapshot,
@@ -308,6 +353,7 @@ mod plan_based {
     #[rstest]
     #[case::snapshot(0, "builder.rs:")]
     #[case::scan_plan(1, "scan.rs:")]
+    #[case::transaction_build(2, "update_table.rs:")]
     #[tokio::test]
     async fn planning_succeeds_after_panic(#[case] panic_stage: u8, #[case] expected: &str) {
         // GIVEN a table and an engine that can panic on its next planning call
@@ -358,6 +404,24 @@ mod plan_based {
         let bytes = unsafe { bytes.into_vec() };
         let op = proto::Operation::decode(bytes.as_slice()).unwrap();
         assert!(matches!(op.op, Some(proto::operation::Op::QueryPlan(_))));
+        if panic_stage == 2 {
+            let engine_info = "panic-test/1.0";
+            let transaction = || unsafe {
+                let builder = ok_or_panic(new_update_table_txn_builder(
+                    snapshot.shallow_copy(),
+                    KernelUpdateTableOperation::Write,
+                    kernel_string_slice!(engine_info),
+                    true,
+                    engine.shallow_copy(),
+                ));
+                update_table_txn_builder_build(builder, engine.shallow_copy())
+            };
+            // WHEN building a transaction panics once
+            external.fail_next.store(true, Ordering::SeqCst);
+            assert_error(transaction(), FFIKernelError::InternalError, expected);
+            // THEN a retried transaction build succeeds
+            unsafe { free_update_table_txn(ok_or_panic(transaction())) };
+        }
         unsafe {
             free_scan(scan);
             free_snapshot(snapshot);

@@ -54,7 +54,7 @@ use url::Url;
 use crate::delta_types::{FfiColumnName, FfiNullableStringMap};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::engine_funcs::FileMeta;
-use crate::error::{ExternResult, IntoExternResult};
+use crate::error::ExternResult;
 use crate::handle::Handle;
 use crate::scan::EngineSchema;
 use crate::schema_visitor::{KernelSchemaVisitorState, extract_kernel_schema};
@@ -188,15 +188,27 @@ mod tests {
 
     const ZERO_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
-    struct IoErrorCommitter;
+    struct FailingCommitter {
+        panics: bool,
+        drops: Arc<AtomicUsize>,
+    }
 
-    impl Committer for IoErrorCommitter {
+    impl Drop for FailingCommitter {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Committer for FailingCommitter {
         fn commit(
             &self,
             _engine: &dyn delta_kernel::Engine,
             _actions: Box<dyn delta_kernel::KernelResultIterator<FilteredEngineData> + '_>,
             _commit_metadata: delta_kernel::committer::CommitMetadata,
         ) -> KernelResult<delta_kernel::committer::CommitResponse> {
+            if self.panics {
+                panic!("commit fixture panic");
+            }
             Err(delta_kernel::KernelError::IOError(std::io::Error::other(
                 "simulated IO error",
             )))
@@ -211,7 +223,7 @@ mod tests {
             _engine: &dyn delta_kernel::Engine,
             _publish_metadata: delta_kernel::committer::PublishMetadata,
         ) -> KernelResult<()> {
-            Ok(())
+            unreachable!()
         }
     }
 
@@ -3619,10 +3631,22 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::retryable(
+        false,
+        FFIKernelError::UnsupportedError,
+        "retryable transaction not supported in FFI"
+    )]
+    #[case::panic(true, FFIKernelError::InternalError, "commit fixture panic")]
     #[tokio::test]
-    async fn update_table_retryable_error_is_reported_through_ffi() -> KernelResult<()> {
+    async fn update_table_commit_errors_are_reported_through_ffi(
+        #[case] panics: bool,
+        #[case] error: FFIKernelError,
+        #[case] message: &str,
+    ) -> KernelResult<()> {
+        // GIVEN a transaction with a drop-counting committer that errors or panics
         let (table_url, _store, engine) =
-            setup_domain_metadata_table("test_update_retryable_error", false).await?;
+            setup_domain_metadata_table("test_update_commit_errors", false).await?;
         let snapshot =
             unsafe { build_snapshot(ffi_str(table_url.as_str()), engine.shallow_copy()) };
         let builder = unsafe {
@@ -3634,7 +3658,11 @@ mod tests {
                 engine.shallow_copy(),
             ))
         };
-        let committer: Box<dyn Committer> = Box::new(IoErrorCommitter);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let committer: Box<dyn Committer> = Box::new(FailingCommitter {
+            panics,
+            drops: drops.clone(),
+        });
         let txn = ok_or_panic(unsafe {
             update_table_txn_builder_build_with_committer(
                 builder,
@@ -3642,15 +3670,17 @@ mod tests {
                 committer.into(),
             )
         });
-        assert_extern_result_error_contains(
-            unsafe { update_table_txn_commit(txn, engine.shallow_copy()) },
-            FFIKernelError::UnsupportedError,
-            "retryable transaction not supported in FFI",
-        );
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        // WHEN the consuming commit fails
+        let result = unsafe { update_table_txn_commit(txn, engine.shallow_copy()) };
         unsafe {
             free_snapshot(snapshot);
             free_engine(engine);
         }
+        // THEN the caller gets the expected error and the committer is dropped once
+        assert_extern_result_error_contains(result, error, message);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
         Ok(())
     }
 
