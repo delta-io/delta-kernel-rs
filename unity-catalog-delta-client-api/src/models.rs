@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +52,11 @@ pub enum DeltaTableRequirement {
 }
 
 /// A typed update to apply atomically as part of an `update_table` call.
+///
+/// Each update other than `AddCommit` and `SetLatestBackfilledVersion` changes one part of the
+/// table state the catalog stores. Send them in the same request as the `AddCommit` whose commit
+/// makes that change, so the catalog state and the Delta log change together. The wire format is
+/// the UC Delta REST API (`api/delta.yaml` in the Unity Catalog repository).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "kebab-case")]
 pub enum DeltaTableUpdate {
@@ -62,6 +67,48 @@ pub enum DeltaTableUpdate {
         #[serde(rename = "latest-published-version")]
         latest_published_version: i64,
     },
+    /// Replace the table schema. `columns` is in UC's column format: the Delta `StructType` JSON,
+    /// including field metadata, with kebab-case keys for nested types (`element-type`,
+    /// `contains-null`, `key-type`, `value-type`, `value-contains-null`).
+    SetColumns { columns: serde_json::Value },
+    /// Replace the partition column names.
+    SetPartitionColumns {
+        #[serde(rename = "partition-columns")]
+        partition_columns: Vec<String>,
+    },
+    /// Replace the table comment.
+    SetTableComment { comment: String },
+    /// Set table properties to new values. Other properties do not change.
+    SetProperties { updates: HashMap<String, String> },
+    /// Remove table properties.
+    RemoveProperties { removals: Vec<String> },
+    /// Replace the table protocol.
+    SetProtocol { protocol: Protocol },
+    /// Set domain metadata, keyed by domain name. Each value is the domain's configuration as
+    /// JSON. UC stores only the `delta.clustering` and `delta.rowTracking` domains.
+    SetDomainMetadata {
+        updates: HashMap<String, serde_json::Value>,
+    },
+    /// Remove domain metadata.
+    RemoveDomainMetadata { domains: Vec<String> },
+}
+
+impl DeltaTableUpdate {
+    /// The wire name of this update, such as `"set-properties"`.
+    pub(crate) fn action(&self) -> &'static str {
+        match self {
+            Self::AddCommit { .. } => "add-commit",
+            Self::SetLatestBackfilledVersion { .. } => "set-latest-backfilled-version",
+            Self::SetColumns { .. } => "set-columns",
+            Self::SetPartitionColumns { .. } => "set-partition-columns",
+            Self::SetTableComment { .. } => "set-table-comment",
+            Self::SetProperties { .. } => "set-properties",
+            Self::RemoveProperties { .. } => "remove-properties",
+            Self::SetProtocol { .. } => "set-protocol",
+            Self::SetDomainMetadata { .. } => "set-domain-metadata",
+            Self::RemoveDomainMetadata { .. } => "remove-domain-metadata",
+        }
+    }
 }
 
 /// The three-part identifier for a UC table (catalog, schema, table), used to route requests.
@@ -108,9 +155,8 @@ impl UpdateTableRequest {
     ///
     /// # Errors
     ///
-    /// Returns an error if a singleton entry appears more than once. The UC `updateTable` endpoint
-    /// accepts at most one each of `AssertTableUuid`, `AssertEtag`, `AddCommit`, and
-    /// `SetLatestBackfilledVersion`.
+    /// Returns [`Error::InvalidRequest`](crate::error::Error::InvalidRequest) if the request
+    /// breaks the UC `updateTable` shape rules. See [`validate`](Self::validate).
     pub fn new(
         requirements: Vec<DeltaTableRequirement>,
         updates: Vec<DeltaTableUpdate>,
@@ -119,37 +165,75 @@ impl UpdateTableRequest {
             requirements,
             updates,
         };
-        let num_requirements = |is_variant: fn(&DeltaTableRequirement) -> bool| {
-            request
-                .requirements
-                .iter()
-                .filter(|r| is_variant(r))
-                .count()
-        };
-        if num_requirements(|r| matches!(r, DeltaTableRequirement::AssertTableUuid { .. })) > 1 {
-            return Err(crate::error::Error::Generic(
-                "update_table request must not contain more than one AssertTableUuid requirement"
-                    .to_string(),
-            ));
-        }
-        if num_requirements(|r| matches!(r, DeltaTableRequirement::AssertEtag { .. })) > 1 {
-            return Err(crate::error::Error::Generic(
-                "update_table request must not contain more than one AssertEtag requirement"
-                    .to_string(),
-            ));
-        }
-        request.try_extract_staged_commit()?;
-        let num_updates = |is_variant: fn(&DeltaTableUpdate) -> bool| {
-            request.updates.iter().filter(|u| is_variant(u)).count()
-        };
-        if num_updates(|u| matches!(u, DeltaTableUpdate::SetLatestBackfilledVersion { .. })) > 1 {
-            return Err(crate::error::Error::Generic(
-                "update_table request must not contain more than one SetLatestBackfilledVersion \
-                 update"
-                    .to_string(),
-            ));
-        }
+        request.validate()?;
         Ok(request)
+    }
+
+    /// Checks the UC `updateTable` shape rules: at most one requirement and one update of each
+    /// type, and no property key or domain that is both set and removed. A client can call this to
+    /// reject a request that was built or changed through the public fields before it sends it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidRequest`](crate::error::Error::InvalidRequest) for the first rule
+    /// the request breaks.
+    pub fn validate(&self) -> crate::error::Result<()> {
+        let invalid = |message: String| Err(crate::error::Error::InvalidRequest(message));
+        let mut requirement_types = HashSet::new();
+        for requirement in &self.requirements {
+            let name = match requirement {
+                DeltaTableRequirement::AssertTableUuid { .. } => "AssertTableUuid",
+                DeltaTableRequirement::AssertEtag { .. } => "AssertEtag",
+            };
+            if !requirement_types.insert(name) {
+                return invalid(format!(
+                    "update_table request must not contain more than one {name} requirement"
+                ));
+            }
+        }
+        self.try_extract_staged_commit()?;
+        let mut update_types = HashSet::new();
+        for update in &self.updates {
+            if !update_types.insert(update.action()) {
+                return invalid(format!(
+                    "update_table request must not contain more than one {} update",
+                    update.action()
+                ));
+            }
+        }
+        let mut removed_keys = HashSet::new();
+        let mut removed_domains = HashSet::new();
+        for update in &self.updates {
+            match update {
+                DeltaTableUpdate::RemoveProperties { removals } => removed_keys.extend(removals),
+                DeltaTableUpdate::RemoveDomainMetadata { domains } => {
+                    removed_domains.extend(domains)
+                }
+                _ => {}
+            }
+        }
+        for update in &self.updates {
+            match update {
+                DeltaTableUpdate::SetProperties { updates } => {
+                    if let Some(key) = updates.keys().find(|key| removed_keys.contains(key)) {
+                        return invalid(format!(
+                            "update_table request must not both set and remove the property \
+                             '{key}'"
+                        ));
+                    }
+                }
+                DeltaTableUpdate::SetDomainMetadata { updates } => {
+                    if let Some(domain) = updates.keys().find(|d| removed_domains.contains(d)) {
+                        return invalid(format!(
+                            "update_table request must not both set and remove the domain \
+                             '{domain}'"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// The table UUID asserted by this request's `AssertTableUuid` requirement, if present.
@@ -183,6 +267,19 @@ impl UpdateTableRequest {
                 "update_table request must not contain more than one AddCommit update".to_string(),
             )),
         }
+    }
+
+    /// The updates that change the table state UC stores, such as the schema, properties, and
+    /// protocol: every update other than `AddCommit` and `SetLatestBackfilledVersion`, in request
+    /// order.
+    pub fn table_state_updates(&self) -> impl Iterator<Item = &DeltaTableUpdate> {
+        self.updates.iter().filter(|update| {
+            !matches!(
+                update,
+                DeltaTableUpdate::AddCommit { .. }
+                    | DeltaTableUpdate::SetLatestBackfilledVersion { .. }
+            )
+        })
     }
 
     /// The latest backfilled (published) version in this request's updates, if present.
@@ -240,7 +337,7 @@ pub struct TableMetadata {
     pub created_time: i64,
     /// Last update time in epoch milliseconds.
     pub updated_time: i64,
-    /// Schema as a Delta `StructType` JSON value.
+    /// Schema in UC's column format. See [`DeltaTableUpdate::SetColumns`].
     pub columns: serde_json::Value,
     /// Partition column names, in declaration order.
     #[serde(default)]
@@ -342,7 +439,7 @@ pub struct CreateTableRequest {
     /// Optional table comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
-    /// Typed Delta schema: a `StructType` JSON value.
+    /// Schema in UC's column format. See [`DeltaTableUpdate::SetColumns`].
     pub columns: serde_json::Value,
     /// Partition column names, in declaration order.
     #[serde(default)]
@@ -426,6 +523,8 @@ pub struct FileSizeHistogram {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
 
     #[test]
@@ -486,6 +585,164 @@ mod tests {
         .unwrap();
         assert_eq!(v["action"], "set-latest-backfilled-version");
         assert_eq!(v["latest-published-version"], 9);
+    }
+
+    #[rstest]
+    #[case::add_commit(
+        DeltaTableUpdate::AddCommit { commit: sample_commit() },
+        serde_json::json!({"action": "add-commit", "commit": serde_json::to_value(sample_commit()).unwrap()})
+    )]
+    #[case::set_latest_backfilled_version(
+        DeltaTableUpdate::SetLatestBackfilledVersion { latest_published_version: 9 },
+        serde_json::json!({"action": "set-latest-backfilled-version", "latest-published-version": 9})
+    )]
+    #[case::set_columns(
+        DeltaTableUpdate::SetColumns {
+            columns: serde_json::json!({"type": "struct", "fields": []}),
+        },
+        serde_json::json!({"action": "set-columns", "columns": {"type": "struct", "fields": []}})
+    )]
+    #[case::set_partition_columns(
+        DeltaTableUpdate::SetPartitionColumns { partition_columns: vec!["p".to_string()] },
+        serde_json::json!({"action": "set-partition-columns", "partition-columns": ["p"]})
+    )]
+    #[case::set_table_comment(
+        DeltaTableUpdate::SetTableComment { comment: "c".to_string() },
+        serde_json::json!({"action": "set-table-comment", "comment": "c"})
+    )]
+    #[case::set_properties(
+        DeltaTableUpdate::SetProperties {
+            updates: HashMap::from([("k".to_string(), "v".to_string())]),
+        },
+        serde_json::json!({"action": "set-properties", "updates": {"k": "v"}})
+    )]
+    #[case::remove_properties(
+        DeltaTableUpdate::RemoveProperties { removals: vec!["k".to_string()] },
+        serde_json::json!({"action": "remove-properties", "removals": ["k"]})
+    )]
+    #[case::set_protocol(
+        DeltaTableUpdate::SetProtocol {
+            protocol: Protocol {
+                min_reader_version: 3,
+                min_writer_version: 7,
+                reader_features: vec!["catalogManaged".to_string()],
+                writer_features: vec!["catalogManaged".to_string()],
+            },
+        },
+        serde_json::json!({"action": "set-protocol", "protocol": {
+            "min-reader-version": 3,
+            "min-writer-version": 7,
+            "reader-features": ["catalogManaged"],
+            "writer-features": ["catalogManaged"],
+        }})
+    )]
+    #[case::set_domain_metadata(
+        DeltaTableUpdate::SetDomainMetadata {
+            updates: HashMap::from([(
+                "delta.clustering".to_string(),
+                serde_json::json!({"clusteringColumns": [["c1"]]}),
+            )]),
+        },
+        serde_json::json!({"action": "set-domain-metadata", "updates": {
+            "delta.clustering": {"clusteringColumns": [["c1"]]},
+        }})
+    )]
+    #[case::remove_domain_metadata(
+        DeltaTableUpdate::RemoveDomainMetadata { domains: vec!["delta.clustering".to_string()] },
+        serde_json::json!({"action": "remove-domain-metadata", "domains": ["delta.clustering"]})
+    )]
+    fn update_wire_shape(#[case] update: DeltaTableUpdate, #[case] expected: serde_json::Value) {
+        let v = serde_json::to_value(&update).unwrap();
+        assert_eq!(v, expected);
+        assert_eq!(v["action"], update.action());
+        let decoded: DeltaTableUpdate = serde_json::from_value(v).unwrap();
+        assert_eq!(decoded, update);
+    }
+
+    #[rstest]
+    #[case::duplicate_update_type(
+        vec![
+            DeltaTableUpdate::SetProperties { updates: HashMap::new() },
+            DeltaTableUpdate::SetProperties { updates: HashMap::new() },
+        ],
+        "more than one set-properties update"
+    )]
+    #[case::duplicate_set_latest_backfilled_version(
+        vec![
+            DeltaTableUpdate::SetLatestBackfilledVersion { latest_published_version: 1 },
+            DeltaTableUpdate::SetLatestBackfilledVersion { latest_published_version: 2 },
+        ],
+        "more than one set-latest-backfilled-version update"
+    )]
+    #[case::property_set_and_removed(
+        vec![
+            DeltaTableUpdate::SetProperties {
+                updates: HashMap::from([("k".to_string(), "v".to_string())]),
+            },
+            DeltaTableUpdate::RemoveProperties { removals: vec!["k".to_string()] },
+        ],
+        "both set and remove the property 'k'"
+    )]
+    #[case::domain_set_and_removed(
+        vec![
+            DeltaTableUpdate::SetDomainMetadata {
+                updates: HashMap::from([("d".to_string(), serde_json::json!({}))]),
+            },
+            DeltaTableUpdate::RemoveDomainMetadata { domains: vec!["d".to_string()] },
+        ],
+        "both set and remove the domain 'd'"
+    )]
+    fn new_rejects_invalid_table_state_updates(
+        #[case] updates: Vec<DeltaTableUpdate>,
+        #[case] expected: &str,
+    ) {
+        let result = UpdateTableRequest::new(vec![], updates);
+        assert!(
+            matches!(&result, Err(crate::error::Error::InvalidRequest(m)) if m.contains(expected)),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn new_accepts_one_update_of_each_type() {
+        let updates = vec![
+            DeltaTableUpdate::AddCommit {
+                commit: sample_commit(),
+            },
+            DeltaTableUpdate::SetLatestBackfilledVersion {
+                latest_published_version: 6,
+            },
+            DeltaTableUpdate::SetColumns {
+                columns: serde_json::json!({"type": "struct", "fields": []}),
+            },
+            DeltaTableUpdate::SetPartitionColumns {
+                partition_columns: vec!["p".to_string()],
+            },
+            DeltaTableUpdate::SetTableComment {
+                comment: "c".to_string(),
+            },
+            DeltaTableUpdate::SetProperties {
+                updates: HashMap::from([("a".to_string(), "1".to_string())]),
+            },
+            DeltaTableUpdate::RemoveProperties {
+                removals: vec!["b".to_string()],
+            },
+            DeltaTableUpdate::SetProtocol {
+                protocol: Protocol::default(),
+            },
+            DeltaTableUpdate::SetDomainMetadata {
+                updates: HashMap::from([("c".to_string(), serde_json::json!({}))]),
+            },
+            DeltaTableUpdate::RemoveDomainMetadata {
+                domains: vec!["d".to_string()],
+            },
+        ];
+        let request = UpdateTableRequest::new(vec![], updates.clone()).unwrap();
+        assert_eq!(request.updates, updates);
+        assert_eq!(
+            request.table_state_updates().collect::<Vec<_>>(),
+            updates[2..].iter().collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -565,7 +822,10 @@ mod tests {
             ],
         ] {
             assert!(
-                UpdateTableRequest::new(dup, vec![]).is_err(),
+                matches!(
+                    UpdateTableRequest::new(dup, vec![]),
+                    Err(crate::error::Error::InvalidRequest(_))
+                ),
                 "duplicate requirement of the same type must be rejected"
             );
         }
