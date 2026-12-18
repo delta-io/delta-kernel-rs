@@ -3,10 +3,82 @@ use std::sync::Arc;
 use crate::actions::Add;
 use crate::checkpoint::CheckpointInfo;
 use crate::metrics::{ReplayBase, ScanPlanReport};
+use crate::scan::ScanMetadataReplayBase;
 use crate::{Engine, KernelResult, Snapshot, Version};
 
+/// Borrowed zero-I/O decision for the metadata replay base.
+pub(crate) enum MetadataReplayBaseSelection<'a> {
+    /// Complete live file state from a CRC at least as new as the checkpoint.
+    Crc {
+        version: Version,
+        tail_commit_count: u64,
+        files: &'a [Add],
+    },
+    /// Checkpoint replay base.
+    Checkpoint { version: Version },
+    /// Empty base when no checkpoint exists.
+    LogOnly,
+}
+
+impl MetadataReplayBaseSelection<'_> {
+    pub(crate) fn signal(&self) -> ScanMetadataReplayBase {
+        match self {
+            Self::Crc {
+                version,
+                tail_commit_count,
+                ..
+            } => ScanMetadataReplayBase::CrcWithAllFiles {
+                version: *version,
+                tail_commit_count: *tail_commit_count,
+            },
+            Self::Checkpoint { .. } => ScanMetadataReplayBase::Checkpoint,
+            Self::LogOnly => ScanMetadataReplayBase::LogOnly,
+        }
+    }
+
+    fn metrics_replay_base(&self) -> ReplayBase {
+        match self {
+            Self::Crc { .. } => ReplayBase::Crc,
+            Self::Checkpoint { .. } => ReplayBase::Checkpoint,
+            Self::LogOnly => ReplayBase::Empty,
+        }
+    }
+
+    fn base_version(&self) -> Option<Version> {
+        match self {
+            Self::Crc { version, .. } | Self::Checkpoint { version } => Some(*version),
+            Self::LogOnly => None,
+        }
+    }
+}
+
+/// Select the metadata replay base using only state already retained by the snapshot.
+pub(crate) fn select_metadata_replay_base(snapshot: &Snapshot) -> MetadataReplayBaseSelection<'_> {
+    let checkpoint_version = snapshot.log_segment().checkpoint_version;
+    // Keep replay eligibility independent of SnapshotCrc's validation.
+    if let Some((version, files)) = snapshot
+        .base_crc()
+        .and_then(|crc| Some((crc.version, crc.all_files()?)))
+        .filter(|(version, _)| {
+            checkpoint_version.is_none_or(|checkpoint| *version >= checkpoint)
+                && snapshot.log_segment().has_replay_after(*version)
+        })
+    {
+        return MetadataReplayBaseSelection::Crc {
+            version,
+            tail_commit_count: snapshot.version().saturating_sub(version),
+            files,
+        };
+    }
+
+    match checkpoint_version {
+        Some(version) => MetadataReplayBaseSelection::Checkpoint { version },
+        None => MetadataReplayBaseSelection::LogOnly,
+    }
+}
+
 /// Reconciled table state from which metadata replay starts.
-pub(in crate::scan) enum MetadataReplayBase {
+pub(in crate::scan) enum ResolvedMetadataReplayBase {
     /// Complete live file state from a CRC at least as new as the checkpoint.
     Crc { version: Version, files: Vec<Add> },
     /// Checkpoint replay base, or an empty base when no checkpoint exists.
@@ -16,7 +88,7 @@ pub(in crate::scan) enum MetadataReplayBase {
     },
 }
 
-impl MetadataReplayBase {
+impl ResolvedMetadataReplayBase {
     /// Select the newest eligible metadata base and resolve checkpoint information only when
     /// needed.
     pub(in crate::scan) fn try_new(
@@ -24,40 +96,27 @@ impl MetadataReplayBase {
         engine: &dyn Engine,
         report: &mut ScanPlanReport,
     ) -> KernelResult<Self> {
-        let checkpoint_version = snapshot.log_segment().checkpoint_version;
-        // Keep replay eligibility independent of SnapshotCrc's validation.
-        if let Some((version, files)) = snapshot
-            .base_crc()
-            .and_then(|crc| Some((crc.version, crc.all_files()?)))
-            .filter(|(version, _)| {
-                checkpoint_version.is_none_or(|checkpoint| *version >= checkpoint)
-                    && snapshot.log_segment().has_replay_after(*version)
-            })
-        {
-            report.metadata_planning.replay_base = Some(ReplayBase::Crc);
-            report.metadata_planning.base_version = Some(version);
-            return Ok(Self::Crc {
-                version,
-                files: files.to_vec(),
-            });
-        }
+        let selection = select_metadata_replay_base(snapshot);
+        report.metadata_planning.replay_base = Some(selection.metrics_replay_base());
+        report.metadata_planning.base_version = selection.base_version();
 
-        report.metadata_planning.replay_base = Some(if checkpoint_version.is_some() {
-            ReplayBase::Checkpoint
-        } else {
-            ReplayBase::Empty
-        });
-        report.metadata_planning.base_version = checkpoint_version;
+        let version = match selection {
+            MetadataReplayBaseSelection::Crc { version, files, .. } => {
+                return Ok(Self::Crc {
+                    version,
+                    files: files.to_vec(),
+                });
+            }
+            MetadataReplayBaseSelection::Checkpoint { version } => Some(version),
+            MetadataReplayBaseSelection::LogOnly => None,
+        };
         let info = if let Some(resolved) = snapshot.checkpoint_info_with_metrics(engine) {
             report.checkpoint = Some(resolved.metrics);
             Some(resolved.result?)
         } else {
             None
         };
-        Ok(Self::Checkpoint {
-            version: checkpoint_version,
-            info,
-        })
+        Ok(Self::Checkpoint { version, info })
     }
 
     /// Starting state selected for metadata replay.
@@ -85,16 +144,119 @@ mod tests {
     use std::sync::Arc;
 
     use rstest::rstest;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use url::Url;
 
     use super::*;
     use crate::Result;
     use crate::crc::Crc;
     use crate::engine::DelegatingEngine;
     use crate::engine::arrow_data::EngineDataArrowExt as _;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::engine::sync::SyncEngine;
     use crate::plans::Operation as PlanOperation;
     use crate::plans::ir::nodes::Operator;
+    use crate::scan::ScanMetadataReplayBase;
     use crate::scan::scan_plan::tests::log_segment;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::unit_test_utils::adaptive_metadata_fixtures::{
+        commit_files, create_adaptive_metadata_table,
+    };
     use crate::unit_test_utils::{assert_scan_plan_metrics, load_test_table};
+
+    type ReplayBaseFixture = (Arc<dyn Engine>, Arc<Snapshot>, Option<tempfile::TempDir>);
+
+    fn compacted_snapshot(crc_version: Version) -> Result<ReplayBaseFixture> {
+        let (engine, latest, tempdir) =
+            load_test_table("v1-multi-part-partitioned-struct-stats-only")?;
+        let base = Snapshot::builder_for(latest.table_root())
+            .at_version(crc_version)
+            .build(engine.as_ref())?;
+        let crc = base.crc_at_version().expect("fixture CRC").clone();
+        assert!(crc.all_files().is_some());
+        let log_root = latest.log_segment().log_root.clone();
+        let commits: Vec<_> = (0..=5).map(|v| format!("{log_root}{v:020}.json")).collect();
+        let paths: Vec<_> = commits.iter().map(String::as_str).collect();
+        let compacted = format!("{log_root}{:020}.{:020}.compacted.json", 4, 5);
+        let mut segment = log_segment(log_root.clone(), &paths, None);
+        segment.listed.ascending_compaction_files =
+            vec![crate::unit_test_utils::create_log_path(&compacted)];
+        segment
+            .listed
+            .ascending_commit_files
+            .retain(|p| p.version < 4);
+        let segment =
+            crate::log_segment::LogSegment::try_new(segment.listed, log_root, Some(5), None)?;
+        let target = Snapshot::builder_for(latest.table_root())
+            .at_version(5)
+            .build(engine.as_ref())?;
+        let snapshot = Arc::new(Snapshot::new_with_crc(
+            segment,
+            target.table_configuration().clone(),
+            Some(crc),
+            false,
+            false,
+        )?);
+        Ok((engine, snapshot, tempdir))
+    }
+
+    fn assert_replay_base_signal_matches_report(
+        snapshot: Arc<Snapshot>,
+        engine: &dyn Engine,
+    ) -> Result<ScanPlanReport> {
+        let signal = snapshot.reader().get_scan_metadata_replay_base();
+        let (expected_replay_base, expected_base_version) = match signal {
+            ScanMetadataReplayBase::CrcWithAllFiles { version, .. } => {
+                (ReplayBase::Crc, Some(version))
+            }
+            ScanMetadataReplayBase::Checkpoint => (
+                ReplayBase::Checkpoint,
+                snapshot.log_segment().checkpoint_version,
+            ),
+            ScanMetadataReplayBase::LogOnly => (ReplayBase::Empty, None),
+            ScanMetadataReplayBase::Unsupported => {
+                panic!("unsupported snapshots are tested separately")
+            }
+        };
+        let scan = snapshot.scan_builder().build()?;
+        let mut report = None;
+        let plan = assert_scan_plan_metrics(
+            || scan.declarative_metadata_scan_plan(engine),
+            |event| report = Some(event.clone()),
+        )?;
+        let report = report.expect("scan-plan report");
+        assert_eq!(
+            report.metadata_planning.replay_base,
+            Some(expected_replay_base)
+        );
+        assert_eq!(report.metadata_planning.base_version, expected_base_version);
+        if matches!(signal, ScanMetadataReplayBase::CrcWithAllFiles { .. }) {
+            let plan = plan.expect("CRC metadata plan");
+            assert!(report.checkpoint.is_none());
+            assert!(
+                plan.nodes
+                    .iter()
+                    .any(|node| matches!(node.op, Operator::Values(_)))
+            );
+            assert!(
+                plan.nodes
+                    .iter()
+                    .all(|node| !matches!(node.op, Operator::ScanParquet(_)))
+            );
+            let checkpoint_json_paths: Vec<_> = plan
+                .nodes
+                .iter()
+                .flat_map(|node| match &node.op {
+                    Operator::ScanJson(scan) => scan.files.as_slice(),
+                    _ => &[],
+                })
+                .map(|file| file.meta.location.to_string())
+                .filter(|path| path.contains(".checkpoint."))
+                .collect();
+            assert_eq!(checkpoint_json_paths, Vec::<String>::new());
+        }
+        Ok(report)
+    }
 
     #[rstest]
     #[case::without_checkpoint(4, None, true)]
@@ -126,8 +288,20 @@ mod tests {
         let crc = Some(crc);
         let snapshot = Arc::new(Snapshot::new_with_crc(segment, config, crc, false, false)?);
         let scan = snapshot.scan_builder().build()?;
+        assert_eq!(
+            scan.snapshot.reader().get_scan_metadata_replay_base(),
+            if has_all_files {
+                ScanMetadataReplayBase::CrcWithAllFiles {
+                    version,
+                    tail_commit_count: 0,
+                }
+            } else {
+                ScanMetadataReplayBase::Checkpoint
+            }
+        );
+        assert!(scan.snapshot.cached_checkpoint_info().is_none());
         let mut report = ScanPlanReport::new();
-        let base = MetadataReplayBase::try_new(&scan.snapshot, &engine, &mut report)?;
+        let base = ResolvedMetadataReplayBase::try_new(&scan.snapshot, &engine, &mut report)?;
         let kind = if has_all_files {
             ReplayBase::Crc
         } else {
@@ -144,37 +318,45 @@ mod tests {
         Ok(())
     }
 
-    #[rstest]
-    #[case::crc_before_compaction(3, true)]
-    #[case::crc_inside_compaction(4, false)]
-    fn compacted_hint_crc_base_requires_a_replayable_tail(
-        #[case] crc_version: Version,
-        #[case] use_crc: bool,
-    ) -> Result<()> {
-        // Given a CRC with allFiles and a compaction covering versions 4 and 5.
+    #[test]
+    fn replay_base_signal_reports_log_only_without_checkpoint_or_crc() -> Result<()> {
         let (engine, latest, _tempdir) =
             load_test_table("v1-multi-part-partitioned-struct-stats-only")?;
-        let base = Snapshot::builder_for(latest.table_root())
-            .at_version(crc_version)
+        let loaded = Snapshot::builder_for(latest.table_root().clone())
+            .at_version(4)
             .build(engine.as_ref())?;
-        let crc = base.crc_at_version().expect("fixture CRC").clone();
-        assert!(crc.all_files().is_some());
-        let log_root = latest.log_segment().log_root.clone();
-        let commits: Vec<_> = (0..=5).map(|v| format!("{log_root}{v:020}.json")).collect();
-        let paths: Vec<_> = commits.iter().map(String::as_str).collect();
-        let compacted = format!("{log_root}{:020}.{:020}.compacted.json", 4, 5);
-        let mut segment = log_segment(log_root.clone(), &paths, None);
-        segment.listed.ascending_compaction_files =
-            vec![crate::unit_test_utils::create_log_path(&compacted)];
-        segment
-            .listed
-            .ascending_commit_files
-            .retain(|p| p.version < 4);
-        let segment =
-            crate::log_segment::LogSegment::try_new(segment.listed, log_root, Some(5), None)?;
-        let target = Snapshot::builder_for(latest.table_root())
+        assert_eq!(loaded.log_segment().checkpoint_version, None);
+        let snapshot = Snapshot::new(
+            loaded.log_segment().clone(),
+            loaded.table_configuration().clone(),
+        )?;
+
+        assert_eq!(
+            snapshot.reader().get_scan_metadata_replay_base(),
+            ScanMetadataReplayBase::LogOnly
+        );
+        assert!(snapshot.cached_checkpoint_info().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_base_signal_reports_stale_crc_with_tail_count() -> Result<()> {
+        let (engine, latest, _tempdir) =
+            load_test_table("v1-multi-part-partitioned-struct-stats-only")?;
+        let target = Snapshot::builder_for(latest.table_root().clone())
             .at_version(5)
             .build(engine.as_ref())?;
+        let base = Snapshot::builder_for(latest.table_root().clone())
+            .at_version(4)
+            .build(engine.as_ref())?;
+        let crc = base.base_crc().expect("version 4 CRC").clone();
+        assert!(crc.all_files().is_some());
+        let log_root = latest.log_segment().log_root.clone();
+        let commits: Vec<_> = (0..=5)
+            .map(|version| format!("{log_root}{version:020}.json"))
+            .collect();
+        let paths: Vec<_> = commits.iter().map(String::as_str).collect();
+        let segment = log_segment(log_root, &paths, None);
         let snapshot = Snapshot::new_with_crc(
             segment,
             target.table_configuration().clone(),
@@ -182,11 +364,145 @@ mod tests {
             false,
             false,
         )?;
+
+        assert_eq!(
+            snapshot.reader().get_scan_metadata_replay_base(),
+            ScanMetadataReplayBase::CrcWithAllFiles {
+                version: 4,
+                tail_commit_count: 1,
+            }
+        );
+        assert!(snapshot.cached_checkpoint_info().is_none());
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::exact_crc("exact_crc")]
+    #[case::stale_crc_with_tail("stale_crc_with_tail")]
+    #[case::crc_without_all_files("crc_without_all_files")]
+    #[case::checkpoint_only("checkpoint_only")]
+    #[case::log_only("log_only")]
+    #[case::crc_before_compaction("crc_before_compaction")]
+    #[case::crc_inside_compaction("crc_inside_compaction")]
+    fn replay_base_signal_matches_planner_report(#[case] fixture: &str) -> Result<()> {
+        let (engine, snapshot, _tempdir) = match fixture {
+            "exact_crc" => {
+                let (engine, latest, tempdir) =
+                    load_test_table("v1-multi-part-partitioned-struct-stats-only")?;
+                let snapshot = Snapshot::builder_for(latest.table_root().clone())
+                    .at_version(5)
+                    .build(engine.as_ref())?;
+                (engine, snapshot, tempdir)
+            }
+            "stale_crc_with_tail" => {
+                let (engine, latest, tempdir) =
+                    load_test_table("v1-multi-part-partitioned-struct-stats-only")?;
+                let target = Snapshot::builder_for(latest.table_root().clone())
+                    .at_version(5)
+                    .build(engine.as_ref())?;
+                let base = Snapshot::builder_for(latest.table_root().clone())
+                    .at_version(4)
+                    .build(engine.as_ref())?;
+                let crc = base.base_crc().expect("version 4 CRC").clone();
+                let log_root = latest.log_segment().log_root.clone();
+                let commits: Vec<_> = (0..=5)
+                    .map(|version| format!("{log_root}{version:020}.json"))
+                    .collect();
+                let paths: Vec<_> = commits.iter().map(String::as_str).collect();
+                let segment = log_segment(log_root, &paths, None);
+                let snapshot = Arc::new(Snapshot::new_with_crc(
+                    segment,
+                    target.table_configuration().clone(),
+                    Some(crc),
+                    false,
+                    false,
+                )?);
+                (engine, snapshot, tempdir)
+            }
+            "crc_without_all_files" => {
+                let (engine, latest, tempdir) =
+                    load_test_table("v1-multi-part-partitioned-struct-stats-only")?;
+                let loaded = Snapshot::builder_for(latest.table_root().clone())
+                    .at_version(5)
+                    .build(engine.as_ref())?;
+                let mut crc = loaded.crc_at_version().expect("fixture CRC").clone();
+                Arc::make_mut(&mut crc).all_files = None;
+                let snapshot = Arc::new(Snapshot::new_with_crc(
+                    loaded.log_segment().clone(),
+                    loaded.table_configuration().clone(),
+                    Some(crc),
+                    false,
+                    false,
+                )?);
+                (engine, snapshot, tempdir)
+            }
+            "checkpoint_only" => {
+                let (engine, latest, tempdir) =
+                    load_test_table("v1-multi-part-partitioned-struct-stats-only")?;
+                let loaded = Snapshot::builder_for(latest.table_root().clone())
+                    .at_version(5)
+                    .build(engine.as_ref())?;
+                let snapshot = Arc::new(Snapshot::new(
+                    loaded.log_segment().clone(),
+                    loaded.table_configuration().clone(),
+                )?);
+                (engine, snapshot, tempdir)
+            }
+            "log_only" => {
+                let (engine, latest, tempdir) =
+                    load_test_table("v1-multi-part-partitioned-struct-stats-only")?;
+                let loaded = Snapshot::builder_for(latest.table_root().clone())
+                    .at_version(4)
+                    .build(engine.as_ref())?;
+                let snapshot = Arc::new(Snapshot::new(
+                    loaded.log_segment().clone(),
+                    loaded.table_configuration().clone(),
+                )?);
+                (engine, snapshot, tempdir)
+            }
+            "crc_before_compaction" => compacted_snapshot(3)?,
+            "crc_inside_compaction" => compacted_snapshot(4)?,
+            _ => unreachable!("unknown fixture"),
+        };
+        assert_replay_base_signal_matches_report(snapshot, engine.as_ref())?;
+        Ok(())
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[test]
+    fn replay_base_signal_is_unsupported_for_adaptive_metadata() -> Result<()> {
+        let engine = Arc::new(SyncEngine::in_memory());
+        let table_root = Url::parse("memory:///scan-replay-base-amt/").unwrap();
+        create_adaptive_metadata_table(engine.as_ref(), &table_root, &[]);
+        commit_files(engine.as_ref(), &table_root, &["a.parquet"], &[]);
+        let snapshot = Snapshot::builder_for(table_root).build(engine.as_ref())?;
+        assert!(snapshot.has_adaptive_metadata());
+        assert_eq!(
+            snapshot.reader().get_scan_metadata_replay_base(),
+            ScanMetadataReplayBase::Unsupported
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::crc_before_compaction(3, true)]
+    #[case::crc_inside_compaction(4, false)]
+    fn compacted_hint_crc_base_requires_a_replayable_tail(
+        #[case] crc_version: Version,
+        #[case] use_crc: bool,
+    ) -> Result<()> {
+        let (engine, snapshot, _tempdir) = compacted_snapshot(crc_version)?;
         // When selecting the scan replay base.
-        let selected =
-            MetadataReplayBase::try_new(&snapshot, engine.as_ref(), &mut ScanPlanReport::new())?;
+        let selected = ResolvedMetadataReplayBase::try_new(
+            &snapshot,
+            engine.as_ref(),
+            &mut ScanPlanReport::new(),
+        )?;
         // Then the CRC is usable only when its tail does not split the compaction.
-        assert_eq!(matches!(selected, MetadataReplayBase::Crc { .. }), use_crc);
+        assert_eq!(
+            matches!(selected, ResolvedMetadataReplayBase::Crc { .. }),
+            use_crc
+        );
         Ok(())
     }
 
