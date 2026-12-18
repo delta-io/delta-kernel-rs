@@ -40,7 +40,7 @@ use test_utils::{insert_data_with, read_scan};
 use unity_catalog_delta_client_api::{
     CreateStagingTableRequest, LoadTableResponse, TableIdentifier,
 };
-use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient};
+use unity_catalog_delta_rest_client::{ClientConfig, LoadTableClient, UCDeltaTableClient};
 use url::Url;
 
 /// Returns `(server_url, token)` from the environment, or `None` to signal the caller to skip.
@@ -206,9 +206,9 @@ async fn live_create_table() {
     .with_data_layout(DataLayout::Clustered {
         columns: vec![column_name!("name"), column_name!("address", "city")],
     })
-    .build(engine.as_ref(), committer)
+    .build(engine.as_ref())
     .expect("failed to build create-table transaction")
-    .commit(engine.as_ref())
+    .commit(engine.as_ref(), committer.as_ref())
     .expect("failed to commit create-table transaction")
     .unwrap_committed();
 

@@ -227,3 +227,5 @@ functions are omitted because their ownership requirement is covered by the asso
 Treat this inventory as debt. When adding a kernel-rs capability, compare the complete Rust and FFI
 surface rather than only the first happy-path method. Remove or narrow an entry when parity is
 restored, and record any new gap in the same change that introduces it.
+
+For JMH snapshot and metadata scan workloads, see the [benchmark suite](benchmarks/README.md).

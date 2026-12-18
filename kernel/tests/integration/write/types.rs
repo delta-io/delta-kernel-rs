@@ -83,10 +83,13 @@ async fn test_append_timestamp_ntz() -> Result<(), Box<dyn std::error::Error>> {
         .write_parquet(&ArrowEngineData::new(data.clone()), &write_context)
         .await?;
 
-    txn.add_files(add_files_metadata);
+    txn.stage_file_additions(add_files_metadata);
 
     // Commit the transaction
-    assert!(txn.commit(engine.as_ref())?.is_committed());
+    assert!(
+        txn.commit(engine.as_ref(), &FileSystemCommitter)?
+            .is_committed()
+    );
 
     // Verify the commit was written correctly
     let commit1 = store
@@ -168,8 +171,11 @@ async fn test_append_timestamp_stats_are_millisecond_truncated()
     let add_files_metadata = engine
         .write_parquet(&ArrowEngineData::new(data.clone()), &write_context)
         .await?;
-    txn.add_files(add_files_metadata);
-    assert!(txn.commit(engine.as_ref())?.is_committed());
+    txn.stage_file_additions(add_files_metadata);
+    assert!(
+        txn.commit(engine.as_ref(), &FileSystemCommitter)?
+            .is_committed()
+    );
 
     let commit1 = store
         .get(&Path::from(
@@ -348,10 +354,13 @@ async fn test_append_variant(
         .write_parquet_file(Box::new(ArrowEngineData::new(data.clone())), &write_context)
         .await?;
 
-    txn.add_files(add_files_metadata);
+    txn.stage_file_additions(add_files_metadata);
 
     // Commit the transaction
-    assert!(txn.commit(engine.as_ref())?.is_committed());
+    assert!(
+        txn.commit(engine.as_ref(), &FileSystemCommitter)?
+            .is_committed()
+    );
 
     // Verify the commit was written correctly
     let commit1_url = tmp_test_dir_url
@@ -509,10 +518,13 @@ async fn test_shredded_variant_read_rejection() -> Result<(), Box<dyn std::error
         .write_parquet_file(Box::new(ArrowEngineData::new(data.clone())), &write_context)
         .await?;
 
-    txn.add_files(add_files_metadata);
+    txn.stage_file_additions(add_files_metadata);
 
     // Commit the transaction
-    assert!(txn.commit(engine.as_ref())?.is_committed());
+    assert!(
+        txn.commit(engine.as_ref(), &FileSystemCommitter)?
+            .is_committed()
+    );
 
     // Verify the commit was written correctly
     let commit1_url = tmp_test_dir_url
@@ -574,8 +586,8 @@ async fn test_not_null_data_column_rejects_null_in_batch(
     let schema = schema_ref! { not_null "c": (data_type.clone()) };
     let (_tmp_dir, table_path, engine) = test_table_setup()?;
     let _ = kernel_create_table(&table_path, schema.clone(), "test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     // The non-null schema auto-enables the `invariants` writer feature.
@@ -723,7 +735,7 @@ async fn try_write_with_void_schema(schema: SchemaRef) -> delta_kernel::Error {
         .expect("snapshot should build");
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+        .build(engine.as_ref())
         .expect("transaction should create");
 
     // Add dummy file metadata to trigger write validation
@@ -731,8 +743,8 @@ async fn try_write_with_void_schema(schema: SchemaRef) -> delta_kernel::Error {
     let metadata =
         create_add_files_metadata(&add_schema, vec![("file.parquet", 100, 1000, Some(1))])
             .expect("metadata creation should succeed");
-    txn.add_files(metadata);
-    txn.commit(engine.as_ref())
+    txn.stage_file_additions(metadata);
+    txn.commit(engine.as_ref(), &FileSystemCommitter)
         .expect_err("commit should fail for invalid void schema")
 }
 
@@ -793,7 +805,7 @@ async fn try_write_with_void_schema(schema: SchemaRef) -> delta_kernel::Error {
 // write gate (it has no columns at all, void or otherwise) rather than by void validation.
 #[case::empty_struct_top_level(
     schema_ref! {},
-    "empty schema"
+    "schema has no columns"
 )]
 #[case::nested_empty_struct(
     schema_ref! { nullable "id": INTEGER, nullable "s": {} },
@@ -808,7 +820,22 @@ async fn write_rejects_invalid_void_placement(
     #[case] schema: SchemaRef,
     #[case] expected_msg: &str,
 ) {
+    let empty_schema = schema.num_fields() == 0;
     let err = try_write_with_void_schema(schema).await;
+    if empty_schema {
+        let delta_kernel::Error::Delta(ref error) = err else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_NO_COLUMNS"
+        );
+        assert_eq!(error.sql_state(), Some("428GU"));
+        assert!(error.parameters().is_empty());
+        assert!(
+            matches!(std::error::Error::source(error).unwrap().downcast_ref::<KernelError>().unwrap().without_backtrace(), KernelError::Generic(message) if message.contains("update_table"))
+        );
+    }
     assert!(
         err.to_string().contains(expected_msg),
         "Expected error containing '{expected_msg}', got: {err}"
@@ -862,7 +889,7 @@ async fn write_state_creation_fails_fast_on_invalid_void_schema(
         .expect("snapshot should build");
     let txn = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+        .build(engine.as_ref())
         .expect("transaction should create");
 
     let err = txn
@@ -896,7 +923,7 @@ async fn write_context_excludes_void_from_physical_schema() -> Result<(), Box<dy
 
     let txn = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build(engine.as_ref())?;
 
     let wc = txn.write_state()?.write_context_builder().build()?;
     let physical = wc.physical_data_schema();
@@ -925,10 +952,10 @@ async fn metadata_only_commit_with_void_in_array_succeeds() -> Result<(), Box<dy
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     let txn = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build(engine.as_ref())?;
 
     // Commit with NO add_files — this is a metadata-only operation and should succeed
-    let result = txn.commit(engine.as_ref());
+    let result = txn.commit(engine.as_ref(), &FileSystemCommitter);
     assert!(
         result.is_ok(),
         "Metadata-only commit on void-in-array schema should succeed, got: {:?}",
@@ -971,7 +998,7 @@ async fn write_context_excludes_nested_void_from_physical_schema()
 
     let txn = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build(engine.as_ref())?;
     let wc = txn.write_state()?.write_context_builder().build()?;
     let physical = wc.physical_data_schema();
 
@@ -1011,7 +1038,7 @@ async fn write_transform_drops_nested_void_fields() -> Result<(), Box<dyn std::e
 
     let txn = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build(engine.as_ref())?;
     let wc = txn.write_state()?.write_context_builder().build()?;
 
     // The transform expression should mention dropping "b" inside the struct

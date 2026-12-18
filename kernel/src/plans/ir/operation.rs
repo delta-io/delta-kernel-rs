@@ -4,6 +4,7 @@
 //! [`PlanResult`](crate::plans::PlanResult).
 
 use bytes::Bytes;
+use prost::Message as _;
 use url::Url;
 
 use super::plan::Plan;
@@ -26,7 +27,6 @@ pub enum Operation {
 impl Operation {
     /// Serializes this [`Operation`] into its proto wire representation.
     pub fn to_proto_bytes(&self) -> Vec<u8> {
-        use prost::Message as _;
         crate::plans::proto::operation::Operation::from(self).encode_to_vec()
     }
 }
@@ -35,6 +35,10 @@ impl Operation {
 ///
 /// Each variant describes an operation and its parameters. The shape of the result it produces
 /// is documented on the variant in terms of [`PlanResult`](crate::plans::PlanResult).
+///
+/// Kernel must request standalone I/O through [`Engine`](crate::Engine) handler APIs rather
+/// than constructing `IoOperation` requests and submitting them directly to a
+/// [`PlanExecutor`](crate::plans::PlanExecutor).
 #[derive(Debug)]
 pub enum IoOperation {
     /// Recursively list files at the given URL.

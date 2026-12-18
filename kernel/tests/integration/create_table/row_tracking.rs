@@ -81,7 +81,7 @@ async fn test_create_table_with_row_tracking(
 
     let mut txn = create_table(&table_path, schema.clone(), "Test/1.0", true)
         .with_table_properties([(key, value)])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build(engine.as_ref())?;
 
     if with_data {
         // Write one parquet file with 5 rows
@@ -104,10 +104,12 @@ async fn test_create_table_with_row_tracking(
         let add_files = engine
             .write_parquet(&ArrowEngineData::new(batch), &write_context)
             .await?;
-        txn.add_files(add_files);
+        txn.stage_file_additions(add_files);
     }
 
-    let committed = txn.commit(engine.as_ref())?.unwrap_committed();
+    let committed = txn
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_committed();
     let snapshot = committed
         .post_commit_snapshot()
         .expect("should have snapshot");
@@ -204,7 +206,7 @@ async fn test_create_table_with_multiple_files_and_row_tracking() -> delta_kerne
     let schema = super::simple_schema()?;
     let mut txn = create_table(&table_path, schema.clone(), "Test/1.0", true)
         .with_table_properties([("delta.enableRowTracking", "true")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build(engine.as_ref())?;
 
     let arrow_schema: Arc<delta_kernel::arrow::datatypes::Schema> = Arc::new(
         schema
@@ -240,10 +242,12 @@ async fn test_create_table_with_multiple_files_and_row_tracking() -> delta_kerne
         .write_parquet(&ArrowEngineData::new(batch2), &write_context)
         .await?;
 
-    txn.add_files(adds1);
-    txn.add_files(adds2);
+    txn.stage_file_additions(adds1);
+    txn.stage_file_additions(adds2);
 
-    let committed = txn.commit(engine.as_ref())?.unwrap_committed();
+    let committed = txn
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_committed();
     assert_eq!(committed.commit_version(), 0);
 
     let table_url = Url::from_directory_path(&table_path).expect("valid path");
@@ -283,8 +287,8 @@ fn test_create_table_with_row_tracking_and_clustering() -> delta_kernel::Result<
     let committed = create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
         .with_table_properties([("delta.enableRowTracking", "true")])
         .with_data_layout(DataLayout::clustered(["id"]))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let snapshot = committed
@@ -335,7 +339,7 @@ async fn test_create_table_with_row_tracking_and_clustering_and_data() -> delta_
     let mut txn = create_table(&table_path, schema.clone(), "Test/1.0", true)
         .with_table_properties([("delta.enableRowTracking", "true")])
         .with_data_layout(DataLayout::clustered(["id"]))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build(engine.as_ref())?;
 
     let arrow_schema = Arc::new(
         schema
@@ -356,9 +360,11 @@ async fn test_create_table_with_row_tracking_and_clustering_and_data() -> delta_
     let add_files = engine
         .write_parquet(&ArrowEngineData::new(batch), &write_context)
         .await?;
-    txn.add_files(add_files);
+    txn.stage_file_additions(add_files);
 
-    let committed = txn.commit(engine.as_ref())?.unwrap_committed();
+    let committed = txn
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_committed();
     let snapshot = committed
         .post_commit_snapshot()
         .expect("should have snapshot");
@@ -428,8 +434,8 @@ async fn test_feature_signal_create_then_append_assigns_correct_base_row_id()
     // Create empty table with feature signal only (no enablement property)
     let _ = create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
         .with_table_properties([("delta.feature.rowTracking", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let table_url = Url::from_directory_path(&table_path).expect("valid path");
 

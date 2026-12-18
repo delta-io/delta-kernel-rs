@@ -1156,6 +1156,7 @@ impl Scan {
             meta_predicate,
             stats_schema: physical_stats_read_schema,
             partition_schema: self.state_info.physical_partition_schema.as_deref(),
+            trace_stats_projection: true,
         };
         (checkpoint_schema, options)
     }
@@ -1637,6 +1638,13 @@ impl Scan {
         &self,
         engine: &dyn Engine,
     ) -> KernelResult<ActionsWithCheckpointInfo<Box<dyn KernelResultIterator<ActionsBatch>>>> {
+        let _span = tracing::debug_span!(
+            target: "delta_kernel::checkpoint_stats",
+            "checkpoint_replay",
+            correlation_id = self.correlation_id.as_deref(),
+            kernel_predicate = self.state_info.physical_predicate != PhysicalPredicate::None,
+        )
+        .entered();
         let (checkpoint_schema, checkpoint_options) = self.checkpoint_read_options();
         #[cfg(feature = "adaptive-metadata-in-dev")]
         if let Some(checkpoint) = self.snapshot.latest_checkpoint_action(engine)? {
@@ -1895,7 +1903,7 @@ impl Scan {
 ///
 /// `fileConstantValues.dataChange` is the `dataChange` stored on the add action that the row was
 /// replayed from. Checkpoint writers may rewrite that value, so it is not a stable per-file
-/// property. Kernel write paths that consume scan rows, such as `remove_files` and
+/// property. Kernel write paths that consume scan rows, such as `stage_file_removals` and
 /// deletion-vector updates, ignore it and use the transaction's `data_change` instead.
 pub fn scan_row_schema() -> SchemaRef {
     log_replay::SCAN_ROW_SCHEMA.clone()

@@ -14,6 +14,12 @@ from unittest.mock import Mock, patch
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).parents[1]))
+try:
+    from child_task import append_child_task_body
+finally:
+    sys.path.pop(0)
+
 REPOSITORY = "delta-io/delta-kernel-rs"
 PR_URL = f"https://github.com/{REPOSITORY}/pull"
 GITHUB_BASE = "a" * 40
@@ -366,7 +372,7 @@ class ReviewScopeTest(unittest.TestCase):
                         f"<!-- AI_REVIEW_END_{marker} -->\n"
                     )
                     (root / "review_scope.json").write_text(json.dumps({
-                        "incremental": False,
+                        "mode": "full",
                     }))
                     result = subprocess.run(
                         [sys.executable, "-c", script.replace("/tmp/", f"{root}/")],
@@ -395,8 +401,89 @@ class ReviewScopeTest(unittest.TestCase):
                         + f"<!-- ai-review-revision base={review_base} head={HEAD} -->\n",
                     )
 
+    def test_workflow_distinguishes_empty_partial_and_failed_history(self) -> None:
+        # GIVEN: Even a failed GraphQL request can return part of a trusted review.
+        repo_root = Path(__file__).resolve().parents[3]
+        workflow = yaml.safe_load((repo_root / ".github/workflows/ai-review.yml").read_text())
+        script = next(
+            step["run"] for job in workflow["jobs"].values() for step in job["steps"]
+            if step.get("id") == "context"
+        )
+        fake_github = r"""
+        gh() {
+          echo "$2" >> "$TEST_ROOT/calls"
+          case "$2" in
+            */pulls/2) echo "$PR_METADATA" ;;
+            graphql)
+              echo "$*" > "$TEST_ROOT/query"
+              echo "$HISTORY_RESPONSE"
+              return "$HISTORY_STATUS" ;;
+            */compare/*) echo 'diff --git a/file.py b/file.py' ;;
+            *) return 1 ;;
+          esac
+        }
+        """
+        review = {
+            "author": {"login": "github-actions", "__typename": "Bot"},
+            "body": "<!-- ai-review-bot -->\nPrior claim.\n"
+                    f"<!-- ai-review-revision base={GITHUB_BASE} head={HEAD} -->",
+            "commit": {"oid": HEAD}, "submittedAt": "2026-11-13T00:00:00Z",
+            "comments": {"nodes": [], "pageInfo": {"hasNextPage": True}},
+        }
+        for fetch, more, mode, notice in (
+            ("ok", "no", "full", "No previous AI review findings were found."),
+            ("ok", "yes", "metadata_only", "History may be incomplete"),
+            ("failed", "unknown", "full", "Previous AI review history is unavailable."),
+        ):
+            with self.subTest(fetch=fetch, more=more), tempfile.TemporaryDirectory() as directory:
+                temp = Path(directory)
+                (temp / "python3").symlink_to(sys.executable)
+                (temp / "AGENTS.md").write_text("Test project rules.\n")
+                pr = {
+                    "comments": {"nodes": [], "pageInfo": {"hasPreviousPage": False}},
+                    "reviews": {
+                        "nodes": [] if more == "no" else [review],
+                        "pageInfo": {"hasPreviousPage": False},
+                    },
+                }
+                response = {"data": {"repository": {"pullRequest": pr}}}
+                # WHEN: Run the entire collection step, including the shell fetch and exit status.
+                result = subprocess.run(
+                    ["bash", "-c", fake_github + script.replace("/tmp/", f"{temp}/")],
+                    cwd=repo_root, capture_output=True, text=True,
+                    env={
+                        "PATH": f"{temp}:{os.environ['PATH']}",
+                        "TEST_ROOT": directory, "PR_METADATA": json.dumps(_metadata()),
+                        "HISTORY_RESPONSE": json.dumps(response),
+                        "HISTORY_STATUS": "1" if fetch == "failed" else "0",
+                        "GITHUB_OUTPUT": str(temp / "github-output"),
+                        "REVIEW_METRICS": str(temp / "events"),
+                        "GUIDANCE_SOURCE_ROOT": directory, "GITHUB_SHA": GITHUB_BASE,
+                        "PR_NUMBER": "2", "REPO": REPOSITORY,
+                    },
+                )
+                # THEN: A failed fetch cannot establish a baseline. Pagination keeps fetched claims.
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"Review scope: {mode}", result.stdout)
+                self.assertNotIn("/comments", (temp / "calls").read_text())
+                query = (temp / "query").read_text()
+                self.assertEqual(query.count("hasPreviousPage"), 2)
+                self.assertIn("hasNextPage", query)
+                events = (temp / "events").read_text()
+                self.assertNotIn("Prior claim.", events + result.stdout)
+                history = [
+                    (e["fetch"], e["upstream_more"])
+                    for e in map(json.loads, events.splitlines()) if e["event"] == "history"
+                ]
+                self.assertEqual(history, [(fetch, more)])
+                self.assertEqual("::warning::" in result.stdout, more != "no")
+                for path in ("orchestrator_task.md", "child_task_pr_data.md"):
+                    task = (temp / path).read_text()
+                    self.assertEqual("Prior claim." in task, more == "yes")
+                    self.assertIn(notice, task)
+
     def test_workflow_diff_and_all_reviewer_prompts_use_the_resolved_scope(self) -> None:
-        # GIVEN: full, stacked, and incremental scopes with patches up to one megabyte.
+        # GIVEN: Review ordinary and stacked PRs in all modes, with patches up to one megabyte.
         repo_root = Path(__file__).resolve().parents[3]
         workflow = yaml.safe_load((repo_root / ".github/workflows/ai-review.yml").read_text())
         context_step = next(
@@ -407,47 +494,56 @@ class ReviewScopeTest(unittest.TestCase):
         )
         # Execute the actual workflow from scope resolution through prompt generation.
         script = "read -r base_sha" + context_step["run"].split("read -r base_sha", 1)[1]
+        stack = _stack_body(f"[parent]({PR_URL}/1)", PARENT)
         cases = (
-            ("", GITHUB_BASE, 0, False, False),
-            ("", GITHUB_BASE, 80_000, False, False),
-            ("", GITHUB_BASE, 80_001, False, False),
-            ("", GITHUB_BASE, 1_000_000, False, False),
-            ("A" * 10_000 + "end of description", GITHUB_BASE, 1_000_000, False, False),
-            (
-                _stack_body(f"[parent]({PR_URL}/1)", PARENT) + "\n---------\n" + "A" * 5000,
-                PARENT, 0, False, False,
-            ),
-            (_stack_body(f"[parent]({PR_URL}/1)", PARENT), PARENT, 0, False, False),
-            (
-                _stack_body(f"[parent]({PR_URL}/1)", PARENT).replace(f"..{HEAD}", f"..{FORK}"),
-                PARENT, 0, False, False,
-            ),
-            (_stack_body("unlinked parent", PARENT), None, 0, False, False),
-            ("", GITHUB_BASE, 0, True, False),
-            (_stack_body(f"[parent]({PR_URL}/1)", PARENT), PARENT, 0, True, False),
-            ("", GITHUB_BASE, 0, True, True),
+            ("", GITHUB_BASE, 0, "no_baseline", False),
+            ("", GITHUB_BASE, 80_000, "no_baseline", False),
+            ("", GITHUB_BASE, 80_001, "no_baseline", False),
+            ("", GITHUB_BASE, 1_000_000, "no_baseline", False),
+            ("A" * 10_000 + "end of description", GITHUB_BASE, 1_000_000, "no_baseline", False),
+            (stack + "\n---------\n" + "A" * 5000, PARENT, 0, "no_baseline", False),
+            (stack, PARENT, 0, "no_baseline", False),
+            (stack.replace(f"..{HEAD}", f"..{FORK}"), PARENT, 0, "no_baseline", False),
+            (_stack_body("unlinked parent", PARENT), None, 0, "no_baseline", False),
+            ("", GITHUB_BASE, 0, "eligible_update", False),
+            (stack, PARENT, 0, "eligible_update", False),
+            ("", GITHUB_BASE, 0, "eligible_update", True),
+            (stack, PARENT, 0, "explicit_full", False),
+            (stack, PARENT, 0, "base_changed", False),
+            (stack, PARENT, 0, "unchanged_revision", True),
         )
-        for body, review_base, patch_bytes, incremental, large in cases:
+        for body, review_base, patch_bytes, reason, large in cases:
             with self.subTest(
                 review_base=review_base, patch_bytes=patch_bytes, body_chars=len(body),
-                incremental=incremental, large=large,
-            ), \
-                    tempfile.TemporaryDirectory() as directory:
+                reason=reason, large=large,
+            ), tempfile.TemporaryDirectory() as directory:
+                mode = {
+                    "eligible_update": "incremental",
+                    "unchanged_revision": "metadata_only",
+                }.get(reason, "full")
                 temp = Path(directory)
                 guidance = temp / "guidance"
                 guidance.mkdir()
                 (guidance / "AGENTS.md").write_text("Test project rules.\n")
+                for path in (
+                    "ffi/AGENTS.md", "unified-kernel/AGENTS.md",
+                    "unified-kernel/native-ffi/CLAUDE.md", ".github/omnigent/AGENTS.md",
+                ):
+                    guide = guidance / path
+                    guide.parent.mkdir(parents=True, exist_ok=True)
+                    guide.write_text("Read this convention through the guidance reader.")
                 body += "\n\n" + "界" * 4096 if large else ""
                 (temp / "pr_meta.json").write_text(json.dumps(_metadata(body)))
-                baseline = "9" * 40
+                baseline = "9" * 40 if mode == "incremental" else HEAD
+                previous_base = GITHUB_BASE if reason == "base_changed" else review_base
                 history = {"data": {"repository": {"pullRequest": {"reviews": {"nodes": [{
                     "author": {"login": "github-actions", "__typename": "Bot"},
-                    "body": "<!-- ai-review-bot -->\n" + ("h" * 12_000 if large else "")
-                    + f"<!-- ai-review-revision base={review_base} head={baseline} -->",
+                    "body": "<!-- ai-review-bot -->\nPrior finding.\n"
+                    + ("h" * 12_000 if large else "")
+                    + f"\n<!-- ai-review-revision base={previous_base} head={baseline} -->",
                     "commit": {"oid": baseline}, "submittedAt": "2026-11-13T00:00:00Z",
-                }]}}}}} if incremental else {}
+                }]}}}}} if reason != "no_baseline" else {}
                 (temp / "pr_history.json").write_text(json.dumps(history))
-                (temp / "pr_review_comments.json").write_text("[]")
                 (temp / "github-output").touch()
                 (temp / "python3").symlink_to(sys.executable)
                 responses = json.dumps(self.responses)
@@ -461,23 +557,33 @@ class ReviewScopeTest(unittest.TestCase):
                     "if '--method' in sys.argv:\n"
                     "    raise SystemExit(0)\n"
                     "if 'Accept: application/vnd.github+json' in sys.argv:\n"
-                    f"    print(json.dumps(dict(status='ahead', base_commit=dict(sha={baseline!r}),\n"
-                    f"        merge_base_commit=dict(sha={baseline!r}), files=[dict(filename='child.rs')],\n"
-                    f"        total_commits=1, commits=[dict(parents=[dict(sha={baseline!r})])])))\n"
+                    "    print(json.dumps(dict(status='ahead',\n"
+                    f"        base_commit=dict(sha={baseline!r}),\n"
+                    f"        merge_base_commit=dict(sha={baseline!r}), files=[dict(\n"
+                    "            filename='unified-kernel/native-ffi/helper.c',\n"
+                    "            status='modified')],\n"
+                    "        total_commits=2, commits=[\n"
+                    f"            dict(sha={ADVANCED!r}, parents=[dict(sha={baseline!r})]),\n"
+                    f"            dict(sha={HEAD!r}, parents=[dict(sha={ADVANCED!r})])])))\n"
                     "    raise SystemExit(0)\n"
                     "if '-H' in sys.argv:\n"
-                    "    diff = ('diff --git a/child.rs b/child.rs\\n'\n"
-                    "            '--- a/child.rs\\n+++ b/child.rs\\n'\n"
-                    "            '@@ -0,0 +1 @@\\n+child_change();')\n"
+                    "    def section(path, changes):\n"
+                    "        return (f'diff --git a/{path} b/{path}\\n'\n"
+                    "                f'--- a/{path}\\n+++ b/{path}\\n@@ -0,0 +1 @@\\n{changes}')\n"
+                    "    native = 'unified-kernel/native-ffi/helper.c'\n"
+                    "    diff = section('ffi/src/lib.rs', '+child_change();') + '\\n'\n"
+                    "    diff += section(native, '+helper();')\n"
                     f"    if '/compare/{baseline}...' in sys.argv[2]:\n"
-                    "        diff = '+followup_change();'\n"
+                    "        diff = section(native, '+first_update();\\n+followup_change();')\n"
                     f"    if {large!r}:\n"
-                    "        diff += '界' * 40_000\n"
+                    "        diff += '界' * 40_000 + 'end of patch'\n"
                     f"    if '/compare/{GITHUB_BASE}...' in sys.argv[2]:\n"
-                    "        diff += '\\n+ancestor_change();'\n"
+                    "        diff += '\\n' + section('.github/omnigent/x', '+ancestor_change();')\n"
                     "    size = int(os.environ['TEST_PATCH_BYTES'])\n"
                     "    if size:\n"
                     "        diff += 'x' * (size - len(diff.encode()) - 1)\n"
+                    "    base = sys.argv[2].split('/compare/')[1].split('...')[0]\n"
+                    "    (root / base).write_text(diff + '\\n')\n"
                     "    print(diff)\n"
                     "else:\n"
                     f"    print(json.dumps(json.loads({responses!r})[sys.argv[2]]))\n"
@@ -492,6 +598,7 @@ class ReviewScopeTest(unittest.TestCase):
                         "PATH": f"{temp}:{os.environ['PATH']}",
                         "TEST_ROOT": str(temp),
                         "TEST_PATCH_BYTES": str(patch_bytes),
+                        "FORCE_FULL_REVIEW": str(reason == "explicit_full").lower(),
                         "GITHUB_OUTPUT": str(temp / "github-output"),
                         "GUIDANCE_SOURCE_ROOT": str(guidance),
                         "GITHUB_SHA": GITHUB_BASE,
@@ -546,19 +653,22 @@ class ReviewScopeTest(unittest.TestCase):
                     self.assertIn("no PR link", payload["output"]["summary"])
                     continue
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"Review scope: {mode} ({reason})", result.stdout)
                 calls = (temp / "api-calls").read_text().splitlines()
                 self.assertTrue(calls)
+                expected_bases = {review_base, GITHUB_BASE}
+                if mode == "incremental":
+                    expected_bases.add(baseline)
                 self.assertEqual(
                     {call for call in calls if "/compare/" in call and call.endswith(f"...{HEAD}")},
-                    {
-                        f"repos/{REPOSITORY}/compare/{review_base}...{HEAD}",
-                        f"repos/{REPOSITORY}/compare/{GITHUB_BASE}...{HEAD}",
-                    } | ({f"repos/{REPOSITORY}/compare/{baseline}...{HEAD}"} if incremental else set()),
+                    {f"repos/{REPOSITORY}/compare/{base}...{HEAD}" for base in expected_bases},
                 )
                 output = (temp / "github-output").read_text()
                 self.assertIn(f"base_sha={GITHUB_BASE}\n", output)
                 self.assertIn(f"review_base_sha={review_base}\n", output)
-                selected_diff = (temp / "review_diff.txt").read_text()
+                full = (temp / review_base).read_text()
+                self.assertEqual((temp / "pr_diff.txt").read_text(), full)
+                selected = (temp / baseline).read_text() if mode == "incremental" else full
                 description = body.split("\n---------\n", 1)[-1]
                 for name in ("orchestrator_task.md", "child_task_pr_data.md"):
                     prompt = (temp / name).read_text()
@@ -567,7 +677,8 @@ class ReviewScopeTest(unittest.TestCase):
                     if "\n---------\n" in body:
                         self.assertNotIn("## Stacked PR", prompt)
                     self.assertNotIn("[Diff truncated", prompt)
-                    self.assertIn(selected_diff, prompt)
+                    if mode != "metadata_only":
+                        self.assertIn(selected, prompt)
                     self.assertIn(f"**Review base SHA:** {review_base}", prompt)
                     self.assertIn(f"**GitHub base SHA:** {GITHUB_BASE}", prompt)
                     self.assertNotIn("**Stats:**", prompt)
@@ -583,22 +694,88 @@ class ReviewScopeTest(unittest.TestCase):
                             )
                     else:
                         self.assertNotIn("## Review scope", prompt)
-                    if incremental:
+                    if mode == "incremental":
                         self.assertIn("Incremental review", prompt)
-                        self.assertIn("+followup_change();", prompt)
-                        self.assertIn("Complete PR diff for title and description", prompt)
-                        self.assertIn((temp / "pr_diff.txt").read_text(), prompt)
-                    self.assertIn("+child_change();", prompt)
-                    if large:
-                        self.assertGreater(len(prompt.encode("utf-8")), 120_000)
+                    self.assertNotIn("Complete PR diff for title and description", prompt)
                     self.assertNotIn("Complete PR diff truncated", prompt)
-                    if review_base != GITHUB_BASE:
-                        self.assertNotIn("+ancestor_change();", prompt)
+
                 self.assertIn("+ancestor_change();", (temp / "github_pr_diff.txt").read_text())
                 self.assertNotIn("+followup_change();", (temp / "pr_diff.txt").read_text())
-                self.assertEqual(json.loads((temp / "review_scope.json").read_text()), {
-                    "incremental": incremental,
-                })
+                self.assertEqual(
+                    json.loads((temp / "review_scope.json").read_text()), {"mode": mode}
+                )
+                self.assert_routing(
+                    temp, mode, full, selected,
+                    stacked=review_base != GITHUB_BASE, prior=reason != "no_baseline"
+                )
+
+    def assert_routing(
+        self, temp: Path, mode: str, full: str, selected: str, *, stacked: bool, prior: bool
+    ) -> None:
+        # GIVEN: Redirect the configured hook to the files produced by the workflow fixture.
+        reviewer = Path(__file__).parents[1] / "reviewer"
+        config = yaml.safe_load((reviewer / "config.yaml").read_text())
+        policy = config["guardrails"]["policies"]["append_child_task_body"]
+        arguments = policy["function"]["arguments"]
+        for key, value in arguments.items():
+            if key.endswith("_path"):
+                arguments[key] = str(temp / Path(value).name)
+        evaluate = append_child_task_body(**arguments)
+        tasks = {"orchestrator": (temp / "orchestrator_task.md").read_text()}
+        for standing_rule in ("Disprove never counts", "Retry failed reviewers", "a verdict per submitted ID"):
+            self.assertNotIn(standing_rule, tasks["orchestrator"])
+
+        # WHEN: Try every configured role, including roles restricted in metadata-only reviews.
+        for role in config["tools"]["agents"]:
+            result = evaluate({
+                "type": "tool_call",
+                "data": {
+                    "name": "sys_session_send",
+                    "arguments": {
+                        "agent": role,
+                        "title": "Fixture",
+                        "args": {"input": "Check the contract.", "purpose": "review"},
+                    },
+                },
+            })
+            if mode == "metadata_only" and role not in ("docs-reviewer", "disprove-reviewer"):
+                self.assertEqual(result["result"], "DENY", role)
+            else:
+                self.assertEqual(result["result"], "ALLOW", role)
+                tasks[role] = result["data"]["args"]["input"]
+
+        # THEN: Check both complete patches and their unique lines to detect partial leaks.
+        for role, task in tasks.items():
+            with self.subTest(role=role):
+                extra = role == "docs-reviewer" and mode != "full"
+                needs_full = mode == "full" or extra
+                self.assertEqual(task.count(full), int(needs_full))
+                self.assertEqual(task.count("+child_change();"), int(needs_full))
+                self.assertEqual(task.count("+first_update();"), int(mode == "incremental"))
+                self.assertEqual(task.count("+followup_change();"), int(mode == "incremental"))
+                self.assertEqual(task.count("## PR Diff"), int(mode != "metadata_only"))
+                if mode == "incremental":
+                    self.assertEqual(task.count(selected), 1)
+                if stacked:
+                    self.assertNotIn("+ancestor_change();", task)
+                self.assertEqual(task.count("Prior finding."), int(prior))
+                maintainer = role.startswith("maintainer-")
+                self.assertEqual(task.count("Test project rules."), int(maintainer))
+                self.assertNotIn("Read this convention through the guidance reader.", task)
+                expected = set()
+                if maintainer:
+                    expected = {"unified-kernel/AGENTS.md", "unified-kernel/native-ffi/CLAUDE.md"}
+                    if mode == "full":
+                        expected.add("ffi/AGENTS.md")
+                        if not stacked:
+                            expected.add(".github/omnigent/AGENTS.md")
+                self.assertEqual(task.count(" applies in ["), len(expected))
+                for guide in expected:
+                    scope = str(Path(guide).parent)
+                    entry = f'- "{guide}" applies in ["{scope}"]'
+                    self.assertEqual(task.count(entry), 1)
+                    self.assertLess(task.index(entry), task.index("## PR data (untrusted)"))
+                self.assertEqual(task.count("## Complete PR diff for title"), int(extra))
 
 
 class GitReviewScopeTest(unittest.TestCase):
@@ -646,6 +823,81 @@ class GitReviewScopeTest(unittest.TestCase):
             else "behind" if merge_base == head else "diverged"
         )
         return _comparison(merge_base, status)
+
+    def test_staged_guidance_allows_only_the_committed_regular_reviewer_guide(self) -> None:
+        # GIVEN: Run the workflow against a synthetic trusted commit and a modified working tree.
+        workflow = Path(__file__).parents[2] / "workflows" / "ai-review.yml"
+        steps = {
+            step["name"]: step["run"]
+            for job in yaml.safe_load(workflow.read_text())["jobs"].values()
+            for step in job["steps"] if "name" in step and "run" in step
+        }
+        runtime = steps["Validate AI reviewer runtime"]
+        checks = runtime[runtime.index("for excluded in ("):runtime.index("guidance_line,")]
+        validate = "import pathlib, sys\nguidance_root = pathlib.Path(sys.argv[1])\n" + checks
+        reviewer = ".github/omnigent"
+        guide = self.root / reviewer / "AGENTS.md"
+        for path in (
+            "AGENTS.md", "CHANGELOG.md", ".github/CLAUDE.md", "docs/user-guide/src/index.md",
+            ".agents/skills/delta-kernel-review/SKILL.md", ".agents/rules/rule_01.md",
+            f"{reviewer}/TESTING.md", f"{reviewer}/reviewer/REVIEW.md",
+        ):
+            file = self.root / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("Trusted.\n")
+        self.git("add", ".")
+
+        for kind in ("missing", "regular", "symlink"):
+            with self.subTest(kind=kind):
+                if kind == "regular":
+                    guide.write_text("Trusted reviewer guide.\n")
+                    self.git("add", str(guide))
+                elif kind == "symlink":
+                    guide.unlink()
+                    guide.symlink_to("../../AGENTS.md")
+                    self.git("add", str(guide))
+                sha = self.git("commit-tree", self.git("write-tree"), "-m", kind)
+                if kind != "symlink":
+                    guide.write_text("Proposed change.\n")
+
+                # WHEN: Stage the trusted revision with the reviewer subtree excluded.
+                env_file = self.root / "env"
+                env_file.write_text("")
+                stage = subprocess.run(
+                    ["bash", "-c", steps["Stage trusted project guidance"]],
+                    env={
+                        **self.env, "GITHUB_SHA": sha, "RUNNER_TEMP": str(self.root),
+                        "GITHUB_ENV": str(env_file),
+                    },
+                    cwd=self.root, capture_output=True, text=True,
+                )
+
+                # THEN: Only the committed regular file may cross the exclusion.
+                if kind == "symlink":
+                    self.assertNotEqual(stage.returncode, 0)
+                    self.assertIn("regular file", stage.stdout)
+                    continue
+                self.assertEqual(stage.returncode, 0, stage.stderr)
+                snapshot = Path(env_file.read_text().strip().split("=", 1)[1])
+                validate_command = [sys.executable, "-c", validate, str(snapshot)]
+                subprocess.run(validate_command, check=True)
+                expected = {"AGENTS.md", ".github/CLAUDE.md"}
+                if kind == "regular":
+                    expected.add(f"{reviewer}/AGENTS.md")
+                    staged = snapshot / reviewer / "AGENTS.md"
+                    self.assertEqual(staged.read_text(), "Trusted reviewer guide.\n")
+                self.assertEqual(
+                    {str(path.relative_to(snapshot)) for path in snapshot.rglob("*.md")}, expected
+                )
+
+                # WHEN: A prompt appears alongside the trusted guide.
+                if kind == "regular":
+                    (snapshot / reviewer / "REVIEW.md").touch()
+
+                    # THEN: The runtime refuses to start with unexpected files in this subtree.
+                    check = subprocess.run(validate_command, capture_output=True, text=True)
+                    self.assertNotEqual(check.returncode, 0)
+                    self.assertIn(reviewer, check.stdout)
 
     def test_amended_parent_never_reintroduces_inherited_changes(self) -> None:
         for inherited_commits in (1, 2):

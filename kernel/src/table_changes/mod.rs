@@ -206,7 +206,9 @@ static CDF_FIELDS: LazyLock<[StructField; 3]> = LazyLock::new(|| {
 ///   allows additive nullable columns and relaxed nullability, but rejects datatype changes.
 ///
 /// Construction validates the range boundaries. Intermediate metadata and protocol updates are
-/// validated when the transaction log is replayed by the scan or listing operation.
+/// validated when the transaction log is replayed by the scan or listing operation. This
+/// includes retention intervals: malformed properties in an intermediate version fail replay
+/// even when both endpoint snapshots can be opened.
 ///
 ///  # Examples
 ///  Get `TableChanges` for versions 0 to 1 (inclusive)

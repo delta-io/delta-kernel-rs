@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -231,6 +232,27 @@ class FindingPublicationTest(unittest.TestCase):
                 self.assertEqual(
                     strip_review_body(body.replace("Overall assessment", label)), "Changes a call."
                 )
+
+    def test_metadata_only_reviews_mark_the_main_comment_without_changing_other_markers(self):
+        marker = finding_publication._MAIN_MARKER
+        for metadata_only in (False, True):
+            with self.subTest(metadata_only=metadata_only):
+                github = FakeGitHub()
+                publish(github, [finding()], metadata_only=metadata_only)
+                source = json.loads(marker.search(github.issues[0]["body"])[1])
+                expected = {"head_sha": HEAD_SHA, "run_url": RUN_URL}
+                if metadata_only:
+                    expected["metadata_only"] = True
+                self.assertEqual(source, expected)
+
+    def test_out_of_scope_sections_are_stripped_from_a_published_summary(self):
+        body = format_review_summary(
+            overview="Fine.", head_sha=HEAD_SHA, findings=[], run_url=RUN_URL,
+            out_of_scope="## Out of scope / existing issues\n\n### [Blocker 1] Old\nPanics.")
+        self.assertIn("Panics.", body)
+        stripped = finding_publication.strip_out_of_scope_sections(body)
+        self.assertNotIn("Panics.", stripped)
+        self.assertIn("Overall assessment", stripped)
 
     def test_copied_markers_from_untrusted_authors_are_not_reused_or_updated(self):
         authors = (
@@ -592,6 +614,48 @@ class FindingPublicationTest(unittest.TestCase):
         )
         self.assertIn("Finding counts unavailable", body)
         self.assertNotIn("0 Blockers", body)
+
+
+class GitHubTransportTest(unittest.TestCase):
+    def run_gh(self, returncode=0, stdout="", stderr=""):
+        completed = subprocess.CompletedProcess([], returncode, stdout, stderr)
+        return patch.object(finding_publication.subprocess, "run", return_value=completed)
+
+    def test_pages_reads_every_page_with_the_expected_gh_command(self):
+        with self.run_gh(stdout="[[1],[2]]") as run:
+            self.assertEqual(finding_publication.GitHub().pages("graphql", "-f", "query=q"),
+                             [[1], [2]])
+        self.assertEqual(run.call_args.args[0],
+                         ["gh", "api", "--paginate", "--slurp", "graphql", "-f", "query=q"])
+
+    def test_pages_fails_on_errors_unreadable_output_and_too_many_pages(self):
+        github = finding_publication.GitHub()
+        for name, gh, kwargs in (("failure", dict(returncode=1), {}),
+                                 ("not json", dict(stdout="not json"), {}),
+                                 ("not a list", dict(stdout="{}"), {}),
+                                 ("too many", dict(stdout="[[1],[2],[3]]"), {"max_pages": 2})):
+            with self.subTest(name), self.run_gh(**gh), self.assertRaises(PublicationError):
+                github.pages("p", **kwargs)
+        with self.run_gh(stdout="[[1],[2],[3]]"):
+            self.assertEqual(github.pages("p", max_pages=3), [[1], [2], [3]])
+
+    def test_pages_failure_includes_a_short_escaped_stderr_tail(self):
+        stderr = "ignored\n" * 100 + 'gh: HTTP 502 "Bad Gateway"\n::add-mask::x'
+        with self.run_gh(returncode=1, stderr=stderr), \
+             self.assertRaises(PublicationError) as raised:
+            finding_publication.GitHub().pages("p")
+        message = str(raised.exception)
+        self.assertIn("HTTP 502", message)
+        self.assertNotIn("\n", message)
+        self.assertLess(len(message), 260)
+
+    def test_write_sends_the_json_payload_on_stdin(self):
+        with self.run_gh(stdout='{"id": 5}') as run:
+            self.assertEqual(finding_publication.GitHub().write("POST", "repos/o/r", {"a": 1}),
+                             {"id": 5})
+        self.assertEqual(run.call_args.args[0],
+                         ["gh", "api", "--method", "POST", "repos/o/r", "--input", "-"])
+        self.assertEqual(json.loads(run.call_args.kwargs["input"]), {"a": 1})
 
 
 if __name__ == "__main__":
