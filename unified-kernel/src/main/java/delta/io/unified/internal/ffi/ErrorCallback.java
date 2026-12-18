@@ -8,8 +8,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
+import delta.io.unified.exceptions.CommitVersionGapException;
 import delta.io.unified.exceptions.DeltaException;
+import delta.io.unified.exceptions.KernelError;
 import delta.io.unified.exceptions.RustException;
 import delta.io.unified.exceptions.RustException.Diagnostics;
 import delta.io.unified.exceptions.RustKernelException;
@@ -44,6 +48,10 @@ public final class ErrorCallback {
     /** Maximum source messages copied, including the root cause. */
     private static final int MAX_SOURCE_MESSAGES = 64;
     private static final int MAX_DELTA_ERROR_PARAMETERS = 1024;
+
+    private static final Pattern COMMIT_VERSION_GAP = Pattern.compile(
+        "Expected commit version ([0-9]{1,20}), but the next available commit is " +
+        "([0-9]{1,20})\\.(?:\\n|\\z)");
 
     private final FfiScope scope;
     private final Runtime runtime;
@@ -239,6 +247,18 @@ public final class ErrorCallback {
             implements CapturedError {
         @Override
         public RustKernelException toException(String operation) {
+            if (etype == KernelError.MissingVersionError.discriminant()) {
+                Matcher gap = COMMIT_VERSION_GAP.matcher(message);
+                if (gap.lookingAt()) {
+                    try {
+                        return new CommitVersionGapException(operation, message, diagnostics,
+                            Long.parseUnsignedLong(gap.group(1)),
+                            Long.parseUnsignedLong(gap.group(2)));
+                    } catch (NumberFormatException ignored) {
+                        // Preserve the native error if a version exceeds the u64 range.
+                    }
+                }
+            }
             return new RustKernelException(operation, etype, message, diagnostics);
         }
     }

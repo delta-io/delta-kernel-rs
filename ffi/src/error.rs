@@ -132,7 +132,9 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::UnexpectedColumnType(_) => FFIKernelError::UnexpectedColumnTypeError,
             KernelError::MissingData(_) => FFIKernelError::MissingDataError,
             KernelError::EmptyLog => FFIKernelError::EmptyLogError,
-            KernelError::MissingVersion(_) => FFIKernelError::MissingVersionError,
+            KernelError::MissingVersion(_) | KernelError::CommitVersionGap { .. } => {
+                FFIKernelError::MissingVersionError
+            }
             KernelError::OriginalCommitsUnavailable { .. } => {
                 FFIKernelError::OriginalCommitsUnavailable
             }

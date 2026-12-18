@@ -382,6 +382,18 @@ pub enum KernelError {
     #[error("Table version {0} is missing or unavailable for this log operation.")]
     MissingVersion(Version),
 
+    /// A commit-file iterator observed a later commit after a gap in the requested range.
+    /// The single-pass listing may have no target version for the catalog condition
+    /// `DELTA_VERSIONS_NOT_CONTIGUOUS`. Its display text also supplies both versions to FFI
+    /// callers.
+    #[error("Expected commit version {expected}, but the next available commit is {observed}.")]
+    CommitVersionGap {
+        /// First commit version missing from the iterator.
+        expected: Version,
+        /// First later commit observed, possibly beyond the requested end.
+        observed: Version,
+    },
+
     /// Original commit metadata is not retained for every version in the required inclusive range.
     ///
     /// This does not establish that the files are absent from storage. A connector can discover

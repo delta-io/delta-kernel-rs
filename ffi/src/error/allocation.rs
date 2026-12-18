@@ -277,6 +277,43 @@ mod tests {
         unsafe { capture(context, fields) }
     }
 
+    #[rstest]
+    fn commit_version_gap_uses_missing_version_callback(#[values(false, true)] backtraced: bool) {
+        // GIVEN: a proven gap, optionally wrapped as it would be with backtrace capture enabled.
+        let gap = KernelError::CommitVersionGap {
+            expected: 2,
+            observed: 5,
+        };
+        let error = if backtraced {
+            KernelError::Backtraced {
+                source: Box::new(gap),
+                backtrace: Box::new(Backtrace::disabled()),
+            }
+        } else {
+            gap
+        };
+        let mut output = Capture::default();
+        let allocators = ErrorAllocators {
+            context: std::ptr::from_mut(&mut output).cast(),
+            allocate_kernel_error: kernel,
+            allocate_delta_error: delta,
+        };
+
+        // WHEN: the connector copies the common descriptor.
+        unsafe { allocators.allocate_kernel_error(error) };
+
+        // THEN: its code and first message line identify the gap in both cases.
+        assert_eq!(
+            output.fields[0],
+            ("code".into(), "MissingVersionError".into())
+        );
+        assert_eq!(output.fields[1].0, "message");
+        assert_eq!(
+            output.fields[1].1.lines().next(),
+            Some("Expected commit version 2, but the next available commit is 5.")
+        );
+    }
+
     struct AllocationOnlyEngine {
         allocators: ErrorAllocators,
     }
