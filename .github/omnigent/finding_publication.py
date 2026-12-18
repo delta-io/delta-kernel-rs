@@ -211,6 +211,7 @@ def publish_findings(
     *, github: Any, repository: str, pr_number: int, head_sha: str, run_url: str,
     review_base_sha: str, report: dict, github_pr_patch: str, pr_change_patch: str | None,
     trusted_bot_logins: list[str], metadata_only: bool = False,
+    stale_base_warning: str = "",
 ) -> dict[str, Any]:
     """Post or reuse finding comments and update the main AI review comment for one commit.
 
@@ -353,6 +354,7 @@ def publish_findings(
         run_url=run_url, errors=errors, counts_available=not errors,
         checks_url=f"https://github.com/{repository}/pull/{pr_number}/checks",
         out_of_scope=format_out_of_scope(report["out_of_scope"]),
+        stale_base_warning=stale_base_warning,
     )
     final_body = summary.replace(BOT_MARKER, f"{BOT_MARKER}\n{main_marker}", 1)
     if not errors and all(finding.get("url") for finding in findings):
@@ -458,8 +460,14 @@ def main() -> None:
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--pr-number", type=int, required=True)
     parser.add_argument("--metadata-only", action="store_true")
+    parser.add_argument("--stale-base-warning", type=Path)
     args = parser.parse_args()
     report = json.loads(args.report.read_text())
+    stale_base_warning = (
+        args.stale_base_warning.read_text(encoding="utf-8").strip()
+        if args.stale_base_warning and args.stale_base_warning.is_file()
+        else ""
+    )
     record = publish_findings(
         github=GitHub(), repository=args.repository, pr_number=args.pr_number,
         head_sha=args.head_sha, run_url=args.run_url, review_base_sha=args.review_base_sha,
@@ -471,6 +479,7 @@ def main() -> None:
         ),
         trusted_bot_logins=json.loads(args.trusted_bot_logins.read_text()),
         metadata_only=args.metadata_only,
+        stale_base_warning=stale_base_warning,
     )
     review_events.record("publication", complete=record["complete"])
     args.output.write_text(json.dumps(record, indent=2) + "\n")
