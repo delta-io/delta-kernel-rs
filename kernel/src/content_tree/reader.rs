@@ -56,6 +56,10 @@ use crate::{
     KernelResultIterator, PredicateEvaluator, Result,
 };
 
+mod commit_file_actions;
+
+pub(crate) use commit_file_actions::{CommitFileActions, read_commit_file_actions};
+
 /// Reads the `Add` actions for every live data file in an AMT checkpoint's content tree.
 ///
 /// Reads the root manifest eagerly and returns the `Add` actions of its live `Data` entries and of
@@ -399,11 +403,21 @@ impl LeafRefProjection {
         table_root: &Url,
         leaf_filter: Option<DataSkippingFilter>,
     ) -> KernelResult<Self> {
+        let live_leaves = live_entries_predicate(DataContentType::DataManifest);
+        Self::try_new_matching(engine, read_schema, table_root, leaf_filter, live_leaves)
+    }
+
+    /// Like [`Self::try_new`], but keeps the root entries `predicate` matches instead of the live
+    /// `DataManifest` entries. `predicate` must match only `DataManifest` entries.
+    fn try_new_matching(
+        engine: &dyn Engine,
+        read_schema: &SchemaRef,
+        table_root: &Url,
+        leaf_filter: Option<DataSkippingFilter>,
+        predicate: Predicate,
+    ) -> KernelResult<Self> {
         let handler = engine.evaluation_handler();
-        let filter = handler.new_predicate_evaluator(
-            read_schema.clone(),
-            Arc::new(live_entries_predicate(DataContentType::DataManifest)),
-        )?;
+        let filter = handler.new_predicate_evaluator(read_schema.clone(), Arc::new(predicate))?;
         Ok(Self {
             filter,
             table_root: table_root.clone(),
@@ -447,6 +461,7 @@ const LEAF_FILE_PATH_COLUMN: &str = "_file";
 const LEAF_ROW_INDEX_COLUMN: &str = "_row_index";
 
 /// What differs between reading root and leaf manifest entries as `Add` actions.
+#[derive(Clone)]
 struct ManifestKind {
     /// The schema the manifest is read with.
     read_schema: SchemaRef,
@@ -520,14 +535,25 @@ const PARENT_SEQUENCE_NUMBER_COLUMN: &str = "_parentSequenceNumber";
 /// Column holding whether an entry becomes an `Add` (see [`selected_predicate`]).
 const SELECTED_COLUMN: &str = "_selected";
 
+/// Column holding whether the commit that wrote the tree added the entry (see [`CommitChanges`]).
+const COMMIT_ADDED_COLUMN: &str = "_commitAdded";
+
+/// Column holding whether the commit that wrote the tree removed the entry (see
+/// [`CommitChanges`]).
+const COMMIT_REMOVED_COLUMN: &str = "_commitRemoved";
+
 /// What a leaf's entries take from the root `DataManifest` entry referencing the leaf, appended to
 /// each entry batch as the [`REMOVED_COLUMN`] and [`PARENT_SEQUENCE_NUMBER_COLUMN`] columns. A root
-/// manifest has no parent.
+/// manifest has no parent. A read of the changes of the commit that wrote the tree also appends
+/// the [`CommitChanges`] columns.
 struct ParentColumns {
     /// Whether the parent's manifest deletion vector removes an entry.
     removed: Predicate,
     /// The parent's `sequenceNumber`, which a leaf entry without one inherits.
     sequence_number: Option<i64>,
+    /// Which entries the commit that wrote the tree changed, or `None` for a read of the tree's
+    /// live files.
+    commit_changes: Option<CommitChanges>,
 }
 
 impl ParentColumns {
@@ -536,6 +562,7 @@ impl ParentColumns {
         Self {
             removed: Predicate::FALSE,
             sequence_number: None,
+            commit_changes: None,
         }
     }
 
@@ -545,13 +572,23 @@ impl ParentColumns {
         Self {
             removed,
             sequence_number: Some(sequence_number),
+            commit_changes: None,
+        }
+    }
+
+    /// These columns followed by the [`CommitChanges`] columns, matching `changes`.
+    fn with_commit_changes(self, changes: CommitChanges) -> Self {
+        Self {
+            commit_changes: Some(changes),
+            ..self
         }
     }
 
     /// The schema of a batch read with `read_schema` once these columns are appended, and the
-    /// expression appending them. The schema does not depend on the values.
+    /// expression appending them. The schema depends only on whether there are
+    /// [`Self::commit_changes`], not on the values.
     fn append_to(self, read_schema: &StructType) -> KernelResult<(SchemaRef, ExpressionRef)> {
-        ProjectionStructPatchBuilder::new(read_schema)
+        let builder = ProjectionStructPatchBuilder::new(read_schema)
             .append(
                 StructField::nullable(REMOVED_COLUMN, DataType::BOOLEAN),
                 Expression::from(self.removed),
@@ -559,8 +596,64 @@ impl ParentColumns {
             .append(
                 StructField::nullable(PARENT_SEQUENCE_NUMBER_COLUMN, DataType::LONG),
                 lit(self.sequence_number),
-            )
-            .build()
+            );
+        let builder = match self.commit_changes {
+            Some(changes) => builder
+                .append(
+                    StructField::nullable(COMMIT_ADDED_COLUMN, DataType::BOOLEAN),
+                    Expression::from(changes.added),
+                )
+                .append(
+                    StructField::nullable(COMMIT_REMOVED_COLUMN, DataType::BOOLEAN),
+                    Expression::from(changes.removed),
+                ),
+            None => builder,
+        };
+        builder.build()
+    }
+}
+
+/// Which entries of one manifest the commit that wrote the tree added and removed, appended to
+/// each entry batch as the [`COMMIT_ADDED_COLUMN`] and [`COMMIT_REMOVED_COLUMN`] columns.
+///
+/// A manifest the commit wrote records its changes in each entry's tracking status. A leaf the
+/// commit carried over is immutable, so its parent records the positions the commit removed from it
+/// instead, and the commit added none of its entries.
+#[derive(Clone)]
+struct CommitChanges {
+    /// Whether the commit added an entry.
+    added: Predicate,
+    /// Whether the commit removed an entry.
+    removed: Predicate,
+}
+
+impl CommitChanges {
+    /// For a manifest the commit wrote: it added the `Added` and `Modified` entries and removed
+    /// the `Deleted` and `Replaced` ones.
+    fn by_status() -> Self {
+        Self {
+            added: status_predicate([TrackingStatus::Added, TrackingStatus::Modified]),
+            removed: status_predicate([TrackingStatus::Deleted, TrackingStatus::Replaced]),
+        }
+    }
+
+    /// For a leaf the commit carried over: it removed the entries at the positions its parent's
+    /// `deletedPositions` and `replacedPositions` mark.
+    fn by_positions(parent: &TrackingInfo) -> KernelResult<Self> {
+        let marked = [&parent.deleted_positions, &parent.replaced_positions]
+            .into_iter()
+            .flatten()
+            .map(|positions| {
+                Predicate::try_mumbling_bitmap_contains(
+                    positions.clone(),
+                    col!(LEAF_ROW_INDEX_COLUMN),
+                )
+            })
+            .collect::<KernelResult<Vec<_>>>()?;
+        Ok(Self {
+            added: Predicate::FALSE,
+            removed: Predicate::or_from(marked),
+        })
     }
 }
 
@@ -581,14 +674,34 @@ struct EntryTransform {
 }
 
 impl EntryTransform {
-    /// Builds the evaluators for manifests of `kind`.
+    /// Builds the evaluators for manifests of `kind`, selecting the entries that read as live data
+    /// files (see [`Self::convert`]).
     fn try_new(engine: &dyn Engine, ctx: &ReadContext, kind: ManifestKind) -> KernelResult<Self> {
+        Self::try_new_selecting(
+            engine,
+            ctx,
+            kind,
+            ParentColumns::none(),
+            selected_predicate(),
+        )
+    }
+
+    /// Like [`Self::try_new`], but [`Self::convert`] keeps the entries `selection` matches instead.
+    /// `selection` may refer to the entry columns and to `parent`'s columns, and every manifest's
+    /// [`Self::marker`] must append columns of the same shape as `parent`.
+    fn try_new_selecting(
+        engine: &dyn Engine,
+        ctx: &ReadContext,
+        kind: ManifestKind,
+        parent: ParentColumns,
+        selection: Predicate,
+    ) -> KernelResult<Self> {
         let handler = engine.evaluation_handler();
-        let (marked_schema, _) = ParentColumns::none().append_to(&kind.read_schema)?;
+        let (marked_schema, _) = parent.append_to(&kind.read_schema)?;
         let annotate = ProjectionStructPatchBuilder::new(&marked_schema)
             .append(
                 StructField::nullable(SELECTED_COLUMN, DataType::BOOLEAN),
-                Expression::from(selected_predicate()),
+                Expression::from(selection),
             )
             .build()?;
         let annotator = patch_evaluator(engine, &marked_schema, &annotate)?;
@@ -635,7 +748,13 @@ impl EntryTransform {
         entries: &dyn EngineData,
     ) -> KernelResult<Box<dyn EngineData>> {
         let marked = marker.evaluate(entries)?;
-        self.annotator.evaluate(marked.as_ref())
+        self.select(marked.as_ref())
+    }
+
+    /// Appends [`SELECTED_COLUMN`] to an entry batch that a [`Self::marker`] already marked, so
+    /// several transforms of one kind can select from the same marked batch.
+    fn select(&self, marked: &dyn EngineData) -> KernelResult<Box<dyn EngineData>> {
+        self.annotator.evaluate(marked)
     }
 
     /// Translates a [`Self::annotate`]d entry batch into an `Add`-action batch holding only the
@@ -707,6 +826,19 @@ impl LeafReadContext {
         parent: &TrackingInfo,
         removed: Predicate,
     ) -> KernelResult<Self> {
+        Self::new_marking(engine, transform, location, parent, removed, None)
+    }
+
+    /// Like [`Self::new`], also appending `commit_changes` (see [`ParentColumns::commit_changes`])
+    /// to the leaf's entry batches.
+    fn new_marking(
+        engine: &dyn Engine,
+        transform: &EntryTransform,
+        location: &str,
+        parent: &TrackingInfo,
+        removed: Predicate,
+        commit_changes: Option<CommitChanges>,
+    ) -> KernelResult<Self> {
         // Root entries always carry explicit tracking values since nothing above them can be
         // inherited from, so a null here is a malformed root rather than a value to inherit.
         let require = |value: Option<i64>, field: &str| {
@@ -719,10 +851,13 @@ impl LeafReadContext {
         };
         let parent_sequence_number = require(parent.sequence_number, SEQUENCE_NUMBER)?;
         let next_first_row_id = require(parent.first_row_id, FIRST_ROW_ID)?;
+        let mut columns = ParentColumns::leaf(parent_sequence_number, removed);
+        if let Some(changes) = commit_changes {
+            columns = columns.with_commit_changes(changes);
+        }
         Ok(Self {
             next_first_row_id,
-            marker: transform
-                .marker(engine, ParentColumns::leaf(parent_sequence_number, removed))?,
+            marker: transform.marker(engine, columns)?,
             entry_count: 0,
         })
     }
@@ -744,13 +879,32 @@ impl LeafReadContext {
         transform: &EntryTransform,
         entries: &dyn EngineData,
     ) -> KernelResult<Box<dyn EngineData>> {
-        let annotated = transform.annotate(self.marker.as_ref(), entries)?;
+        let mut adds = self.convert_leaf_entries(&[transform], entries)?;
+        adds.pop()
+            .ok_or_else(|| KernelError::internal_error("AMT leaf conversion produced no batch"))
+    }
+
+    /// Like [`Self::convert_leaf_entries_to_add_actions`], converting the batch once with each of
+    /// `transforms`, which must all be built for [`ManifestKind::leaf`] and this context's
+    /// [`ParentColumns`]. Returns one `Add`-action batch per transform, in order.
+    fn convert_leaf_entries(
+        &mut self,
+        transforms: &[&EntryTransform],
+        entries: &dyn EngineData,
+    ) -> KernelResult<Vec<Box<dyn EngineData>>> {
+        let marked = self.marker.evaluate(entries)?;
         let (first_row_ids, next_first_row_id) = validate_and_assign_first_row_ids(
-            annotated.as_ref(),
+            marked.as_ref(),
             self.next_first_row_id,
             self.entry_count,
         )?;
-        let adds = transform.convert(annotated.as_ref(), vec![first_row_ids])?;
+        let adds = transforms
+            .iter()
+            .map(|transform| {
+                let annotated = transform.select(marked.as_ref())?;
+                transform.convert(annotated.as_ref(), vec![first_row_ids.clone()])
+            })
+            .collect::<KernelResult<_>>()?;
         // Only update `self` once the whole batch succeeds, so a failed batch leaves
         // `next_first_row_id` and `entry_count` unchanged.
         self.next_first_row_id = next_first_row_id;
@@ -795,17 +949,12 @@ fn tracking_start(getters: &[&dyn GetData<'_>]) -> usize {
         .saturating_sub(TRACKING_COLUMNS.as_ref().0.len())
 }
 
-/// Iterator of `Add`-action batches for all live leaf manifests, read in a single request. The
-/// engine is expected to return each leaf's batches together and in request order, each tagged
-/// with the leaf's requested location in `_file`.
+/// Iterator of `Add`-action batches for all live leaf manifests, read in a single request.
 struct LeafToAddActions {
     /// Converts the entry batches of every leaf.
     transform: EntryTransform,
-    /// Leaves whose reads are still in progress, in request order, each with its location and
-    /// context. The front is the leaf currently being read.
-    pending: VecDeque<(String, LeafReadContext)>,
-    /// Batches of all leaves; `None` when there are no leaves.
-    batches: Option<FileDataReadResultIterator>,
+    /// The leaves' entry batches, each with its leaf's context.
+    leaves: LeafBatches,
 }
 
 impl LeafToAddActions {
@@ -813,64 +962,148 @@ impl LeafToAddActions {
     /// `cancellation_token` is cancelled. Returns `None` when there are no leaves.
     ///
     /// # Errors
-    /// Returns an error if two leaves share a location (their batches could not be told apart), if
-    /// a leaf to read cannot yet be read (see [`LeafRef::check_readable`]), if a leaf's
-    /// context cannot be built (see [`LeafReadContext::new`]), or if the engine fails to start the
-    /// read.
+    /// Returns an error if two leaves share a location (see [`reject_duplicate_leaves`]), if a leaf
+    /// to read cannot yet be read (see [`LeafRef::check_readable`]), if a leaf's context cannot be
+    /// built (see [`LeafReadContext::new`]), or if the engine fails to start the read.
     fn try_new(
         engine: &dyn Engine,
         leaves: Vec<LeafRef>,
         ctx: &ReadContext,
         cancellation_token: Option<&CancellationTokenRef>,
     ) -> KernelResult<Option<Self>> {
-        let mut seen = HashSet::new();
-        if let Some(dup) = leaves.iter().find(|l| !seen.insert(&l.file_meta.location)) {
-            return Err(KernelError::invalid_checkpoint(format!(
-                "AMT root manifest references leaf manifest '{}' more than once",
-                dup.file_meta.location
-            )));
-        }
+        reject_duplicate_leaves(&leaves)?;
         if leaves.is_empty() {
             return Ok(None);
         }
         let transform =
             EntryTransform::try_new(engine, ctx, ManifestKind::leaf(ctx.content_stats()))?;
-        let (pending, files): (VecDeque<_>, Vec<_>) = leaves
+        let leaves = leaves
             .into_iter()
             .filter(|leaf| !leaf.skipped)
             .map(|leaf| {
                 leaf.check_readable()?;
-                let location = leaf.file_meta.location.to_string();
                 let context = LeafReadContext::new(
                     engine,
                     &transform,
-                    &location,
+                    leaf.file_meta.location.as_str(),
                     &leaf.parent_info,
                     leaf.removed,
                 )?;
-                Ok(((location, context), leaf.file_meta))
+                Ok((leaf.file_meta, context))
             })
             .collect::<KernelResult<_>>()?;
+        let leaves = LeafBatches::try_new(
+            engine,
+            leaves,
+            transform.read_schema.clone(),
+            cancellation_token,
+        )?;
+        Ok(Some(Self { transform, leaves }))
+    }
+}
+
+impl Iterator for LeafToAddActions {
+    type Item = KernelResult<Box<dyn EngineData>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let result = match self.leaves.next_batch()? {
+            Ok((context, batch)) => {
+                context.convert_leaf_entries_to_add_actions(&self.transform, batch.as_ref())
+            }
+            Err(e) => Err(e),
+        };
+        // Fail every later batch rather than convert it with stale `firstRowId`s.
+        if result.is_err() {
+            self.leaves.fail();
+        }
+        Some(result)
+    }
+}
+
+/// Rejects `leaves` if two share a location, since their batches could not be told apart.
+fn reject_duplicate_leaves(leaves: &[LeafRef]) -> KernelResult<()> {
+    let mut seen = HashSet::new();
+    if let Some(dup) = leaves.iter().find(|l| !seen.insert(&l.file_meta.location)) {
+        return Err(KernelError::invalid_checkpoint(format!(
+            "AMT root manifest references leaf manifest '{}' more than once",
+            dup.file_meta.location
+        )));
+    }
+    Ok(())
+}
+
+/// The entry batches of leaf manifests read in a single request, each paired with the context of
+/// the leaf it came from. The engine is expected to return each leaf's batches together and in
+/// request order, each tagged with the leaf's requested location in `_file`.
+struct LeafBatches {
+    /// Leaves whose reads are still in progress, in request order, each with its location and
+    /// context. The front is the leaf currently being read.
+    pending: VecDeque<(String, LeafReadContext)>,
+    /// Batches of all leaves.
+    batches: Option<FileDataReadResultIterator>,
+}
+
+impl LeafBatches {
+    /// Starts reading `leaves` with `read_schema`, stopping when `cancellation_token` is cancelled.
+    fn try_new(
+        engine: &dyn Engine,
+        leaves: Vec<(FileMeta, LeafReadContext)>,
+        read_schema: SchemaRef,
+        cancellation_token: Option<&CancellationTokenRef>,
+    ) -> KernelResult<Self> {
+        let (files, pending): (Vec<_>, VecDeque<_>) = leaves
+            .into_iter()
+            .map(|(file, context)| {
+                let location = file.location.to_string();
+                (file, (location, context))
+            })
+            .unzip();
         let batches = engine
             .parquet_handler()
             .read_parquet_files_with_cancellation(
                 &files,
-                transform.read_schema.clone(),
+                read_schema,
                 None,
                 cancellation_token.cloned(),
             )?;
-        Ok(Some(Self {
-            transform,
+        Ok(Self {
             pending,
             batches: Some(batches),
-        }))
+        })
     }
 
-    /// Converts one leaf batch with the context of the leaf named by its `_file` value.
-    fn convert_to_add_actions(
-        &mut self,
-        batch: &dyn EngineData,
-    ) -> KernelResult<Box<dyn EngineData>> {
+    /// The next non-empty entry batch and the context of the leaf named by its `_file` value, or
+    /// `None` once every batch is read.
+    fn next_batch(&mut self) -> Option<KernelResult<(&mut LeafReadContext, Box<dyn EngineData>)>> {
+        loop {
+            let Some(next) = self.batches.as_mut()?.next() else {
+                // Dropping the batches fuses the iterator.
+                self.batches = None;
+                return None;
+            };
+            let batch = match next {
+                // An empty batch carries no `_file` to group by, and no actions.
+                Ok(batch) if batch.is_empty() => continue,
+                Ok(batch) => batch,
+                Err(e) => {
+                    self.fail();
+                    return Some(Err(e));
+                }
+            };
+            return Some(
+                self.context_of(batch.as_ref())
+                    .map(|context| (context, batch)),
+            );
+        }
+    }
+
+    /// Fails every later batch, for callers whose per-leaf state is stale after an error.
+    fn fail(&mut self) {
+        self.pending.clear();
+    }
+
+    /// The context of the leaf named by `batch`'s `_file` value.
+    fn context_of(&mut self, batch: &dyn EngineData) -> KernelResult<&mut LeafReadContext> {
         let file = file_path_of(batch)?;
         while self
             .pending
@@ -881,36 +1114,11 @@ impl LeafToAddActions {
             // ahead of this batch's file has no batches left.
             self.pending.pop_front();
         }
-        let Some((_, context)) = self.pending.front_mut() else {
-            return Err(KernelError::internal_error(format!(
+        match self.pending.front_mut() {
+            Some((_, context)) => Ok(context),
+            None => Err(KernelError::internal_error(format!(
                 "AMT leaf manifest batch from '{file}' matches no remaining leaf manifest"
-            )));
-        };
-        context.convert_leaf_entries_to_add_actions(&self.transform, batch)
-    }
-}
-
-impl Iterator for LeafToAddActions {
-    type Item = KernelResult<Box<dyn EngineData>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let Some(next) = self.batches.as_mut()?.next() else {
-                // Dropping the batches fuses the iterator.
-                self.batches = None;
-                return None;
-            };
-            let result = match next {
-                // An empty batch carries no `_file` to group by, and no actions.
-                Ok(batch) if batch.is_empty() => continue,
-                Ok(batch) => self.convert_to_add_actions(batch.as_ref()),
-                Err(e) => Err(e),
-            };
-            // Fail every later batch rather than convert it with stale `firstRowId`s.
-            if result.is_err() {
-                self.pending.clear();
-            }
-            return Some(result);
+            ))),
         }
     }
 }
@@ -972,8 +1180,17 @@ fn live_entries_predicate(content_type: DataContentType) -> Predicate {
 
 /// The entries whose tracking status is [live](TrackingStatus::is_live).
 fn live_status_predicate() -> Predicate {
+    status_predicate(TrackingStatus::LIVE)
+}
+
+/// The entries whose tracking status is one of `statuses`.
+fn status_predicate(statuses: impl IntoIterator<Item = TrackingStatus>) -> Predicate {
     let status = || Expression::column([TRACKING, TRACKING_STATUS]);
-    Predicate::or_from(TrackingStatus::LIVE.map(|live| Predicate::eq(status(), lit(live))))
+    Predicate::or_from(
+        statuses
+            .into_iter()
+            .map(|s| Predicate::eq(status(), lit(s))),
+    )
 }
 
 /// Validates each leaf entry and resolves its `firstRowId`, starting from `seed`. Returns the
@@ -2323,15 +2540,14 @@ mod tests {
         "batch from 'memory:///table/other.parquet' matches no remaining leaf manifest"
     )]
     #[case::null_file(Scalar::Null(DataType::STRING), "batch has no `_file` value")]
-    fn leaf_actions_rejects_batch_without_matching_file(
+    fn leaf_batches_reject_batch_without_matching_file(
         #[case] file: Scalar,
         #[case] message: &str,
     ) {
         let engine = SyncEngine::new();
         let leaf = "memory:///table/leaf.parquet".to_string();
-        let TestLeaf { transform, context } = leaf_ctx(&engine, Predicate::FALSE);
-        let mut actions = LeafToAddActions {
-            transform,
+        let TestLeaf { context, .. } = leaf_ctx(&engine, Predicate::FALSE);
+        let mut leaves = LeafBatches {
             pending: VecDeque::from([(leaf, context)]),
             batches: None,
         };
@@ -2343,7 +2559,7 @@ mod tests {
             .evaluation_handler()
             .create_many(schema, vec![vec![file]])
             .unwrap();
-        assert_result_error_with_message(actions.convert_to_add_actions(batch.as_ref()), message);
+        assert_result_error_with_message(leaves.context_of(batch.as_ref()), message);
     }
 
     #[rstest]
