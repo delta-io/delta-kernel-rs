@@ -7,8 +7,8 @@
 //! [`Crc`] holds the in-memory state using shapes that make kernel queries easy: typed
 //! state enums (`FileStatsState`, `DomainMetadataState`, `SetTransactionState`) and `HashMap`s
 //! keyed by id, instead of the flat scalars and arrays of the on-disk format. It deserializes the
-//! on-disk JSON through the private `CrcRaw` serde intermediate. Serialization omits
-//! version-specific fields that incremental replay does not reconstruct.
+//! on-disk JSON through the private `CrcRaw` serde intermediate. Serialization omits `txnId` and
+//! `allFiles`, and writes the deletion vector statistics only when the `Crc` carries them.
 //!
 //! [CRC file]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#version-checksum-file
 
@@ -263,11 +263,11 @@ struct CrcRaw {
     domain_metadata: Option<Vec<DomainMetadata>>,
     #[serde(default, skip_serializing)]
     all_files: Option<Vec<Add>>,
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     num_deleted_records_opt: Option<i64>,
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     num_deletion_vectors_opt: Option<i64>,
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     deleted_record_counts_histogram_opt: Option<DeletedRecordCountsHistogramRaw>,
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -386,9 +386,27 @@ impl TryFrom<&Crc> for CrcRaw {
                 DomainMetadataState::Partial(_) => None,
             },
             all_files: None,
-            num_deleted_records_opt: None,
-            num_deletion_vectors_opt: None,
-            deleted_record_counts_histogram_opt: None,
+            num_deleted_records_opt: crc.num_deleted_records_opt,
+            num_deletion_vectors_opt: crc.num_deletion_vectors_opt,
+            deleted_record_counts_histogram_opt: crc
+                .deleted_record_counts_histogram_opt
+                .as_ref()
+                .map(|histogram| {
+                    let deleted_record_counts = histogram
+                        .deleted_record_counts
+                        .clone()
+                        .try_into()
+                        .map_err(|counts: Vec<i64>| {
+                            KernelError::ChecksumWriteUnsupported(format!(
+                                "Cannot serialize a deleted record counts histogram with {} bins",
+                                counts.len()
+                            ))
+                        })?;
+                    Ok::<_, KernelError>(DeletedRecordCountsHistogramRaw {
+                        deleted_record_counts,
+                    })
+                })
+                .transpose()?,
             file_size_histogram: stats.file_size_histogram.clone(),
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit: crc.last_manifest_commit_opt.clone(),
@@ -647,7 +665,7 @@ pub struct DeletedRecordCountsHistogram {
     pub(crate) deleted_record_counts: Vec<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DeletedRecordCountsHistogramRaw {
     deleted_record_counts: [i64; 10],
@@ -1564,7 +1582,7 @@ mod tests {
     }
 
     #[test]
-    fn ser_does_not_emit_newly_read_extended_fields() {
+    fn ser_emits_dv_stats_but_not_txn_id_or_all_files() {
         let crc = Crc {
             protocol: valid_protocol(),
             file_stats_state: FileStatsState::Complete(FileStats::try_new(1, 5, None).unwrap()),
@@ -1583,18 +1601,52 @@ mod tests {
         };
 
         let json = serde_json::to_value(crc).unwrap();
-        for field in [
-            "txnId",
-            "allFiles",
-            "numDeletedRecordsOpt",
-            "numDeletionVectorsOpt",
-            "deletedRecordCountsHistogramOpt",
-        ] {
+        for field in ["txnId", "allFiles"] {
             assert!(
                 json.get(field).is_none(),
                 "unexpected field {field}: {json}"
             );
         }
+        for field in [
+            "numDeletedRecordsOpt",
+            "numDeletionVectorsOpt",
+            "deletedRecordCountsHistogramOpt",
+        ] {
+            assert!(json.get(field).is_some(), "missing field {field}: {json}");
+        }
+    }
+
+    #[rstest]
+    #[case::known_zero(Some(0), Some(0))]
+    #[case::populated(Some(7), Some(2))]
+    #[case::unpaired(Some(7), None)]
+    #[case::unknown(None, None)]
+    fn deletion_vector_totals_round_trip_through_serde(
+        #[case] num_deleted_records: Option<i64>,
+        #[case] num_deletion_vectors: Option<i64>,
+    ) {
+        let crc = Crc {
+            protocol: valid_protocol(),
+            file_stats_state: FileStatsState::Complete(FileStats::try_new(2, 10, None).unwrap()),
+            num_deleted_records_opt: num_deleted_records,
+            num_deletion_vectors_opt: num_deletion_vectors,
+            ..Default::default()
+        };
+
+        let json = serde_json::to_value(&crc).unwrap();
+        assert_eq!(
+            json.get("numDeletedRecordsOpt")
+                .map(|v| v.as_i64().unwrap()),
+            num_deleted_records
+        );
+        assert_eq!(
+            json.get("numDeletionVectorsOpt")
+                .map(|v| v.as_i64().unwrap()),
+            num_deletion_vectors
+        );
+        let read = Crc::try_from_json_bytes(json.to_string().as_bytes(), 0).unwrap();
+        assert_eq!(read.num_deleted_records(), num_deleted_records);
+        assert_eq!(read.num_deletion_vectors(), num_deletion_vectors);
     }
 
     #[rstest]
