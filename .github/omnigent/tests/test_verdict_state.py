@@ -264,6 +264,15 @@ class MergeReportTest(unittest.TestCase):
                     merge_report.main()
                 self.assertIn(title, github.write.call_args.args[2]["body"])
 
+    def test_create_rejects_an_unexpected_comment_author(self):
+        github = Mock()
+        github.write.return_value = {"id": 4, "user": {"login": "impostor[bot]"}}
+        env = {"REPO": REPO, "PR_NUMBER": "7", "APP_SLUG": "kaptain", "RUN_URL": "url"}
+        with patch.dict(os.environ, env), patch.object(sys, "argv", ["", "create"]), \
+             patch.object(merge_report, "GitHub", return_value=github), \
+             self.assertRaisesRegex(ValueError, "unexpected merge result author"):
+            merge_report.main()
+
     def test_current_verdict_errors_and_link_validation(self):
         github = Mock()
         with patch.object(merge_report, "context", side_effect=ValueError("unavailable")):
