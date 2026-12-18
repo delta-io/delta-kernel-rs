@@ -2283,7 +2283,10 @@ async fn incremental_update_lists_after_amt_hint_version(
     let log_segment = updated.log_segment();
     assert_eq!(updated.version(), 4);
     assert_eq!(log_segment.checkpoint_version, None);
-    assert_eq!(log_segment.amt_base().map(|base| base.version), Some(2));
+    assert_eq!(
+        log_segment.amt_base().map(|base| base.content_root_version),
+        Some(2)
+    );
     let commits: Vec<_> = log_segment
         .listed
         .ascending_commit_files

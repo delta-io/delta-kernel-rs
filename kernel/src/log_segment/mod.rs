@@ -187,7 +187,7 @@ pub(crate) struct LogSegment {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AmtBase<'a> {
     /// The checkpoint content root version. The segment's commits start at or after it.
-    pub(crate) version: Version,
+    pub(crate) content_root_version: Version,
     /// The checkpoint action embedded in the `_last_checkpoint` hint, if any.
     pub(crate) checkpoint_action: Option<&'a CheckpointAction>,
 }
@@ -494,7 +494,7 @@ impl LogSegment {
             return None;
         }
         Some(AmtBase {
-            version: hint.version,
+            content_root_version: hint.version,
             checkpoint_action: hint.amt_checkpoint_action(),
         })
     }

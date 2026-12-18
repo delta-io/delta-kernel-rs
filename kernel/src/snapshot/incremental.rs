@@ -384,8 +384,11 @@ impl Snapshot {
                 // table enabled AMT.
                 let checkpoint_version = existing_log_segment.checkpoint_version;
                 #[cfg(feature = "adaptive-metadata-in-dev")]
-                let checkpoint_version = checkpoint_version
-                    .or_else(|| existing_log_segment.amt_base().map(|base| base.version));
+                let checkpoint_version = checkpoint_version.or_else(|| {
+                    existing_log_segment
+                        .amt_base()
+                        .map(|base| base.content_root_version)
+                });
                 checkpoint_version.unwrap_or(0)
             }
             CheckpointHandling::Ignore => {
