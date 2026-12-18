@@ -1067,7 +1067,7 @@ mod tests {
             ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
             nullable "stats": (txn.stats_schema()?),
         };
-        txn.add_files_ref(stage_rows(
+        txn.stage_file_additions_ref(stage_rows(
             &executor,
             schema,
             [json!({
