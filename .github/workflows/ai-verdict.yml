@@ -2,10 +2,12 @@
 # AI PR Verdict - verifies a completed AI review and resolved feedback, then approves.
 #
 # Post /verdict on a PR to verify the completed AI review of its current head and, if every
-# review thread and request is substantiated, submit a commit-pinned App approval. Pushing a new
-# commit (synchronize) to a PR targeting the default branch automatically dismisses only stale
-# approvals from this App without touching human approvals or triggering a new AI review. See
-# "AI PR Verdict" in .github/omnigent/reviewer/README.md.
+# review thread and request is substantiated, submit a commit-pinned App approval. ai-review.yml
+# also calls this workflow automatically when a review finishes with zero findings (quiet on
+# withhold; PR failure comments are posted only for explicit /verdict or manual dispatch). Pushing
+# a new commit (synchronize) to a PR targeting the default branch automatically dismisses only
+# stale approvals from this App without touching human approvals or triggering a new AI review.
+# See "AI PR Verdict" in .github/omnigent/reviewer/README.md.
 #
 # Required repository secrets:
 #   LLM_API_KEY       Bearer token for the LLM gateway.
@@ -28,6 +30,22 @@ on:
     types: [created]
   pull_request_target:
     types: [synchronize]
+  workflow_call:
+    inputs:
+      pr:
+        description: PR number to verify and approve.
+        required: true
+        type: string
+      called_from_review:
+        description: Set to true when invoked automatically after a clean AI review.
+        required: false
+        type: boolean
+        default: false
+      post_failure_comment:
+        description: Post a PR Conversation comment when verification withholds approval.
+        required: false
+        type: boolean
+        default: true
   workflow_dispatch:
     inputs:
       pr:
@@ -49,6 +67,7 @@ jobs:
     timeout-minutes: 5
     if: >-
       !cancelled() && (
+        inputs.called_from_review == true ||
         (
           github.event_name == 'issue_comment' &&
           github.event.issue.pull_request != null &&
@@ -69,6 +88,7 @@ jobs:
       - name: Resolve trigger
         id: trigger
         env:
+          CALLED_FROM_REVIEW: ${{ inputs.called_from_review }}
           COMMENT_BODY: ${{ github.event.comment.body }}
           DISPATCH_PR: ${{ inputs.pr }}
           EVENT_NAME: ${{ github.event_name }}
@@ -78,26 +98,30 @@ jobs:
           set -euo pipefail
 
           skip=false
-          case "$EVENT_NAME" in
-            issue_comment)
-              command="$(grep -E '^[[:space:]]*/verdict([[:space:]]|$)' <<<"$COMMENT_BODY" | head -n1 || true)"
-              if [ -z "$command" ]; then
-                echo "::notice::Comment mentions '/verdict' but not as a command; skipping."
-                skip=true
-              elif ! [[ "$command" =~ ^[[:space:]]*/verdict[[:space:]]*$ ]]; then
-                echo "::error::Use /verdict."
+          if [ "${CALLED_FROM_REVIEW:-false}" = "true" ]; then
+            n="$DISPATCH_PR"
+          else
+            case "$EVENT_NAME" in
+              issue_comment)
+                command="$(grep -E '^[[:space:]]*/verdict([[:space:]]|$)' <<<"$COMMENT_BODY" | head -n1 || true)"
+                if [ -z "$command" ]; then
+                  echo "::notice::Comment mentions '/verdict' but not as a command; skipping."
+                  skip=true
+                elif ! [[ "$command" =~ ^[[:space:]]*/verdict[[:space:]]*$ ]]; then
+                  echo "::error::Use /verdict."
+                  exit 1
+                fi
+                n="$ISSUE_NUMBER"
+                ;;
+              workflow_dispatch)
+                n="$DISPATCH_PR"
+                ;;
+              *)
+                echo "::error::Unexpected event '$EVENT_NAME'."
                 exit 1
-              fi
-              n="$ISSUE_NUMBER"
-              ;;
-            workflow_dispatch)
-              n="$DISPATCH_PR"
-              ;;
-            *)
-              echo "::error::Unexpected event '$EVENT_NAME'."
-              exit 1
-              ;;
-          esac
+                ;;
+            esac
+          fi
 
           if ! [[ "$n" =~ ^[0-9]+$ ]]; then
             echo "::error::Resolved PR number '$n' is not numeric."
@@ -113,7 +137,7 @@ jobs:
 
       - name: Check trigger subject has write access
         id: permission
-        if: steps.trigger.outputs.skip != 'true'
+        if: steps.trigger.outputs.skip != 'true' && inputs.called_from_review != true
         env:
           AUTH_SUBJECT: ${{ github.actor }}
           GH_TOKEN: ${{ github.token }}
@@ -134,11 +158,12 @@ jobs:
         env:
           AUTH_SUBJECT: ${{ github.actor }}
           AI_REVIEW_ALLOWLIST: ${{ vars.AI_REVIEW_ALLOWLIST }}
+          CALLED_FROM_REVIEW: ${{ inputs.called_from_review }}
           EVENT_NAME: ${{ github.event_name }}
           HAS_WRITE: ${{ steps.permission.outputs.has_write }}
         run: |
           set -euo pipefail
-          if [ "$HAS_WRITE" = "true" ]; then
+          if [ "${CALLED_FROM_REVIEW:-false}" = "true" ] || [ "$HAS_WRITE" = "true" ]; then
             echo "allowed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -164,6 +189,7 @@ jobs:
       - name: Acknowledge /verdict command
         continue-on-error: true
         if: >-
+          inputs.called_from_review != true &&
           github.event_name == 'issue_comment' &&
           steps.trigger.outputs.skip != 'true' &&
           steps.access.outputs.allowed == 'true'
@@ -335,6 +361,7 @@ jobs:
     if: >-
       !cancelled() &&
       needs.authorize.outputs.allowed == 'true' &&
+      format('{0}', inputs.post_failure_comment) != 'false' &&
       (needs.verify.result == 'failure' || needs.verify.outputs.withhold_body != '')
     permissions:
       pull-requests: write
@@ -426,6 +453,7 @@ jobs:
     timeout-minutes: 5
     if: >-
       !cancelled() &&
+      inputs.called_from_review != true &&
       github.event_name == 'pull_request_target' &&
       github.event.action == 'synchronize' &&
       vars.FINAL_REVIEW_APP_ID != '' &&

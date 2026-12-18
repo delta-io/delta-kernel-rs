@@ -137,15 +137,19 @@ push-time dismissal. Code-owner review is still required.
 
 Post `/verdict` on its own line (requires write-or-higher permission or an allowlist entry), or
 dispatch the workflow with `pr` (requires write-or-higher permission). Both fail at once if
-`FINAL_REVIEW_APP_ID` is unset. Run `/review` first if the current head has no completed review. A
-`/verdict` comment runs from the default branch, so it works for PRs that target other branches; a
-manual dispatch must itself run on the default branch.
+`FINAL_REVIEW_APP_ID` is unset. `ai-review.yml` also calls `ai-verdict.yml` automatically whenever
+a review completes with zero Blockers, zero Should Fixes, and zero Nits (including incremental and
+same-head `metadata_only` reviews); auto-triggered runs stay quiet on withhold and log reasons in
+Actions, while explicit `/verdict` comments and manual dispatches post a PR Conversation comment.
+Run `/review` first if the current head has no completed review. A `/verdict` comment runs from
+the default branch, so it works for PRs that target other branches; a manual dispatch must itself
+run on the default branch.
 
 ```mermaid
 flowchart TD
-    A["/verdict comment or workflow_dispatch"] --> B["authorize: permission or allowlist, App configured"]
+    A["/verdict, workflow_dispatch, or clean ai-review.yml (0/0/0)"] --> B["authorize: permission/allowlist or caller, App configured"]
     B --> C["verify (read-only): open non-draft PR with completed AI review on head and base?"]
-    C -->|"no, stacked, or open Blockers / Should Fixes"| R["report: post Not Approved comment"]
+    C -->|"no, stacked, or open Blockers / Should Fixes"| R["report: post Not Approved comment (skipped on auto-run)"]
     C -->|yes| D["All review threads resolved?"]
     D -->|no| R
     D -->|yes| E["Tool-free claude -p checks every feedback entry against patch, source, title, description"]

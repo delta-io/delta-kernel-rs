@@ -1169,12 +1169,20 @@ class FinalReviewTest(unittest.TestCase):
         subprocess.run([sys.executable, "-E", "-S", "-c", "import verdict"],
                        cwd=Path(gate.__file__).parent, check=True)
 
-    def test_verdict_runs_only_on_its_command_dispatch_or_synchronize(self):
+    def test_verdict_runs_only_on_its_command_dispatch_call_or_synchronize(self):
         workflow = self.workflow()
         self.assertEqual(set(workflow[True]),
-                         {"issue_comment", "pull_request_target", "workflow_dispatch"})
+                         {"issue_comment", "pull_request_target", "workflow_call",
+                          "workflow_dispatch"})
         pr = workflow[True]["workflow_dispatch"]["inputs"]["pr"]
         self.assertEqual((pr["required"], pr["type"]), (True, "string"))
+        call_inputs = workflow[True]["workflow_call"]["inputs"]
+        self.assertEqual((call_inputs["pr"]["required"], call_inputs["pr"]["type"]),
+                         (True, "string"))
+        self.assertEqual((call_inputs["called_from_review"]["type"],
+                          call_inputs["called_from_review"]["default"]), ("boolean", False))
+        self.assertEqual((call_inputs["post_failure_comment"]["type"],
+                          call_inputs["post_failure_comment"]["default"]), ("boolean", True))
         self.assertEqual(workflow["permissions"], {"contents": "read"})
         self.assertEqual(workflow["concurrency"]["group"], "ai-verdict-${{ github.run_id }}")
         self.assertEqual(
@@ -1420,10 +1428,62 @@ class FinalReviewTest(unittest.TestCase):
             "PR_NUMBER": "${{ github.event.pull_request.number }}",
         })
 
-    def test_the_ai_review_workflow_is_unchanged_by_final_review(self):
+    def test_ai_review_calls_ai_verdict_silently_only_after_a_clean_review(self):
+        review_workflow = self.workflow("ai-review.yml")
         text = (WORKFLOWS / "ai-review.yml").read_text()
-        for name in ("FINAL_REVIEW", "verdict.py", "approve_review"):
-            self.assertNotIn(name, text)
+        for secret_or_script in ("FINAL_REVIEW_APP_KEY", "verdict.py"):
+            self.assertNotIn(secret_or_script, text)
+        review_job = review_workflow["jobs"]["review"]
+        self.assertEqual(review_job["outputs"]["clean_review"],
+                         "${{ steps.publish.outputs.clean_review }}")
+        publish_step = next(s for s in review_job["steps"] if s.get("id") == "publish")
+        self.assertIn("clean_review", publish_step["run"])
+        jq_expr = re.search(r"jq -r '([^']+)'", publish_step["run"])[1]
+        for name, record, expected in (
+                ("0/0/0 complete", {"complete": True, "findings": [], "errors": []}, "true"),
+                ("1 blocker", {"complete": True, "findings": [{"severity": "Blocker"}],
+                               "errors": []}, "false"),
+                ("1 nit", {"complete": True, "findings": [{"severity": "Nit"}],
+                           "errors": []}, "false"),
+                ("incomplete", {"complete": False, "findings": [], "errors": []}, "false"),
+                ("with error", {"complete": True, "findings": [], "errors": ["boom"]}, "false")):
+            with self.subTest(clean_review_case=name):
+                res = subprocess.run(["jq", "-r", jq_expr], input=json.dumps(record),
+                                     capture_output=True, text=True, check=True)
+                self.assertEqual(res.stdout.strip(), expected)
+
+        verdict_caller = review_workflow["jobs"]["verdict"]
+        self.assertEqual(set(verdict_caller["needs"]), {"authorize", "review"})
+        self.assertEqual(verdict_caller["uses"], "./.github/workflows/ai-verdict.yml")
+        self.assertEqual(verdict_caller["secrets"], "inherit")
+        self.assertEqual(verdict_caller["with"], {
+            "pr": "${{ needs.authorize.outputs.pr_number }}",
+            "called_from_review": True,
+            "post_failure_comment": False,
+        })
+        for part in ("vars.FINAL_REVIEW_APP_ID != ''",
+                     "needs.review.outputs.clean_review == 'true'",
+                     "github.ref == format('refs/heads/{0}', "
+                     "github.event.repository.default_branch)"):
+            self.assertIn(part, verdict_caller["if"])
+
+        # Verify workflow_call behavior inside ai-verdict.yml: resolves PR even when the caller
+        # event was issue_comment ("/review") or pull_request_target, and suppresses report when
+        # post_failure_comment is false.
+        for caller_event, extra in (("issue_comment", {"COMMENT_BODY": "/review"}),
+                                    ("pull_request_target", {})):
+            with self.subTest(caller_event=caller_event):
+                result, parsed = self.resolve_trigger(
+                    caller_event, CALLED_FROM_REVIEW="true", DISPATCH_PR="42",
+                    FINAL_REVIEW_APP_ID="1234", **extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((parsed["skip"], parsed["pr_number"]), ("false", "42"))
+        jobs = self.workflow()["jobs"]
+        self.assertIn("inputs.called_from_review == true", jobs["authorize"]["if"])
+        self.assertIn("format('{0}', inputs.post_failure_comment) != 'false'",
+                      jobs["report"]["if"])
+        self.assertIn("inputs.called_from_review != true",
+                      jobs["check-stale-approval"]["if"])
 
 
 if __name__ == "__main__":
