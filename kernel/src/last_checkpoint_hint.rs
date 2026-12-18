@@ -343,14 +343,7 @@ impl LastCheckpointHint {
         &self,
         pointer: Option<&LastManifestCommit>,
     ) -> KernelResult<Option<&CheckpointAction>> {
-        let pointer_key = pointer
-            .map(|pointer| -> KernelResult<_> {
-                Ok((
-                    as_version(pointer.content_root_version)?,
-                    as_version(pointer.version)?,
-                ))
-            })
-            .transpose()?;
+        let pointer_key = pointer.map(Self::pointer_key).transpose()?;
         let Some(action) = self.amt_checkpoint_action() else {
             return Ok(None);
         };
@@ -360,26 +353,24 @@ impl LastCheckpointHint {
         {
             return Ok(None);
         }
-        let Some(manifest_version) = self.amt_manifest_commit_version() else {
+        let Some(amt_key) = self.amt_key() else {
             return Ok(None);
         };
-        Ok(
-            (pointer_key.is_none_or(|key| (self.version, manifest_version) >= key))
-                .then_some(action),
-        )
+        Ok(pointer_key
+            .is_none_or(|key| amt_key >= key)
+            .then_some(action))
     }
 
     /// Whether this hint and `pointer` name the same content root and manifest commit.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     pub(crate) fn amt_key_matches_pointer(&self, pointer: Option<&LastManifestCommit>) -> bool {
+        let Some(amt_key) = self.amt_key() else {
+            return false;
+        };
         let Some(pointer) = pointer else {
             return false;
         };
-        let Some(manifest_version) = self.amt_manifest_commit_version() else {
-            return false;
-        };
-        u64::try_from(pointer.content_root_version).ok() == Some(self.version)
-            && u64::try_from(pointer.version).ok() == Some(manifest_version)
+        Self::pointer_key(pointer).is_ok_and(|pointer_key| pointer_key == amt_key)
     }
 
     /// Whether this hint describes the checkpoint a log segment selected, given that segment's
@@ -415,6 +406,19 @@ impl LastCheckpointHint {
             },
             (None, None) => CheckpointInstance::Classic,
         })
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn amt_key(&self) -> Option<(Version, Version)> {
+        Some((self.version, self.amt_manifest_commit_version()?))
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn pointer_key(pointer: &LastManifestCommit) -> KernelResult<(Version, Version)> {
+        Ok((
+            as_version(pointer.content_root_version)?,
+            as_version(pointer.version)?,
+        ))
     }
 
     /// Returns why the hint is unsupported, or `None` when its checkpoint fields are consistent.

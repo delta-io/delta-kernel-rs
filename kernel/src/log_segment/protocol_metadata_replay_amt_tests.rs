@@ -1913,34 +1913,17 @@ fn classic_metadata_commit() -> String {
     .to_string()
 }
 
-// A snapshot before the manifest commit uses the hint's action when it supports AMT, or scans
-// older history when the action predates AMT enablement.
 #[tokio::test]
 async fn snapshot_replays_when_amt_hint_content_root_version_is_older() {
-    let store = Arc::new(InMemory::new());
-    let table_root = Url::parse("memory:///").unwrap();
-    add_commit(
-        table_root.as_str(),
-        store.as_ref(),
-        0,
-        protocol_and_metadata_lines(one_column_schema(), &[]),
-    )
-    .await
-    .unwrap();
-    for version in 1..=3 {
-        add_commit(
-            table_root.as_str(),
-            store.as_ref(),
-            version,
-            commit_info(None),
-        )
-        .await
-        .unwrap();
-    }
-    put_amt_last_checkpoint_hint(
-        &store,
-        2,
-        4,
+    let commits = [
+        (0, protocol_and_metadata_lines(one_column_schema(), &[])),
+        (1, commit_info(None)),
+        (2, commit_info(None)),
+        (3, commit_info(None)),
+    ];
+    let (store, table_root) = table_before_manifest_commit(
+        commits,
+        false,
         true,
         Some(1),
         test_schema_flat_with_column_mapping(),
@@ -1959,6 +1942,8 @@ async fn snapshot_replays_when_amt_hint_content_root_version_is_older() {
     assert!(snapshot.log_segment().last_checkpoint_metadata.is_none());
 }
 
+// A snapshot before the manifest commit uses the hint's action when it supports AMT, or scans
+// older history when the action predates AMT enablement.
 #[rstest]
 #[case::no_pm_in_range(commit_info(None), false, true, 1)]
 #[case::newer_metadata_in_range(
@@ -2022,9 +2007,15 @@ async fn check_hint_checkpoint_action<E: Engine>(
         .into_iter()
         .chain((!amt_enabled).then(|| (1, commit_info(None))))
         .chain([(2, commit_info(None)), (3, commit_3.to_string())]);
-    let (store, table_root) =
-        table_before_manifest_commit(commits, time_travel, true, one_column_schema(), amt_enabled)
-            .await;
+    let (store, table_root) = table_before_manifest_commit(
+        commits,
+        time_travel,
+        true,
+        None,
+        one_column_schema(),
+        amt_enabled,
+    )
+    .await;
     if crc_at_target {
         put_crc_with_pointer(&store, 3, None).await;
     }
@@ -2116,6 +2107,7 @@ async fn snapshot_before_manifest_commit_lists_from_last_manifest_commit(
         commits,
         time_travel,
         hint_embeds_action,
+        None,
         test_schema_flat_with_column_mapping(),
         true,
     )
@@ -2164,6 +2156,7 @@ async fn table_before_manifest_commit(
     commits: impl IntoIterator<Item = (u64, String)>,
     time_travel: bool,
     embeds_action: bool,
+    content_root_version: Option<i64>,
     schema: SchemaRef,
     amt_enabled: bool,
 ) -> (Arc<InMemory>, Url) {
@@ -2175,7 +2168,16 @@ async fn table_before_manifest_commit(
             .await
             .unwrap();
     }
-    put_amt_last_checkpoint_hint(&store, 2, 4, embeds_action, None, schema, amt_enabled).await;
+    put_amt_last_checkpoint_hint(
+        &store,
+        2,
+        4,
+        embeds_action,
+        content_root_version,
+        schema,
+        amt_enabled,
+    )
+    .await;
     (store, root)
 }
 
