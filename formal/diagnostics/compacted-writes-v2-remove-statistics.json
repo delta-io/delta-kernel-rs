@@ -1,0 +1,111 @@
+{
+  "writeProgram": {
+    "properties": {
+      "delta.feature.domainMetadata": "supported",
+      "delta.checkpointPolicy": "v2"
+    },
+    "steps": [
+      {
+        "kind": "append",
+        "rows": [
+          null,
+          1,
+          1
+        ],
+        "transaction": {
+          "appId": "writer",
+          "version": 0
+        },
+        "domains": [
+          {
+            "name": "example.compacted",
+            "configuration": "initial"
+          }
+        ],
+        "checkpoint": true,
+        "checkpointSpec": "v2"
+      },
+      {
+        "kind": "append",
+        "rows": [
+          -1,
+          0
+        ],
+        "transaction": {
+          "appId": "writer",
+          "version": 1
+        }
+      },
+      {
+        "kind": "delete-all",
+        "transaction": {
+          "appId": "writer",
+          "version": 2
+        },
+        "domains": [
+          {
+            "name": "example.compacted",
+            "removed": true
+          }
+        ]
+      },
+      {
+        "kind": "append",
+        "rows": [
+          null,
+          1,
+          1
+        ],
+        "transaction": {
+          "appId": "writer",
+          "version": 3
+        },
+        "compactions": [
+          {
+            "startVersion": 2,
+            "endVersion": 3
+          }
+        ]
+      },
+      {
+        "kind": "append",
+        "rows": [
+          -1,
+          0
+        ],
+        "transaction": {
+          "appId": "writer",
+          "version": 4
+        },
+        "domains": [
+          {
+            "name": "example.compacted",
+            "configuration": "restored"
+          }
+        ]
+      },
+      {
+        "kind": "empty",
+        "transaction": {
+          "appId": "writer",
+          "version": 5
+        },
+        "compactions": [
+          {
+            "startVersion": 4,
+            "endVersion": 5
+          },
+          {
+            "startVersion": 2,
+            "endVersion": 5
+          }
+        ],
+        "checkpoint": true,
+        "checkpointSpec": "v2"
+      }
+    ],
+    "requireCompactionRead": true
+  },
+  "declarative": true,
+  "batchSize": 1
+}

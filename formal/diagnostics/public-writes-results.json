@@ -1,0 +1,47 @@
+{
+  "depth": 3,
+  "profiles": [
+    "plain",
+    "ict",
+    "append-only",
+    "append-only-ict"
+  ],
+  "alphabet": [
+    "append-a",
+    "append-b",
+    "empty",
+    "replace",
+    "delete",
+    "rearrange"
+  ],
+  "batchSizes": [
+    1,
+    1024
+  ],
+  "differencesByReason": {
+    "emitted checkpoint/checksum violates protocol contents: checkpoint Remove records must omit stats and tags": 528
+  },
+  "examples": {
+    "emitted checkpoint/checksum violates protocol contents: checkpoint Remove records must omit stats and tags": "diagnostics/checkpoint-remove-statistics.json"
+  },
+  "snapshotComparisons": 29016,
+  "rowComparisons": 29016,
+  "legalHistories": 1872,
+  "ictCommits": 3460,
+  "matchingPrograms": 1872,
+  "programs": 2400,
+  "commits": 5048,
+  "checksums": 1728,
+  "checkpoints": 1104,
+  "differences": 528,
+  "rejections": 8,
+  "readModes": [
+    "postCommit",
+    "cold",
+    "incremental",
+    "originalBase"
+  ],
+  "comparisonCountsScope": "Fully matching programs only. Artifact-failing traces completed preceding row/state checks, but those comparisons are not included in these counters.",
+  "reducedExample": "diagnostics/checkpoint-remove-statistics.json",
+  "exampleScope": "Reduced reproduction rerun through public APIs; the full original failure is retained locally under .harness-failures/public-write-difference-0.json."
+}

@@ -1,0 +1,41 @@
+{
+  "depth": 3,
+  "starts": [
+    -1,
+    0,
+    1
+  ],
+  "steps": [
+    -2,
+    -1,
+    0,
+    1,
+    2
+  ],
+  "seedIndices": [
+    null,
+    0,
+    2
+  ],
+  "candidateIndices": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "proposedWatermarks": [
+    "correct",
+    "missing",
+    "wrong"
+  ],
+  "histories": 11527,
+  "accepted": 740,
+  "rejected": 10787,
+  "rejectionsByObligation": {
+    "identities": 10755,
+    "identityFreshness": 3240,
+    "generated": 8,
+    "defaults": 24
+  },
+  "rustWriteComparisons": 0
+}

@@ -1,0 +1,22 @@
+{
+  "commits": [
+    [
+      {
+        "metaData": {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "name": null,
+          "description": null,
+          "format": {
+            "provider": "parquet",
+            "options": {}
+          },
+          "schemaString": "{\"type\": \"struct\", \"fields\": [{\"name\": \"id\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}]}",
+          "partitionColumns": [],
+          "configuration": {},
+          "createdTime": 0
+        }
+      }
+    ]
+  ],
+  "layout": "json"
+}

@@ -1,0 +1,244 @@
+{
+  "commits": [
+    [
+      {
+        "protocol": {
+          "minReaderVersion": 3,
+          "minWriterVersion": 7,
+          "readerFeatures": [
+            "deletionVectors"
+          ],
+          "writerFeatures": [
+            "deletionVectors",
+            "domainMetadata"
+          ]
+        }
+      },
+      {
+        "metaData": {
+          "id": "formal-harness-table",
+          "name": null,
+          "description": null,
+          "format": {
+            "provider": "parquet",
+            "options": {}
+          },
+          "schemaString": "{\"type\": \"struct\", \"fields\": [{\"name\": \"id\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}]}",
+          "partitionColumns": [],
+          "configuration": {},
+          "createdTime": 0
+        }
+      }
+    ],
+    [
+      {
+        "add": {
+          "path": "a.parquet",
+          "size": 101,
+          "modificationTime": 1001,
+          "partitionValues": {},
+          "dataChange": true,
+          "stats": "{\"numRecords\": 10}"
+        }
+      }
+    ],
+    [
+      {
+        "txn": {
+          "appId": "writer",
+          "version": 7
+        }
+      }
+    ],
+    [],
+    [
+      {
+        "add": {
+          "path": "b.parquet",
+          "size": 104,
+          "modificationTime": 1004,
+          "partitionValues": {},
+          "dataChange": true,
+          "stats": "{\"numRecords\": 10}"
+        }
+      }
+    ]
+  ],
+  "layout": "json",
+  "timeline": [
+    {
+      "publishedThrough": 3,
+      "storage": {
+        "commitVersions": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "checkpoints": [],
+        "checksums": []
+      },
+      "loads": [
+        {
+          "id": "before-cleanup",
+          "targetVersion": 3
+        }
+      ]
+    },
+    {
+      "publishedThrough": 3,
+      "storage": {
+        "commitVersions": [
+          3
+        ],
+        "checkpoints": [
+          {
+            "version": 3,
+            "spec": "v1",
+            "parts": [
+              [
+                {
+                  "protocol": {
+                    "minReaderVersion": 3,
+                    "minWriterVersion": 7,
+                    "readerFeatures": [
+                      "deletionVectors"
+                    ],
+                    "writerFeatures": [
+                      "deletionVectors",
+                      "domainMetadata"
+                    ]
+                  }
+                },
+                {
+                  "metaData": {
+                    "id": "formal-harness-table",
+                    "name": null,
+                    "description": null,
+                    "format": {
+                      "provider": "parquet",
+                      "options": {}
+                    },
+                    "schemaString": "{\"type\": \"struct\", \"fields\": [{\"name\": \"id\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}]}",
+                    "partitionColumns": [],
+                    "configuration": {},
+                    "createdTime": 0
+                  }
+                },
+                {
+                  "add": {
+                    "path": "a.parquet",
+                    "size": 101,
+                    "modificationTime": 1001,
+                    "partitionValues": {},
+                    "dataChange": true,
+                    "stats": "{\"numRecords\": 10}"
+                  }
+                },
+                {
+                  "txn": {
+                    "appId": "writer",
+                    "version": 7
+                  }
+                }
+              ]
+            ]
+          }
+        ],
+        "checksums": []
+      },
+      "loads": [
+        {
+          "id": "cold",
+          "targetVersion": 3
+        },
+        {
+          "id": "same-version",
+          "baseId": "before-cleanup",
+          "targetVersion": 3
+        },
+        {
+          "id": "refresh",
+          "baseId": "before-cleanup",
+          "targetVersion": null
+        }
+      ]
+    },
+    {
+      "publishedThrough": 4,
+      "storage": {
+        "commitVersions": [
+          3,
+          4
+        ],
+        "checkpoints": [
+          {
+            "version": 3,
+            "spec": "v1",
+            "parts": [
+              [
+                {
+                  "protocol": {
+                    "minReaderVersion": 3,
+                    "minWriterVersion": 7,
+                    "readerFeatures": [
+                      "deletionVectors"
+                    ],
+                    "writerFeatures": [
+                      "deletionVectors",
+                      "domainMetadata"
+                    ]
+                  }
+                },
+                {
+                  "metaData": {
+                    "id": "formal-harness-table",
+                    "name": null,
+                    "description": null,
+                    "format": {
+                      "provider": "parquet",
+                      "options": {}
+                    },
+                    "schemaString": "{\"type\": \"struct\", \"fields\": [{\"name\": \"id\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}]}",
+                    "partitionColumns": [],
+                    "configuration": {},
+                    "createdTime": 0
+                  }
+                },
+                {
+                  "add": {
+                    "path": "a.parquet",
+                    "size": 101,
+                    "modificationTime": 1001,
+                    "partitionValues": {},
+                    "dataChange": true,
+                    "stats": "{\"numRecords\": 10}"
+                  }
+                },
+                {
+                  "txn": {
+                    "appId": "writer",
+                    "version": 7
+                  }
+                }
+              ]
+            ]
+          }
+        ],
+        "checksums": []
+      },
+      "loads": [
+        {
+          "id": "advance",
+          "baseId": "before-cleanup",
+          "targetVersion": 4
+        },
+        {
+          "id": "advance-from-refreshed",
+          "baseId": "refresh",
+          "targetVersion": null
+        }
+      ]
+    }
+  ]
+}

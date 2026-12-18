@@ -1,0 +1,222 @@
+{
+  "kernelRevision": "074aebc7599eb98bd326c2c265e48984912701ad",
+  "protocol": {
+    "repository": "https://github.com/delta-io/delta",
+    "commit": "283a5c547ad1b8f34edb077bf1df5a4fea9ab945",
+    "path": "PROTOCOL.md",
+    "sha256": "5027f2051eae8e88bc0feb7b39078a129a0dc11cfce0132faeea6bd846a844f9",
+    "license": "Apache-2.0"
+  },
+  "bounds": {
+    "histories": 128,
+    "depth": 5,
+    "seed": 0,
+    "schedulesPerHistory": 4,
+    "batchSizes": [
+      1,
+      1024
+    ]
+  },
+  "counts": {
+    "schedules": 512,
+    "runs": 1024,
+    "queries": 17408,
+    "match": 16800,
+    "certifiedSnapshots": 16800,
+    "checksumLoads": 6688,
+    "advancedChecksums": 1568,
+    "checkpointLoads": 15776,
+    "mismatch": 608,
+    "known-cached-cleanup-contract-question": 512,
+    "known-crc-metric-symptom": 96,
+    "distinctHistories": 128,
+    "distinctStorageInventories": 2082
+  },
+  "coverage": {
+    "retained": 256,
+    "v1": 128,
+    "checkpoint-first": 256,
+    "crcMask-0": 64,
+    "schedule-v1-checkpoint-first-cleanup-0": 32,
+    "cleanup": 256,
+    "v2-parquet-inline": 128,
+    "crcMask-3": 64,
+    "schedule-v2-parquet-inline-checkpoint-first-cleanup-1": 32,
+    "v2-json": 128,
+    "crc-first": 256,
+    "crcMask-6": 64,
+    "schedule-v2-json-crc-first-cleanup-0": 32,
+    "v2-parquet": 128,
+    "crcMask-1": 64,
+    "schedule-v2-parquet-crc-first-cleanup-1": 32,
+    "schedule-v2-parquet-inline-checkpoint-first-cleanup-0": 32,
+    "crcMask-4": 64,
+    "schedule-v2-json-checkpoint-first-cleanup-1": 32,
+    "crcMask-7": 64,
+    "schedule-v2-parquet-crc-first-cleanup-0": 32,
+    "crcMask-2": 64,
+    "schedule-v1-crc-first-cleanup-1": 32,
+    "schedule-v2-json-checkpoint-first-cleanup-0": 32,
+    "crcMask-5": 64,
+    "schedule-v2-parquet-checkpoint-first-cleanup-1": 32,
+    "schedule-v1-crc-first-cleanup-0": 32,
+    "schedule-v2-parquet-inline-crc-first-cleanup-1": 32,
+    "schedule-v2-parquet-checkpoint-first-cleanup-0": 32,
+    "schedule-v1-checkpoint-first-cleanup-1": 32,
+    "schedule-v2-parquet-inline-crc-first-cleanup-0": 32,
+    "schedule-v2-json-crc-first-cleanup-1": 32
+  },
+  "mismatchJournal": "mismatches.jsonl",
+  "symptomGroups": [
+    {
+      "family": "known-cached-cleanup-contract-question",
+      "signature": [
+        "loads.available",
+        null,
+        "Arrow error",
+        "same"
+      ],
+      "hits": 384,
+      "firstMetricDeltas": null,
+      "reproducer": "history-0-v2-parquet-inline-mask-3-cleanup-1-batch-1.json",
+      "firstCase": {
+        "word": [
+          "a:refresh",
+          "a:remove",
+          "a:restore",
+          "a:dv-1",
+          "metadata"
+        ],
+        "form": "v2-parquet-inline",
+        "crcMask": 3,
+        "arrival": "checkpoint-first",
+        "cleanup": true,
+        "budget": 1,
+        "variant": 0
+      }
+    },
+    {
+      "family": "known-cached-cleanup-contract-question",
+      "signature": [
+        "loads.available",
+        "Unclassified",
+        "File not found",
+        "same"
+      ],
+      "hits": 128,
+      "firstMetricDeltas": null,
+      "reproducer": "history-1-v2-json-mask-4-cleanup-1-batch-1.json",
+      "firstCase": {
+        "word": [
+          "a:dv-1",
+          "a:refresh",
+          "a:dv-2",
+          "a:dv-0",
+          "metadata"
+        ],
+        "form": "v2-json",
+        "crcMask": 4,
+        "arrival": "checkpoint-first",
+        "cleanup": true,
+        "budget": 1,
+        "variant": 1
+      }
+    },
+    {
+      "family": "known-crc-metric-symptom",
+      "signature": [
+        "loads.available",
+        null,
+        "CRC file metrics disagree with reconciled live files",
+        "cold"
+      ],
+      "hits": 12,
+      "firstMetricDeltas": {
+        "numFiles": 1,
+        "tableSizeBytes": 101
+      },
+      "reproducer": "history-4-v2-parquet-mask-5-cleanup-0-batch-1.json",
+      "firstCase": {
+        "word": [
+          "metadata",
+          "a:dv-2",
+          "metadata",
+          "a:refresh",
+          "metadata"
+        ],
+        "form": "v2-parquet",
+        "crcMask": 5,
+        "arrival": "crc-first",
+        "cleanup": false,
+        "budget": true,
+        "variant": 0
+      }
+    },
+    {
+      "family": "known-crc-metric-symptom",
+      "signature": [
+        "loads.available",
+        null,
+        "CRC file metrics disagree with reconciled live files",
+        "forward"
+      ],
+      "hits": 84,
+      "firstMetricDeltas": {
+        "numFiles": 1,
+        "tableSizeBytes": 101
+      },
+      "reproducer": "history-4-v2-parquet-mask-5-cleanup-0-batch-1-1.json",
+      "firstCase": {
+        "word": [
+          "metadata",
+          "a:dv-2",
+          "metadata",
+          "a:refresh",
+          "metadata"
+        ],
+        "form": "v2-parquet",
+        "crcMask": 5,
+        "arrival": "crc-first",
+        "cleanup": false,
+        "budget": true,
+        "variant": 0
+      }
+    }
+  ],
+  "untriagedSymptomGroups": 0,
+  "journalAudit": {
+    "mismatches": 608,
+    "unexplainedRefreshDeltas": [],
+    "crcOperationLabels": {
+      "WRITE": 44,
+      "OPTIMIZE": 52
+    },
+    "crcMetricDeltas": [
+      {
+        "numFiles": 1,
+        "tableSizeBytes": 101,
+        "hits": 20
+      },
+      {
+        "numFiles": 1,
+        "tableSizeBytes": 102,
+        "hits": 42
+      },
+      {
+        "numFiles": 2,
+        "tableSizeBytes": 202,
+        "hits": 18
+      },
+      {
+        "numFiles": 2,
+        "tableSizeBytes": 203,
+        "hits": 12
+      },
+      {
+        "numFiles": 2,
+        "tableSizeBytes": 204,
+        "hits": 4
+      }
+    ]
+  }
+}

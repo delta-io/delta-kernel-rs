@@ -1,0 +1,74 @@
+{
+  "commits": [
+    [
+      {
+        "protocol": {
+          "minReaderVersion": 3,
+          "minWriterVersion": 7,
+          "readerFeatures": [
+            "deletionVectors"
+          ],
+          "writerFeatures": [
+            "deletionVectors",
+            "domainMetadata"
+          ]
+        }
+      },
+      {
+        "metaData": {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "name": null,
+          "description": null,
+          "format": {
+            "provider": "parquet",
+            "options": {}
+          },
+          "schemaString": "{\"type\": \"struct\", \"fields\": [{\"name\": \"id\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}]}",
+          "partitionColumns": [],
+          "configuration": {},
+          "createdTime": 0
+        }
+      }
+    ],
+    [
+      {
+        "txn": {
+          "appId": "writer",
+          "version": 10
+        }
+      },
+      {
+        "domainMetadata": {
+          "domain": "example.settings",
+          "configuration": "old",
+          "removed": false
+        }
+      }
+    ],
+    [
+      {
+        "txn": {
+          "appId": "writer",
+          "version": 3
+        }
+      },
+      {
+        "domainMetadata": {
+          "domain": "example.settings",
+          "configuration": "old",
+          "removed": true
+        }
+      }
+    ],
+    [
+      {
+        "domainMetadata": {
+          "domain": "example.settings",
+          "configuration": "new",
+          "removed": false
+        }
+      }
+    ],
+    []
+  ]
+}

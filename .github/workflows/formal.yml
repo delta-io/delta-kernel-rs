@@ -1,0 +1,95 @@
+name: formal
+
+on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
+  merge_group:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  delta-state:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Verify pinned protocol
+        run: python3 formal/check_protocol.py
+      - name: Verify independent Delta error catalog
+        run: python3 formal/check_error_catalog.py
+      - name: Verify protocol source inventory and evidence references
+        run: python3 formal/protocol_inventory.py --check
+      - uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
+        with:
+          lake-package-directory: formal
+          auto-config: "false"
+          build: "true"
+          test: "false"
+          lint: "false"
+          use-github-cache: "false"
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+      - name: Test differential driver
+        run: python3 -m unittest discover -s formal -p 'test_*.py'
+      - name: Compare finite column-writer obligations
+        run: python3 formal/column_space.py --depth 3
+      - name: Compare all whole-range replay partitions in bounded inventories
+        run: python3 formal/replay_space.py
+      # v1.15.4
+      - uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606
+        with:
+          cache: false
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Build, lint, and test Rust observer
+        run: |
+          cargo build --locked -p test_utils --example protocol-observer \
+            --features delta_kernel/check-constraints-in-dev
+          cargo clippy --locked -p test_utils --example protocol-observer \
+            --features delta_kernel/check-constraints-in-dev -- -D warnings
+          cargo test --locked -p test_utils --example protocol-observer \
+            --features delta_kernel/check-constraints-in-dev
+      - name: Compare finite writer obligations and accepted-history reads
+        run: >-
+          python3 formal/legality_space.py --depth 2
+          --kernel target/debug/examples/protocol-observer --layouts json checkpoint
+      - name: Check public writes, physical rows, artifacts, and snapshot reads
+        run: >-
+          python3 formal/write_space.py --depth 2 --batch-sizes 1 1024
+          --kernel target/debug/examples/protocol-observer
+      - name: Certify actual snapshots and compose physical read correctness
+        run: >-
+          python3 formal/physical_space.py --masks 5 --batch-sizes 1 1024
+          --kernel target/debug/examples/protocol-observer
+      - name: Compare protocol and implementation
+        run: python3 formal/harness.py --no-build --cases 16 --commits 12
+      - name: Compare independent checkpoint and checksum inventories
+        run: python3 formal/harness.py --no-build --storage-only
+      - name: Compare evolving-log incremental snapshot updates
+        run: >-
+          python3 formal/harness.py --no-build --incremental-only --cases 4 --commits 12
+          --batch-sizes 1 1024
+      - name: Compare typed partitions and column mapping across reader roots
+        run: >-
+          python3 formal/state_space.py --families reader --reader-profiles string multi
+          --reader-forms json v1-parsed v2-parsed --batch-sizes 1 1024
+      - name: Preserve failing histories and diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: delta-protocol-failures
+          path: formal/.harness-failures/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7

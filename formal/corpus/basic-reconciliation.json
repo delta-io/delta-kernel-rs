@@ -1,0 +1,83 @@
+{
+  "commits": [
+    [
+      {
+        "protocol": {
+          "minReaderVersion": 1,
+          "minWriterVersion": 2
+        }
+      },
+      {
+        "metaData": {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "name": null,
+          "description": null,
+          "format": {
+            "provider": "parquet",
+            "options": {}
+          },
+          "schemaString": "{\"type\": \"struct\", \"fields\": [{\"name\": \"id\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}]}",
+          "partitionColumns": [],
+          "configuration": {},
+          "createdTime": 0
+        }
+      }
+    ],
+    [
+      {
+        "add": {
+          "path": "part.parquet",
+          "size": 100,
+          "modificationTime": 1000,
+          "partitionValues": {},
+          "dataChange": true,
+          "stats": "{\"numRecords\": 10}"
+        }
+      }
+    ],
+    [
+      {
+        "remove": {
+          "path": "part.parquet",
+          "deletionTimestamp": 4102444800000,
+          "dataChange": true
+        }
+      }
+    ],
+    [
+      {
+        "add": {
+          "path": "part.parquet",
+          "size": 100,
+          "modificationTime": 1000,
+          "partitionValues": {},
+          "dataChange": true,
+          "stats": "{\"numRecords\": 10}"
+        }
+      }
+    ],
+    [],
+    [
+      {
+        "add": {
+          "path": "part.parquet",
+          "size": 100,
+          "modificationTime": 1000,
+          "partitionValues": {},
+          "dataChange": false,
+          "stats": "{\"numRecords\": 10, \"minValues\": {\"id\": 0}, \"maxValues\": {\"id\": 0}, \"nullCount\": {\"id\": 0}}"
+        }
+      },
+      {
+        "add": {
+          "path": "other.parquet",
+          "size": 106,
+          "modificationTime": 1006,
+          "partitionValues": {},
+          "dataChange": true,
+          "stats": "{\"numRecords\": 10}"
+        }
+      }
+    ]
+  ]
+}

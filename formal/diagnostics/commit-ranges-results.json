@@ -1,0 +1,52 @@
+{
+  "counts": {
+    "controlQueries": 14616,
+    "commitObservations": 62496,
+    "ictTimestampChecks": 34608,
+    "successfulRanges": 22248,
+    "historyReadsOfCompactedFiles": 0,
+    "certifiedRanges": 22248,
+    "rangeQueries": 29232,
+    "matchingInventories": 84,
+    "inventories": 84,
+    "snapshotHandleRejections": 3144,
+    "unavailableHistoryRejections": 3840
+  },
+  "failures": {},
+  "kernelRevision": "1748070c0c84ac203661964f7579317b9c0e8e90",
+  "bounds": {
+    "batchSizes": [
+      1,
+      1024
+    ],
+    "limit": null,
+    "versions": 7,
+    "profiles": [
+      "plain",
+      "ict",
+      "boundary"
+    ],
+    "scope": "Raw atomic history; CDF rows and incremental-scan semantics excluded"
+  },
+  "recordedOn": "2026-11-23",
+  "protocolRevision": "283a5c547ad1b8f34edb077bf1df5a4fea9ab945",
+  "interpretation": {
+    "certificates": "Successful decoded per-version histories accepted by the proved checker",
+    "snapshotHandleRejections": "Typed client refusals at/before a handle checkpoint, with canonical JSON retained",
+    "unavailableHistoryRejections": "Typed refusals after protocol-safe canonical-prefix cleanup",
+    "jsonReads": "Only range iteration after snapshot/seed setup; requested inputs rather than I/O byte counts",
+    "scope": "Modeled action/provenance fields on filesystem histories; no physical CDF or incremental-scan rows",
+    "rustVerification": "Bounded observations, not a universal Rust refinement proof"
+  },
+  "verification": {
+    "leanBuildAndTransitiveAxiomAudit": "pass",
+    "pythonTests": 149,
+    "rustObserverTests": 4,
+    "workspaceClippy": "pass",
+    "allObserverExamplesClippy": "pass",
+    "rustFmt": "pass",
+    "workspaceDocsWithWarningsDenied": "pass",
+    "protocolCatalogAndSourceInventory": "pass",
+    "existingV2DistributedCompactionRegression": "pass"
+  }
+}

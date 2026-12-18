@@ -1,0 +1,7 @@
+{
+  "repository": "https://github.com/delta-io/delta",
+  "commit": "283a5c547ad1b8f34edb077bf1df5a4fea9ab945",
+  "path": "spark/src/main/resources/error/delta-error-classes.json",
+  "sha256": "0ae80078aac7407d217aa0d1600302a7d9f3c9eeb533c0c6a70ce862496f0c5d",
+  "license": "Apache-2.0"
+}

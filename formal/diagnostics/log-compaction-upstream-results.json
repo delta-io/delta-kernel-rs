@@ -1,0 +1,354 @@
+{
+  "recordedOn": "2026-11-21",
+  "kernelRevision": "1748070c0c84ac203661964f7579317b9c0e8e90",
+  "protocolRevision": "283a5c547ad1b8f34edb077bf1df5a4fea9ab945",
+  "productionGatesChanged": false,
+  "oldDisabledWriterIncluded": false,
+  "counts": {
+    "inventorySchedules": 2444,
+    "inventoryLoads": 36372,
+    "controlLoads": 7206,
+    "inventoryLoadsRequestingCompactedFiles": 17802,
+    "distributedWorkerGroups": 24456,
+    "acceptedCompactionOutputs": 2324,
+    "writerPlansReusingCompactions": 480,
+    "writePrograms": 288,
+    "successfulWrites": 1728,
+    "certifiedWriteSnapshots": 11616,
+    "physicalRowComparisons": 11616,
+    "writeBasesRequestingCompactions": 672,
+    "compactionSpecificStateOrPruningDifferences": 0,
+    "schedulesWithKnownPartitionFailure": 672,
+    "historiesWithKnownCheckpointFailure": 176
+  },
+  "findings": {
+    "newDistinctCompactionBugs": 0,
+    "partitionFailure": "Empty strings translate to null; IS NULL can prune their live files. Every failing compaction schedule also fails its uncompacted control.",
+    "checkpointFailure": {
+      "issue": 3936,
+      "message": "Checkpoint Remove records retain non-null stats",
+      "formats": {
+        "v2": 88,
+        "v1": 88
+      },
+      "rawV2ControlAlsoFails": true
+    },
+    "oldDisabledWriterSuppressionFailuresReproducedThroughSupportedWriter": false
+  },
+  "verification": {
+    "leanBuildAndTransitiveAxiomAudit": "pass",
+    "pythonTests": 144,
+    "protocolAndCatalogPins": "pass",
+    "protocolSourceInventory": "pass",
+    "rustObserverTests": 4,
+    "rustFmt": "pass",
+    "workspaceClippy": "pass",
+    "workspaceDocs": "pass",
+    "allTestUtilityExamplesClippy": "pass"
+  },
+  "interpretation": {
+    "writerReadEvidence": "Compaction plan inputs only; snapshot discovery drained first",
+    "readEvidence": "Requested JSON inputs, not physical I/O bytes",
+    "rangeCertificate": "All decoded fields except atomic-version dataChange flags",
+    "artifactCounters": "Public-write checksums/checkpoints counters count histories passing the combined artifact check; prior row/snapshot checks also count artifact failures",
+    "completeness": "Bounded tested executions; no universal Rust, codec, executor, or storage refinement"
+  },
+  "runs": {
+    "reads": {
+      "counts": {
+        "cases": 720,
+        "loads": 10944,
+        "partitionChecks": 34128,
+        "compactionReadLoads": 5208,
+        "compactedFilesRead": 6000,
+        "mismatches": 240,
+        "rawControlFailures": 240,
+        "writerErrors": 0,
+        "oracleRejectedWriterOutputs": 0,
+        "stateMismatches": 0,
+        "partitionMismatches": 240,
+        "controlPartitionFailures": 240,
+        "compactionSpecificPartitionMismatches": 0,
+        "workerGroups": 0,
+        "controlLoads": 1824
+      },
+      "seconds": 234.54,
+      "bounds": {
+        "writer": false,
+        "probesOnly": false,
+        "parallel": false,
+        "cleanup": false,
+        "intervalSweep": false,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "limit": null
+      },
+      "kernelBinary": "target/debug/examples/protocol-observer"
+    },
+    "intervals": {
+      "counts": {
+        "cases": 240,
+        "loads": 3840,
+        "partitionChecks": 15360,
+        "compactionReadLoads": 2526,
+        "compactedFilesRead": 2700,
+        "mismatches": 0,
+        "rawControlFailures": 0,
+        "writerErrors": 0,
+        "oracleRejectedWriterOutputs": 0,
+        "stateMismatches": 0,
+        "partitionMismatches": 0,
+        "controlPartitionFailures": 0,
+        "compactionSpecificPartitionMismatches": 0,
+        "workerGroups": 0,
+        "controlLoads": 32
+      },
+      "seconds": 55.39,
+      "bounds": {
+        "writer": false,
+        "probesOnly": false,
+        "parallel": false,
+        "cleanup": false,
+        "intervalSweep": true,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "limit": null
+      },
+      "kernelBinary": "target/debug/examples/protocol-observer"
+    },
+    "minorWriter": {
+      "counts": {
+        "cases": 576,
+        "loads": 8928,
+        "partitionChecks": 27936,
+        "compactionReadLoads": 4152,
+        "compactedFilesRead": 4512,
+        "mismatches": 192,
+        "rawControlFailures": 192,
+        "writerErrors": 0,
+        "oracleRejectedWriterOutputs": 0,
+        "stateMismatches": 0,
+        "partitionMismatches": 192,
+        "controlPartitionFailures": 192,
+        "compactionSpecificPartitionMismatches": 0,
+        "workerGroups": 0,
+        "controlLoads": 1824,
+        "writerOutputs": 1176,
+        "writerReusedCompactions": 192,
+        "expectedWriterRejections": 0
+      },
+      "seconds": 296.52,
+      "bounds": {
+        "writer": true,
+        "probesOnly": false,
+        "rejectionsOnly": false,
+        "parallel": false,
+        "cleanup": false,
+        "intervalSweep": false,
+        "partitionSweep": false,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "limit": null
+      },
+      "kernelBinary": "target/debug/examples/protocol-observer",
+      "kernelRevision": "1748070c0c84ac203661964f7579317b9c0e8e90"
+    },
+    "suppressionProbes": {
+      "counts": {
+        "cases": 16,
+        "loads": 32,
+        "partitionChecks": 32,
+        "compactionReadLoads": 32,
+        "compactedFilesRead": 32,
+        "mismatches": 0,
+        "rawControlFailures": 0,
+        "writerErrors": 0,
+        "oracleRejectedWriterOutputs": 0,
+        "stateMismatches": 0,
+        "partitionMismatches": 0,
+        "controlPartitionFailures": 0,
+        "compactionSpecificPartitionMismatches": 0,
+        "workerGroups": 0,
+        "controlLoads": 20,
+        "writerOutputs": 16,
+        "writerReusedCompactions": 0
+      },
+      "seconds": 1.68,
+      "bounds": {
+        "writer": true,
+        "probesOnly": true,
+        "parallel": false,
+        "cleanup": false,
+        "intervalSweep": false,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "limit": null
+      },
+      "kernelBinary": "target/debug/examples/protocol-observer",
+      "kernelRevision": "1748070c0c84ac203661964f7579317b9c0e8e90"
+    },
+    "apiRejections": {
+      "counts": {
+        "cases": 4,
+        "loads": 4,
+        "partitionChecks": 16,
+        "compactionReadLoads": 4,
+        "compactedFilesRead": 4,
+        "mismatches": 0,
+        "rawControlFailures": 0,
+        "writerErrors": 0,
+        "oracleRejectedWriterOutputs": 0,
+        "stateMismatches": 0,
+        "partitionMismatches": 0,
+        "controlPartitionFailures": 0,
+        "compactionSpecificPartitionMismatches": 0,
+        "workerGroups": 0,
+        "controlLoads": 2,
+        "writerOutputs": 4,
+        "writerReusedCompactions": 0,
+        "expectedWriterRejections": 6
+      },
+      "seconds": 1.59,
+      "bounds": {
+        "writer": true,
+        "probesOnly": false,
+        "rejectionsOnly": true,
+        "parallel": false,
+        "cleanup": false,
+        "intervalSweep": false,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "limit": null
+      },
+      "kernelBinary": "target/debug/examples/protocol-observer",
+      "kernelRevision": "1748070c0c84ac203661964f7579317b9c0e8e90"
+    },
+    "distributedCleanup": {
+      "counts": {
+        "cases": 720,
+        "loads": 10944,
+        "partitionChecks": 68256,
+        "compactionReadLoads": 5208,
+        "compactedFilesRead": 6000,
+        "mismatches": 240,
+        "rawControlFailures": 240,
+        "writerErrors": 0,
+        "oracleRejectedWriterOutputs": 0,
+        "stateMismatches": 0,
+        "partitionMismatches": 240,
+        "controlPartitionFailures": 240,
+        "compactionSpecificPartitionMismatches": 0,
+        "workerGroups": 19656,
+        "controlLoads": 1824,
+        "writerOutputs": 0,
+        "writerReusedCompactions": 0
+      },
+      "seconds": 553.73,
+      "bounds": {
+        "writer": false,
+        "probesOnly": false,
+        "parallel": true,
+        "cleanup": true,
+        "intervalSweep": false,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "limit": null
+      },
+      "kernelBinary": "target/debug/examples/protocol-observer",
+      "kernelRevision": "1748070c0c84ac203661964f7579317b9c0e8e90"
+    },
+    "mappedPartitions": {
+      "counts": {
+        "cases": 168,
+        "loads": 1680,
+        "partitionChecks": 16800,
+        "compactionReadLoads": 672,
+        "compactedFilesRead": 672,
+        "mismatches": 0,
+        "rawControlFailures": 0,
+        "writerErrors": 0,
+        "oracleRejectedWriterOutputs": 0,
+        "stateMismatches": 0,
+        "partitionMismatches": 0,
+        "controlPartitionFailures": 0,
+        "compactionSpecificPartitionMismatches": 0,
+        "workerGroups": 4800,
+        "controlLoads": 1680,
+        "writerOutputs": 168,
+        "writerReusedCompactions": 0,
+        "expectedWriterRejections": 0
+      },
+      "seconds": 217.13,
+      "bounds": {
+        "writer": true,
+        "probesOnly": false,
+        "rejectionsOnly": false,
+        "parallel": true,
+        "cleanup": false,
+        "intervalSweep": false,
+        "partitionSweep": true,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "limit": null
+      },
+      "kernelBinary": "target/debug/examples/protocol-observer",
+      "kernelRevision": "1748070c0c84ac203661964f7579317b9c0e8e90"
+    },
+    "publicWrites": {
+      "counts": {
+        "snapshotComparisons": 11616,
+        "rowComparisons": 11616,
+        "commits": 1728,
+        "compactions": 960,
+        "recompactions": 288,
+        "compactedWriteBases": 672,
+        "compactedReadProbes": 3744,
+        "certifiedSnapshots": 11616,
+        "legalHistories": 288,
+        "ictCommits": 1008,
+        "matchingPrograms": 112,
+        "programs": 288,
+        "checksums": 336,
+        "checkpoints": 32
+      },
+      "failures": {
+        "emitted checkpoint/checksum violates protocol contents": 176
+      },
+      "bounds": {
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "limit": null,
+        "steps": 6,
+        "profiles": [
+          "plain",
+          "ict"
+        ],
+        "artifacts": [
+          "none",
+          "crc",
+          "checkpoint",
+          "checkpoint-crc",
+          "v2",
+          "v2-crc"
+        ]
+      },
+      "kernelRevision": "1748070c0c84ac203661964f7579317b9c0e8e90"
+    }
+  }
+}
