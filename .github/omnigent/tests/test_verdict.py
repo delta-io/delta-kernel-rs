@@ -1369,17 +1369,33 @@ class FinalReviewTest(unittest.TestCase):
         for secret_or_script in ("FINAL_REVIEW_APP_KEY", "verdict.py"):
             self.assertNotIn(secret_or_script, text)
         review_job = review_workflow["jobs"]["review"]
-        self.assertEqual(review_job["outputs"]["clean_review"],
-                         "${{ steps.publish.outputs.clean_review }}")
+        self.assertIn("steps.context.outputs.unchanged_clean == 'true'",
+                      review_job["outputs"]["clean_review"])
+        self.assertIn("steps.publish.outputs.clean_review == 'true'",
+                      review_job["outputs"]["clean_review"])
         publish_step = next(s for s in review_job["steps"] if s.get("id") == "publish")
         self.assertIn("clean_review", publish_step["run"])
+        self.assertIn("--metadata-hash", publish_step["run"])
+        for step_name in ("Materialize PR source reference", "Run AI review",
+                          "Publish non-blocking PR check", "Summarize AI review inputs"):
+            step = next(s for s in review_job["steps"] if s.get("name") == step_name)
+            self.assertIn("steps.context.outputs.skip_review != 'true'", step["if"])
+        notify_step = next(s for s in review_job["steps"]
+                           if s.get("name") == "Notify skipped unchanged review")
+        self.assertIn("steps.context.outputs.skip_review == 'true'", notify_step["if"])
+        self.assertIn("steps.context.outputs.unchanged_clean != 'true'", notify_step["if"])
+        self.assertIn("/review full", notify_step["run"])
+
+        # Exercise the exact clean_review jq expression against publication_record.json shapes.
         jq_expr = re.search(r"jq -r '([^']+)'", publish_step["run"])[1]
         for name, record, expected in (
                 ("0/0/0 complete", {"complete": True, "findings": [], "errors": []}, "true"),
+                ("0/0/1 nit only", {"complete": True, "findings": [{"severity": "Nit"}],
+                                    "errors": []}, "true"),
                 ("1 blocker", {"complete": True, "findings": [{"severity": "Blocker"}],
                                "errors": []}, "false"),
-                ("1 nit", {"complete": True, "findings": [{"severity": "Nit"}],
-                           "errors": []}, "false"),
+                ("1 should fix", {"complete": True, "findings": [{"severity": "Should Fix"}],
+                                  "errors": []}, "false"),
                 ("incomplete", {"complete": False, "findings": [], "errors": []}, "false"),
                 ("with error", {"complete": True, "findings": [], "errors": ["boom"]}, "false")):
             with self.subTest(clean_review_case=name):
