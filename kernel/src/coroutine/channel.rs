@@ -4,28 +4,38 @@
 //! requests through it. Advancing the coroutine polls its body so it can start or resume running,
 //! then checks the channel for requests offered by that poll.
 //!
-//! The coroutine body can offload a request to the connector by invoking
-//! [`ChannelExchange::exchange`], which creates a new [`Exchange`] in the
-//! [`Outbound`](ExchangeState::Outbound) state and returns a [`Wait`] future that wraps it. Polling
-//! that future for the first time [pushes](Channel::push) a [`Weak`] reference to the `Exchange`
-//! onto the `Channel` FIFO (upcast as dyn [`Accept`]) and returns [`Poll::Pending`]. Subsequent
-//! polls see the non-zero weak reference count and do not push it to the channel a second time.
+//! # Outbound request
 //!
-//! Once the async poll stack unwinds back to the driver, the latter [pops](Channel::pop) the
-//! `Exchange` out of the `Channel` and invokes [`Accept::accept`] to produce a vocabulary-specific
-//! request payload, plus a [`Reply`] that holds a `Weak<Exchange>` reference (now upcast as dyn
-//! [`Complete`]). At this point the `Exchange` is in the [`Waiting`](ExchangeState::Waiting) state.
+//! The coroutine body offloads a request by calling [`ChannelExchange::exchange`]. That call is
+//! synchronous: it creates an [`Exchange`] in the [`Outbound`](ExchangeState::Outbound) state and
+//! returns a [`Wait`] future that holds the strong reference to the `Exchange` (1). The body awaits
+//! the `Wait`. Its first poll stores the task's [`Waker`], creates a `Weak` reference to the
+//! `Exchange` upcast to `dyn` [`Accept`], [pushes](Channel::push) it onto the `Channel` (2), and
+//! returns [`Poll::Pending`].
 //!
-//! The connector chooses how to process the request and communicates the result back to the
-//! suspended coroutine by invoking [`Reply::send`], which puts the exchange in the
-//! [`Inbound`](ExchangeState::Inbound) state. Dropping an unused `Reply` rejects the request, and
-//! the coroutine receives [`KernelError::RequestRejected`].
+//! The `Pending` result suspends the future and unwinds the poll stack up to the driver (3). The
+//! driver calls [`Channel::pop`] (4). The pop upgrades the `Weak` reference and calls
+//! [`Accept::accept`], which moves the `Exchange` to the [`Waiting`](ExchangeState::Waiting) state
+//! and creates a `Weak` `dyn` [`Complete`] reference. The driver receives the request payload and
+//! a [`Reply`] that wraps that `Complete` reference (5).
 //!
-//! An async driver polls the coroutine with a runtime-provided [`Context`]. The `Wait` registers
-//! its [`Waker`] so that [`Reply::send`] wakes the task for another poll. A synchronous driver
-//! polls with [`Waker::noop`] and must advance the coroutine manually after sending a reply. Either
-//! way, polling the `Wait` again retrieves the inbound response from the `Exchange` to produce
-//! [`Poll::Ready`], and the coroutine resumes execution from its `await` point.
+#![doc = include_str!("doc/outbound-request.drawio.svg")]
+//!
+//! # Inbound response
+//!
+//! The connector answers by calling [`Reply::send`]. That call writes the response into the
+//! `Exchange`, moving it to the [`Inbound`](ExchangeState::Inbound) state (1), and then wakes the
+//! registered [`Waker`] (2). Writing the response before waking prevents a missed wakeup. Dropping
+//! an unused `Reply` rejects the request and delivers [`KernelError::RequestRejected`] as the
+//! response.
+//!
+//! The driver then polls the coroutine (3). An async driver polls with a runtime-provided
+//! [`Context`], whose [`Waker`] was registered by `Wait::poll` and woken in (2). A synchronous
+//! driver polls with [`Waker::noop`] and must advance the coroutine itself after it sends the
+//! reply. Either way, polling the `Wait` returns [`Poll::Ready`] with the response (4), and the
+//! body resumes at its `await` (5).
+//!
+#![doc = include_str!("doc/inbound-response.drawio.svg")]
 //!
 //! Coroutines may create and wait on multiple requests concurrently. Drivers can fetch those
 //! requests without waiting for replies to previously received requests. Coroutines may also

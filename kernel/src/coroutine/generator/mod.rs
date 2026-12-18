@@ -5,14 +5,22 @@
 //! # Binding
 //!
 //! [`Generator::bind`] attaches a borrowed parent channel and produces a [`BoundGenerator`].
-//! [`Generator::bind_to`] can instead attach the owned channel held by a
-//! [`Coroutine`](crate::coroutine::Coroutine). [`BoundGenerator::poll_step`] returns
-//! [`GeneratorStep::Yield`] or [`GeneratorStep::Done`], while connector requests travel through
-//! the bound channel. [`BoundGenerator::next`] treats `Output = ()` completion as exhaustion.
+//! [`Generator::bind_to`] can instead attach the owned channel held by a [`Coroutine`].
+//! [`BoundGenerator::poll_step`] returns [`GeneratorStep::Yield`] or [`GeneratorStep::Done`],
+//! while connector requests travel through the bound channel. [`BoundGenerator::next`] treats
+//! `Output = ()` completion as exhaustion.
 //!
 //! Use [`generator!`] when the parent already has a channel. Use [`generator_fn!`] when the caller
-//! chooses which channel to bind, including when a [`Coroutine`](crate::coroutine::Coroutine)
-//! drives the generator independently.
+//! chooses which channel to bind, including when a [`Coroutine`] drives the generator
+//! independently.
+//!
+//! # Composition
+//!
+//! A parent generator can bind a child generator to the same request [`Channel`] and consume the
+//! child's items with [`BoundGenerator::next`]. Requests and yields take different paths. A request
+//! goes into the shared channel, and the coroutine hands it to the connector. A yield goes to the
+//! immediate consumer: the parent for the child's items, and the connector for the parent's items.
+//! `Poll::Pending` unwinds the poll stack until the coroutine checks the channel.
 //!
 //! [`generator!`]: macro@crate::coroutine::generator::generator
 //! [`generator_fn!`]: macro@crate::coroutine::generator::generator_fn

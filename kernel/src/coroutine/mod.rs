@@ -1,50 +1,45 @@
-//! Runtime-neutral async protocol logic with connector-owned execution.
+//! Stackless coroutines for connector-driven execution of kernel protocol logic.
 //!
-//! Kernel protocol operations are ordinary Rust futures. Futures let Kernel suspend, but that alone
-//! does not avoid control inversion, where kernel decides when and how to invoke connector code,
-//! while connector code is already invoking kernel. Merely making connector callbacks async would
-//! still require Kernel to invoke connector code through kernel-defined interfaces the connector
-//! must implement.
-//!
-//! A Kernel coroutine instead combines a future with a typed request channel. When Kernel needs
-//! connector work, it posts a [`Request`](kernel::Request) through that channel and awaits its
-//! [`Reply`]. The request surfaces to the connector as an output of driving the coroutine, instead
-//! of as an argument to a connector function kernel invokes. Each request carries a single-use
-//! [`Reply`] tied to its originating await point. Sending or dropping the reply makes that point
-//! ready and may wake an async driver (sync drivers often use a no-op waker), but only the
-//! connector-owned driver decides when to poll the coroutine again.
-//!
-//! The futures that back Kernel's coroutines are runtime neutral. A synchronous driver manually
-//! polls them with [`Workflow::try_advance`] or [`Coroutine::try_advance`] and requires no async
-//! runtime at all. An async driver awaits [`Workflow::advance`] or [`Coroutine::advance`].
-//! If no step is available, the advance future returns [`Poll::Pending`].
-//!
-//! This module provides two types of coroutines, both of which may issue zero or more requests. A
-//! [`Coroutine`] interleaves requests with a stream of yielded items before completing with a final
-//! output (often but not always `()`). A [`Workflow`] is a specialized kind of coroutine that never
-//! yields and completes with one final output (usually not `()`).
-//!
-//! The workflow cycle, with its failure off-ramps:
+//! Kernel runs pure protocol logic and delegates all I/O and computation to the connector. A
+//! connector owns a [`Workflow`] (or [`Coroutine`]) and drives it step by step:
 //!
 #![doc = include_str!("doc/workflow-cycle.drawio.svg")]
 //!
-//! Because the channel surfaces every connector operation, the driver may handle requests
-//! synchronously, await them one at a time, schedule them concurrently, or even move them across a
-//! process or machine boundary for remote execution. A reply refers weakly to the kernel future
-//! waiting for it, so outstanding replies do not keep a coroutine alive. Dropping the coroutine
-//! abandons the operation, and subsequent replies to any of its outstanding requests are silently
-//! discarded.
+//! When kernel needs connector work, it posts a typed [`Request`](kernel::Request) through the
+//! operation's [`Channel`] and suspends. Advancing the workflow with [`Workflow::advance`] or
+//! [`Workflow::try_advance`] returns [`WorkflowStep::Request`], carrying the request payload and a
+//! single-use [`Reply`] handle. The connector executes the request however it chooses, sends the
+//! result back with [`Reply::send`], and advances the workflow again. When the operation finishes,
+//! advancing returns [`WorkflowStep::Done`] with the final output.
+//!
+//! Under the hood, kernel protocol operations are ordinary, runtime-neutral Rust futures paired
+//! with a typed request [`Channel`]. Futures let kernel suspend, and the channel avoids control
+//! inversion: instead of kernel invoking connector-implemented callbacks (sync or async), requests
+//! surface to the connector as outputs of advancing the coroutine. Only the connector's driver
+//! decides when to poll kernel again.
+//!
+//! This module provides two coroutine types, both of which may issue zero or more requests. A
+//! [`Coroutine`] interleaves requests with a stream of yielded items before completing with a final
+//! output (often but not always `()`). A [`Workflow`] is a specialized coroutine that never yields
+//! and completes with one final output (usually not `()`).
 //!
 //! # Driver policies
 //!
-//! A synchronous driver handles each request, sends its reply, and calls [`Workflow::try_advance`]
-//! or [`Coroutine::try_advance`] again. Kernel's internal async machinery remains fully hidden from
-//! the connector and no async runtime is required.
+//! Because the channel surfaces every connector operation, the driver may handle requests
+//! synchronously, await them one at a time, schedule them concurrently, or move them across a
+//! process or machine boundary for remote execution.
 //!
-//! An async driver may await each request before awaiting [`Workflow::advance`] or
-//! [`Coroutine::advance`] again, or schedule requests concurrently and immediately await another
-//! step. In both cases the connector's executor polls Kernel's futures and the connector remains
-//! responsible for scheduling and executing every request.
+//! A synchronous driver handles each request, sends its reply, and calls [`Workflow::try_advance`]
+//! or [`Coroutine::try_advance`] again. The connector sees only steps and replies, and no async
+//! runtime is required. If no step is immediately available, `try_advance` returns
+//! [`KernelError::WouldBlock`].
+//!
+//! An async driver awaits [`Workflow::advance`] or [`Coroutine::advance`], which returns
+//! [`Poll::Pending`] while waiting on outstanding requests and wakes when a reply is sent or
+//! dropped. The driver may await each request before advancing again, or schedule requests
+//! concurrently and immediately await another step. In both cases the connector's executor polls
+//! kernel's futures and the connector remains responsible for scheduling and executing every
+//! request.
 //!
 //! # Driving operations
 //!
@@ -127,13 +122,15 @@
 //!
 //! # Error handling
 //!
-//! Replying with `Err` delivers a connector failure to the suspended Kernel await point. Dropping
-//! a reply instead delivers [`KernelError::RequestRejected`]. To cancel a native operation, stop
-//! dispatching requests and drop the workflow or coroutine. This does not undo work the connector
-//! already performed.
+//! Replying with `Err` delivers a connector failure to the suspended kernel await point. Dropping
+//! an unused [`Reply`] rejects the request, delivering [`KernelError::RequestRejected`].
 //!
-//! Synchronous `try_advance` returns [`KernelError::WouldBlock`] if Kernel suspends without
-//! producing a step.
+//! A reply refers weakly to the suspended future waiting for it, so outstanding replies do not keep
+//! a coroutine alive. To cancel an operation, stop dispatching requests and drop the workflow or
+//! coroutine: all queued offers expire, and any later reply to an already-delivered request is
+//! silently discarded. This does not undo work the connector already performed. Likewise, if kernel
+//! drops an in-flight request (for example, when a racing branch finishes first), any later reply
+//! is silently discarded.
 //!
 //! Requests, generators, and coroutines fail with [`KernelError`]. A workflow ends in a terminal
 //! error type `E`, which defaults to [`KernelError`], and its drivers return `E`. An operation that
