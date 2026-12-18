@@ -95,7 +95,10 @@ mod write_state;
 pub use bound_write_context::BoundWriteContext;
 pub use conflict::ConflictView;
 #[cfg(feature = "declarative-plans")]
-pub use conflict::{WinnerFacts, winner_facts_columns};
+pub use conflict::{
+    WinnerDomain, WinnerFacts, WinnerTxn, winner_domain_columns, winner_facts_columns,
+    winner_file_columns, winner_txn_columns,
+};
 #[cfg(feature = "declarative-plans")]
 pub use exec_mode::Declarative;
 pub use exec_mode::{ExecutionMode, Imperative};

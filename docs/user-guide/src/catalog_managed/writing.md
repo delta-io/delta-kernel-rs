@@ -126,10 +126,10 @@ match commit_result {
         let published_snapshot = post_commit.publish(&engine, &committer)?;
     }
     CommitResult::Conflicted(conflicted) => {
-        // Another writer already committed at this version. Before you rebase, run the landed
-        // check on the first winner (see `ConflictView`). Then run your conflict checks on the
-        // winners (`conflicted.winners()`). Without your own checks, run the whole operation
-        // again on a fresh snapshot.
+        // Another writer already committed at this version. Run the landed check on the first
+        // winner (see `ConflictView`). Then check `conflicted.winners()`, with the `winner_*`
+        // plans, before you rebase. Without your own checks, run the whole operation again on
+        // a fresh snapshot.
         check_winners(&conflicted)?; // Your conflict checks.
         // `into_snapshot` builds the snapshot at the last winner. The next transaction holds
         // none of this transaction's changes, so stage them again, including
@@ -161,6 +161,9 @@ match commit_result {
     _ => return Err(KernelError::generic("unknown commit result").into()),
 }
 ```
+
+> [!NOTE]
+> The `winner_*` plans need the `declarative-plans` feature.
 
 ## Phase 4: Publish
 
