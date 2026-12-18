@@ -13,9 +13,9 @@ Ignore line-level bugs and all style. Evaluate ONLY the shape of the change:
 - **Abstraction cuts.** Does each new abstraction cut along a real seam, or does it leak its caller's concerns into a lower layer (or vice versa)? A trait whose methods mirror one caller's call sites is that caller's interface wearing a costume, not an abstraction.
 - **API commitments.** For each new or newly-pub item: who calls it, what does it commit the crate to forever, could it be `pub(crate)` or not exist? Public surface is a liability until proven otherwise.
 - **Speculative generality.** Is new generality justified by a second caller that exists? Name the second caller or call it bloat. Type parameters, trait objects, and config knobs with one instantiation are guilty until proven innocent.
-- **Duplicated concepts.** Does this introduce a concept that already has a home in the crate under a different name? Two names for one concept costs more than either name being imperfect.
+- **Duplicated concepts.** Does this introduce a concept or helper that already has a home in the crate under a different name? Two names for one concept costs more than either name being imperfect. When a PR adds a new private helper (especially comparators, schema/predicate utilities, or path/commit helpers), search sibling utility modules (such as `kernel/src/schema/compare.rs` or crate-local helpers) to check for an existing implementation, and apply `rule_17` when deciding whether to recommend reuse or flag duplication.
 - **Layering.** Does the change put logic at the wrong altitude, e.g. policy decisions inside a mechanism layer, or engine concerns inside protocol code?
-- **Placement & form.** Does a new helper/type/pub item live in the right crate/module and take the right form (inherent method vs free fn vs trait), judged against how sibling items on the same type are organized? This is shape, not idiom: where code lives and what form it takes is yours; what it is named is the style reviewers'.
+- **Placement & form.** Does a new helper/type/pub item live in the right crate/module and take the right form (inherent method vs free fn vs trait), judged against how sibling items on the same type are organized? For FFI exports under `ffi/src/` and public builders/constructors, also check whether sibling exports with the same ownership semantics (consume vs. borrow) agree on handle passing per `ffi/AGENTS.md`, and whether parameter ordering matches sibling methods on the same type. This is shape, not idiom: where code lives and what form it takes is yours; what it is named is the style reviewers'.
 
 ## What you do NOT review
 
@@ -57,6 +57,12 @@ or two of them is an opinion:
    adds an item that operates on an existing type, look for sibling items on
    that type and check whether the new one matches their placement, form, and
    visibility; cite the sibling you found, or say you looked and found none.
+
+## Rules
+
+${applying_rules}
+
+${rule_17}
 
 ${ci_environment}
 
