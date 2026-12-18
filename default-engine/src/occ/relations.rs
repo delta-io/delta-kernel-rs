@@ -5,9 +5,10 @@
 
 use std::sync::LazyLock;
 
+use delta_kernel::delta_kernel_derive::{ToSchema, TryFromStructData};
 use delta_kernel::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use delta_kernel::expressions::{ColumnName, Expression, Predicate, Scalar, col, column_name, lit};
-use delta_kernel::plans::{PlanBuilder, PlanResult};
+use delta_kernel::plans::{Operation, PlanBuilder, PlanExecutor, PlanExecutorExt as _, PlanResult};
 use delta_kernel::schema::{ColumnNamesAndTypes, DataType, SchemaRef, lazy_schema_ref};
 use delta_kernel::transaction::winner_file_columns::column::{KIND, PATH, VERSION};
 use delta_kernel::transaction::winner_file_columns::kind;
@@ -28,9 +29,28 @@ static VERSION_PATH_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null (PATH): STRING,
 };
 
+#[cfg(test)]
+static NULLABLE_VERSION_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    nullable (VERSION): LONG,
+};
+
 /// Holds for the rows whose `kind` equals `name`.
 pub(super) fn kind_is(name: &str) -> Predicate {
     col!(KIND).eq(lit(name))
+}
+
+/// Runs `relation`, which holds a `version` column, and returns its distinct versions in ascending
+/// order.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn run_versions(
+    executor: &dyn PlanExecutor,
+    relation: PlanBuilder,
+) -> KernelResult<Vec<Version>> {
+    let plan = relation.build()?;
+    let mut versions = versions(executor.execute_op(Operation::QueryPlan(plan))?)?;
+    versions.sort_unstable();
+    versions.dedup();
+    Ok(versions)
 }
 
 /// Keeps only the `version` column of `relation`.
@@ -75,9 +95,54 @@ pub(super) fn path_matches(
     versions_of(matched)
 }
 
+/// The `version` values of `versions`, as a `Values` relation.
+pub(super) fn version_values(versions: &[Version]) -> KernelResult<PlanBuilder> {
+    let rows = versions
+        .iter()
+        .map(|version| {
+            let version = i64::try_from(*version).map_err(|_| {
+                KernelError::internal_error(format!("Winner version {version} is too large"))
+            })?;
+            Ok(vec![Scalar::from(version)])
+        })
+        .collect::<KernelResult<Vec<_>>>()?;
+    PlanBuilder::values(VERSION_SCHEMA.clone(), rows)
+}
+
 /// Returns the `version` and `path` of each `add` row of `files`.
 pub(super) fn adds_of(files: PlanBuilder) -> KernelResult<PlanBuilder> {
     version_paths_of(files.filter(kind_is(kind::ADD))?)
+}
+
+/// Returns the `version` and `path` of each `remove` row of `files`.
+pub(super) fn removes_of(files: PlanBuilder) -> KernelResult<PlanBuilder> {
+    version_paths_of(files.filter(kind_is(kind::REMOVE))?)
+}
+
+/// Builds a one-row `MIN(version)` plan. Empty input gives a NULL version.
+pub(super) fn min_version_of(relation: PlanBuilder) -> KernelResult<PlanBuilder> {
+    relation.aggregate_ungrouped(|aggregate| aggregate.min(column_name!(VERSION)))
+}
+
+/// Returns the version of the one result row, or `None` for NULL. Any other row count or a negative
+/// version is an error.
+pub(super) fn run_min_version(
+    executor: &dyn PlanExecutor,
+    relation: PlanBuilder,
+) -> KernelResult<Option<Version>> {
+    let row: MinVersion = executor.execute_plan_into(relation.build()?)?;
+    row.version
+        .map(|version| {
+            Version::try_from(version).map_err(|_| {
+                KernelError::internal_error(format!("Negative winner version {version}"))
+            })
+        })
+        .transpose()
+}
+
+#[derive(ToSchema, TryFromStructData)]
+struct MinVersion {
+    version: Option<i64>,
 }
 
 /// Collects the `version` column of a plan result, in the order that the engine returns them.
@@ -114,5 +179,44 @@ impl RowVisitor for VersionVisitor {
             })?);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use delta_kernel::engine::sync::plan::SyncPlanExecutor;
+    use rstest::rstest;
+
+    use super::*;
+
+    struct RowsExecutor(usize);
+
+    impl PlanExecutor for RowsExecutor {
+        fn execute_op(&self, _op: Operation) -> KernelResult<PlanResult> {
+            let rows = vec![vec![Scalar::from(1i64)]; self.0];
+            let plan = PlanBuilder::values(NULLABLE_VERSION_SCHEMA.clone(), rows)?.build()?;
+            SyncPlanExecutor::default().execute_plan(plan)
+        }
+    }
+
+    #[rstest]
+    #[case::zero(0, None)]
+    #[case::one(1, Some(1))]
+    #[case::multiple(2, None)]
+    fn min_version_requires_exactly_one_result_row(
+        #[case] row_count: usize,
+        #[case] expected: Option<Version>,
+    ) {
+        let relation = PlanBuilder::values(NULLABLE_VERSION_SCHEMA.clone(), vec![]).unwrap();
+        let result = run_min_version(&RowsExecutor(row_count), relation);
+        if expected.is_some() {
+            let actual = result.unwrap();
+            assert_eq!(actual, expected);
+        } else {
+            let error = result.unwrap_err();
+            let invalid_count =
+                matches!(error.without_backtrace(), KernelError::ScalarConversion(_));
+            assert!(invalid_count);
+        }
     }
 }
