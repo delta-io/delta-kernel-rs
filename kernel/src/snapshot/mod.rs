@@ -513,7 +513,7 @@ impl Snapshot {
                 self.table_root(),
                 schema.clone(),
                 schema,
-                None,
+                Default::default(),
             )?;
             return Ok(result.actions);
         }

@@ -244,6 +244,7 @@ pub(crate) struct StatsRead {
 
 /// The Delta stats to read from an AMT checkpoint's content tree as `Add.stats_parsed`, and the
 /// scan predicate to skip the tree's leaf manifests by.
+#[derive(Debug, Clone)]
 pub(crate) struct AmtStatsRequest<'a> {
     /// The physical Delta stats schema: the type of `Add.stats_parsed`.
     schema: &'a StructType,
@@ -278,7 +279,7 @@ impl<'a> AmtStatsRequest<'a> {
 /// A scan predicate over physical column names, with the physical leaf columns whose stats can
 /// rule out a leaf manifest. It does not filter the entries of a leaf that is read; those pass
 /// through data skipping during log replay.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct LeafSkippingPredicate {
     predicate: PredicateRef,
     stats_columns: HashSet<ColumnName>,

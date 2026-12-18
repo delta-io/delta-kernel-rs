@@ -208,14 +208,14 @@ mod tests {
     use crate::engine::CancellableEngine;
     use crate::engine::arrow_data::EngineDataArrowExt as _;
     use crate::engine::sync::SyncEngine;
-    use crate::log_segment::LogSegment;
     use crate::log_segment::tests::{add_checkpoint_to_store, latest_log_segment};
+    use crate::log_segment::{CheckpointReadOptions, LogSegment};
     use crate::object_store::ObjectStoreExt as _;
     use crate::object_store::memory::InMemory;
     use crate::object_store::path::Path;
     use crate::scan::test_utils::add_batch_simple;
     use crate::scan::{CHECKPOINT_READ_SCHEMA, COMMIT_READ_SCHEMA};
-    use crate::schema::schema_ref;
+    use crate::schema::{schema, schema_ref};
     use crate::unit_test_utils::adaptive_metadata_fixtures::{
         adaptive_metadata_pm, checkpoint_action_with_root, commit_files,
         create_adaptive_metadata_table, write_sidecar,
@@ -289,7 +289,7 @@ mod tests {
                 &table_root(),
                 commit_schema,
                 checkpoint_schema,
-                None,
+                Default::default(),
             )?
             .actions
             .map(|batch| {
@@ -337,6 +337,78 @@ mod tests {
         .unwrap();
 
         assert_eq!(batches, commit_then_tree_batches());
+    }
+
+    #[rstest]
+    fn checkpoint_action_stats_use_amt_options_only(
+        #[values(false, true)] checkpoint_stats: bool,
+        #[values(false, true)] amt_stats: bool,
+    ) {
+        // GIVEN: a tree with one file and independently selected checkpoint and AMT stats options.
+        let store = Arc::new(InMemory::new());
+        let engine = two_adds_then_add_and_remove(&store);
+        let checkpoint = checkpoint_with_tree(
+            &engine,
+            &[added_data_entry("a.parquet", 1, 5, 0, 0)],
+            TWO_ADDS_VERSION,
+        );
+        let stats_schema = schema! { nullable "numRecords": LONG };
+        let checkpoint_stats_schema = schema! { nullable "tightBounds": BOOLEAN };
+        let read_schema = schema_ref! { nullable ADD_NAME: { nullable "path": STRING } };
+        let options = CheckpointReadOptions {
+            stats_schema: checkpoint_stats.then_some(&checkpoint_stats_schema),
+            amt_stats: amt_stats
+                .then(|| AmtStatsRequest::new(&stats_schema, None, &Default::default())),
+            ..Default::default()
+        };
+
+        // WHEN: reading the log segment with the checkpoint action.
+        let result = latest_log_segment(&table_root(), &engine)
+            .read_actions_with_checkpoint_action(
+                &engine,
+                &checkpoint,
+                &table_root(),
+                read_schema.clone(),
+                read_schema,
+                options,
+            )
+            .unwrap();
+
+        // THEN: only the AMT request controls the checkpoint schema and tree stats.
+        assert_eq!(result.checkpoint_info.has_stats_parsed, amt_stats);
+        assert_eq!(
+            result
+                .checkpoint_info
+                .checkpoint_read_schema
+                .contains_col(["add", "stats_parsed"]),
+            amt_stats
+        );
+        assert!(
+            !result
+                .checkpoint_info
+                .checkpoint_read_schema
+                .contains_col(["add", "stats"])
+        );
+        let batches: Vec<_> = result
+            .actions
+            .map(|batch| batch.unwrap())
+            .filter(|batch| !batch.is_log_batch)
+            .map(|batch| batch.actions.try_into_record_batch().unwrap())
+            .collect();
+        let [batch] = batches.as_slice() else {
+            panic!("expected one tree batch, got {}", batches.len());
+        };
+        let add = batch.column_by_name(ADD_NAME).unwrap().as_struct();
+        if amt_stats {
+            let stats = add.column_by_name("stats_parsed").unwrap().as_struct();
+            let count = stats
+                .column_by_name("numRecords")
+                .unwrap()
+                .as_primitive::<Int64Type>();
+            assert_eq!(count.value(0), 5);
+        } else {
+            assert!(add.column_by_name("stats_parsed").is_none());
+        }
     }
 
     #[rstest]
