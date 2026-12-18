@@ -120,6 +120,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - name: Validate pinned Rust kernel revision
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '' }}
+        run: ./check-rust-revision.sh
       - name: Build native libraries and run C ABI tests
         run: ./build-native.sh
       - name: Test and package Java bindings
