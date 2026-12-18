@@ -308,10 +308,13 @@ A separate "Returns an `Option<ColumnName>`" section would add nothing to the si
 ### Code comments
 
 - Code comments state intent and explain "why": don't restate what the code self-documents.
-- Label positional `None` arguments when the parameter or meaning of absence is unclear at the
-  call site, including in tests. Use `/* predicate */ None` to name the parameter or
-  `None, // no filtering` to explain its meaning. Omit the comment when a named field, binding,
-  or method already makes the meaning clear.
+- Label positional literals (such as booleans, numbers, and strings) and `None` when reading the
+  callee's signature or docs is necessary to identify the parameter or interpret the value.
+  Typical cases are boolean flags, numeric counts/units or sentinels, and adjacent same-typed
+  arguments. Use `true /* is_commit */`, `1 /* num_commits */`, or `/* predicate */ None`.
+  Skip labels when a named field, binding, descriptive callee (e.g. `with_num_commits(1)` or
+  `with_predicate(None)`), or existing comment already supplies that information. Apply this
+  guidance in tests too.
 - Comments earn their place only for hidden invariants, real-bug workarounds, call-site clarity,
   constraints the reader can't see from the code itself, or
   [test phase descriptions](AGENTS/testing.md#test-readability).
