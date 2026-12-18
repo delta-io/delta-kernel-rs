@@ -18,14 +18,14 @@ use self::file_type_validation::validate_file_values_for_read;
 use crate::arrow::array::cast::AsArray;
 use crate::arrow::array::{
     Array as ArrowArray, ArrayRef as ArrowArrayRef, GenericListArray, GenericListViewArray,
-    MapArray, OffsetSizeTrait, PrimitiveArray, RecordBatch, StringArray, StructArray, make_array,
+    Int64Array, MapArray, OffsetSizeTrait, RecordBatch, StringArray, StructArray, make_array,
     new_empty_array, new_null_array,
 };
 use crate::arrow::buffer::NullBuffer;
 use crate::arrow::compute::{CastOptions, cast_with_options};
 use crate::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, FieldRef as ArrowFieldRef,
-    Fields as ArrowFields, Int64Type, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+    Fields as ArrowFields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
 };
 use crate::arrow::json::writer::{LineDelimited, NullableEncoder, make_encoder};
 use crate::arrow::json::{Encoder, EncoderFactory, EncoderOptions, ReaderBuilder, WriterBuilder};
@@ -214,7 +214,7 @@ impl RowIndexBuilder {
 /// Applies post-processing to data read from parquet files. This includes `reorder_struct_array` to
 /// ensure schema compatibility, as well as `fix_nested_null_masks` to ensure that leaf columns have
 /// accurate null masks that row visitors rely on for correctness.
-/// `row_indexes` are passed through to `reorder_struct_array`.
+/// `row_indexes` supplies one physical index per row in the batch.
 /// `file_location` is used to populate file metadata columns if requested.
 ///
 /// If `target_schema` is provided, rewrites the batch's schema wrappers to match the kernel
@@ -250,6 +250,24 @@ pub(crate) fn fixup_parquet_read(
     batch: RecordBatch,
     requested_ordering: &[ReorderIndex],
     row_indexes: Option<&mut FlattenedRangeIterator<i64>>,
+    file_location: Option<&str>,
+    target_schema: Option<&SchemaRef>,
+) -> KernelResult<ArrowEngineData> {
+    let indexes = row_indexes.map(|rows| rows.take(batch.num_rows()).collect());
+    fixup_parquet_batch(
+        batch,
+        requested_ordering,
+        indexes,
+        file_location,
+        target_schema,
+    )
+}
+
+// Exact filters can skip individual rows, so the decoder supplies their original file indexes.
+pub(super) fn fixup_parquet_batch(
+    batch: RecordBatch,
+    requested_ordering: &[ReorderIndex],
+    row_indexes: Option<Int64Array>,
     file_location: Option<&str>,
     target_schema: Option<&SchemaRef>,
 ) -> KernelResult<ArrowEngineData> {
@@ -459,6 +477,8 @@ fn _count_cols(dt: &ArrowDataType) -> usize {
         ArrowDataType::Union(fields, _) => fields.iter().map(|(_, f)| count_cols(f)).sum(),
         ArrowDataType::List(field)
         | ArrowDataType::LargeList(field)
+        | ArrowDataType::ListView(field)
+        | ArrowDataType::LargeListView(field)
         | ArrowDataType::FixedSizeList(field, _)
         | ArrowDataType::Map(field, _) => count_cols(field),
         ArrowDataType::Dictionary(_, value_field) => _count_cols(value_field.as_ref()),
@@ -499,12 +519,11 @@ fn validate_parquet_variant(field: &ArrowField) -> KernelResult<()> {
     }
 }
 
-/// helper function, does the same as `get_requested_indices` but at an offset. used to recurse into
-/// structs, lists, and maps. `parquet_offset` is how many parquet fields exist before processing
-/// this potentially nested schema. returns the number of parquet fields in `fields` (regardless of
-/// if they are selected or not) and reordering information for the requested fields.
+/// Matches field IDs against the full read schema, then selects the requested projection.
+/// Returns the number of physical leaves visited (including skipped fields) and the reorder plan.
 fn get_indices(
     start_parquet_offset: usize,
+    read_schema: &Schema,
     requested_schema: &Schema,
     fields: &ArrowFields,
     mask_indices: &mut Vec<usize>,
@@ -516,10 +535,7 @@ fn get_indices(
     // `reorder_struct_array` uses vec position as the index into the parquet reader output.
     let mut deferred_missing = Vec::new();
     let mut parquet_offset = start_parquet_offset;
-    // for each field, get its position in the parquet (via enumerate), a reference to the arrow
-    // field, and info about where it appears in the requested_schema, or None if the field is not
-    // requested
-    let matched_parquet_fields = match_parquet_fields(requested_schema, fields);
+    let matched_parquet_fields = match_parquet_fields(read_schema, requested_schema, fields);
     for MatchedParquetField {
         parquet_index,
         parquet_field: field,
@@ -549,30 +565,35 @@ fn get_indices(
                     | DataType::Variant(requested_schema)
                     | DataType::File(requested_schema) = requested_type
                     {
+                        let read_children = match read_schema
+                            .field(requested_field.name())
+                            .map(|field| field.data_type().physical_type())
+                        {
+                            Some(DataType::Struct(children)) => children,
+                            // FILE and variant values are projected as a whole.
+                            _ => requested_schema,
+                        };
+                        let start = parquet_index + parquet_offset;
                         let mask_before = mask_indices.len();
                         let (parquet_advance, children) = get_indices(
-                            parquet_index + parquet_offset,
-                            requested_schema.as_ref(),
+                            start,
+                            read_children,
+                            requested_schema,
                             fields,
                             mask_indices,
                         )?;
-                        // advance the number of parquet fields, but subtract 1 because the
-                        // struct will be counted by the `enumerate` call but doesn't count as
-                        // an actual index. Use saturating_sub to handle empty structs (0 fields).
+                        // The parent already counts as one column in the outer enumeration.
                         parquet_offset += parquet_advance.saturating_sub(1);
-                        // If no leaf columns were selected (mask unchanged), the parquet
-                        // reader will omit this struct entirely. We cannot create a Nested
-                        // entry because it would index into a column that doesn't exist.
-                        // The recursive call is still needed for the correct
-                        // `parquet_advance` value.
                         found_fields.insert(requested_field.name());
+                        if mask_indices.len() == mask_before && requested_schema.num_fields() > 0 {
+                            // With no matching children, Arrow omits the parent and loses its
+                            // null bitmap. Decode one complete child (a map needs both sides).
+                            mask_indices.extend(validity_leaves(fields, start)?);
+                        }
                         if mask_indices.len() > mask_before {
                             reorder_indices.push(ReorderIndex::nested(index, children));
                         } else {
-                            // The recursive call resolved all children (as nullable/missing
-                            // or the struct is empty), but no parquet leaves were selected.
-                            // Defer the Missing entry so it appears after all entries that
-                            // consume parquet input columns.
+                            // An explicitly empty struct consumes no input column.
                             debug_assert_eq!(children.len(), requested_schema.num_fields());
                             deferred_missing.push(ReorderIndex::missing(
                                 index,
@@ -600,6 +621,7 @@ fn get_indices(
                         let mask_before = mask_indices.len();
                         let (parquet_advance, mut children) = get_indices(
                             parquet_index + parquet_offset,
+                            &requested_schema,
                             &requested_schema,
                             &[list_field.clone()].into(),
                             mask_indices,
@@ -674,6 +696,7 @@ fn get_indices(
                             let mask_before = mask_indices.len();
                             let (parquet_advance, mut children) = get_indices(
                                 parquet_index + parquet_offset,
+                                &inner_schema,
                                 &inner_schema,
                                 inner_fields,
                                 mask_indices,
@@ -803,12 +826,24 @@ fn get_indices(
     ))
 }
 
-/// Constructs an iterator where each parquet Field in `fields` is matched
-/// with a a kernel `KernelFieldInfo` representing a StructField.
-///
-/// The iterator returned has a [`MatchedParquetField`] for each element in `parquet_fields`.
+fn validity_leaves(fields: &ArrowFields, mut offset: usize) -> KernelResult<Range<usize>> {
+    fields
+        .iter()
+        .map(|field| {
+            let start = offset;
+            offset += count_cols(field);
+            start..offset
+        })
+        .filter(|range| !range.is_empty())
+        .min_by_key(|range| range.len())
+        .ok_or_else(|| KernelError::unsupported("No physical leaf can supply struct validity"))
+}
+
+/// Resolve IDs before projection. Otherwise a renamed column omitted from this projection
+/// could match a different field by name.
 fn match_parquet_fields<'k, 'p>(
-    kernel_schema: &'k StructType,
+    read_schema: &'k StructType,
+    requested_schema: &'k StructType,
     parquet_fields: &'p ArrowFields,
 ) -> impl Iterator<Item = MatchedParquetField<'p, 'k>> {
     type FieldId = i64;
@@ -816,7 +851,7 @@ fn match_parquet_fields<'k, 'p>(
     // Lazily construct a map from the field id to its StructField name.
     let field_id_to_name: OnceLock<HashMap<FieldId, &String>> = OnceLock::new();
     let init_field_map = || {
-        kernel_schema
+        read_schema
             .fields()
             .filter_map(
                 |field| match field.get_config_value(&ColumnMetadataKey::ParquetFieldId) {
@@ -854,7 +889,7 @@ fn match_parquet_fields<'k, 'p>(
 
             // Map the parquet ArrowField to the matching kernel KernelFieldInfo if present.
             let kernel_field_info =
-                kernel_schema
+                requested_schema
                     .field_with_index(field_name)
                     .and_then(|(idx, field)| {
                         (!field.is_metadata_column()).then_some(KernelFieldInfo {
@@ -881,23 +916,24 @@ pub(crate) fn parquet_read_plan(
     requested_schema: &SchemaRef,
     file_metadata: &ArrowReaderMetadata,
 ) -> KernelResult<(Vec<ReorderIndex>, Option<ProjectionMask>)> {
-    let (indices, reorder) = get_requested_indices(requested_schema, file_metadata.schema())?;
-    let mask = generate_mask(file_metadata.parquet_schema(), &indices);
-    Ok((reorder, mask))
+    parquet_projection(requested_schema, requested_schema, file_metadata)
 }
 
-fn get_requested_indices(
-    requested_schema: &SchemaRef,
-    file_arrow_schema: &ArrowSchemaRef,
-) -> KernelResult<(Vec<usize>, Vec<ReorderIndex>)> {
-    let mut mask_indices = vec![];
-    let (_, reorder_indexes) = get_indices(
+pub(super) fn parquet_projection(
+    read_schema: &Schema,
+    requested_schema: &Schema,
+    file_metadata: &ArrowReaderMetadata,
+) -> KernelResult<(Vec<ReorderIndex>, Option<ProjectionMask>)> {
+    let mut indices = Vec::new();
+    let (_, reorder) = get_indices(
         0,
+        read_schema,
         requested_schema,
-        file_arrow_schema.fields(),
-        &mut mask_indices,
+        file_metadata.schema().fields(),
+        &mut indices,
     )?;
-    Ok((mask_indices, reorder_indexes))
+    let mask = generate_mask(file_metadata.parquet_schema(), &indices);
+    Ok((reorder, mask))
 }
 
 fn generate_mask(
@@ -969,7 +1005,7 @@ fn new_missing_array(field: &ArrowField, num_rows: usize) -> Arc<dyn ArrowArray>
 pub(crate) fn reorder_struct_array(
     input_data: StructArray,
     requested_ordering: &[ReorderIndex],
-    mut row_indexes: Option<&mut FlattenedRangeIterator<i64>>,
+    row_indexes: Option<Int64Array>,
     file_location: Option<&str>,
 ) -> KernelResult<StructArray> {
     trace!("Reordering {input_data:?} with ordering: {requested_ordering:?}");
@@ -1082,21 +1118,19 @@ pub(crate) fn reorder_struct_array(
                     final_fields_cols[reorder_index.index] = Some((field.clone(), array));
                 }
                 ReorderIndexTransform::RowIndex(field) => {
-                    let Some(ref mut row_index_iter) = row_indexes else {
+                    let Some(row_index_array) = &row_indexes else {
                         return Err(KernelError::generic(
-                            "Row index column requested but row index iterator not provided",
+                            "Row index column requested but row index array not provided",
                         ));
                     };
-                    let row_index_array: PrimitiveArray<Int64Type> =
-                        row_index_iter.take(num_rows).collect();
                     require!(
                         row_index_array.len() == num_rows,
                         KernelError::internal_error(
-                            "Row index iterator exhausted before reaching the end of the file"
+                            "Row index array length does not match the batch row count"
                         )
                     );
                     final_fields_cols[reorder_index.index] =
-                        Some((Arc::clone(field), Arc::new(row_index_array)));
+                        Some((Arc::clone(field), Arc::new(row_index_array.clone())));
                 }
                 ReorderIndexTransform::FilePath(field) => {
                     let Some(file_path) = file_location else {
@@ -1773,13 +1807,15 @@ mod tests {
     use crate::arrow::buffer::{OffsetBuffer, ScalarBuffer};
     use crate::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Fields as ArrowFields, Int32Type,
-        Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+        Int64Type, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
     };
     use crate::engine::arrow_conversion::TryIntoArrow;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use crate::parquet::arrow::parquet_to_arrow_schema;
     use crate::parquet::basic::{Encoding, Type as PhysicalType};
     use crate::parquet::file::metadata::ColumnChunkMetaData;
+    use crate::parquet::schema::parser::parse_message_type;
     use crate::parquet::schema::types::{SchemaDescriptor, Type};
     use crate::schema::{
         ArrayType, ColumnMetadataKey, DataType, MapType, MetadataColumnSpec, MetadataKey,
@@ -1832,6 +1868,15 @@ mod tests {
     /// Generates metadata for a parquet field with id `field_id`.
     fn arrow_fid(field_id: i64) -> HashMap<String, String> {
         HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string())])
+    }
+
+    fn get_requested_indices(
+        schema: &SchemaRef,
+        file_schema: &ArrowSchemaRef,
+    ) -> KernelResult<(Vec<usize>, Vec<ReorderIndex>)> {
+        let mut leaves = Vec::new();
+        let (_, ordering) = get_indices(0, schema, schema, file_schema.fields(), &mut leaves)?;
+        Ok((leaves, ordering))
     }
 
     /// Generates appropriate column mapping metadata for a kernel struct field with column mapping
@@ -2732,7 +2777,7 @@ mod tests {
         .into();
 
         let matched_fields: Vec<_> =
-            match_parquet_fields(&kernel_schema, &parquet_fields).collect();
+            match_parquet_fields(&kernel_schema, &kernel_schema, &parquet_fields).collect();
 
         assert_eq!(matched_fields.len(), 3);
 
@@ -2791,7 +2836,7 @@ mod tests {
         let result = reorder_struct_array(arry, &reorder, None, None);
         assert_result_error_with_message(
             result,
-            "Row index column requested but row index iterator not provided",
+            "Row index column requested but row index array not provided",
         );
     }
 
@@ -2807,11 +2852,9 @@ mod tests {
             ),
         ];
 
-        // Create a mock row index iterator
-        #[allow(clippy::single_range_in_vec_init)]
-        let mut row_indexes = vec![(0..4)].into_iter().flatten();
+        let row_indexes: Int64Array = (0..4).collect();
 
-        let ordered = reorder_struct_array(arry, &reorder, Some(&mut row_indexes), None).unwrap();
+        let ordered = reorder_struct_array(arry, &reorder, Some(row_indexes), None).unwrap();
         assert_eq!(ordered.column_names(), vec!["b", "row_idx"]);
 
         // Verify the row index column contains the expected values
@@ -3129,18 +3172,16 @@ mod tests {
         })
     }
 
-    #[test]
-    fn unmatched_struct_before_selected_leaf_ordering() {
-        // Regression: when a struct with no matching children appears BEFORE a selected
-        // leaf in parquet order, the Missing entry must be deferred so the leaf's
-        // Identity entry gets the correct parquet_position in reorder_struct_array.
-        let requested_schema: SchemaRef = schema_ref! {
-            nullable "a": LONG,
-            nullable "stats": {
-                nullable "age": LONG,
-            },
+    #[rstest]
+    fn struct_before_reordered_leaf_uses_projected_input_positions(
+        #[values(false, true)] empty: bool,
+    ) {
+        let children = if empty {
+            schema! {}
+        } else {
+            schema! { nullable "age": LONG }
         };
-        // Parquet has stats BEFORE a
+        let requested_schema = schema_ref! { nullable "a": LONG, nullable "stats": (children) };
         let parquet_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new(
                 "stats",
@@ -3153,21 +3194,79 @@ mod tests {
         ]));
         let (mask_indices, reorder_indices) =
             get_requested_indices(&requested_schema, &parquet_schema).unwrap();
-        // Only "a" should be in the mask (leaf index 1, after stats.id at index 0)
-        assert_eq!(mask_indices, vec![1]);
-        let expected_stats_field = Arc::new(
-            requested_schema
+        if empty {
+            // The legacy reader synthesizes an empty struct without consuming an input column.
+            let stats = requested_schema
                 .field("stats")
                 .unwrap()
                 .try_into_arrow()
-                .unwrap(),
-        );
-        // Identity for "a" must come FIRST (parquet_position 0), then Missing for stats
-        assert_eq!(
-            reorder_indices,
+                .unwrap();
+            assert_eq!(mask_indices, [1]);
+            assert_eq!(
+                reorder_indices,
+                [
+                    ReorderIndex::identity(0),
+                    ReorderIndex::missing(1, Arc::new(stats))
+                ]
+            );
+        } else {
+            let age = (&StructField::nullable("age", DataType::LONG))
+                .try_into_arrow()
+                .unwrap();
+            assert_eq!(mask_indices, [0, 1]);
+            assert_eq!(
+                reorder_indices,
+                [
+                    ReorderIndex::nested(1, vec![ReorderIndex::missing(0, Arc::new(age))]),
+                    ReorderIndex::identity(0),
+                ]
+            );
+        }
+    }
+
+    #[rstest]
+    fn skipped_list_view_counts_all_struct_leaves(#[values(false, true)] large: bool) {
+        let item = arrow_list_element(ArrowDataType::Struct(
             vec![
-                ReorderIndex::identity(0),
-                ReorderIndex::missing(1, expected_stats_field),
+                ArrowField::new("p", ArrowDataType::Int32, true),
+                ArrowField::new("q", ArrowDataType::Int32, true),
+            ]
+            .into(),
+        ));
+        let list = if large {
+            ArrowDataType::LargeListView(item)
+        } else {
+            ArrowDataType::ListView(item)
+        };
+        let file = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("a", list, true),
+            ArrowField::new("b", ArrowDataType::Int32, true),
+        ]));
+        let (mask, _) =
+            get_requested_indices(&schema_ref! { nullable "b": INTEGER }, &file).unwrap();
+        assert_eq!(mask, [2]);
+    }
+
+    #[test]
+    fn leafless_parquet_group_is_planned_as_missing() {
+        // GIVEN: Only the sibling column has a physical leaf.
+        let group =
+            parse_message_type("message file { OPTIONAL group s {} OPTIONAL INT32 b; }").unwrap();
+        let descriptor = SchemaDescriptor::new(Arc::new(group));
+        let file = Arc::new(parquet_to_arrow_schema(&descriptor, None).unwrap());
+
+        // WHEN: The reader requests a child of the empty group and its sibling.
+        let schema = schema_ref! { nullable "s": { nullable "a": INTEGER }, nullable "b": INTEGER };
+        let (mask, order) = get_requested_indices(&schema, &file).unwrap();
+
+        // THEN: Arrow omits the empty group and the sibling remains the first leaf.
+        assert_eq!(mask, [0]);
+        let missing = schema.field("s").unwrap().try_into_arrow().unwrap();
+        assert_eq!(
+            order,
+            [
+                ReorderIndex::identity(1),
+                ReorderIndex::missing(0, Arc::new(missing))
             ]
         );
     }
@@ -4562,11 +4661,9 @@ mod tests {
     }
 
     #[rstest]
-    fn struct_with_all_nullable_children_unmatched_is_missing(
+    fn struct_with_unmatched_children_selects_one_physical_child(
         #[values(true, false)] struct_nullable: bool,
     ) {
-        // When a struct exists in parquet but none of its children match the requested
-        // schema, the struct should be treated as missing regardless of its nullability.
         let info_field = if struct_nullable {
             StructField::nullable("info", schema! { nullable "z": LONG })
         } else {
@@ -4592,19 +4689,15 @@ mod tests {
         ]));
         let (mask_indices, reorder_indices) =
             get_requested_indices(&requested_schema, &parquet_schema).unwrap();
-        assert_eq!(mask_indices, vec![0]);
-        let expected_info_field = Arc::new(
-            requested_schema
-                .field("info")
-                .unwrap()
-                .try_into_arrow()
-                .unwrap(),
-        );
+        assert_eq!(mask_indices, vec![0, 1]);
+        let missing = (&StructField::nullable("z", DataType::LONG))
+            .try_into_arrow()
+            .unwrap();
         assert_eq!(
             reorder_indices,
             vec![
                 ReorderIndex::identity(0),
-                ReorderIndex::missing(1, expected_info_field),
+                ReorderIndex::nested(1, vec![ReorderIndex::missing(0, Arc::new(missing))]),
             ]
         );
     }

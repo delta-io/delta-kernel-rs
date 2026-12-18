@@ -111,6 +111,7 @@ mod log_compaction;
 mod log_path;
 pub mod metrics;
 pub(crate) mod mumbling;
+mod parquet_read;
 pub mod partition;
 pub(crate) mod path_encoding;
 #[cfg(feature = "declarative-plans")]
@@ -130,6 +131,7 @@ mod winning_commits;
 
 pub use crc::{FileSizeHistogram, FileStats};
 pub use log_path::LogPath;
+pub use parquet_read::{FileRowSelection, ParquetReadOptions};
 pub use row_tracking::ROW_TRACKING_INITIAL_HIGH_WATER_MARK;
 pub use winning_commits::{WinningCommit, WinningCommits};
 
@@ -1159,6 +1161,30 @@ pub trait ParquetHandler: AsAny {
         check_cancelled(cancellation_token.as_ref())?;
         let iter = self.read_parquet_files(files, physical_schema, predicate)?;
         Ok(Box::new(CancellableIterator::new(iter, cancellation_token)))
+    }
+
+    /// Reads one Parquet file and returns only rows that match the requested filter.
+    ///
+    /// [`Self::read_parquet_files`] accepts a pruning hint. This method must apply the predicate
+    /// to individual rows. Supply a physical `read_schema` that includes both filter and output
+    /// columns, with logical names and partition values already resolved. The same widening and
+    /// missing-column rules apply to both.
+    ///
+    /// Apply physical selection, the predicate, then the result offset and limit, in that order.
+    /// Preserve file order and original row indexes. Reject unsupported options and invalid row
+    /// bounds before emitting any batches. Predicate evaluation can still fail during iteration.
+    ///
+    /// The default implementation forwards plain reads and cancellation to
+    /// [`Self::read_parquet_files_with_cancellation`]. It returns [`KernelError::Unsupported`]
+    /// for other options, including an explicit output schema. See [`ParquetReadOptions`] for
+    /// built-in engine limitations.
+    fn read_parquet_file_with_options(
+        &self,
+        file: &FileMeta,
+        read_schema: SchemaRef,
+        options: ParquetReadOptions,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        options.read_with_legacy_handler(self, file, read_schema)
     }
 
     /// Write data to a Parquet file at the specified URL.

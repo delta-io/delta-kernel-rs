@@ -9,7 +9,7 @@ use crate::plans::{IoOperation, Operation, PlanBuilder, PlanExecutor};
 use crate::schema::SchemaRef;
 use crate::{
     EngineData, FileDataReadResultIterator, FileMeta, FileSize, KernelError, KernelResult,
-    KernelResultIterator, ParquetFooter, ParquetHandler, PredicateRef,
+    KernelResultIterator, ParquetFooter, ParquetHandler, ParquetReadOptions, PredicateRef,
 };
 
 /// A [`ParquetHandler`] that delegates to a [`PlanExecutor`].
@@ -50,6 +50,18 @@ impl ParquetHandler for PlanBasedParquetHandler {
             .into_data()
     }
 
+    fn read_parquet_file_with_options(
+        &self,
+        file: &FileMeta,
+        read_schema: SchemaRef,
+        options: ParquetReadOptions,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        match &self.fallback {
+            Some(fallback) => fallback.read_parquet_file_with_options(file, read_schema, options),
+            None => options.read_with_legacy_handler(self, file, read_schema),
+        }
+    }
+
     fn write_parquet_file(
         &self,
         location: Url,
@@ -80,18 +92,23 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
+    use rstest::rstest;
     use tempfile::tempdir;
+    use test_utils::get_column;
     use url::Url;
 
     use super::PlanBasedParquetHandler;
     use crate::arrow::array::{Array, Int64Array, RecordBatch};
     use crate::engine::arrow_conversion::TryIntoKernel as _;
-    use crate::engine::arrow_data::ArrowEngineData;
+    use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::SyncPlanExecutor;
+    use crate::expressions::{col, lit};
     use crate::parquet::arrow::arrow_writer::ArrowWriter;
     use crate::schema::{SchemaRef, schema_ref};
-    use crate::{Engine as _, EngineData, FileMeta, ParquetHandler as _};
+    use crate::{
+        Engine as _, EngineData, FileMeta, KernelError, ParquetHandler as _, ParquetReadOptions,
+    };
 
     fn make_handler() -> PlanBasedParquetHandler {
         PlanBasedParquetHandler::new(
@@ -106,6 +123,49 @@ mod tests {
             Arc::new(Int64Array::from(vec![1, 2, 3])) as Arc<dyn Array>,
         )])
         .unwrap()
+    }
+
+    #[rstest]
+    fn exact_read_requires_fallback_only_for_advanced_options(
+        #[values(false, true)] with_fallback: bool,
+        #[values(false, true)] filtered: bool,
+    ) {
+        // GIVEN: The executor supports plain reads. Only the fallback can filter rows.
+        let dir = tempdir().unwrap();
+        let (file, schema) =
+            make_test_parquet_file(&dir.path().join("data.parquet"), &single_column_batch());
+        let handler = PlanBasedParquetHandler::new(
+            Arc::new(SyncPlanExecutor::default()),
+            with_fallback.then(|| SyncEngine::new().parquet_handler()),
+        );
+        let mut options = ParquetReadOptions::default();
+        if filtered {
+            options = options
+                .with_row_filter(Arc::new(col!("value").gt(lit(1i64))))
+                .with_result_offset(1)
+                .with_result_limit(1);
+        }
+
+        // WHEN: Read all rows or skip the first matching row.
+        let result = handler.read_parquet_file_with_options(&file, schema, options);
+
+        // THEN: Forward the complete request or reject it before returning rows.
+        if filtered && !with_fallback {
+            let error = result.err().unwrap();
+            assert!(matches!(
+                error.without_backtrace(),
+                KernelError::Unsupported(_)
+            ));
+            return;
+        }
+        let values: Vec<_> = result
+            .unwrap()
+            .flat_map(|batch| {
+                let batch = batch.try_into_record_batch().unwrap();
+                get_column!(batch, "value", Int64Array).values().to_vec()
+            })
+            .collect();
+        assert_eq!(values, if filtered { vec![3] } else { vec![1, 2, 3] });
     }
 
     #[test]

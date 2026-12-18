@@ -782,7 +782,7 @@ pub struct JsonReadCompleted {
     pub bytes_read: u64,
 }
 
-/// A `ParquetHandler::read_parquet_files` call completed.
+/// A `read_parquet_files` or `read_parquet_file_with_options` call completed.
 #[repr(C)]
 pub struct ParquetReadCompleted {
     pub ctx: MetricContext,

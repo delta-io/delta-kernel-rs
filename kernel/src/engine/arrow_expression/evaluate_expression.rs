@@ -964,6 +964,17 @@ fn arrow_convert_to_view_type(vals: Arc<dyn Array>) -> KernelResult<Arc<dyn Arra
     }
 }
 
+// Arrow's in_list downcasts list values to the needle's primitive array type and compares
+// raw values. Matching timestamp units and decimal scales keeps those comparisons meaningful.
+fn compatible_in_types(needle: &ArrowDataType, element: &ArrowDataType) -> bool {
+    match (needle, element) {
+        (ArrowDataType::Timestamp(a, _), ArrowDataType::Timestamp(b, _)) => a == b,
+        (ArrowDataType::Decimal128(_, a), ArrowDataType::Decimal128(_, b))
+        | (ArrowDataType::Decimal256(_, a), ArrowDataType::Decimal256(_, b)) => a == b,
+        _ => needle == element,
+    }
+}
+
 /// Evaluates a (possibly inverted) kernel predicate over a record batch
 pub fn evaluate_predicate(
     predicate: &Predicate,
@@ -1014,6 +1025,16 @@ pub fn evaluate_predicate(
 
                     let right = evaluate_expression(right, batch, None)?;
                     let right = arrow_convert_to_non_view_type(right)?;
+                    // Check the schema even on empty input to prevent a downcast panic on data.
+                    if let ArrowDataType::List(element) = right.data_type()
+                        && !compatible_in_types(left.data_type(), element.data_type())
+                    {
+                        return Err(KernelError::invalid_expression(format!(
+                            "IN needle type {} does not match list element type {}",
+                            left.data_type(),
+                            element.data_type()
+                        )));
+                    }
                     if let Some(string_arr) = left.as_string_opt::<i32>()
                         && let Some(list_arr) = right.as_list_opt::<i32>()
                         && list_arr.value_type() == ArrowDataType::Utf8
@@ -1604,9 +1625,9 @@ mod tests {
     use super::*;
     use crate::arrow::array::{
         ArrayData as ArrowArrayData, ArrayRef, BinaryArray, BooleanArray, Date32Array,
-        DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array, LargeStringArray,
-        ListArray, MapBuilder, StringArray, StringBuilder, StringViewArray, StructArray,
-        TimestampMicrosecondArray, TimestampMillisecondArray,
+        Decimal128Array, DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array,
+        LargeStringArray, ListArray, MapBuilder, StringArray, StringBuilder, StringViewArray,
+        StructArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     };
     use crate::arrow::buffer::{BooleanBuffer, OffsetBuffer, ScalarBuffer};
     use crate::arrow::datatypes::{
@@ -2565,6 +2586,54 @@ mod tests {
             assert_eq!(result.null_count(), 0);
             assert_eq!(result.value(0), !expected);
         }
+    }
+
+    #[rstest]
+    #[case::timezone(
+        Scalar::Timestamp(1),
+        Arc::new(TimestampMicrosecondArray::from(vec![1]).with_timezone("+01:00")),
+        true,
+    )]
+    #[case::unit(Scalar::Timestamp(1), Arc::new(TimestampMillisecondArray::from(vec![1])), false)]
+    #[case::precision(
+        Scalar::decimal(1, 5, 2).unwrap(),
+        Arc::new(Decimal128Array::from(vec![1]).with_precision_and_scale(6, 2).unwrap()),
+        true,
+    )]
+    #[case::scale(
+        Scalar::decimal(1, 5, 2).unwrap(),
+        Arc::new(Decimal128Array::from(vec![1]).with_precision_and_scale(5, 3).unwrap()),
+        false,
+    )]
+    fn test_in_compares_raw_values_only_with_matching_units_and_scale(
+        #[case] needle: Scalar,
+        #[case] values: ArrayRef,
+        #[case] compatible: bool,
+    ) {
+        let item = Arc::new(ArrowField::new("item", values.data_type().clone(), true));
+        let list = ListArray::new(item, OffsetBuffer::from_lengths([1]), values, None);
+        let batch = RecordBatch::try_from_iter([("list", Arc::new(list) as ArrayRef)]).unwrap();
+        let pred = Pred::binary(BinaryPredicateOp::In, lit(needle), col!("list"));
+        let result = evaluate_predicate(&pred, &batch, false);
+        if compatible {
+            assert_eq!(result.unwrap(), BooleanArray::from(vec![true]));
+        } else {
+            assert!(matches!(
+                result.unwrap_err().without_backtrace(),
+                KernelError::InvalidExpressionEvaluation(_)
+            ));
+        }
+    }
+
+    #[rstest]
+    fn test_in_rejects_mismatched_list_element_type(#[values(0, 1)] rows: usize) {
+        let (_, list, batch) = in_element_sources(&[Some(1)]);
+        let pred = Pred::binary(BinaryPredicateOp::In, lit(1i64), list);
+        let error = evaluate_predicate(&pred, &batch.slice(0, rows), false).unwrap_err();
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::InvalidExpressionEvaluation(_)
+        ));
     }
 
     /// Nested elements (struct, array, map) have no logical comparison, See

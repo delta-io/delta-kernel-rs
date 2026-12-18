@@ -421,9 +421,13 @@ pub enum KernelError {
     #[error("Deletion Vector error: {0}")]
     DeletionVector(String),
 
-    /// A selection vector is larger than data length
-    #[error("Selection vector is larger than data length: {0}")]
+    /// A row selection is incompatible with the input length.
+    #[error("{0}")]
     InvalidSelectionVector(String),
+
+    /// The ranges or packed mask cannot represent a valid file row selection.
+    #[error("Malformed row selection: {0}")]
+    MalformedRowSelection(String),
 
     /// Transaction state is invalid for the requested operation
     #[error("Invalid transaction state: {0}")]
