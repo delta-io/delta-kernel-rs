@@ -32,6 +32,74 @@ macro_rules! require {
 
 pub(crate) use require;
 
+/// Checks an internal invariant, logging an error on failure and also panicking when debug
+/// assertions are enabled. Execution continues after the log when debug assertions are disabled.
+///
+/// The condition is evaluated once. An optional message accepts `format_args!` syntax; its
+/// arguments are evaluated once on failure, even when logging is disabled. The log carries the
+/// invariant, message and assertion's source location.
+///
+/// Use this to codify internal assumptions that should always hold within the code's logical
+/// model. External input validation and expected runtime failures must return errors instead.
+#[allow(unused_macros)]
+macro_rules! invariant_assert {
+    (@message) => { format_args!("") };
+    (@message $($message:tt)+) => { format_args!(": {}", format_args!($($message)+)) };
+    (@fail $invariant:expr, $($message:tt)+) => {{
+        // Keep borrowed formatting arguments alive for both emissions without allocating a String.
+        match format_args!($($message)+) {
+            message => {
+                tracing::error!(invariant = $invariant, "{message}");
+                debug_assert!(false, "{message}");
+            }
+        }
+    }};
+    (@compare $op:tt; $left:expr, $right:expr $(, $($message:tt)*)?) => {{
+        // Borrow operands as assert_eq!/assert_ne! do, including temporary lifetime extension.
+        match (&$left, &$right) {
+            (left, right) => {
+                if !(*left $op *right) {
+                    $crate::utils::invariant_assert!(
+                        @fail concat!(stringify!($left), " ", stringify!($op), " ", stringify!($right)),
+                        "Invariant violated: {}{}\n  left: {:?}\n right: {:?}",
+                        concat!(stringify!($left), " ", stringify!($op), " ", stringify!($right)),
+                        $crate::utils::invariant_assert!(@message $($($message)*)?),
+                        left,
+                        right,
+                    );
+                }
+            }
+        }
+    }};
+    ($condition:expr $(, $($message:tt)*)?) => {{
+        if !($condition) {
+            $crate::utils::invariant_assert!(
+                @fail stringify!($condition),
+                "Invariant violated: {}{}",
+                stringify!($condition),
+                $crate::utils::invariant_assert!(@message $($($message)*)?),
+            );
+        }
+    }};
+}
+
+/// Equality variant of [`invariant_assert!`], with both operand values in failure diagnostics.
+/// Each operand is evaluated once and borrowed, and the comparison is performed once.
+#[allow(unused_macros)]
+macro_rules! invariant_assert_eq {
+    ($($args:tt)*) => { $crate::utils::invariant_assert!(@compare ==; $($args)*) };
+}
+
+/// Inequality variant of [`invariant_assert!`], with both operand values in failure diagnostics.
+/// Each operand is evaluated once and borrowed, and the comparison is performed once.
+#[allow(unused_macros)]
+macro_rules! invariant_assert_ne {
+    ($($args:tt)*) => { $crate::utils::invariant_assert!(@compare !=; $($args)*) };
+}
+
+#[allow(unused_imports)]
+pub(crate) use {invariant_assert, invariant_assert_eq, invariant_assert_ne};
+
 /// Dual of the `FromIterator` trait, similar to how `Into` is the dual of `From`. It is
 /// automatically implemented for any iterable whose items collect into `T`, and can drastically
 /// simplify type bounds. For example, `CollectInto` allows to write this:
@@ -267,7 +335,225 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::{Arc, Mutex};
+
+    use rstest::rstest;
+    use test_utils::{LogWriter, ensure_metrics_compatible_global_subscriber};
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::filter::LevelFilter;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
     use super::*;
+
+    fn invariant_log_subscriber(
+        logs: &Arc<Mutex<Vec<u8>>>,
+        logging: bool,
+    ) -> impl tracing::Subscriber + Send + Sync {
+        ensure_metrics_compatible_global_subscriber();
+        tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(Mutex::new(LogWriter(Arc::clone(logs))))
+                .with_ansi(false)
+                .with_file(true)
+                .with_line_number(true)
+                .with_filter(if logging {
+                    LevelFilter::ERROR
+                } else {
+                    LevelFilter::OFF
+                }),
+        )
+    }
+
+    #[rstest]
+    fn invariant_assert_reports_failure_for_build_profile(
+        #[values(true, false)] satisfied: bool,
+        #[values(true, false)] logging: bool,
+        #[values(true, false)] custom_message: bool,
+    ) {
+        // GIVEN: A thread-local log capture and observable condition/message evaluation.
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let _guard = tracing::subscriber::set_default(invariant_log_subscriber(&logs, logging));
+        let condition_calls = Cell::new(0);
+        let message_calls = Cell::new(0);
+        let assertion_line = Cell::new(0);
+        let check = || {
+            condition_calls.set(condition_calls.get() + 1);
+            satisfied
+        };
+        let expected = || {
+            message_calls.set(message_calls.get() + 1);
+            3
+        };
+        let actual = 2;
+
+        // WHEN: The invariant runs under the active build profile.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if custom_message {
+                assertion_line.set(line!() + 1);
+                invariant_assert!(check(), "expected {}, got {actual}", expected());
+            } else {
+                assertion_line.set(line!() + 1);
+                invariant_assert!(check(),);
+            }
+        }));
+
+        // THEN: Conditions run once; only failures evaluate diagnostics, and release continues.
+        assert_eq!(condition_calls.get(), 1);
+        assert_eq!(
+            message_calls.get(),
+            usize::from(!satisfied && custom_message)
+        );
+        let output = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let expected_message = if custom_message {
+            "Invariant violated: check(): expected 3, got 2"
+        } else {
+            "Invariant violated: check()"
+        };
+        if !satisfied && cfg!(debug_assertions) {
+            let panic = result.unwrap_err();
+            let message = panic.downcast_ref::<String>().unwrap();
+            assert_eq!(message, expected_message);
+        } else {
+            result.unwrap();
+        }
+        if satisfied || !logging {
+            assert!(output.is_empty());
+            return;
+        }
+        assert_eq!(output.lines().count(), 1);
+        assert!(output.contains("ERROR"), "{output}");
+        assert!(output.contains(expected_message), "{output}");
+        assert!(output.contains("invariant=\"check()\""), "{output}");
+        assert!(
+            output.contains(&format!("{}:{}", file!(), assertion_line.get())),
+            "{output}"
+        );
+    }
+
+    #[rstest]
+    #[case::equal(true, "left_operand() == right_operand()")]
+    #[case::not_equal(false, "left_operand() != right_operand()")]
+    fn invariant_assert_comparisons_borrow_operands_and_report_values(
+        #[case] equality: bool,
+        #[case] invariant: &str,
+        #[values(true, false)] satisfied: bool,
+        #[values(true, false)] logging: bool,
+        #[values(true, false)] custom_message: bool,
+    ) {
+        // GIVEN: Owned values and observable operand and message evaluation.
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let _guard = tracing::subscriber::set_default(invariant_log_subscriber(&logs, logging));
+        let left = String::from("left");
+        let right = if equality == satisfied {
+            "left"
+        } else {
+            "right"
+        }
+        .to_owned();
+        let left_calls = Cell::new(0);
+        let right_calls = Cell::new(0);
+        let message_calls = Cell::new(0);
+        let left_operand = || {
+            left_calls.set(left_calls.get() + 1);
+            &left
+        };
+        let right_operand = || {
+            right_calls.set(right_calls.get() + 1);
+            &right
+        };
+        let diagnostic = || {
+            message_calls.set(message_calls.get() + 1);
+            "comparison failed"
+        };
+        let assertion_line = Cell::new(0);
+
+        // WHEN: Each comparison variant receives side-effecting operands and a lazy message.
+        let result = catch_unwind(AssertUnwindSafe(|| match (equality, custom_message) {
+            (true, true) => {
+                assertion_line.set(line!() + 1);
+                invariant_assert_eq!(left_operand(), right_operand(), "{}", diagnostic());
+            }
+            (true, false) => {
+                assertion_line.set(line!() + 1);
+                invariant_assert_eq!(left_operand(), right_operand());
+            }
+            (false, true) => {
+                assertion_line.set(line!() + 1);
+                invariant_assert_ne!(left_operand(), right_operand(), "{}", diagnostic());
+            }
+            (false, false) => {
+                assertion_line.set(line!() + 1);
+                invariant_assert_ne!(left_operand(), right_operand(),);
+            }
+        }));
+
+        // THEN: Operands and diagnostics run once, and failure includes values and caller location.
+        assert_eq!(left_calls.get(), 1);
+        assert_eq!(right_calls.get(), 1);
+        assert_eq!(
+            message_calls.get(),
+            usize::from(!satisfied && custom_message)
+        );
+        assert_eq!(result.is_err(), !satisfied && cfg!(debug_assertions));
+        let output = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        if satisfied || !logging {
+            assert!(output.is_empty());
+        } else {
+            assert_eq!(
+                output.contains("comparison failed"),
+                custom_message,
+                "{output}"
+            );
+            assert!(output.contains(&format!("left: {left:?}")), "{output}");
+            assert!(output.contains(&format!("right: {right:?}")), "{output}");
+            assert!(output.contains(invariant), "{output}");
+            assert!(
+                output.contains(&format!("{}:{}", file!(), assertion_line.get())),
+                "{output}"
+            );
+        }
+
+        // Owned operands remain available, including when passed directly rather than by reference.
+        invariant_assert_eq!(left, String::from("left"));
+        invariant_assert_ne!(left, String::from("other"),);
+        invariant_assert_eq!(right, right, "borrowed operands");
+        invariant_assert!(true);
+        invariant_assert!(true,);
+    }
+
+    #[rstest]
+    fn invariant_assert_comparisons_run_partial_eq_once(
+        #[values(true, false)] equality: bool,
+        #[values(true, false)] satisfied: bool,
+    ) {
+        // GIVEN: Equality itself has a side effect, independently of evaluating the operands.
+        #[derive(Debug)]
+        struct Counted<'a>(&'a Cell<usize>, bool);
+        impl PartialEq for Counted<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.0.set(self.0.get() + 1);
+                self.1 == other.1
+            }
+        }
+        let comparisons = Cell::new(0);
+        let left = Counted(&comparisons, true);
+        let right = Counted(&comparisons, equality == satisfied);
+
+        // WHEN: A comparison invariant succeeds or fails, possibly panicking after logging.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if equality {
+                invariant_assert_eq!(left, right);
+            } else {
+                invariant_assert_ne!(left, right);
+            }
+        }));
+
+        // THEN: Debug failure reporting never repeats even the comparison operation.
+        assert_eq!(comparisons.get(), 1);
+        assert_eq!(result.is_err(), !satisfied && cfg!(debug_assertions));
+    }
 
     #[test]
     fn test_path_parsing() {
