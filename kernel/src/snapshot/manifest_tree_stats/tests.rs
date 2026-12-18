@@ -9,7 +9,7 @@ use crate::arrow::array::AsArray as _;
 use crate::arrow::datatypes::Int64Type;
 use crate::committer::FileSystemCommitter;
 use crate::content_tree::test_utils::{
-    added_data_entry, data_manifest_entry, mumbling_bitmap, write_manifest,
+    added_data_entry, data_manifest_entry, mumbling_bitmap, test_dv_info, write_manifest,
 };
 use crate::content_tree::{ContentTreeNodeEntry, ManifestInfo, TrackingStatus};
 use crate::crc::{Crc, FileSizeHistogram, FileStats, FileStatsState};
@@ -115,6 +115,12 @@ fn latest(engine: &SyncEngine, table_root: &Url) -> SnapshotRef {
         .build(engine)
         .unwrap()
 }
+
+/// The root entries of one root manifest commit, and the path and entries of each leaf it writes.
+type TreeCommit = (
+    Vec<ContentTreeNodeEntry>,
+    Vec<(&'static str, Vec<ContentTreeNodeEntry>)>,
+);
 
 /// Commits a root manifest file of `root` entries on the latest snapshot, after writing `leaves`.
 /// Returns the post-commit snapshot.
@@ -263,6 +269,123 @@ fn checksum_after_root_manifest_commit_counts_the_trees_files() {
     assert_eq!(written.crc_at_version().unwrap().as_ref(), &crc);
 }
 
+#[test]
+fn post_commit_checksum_reuses_the_commits_checkpoint_action() {
+    // GIVEN: a post-commit snapshot of a root manifest commit at version 2, whose commit file is
+    // then deleted.
+    let (engine, table_root) = table_with_logged_files(true);
+    let mut root = logged_files();
+    root.push(data("c.parquet", 300, TrackingStatus::Added, 2, 2));
+    let post_commit = commit_tree(&engine, &table_root, &root, &[]);
+    let commit = ParsedLogPath::new_commit(&table_root, 2).unwrap();
+    engine.storage_handler().delete(&commit.location).unwrap();
+
+    // WHEN: the snapshot writes its CRC.
+    let (result, written) = post_commit.write_checksum(&engine).unwrap();
+
+    // THEN: it counts the tree's files with the checkpoint action it already holds.
+    assert_eq!(result, ChecksumWriteResult::Written);
+    let stats = written.get_file_stats_if_present().unwrap();
+    assert_eq!(stats.num_files(), 3);
+}
+
+#[rstest]
+fn checksum_after_append_only_manifest_commits_counts_every_file(
+    #[values(false, true)] checksum_every_commit: bool,
+) {
+    // GIVEN: a table with no files at version 0 and appends by root manifest commits: version 1
+    // adds two files inline, version 2 adds a leaf of two files, version 3 spills the inline files
+    // into a new leaf with one more file, and version 4 compacts both leaves into one and adds a
+    // file inline. Moved files keep their entries and become `Existing`.
+    let (engine, table_root) = setup_adaptive_metadata_table();
+    if checksum_every_commit {
+        latest(&engine, &table_root)
+            .write_checksum(&engine)
+            .unwrap();
+    }
+    let existing =
+        |path, size, version| data(path, size, TrackingStatus::Existing, version, version);
+    let added = |path, size, version| data(path, size, TrackingStatus::Added, version, version);
+    let added_leaf = |path, added_files: i32, existing_files: i32, version| {
+        let mut entry = leaf(path, added_files, TrackingStatus::Added, version, version);
+        let info = entry.manifest_info.as_mut().unwrap();
+        (info.added_files_count, info.existing_files_count) = (added_files, existing_files);
+        entry
+    };
+    let (l2, l3, l4) = (
+        "metadata/leaf-v2.parquet",
+        "metadata/leaf-v3.parquet",
+        "metadata/leaf-v4.parquet",
+    );
+    let commits: Vec<TreeCommit> = vec![
+        (
+            vec![added("a.parquet", 100, 1), added("b.parquet", 200, 1)],
+            vec![],
+        ),
+        (
+            vec![
+                existing("a.parquet", 100, 1),
+                existing("b.parquet", 200, 1),
+                added_leaf(l2, 2, 0, 2),
+            ],
+            vec![(
+                l2,
+                vec![leaf_data("c.parquet", 10), leaf_data("d.parquet", 20)],
+            )],
+        ),
+        (
+            vec![
+                leaf(l2, 2, TrackingStatus::Existing, 2, 2),
+                added_leaf(l3, 1, 2, 3),
+            ],
+            vec![(
+                l3,
+                vec![
+                    existing("a.parquet", 100, 1),
+                    existing("b.parquet", 200, 1),
+                    leaf_data("e.parquet", 30),
+                ],
+            )],
+        ),
+        (
+            vec![
+                leaf(l2, 2, TrackingStatus::Deleted, 2, 4),
+                added_leaf(l4, 0, 5, 4),
+                added("f.parquet", 40, 4),
+            ],
+            vec![(
+                l4,
+                vec![
+                    existing("a.parquet", 100, 1),
+                    existing("b.parquet", 200, 1),
+                    existing("c.parquet", 10, 2),
+                    existing("d.parquet", 20, 2),
+                    existing("e.parquet", 30, 3),
+                ],
+            )],
+        ),
+    ];
+    for (root, leaves) in &commits {
+        let snapshot = commit_tree(&engine, &table_root, root, leaves);
+        if checksum_every_commit {
+            // WHEN/THEN: each manifest commit's checksum matches a full scan.
+            let (result, written) = snapshot.write_checksum(&engine).unwrap();
+            assert_eq!(result, ChecksumWriteResult::Written);
+            let expected = scanned_file_stats(&engine, snapshot.clone());
+            assert_eq!(written.get_file_stats_if_present(), Some(expected));
+        }
+    }
+
+    // WHEN: the latest snapshot, loaded fresh, writes its checksum, or finds it written.
+    let fresh = latest(&engine, &table_root);
+    let (_, written) = fresh.write_checksum(&engine).unwrap();
+
+    // THEN: it counts all six files, matching a full scan.
+    let expected = scanned_file_stats(&engine, fresh);
+    assert_eq!(expected.num_files(), 6);
+    assert_eq!(written.get_file_stats_if_present(), Some(expected));
+}
+
 #[rstest]
 fn checksum_after_manifest_commit_chain_counts_every_tree(
     #[values(false, true)] metadata_only_commit_between: bool,
@@ -309,6 +432,65 @@ fn checksum_after_manifest_commit_chain_counts_every_tree(
     assert_eq!(result, ChecksumWriteResult::Written);
     let expected = scanned_file_stats(&engine, snapshot.clone());
     assert_eq!(expected.num_files(), 4);
+    assert_eq!(written.get_file_stats_if_present(), Some(expected));
+}
+
+#[test]
+fn checksum_counts_leaf_removes_of_carried_and_deleted_leaves() {
+    // GIVEN: a CRC at version 1, a root manifest commit at version 2 adding a leaf of three
+    // files, one at version 3 deleting the leaf's first file, and one at version 4 compacting the
+    // leaf: it marks the leaf `Deleted` with its MDV unchanged, deletes the second file, and moves
+    // the third into a new leaf.
+    let (engine, table_root) = table_with_logged_files(true);
+    let leaf_path = "metadata/leaf-v2.parquet";
+    let files = vec![
+        leaf_data("x0.parquet", 10),
+        leaf_data("x1.parquet", 20),
+        leaf_data("x2.parquet", 30),
+    ];
+    let with_leaf = |leaf_entry| {
+        let mut root = logged_files();
+        root.push(leaf_entry);
+        root
+    };
+    let added = leaf(leaf_path, 3, TrackingStatus::Added, 2, 2);
+    commit_tree(
+        &engine,
+        &table_root,
+        &with_leaf(added),
+        &[(leaf_path, files)],
+    );
+    let carried = leaf(leaf_path, 3, TrackingStatus::Existing, 2, 2);
+    commit_tree(
+        &engine,
+        &table_root,
+        &with_leaf(deleting(carried, &[0], 3)),
+        &[],
+    );
+    let mut deleted = deleting(leaf(leaf_path, 3, TrackingStatus::Deleted, 2, 4), &[1], 4);
+    deleted.manifest_info.as_mut().unwrap().dv = Some(mumbling_bitmap(&[0]));
+    let compacted_path = "metadata/leaf-v4.parquet";
+    let mut compacted = leaf(compacted_path, 1, TrackingStatus::Added, 4, 4);
+    let info = compacted.manifest_info.as_mut().unwrap();
+    (info.added_files_count, info.existing_files_count) = (0, 1);
+    let mut moved = data("x2.parquet", 30, TrackingStatus::Existing, 2, 2);
+    moved.tracking.first_row_id = Some(2);
+    let mut root = with_leaf(deleted);
+    root.push(compacted);
+    let snapshot = commit_tree(
+        &engine,
+        &table_root,
+        &root,
+        &[(compacted_path, vec![moved])],
+    );
+
+    // WHEN: the snapshot writes its CRC.
+    let (result, written) = snapshot.write_checksum(&engine).unwrap();
+
+    // THEN: the two logged files and the moved file remain, matching a full scan.
+    assert_eq!(result, ChecksumWriteResult::Written);
+    let expected = scanned_file_stats(&engine, snapshot.clone());
+    assert_eq!(expected.num_files(), 3);
     assert_eq!(written.get_file_stats_if_present(), Some(expected));
 }
 
@@ -410,6 +592,33 @@ fn checksum_refuses_tree_with_an_entry_of_an_earlier_commit() {
     let post_commit = commit_tree(&engine, &table_root, &root, &[]);
 
     // WHEN/THEN: the tree does not describe only version 2, so no checksum is written.
+    assert_checksum_write_unsupported(&engine, &post_commit);
+}
+
+/// The root of a tree that drops `b.parquet` without a `Deleted` entry.
+fn dropping_a_file() -> Vec<ContentTreeNodeEntry> {
+    logged_files()[..1].to_vec()
+}
+
+/// The root of a tree that updates `a.parquet`'s deletion vector without the `Replaced` entry for
+/// its old one.
+fn modifying_without_replaced_entry() -> Vec<ContentTreeNodeEntry> {
+    let mut root = logged_files();
+    root[0].tracking.status = TrackingStatus::Modified;
+    root[0].tracking.modified_snapshot_id = Some(2);
+    root[0].deletion_vector = Some(test_dv_info());
+    root
+}
+
+#[rstest]
+#[case::file_dropped_without_deleted_entry(dropping_a_file())]
+#[case::modified_entry_without_replaced_entry(modifying_without_replaced_entry())]
+fn checksum_refuses_counts_that_disagree_with_the_tree(#[case] root: Vec<ContentTreeNodeEntry>) {
+    // GIVEN: a root manifest commit at version 2 whose changes do not account for its live files.
+    let (engine, table_root) = table_with_logged_files(true);
+    let post_commit = commit_tree(&engine, &table_root, &root, &[]);
+
+    // WHEN/THEN: the counted files disagree with the tree's live files, so no checksum is written.
     assert_checksum_write_unsupported(&engine, &post_commit);
 }
 

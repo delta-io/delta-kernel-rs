@@ -1,8 +1,10 @@
 //! Reads the file changes of the commit that wrote an AMT content tree.
 
+use std::ops::RangeInclusive;
 use std::slice;
 use std::sync::{Arc, LazyLock};
 
+use bytes::Bytes;
 use url::Url;
 
 use super::{
@@ -13,11 +15,13 @@ use super::{
 use crate::actions::{ADD_NAME, ADD_SCHEMA, CheckpointAction};
 use crate::content_tree::{
     ADDED_FILES_COUNT, CONTENT_TYPE, DELETED_FILES_COUNT, DELETED_POSITIONS, DataContentType,
-    LOCATION, MANIFEST_INFO, MODIFIED_FILES_COUNT, REPLACED_FILES_COUNT, REPLACED_POSITIONS,
-    SEQUENCE_NUMBER, TRACKING, TRACKING_COLUMNS, TrackingInfo, TrackingStatus,
+    EXISTING_FILES_COUNT, LOCATION, MANIFEST_DV, MANIFEST_INFO, MODIFIED_FILES_COUNT,
+    REPLACED_FILES_COUNT, REPLACED_POSITIONS, SEQUENCE_NUMBER, TRACKING, TRACKING_COLUMNS,
+    TRACKING_STATUS, TrackingInfo, TrackingStatus,
 };
 use crate::engine_data::{FilteredEngineData, GetData, RowVisitor, TypedGetData as _};
 use crate::expressions::{ColumnName, Expression, Predicate, col, lit};
+use crate::mumbling::MumblingBitmap;
 use crate::schema::{ColumnNamesAndTypes, DataType};
 use crate::{Engine, EngineData, ExpressionEvaluator, KernelError, KernelResult};
 
@@ -28,6 +32,9 @@ pub(crate) struct CommitFileActions {
     pub(crate) adds: Vec<Box<dyn EngineData>>,
     /// The entries the commit removed, each as the `Add` it replaced.
     pub(crate) removes: Vec<FilteredEngineData>,
+    /// The range the number of live files in the tree falls in, counted from the root alone (see
+    /// [`LiveFileCounter`]).
+    pub(crate) live_files: RangeInclusive<i64>,
 }
 
 /// Reads the files added and removed by the commit that wrote `checkpoint`'s content tree.
@@ -35,8 +42,10 @@ pub(crate) struct CommitFileActions {
 /// The tree records what that commit changed:
 /// - A root entry, and an entry of a leaf the commit added, carries its change as its tracking
 ///   status. `Added` and `Modified` entries are adds; `Deleted` and `Replaced` entries are removes.
-/// - A leaf the commit carried over is immutable, so its root entry's `deletedPositions` and
-///   `replacedPositions` mark the leaf entries the commit removed. The commit added none of them.
+/// - A leaf the commit carried over, or removed from the tree by marking it `Deleted`, is
+///   immutable, so its root entry's `deletedPositions` and `replacedPositions` mark the leaf
+///   entries the commit removed. The commit added none of them, and the other live entries of a
+///   `Deleted` leaf moved unchanged to another manifest.
 ///
 /// A deletion vector update is thus a remove of the old entry and an add of the new one. `Existing`
 /// entries are unchanged, so a leaf the commit added that holds only `Existing` entries, such as a
@@ -64,16 +73,12 @@ pub(crate) fn read_commit_file_actions(
         stats: None,
     };
     let unwrap = unwrap_add_evaluator(engine, &ctx)?;
-    let mut actions = CommitFileActions {
-        adds: Vec::new(),
-        removes: Vec::new(),
-    };
-    let mut push = |adds: Box<dyn EngineData>, removes: Box<dyn EngineData>| -> KernelResult<()> {
-        actions.adds.push(unwrap.evaluate(adds.as_ref())?);
-        let removes = unwrap.evaluate(removes.as_ref())?;
-        actions
-            .removes
-            .push(FilteredEngineData::with_all_rows_selected(removes));
+    let mut adds = Vec::new();
+    let mut removes = Vec::new();
+    let mut push = |added: Box<dyn EngineData>, removed: Box<dyn EngineData>| -> KernelResult<()> {
+        adds.push(unwrap.evaluate(added.as_ref())?);
+        let removed = unwrap.evaluate(removed.as_ref())?;
+        removes.push(FilteredEngineData::with_all_rows_selected(removed));
         Ok(())
     };
 
@@ -91,6 +96,7 @@ pub(crate) fn read_commit_file_actions(
     )?;
     let mut leaves = Vec::new();
     let mut snapshot = CommitSnapshotVisitor::new(checkpoint.content_root_version());
+    let mut live_files = LiveFileCounter::default();
     let batches = engine.parquet_handler().read_parquet_files(
         slice::from_ref(&checkpoint.root_filemeta(table_root)?),
         root.adds.read_schema.clone(),
@@ -99,6 +105,7 @@ pub(crate) fn read_commit_file_actions(
     for batch in batches {
         let batch = batch?;
         snapshot.visit_rows_of(batch.as_ref())?;
+        live_files.visit_rows_of(batch.as_ref())?;
         let marked = marker.evaluate(batch.as_ref())?;
         let [adds, removes] = root.convert_root(marked.as_ref())?;
         push(adds, removes)?;
@@ -106,9 +113,6 @@ pub(crate) fn read_commit_file_actions(
     }
 
     reject_duplicate_leaves(&leaves)?;
-    if leaves.is_empty() {
-        return Ok(actions);
-    }
     let leaf = CommitTransforms::try_new(engine, &ctx, ManifestKind::leaf(None))?;
     let leaves = leaves
         .into_iter()
@@ -136,7 +140,11 @@ pub(crate) fn read_commit_file_actions(
         })?;
         push(adds, removes)?;
     }
-    Ok(actions)
+    Ok(CommitFileActions {
+        adds,
+        removes,
+        live_files: live_files.min..=live_files.max,
+    })
 }
 
 /// The transforms selecting the entries one kind of manifest records the commit added and
@@ -174,8 +182,8 @@ impl CommitTransforms {
     }
 }
 
-/// Which entries of `leaf` the commit changed: by status for a leaf the commit added, by position
-/// for one it carried over.
+/// Which entries of `leaf` the commit changed: by status for a leaf the commit added, and by
+/// position for any other.
 fn leaf_changes(leaf: &LeafRef) -> KernelResult<CommitChanges> {
     let parent = &leaf.parent_info;
     if parent.status != TrackingStatus::Added {
@@ -193,8 +201,7 @@ fn leaf_changes(leaf: &LeafRef) -> KernelResult<CommitChanges> {
 }
 
 /// The root `DataManifest` entries whose leaves hold changes of the commit that wrote the tree:
-/// an added leaf with an entry that is not `Existing`, or a carried-over leaf with changed
-/// positions.
+/// an added leaf with an entry that is not `Existing`, or any other leaf with changed positions.
 fn changed_leaves_predicate() -> Predicate {
     let count = |field| Expression::column([MANIFEST_INFO, field]);
     let has_changed_entries = Predicate::or_from(
@@ -300,6 +307,91 @@ impl RowVisitor for CommitSnapshotVisitor {
         }
         Ok(())
     }
+}
+
+/// Bounds the live files of a tree from its root entry batches: each live `Data` entry, plus the
+/// `Added`, `Existing`, and `Modified` entries of each live leaf minus those its manifest deletion
+/// vector removes.
+///
+/// A leaf may also hold `Deleted` and `Replaced` entries, and its manifest deletion vector may or
+/// may not mark their positions, so the count of a leaf with such entries is a range. It is exact
+/// for a leaf without them.
+#[derive(Default)]
+struct LiveFileCounter {
+    min: i64,
+    max: i64,
+}
+
+impl RowVisitor for LiveFileCounter {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+            let info = |field| ColumnName::new([MANIFEST_INFO, field]);
+            (
+                vec![
+                    ColumnName::new([CONTENT_TYPE]),
+                    ColumnName::new([TRACKING, TRACKING_STATUS]),
+                    info(ADDED_FILES_COUNT),
+                    info(EXISTING_FILES_COUNT),
+                    info(MODIFIED_FILES_COUNT),
+                    info(DELETED_FILES_COUNT),
+                    info(REPLACED_FILES_COUNT),
+                    info(MANIFEST_DV),
+                ],
+                vec![
+                    DataType::INTEGER,
+                    DataType::INTEGER,
+                    DataType::INTEGER,
+                    DataType::INTEGER,
+                    DataType::INTEGER,
+                    DataType::INTEGER,
+                    DataType::INTEGER,
+                    DataType::BINARY,
+                ],
+            )
+                .into()
+        });
+        NAMES_AND_TYPES.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        for row in 0..row_count {
+            let status = TrackingStatus::try_from_repr(getters[1].get(row, TRACKING_STATUS)?)?;
+            if !status.is_live() {
+                continue;
+            }
+            let content_type = DataContentType::try_from_repr(getters[0].get(row, CONTENT_TYPE)?)?;
+            let (min, max) = match content_type {
+                DataContentType::Data => (1, 1),
+                DataContentType::DataManifest => leaf_live_files(row, &getters[2..])?,
+                DataContentType::DeleteManifest => (0, 0),
+            };
+            self.min += min;
+            self.max += max;
+        }
+        Ok(())
+    }
+}
+
+/// The range of live files in the leaf of one live `DataManifest` row (see [`LiveFileCounter`]).
+/// `getters` are the counter's `manifestInfo` getters.
+fn leaf_live_files<'a>(row: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<(i64, i64)> {
+    let count = |index: usize, field| -> KernelResult<i64> {
+        let count: i32 = getters[index].get(row, field)?;
+        Ok(i64::from(count))
+    };
+    let live_status = count(0, ADDED_FILES_COUNT)?
+        + count(1, EXISTING_FILES_COUNT)?
+        + count(2, MODIFIED_FILES_COUNT)?;
+    let tombstones = count(3, DELETED_FILES_COUNT)? + count(4, REPLACED_FILES_COUNT)?;
+    let dv: Option<&[u8]> = getters[5].get_opt(row, MANIFEST_DV)?;
+    let marked = match dv {
+        Some(dv) => MumblingBitmap::deserialize(Bytes::copy_from_slice(dv))?.cardinality() as i64,
+        None => 0,
+    };
+    // Between none and all of the marked positions, up to the tombstone count, are tombstones.
+    let min = (live_status - marked).max(0);
+    let max = live_status - marked + marked.min(tombstones);
+    Ok((min, max))
 }
 
 /// Evaluates an `Add`-action batch ([`ReadContext::add_schema`]) to its `add` struct's fields.
@@ -550,6 +642,31 @@ mod tests {
         vec![file("l1.parquet", 11)],
         vec![file("l1.parquet", 11)],
     )]
+    #[case::deleted_leaf_removes_only_its_changed_positions(
+        TestTree {
+            root: vec![with_positions(
+                leaf("metadata/leaf.parquet", TrackingStatus::Deleted, 3, 0),
+                &[0],
+                &[1],
+                &[],
+            )],
+            leaves: vec![("metadata/leaf.parquet", leaf_files(3))],
+        },
+        vec![],
+        vec![file("l1.parquet", 11)],
+    )]
+    #[case::deleted_leaf_without_positions_moved_its_entries(
+        TestTree {
+            root: vec![
+                // Neither leaf has changes, so neither is read.
+                leaf("metadata/old.parquet", TrackingStatus::Deleted, 3, 0),
+                leaf("metadata/compacted.parquet", TrackingStatus::Added, 0, 3),
+            ],
+            leaves: vec![],
+        },
+        vec![],
+        vec![],
+    )]
     #[case::mixed(
         TestTree {
             root: vec![
@@ -653,6 +770,44 @@ mod tests {
             matches!(error.without_backtrace(), KernelError::Unsupported(m) if m.contains(message)),
             "{error}"
         );
+    }
+
+    #[test]
+    fn read_commit_file_actions_counts_the_trees_live_files() {
+        let engine = SyncEngine::in_memory();
+        let root = [
+            data("a.parquet", 1, TrackingStatus::Existing),
+            data("b.parquet", 1, TrackingStatus::Added),
+            data_with_dv("c.parquet", 1, TrackingStatus::Modified),
+            data("c.parquet", 1, TrackingStatus::Replaced),
+            data("d.parquet", 1, TrackingStatus::Deleted),
+            // 3 entries, 1 removed by the manifest deletion vector.
+            with_positions(
+                leaf("metadata/leaf.parquet", TrackingStatus::Existing, 3, 0),
+                &[0],
+                &[],
+                &[],
+            ),
+            // 2 live entries and 1 tombstone, whose position the MDV may or may not mark.
+            {
+                let mut entry = with_positions(
+                    leaf("metadata/mixed.parquet", TrackingStatus::Existing, 0, 2),
+                    &[2],
+                    &[],
+                    &[],
+                );
+                entry.manifest_info.as_mut().unwrap().deleted_files_count = 1;
+                entry
+            },
+            leaf("metadata/gone.parquet", TrackingStatus::Deleted, 5, 0),
+        ];
+        let file = write_manifest(&engine, table_root().join(ROOT_PATH).unwrap(), &root);
+        let checkpoint = checkpoint_action_with_root(ROOT_PATH, file.size as i64, 1).unwrap();
+
+        let actions = read_commit_file_actions(&engine, &checkpoint, &table_root()).unwrap();
+
+        // a, b, c, the first leaf's 2 live entries, and 1 or 2 of the mixed leaf's.
+        assert_eq!(actions.live_files, 6..=7);
     }
 
     #[test]
