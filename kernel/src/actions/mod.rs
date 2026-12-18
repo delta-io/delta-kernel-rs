@@ -1,6 +1,7 @@
 //! Provides parsing and manipulation of the various actions defined in the [Delta
 //! specification](https://github.com/delta-io/delta/blob/master/PROTOCOL.md)
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, LazyLock};
@@ -27,15 +28,16 @@ use crate::schema::{
 };
 use crate::table_features::{
     FeatureType, LEGACY_READER_FEATURES, MIN_VALID_RW_VERSION, TABLE_FEATURES_MIN_READER_VERSION,
-    TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
+    TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature, TableFeatureName,
 };
 use crate::table_properties::TableProperties;
 use crate::utils::{require, to_file_size};
 use crate::{
-    DeltaError, EngineData, Error, FileMeta, KernelError, KernelResult, Result, RowVisitor as _,
+    DeltaError, Engine, EngineData, Error, FileMeta, KernelError, KernelResult, ReferenceKind,
+    Result, RowVisitor as _,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::{Engine, Version, create_row};
+use crate::{Version, create_row};
 
 const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SCHEMA_RECURSION_LIMIT: usize = 1000;
@@ -456,10 +458,8 @@ impl Metadata {
         Ok(visitor.metadata)
     }
 
-    // TODO(#1068/1069): make these just pub directly or make better internal_api macro for fields
-    #[internal_api]
-    #[allow(dead_code)]
-    pub(crate) fn id(&self) -> &str {
+    /// The table's unique identifier (`metaData.id`).
+    pub fn id(&self) -> &str {
         &self.id
     }
 
@@ -481,8 +481,9 @@ impl Metadata {
         self.created_time
     }
 
-    #[internal_api]
-    pub(crate) fn configuration(&self) -> &HashMap<String, String> {
+    /// The table's configuration (`metaData.configuration`), as recorded. [`TableProperties`]
+    /// interprets the keys kernel knows.
+    pub fn configuration(&self) -> &HashMap<String, String> {
         &self.configuration
     }
 
@@ -521,8 +522,8 @@ impl Metadata {
         schema_deserializer::parse(&self.schema_string, SCHEMA_RECURSION_LIMIT)
     }
 
-    #[internal_api]
-    pub(crate) fn partition_columns(&self) -> &[String] {
+    /// The table's partition columns (`metaData.partitionColumns`), by logical name, in order.
+    pub fn partition_columns(&self) -> &[String] {
         &self.partition_columns
     }
 
@@ -672,6 +673,134 @@ fn parse_features(
     Some(features.collect())
 }
 
+fn feature_names(
+    features: Option<&[TableFeature]>,
+) -> Option<impl ExactSizeIterator<Item = TableFeatureName<'_>>> {
+    let features = features?;
+    Some(features.iter().map(|feature| {
+        // AsRefStr uses the variant name for Unknown, so borrow its stored name directly.
+        let name: &str = match feature {
+            TableFeature::Unknown(name) => name,
+            known => known.as_ref(),
+        };
+        TableFeatureName::new(name)
+    }))
+}
+
+/// The reader half of a [`Protocol`]: its minimum reader version and reader features.
+///
+/// A reader that needs only these facts, such as a check that it supports a table's reader
+/// features, can read and validate them without the writer fields. [`ReaderProtocol::try_new`]
+/// applies the reader-side rules of a full protocol's validation, so a reader protocol taken from
+/// a valid [`Protocol`] is always valid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderProtocol {
+    min_reader_version: i32,
+    reader_features: Option<Vec<TableFeature>>,
+}
+
+impl ReaderProtocol {
+    /// Validates a minimum reader version and reader feature list.
+    ///
+    /// The version must be at least 1. Reader feature names must be present exactly when the
+    /// version is 3. Each name must describe a reader-writer feature or an unknown feature that
+    /// may be a reader-writer feature of a newer protocol. Pass strings or [`TableFeatureName`]
+    /// values.
+    ///
+    /// Check a table's support with [`TableConfiguration::ensure_snapshot_load_supported`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::InvalidProtocol`] when a rule fails.
+    ///
+    /// [`TableConfiguration::ensure_snapshot_load_supported`]: crate::table_configuration::TableConfiguration::ensure_snapshot_load_supported
+    pub fn try_new(
+        min_reader_version: i32,
+        reader_features: Option<impl IntoIterator<Item = impl Borrow<str>>>,
+    ) -> KernelResult<Self> {
+        let reader_features = parse_features(reader_features.map(|features| {
+            features
+                .into_iter()
+                .map(|name| TableFeature::from(name.borrow()))
+        }));
+        validate_reader_version_and_features(min_reader_version, reader_features.as_deref())?;
+        if let Some(offending) = reader_features
+            .as_deref()
+            .and_then(|features| first_invalid_reader_feature(features, None))
+        {
+            return Err(KernelError::invalid_protocol(format!(
+                "Reader features must contain only ReaderWriter features, but {offending:?} is not \
+                 (readerFeatures={reader_features:?}, minReaderVersion={min_reader_version})"
+            )));
+        }
+        Ok(Self {
+            min_reader_version,
+            reader_features,
+        })
+    }
+
+    /// The minimum reader version.
+    pub fn min_reader_version(&self) -> i32 {
+        self.min_reader_version
+    }
+
+    /// Borrows the explicit reader feature names in protocol order.
+    ///
+    /// See [`Protocol::reader_feature_names`] for how names and absent lists are represented.
+    pub fn reader_feature_names(
+        &self,
+    ) -> Option<impl ExactSizeIterator<Item = TableFeatureName<'_>>> {
+        feature_names(self.reader_features.as_deref())
+    }
+}
+
+impl From<&Protocol> for ReaderProtocol {
+    fn from(protocol: &Protocol) -> Self {
+        Self {
+            min_reader_version: protocol.min_reader_version,
+            reader_features: protocol.reader_features.clone(),
+        }
+    }
+}
+
+/// Checks the reader half of a protocol: the minimum reader version is at least 1, and reader
+/// features are present exactly when it is 3. Shared by [`Protocol`] and [`ReaderProtocol`].
+fn validate_reader_version_and_features(
+    min_reader_version: i32,
+    reader_features: Option<&[TableFeature]>,
+) -> KernelResult<()> {
+    require!(
+        min_reader_version >= MIN_VALID_RW_VERSION,
+        KernelError::InvalidProtocol(format!(
+            "min_reader_version must be >= {MIN_VALID_RW_VERSION}, got {min_reader_version}"
+        ))
+    );
+    require!(
+        reader_features.is_some() == (min_reader_version == TABLE_FEATURES_MIN_READER_VERSION),
+        KernelError::invalid_protocol(if reader_features.is_some() {
+            "Reader features must not be present when minimum reader version != 3"
+        } else {
+            "Reader features must be present when minimum reader version = 3"
+        })
+    );
+    Ok(())
+}
+
+/// The first reader feature that is neither a reader-writer feature nor one kernel does not know
+/// (which may be a reader-writer feature of a newer protocol), or, given the writer features, that
+/// they do not also list. Shared by [`Protocol`] and [`ReaderProtocol`].
+fn first_invalid_reader_feature<'a>(
+    reader_features: &'a [TableFeature],
+    writer_features: Option<&[TableFeature]>,
+) -> Option<&'a TableFeature> {
+    reader_features.iter().find(|feature| {
+        !matches!(
+            feature.feature_type(),
+            FeatureType::ReaderWriter | FeatureType::Unknown
+        ) || writer_features.is_some_and(|writer| !writer.contains(*feature))
+    })
+}
+
 impl Protocol {
     /// Try to create a new modern Protocol instance with the given table feature lists
     pub(crate) fn try_new_modern(
@@ -708,39 +837,15 @@ impl Protocol {
         reader_features: Option<impl IntoIterator<Item = impl Into<TableFeature>>>,
         writer_features: Option<impl IntoIterator<Item = impl Into<TableFeature>>>,
     ) -> KernelResult<Self> {
-        require!(
-            min_reader_version >= MIN_VALID_RW_VERSION,
-            KernelError::InvalidProtocol(format!(
-                "min_reader_version must be >= {MIN_VALID_RW_VERSION}, got {min_reader_version}"
-            ))
-        );
+        let reader_features = parse_features(reader_features);
+        let writer_features = parse_features(writer_features);
+        validate_reader_version_and_features(min_reader_version, reader_features.as_deref())?;
         require!(
             min_writer_version >= MIN_VALID_RW_VERSION,
             KernelError::InvalidProtocol(format!(
                 "min_writer_version must be >= {MIN_VALID_RW_VERSION}, got {min_writer_version}"
             ))
         );
-
-        let reader_features = parse_features(reader_features);
-        let writer_features = parse_features(writer_features);
-
-        // The protocol states that Reader features may be present if and only if the
-        // min_reader_version is 3
-        if min_reader_version == TABLE_FEATURES_MIN_READER_VERSION {
-            require!(
-                reader_features.is_some(),
-                KernelError::invalid_protocol(
-                    "Reader features must be present when minimum reader version = 3"
-                )
-            );
-        } else {
-            require!(
-                reader_features.is_none(),
-                KernelError::invalid_protocol(
-                    "Reader features must not be present when minimum reader version != 3"
-                )
-            );
-        }
 
         // The protocol states that Writer features may be present if and only if the
         // min_writer_version is 7
@@ -766,12 +871,9 @@ impl Protocol {
                 // Check all reader features are ReaderWriter and present in writer features.
                 // Unknown features are treated as potentially ReaderWriter for forward
                 // compatibility.
-                if let Some(offending) = reader_features.iter().find(|feature| {
-                    !matches!(
-                        feature.feature_type(),
-                        FeatureType::ReaderWriter | FeatureType::Unknown
-                    ) || !writer_features.contains(*feature)
-                }) {
+                if let Some(offending) =
+                    first_invalid_reader_feature(reader_features, Some(writer_features.as_slice()))
+                {
                     return Err(KernelError::invalid_protocol(format!(
                         "Reader features must contain only ReaderWriter features that are also \
                          listed in writer features, but {offending:?} is not \
@@ -872,15 +974,48 @@ impl Protocol {
     }
 
     /// This protocol's minimum reader version
-    #[internal_api]
-    pub(crate) fn min_reader_version(&self) -> i32 {
+    pub fn min_reader_version(&self) -> i32 {
         self.min_reader_version
     }
 
     /// This protocol's minimum writer version
-    #[internal_api]
-    pub(crate) fn min_writer_version(&self) -> i32 {
+    pub fn min_writer_version(&self) -> i32 {
         self.min_writer_version
+    }
+
+    /// Borrows the explicit reader feature names in protocol order.
+    ///
+    /// Known feature names use their canonical spelling. Unknown names are returned as recorded.
+    /// Returns `None` when `readerFeatures` is absent and an empty iterator for an explicit empty
+    /// list. Features implied by a legacy protocol version do not appear in this list.
+    ///
+    /// ```
+    /// use delta_kernel::actions::Protocol;
+    /// use delta_kernel::table_features::TableFeatureName;
+    ///
+    /// let protocol: Protocol = serde_json::from_str(r#"{
+    ///     "minReaderVersion": 3, "minWriterVersion": 7,
+    ///     "readerFeatures": ["deletionVectors"], "writerFeatures": ["deletionVectors"]
+    /// }"#)?;
+    /// assert!(protocol.reader_feature_names().is_some_and(|mut names| {
+    ///     names.any(|name| name == TableFeatureName::DELETION_VECTORS)
+    /// }));
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    pub fn reader_feature_names(
+        &self,
+    ) -> Option<impl ExactSizeIterator<Item = TableFeatureName<'_>>> {
+        feature_names(self.reader_features())
+    }
+
+    /// Borrows the explicit writer feature names in protocol order.
+    ///
+    /// Returns `None` when `writerFeatures` is absent. Name spelling and empty lists follow the
+    /// rules of [`Self::reader_feature_names`].
+    pub fn writer_feature_names(
+        &self,
+    ) -> Option<impl ExactSizeIterator<Item = TableFeatureName<'_>>> {
+        feature_names(self.writer_features())
     }
 
     /// Get the reader features for the protocol
@@ -2056,6 +2191,23 @@ impl Sidecar {
             last_modified: self.modification_time,
             size: to_file_size(self.size_in_bytes, "sidecar")?,
         })
+    }
+
+    /// Converts the sidecar to a [`FileMeta`] as [`Self::to_filemeta`] does, then passes the
+    /// recorded path and its resolved location to
+    /// [`StorageHandler::check_reference`](crate::StorageHandler::check_reference).
+    pub(crate) fn to_checked_filemeta(
+        &self,
+        engine: &dyn Engine,
+        log_root: &Url,
+    ) -> KernelResult<FileMeta> {
+        let file = self.to_filemeta(log_root)?;
+        engine.storage_handler().check_reference(
+            ReferenceKind::Sidecar,
+            &self.path,
+            &file.location,
+        )?;
+        Ok(file)
     }
 }
 

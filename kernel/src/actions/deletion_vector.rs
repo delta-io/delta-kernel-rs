@@ -19,7 +19,10 @@ use crate::path_encoding::uri_decode_path;
 use crate::schema::DataType;
 use crate::snapshot::Snapshot;
 use crate::utils::require;
-use crate::{DeltaError, Error, KernelError, KernelResult, Result, Scalar, StorageHandler};
+use crate::{
+    DeltaError, Engine, Error, KernelError, KernelResult, ReferenceKind, Result, Scalar,
+    StorageHandler,
+};
 
 /// Magic number for portable RoaringBitmap serialization format.
 /// This is the standard format defined in the RoaringBitmap Specification
@@ -537,6 +540,28 @@ impl DeletionVectorDescriptor {
             }
             DeletionVectorStorageType::Inline => Ok(None),
         }
+    }
+
+    /// Resolves a stored vector's location, as [`absolute_path`](Self::absolute_path) does, and
+    /// passes it to [`StorageHandler::check_reference`](crate::StorageHandler::check_reference)
+    /// with the descriptor's recorded path. Returns `None` for an inline vector, which names no
+    /// object.
+    pub(crate) fn checked_absolute_path(
+        &self,
+        engine: &dyn Engine,
+        parent: &Url,
+    ) -> KernelResult<Option<Url>> {
+        let Some(path) = self.absolute_path(parent)? else {
+            return Ok(None);
+        };
+        let kind = match self.storage_type {
+            DeletionVectorStorageType::PersistedAbsolute => ReferenceKind::DeletionVectorAbsolute,
+            _ => ReferenceKind::DeletionVectorRelative,
+        };
+        engine
+            .storage_handler()
+            .check_reference(kind, &self.path_or_inline_dv, &path)?;
+        Ok(Some(path))
     }
 
     /// Read a dv in stored form into a [`RoaringTreemap`]

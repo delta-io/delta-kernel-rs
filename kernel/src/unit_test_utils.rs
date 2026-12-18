@@ -1826,7 +1826,9 @@ pub(crate) fn validate_physical_schema_column_mapping(
     }
 }
 
-fn resolve_test_table_path(table_name: &str) -> KernelResult<(PathBuf, Option<TempDir>)> {
+pub(crate) fn resolve_test_table_path(
+    table_name: &str,
+) -> KernelResult<(PathBuf, Option<TempDir>)> {
     match load_test_data("tests/data", table_name) {
         Ok(test_dir) => {
             let test_path = test_dir.path().join(table_name);
