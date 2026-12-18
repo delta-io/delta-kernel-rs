@@ -142,8 +142,9 @@ pub unsafe extern "C" fn snapshot_row_tracking_high_water_mark_with_correlation_
 ///   - `physical_column`: the column path as stored in the domain. Use this to correlate a
 ///     clustering column with per-file statistics, which are keyed on physical names.
 ///   - `type_descriptor`: the column's data type, including decimal parameters and year-month
-///     interval qualifiers. `FfiTypeDescriptor::NonPrimitive` reports a type that needs a schema
-///     visitor for full details.
+///     interval qualifiers. Day-time intervals are reported by family only; their qualifier is not
+///     preserved. `FfiTypeDescriptor::NonPrimitive` reports a type that needs a schema visitor for
+///     full details.
 ///
 /// Both column paths are dotted strings with individual fields backtick-escaped when they
 /// contain special characters, losslessly parseable back into a multi-part column reference.
