@@ -3532,6 +3532,7 @@ mod tests {
         proto_schema::SimplePrimitiveType::Unspecified as i32
     ))]
     #[case::unknown_primitive(simple_primitive_data_type(9999))]
+    #[case::legacy_interval_year_month_tag(simple_primitive_data_type(14))]
     #[case::interval_year_month_unspecified(interval_year_month_data_type(
         proto_schema::IntervalYearToMonthKind::Unspecified as i32
     ))]
