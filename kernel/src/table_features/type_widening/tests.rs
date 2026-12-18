@@ -6,8 +6,10 @@ use serde_json::{Value, json};
 use super::*;
 use crate::Error;
 use crate::error::DeltaErrorCondition;
+use crate::expressions::column_name;
 use crate::schema::{ArrayType, schema};
 use crate::transaction::SchemaOperation;
+use crate::transaction::schema_evolution::evolve_table_config;
 use crate::unit_test_utils::{MockProtocolBuilder, MockTableConfigurationBuilder};
 
 fn data_type(name: &str) -> DataType {
@@ -403,4 +405,275 @@ fn other_operations_are_left_to_the_transaction_build() {
     };
     // THEN: it is allowed, since only type changes are checked at analysis time.
     assert!(table.is_schema_operation_allowed(&change));
+}
+
+fn type_widening_table(features: &[TableFeature]) -> TableConfiguration {
+    let i = StructField::not_null("i", DataType::INTEGER).with_metadata([("comment", "kept")]);
+    let h = recording(
+        "h",
+        DataType::SHORT,
+        json!([{"fromType": "byte", "toType": "short"}]),
+    );
+    MockTableConfigurationBuilder::new()
+        .with_schema(schema! {
+            (i),
+            (h),
+            nullable "p": SHORT,
+            nullable "s": { nullable "x": SHORT },
+            nullable "arr": [ nullable BYTE ],
+            nullable "m": { INTEGER => nullable FLOAT },
+        })
+        .with_partition_columns(["p"])
+        .with_protocol(
+            MockProtocolBuilder::new()
+                .with_features(features.iter().cloned())
+                .build(),
+        )
+        .with_properties([("delta.enableTypeWidening", "true")])
+        .build()
+}
+
+fn change_type(column: &[&str], old_type: DataType, new_type: DataType) -> SchemaOperation {
+    let column = ColumnName::new(column.iter().copied());
+    SchemaOperation::ChangeType {
+        column,
+        old_type,
+        new_type,
+    }
+}
+
+fn type_changes(schema: &StructType, field: &[&str]) -> Option<MetadataValue> {
+    let path: Vec<String> = field.iter().map(ToString::to_string).collect();
+    let metadata = schema.field_at_path(&path).metadata();
+    metadata
+        .get(ColumnMetadataKey::TypeChanges.as_ref())
+        .cloned()
+}
+
+#[rstest]
+#[case::top_level(&["i"], DataType::INTEGER, DataType::LONG, &["i"], json!([
+    {"fromType": "integer", "toType": "long"},
+]))]
+#[case::case_insensitive(&["I"], DataType::INTEGER, DataType::LONG, &["i"], json!([
+    {"fromType": "integer", "toType": "long"},
+]))]
+#[case::nested_field(&["s", "x"], DataType::SHORT, DataType::decimal(12, 2).unwrap(), &["s", "x"], json!([
+    {"fromType": "short", "toType": "decimal(12,2)"},
+]))]
+#[case::array_element(&["arr", "element"], DataType::BYTE, DataType::SHORT, &["arr"], json!([
+    {"fromType": "byte", "toType": "short", "fieldPath": "element"},
+]))]
+#[case::map_value(&["m", "value"], DataType::FLOAT, DataType::DOUBLE, &["m"], json!([
+    {"fromType": "float", "toType": "double", "fieldPath": "value"},
+]))]
+#[case::appends_to_history(&["h"], DataType::SHORT, DataType::INTEGER, &["h"], json!([
+    {"fromType": "byte", "toType": "short"},
+    {"fromType": "short", "toType": "integer"},
+]))]
+fn type_change_is_recorded_on_the_nearest_struct_field(
+    #[case] column: &[&str],
+    #[case] old_type: DataType,
+    #[case] new_type: DataType,
+    #[case] field: &[&str],
+    #[case] expected: serde_json::Value,
+) {
+    // GIVEN: a table with stable type widening enabled, where `h` already records one change
+    let table = type_widening_table(&[TableFeature::TypeWidening]);
+
+    // WHEN: a ChangeType widens a column, nested field, array element, or map value
+    let (evolved, staged) =
+        evolve_table_config(&table, vec![change_type(column, old_type, new_type)]).unwrap();
+
+    // THEN: the change is appended to `delta.typeChanges` on the nearest enclosing struct field,
+    // with `fieldPath` for an array or map position, and the commit check accepts the evolved
+    // schema
+    let schema = evolved.logical_schema();
+    assert_eq!(
+        type_changes(&schema, field),
+        Some(MetadataValue::Other(expected))
+    );
+    check_staged_type_changes(&table.logical_schema(), &schema, &staged).unwrap();
+}
+
+#[test]
+fn type_change_keeps_nullability_and_metadata() {
+    // GIVEN: a NOT NULL column `i` with a `comment` annotation
+    let table = type_widening_table(&[TableFeature::TypeWidening]);
+
+    // WHEN: `i` is widened from integer to long
+    let (evolved, _) = evolve_table_config(
+        &table,
+        vec![change_type(&["i"], DataType::INTEGER, DataType::LONG)],
+    )
+    .unwrap();
+
+    // THEN: only the type changes; the field stays NOT NULL and keeps its annotation
+    let schema = evolved.logical_schema();
+    let field = schema.field("i").unwrap();
+    assert_eq!(field.data_type(), &DataType::LONG);
+    assert!(!field.is_nullable());
+    assert_eq!(
+        field.metadata().get("comment"),
+        Some(&MetadataValue::String("kept".into()))
+    );
+}
+
+#[rstest]
+#[case::same_type(
+    vec![change_type(&["i"], DataType::INTEGER, DataType::INTEGER)],
+    &["i"],
+    DataType::INTEGER
+)]
+#[case::added_column(
+    vec![
+        SchemaOperation::add_column(None, StructField::nullable("n", DataType::INTEGER)),
+        change_type(&["n"], DataType::INTEGER, DataType::LONG),
+    ],
+    &["n"],
+    DataType::LONG
+)]
+#[case::added_nested_field(
+    vec![
+        SchemaOperation::add_column(column_name!("s"), StructField::nullable("y", DataType::LONG)),
+        change_type(&["s", "y"], DataType::LONG, DataType::INTEGER),
+    ],
+    &["s", "y"],
+    DataType::INTEGER
+)]
+fn type_change_without_older_values_is_not_recorded(
+    #[case] operations: Vec<SchemaOperation>,
+    #[case] column: &[&str],
+    #[case] expected_type: DataType,
+) {
+    // GIVEN: a table with stable type widening enabled
+    let table = type_widening_table(&[TableFeature::TypeWidening]);
+
+    // WHEN: a ChangeType keeps a column's type, or changes a column the same transaction adds,
+    // so no data file holds values of the old type
+    let (evolved, staged) = evolve_table_config(&table, operations).unwrap();
+
+    // THEN: the column has the requested type, but nothing is recorded or staged for the commit
+    // check
+    let schema = evolved.logical_schema();
+    let path: Vec<String> = column.iter().map(ToString::to_string).collect();
+    assert_eq!(schema.field_at_path(&path).data_type(), &expected_type);
+    assert_eq!(type_changes(&schema, column), None);
+    assert!(staged.is_empty());
+}
+
+#[rstest]
+#[case::narrowing(&[TableFeature::TypeWidening], &["i"], DataType::INTEGER, DataType::SHORT)]
+#[case::not_a_widening(&[TableFeature::TypeWidening], &["i"], DataType::INTEGER, DataType::STRING)]
+#[case::partition_column(&[TableFeature::TypeWidening], &["p"], DataType::SHORT, DataType::INTEGER)]
+#[case::struct_column(
+    &[TableFeature::TypeWidening],
+    &["s"],
+    DataType::from(schema! { nullable "x": SHORT }),
+    DataType::LONG
+)]
+#[case::preview_only(&[TableFeature::TypeWideningPreview], &["i"], DataType::INTEGER, DataType::LONG)]
+#[case::not_supported(&[], &["i"], DataType::INTEGER, DataType::LONG)]
+fn disallowed_type_change_fails(
+    #[case] features: &[TableFeature],
+    #[case] column: &[&str],
+    #[case] old_type: DataType,
+    #[case] new_type: DataType,
+) {
+    // GIVEN: a table with stable type widening, preview type widening only, or no type widening
+    let table = type_widening_table(features);
+
+    // WHEN: a ChangeType is not a widening, targets a partition or struct column, or the table
+    // doesn't enable stable type widening
+    let result = evolve_table_config(&table, vec![change_type(column, old_type, new_type)]);
+
+    // THEN: it fails with Delta Spark's error class for a disallowed column type change
+    let Err(Error::Delta(error)) = result else {
+        panic!("expected a Delta error, got {result:?}");
+    };
+    assert_eq!(error.name(), "DELTA_UNSUPPORTED_ALTER_TABLE_CHANGE_COL_OP");
+}
+
+#[rstest]
+#[case::stale_type(vec![change_type(&["i"], DataType::SHORT, DataType::LONG)], "its type is integer")]
+#[case::stale_type_of_added_column(
+    vec![
+        SchemaOperation::add_column(None, StructField::nullable("n", DataType::INTEGER)),
+        change_type(&["n"], DataType::LONG, DataType::DOUBLE),
+    ],
+    "its type is integer"
+)]
+#[case::missing_column(
+    vec![change_type(&["missing"], DataType::INTEGER, DataType::LONG)],
+    "does not exist"
+)]
+fn type_change_of_a_missing_column_or_from_a_stale_type_fails(
+    #[case] operations: Vec<SchemaOperation>,
+    #[case] expected_message: &str,
+) {
+    // GIVEN: a table with stable type widening enabled
+    let table = type_widening_table(&[TableFeature::TypeWidening]);
+
+    // WHEN: a ChangeType names a column that doesn't exist, or expects a type other than the one
+    // the column has at that point, as when it was prepared against an older schema
+    let error = evolve_table_config(&table, operations).unwrap_err();
+
+    // THEN: building fails, naming the problem
+    assert!(
+        error.to_string().contains(expected_message),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn changing_a_type_twice_fails() {
+    let table = type_widening_table(&[TableFeature::TypeWidening]);
+    let operations = vec![
+        change_type(&["i"], DataType::INTEGER, DataType::LONG),
+        change_type(&["I"], DataType::LONG, DataType::DOUBLE),
+    ];
+    let error = evolve_table_config(&table, operations).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("more than once in a transaction"),
+        "unexpected error: {error}"
+    );
+}
+
+#[rstest]
+#[case::staged_change(schema! { nullable "a": LONG, nullable "arr": [ nullable INTEGER ] }, true)]
+#[case::added_column(
+    schema! { nullable "a": LONG, nullable "arr": [ nullable INTEGER ], nullable "c": STRING },
+    true
+)]
+#[case::staged_change_missing(
+    schema! { nullable "a": INTEGER, nullable "arr": [ nullable INTEGER ] },
+    false
+)]
+#[case::other_type(schema! { nullable "a": DOUBLE, nullable "arr": [ nullable INTEGER ] }, false)]
+#[case::unstaged_change(schema! { nullable "a": LONG, nullable "arr": [ nullable LONG ] }, false)]
+fn committed_types_must_match_the_staged_type_changes(
+    #[case] committed: StructType,
+    #[case] matches: bool,
+) {
+    // GIVEN: a read schema and one staged change of `a` from integer to long
+    let read = schema! { nullable "a": INTEGER, nullable "arr": [ nullable INTEGER ] };
+    let staged = [StagedTypeChange {
+        column: column_name!("a"),
+        from_type: DataType::INTEGER,
+        to_type: DataType::LONG,
+    }];
+
+    // WHEN: the commit checks a committed schema against the staged change
+    let result = check_staged_type_changes(&read, &committed, &staged);
+
+    // THEN: it passes only if the committed types differ from the read types exactly by the
+    // staged change, allowing added columns; any other difference is an internal error
+    match result {
+        Ok(()) => assert!(matches),
+        Err(error) => assert!(
+            !matches && matches!(error.without_backtrace(), KernelError::InternalError(_)),
+            "unexpected error: {error}"
+        ),
+    }
 }

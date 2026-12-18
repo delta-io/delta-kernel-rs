@@ -31,7 +31,7 @@ use crate::schema::{
 };
 use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
-use crate::table_features::TableFeature;
+use crate::table_features::{StagedTypeChange, TableFeature, check_staged_type_changes};
 #[cfg(feature = "check-constraints-in-dev")]
 use crate::table_properties::CheckConstraint;
 use crate::utils::{PhantomType, require};
@@ -374,6 +374,10 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // enabled. Used for determining which columns require statistics collection. Expected to be
     // physical column names.
     physical_clustering_columns: Option<Vec<ColumnName>>,
+    // Changes of existing columns' types staged through `with_schema_changes`. If there are any,
+    // the commit checks that they are exactly the types that differ between the read and committed
+    // schemas.
+    staged_type_changes: Vec<StagedTypeChange>,
     // PhantomType marker for transaction state (UpdateTable or CreateTable).
     // Zero-sized; only affects the type system.
     _state: PhantomType<STATE>,
@@ -433,6 +437,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// - Reject every written row, including its partition values, for which a constraint evaluates
     ///   to `false` or `NULL`. This includes files written for an earlier commit attempt, such as
     ///   one that conflicted, and validated against an older table version.
+    /// - Reject a column type change when a constraint references the changed column.
     ///
     /// The acknowledgement covers whatever this transaction commits. Without it,
     /// [`write_state`](Transaction::write_state) and [`commit`](Self::commit) fail whenever
@@ -830,6 +835,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             #[cfg(feature = "adaptive-metadata-in-dev")]
             manifest_write: None,
             physical_clustering_columns: None,
+            staged_type_changes: Vec::new(),
             _state: PhantomType::default(),
         }
     }
@@ -1286,6 +1292,15 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         #[cfg(feature = "check-constraints-in-dev")]
         self.ensure_check_constraints_acknowledged()?;
         self.ensure_generated_columns_acknowledged()?;
+        if let Some(read_snapshot) = &self.read_snapshot_opt
+            && !self.staged_type_changes.is_empty()
+        {
+            check_staged_type_changes(
+                read_snapshot.table_configuration().logical_schema_ref(),
+                self.effective_table_config.logical_schema_ref(),
+                &self.staged_type_changes,
+            )?;
+        }
 
         // TODO(zach): we currently do this in two passes - can we do it in one and still keep refs
         // in the HashSet?
@@ -1861,6 +1876,7 @@ mod tests {
             #[cfg(feature = "adaptive-metadata-in-dev")]
             manifest_write,
             physical_clustering_columns,
+            staged_type_changes,
             _state: _,
         } = transaction;
 
@@ -1897,6 +1913,7 @@ mod tests {
         #[cfg(feature = "adaptive-metadata-in-dev")]
         assert!(manifest_write.is_none());
         assert!(physical_clustering_columns.is_none());
+        assert!(staged_type_changes.is_empty());
         Ok(())
     }
 

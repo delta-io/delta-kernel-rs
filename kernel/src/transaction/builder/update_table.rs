@@ -13,8 +13,8 @@ use crate::schema::{SchemaRef, StructField};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    IcebergCompatValidationContext, Operation, TableFeature, V2_VALIDATOR, V3_VALIDATOR,
-    validate_iceberg_compat_if_needed,
+    IcebergCompatValidationContext, Operation, StagedTypeChange, TableFeature, V2_VALIDATOR,
+    V3_VALIDATOR, validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
     DELTA_PROPERTY_PREFIX, canonicalize_property_batch_for_update, is_delta_property_key,
@@ -556,9 +556,9 @@ fn try_new_update_table<MODE: ExecutionMode>(
 
     let is_alter = operation == UpdateTableOperation::AlterTable;
     let has_incremental_schema_changes = schema_changes.is_some();
-    let effective_table_config = match schema_changes {
+    let (effective_table_config, staged_type_changes) = match schema_changes {
         Some(changes) => apply_schema_changes(effective_table_config, changes)?,
-        None => effective_table_config,
+        None => (effective_table_config, Vec::new()),
     };
     // ALTER TABLE always emits Metadata. A data operation emits it only if the schema or the
     // configuration changes.
@@ -618,6 +618,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
         user_domain_removals: domain_metadata_removals,
         is_blind_append,
         physical_clustering_columns: clustering_columns,
+        staged_type_changes,
         ..Transaction::new(
             common_state,
             effective_table_config,
@@ -631,7 +632,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
 fn apply_schema_changes(
     table_config: TableConfiguration,
     changes: Vec<SchemaOperation>,
-) -> Result<TableConfiguration> {
+) -> Result<(TableConfiguration, Vec<StagedTypeChange>)> {
     validate_schema_change_supported(&table_config)?;
     evolve_table_config(&table_config, changes)
 }
@@ -978,32 +979,6 @@ mod tests {
                 .effective_table_config
                 .logical_schema()
                 .contains("new_column")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn build_rejects_type_changes() -> Result<()> {
-        // GIVEN: an ALTER TABLE builder with a staged type change.
-        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
-        let builder = snapshot
-            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
-            .with_schema_changes([SchemaOperation::ChangeType {
-                column: column_name!("value"),
-                old_type: DataType::INTEGER,
-                new_type: DataType::LONG,
-            }])?;
-
-        // WHEN: the transaction is built.
-        let result = builder.build(engine.as_ref());
-
-        // THEN: building fails as unsupported.
-        let Err(Error::Kernel(error)) = result else {
-            panic!("expected a Kernel error, got {result:?}");
-        };
-        assert!(
-            matches!(error.without_backtrace(), KernelError::Unsupported(_)),
-            "unexpected error: {error}"
         );
         Ok(())
     }

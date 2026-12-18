@@ -318,6 +318,35 @@ async fn with_schema_adds_drops_and_renames_in_one_commit(
     Ok(())
 }
 
+/// A new column can take the name of a column that the same commit renames or drops.
+#[rstest]
+#[case::renamed("id", Some("id2"), DataType::STRING)]
+#[case::dropped("extra", None, DataType::INTEGER)]
+fn with_schema_reuses_the_name_of_a_renamed_or_dropped_column(
+    #[values("name", "id")] cm_mode: &str,
+    #[case] name: &str,
+    #[case] new_name: Option<&str>,
+    #[case] new_type: DataType,
+) -> Result<()> {
+    // GIVEN: a column mapping table with columns `id` and `extra`
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let v0 = cm_table(&table_path, engine.as_ref(), cm_mode, &[])?;
+
+    // WHEN: one commit renames or drops a column and adds a new column with its old name and a
+    // different type, so the old and new columns share a logical name but not an ID
+    let target = map_fields(&v0.schema(), |field| match field.name() == name {
+        true => new_name.map(|new_name| field.with_name(new_name)),
+        false => Some(field.clone()),
+    });
+    let new_column = new_field(name, new_type, true, max_column_id(&v0) + 1);
+    let target = with_field_appended(&target, new_column);
+    let v1 = alter_to(&v0, target.clone(), engine.as_ref())?;
+
+    // THEN: the commit succeeds, since the new column's type isn't a type change of the old one
+    assert_eq!(v1.schema().as_ref(), &target);
+    Ok(())
+}
+
 #[tokio::test]
 async fn with_schema_during_write_exposes_new_schema_to_write_state() -> Result<()> {
     // GIVEN: a table and a target schema with a new column

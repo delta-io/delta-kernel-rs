@@ -1,6 +1,10 @@
-//! Reads and checks the type changes a table records in `delta.typeChanges` column metadata.
+//! Reads, checks, and appends the type changes a table records in `delta.typeChanges` column
+//! metadata.
 //! A table that records a change that isn't a type widening the protocol allows fails to load.
 //! [`is_column_type_change_allowed`] decides at analysis time whether a column's type can change.
+
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
@@ -10,19 +14,22 @@ use crate::expressions::ColumnName;
 use crate::schema::PrimitiveType::{
     Byte, Date, Decimal, Double, Float, Integer, Long, Short, TimestampNtz,
 };
+use crate::schema::compare::SchemaComparison as _;
 use crate::schema::{
-    ColumnMetadataKey, DataType, DecimalType, MetadataValue, StructField, StructType,
+    ColumnMetadataKey, DataType, DecimalType, MetadataValue, SchemaRef, StructField, StructType,
 };
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
+use crate::transaction::SchemaOperation;
 use crate::transforms::{SchemaTransform, transform_output_type};
+use crate::utils::require;
 use crate::{KernelError, KernelResult, Result};
 
 #[cfg(test)]
 mod tests;
 
-/// One recorded type change of a struct field, parsed from `delta.typeChanges`.
-#[derive(serde::Deserialize)]
+/// One recorded type change of a struct field, as stored in `delta.typeChanges`.
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TypeChange {
     #[serde(deserialize_with = "deserialize_type_name")]
@@ -30,6 +37,7 @@ pub(crate) struct TypeChange {
     #[serde(deserialize_with = "deserialize_type_name")]
     pub to_type: DataType,
     /// Path to the changed array element or map key or value inside the field, such as `element`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub field_path: Option<String>,
 }
 
@@ -85,6 +93,158 @@ pub(crate) fn is_column_type_change_allowed(
         && !iceberg_compat
         && !partition_column
         && is_allowed_type_change(old_type, new_type)
+}
+
+/// A change of an existing column's type that a transaction records and commits.
+#[derive(Debug)]
+pub(crate) struct StagedTypeChange {
+    column: ColumnName,
+    from_type: DataType,
+    to_type: DataType,
+}
+
+/// Validates the [`SchemaOperation::ChangeType`] operations of existing columns, which must be
+/// primitive and pass [`TableConfiguration::is_schema_operation_allowed`], and returns the changes
+/// to record. Must run after the operations are applied, which checks each column's `old_type`.
+pub(crate) fn stage_type_changes(
+    table_config: &TableConfiguration,
+    operations: &[SchemaOperation],
+) -> Result<Vec<StagedTypeChange>> {
+    let mut schema = DataType::from(Arc::unwrap_or_clone(table_config.logical_schema()));
+    let mut changed_columns = HashSet::new();
+    let mut staged = Vec::new();
+    for operation in operations {
+        let SchemaOperation::ChangeType {
+            column,
+            old_type,
+            new_type,
+        } = operation
+        else {
+            continue;
+        };
+        let lowered: Vec<_> = column
+            .path()
+            .iter()
+            .map(|name| name.to_lowercase())
+            .collect();
+        require!(
+            changed_columns.insert(lowered),
+            KernelError::schema(format!(
+                "Cannot change the type of column '{column}' more than once in a transaction"
+            ))
+            .into()
+        );
+        // A column the transaction adds has no older values to widen.
+        if schema.type_at_path(column.path()).is_err() {
+            continue;
+        }
+        let allowed = matches!(old_type, DataType::Primitive(_))
+            && is_column_type_change_allowed(table_config, column, old_type, new_type);
+        if !allowed {
+            let field_path = column.to_string();
+            return Err(DeltaError::unsupported_alter_table_change_col_op(
+                &field_path,
+                old_type,
+                new_type,
+                None,
+            )
+            .into());
+        }
+        if old_type != new_type {
+            staged.push(StagedTypeChange {
+                column: column.clone(),
+                from_type: old_type.clone(),
+                to_type: new_type.clone(),
+            });
+        }
+    }
+    Ok(staged)
+}
+
+/// Appends each staged change to `delta.typeChanges` of the nearest struct field enclosing its
+/// column in `schema`, so readers widen values in older files.
+pub(crate) fn record_type_changes(
+    schema: SchemaRef,
+    staged: &[StagedTypeChange],
+) -> KernelResult<SchemaRef> {
+    if staged.is_empty() {
+        return Ok(schema);
+    }
+    let mut root = DataType::from(Arc::unwrap_or_clone(schema));
+    for change in staged {
+        record_type_change(&mut root, change)?;
+    }
+    let DataType::Struct(schema) = root else {
+        return Err(KernelError::internal_error("schema root changed type"));
+    };
+    Ok(Arc::new(*schema))
+}
+
+fn record_type_change(schema: &mut DataType, change: &StagedTypeChange) -> KernelResult<()> {
+    let (column, path) = (&change.column, change.column.path());
+    // Segments after the nearest struct field are array and map positions.
+    let field_len = (1..=path.len())
+        .rev()
+        .find(|len| {
+            matches!(
+                schema.type_at_path(&path[..len - 1]),
+                Ok(DataType::Struct(_))
+            )
+        })
+        .ok_or_else(|| KernelError::internal_error(format!("column '{column}' is not a field")))?;
+    let (name, parent) = (path[field_len - 1].to_lowercase(), &path[..field_len - 1]);
+    let field = schema
+        .struct_at_path(parent)?
+        .field_map_mut()
+        .values_mut()
+        .find(|field| field.name().to_lowercase() == name)
+        .ok_or_else(|| KernelError::internal_error(format!("column '{column}' is not a field")))?;
+    let type_change = TypeChange {
+        from_type: change.from_type.clone(),
+        to_type: change.to_type.clone(),
+        field_path: (field_len < path.len()).then(|| path[field_len..].join(".")),
+    };
+    let type_change = serde_json::to_value(type_change).map_err(KernelError::from)?;
+    let key = ColumnMetadataKey::TypeChanges.as_ref();
+    let metadata = &mut Arc::make_mut(field).metadata;
+    match metadata.get_mut(key) {
+        Some(MetadataValue::Other(serde_json::Value::Array(changes))) => changes.push(type_change),
+        Some(other) => {
+            return Err(KernelError::schema(format!(
+                "Field '{}' has a non-array `{key}` annotation: {other}",
+                ColumnName::new(&path[..field_len])
+            )));
+        }
+        None => {
+            metadata.insert(key.into(), MetadataValue::Other(vec![type_change].into()));
+        }
+    }
+    Ok(())
+}
+
+/// Checks that the column types that differ between the `read` and `committed` schemas are
+/// exactly the `staged` type changes. Only [`SchemaOperation::ChangeType`] changes types, so a
+/// mismatch is a Kernel bug.
+pub(crate) fn check_staged_type_changes(
+    read: &StructType,
+    committed: &StructType,
+    staged: &[StagedTypeChange],
+) -> KernelResult<()> {
+    let mut expected = DataType::from(read.clone());
+    for change in staged {
+        *expected
+            .type_at_path(change.column.path())
+            .map_err(|e| KernelError::internal_error(format!("staged type change: {e}")))? =
+            change.to_type.clone();
+    }
+    let committed = DataType::from(committed.clone());
+    expected
+        .can_read_as_without_type_widening(&committed)
+        .map_err(|e| {
+            KernelError::internal_error(format!(
+                "the committed schema doesn't match the staged type changes: {e}"
+            ))
+        })
 }
 
 /// Fails with `DELTA_UNSUPPORTED_TYPE_CHANGE_IN_SCHEMA` if the table records a change that isn't a

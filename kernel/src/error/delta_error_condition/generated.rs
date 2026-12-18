@@ -58,6 +58,8 @@ pub enum DeltaErrorCondition {
     DeltaTruncatedTransactionLog,
     /// `DELTA_TXN_LOG_FAILED_INTEGRITY` (SQLSTATE `XXKDS`).
     DeltaTxnLogFailedIntegrity,
+    /// `DELTA_UNSUPPORTED_ALTER_TABLE_CHANGE_COL_OP` (SQLSTATE `0AKDC`).
+    DeltaUnsupportedAlterTableChangeColOp,
     /// `DELTA_UNSUPPORTED_FEATURE_STATUS` (SQLSTATE `0AKDE`).
     DeltaUnsupportedFeatureStatus,
     /// `DELTA_UNSUPPORTED_NESTED_FIELD_IN_OPERATION` (SQLSTATE `0AKDC`).
@@ -210,6 +212,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("XXKDS"),
                 parameter_names: &["version", "mismatchStringOpt"],
                 message_template: "The transaction log has failed integrity checks. Failed verification at version <version> of:\n<mismatchStringOpt>",
+            },
+            Self::DeltaUnsupportedAlterTableChangeColOp => ConditionMetadata {
+                name: "DELTA_UNSUPPORTED_ALTER_TABLE_CHANGE_COL_OP",
+                sql_state: Some("0AKDC"),
+                parameter_names: &["fieldPath", "oldField", "newField"],
+                message_template: "ALTER TABLE CHANGE COLUMN is not supported for changing column <fieldPath> from <oldField> to <newField>",
             },
             Self::DeltaUnsupportedFeatureStatus => ConditionMetadata {
                 name: "DELTA_UNSUPPORTED_FEATURE_STATUS",

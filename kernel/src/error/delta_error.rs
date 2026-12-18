@@ -316,6 +316,25 @@ impl DeltaError {
         )
     }
 
+    /// Reports a change of the type of `field_path` from `old_type` to `new_type` that the table
+    /// does not allow.
+    pub fn unsupported_alter_table_change_col_op(
+        field_path: &str,
+        old_type: &DataType,
+        new_type: &DataType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaUnsupportedAlterTableChangeColOp,
+            vec![
+                DeltaErrorParameter::new("fieldPath", field_path),
+                DeltaErrorParameter::new("oldField", old_type),
+                DeltaErrorParameter::new("newField", new_type),
+            ],
+            source,
+        )
+    }
+
     /// Reports a recorded change of `field_name` that isn't a type widening the protocol allows,
     /// so the table cannot be read.
     pub fn unsupported_type_change_in_schema(
@@ -882,6 +901,9 @@ mod tests {
     ))]
     #[case::duplicate_schema_field(|source| DeltaError::duplicate_schema_field("a", source))]
     #[case::unsupported_type(|source| DeltaError::unsupported_schema_type("unknown", source))]
+    #[case::disallowed_type_change(|source| DeltaError::unsupported_alter_table_change_col_op(
+        "a", &DataType::LONG, &DataType::INTEGER, source
+    ))]
     #[case::unreadable_type_change(|source| DeltaError::unsupported_type_change_in_schema(
         "a", &DataType::LONG, &DataType::INTEGER, source
     ))]

@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use delta_kernel::arrow::array::{Array, Int32Array, StringArray, new_null_array};
+use delta_kernel::arrow::array::{
+    Array, ArrayRef, Int32Array, Int64Array, StringArray, new_null_array,
+};
 use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
@@ -16,9 +18,9 @@ use delta_kernel::schema::{
 };
 use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::ColumnMappingMode;
-use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
+use delta_kernel::transaction::{SchemaOperation, UpdateTableOperation};
 use delta_kernel::{Error, KernelError};
 use rstest::rstest;
 use serde_json::json;
@@ -2224,5 +2226,68 @@ async fn alter_table_rejects_removing_delta_property() -> delta_kernel::Result<(
         .build(engine.as_ref());
 
     assert_result_error_with_message(result, "Unsetting 'delta.' table properties");
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn type_widening_reads_values_written_before_and_after_the_change(
+    #[values("none", "name", "id")] cm_mode: &str,
+) -> delta_kernel::Result<()> {
+    // GIVEN: a type widening table whose integer `id` column has values in one data file
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let properties = [
+        ("delta.columnMapping.mode", cm_mode),
+        ("delta.enableTypeWidening", "true"),
+    ];
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &properties)?;
+    let batch = |snapshot: &Snapshot, ids: ArrayRef, name: &str| {
+        let schema = snapshot.schema().as_ref().try_into_arrow()?;
+        let names = Arc::new(StringArray::from(vec![name; ids.len()]));
+        RecordBatch::try_new(Arc::new(schema), vec![ids, names]).map_err(KernelError::from)
+    };
+    let old_batch = batch(&snapshot, Arc::new(Int32Array::from(vec![1, 2])), "old")?;
+    let before =
+        write_batch_to_table(&snapshot, engine.as_ref(), old_batch, HashMap::new()).await?;
+
+    // WHEN: an ALTER TABLE widens `id` to long, then a write adds a value only a long can hold
+    let widened = before
+        .clone()
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_schema_changes([SchemaOperation::ChangeType {
+            column: column_name!("id"),
+            old_type: DataType::INTEGER,
+            new_type: DataType::LONG,
+        }])?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+    let new_batch = batch(&widened, Arc::new(Int64Array::from(vec![i64::MAX])), "new")?;
+    write_batch_to_table(&widened, engine.as_ref(), new_batch, HashMap::new()).await?;
+
+    // THEN: a fresh snapshot has `id` as long, with the change recorded and its column mapping
+    // metadata kept
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let schema = snapshot.schema();
+    let id = schema.field("id").unwrap();
+    assert_eq!(id.data_type(), &DataType::LONG);
+    let mut expected_metadata = before.schema().field("id").unwrap().metadata().clone();
+    expected_metadata.insert(
+        ColumnMetadataKey::TypeChanges.as_ref().into(),
+        MetadataValue::Other(json!([{"fromType": "integer", "toType": "long"}])),
+    );
+    assert_eq!(id.metadata(), &expected_metadata);
+    // AND: values written before and after the change both read as long
+    let scan = snapshot.scan_builder().build()?;
+    let mut rows = Vec::new();
+    for batch in test_utils::read_scan(&scan, engine.clone())? {
+        let ids = test_utils::get_column!(batch, "id", Int64Array);
+        let names = test_utils::get_column!(batch, "name", StringArray);
+        rows.extend((0..batch.num_rows()).map(|row| (ids.value(row), names.value(row).to_owned())));
+    }
+    rows.sort();
+    let expected = [(1, "old"), (2, "old"), (i64::MAX, "new")];
+    assert_eq!(rows, expected.map(|(id, name)| (id, name.to_owned())));
     Ok(())
 }

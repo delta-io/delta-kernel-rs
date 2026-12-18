@@ -2794,6 +2794,18 @@ impl DataType {
     /// Returns an error if a field does not exist, a path segment does not match the current data
     /// type, or the path target is not a struct.
     pub fn struct_at_path<'a>(&'a mut self, path: &[String]) -> KernelResult<&'a mut StructType> {
+        let DataType::Struct(target) = self.type_at_path(path)? else {
+            return Err(KernelError::schema("path target is not a struct"));
+        };
+        Ok(target)
+    }
+
+    /// Resolves a path to a mutable nested type, as [`Self::struct_at_path`] does, but the target
+    /// may be any type.
+    pub(crate) fn type_at_path<'a>(
+        &'a mut self,
+        path: &[String],
+    ) -> KernelResult<&'a mut DataType> {
         let mut data_type = self;
         for segment in path {
             data_type = match (segment.as_str(), data_type) {
@@ -2820,10 +2832,7 @@ impl DataType {
                 }
             };
         }
-        let DataType::Struct(target) = data_type else {
-            return Err(KernelError::schema("path target is not a struct"));
-        };
-        Ok(target)
+        Ok(data_type)
     }
 
     /// Compact type name for diagnostics that must not expand nested schemas.

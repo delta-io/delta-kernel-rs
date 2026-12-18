@@ -13,12 +13,14 @@ use crate::schema::validation::validate_schema;
 use crate::schema::{ColumnMetadataKey, DataType, SchemaRef, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, TableFeature, find_max_column_id_in_schema,
-    schema_has_column_mapping_metadata, strip_stray_column_mapping_metadata,
-    try_assign_flat_column_mapping_info, validate_column_mapping_id,
+    ColumnMappingMode, StagedTypeChange, TableFeature, find_max_column_id_in_schema,
+    record_type_changes, schema_has_column_mapping_metadata, stage_type_changes,
+    strip_stray_column_mapping_metadata, try_assign_flat_column_mapping_info,
+    validate_column_mapping_id,
 };
 use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
 use crate::transforms::{SchemaTransform, transform_output_type};
+use crate::utils::require;
 use crate::{KernelResult, Result};
 
 mod target_schema;
@@ -43,8 +45,11 @@ pub(crate) enum SchemaOperation {
     /// Change a column's nullability from NOT NULL to nullable.
     SetNullable { column: ColumnName },
     /// Change the type of a primitive column, nested field, array element, or map key or value.
-    /// [`TableConfiguration::is_schema_operation_allowed`] checks it; building a transaction with
-    /// it fails.
+    ///
+    /// The column's type must be `old_type`, so a change prepared against a stale schema fails. A
+    /// change of an existing column must be one [`TableConfiguration::is_schema_operation_allowed`]
+    /// allows, and is recorded in `delta.typeChanges` so readers widen values in older files. A
+    /// column added by the same transaction has no older files, so its type just changes.
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     ChangeType {
         /// The column whose type changes.
@@ -235,10 +240,22 @@ pub(crate) fn apply_schema_operations(
                     KernelError::generic(format!("Cannot set nullable on column '{column}': {e}"))
                 })?;
             }
-            SchemaOperation::ChangeType { column, .. } => {
-                return Err(KernelError::unsupported(format!(
-                    "Changing the type of column '{column}' is not supported"
-                )));
+            SchemaOperation::ChangeType {
+                column,
+                old_type,
+                new_type,
+            } => {
+                let current = root.type_at_path(column.path()).map_err(|e| {
+                    KernelError::schema(format!("Cannot change the type of column '{column}': {e}"))
+                })?;
+                require!(
+                    *current == old_type,
+                    KernelError::schema(format!(
+                        "Cannot change the type of column '{column}' from {old_type}: its type \
+                         is {current}"
+                    ))
+                );
+                *current = new_type;
             }
         }
 
@@ -269,7 +286,8 @@ pub(crate) fn apply_schema_operations(
     })
 }
 
-/// Applies schema changes and validates the resulting table configuration.
+/// Applies schema changes and validates the resulting table configuration. Also returns the
+/// changes of existing columns' types, which the commit checks against the committed schema.
 ///
 /// # Errors
 ///
@@ -278,7 +296,7 @@ pub(crate) fn apply_schema_operations(
 pub(crate) fn evolve_table_config(
     table_config: &TableConfiguration,
     operations: Vec<SchemaOperation>,
-) -> Result<TableConfiguration> {
+) -> Result<(TableConfiguration, Vec<StagedTypeChange>)> {
     let schema = Arc::unwrap_or_clone(table_config.logical_schema());
     let column_mapping_mode = table_config.column_mapping_mode();
     let current_max_column_id = table_config.table_properties().column_mapping_max_column_id;
@@ -293,11 +311,13 @@ pub(crate) fn evolve_table_config(
         new_max_column_id,
     } = apply_schema_operations(
         schema,
-        operations,
+        operations.clone(),
         column_mapping_mode,
         current_max_column_id,
         table_config.is_feature_enabled(&TableFeature::ChangeDataFeed),
     )?;
+    let staged_type_changes = stage_type_changes(table_config, &operations)?;
+    let evolved_schema = record_type_changes(evolved_schema, &staged_type_changes)?;
 
     // Only in `None` mode: if this evolution introduced column-mapping annotations into a table
     // that was clean before it, strip them; residual annotations already present on the table are
@@ -309,11 +329,12 @@ pub(crate) fn evolve_table_config(
         evolved_schema
     };
 
-    build_evolved_table_config(
+    let evolved_table_config = build_evolved_table_config(
         table_config,
         evolved_schema,
         new_max_column_id.map(|id| (COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string())),
-    )
+    )?;
+    Ok((evolved_table_config, staged_type_changes))
 }
 
 /// Returns a new configuration with `evolved_schema` and the `configuration` entries in its
