@@ -16,13 +16,17 @@ use crate::committer::{
     CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata,
 };
 use crate::engine::sync::SyncEngine;
+#[cfg(feature = "declarative-plans")]
+use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::engine_data::FilteredEngineData;
 use crate::object_store::path::Path;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::RelationRef;
+use crate::plans::{PlanExecutorExt as _, RelationRef};
 use crate::schema::schema_ref;
 use crate::snapshot::SnapshotBuilder;
 use crate::snapshot::catalog_managed_tests::{create_log_path, setup_catalog_managed_test};
+#[cfg(feature = "declarative-plans")]
+use crate::transaction::WinnerFacts;
 use crate::transaction::create_table::create_table;
 use crate::transaction::test_utils::{TransactionTestHelper, test_all_txn_modes};
 use crate::transaction::{CreateTable, Transaction, UpdateTableOperation};
@@ -354,6 +358,31 @@ fn resent_write_that_landed_is_the_first_winner() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "declarative-plans")]
+#[test]
+fn winner_facts_plan_describes_the_winner_of_a_real_conflict() -> Result<()> {
+    // GIVEN: A transaction on version 0, and a WRITE winner at version 1 written before its commit.
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let txn = write_txn(engine, &latest_snapshot(engine, &url)?)?;
+    assert_eq!(commit_winner(engine, &url)?, 1);
+
+    // WHEN: The transaction conflicts and executes the facts plan of the winners.
+    let conflicted = txn
+        .commit(engine, &FileSystemCommitter::new())?
+        .unwrap_conflicted();
+    let plan = conflicted.winner_facts()?.build()?;
+    let facts = SyncPlanExecutor::default().execute_plan_into::<Vec<WinnerFacts>>(plan)?;
+
+    // THEN: One fact describes the winner, with no protocol or metadata action.
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].version, 1);
+    assert_eq!(facts[0].operation.as_deref(), Some("WRITE"));
+    assert!(facts[0].protocol.is_none());
+    assert!(facts[0].metadata.is_none());
+    Ok(())
+}
+
 /// Any error from the winner listing is wrapped in `ConflictWinnersUnavailable` with its version
 /// and source, and the conflicting commit fails. An IO error is not retryable here: the
 /// transaction did not commit and gives no view.
@@ -679,6 +708,26 @@ fn create_table_conflict_lists_the_version_zero_winner() -> Result<()> {
     // THEN: The view lists the version 0 winner.
     let winners = conflicted.winners();
     assert_eq!((winners.start_version(), winners.end_version()), (0, 0));
+    Ok(())
+}
+
+#[cfg(feature = "declarative-plans")]
+#[test]
+fn winner_facts_of_a_create_table_conflict_describe_the_version_zero_winner() -> Result<()> {
+    // GIVEN: A create-table transaction for an empty path, and a winner that writes version 0
+    // before the transaction commits.
+    let (_tempdir, engine, txn, committer) = create_table_conflict()?;
+
+    // WHEN: The create-table commit conflicts, and the facts plan of the winners runs.
+    let conflicted = txn.commit(&engine, &committer)?.unwrap_conflicted();
+    let plan = conflicted.winner_facts()?.build()?;
+    let facts = SyncPlanExecutor::default().execute_plan_into::<Vec<WinnerFacts>>(plan)?;
+
+    // THEN: One fact describes the version 0 winner, with its protocol and metadata.
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].version, 0);
+    assert!(facts[0].protocol.is_some());
+    assert!(facts[0].metadata.is_some());
     Ok(())
 }
 

@@ -20,6 +20,14 @@ pub(super) fn write_commit(log: &Path, version: Version, actions: &[Value]) -> R
     Ok(())
 }
 
+/// Writes one commit file at `version` with `body` as its text. Use it for input that is not
+/// valid JSON lines.
+#[cfg(feature = "declarative-plans")]
+pub(super) fn write_commit_text(log: &Path, version: Version, body: &str) -> Result<()> {
+    std::fs::write(log.join(format!("{version:020}.json")), body).map_err(KernelError::from)?;
+    Ok(())
+}
+
 /// The snapshot of the latest version of the table at `url`.
 pub(super) fn latest_snapshot(engine: &dyn Engine, url: &Url) -> Result<SnapshotRef> {
     Snapshot::builder_for(url.clone()).build(engine)
@@ -62,3 +70,49 @@ pub(super) fn write_staged_winner(url: &Url, version: Version) -> KernelResult<L
         size: 2,
     })
 }
+
+#[cfg(feature = "declarative-plans")]
+mod plan_fixtures {
+    use std::path::PathBuf;
+
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use url::Url;
+
+    use super::write_commit;
+    use crate::engine::sync::SyncEngine;
+    use crate::{KernelError, Result};
+
+    /// A table at version 0 with the given actions, and winners written after it.
+    pub(in crate::transaction::conflict) struct TestTable {
+        pub(in crate::transaction::conflict) engine: SyncEngine,
+        pub(in crate::transaction::conflict) url: Url,
+        pub(in crate::transaction::conflict) log: PathBuf,
+        _dir: TempDir,
+    }
+
+    impl TestTable {
+        pub(in crate::transaction::conflict) fn new(base: &[Value]) -> Result<Self> {
+            let dir = tempfile::tempdir().map_err(KernelError::from)?;
+            let table_path = std::fs::canonicalize(dir.path()).map_err(KernelError::from)?;
+            let url = Url::from_directory_path(table_path).unwrap();
+            let log = dir.path().join("_delta_log");
+            std::fs::create_dir(&log).map_err(KernelError::from)?;
+            write_commit(&log, 0, base)?;
+            Ok(Self {
+                engine: SyncEngine::new(),
+                url,
+                log,
+                _dir: dir,
+            })
+        }
+    }
+
+    /// An `add` action for `path`.
+    pub(in crate::transaction::conflict) fn add(path: &str) -> Value {
+        json!({"add": {"path": path, "partitionValues": {}, "dataChange": true}})
+    }
+}
+
+#[cfg(feature = "declarative-plans")]
+pub(super) use plan_fixtures::{TestTable, add};
