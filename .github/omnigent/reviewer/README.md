@@ -25,12 +25,12 @@ Post `/merge` by itself on an open, ready PR. The commenter must have write acce
 `AI_REVIEW_ALLOWLIST`. Every request requires two distinct human approvals from current
 write-access collaborators, excluding the PR author. GitHub's review dismissal policy determines
 whether an older approval remains active. After authorization and human approvals pass, required
-CI checks and an advisory AI verdict run independently. The queue requires CI but does not wait
+CI results are checked once while an advisory AI verdict runs independently. The queue requires CI but does not wait
 for the verdict. The result comment is updated when the verdict finishes. Resolve
 any mandatory gate failure and post `/merge` again. The command has no options. Maintainers can
 still use GitHub's merge controls under the repository's rules.
 
-The allowlist now grants the ability to request a merge after the human and CI checks pass; its
+The allowlist grants the ability to request a merge after the human and CI checks pass; its
 members must be trusted for that purpose. Enqueueing checks a point-in-time snapshot. GitHub's
 branch rules and merge queue enforce their configured checks after enqueueing; the command cannot
 atomically freeze PR discussion or approvals until the PR lands.
@@ -162,7 +162,7 @@ App (for example, `kaptain-kernel`) with webhooks disabled and **Pull requests:
 Read and write**, installed on this repository. Set the Actions variable `FINAL_REVIEW_APP_ID` to
 the App's **client ID**. Create the GitHub Environment `final-review`, restrict its deployment
 branches to the default branch, and store the App's PEM private key there as
-`FINAL_REVIEW_APP_KEY`. The verdict approval and merge enqueue jobs use that Environment. The
+`FINAL_REVIEW_APP_KEY`. Protected verdict and merge jobs use that Environment. The
 workflow reuses the AI gateway configuration and `AI_REVIEW_ALLOWLIST`. Enable stale approval
 dismissal in branch protection if a new push should invalidate approvals (this repository does not
 enforce this as it breaks the "approval with nits" workflow); code-owner review is still required.

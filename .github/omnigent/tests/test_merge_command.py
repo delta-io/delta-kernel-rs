@@ -13,6 +13,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import merge_command as merge
 import verdict_state as state
+import test_verdict
 
 HEAD, BASE, MERGE = "a" * 40, "b" * 40, "c" * 40
 REPO = "delta-io/delta-kernel-rs"
@@ -64,17 +65,18 @@ class MergeCommandTest(unittest.TestCase):
     def test_required_checks_need_complete_configured_passing_results(self):
         config = '[{"workflow":"build","name":"format"}]'
         check = {"workflow": "build", "name": "format", "bucket": "pass"}
-        for checks, status, ok in (([check], 0, True), ([], 0, False),
-                                   ([dict(check, bucket="fail")], 0, False),
-                                   ([dict(check, bucket="pending")], 8, False),
-                                   ([check, check], 0, False), ([check], 1, False)):
+        for checks, status, expected in (([check], 0, None), ([], 0, "Unavailable"),
+                                   ([dict(check, bucket="fail")], 0, "Failed"),
+                                   ([dict(check, bucket="pending")], 8, "Pending"),
+                                   ([check, check], 0, "Unavailable"), ([check], 1, "Unavailable")):
             with self.subTest(checks=checks, status=status), patch.object(
                     merge.subprocess, "run", return_value=CompletedProcess([], status, json.dumps(checks), "")):
-                if ok:
+                if expected is None:
                     merge.required_checks(REPO, 7, config)
                 else:
-                    with self.assertRaises(ValueError):
+                    with self.assertRaises(merge.CIError) as error:
                         merge.required_checks(REPO, 7, config)
+                    self.assertEqual(error.exception.status, expected)
         for bad in ("", "[]", '[{"workflow":"build"}]', config[:-1] + ',' + config[1:]):
             with self.subTest(config=bad), self.assertRaises(ValueError):
                 merge.required_checks(REPO, 7, bad)
@@ -90,19 +92,55 @@ class MergeCommandTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "test merge"):
             merge.pr_revision(self.github, REPO, 7)
 
+        # Given PR states that cannot be safely matched to a test merge.
+        for change in ({"state": "closed"}, {"draft": True}, {"draft": None},
+                       {"mergeable": None}, {"merge_commit_sha": None}):
+            with self.subTest(change=change):
+                self.github.read.reset_mock(side_effect=True)
+                self.github.read.return_value = {**pr, **change}
+                with self.assertRaises(ValueError):
+                    merge.pr_revision(self.github, REPO, 7)
+                self.assertEqual(self.github.read.call_count, 1)
+
+    def test_prepare_and_enqueue_reject_revision_changes_and_report_ci_errors(self):
+        environment = {"REPO": REPO, "PR_NUMBER": "7", "ACTOR": "alice", "COMMENT_BODY": "/merge",
+                       "HUMAN_HEAD": HEAD, "HUMAN_BASE": BASE, "EXPECTED_HEAD": HEAD,
+                       "EXPECTED_BASE": BASE}
+        for mode in ("prepare", "enqueue"):
+            for revision in ((HEAD, BASE), ("f" * 40, BASE), (HEAD, "f" * 40)):
+                with self.subTest(mode=mode, revision=revision), tempfile.TemporaryDirectory() as directory, \
+                     patch.dict(os.environ, {**environment, "GITHUB_OUTPUT": str(Path(directory) / "out")}), \
+                     patch.object(sys, "argv", ["", mode]), \
+                     patch.object(merge, "prerequisites", return_value=revision), \
+                     patch.object(merge, "queue_state", return_value={"id": "PR", "mergeQueueEntry": None}) as queue, \
+                     patch.object(merge, "enqueue"):
+                    if revision == (HEAD, BASE):
+                        merge.main()
+                    else:
+                        with self.assertRaisesRegex(ValueError, "revision changed"):
+                            merge.main()
+                        self.assertIn("ci=Unavailable", (Path(directory) / "out").read_text())
+                        queue.assert_not_called()
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, {**environment, "GITHUB_OUTPUT": str(Path(directory) / "out")}), \
+             patch.object(sys, "argv", ["", "prepare"]), \
+             patch.object(merge, "prerequisites", side_effect=merge.CIError("failed", "Failed")):
+            with self.assertRaises(merge.CIError):
+                merge.main()
+            result = (Path(directory) / "out").read_text()
+            self.assertIn("authorization=Passed", result)
+            self.assertIn("ci=Failed", result)
+
     def test_review_reuse_requires_trusted_complete_review_for_current_head_and_base(self):
-        item = {"body": "trusted"}
-        with patch.object(state, "read_comments", return_value=[item]), \
-             patch.object(state, "trusted_logins", return_value={"bot"}), \
-             patch.object(state, "newest_review", return_value=item), \
-             patch.object(state, "_complete_for", return_value=True), \
-             patch.object(state, "_review_parts", return_value=("", {}, [(BASE, HEAD)])):
-            self.assertFalse(state.review_needed(self.github, REPO, 7, HEAD, BASE))
-            self.assertTrue(state.review_needed(self.github, REPO, 7, HEAD, "f" * 40))
-        with patch.object(state, "read_comments", return_value=[]), \
-             patch.object(state, "trusted_logins", return_value={"bot"}), \
-             patch.object(state, "newest_review", return_value=None):
-            self.assertTrue(state.review_needed(self.github, REPO, 7, HEAD, BASE))
+        for item, expected in ((test_verdict.FinalReviewTest.ai_review(head=HEAD, base=BASE), False),
+                               (test_verdict.FinalReviewTest.ai_review(head="f" * 40, base=BASE), True),
+                               (test_verdict.FinalReviewTest.ai_review(head=HEAD, base="f" * 40), True),
+                               (test_verdict.FinalReviewTest.ai_review(head=HEAD, base=BASE, tail="Publication incomplete:"), True),
+                               (None, True)):
+            with self.subTest(item=item), \
+                 patch.object(state, "read_comments", return_value=[item] if item else []), \
+                 patch.object(state, "trusted_logins", return_value={"github-actions"}):
+                self.assertEqual(state.review_needed(self.github, REPO, 7, HEAD, BASE), expected)
 
     def test_enqueue_rechecks_revision_and_is_idempotent(self):
         environment = {"REPO": REPO, "PR_NUMBER": "7", "ACTOR": "alice", "COMMENT_BODY": "/merge",
@@ -193,6 +231,10 @@ class MergeCommandTest(unittest.TestCase):
                     output = (Path(directory) / "out").read_text()
                     self.assertIn("authorization=Passed", output)
                     self.assertIn("human=Passed", output)
+                elif name in {"unauthorized", "dismissed"}:
+                    output = (Path(directory) / "out").read_text()
+                    self.assertIn("authorization=" + ("Failed" if name == "unauthorized" else "Passed"), output)
+                    self.assertIn("human=" + ("Not checked" if name == "unauthorized" else "Failed"), output)
 
     def test_graphql_enqueue_binds_expected_head_and_rejects_errors(self):
         self.github.write.return_value = {"data": {"enqueuePullRequest": {
@@ -242,6 +284,9 @@ class MergeCommandTest(unittest.TestCase):
         self.assertFalse(enqueue["steps"][0]["with"]["persist-credentials"])
         self.assertIn("expectedHeadOid", merge.ENQUEUE)
         self.assertFalse(workflow["concurrency"]["cancel-in-progress"])
+        self.assertIn("github.run_id", workflow["concurrency"]["group"])
+        self.assertIn("github.event.issue.number", enqueue["concurrency"]["group"])
+        self.assertFalse(enqueue["concurrency"]["cancel-in-progress"])
 
 
 if __name__ == "__main__":

@@ -9,13 +9,9 @@ on:
 
 permissions:
   contents: read
-  actions: read
-  checks: write
-  issues: write
-  pull-requests: write
 
 concurrency:
-  group: merge-command-${{ github.event.issue.number }}
+  group: merge-command-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -95,6 +91,12 @@ jobs:
     if: >-
       needs.human.result == 'success' &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+      issues: write
+      pull-requests: write
     uses: ./.github/workflows/ai-verdict.yml
     with:
       merge_pr: ${{ format('{0}', github.event.issue.number) }}
@@ -108,6 +110,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: final-review
+    concurrency:
+      group: merge-enqueue-pr-${{ github.event.issue.number }}
+      cancel-in-progress: false
     permissions:
       contents: read
     outputs:
@@ -232,6 +237,5 @@ jobs:
           OMNIGENT_BOT_APP_ID: ${{ vars.OMNIGENT_BOT_APP_ID }}
           OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
           AI_RESULT: ${{ needs.verdict.result }}
-          AI_STATUS: ${{ needs.verdict.outputs.status }}
           AI_URL: ${{ needs.verdict.outputs.url }}
         run: python3 .github/omnigent/merge_report.py update

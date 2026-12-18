@@ -66,7 +66,7 @@ concurrency:
       github.event_name == 'issue_comment' && github.run_id ||
       github.event.pull_request.number ||
       github.event.issue.number ||
-      inputs.pr
+      inputs.verdict_pr || inputs.pr
     }}
   cancel-in-progress: true
 

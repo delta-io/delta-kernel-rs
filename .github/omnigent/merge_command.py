@@ -164,7 +164,7 @@ def pr_revision(github, repo, number):
 
 
 def required_human_approvals():
-    """Return the classifier's required number of human approvals."""
+    """Return the fixed number of human approvals required for a merge."""
     return 2
 
 

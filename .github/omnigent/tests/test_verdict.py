@@ -906,9 +906,9 @@ class FinalReviewTest(unittest.TestCase):
         self.assertEqual(set(workflow[True]), {"issue_comment", "workflow_dispatch", "workflow_call"})
         pr = workflow[True]["workflow_dispatch"]["inputs"]["pr"]
         self.assertEqual((pr["required"], pr["type"]), (True, "string"))
-        self.assertEqual(workflow["permissions"], {
-            "contents": "read", "actions": "read", "checks": "write",
-            "issues": "write", "pull-requests": "write"})
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertEqual(workflow["jobs"]["review"]["permissions"], {
+            "contents": "read", "checks": "write", "issues": "write", "pull-requests": "write"})
         self.assertEqual(workflow["concurrency"]["group"], "ai-verdict-${{ github.run_id }}")
         self.assertEqual(list(workflow["jobs"]), ["authorize", "setup", "inspect", "start",
                                                    "review", "verify", "report", "approve", "finish"])

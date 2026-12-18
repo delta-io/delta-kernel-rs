@@ -44,7 +44,10 @@ class VerdictStateTest(unittest.TestCase):
         for outcome in ("pending", "unavailable", "stale"):
             with self.subTest(outcome=outcome):
                 self.github.pages.return_value = [[record(1, outcome)]]
-                self.assertFalse(state.latest(self.github, REPO, 7, "kaptain", HEAD, BASE, DIGEST)["fresh"])
+                result = state.latest(self.github, REPO, 7, "kaptain", HEAD, BASE, DIGEST)
+                self.assertFalse(result["fresh"])
+                self.assertEqual(result["status"], outcome)
+                self.assertEqual(state.latest(self.github, REPO, 7, "kaptain", HEAD, "d" * 40, DIGEST)["status"], "stale")
 
     def test_newer_request_wins_even_if_older_attempt_finishes_later(self):
         older = record(1, "passed")
@@ -116,6 +119,32 @@ class VerdictStateTest(unittest.TestCase):
                 self.assertEqual(write.call_args.args[3]["status"], expected)
                 self.assertIn(f"status={expected}", (Path(directory) / "out").read_text())
 
+    def test_finish_rejects_foreign_status_records_and_classifies_missing_outcomes(self):
+        env = {"REPO": REPO, "PR_NUMBER": "7", "FINAL_REVIEW_APP_LOGIN": "kaptain",
+               "STATE_COMMENT_ID": "1", "GITHUB_RUN_ID": "1", "VERDICT_HEAD": HEAD,
+               "VERDICT_BASE": BASE, "VERDICT_INPUT": DIGEST, "RUN_URL": "https://github.com/o/r/actions/runs/1"}
+        for item in (record(1, user_type="User"), record(1, author="impostor[bot]"), record(2)):
+            with self.subTest(item=item), patch.dict(os.environ, env), \
+                 patch.object(sys, "argv", ["", "finish"]), patch.object(state, "GitHub", return_value=self.github), \
+                 patch.object(state, "context", return_value=(REPO, "7", HEAD, BASE)), \
+                 patch.object(state, "write_record") as write:
+                self.github.read.return_value = item
+                with self.assertRaises(ValueError):
+                    state.main()
+                write.assert_not_called()
+        for changes, expected in (({"VERDICT_INPUT": ""}, "unavailable"),
+                                  ({"VERDICT_HEAD": "f" * 40}, "stale"), ({}, "unavailable")):
+            with self.subTest(changes=changes), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {**env, **changes, "GITHUB_OUTPUT": str(Path(directory) / "out")}, clear=True), \
+                 patch.object(sys, "argv", ["", "finish"]), patch.object(state, "GitHub", return_value=self.github), \
+                 patch.object(state, "context", return_value=(REPO, "7", HEAD, BASE)), \
+                 patch.object(state, "capture", return_value=DIGEST), \
+                 patch.object(state, "review_needed", return_value=False), \
+                 patch.object(state, "write_record", return_value={"html_url": record(1)["html_url"]}) as write:
+                self.github.read.return_value = record(1, "pending")
+                state.main()
+                self.assertEqual(write.call_args.args[3]["status"], expected)
+
     def test_inspection_forces_explicit_verdict_and_refreshes_missing_or_stale(self):
         for force, fresh, missing, expected, needs_review in (
                 ("true", True, False, "true", "false"),
@@ -182,7 +211,15 @@ class VerdictStateTest(unittest.TestCase):
         workflow = yaml.safe_load((root / "ai-verdict.yml").read_text())
         self.assertEqual(workflow["jobs"]["review"]["uses"], "./.github/workflows/ai-review.yml")
         self.assertIn("needs.inspect.outputs.review_needed", workflow["jobs"]["review"]["if"])
-        self.assertIn("always()", workflow["jobs"]["review"]["if"])
+        self.assertIn("!cancelled()", workflow["jobs"]["review"]["if"])
+        self.assertIn("!cancelled()", workflow["jobs"]["approve"]["if"])
+        self.assertIn("needs.verify.result == 'success'", workflow["jobs"]["approve"]["if"])
+        for fragment in ("needs.review.outputs.published", "needs.review.outputs.head_sha",
+                         "needs.review.outputs.base_sha"):
+            self.assertIn(fragment, workflow["jobs"]["verify"]["if"])
+        self.assertIn("needs.start.outputs.comment_id != ''", workflow["jobs"]["finish"]["if"])
+        review_workflow = yaml.safe_load((root / "ai-review.yml").read_text())
+        self.assertIn("inputs.verdict_pr", review_workflow["concurrency"]["group"])
         self.assertNotIn("needs.start.result", workflow["jobs"]["review"]["if"])
         self.assertNotIn("needs.start.result", workflow["jobs"]["verify"]["if"])
         self.assertEqual(workflow["jobs"]["inspect"]["steps"][-1]["env"]["FORCE_VERDICT"],
@@ -210,6 +247,29 @@ class VerdictStateTest(unittest.TestCase):
 
 
 class MergeReportTest(unittest.TestCase):
+    def test_create_reports_queue_outcomes(self):
+        for result, outcome, title in (("success", "queued", "Added to the merge queue"),
+                                       ("success", "already_queued", "Already in the merge queue"),
+                                       ("failure", "queued", "Merge request stopped"),
+                                       ("success", "", "Merge request stopped")):
+            with self.subTest(result=result, outcome=outcome), tempfile.TemporaryDirectory() as directory:
+                github = Mock()
+                github.write.return_value = {"id": 4, "user": {"login": "kaptain[bot]"}}
+                env = {"REPO": REPO, "PR_NUMBER": "7", "APP_SLUG": "kaptain", "RUN_URL": "url",
+                       "HUMAN_RESULT": "success", "PREPARE_RESULT": "success", "ENQUEUE_RESULT": result,
+                       "ENQUEUE_AUTH": "Passed", "ENQUEUE_HUMAN": "Passed", "ENQUEUE_CI": "Passed",
+                       "QUEUE_OUTCOME": outcome, "GITHUB_OUTPUT": str(Path(directory) / "out")}
+                with patch.dict(os.environ, env), patch.object(sys, "argv", ["", "create"]), \
+                     patch.object(merge_report, "GitHub", return_value=github):
+                    merge_report.main()
+                self.assertIn(title, github.write.call_args.args[2]["body"])
+
+    def test_current_verdict_errors_and_link_validation(self):
+        github = Mock()
+        with patch.object(merge_report, "context", side_effect=ValueError("unavailable")):
+            self.assertEqual(merge_report.current_verdict(github, REPO, 7, "kaptain")["status"], "unavailable")
+        self.assertEqual(merge_report.verdict_row("Passed", "https://example.org/pull/7#x", REPO), "Passed")
+
     def test_format_is_minimal_and_queue_headline_is_truthful(self):
         body = merge_report.format_result("queued", "Passed", "Passed", "Passed", "Pending", REPO, 7,
                                           "https://github.com/o/r/actions/runs/1")
@@ -278,6 +338,20 @@ class MergeReportTest(unittest.TestCase):
         with patch.dict(os.environ, environment), patch.object(sys, "argv", ["", "update"]), \
              patch.object(merge_report, "GitHub", return_value=github), \
              self.assertRaisesRegex(ValueError, "not trusted"):
+            merge_report.main()
+
+        github.read.return_value = {"body": body, "user": {"login": "kaptain[bot]", "type": "Bot"}}
+        with patch.dict(os.environ, {**environment, "AI_RESULT": "skipped"}), \
+             patch.object(sys, "argv", ["", "update"]), patch.object(merge_report, "GitHub", return_value=github), \
+             patch.object(merge_report, "current_verdict") as current:
+            merge_report.main()
+            current.assert_not_called()
+            self.assertIn("| AI verdict | Not checked", github.write.call_args.args[2]["body"])
+        github.read.return_value["body"] += "\n| AI verdict | Pending |"
+        with patch.dict(os.environ, environment), patch.object(sys, "argv", ["", "update"]), \
+             patch.object(merge_report, "GitHub", return_value=github), \
+             patch.object(merge_report, "current_verdict", return_value={"status": "unavailable", "url": ""}), \
+             self.assertRaisesRegex(ValueError, "unique AI verdict"):
             merge_report.main()
 
 

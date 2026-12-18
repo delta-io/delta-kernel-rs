@@ -9,7 +9,7 @@ import sys
 
 from finding_publication import GitHub
 from review_scope import declared_parent_number
-from verdict import (_complete_for, _review_parts, fingerprint, newest_review, read_comments,
+from verdict import (fingerprint, newest_review, read_comments, review_covers,
                      trusted_logins, unresolved_threads)
 
 MARKER = "<!-- ai-verdict-state -->"
@@ -45,7 +45,7 @@ def capture(github, repo, number, head, base):
 def review_needed(github, repo, number, head, base):
     comments = read_comments(github, repo, number, trusted_logins())
     review = newest_review(comments, trusted_logins())
-    return not (review and _complete_for(review, head) and _review_parts(review)[2][0][0] == base)
+    return not review_covers(review, head, base)
 
 
 def latest(github, repo, number, login, head, base, current):
@@ -93,7 +93,10 @@ def latest(github, repo, number, login, head, base, current):
     fresh = (record.get("status") in {"passed", "failed"} and
              record.get("head") == head and record.get("base") == base and
              record.get("fingerprint") == current)
-    return {"status": record["status"] if fresh else "stale", "fresh": fresh, "url": url}
+    same_revision = record.get("head") == head and record.get("base") == base
+    displayable = fresh or (same_revision and record["status"] in {"pending", "unavailable"})
+    status = record["status"] if displayable else "stale"
+    return {"status": status, "fresh": fresh, "url": url}
 
 
 def write_record(github, repo, number, data, comment_id=None):

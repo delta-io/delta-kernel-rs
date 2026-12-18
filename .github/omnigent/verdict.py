@@ -261,6 +261,11 @@ def _complete_for(review, head):
             and "Finding counts unavailable." not in body)
 
 
+def review_covers(review, head, base):
+    """Return whether a completed review covers the specified revision."""
+    return bool(review and _complete_for(review, head) and _review_parts(review)[2][0][0] == base)
+
+
 def latest_ai_review_check(comments, head, base, trusted):
     """Check the newest trusted main AI review comment covers this head with no open findings.
 
@@ -297,7 +302,7 @@ def latest_ai_review_check(comments, head, base, trusted):
 
 def _metadata_only_check(comments, head, base, trusted, short):
     priors = [c for c in trusted_reviews(comments, trusted)
-              if _complete_for(c, head) and _review_parts(c)[2][0][0] == base
+              if review_covers(c, head, base)
               and not _review_parts(c)[1].get("metadata_only")]
     if not priors:
         return (f"Only a metadata-only AI review exists for `{short}`. "
