@@ -128,6 +128,35 @@ pub(crate) static CHECKPOINT_READ_SCHEMA_NO_JSON_STATS: LazyLock<SchemaRef> = La
         },
     }
 });
+
+/// Metadata replay base selected by declarative metadata scan planning.
+///
+/// This is a zero-I/O signal derived from state already held by the [`Snapshot`](crate::Snapshot).
+/// In particular, it never reads checkpoint metadata, checkpoint Parquet footers, or CRC files.
+/// When this returns [`Self::CrcWithAllFiles`], building
+/// [`Scan::declarative_metadata_scan_plan`] for the same snapshot starts metadata replay from the
+/// retained CRC `allFiles` state and does not open any checkpoint file for that replay base. It may
+/// still read JSON tail commits when `tail_commit_count` is nonzero.
+#[cfg(feature = "declarative-plans")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanMetadataReplayBase {
+    /// Replay starts from a retained CRC whose `allFiles` field is authoritative for `version`.
+    CrcWithAllFiles {
+        /// CRC table version used as the replay base.
+        version: Version,
+        /// Number of table commits replayed after the CRC version.
+        tail_commit_count: u64,
+    },
+    /// Replay starts from the selected checkpoint.
+    Checkpoint,
+    /// No checkpoint is selected, so replay starts from commit log actions only.
+    LogOnly,
+}
+
+#[cfg(feature = "declarative-plans")]
+pub(crate) fn scan_metadata_replay_base(snapshot: &crate::Snapshot) -> ScanMetadataReplayBase {
+    scan_plan::select_metadata_replay_base(snapshot, !snapshot.has_adaptive_metadata()).signal()
+}
 /// Configures structured-stats output and JSON synthesis in scan metadata.
 /// Imperative scans pass existing JSON through for commits and checkpoints without compatible
 /// structured stats unless stats are disabled.
@@ -1617,7 +1646,12 @@ impl Scan {
 
         let mut planner = scan_plan::MetadataPlanner::try_from_scan(self)?;
         report.metadata_planning = planner.report();
-        let base = scan_plan::MetadataReplayBase::try_new(&self.snapshot, engine, report)?;
+        let base = scan_plan::ResolvedMetadataReplayBase::try_new(
+            &self.snapshot,
+            engine,
+            planner.uses_compactions(),
+            report,
+        )?;
         let replay_base = base.kind();
         let base_version = base.version();
         let result = self.build_metadata_scan_plan_with(base, &mut planner);

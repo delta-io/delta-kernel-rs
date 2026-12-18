@@ -10,6 +10,9 @@ pub(crate) use info::tests::checkpoint_handles;
 pub(crate) use info::visit;
 pub use info::{CheckpointInfoVisitor, FfiCheckpointInfo, FfiCheckpointKind};
 #[cfg(feature = "declarative-plans")]
-pub use info::{snapshot_checkpoint_info, snapshot_checkpoint_type};
+pub use info::{
+    FfiScanMetadataReplayBase, FfiScanMetadataReplayBaseKind, snapshot_checkpoint_info,
+    snapshot_checkpoint_type, snapshot_scan_metadata_replay_base,
+};
 pub use metrics::{FfiCheckpointMetrics, FfiCheckpointSource};
 pub use types::FfiSelectedCheckpointType;

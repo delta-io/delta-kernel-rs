@@ -29,7 +29,9 @@ use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
 use crate::plans::Operation as PlanOperation;
 use crate::plans::ir::nodes::Operator;
-use crate::scan::{PartitionValuesOptions, Scan, StatsOptions, StructStats};
+use crate::scan::{
+    PartitionValuesOptions, Scan, ScanMetadataReplayBase, StatsOptions, StructStats,
+};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
     commit_files, create_adaptive_metadata_table,
@@ -937,6 +939,43 @@ fn declarative_metadata_crc_plan_is_sparse_and_prunes(
         assert!(batch.column_by_name(STATS).is_none());
         assert!(batch.column_by_name(STATS_PARSED).is_some());
     }
+    Ok(())
+}
+
+#[test]
+fn replay_base_signal_crc_matches_values_plan_without_checkpoint_scan() -> Result<()> {
+    let (engine, latest, _tempdir) =
+        load_test_table("v1-multi-part-partitioned-struct-stats-only")?;
+    let snapshot = Snapshot::builder_for(latest.table_root().clone())
+        .at_version(5)
+        .build(engine.as_ref())?;
+    assert_eq!(snapshot.log_segment().checkpoint_version, Some(5));
+    let crc = snapshot.base_crc().expect("fixture CRC");
+    assert_eq!(crc.version, 5);
+    assert!(crc.all_files().is_some());
+    assert_eq!(
+        snapshot.reader().get_scan_metadata_replay_base(),
+        ScanMetadataReplayBase::CrcWithAllFiles {
+            version: 5,
+            tail_commit_count: 0,
+        }
+    );
+
+    let scan = snapshot.scan_builder().build()?;
+    let plan = scan
+        .declarative_metadata_scan_plan(engine.as_ref())?
+        .expect("CRC metadata plan");
+    assert!(
+        plan.nodes
+            .iter()
+            .any(|node| matches!(node.op, Operator::Values(_)))
+    );
+    assert!(
+        plan.nodes
+            .iter()
+            .all(|node| !matches!(node.op, Operator::ScanParquet(_)))
+    );
+    assert!(scan.snapshot.cached_checkpoint_info().is_none());
     Ok(())
 }
 

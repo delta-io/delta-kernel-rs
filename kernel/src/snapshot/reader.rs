@@ -13,6 +13,8 @@ use crate::clustering::ClusteringColumnInfo;
 use crate::engine::CancellableEngine;
 use crate::expressions::ColumnName;
 use crate::log_segment::DomainMetadataMap;
+#[cfg(feature = "declarative-plans")]
+use crate::scan::ScanMetadataReplayBase;
 use crate::{CancellationTokenRef, Engine, KernelResult};
 
 /// Reads snapshot metadata with an optional cancellation token.
@@ -119,6 +121,22 @@ impl<'a> SnapshotReader<'a> {
     ) -> KernelResult<Option<Arc<CheckpointInfo>>> {
         self.ensure_checkpoint_info_supported()?;
         self.read(engine, |snapshot, engine| snapshot.checkpoint_info(engine))
+    }
+
+    /// Returns the metadata replay base that declarative metadata scan planning selects.
+    ///
+    /// This getter is side-effect-free and performs no I/O: it uses only the CRC, checkpoint
+    /// version, and log-segment cover already retained by the snapshot. It does not read checkpoint
+    /// metadata, checkpoint Parquet footers, checkpoint files, or CRC files. When it returns
+    /// [`ScanMetadataReplayBase::CrcWithAllFiles`], a declarative metadata scan plan for this
+    /// snapshot starts from the retained CRC `allFiles` state and does not open any checkpoint file
+    /// for that replay base.
+    ///
+    /// Scan planning still applies scan-specific support checks before using the base, such as
+    /// timestamp partition handling and adaptive-metadata checkpoint-action support.
+    #[cfg(feature = "declarative-plans")]
+    pub fn get_scan_metadata_replay_base(&self) -> ScanMetadataReplayBase {
+        crate::scan::scan_metadata_replay_base(self.snapshot)
     }
 
     /// Attach the current caller's request identifier to domain metadata reads on this reader.
