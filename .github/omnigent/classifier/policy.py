@@ -48,7 +48,7 @@ class Policy:
             raise ValueError("Line limits must be in ascending order")
 
 
-def reviewer_minimums(change, policy, *, author_write_access: bool | None, lines_changed: int):
+def _reviewer_minimums(change, policy, *, author_write_access: bool | None, lines_changed: int):
     """Return every row, including ties, so the explanation uses the same rules as the label."""
     def minimum(score, zero_through, two_at):
         if score >= two_at:
@@ -82,14 +82,8 @@ def reviewer_minimums(change, policy, *, author_write_access: bool | None, lines
 
 def recommendation(change, policy, *, author_write_access: bool | None, lines_changed: int):
     """Report whether removing the size rule would actually change the recommendation."""
-    rows = reviewer_minimums(change, policy, author_write_access=author_write_access,
-                             lines_changed=lines_changed)
+    rows = _reviewer_minimums(change, policy, author_write_access=author_write_access,
+                              lines_changed=lines_changed)
     without_size = max(n for key, n in rows.items() if key != "size")
     return {"minimums": rows, "reviewer_count": max(rows.values()),
             "size_raised_count": rows["size"] > without_size}
-
-
-def reviewer_count(change, policy, *, author_write_access: bool | None, lines_changed: int):
-    """Return just the count for a policy replay."""
-    return recommendation(change, policy, author_write_access=author_write_access,
-                          lines_changed=lines_changed)["reviewer_count"]

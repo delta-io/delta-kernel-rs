@@ -213,8 +213,9 @@ tests and production keep the raw patch.
 A settled rating with low or medium confidence, or a fix that only asks for confidence in
 readiness, allows one retry. The retry must cite the supplied evidence and agree on every
 change score, public API classification, persisted-data flag and security status. Conflicting
-answers yield no recommendation. A security concern requires human review and raises a
-numeric remaining-work rating to at least 3.
+answers yield no recommendation. Every security assessment must cite a changed file, even when
+the model identifies no concern. A security concern requires human review and raises a numeric
+remaining-work rating to at least 3.
 
 ### Classification policy
 

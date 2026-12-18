@@ -1,5 +1,6 @@
 """Feed fixed replies to the test-only pass and verify patch routing, coverage and citations."""
 
+from io import StringIO
 import json
 from pathlib import Path
 import sys
@@ -54,7 +55,26 @@ class GoldenTest(unittest.TestCase):
         for result in findings:
             self.assertEqual(result["before"], "-    MissingField,")
             self.assertEqual(result["after"], "+    MissingColumn,")
+            self.assertNotIn("before_truncated", result)
+            self.assertNotIn("after_truncated", result)
             self.assertEqual(result["limitations"], ["No caller is shown."])
+
+    def test_renaming_the_only_golden_to_an_ordinary_test_still_summarizes_it(self):
+        rename = dict(changed("xtask/tests/expected.rs"), previous_filename=GOLDEN,
+                      status="renamed")
+        call = Mock(return_value={"findings": [finding()]})
+        remaining, findings = summarize_tests([rename], call)
+        call.assert_called_once()
+        self.assertEqual(remaining, [])
+        self.assertEqual(findings[0]["previous_filename"], GOLDEN)
+
+    def test_only_lf_separates_numbered_patch_lines_and_quotes(self):
+        old, new = "-old\rvalue", "+new\u2028value"
+        call = Mock(return_value={"findings": [finding()]})
+        _, findings = summarize_tests([changed(GOLDEN, f"@@ -1 +1 @@\n{old}\n{new}")], call)
+        patch = call.call_args.args[1]["fragments"][0]["patch"]
+        self.assertEqual(patch, f"1|@@ -1 +1 @@\n2|{old}\n3|{new}")
+        self.assertEqual((findings[0]["before"], findings[0]["after"]), (old, new))
 
     def test_batches_preserve_the_whole_patch_and_rename_metadata(self):
         # GIVEN: A large snapshot exceeds one batch. An unchanged file moves out of golden/.
@@ -80,7 +100,7 @@ class GoldenTest(unittest.TestCase):
         self.assertEqual(len(findings), len(fragments))
         self.assertEqual(findings[-1]["previous_filename"], GOLDEN)
         recovered = "".join(line.partition("|")[2] for fragment in fragments
-                            for line in fragment["patch"].splitlines(keepends=True))
+                            for line in StringIO(fragment["patch"]))
         self.assertEqual(recovered, patch)
 
     def test_incomplete_or_misleading_summaries_fail_closed(self):
@@ -92,27 +112,71 @@ class GoldenTest(unittest.TestCase):
 
         # WHEN: The model omits a finding or returns an invalid field or quote.
         invalid = "Invalid or duplicate test finding"
+        malformed = "Invalid assessment field"
         for rows, expected in (
             ([], "Expected one finding per test fragment"),
             ([finding(), finding()], invalid),
             ([finding("2"), finding("1")], invalid),
-            ([finding(), finding("1", path="unexpected.rs")], invalid),
-            ([finding(), finding("1", limitations="none")], "Invalid test limitations"),
+            ([finding(), finding("1", path="unexpected.rs")], malformed),
+            ([finding(), finding("1", limitations="none")], malformed),
+            ([finding(), finding("1", change="unknown")], malformed),
+            ([finding(), finding("1", limitations=[""])], "Invalid test limitations"),
             ([finding(), finding("1", summary=" ")], invalid),
             ([finding(), finding("1", before_lines=[2, 3])], "Invalid test quote side"),
             ([finding(), finding("1", after_lines=[1, 1])], "Invalid test quote side"),
             ([finding(), finding("1", after_lines=[3, 4])], "Invalid test quote range"),
-            ([finding(), finding("1", before_lines=[True, 2])], "Invalid test quote range"),
+            ([finding(), finding("1", before_lines=[True, 2])], malformed),
         ):
             # THEN: Each case fails at the corresponding validation rule.
             with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, expected):
                 summarize_tests(files, Mock(return_value={"findings": rows}))
 
-    def test_missing_patch_cannot_be_replaced_by_a_summary(self):
-        call = Mock(return_value={"findings": [finding()]})
-        with self.assertRaisesRegex(EvidenceError, "Missing test patch"):
-            summarize_tests([changed(GOLDEN, "")], call)
+    def test_invalid_evidence_stops_before_the_first_batch(self):
+        # GIVEN: Valid fragments already fill a batch before the malformed file.
+        files = [changed(f"tests/{n}.snap") for n in range(11)]
+        for file, message in (
+            (changed(""), "Missing file path"),
+            (dict(changed(GOLDEN), url=" "), "Missing test URL"),
+            (changed(GOLDEN, ""), "Missing test patch"),
+            (dict(changed(GOLDEN, ""), metadata_only=True, deletions=0), "Missing test patch"),
+            (dict(changed(GOLDEN), headers="a" * 100_000), "Test fragment exceeds the input limit"),
+        ):
+            with self.subTest(message=message):
+                call = Mock()
+                # WHEN: A later fragment cannot be summarized safely.
+                with self.assertRaisesRegex(EvidenceError, message):
+                    summarize_tests([*files, file], call)
+                # THEN: No earlier batch has spent a model call.
+                call.assert_not_called()
+
+    def test_single_patch_line_must_fit_with_its_number_and_json_quotes(self):
+        # GIVEN: The serialized numbered line exactly fills a fragment.
+        line = "+" + "a" * (60_000 - len(json.dumps("1|+")))
+        call = Mock(return_value={"findings": [finding(before_lines=None, after_lines=[1, 1])]})
+        summarize_tests([changed(GOLDEN, line)], call)
+        call.assert_called_once()
+
+        # WHEN: The same line grows by one byte.
+        call.reset_mock()
+        with self.assertRaisesRegex(EvidenceError, "Test line exceeds the fragment limit"):
+            summarize_tests([changed(GOLDEN, line + "a")], call)
+        # THEN: The classifier cannot split the line across two fragments.
         call.assert_not_called()
+
+    def test_aggregate_limit_includes_metadata_from_every_batch(self):
+        # GIVEN: Each file fits in a separate batch, but together they exceed 1.5 MB.
+        files = [dict(changed(f"tests/{n}.snap"), headers="a" * 95_000) for n in range(16)]
+
+        def summarize(prompt, packet, schema):
+            return {"findings": [finding(f["id"]) for f in packet["fragments"]]}
+
+        # WHEN: The classifier collects all the individually valid findings.
+        call = Mock(side_effect=summarize)
+        message = "Summarized test evidence exceeds the input limit"
+        with self.assertRaisesRegex(EvidenceError, message):
+            summarize_tests(files, call)
+        # THEN: Only the aggregate limit prevents forwarding them to the main assessment.
+        self.assertEqual(call.call_count, len(files))
 
     def test_empty_golden_and_long_unicode_quotes_preserve_coverage(self):
         empty = dict(changed(GOLDEN, ""), status="added", additions=0, deletions=0,
@@ -124,8 +188,12 @@ class GoldenTest(unittest.TestCase):
         remaining, findings = summarize_tests([empty, test], call)
         self.assertEqual(remaining, [])
         self.assertEqual([f["path"] for f in findings], [GOLDEN, test["path"]])
-        self.assertTrue(findings[1]["after_truncated"])
-        self.assertTrue(("+" + line).startswith(findings[1]["after"]))
+        for side, sign in (("before", "-"), ("after", "+")):
+            excerpt = findings[1][side]
+            self.assertTrue(findings[1][f"{side}_truncated"])
+            self.assertTrue((sign + line).startswith(excerpt))
+            self.assertGreater(len(excerpt), 1)
+            self.assertLessEqual(len(json.dumps(excerpt)) - 2, 300)
 
     def test_moves_between_production_and_tests_keep_the_raw_patch(self):
         for old, new in [(GOLDEN, "xtask/src/error.rs"), ("xtask/src/error.rs", GOLDEN)]:
