@@ -4,9 +4,60 @@ use quote::{quote, quote_spanned};
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
 use syn::{
-    Error, Fields, FieldsNamed, FieldsUnnamed, Ident, ItemStruct, LitBool, Result, Token, Type,
-    parse_macro_input,
+    Error, Fields, FieldsNamed, FieldsUnnamed, Ident, ItemStruct, LitBool, Result, Signature,
+    Token, Type, parse_macro_input,
 };
+
+mod catch_panics;
+
+/// Converts an unwinding panic in a fallible C export's body into a Kernel error.
+///
+/// For `unsafe extern "C"` functions, keep the `ExternResult<T>` signature and write the body as
+/// `KernelResult<T>` or `delta_kernel::Result<T>`. A `return` exits the inner closure and must
+/// return that Rust result, not `ExternResult<T>`. A body that only returns `Ok` may need an
+/// explicit error type. Supply `error_allocator = unsafe { ... }` to convert the caught result.
+/// The expression runs once before the catcher, and its value is kept alive through conversion.
+/// Pass caller-owned tables as `*const ErrorAllocators`: the table is read only on error, after
+/// the body. The `unsafe` block asserts that the table is readable then and that the callbacks
+/// and their context remain valid through conversion, even if the body consumes a handle.
+/// If the body consumes a handle, retain an allocator that outlives that handle. Allocator setup,
+/// error conversion, and retained allocator cleanup are outside the catcher.
+///
+/// Internal to `delta_kernel_ffi`; the expansion depends on private modules and is not supported
+/// in downstream crates.
+#[doc(hidden)]
+#[proc_macro_attribute]
+pub fn catch_panics(attr: TokenStream, item: TokenStream) -> TokenStream {
+    catch_panics::expand(attr.into(), item.into())
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+fn validate_ffi_signature(signature: &Signature) -> Result<()> {
+    if signature.asyncness.is_some() || signature.constness.is_some() {
+        return Err(Error::new_spanned(
+            signature,
+            "expected a synchronous, non-const function",
+        ));
+    }
+
+    if signature.unsafety.is_none()
+        || signature
+            .abi
+            .as_ref()
+            .and_then(|abi| abi.name.as_ref())
+            .map(|name| name.value())
+            != Some("C".into())
+        || !signature.generics.params.is_empty()
+        || signature.variadic.is_some()
+    {
+        return Err(Error::new_spanned(
+            signature,
+            "expected a nongeneric, non-variadic `unsafe extern \"C\"` function",
+        ));
+    }
+    Ok(())
+}
 
 struct HandleDescriptorParams {
     target: Type,
