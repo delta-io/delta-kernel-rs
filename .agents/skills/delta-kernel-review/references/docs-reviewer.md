@@ -40,13 +40,13 @@ For code reviews, check documentation touched by or relevant to the selected cha
    - Flag any doc comments that reference old names, removed parameters, or changed behavior
 
 3. **Review call-site clarity and inline comments**: Within changed code:
-   - In new or modified calls, including tests, inspect positional literals and `None` even when
-     no inline comment exists. Follow `AGENTS.md`'s Code comments guidance: flag values whose
+   - In new or modified calls, including tests, inspect positional literals and `None` even when no
+     inline comment exists. Follow `AGENTS.md`'s Code comments guidance: flag values whose
      parameter, units, flag purpose, or sentinel/default meaning require looking up the callee.
      Check boolean flags, numeric values, and adjacent same-typed literals in particular. Exempt
-     named fields, bindings, descriptive callees, and existing comments that supply that information.
-     Verify the callee's signature/docs, and name the parameter and missing information in each
-     finding. Report missing labels as non-blocking nits.
+     named fields, bindings, descriptive callees, and comments that supply that information. Verify
+     the callee's signature/docs, and name the parameter and missing information in each finding.
+     Report missing labels as non-blocking nits.
    - Verify comments still accurately describe what the code does
    - Flag comments that restate what the code self-documents (violates project style)
    - Ensure comments explain "why" not "what" where appropriate
