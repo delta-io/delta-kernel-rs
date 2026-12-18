@@ -2,7 +2,6 @@
 //!
 //! Kernel runs pure protocol logic and delegates all I/O and computation to the connector. A
 //! connector owns a [`Workflow`] (or [`Coroutine`]) and drives it step by step:
-//!
 #![doc = include_str!("doc/workflow-cycle.drawio.svg")]
 //!
 //! When kernel needs connector work, it posts a typed [`Request`](kernel::Request) through the
@@ -12,11 +11,11 @@
 //! result back with [`Reply::send`], and advances the workflow again. When the operation finishes,
 //! advancing returns [`WorkflowStep::Done`] with the final output.
 //!
-//! Under the hood, kernel protocol operations are ordinary, runtime-neutral Rust futures paired
-//! with a typed request [`Channel`]. Futures let kernel suspend, and the channel avoids control
-//! inversion: instead of kernel invoking connector-implemented callbacks (sync or async), requests
-//! surface to the connector as outputs of advancing the coroutine. Only the connector's driver
-//! decides when to poll kernel again.
+//! Under the hood, kernel protocol operations are ordinary, runtime-neutral async Rust futures
+//! paired with a typed request [`Channel`]. Futures let kernel suspend, and the channel avoids
+//! control inversion: instead of kernel invoking connector-implemented callbacks (sync or async),
+//! requests surface to the connector as intermediate outputs when it advancing the coroutine. Only
+//! the connector's driver decides when to poll kernel again.
 //!
 //! This module provides two coroutine types, both of which may issue zero or more requests. A
 //! [`Coroutine`] interleaves requests with a stream of yielded items before completing with a final

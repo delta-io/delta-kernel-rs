@@ -22,6 +22,45 @@
 //! immediate consumer: the parent for the child's items, and the connector for the parent's items.
 //! `Poll::Pending` unwinds the poll stack until the coroutine checks the channel.
 //!
+//! The child yields the bytes of `a.txt`. The parent yields the length of those bytes. The
+//! connector sees the read, then `5`, the length of `b"hello"`. It does not see the bytes.
+//!
+//! ```
+//! use delta_kernel::coroutine::generator::{BoundGenerator, Generator, generator_fn};
+//! use delta_kernel::coroutine::{ChannelExchange, CoroutineStep, Reply, coroutine};
+//! use delta_kernel::KernelError;
+//!
+//! enum Request {
+//!     ReadFile(String, Reply<Vec<u8>>),
+//! }
+//!
+//! let child = generator_fn!(async move |channel| {
+//!     let bytes = channel
+//!         .exchange("a.txt".to_owned(), Request::ReadFile)
+//!         .await?;
+//!     channel.yield_item(bytes).await
+//! });
+//!
+//! let mut coroutine = coroutine!(Request, async move |channel| {
+//!     let mut child = child.bind(&channel);
+//!     let bytes = child.next().await?.expect("child item");
+//!     channel.yield_item(bytes.len()).await
+//! });
+//!
+//! // The child's read reaches the connector.
+//! let CoroutineStep::Request(Request::ReadFile(path, reply)) = coroutine.try_advance()? else {
+//!     panic!("expected the child's read");
+//! };
+//! assert_eq!(path, "a.txt");
+//! reply.send(Ok(b"hello".to_vec()));
+//!
+//! // The parent received the bytes and yielded their length.
+//! assert!(matches!(coroutine.try_advance()?, CoroutineStep::Yield(5)));
+//! // The parent is finished.
+//! assert!(matches!(coroutine.try_advance()?, CoroutineStep::Done(())));
+//! # Ok::<(), KernelError>(())
+//! ```
+//!
 //! [`generator!`]: macro@crate::coroutine::generator::generator
 //! [`generator_fn!`]: macro@crate::coroutine::generator::generator_fn
 

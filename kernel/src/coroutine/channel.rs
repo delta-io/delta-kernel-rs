@@ -18,7 +18,6 @@
 //! [`Accept::accept`], which moves the `Exchange` to the [`Waiting`](ExchangeState::Waiting) state
 //! and creates a `Weak` `dyn` [`Complete`] reference. The driver receives the request payload and
 //! a [`Reply`] that wraps that `Complete` reference (5).
-//!
 #![doc = include_str!("doc/outbound-request.drawio.svg")]
 //!
 //! # Inbound response
@@ -34,7 +33,6 @@
 //! driver polls with [`Waker::noop`] and must advance the coroutine itself after it sends the
 //! reply. Either way, polling the `Wait` returns [`Poll::Ready`] with the response (4), and the
 //! body resumes at its `await` (5).
-//!
 #![doc = include_str!("doc/inbound-response.drawio.svg")]
 //!
 //! Coroutines may create and wait on multiple requests concurrently. Drivers can fetch those
@@ -47,14 +45,13 @@
 //!
 //! The diagram shows which types own each part of a request. Box titles link to their rustdoc
 //! pages. The numbered notes explain the callouts.
-//!
 #![doc = include_str!("doc/ownership-graph.drawio.svg")]
 //!
 //! 1. [`Channel<P>`](Channel): `P` is the request vocabulary enum. Each variant carries outbound
 //!    data and a [`Reply`].
 //! 2. [`Exchange`]: one allocation behind `Arc<Mutex<_>>`, seen through two trait-object lenses,
-//!    `dyn Accept<P>` for the channel and `dyn Complete<In>` for the reply. [`Wait`] holds the
-//!    only strong reference, so dropping it expires both weak references.
+//!    `dyn Accept<P>` for the channel and `dyn Complete<In>` for the reply. [`Wait`] holds the only
+//!    strong reference, so dropping it expires both weak references.
 //! 3. `Reply<In>`: minted by `Accept::accept` when the channel pops the exchange. The connector
 //!    consumes it once with [`Reply::send`], or it rejects the request on drop.
 //! 4. `GeneratorChannel<P, Y>`: bundles the two-way request channel with the one-way
