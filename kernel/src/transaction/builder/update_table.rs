@@ -983,6 +983,32 @@ mod tests {
     }
 
     #[test]
+    fn build_rejects_type_changes() -> Result<()> {
+        // GIVEN: an ALTER TABLE builder with a staged type change.
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let builder = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_schema_changes([SchemaOperation::ChangeType {
+                column: column_name!("value"),
+                old_type: DataType::INTEGER,
+                new_type: DataType::LONG,
+            }])?;
+
+        // WHEN: the transaction is built.
+        let result = builder.build(engine.as_ref());
+
+        // THEN: building fails as unsupported.
+        let Err(Error::Kernel(error)) = result else {
+            panic!("expected a Kernel error, got {result:?}");
+        };
+        assert!(
+            matches!(error.without_backtrace(), KernelError::Unsupported(_)),
+            "unexpected error: {error}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn custom_operation_with_schema_change_uses_behavioral_validation() -> Result<()> {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let transaction = snapshot

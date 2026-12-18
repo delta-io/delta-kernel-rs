@@ -31,7 +31,8 @@ pub(crate) use timestamp_ntz::{
     schema_contains_timestamp_ntz, validate_timestamp_ntz_feature_support,
 };
 pub(crate) use type_widening::{
-    TypeChange, check_recorded_type_changes, validate_type_changes_readable,
+    TypeChange, check_recorded_type_changes, is_column_type_change_allowed,
+    validate_type_changes_readable,
 };
 
 use crate::actions::Protocol;

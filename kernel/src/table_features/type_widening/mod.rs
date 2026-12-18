@@ -1,5 +1,6 @@
 //! Reads and checks the type changes a table records in `delta.typeChanges` column metadata.
 //! A table that records a change that isn't a type widening the protocol allows fails to load.
+//! [`is_column_type_change_allowed`] decides at analysis time whether a column's type can change.
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
@@ -54,6 +55,36 @@ pub(crate) fn is_allowed_type_change(from: &DataType, to: &DataType) -> bool {
         (Long, Decimal(to)) => widens(to, 20, 0),
         _ => false,
     }
+}
+
+/// Returns whether the table allows changing the type of `column` from `old_type` to `new_type`:
+/// stable type widening is enabled, the protocol doesn't support IcebergCompat, `column` isn't a
+/// partition column, and [`is_allowed_type_change`] allows the change. It trusts the caller's
+/// `old_type` and doesn't look the column up.
+pub(crate) fn is_column_type_change_allowed(
+    table_config: &TableConfiguration,
+    column: &ColumnName,
+    old_type: &DataType,
+    new_type: &DataType,
+) -> bool {
+    // TODO(#4627): allow type changes on IcebergCompat tables, limited to Iceberg's widening list.
+    let iceberg_compat = [
+        TableFeature::IcebergCompatV1,
+        TableFeature::IcebergCompatV2,
+        TableFeature::IcebergCompatV3,
+    ]
+    .iter()
+    .any(|feature| table_config.is_feature_supported(feature));
+    // TODO(#4626): allow partition columns once scans parse partition values written before a
+    // widening at the column's new type.
+    let partition_column = column.path().first().is_some_and(|name| {
+        let name = name.to_lowercase();
+        (table_config.metadata().partition_columns().iter()).any(|p| p.to_lowercase() == name)
+    });
+    table_config.is_feature_enabled(&TableFeature::TypeWidening)
+        && !iceberg_compat
+        && !partition_column
+        && is_allowed_type_change(old_type, new_type)
 }
 
 /// Fails with `DELTA_UNSUPPORTED_TYPE_CHANGE_IN_SCHEMA` if the table records a change that isn't a

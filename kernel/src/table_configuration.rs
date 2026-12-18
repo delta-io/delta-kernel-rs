@@ -42,10 +42,12 @@ use crate::table_features::{
     MAX_VALID_WRITER_VERSION, MIN_VALID_RW_VERSION, Operation, TABLE_FEATURES_MIN_READER_VERSION,
     TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature, V2_VALIDATOR, V3_VALIDATOR,
     check_reader_version_range, column_mapping_mode, extract_enabled_reader_features,
-    get_any_level_column_physical_name, snapshot_load_only, validate_iceberg_compat_if_needed,
-    validate_timestamp_ntz_feature_support, validate_type_changes_readable,
+    get_any_level_column_physical_name, is_column_type_change_allowed, snapshot_load_only,
+    validate_iceberg_compat_if_needed, validate_timestamp_ntz_feature_support,
+    validate_type_changes_readable,
 };
 use crate::table_properties::{COLUMN_MAPPING_MODE, TableProperties};
+use crate::transaction::schema_evolution::SchemaOperation;
 use crate::transforms::SchemaTransform as _;
 use crate::utils::require;
 use crate::{DeltaError, Error, KernelError, KernelResult, Result, Version};
@@ -456,6 +458,27 @@ impl TableConfiguration {
     ) -> Result<Self> {
         let logical_schema = Arc::new(metadata.parse_schema()?);
         Self::try_new_inner(metadata, protocol, table_root, version, logical_schema)
+    }
+
+    /// Returns whether `change` can be applied to this table's schema, so a connector can decide at
+    /// analysis time, for example, whether a write widens a column or casts its values.
+    ///
+    /// A [`SchemaOperation::ChangeType`] is allowed when stable type widening is enabled, the
+    /// protocol allows `old_type -> new_type`, the column isn't a partition column, and the
+    /// protocol doesn't support IcebergCompat. It trusts the caller's `old_type` and doesn't
+    /// look the column up. Every other operation returns `true`; building the transaction
+    /// validates it.
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn is_schema_operation_allowed(&self, change: &SchemaOperation) -> bool {
+        match change {
+            SchemaOperation::ChangeType {
+                column,
+                old_type,
+                new_type,
+            } => is_column_type_change_allowed(self, column, old_type, new_type),
+            _ => true,
+        }
     }
 
     /// Like [`try_new`](Self::try_new), but reuses `base`'s protocol, table root, and version

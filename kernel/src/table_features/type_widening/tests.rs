@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use super::*;
 use crate::Error;
 use crate::error::DeltaErrorCondition;
-use crate::schema::ArrayType;
+use crate::schema::{ArrayType, schema};
+use crate::transaction::SchemaOperation;
 use crate::unit_test_utils::{MockProtocolBuilder, MockTableConfigurationBuilder};
 
 fn data_type(name: &str) -> DataType {
@@ -284,4 +285,122 @@ fn only_tables_supporting_type_widening_are_checked(
     // THEN: the load fails with DELTA_UNSUPPORTED_TYPE_CHANGE_IN_SCHEMA.
     let error = load(field(), Some(feature)).unwrap_err();
     assert_unsupported_type_change(error, &["a"], DataType::LONG, DataType::INTEGER);
+}
+
+fn table_for_change(features: &[TableFeature], properties: &[(&str, &str)]) -> TableConfiguration {
+    MockTableConfigurationBuilder::new()
+        .with_schema(schema! {
+            nullable "i": INTEGER,
+            nullable "p": SHORT,
+            nullable "s": { nullable "x": SHORT },
+            nullable "arr": [ nullable BYTE ],
+        })
+        .with_partition_columns(["p"])
+        .with_protocol(
+            MockProtocolBuilder::new()
+                .with_features(features.iter().cloned())
+                .build(),
+        )
+        .with_properties(properties)
+        .build()
+}
+
+const TYPE_WIDENING_ENABLED: (&str, &str) = ("delta.enableTypeWidening", "true");
+
+fn data_type_of_s() -> DataType {
+    StructType::try_new([StructField::nullable("x", DataType::SHORT)])
+        .unwrap()
+        .into()
+}
+
+#[rstest]
+#[case::top_level(&["i"], DataType::INTEGER, DataType::LONG, true)]
+#[case::nested_field(&["s", "x"], DataType::SHORT, DataType::DOUBLE, true)]
+#[case::array_element(&["arr", "element"], DataType::BYTE, DataType::INTEGER, true)]
+#[case::identity(&["i"], DataType::INTEGER, DataType::INTEGER, true)]
+#[case::narrowing(&["i"], DataType::INTEGER, DataType::SHORT, false)]
+#[case::not_a_widening(&["i"], DataType::INTEGER, DataType::STRING, false)]
+#[case::non_primitive(&["s"], data_type_of_s(), DataType::LONG, false)]
+#[case::partition_column(&["p"], DataType::SHORT, DataType::INTEGER, false)]
+#[case::partition_column_any_case(&["P"], DataType::SHORT, DataType::INTEGER, false)]
+#[case::caller_old_type_decides(&["i"], DataType::SHORT, DataType::LONG, true)]
+#[case::column_not_looked_up(&["missing"], DataType::INTEGER, DataType::LONG, true)]
+fn type_change_follows_the_protocol_list(
+    #[case] column: &[&str],
+    #[case] old_type: DataType,
+    #[case] new_type: DataType,
+    #[case] allowed: bool,
+) {
+    // GIVEN: a table with stable type widening enabled, partitioned by `p`, whose `i` is an
+    // integer column.
+    let table = table_for_change(&[TableFeature::TypeWidening], &[TYPE_WIDENING_ENABLED]);
+    // WHEN: a type change of `column` from the caller's `old_type` to `new_type` is checked.
+    let change = SchemaOperation::ChangeType {
+        column: ColumnName::new(column.iter().copied()),
+        old_type,
+        new_type,
+    };
+    // THEN: it is allowed when the protocol allows `old_type -> new_type` and `column` isn't a
+    // partition column, whatever the table's schema says about `column`.
+    assert_eq!(table.is_schema_operation_allowed(&change), allowed);
+}
+
+#[rstest]
+#[case::not_enabled(&[TableFeature::TypeWidening], &[])]
+#[case::disabled(&[TableFeature::TypeWidening], &[("delta.enableTypeWidening", "false")])]
+#[case::preview_only(&[TableFeature::TypeWideningPreview], &[TYPE_WIDENING_ENABLED])]
+#[case::unsupported(&[], &[TYPE_WIDENING_ENABLED])]
+#[case::iceberg_compat_v2_not_enabled(
+    &[TableFeature::TypeWidening, TableFeature::ColumnMapping, TableFeature::IcebergCompatV2],
+    &[TYPE_WIDENING_ENABLED]
+)]
+#[case::iceberg_compat_v2_disabled(
+    &[TableFeature::TypeWidening, TableFeature::ColumnMapping, TableFeature::IcebergCompatV2],
+    &[TYPE_WIDENING_ENABLED, ("delta.enableIcebergCompatV2", "false")]
+)]
+#[case::iceberg_compat_v3(
+    &[
+        TableFeature::TypeWidening,
+        TableFeature::ColumnMapping,
+        TableFeature::RowTracking,
+        TableFeature::DomainMetadata,
+        TableFeature::IcebergCompatV3,
+    ],
+    &[TYPE_WIDENING_ENABLED, ("delta.enableRowTracking", "true")]
+)]
+#[case::iceberg_compat_v1(
+    &[TableFeature::TypeWidening, TableFeature::ColumnMapping, TableFeature::IcebergCompatV1],
+    &[TYPE_WIDENING_ENABLED, ("delta.enableIcebergCompatV1", "true")]
+)]
+#[case::iceberg_compat_v2(
+    &[TableFeature::TypeWidening, TableFeature::ColumnMapping, TableFeature::IcebergCompatV2],
+    &[TYPE_WIDENING_ENABLED, ("delta.enableIcebergCompatV2", "true")]
+)]
+fn type_change_requires_enabled_stable_type_widening_and_no_iceberg_compat(
+    #[case] features: &[TableFeature],
+    #[case] properties: &[(&str, &str)],
+) {
+    // GIVEN: a table without stable type widening enabled, or whose protocol supports
+    // IcebergCompat.
+    let table = table_for_change(features, properties);
+    // WHEN: the `integer -> long` widening of column `i` is checked.
+    let change = SchemaOperation::ChangeType {
+        column: ColumnName::new(["i"]),
+        old_type: DataType::INTEGER,
+        new_type: DataType::LONG,
+    };
+    // THEN: it is not allowed.
+    assert!(!table.is_schema_operation_allowed(&change));
+}
+
+#[test]
+fn other_operations_are_left_to_the_transaction_build() {
+    // GIVEN: a table without type widening.
+    let table = table_for_change(&[], &[]);
+    // WHEN: a nullability change of a column that doesn't exist is checked.
+    let change = SchemaOperation::SetNullable {
+        column: ColumnName::new(["missing"]),
+    };
+    // THEN: it is allowed, since only type changes are checked at analysis time.
+    assert!(table.is_schema_operation_allowed(&change));
 }
