@@ -25,6 +25,10 @@ PATCH = '@@ -1 +1 @@\n-bail!("invalid");\n+bail!("invalid path");'
 class GitHubFixture:
     """Store PR state between attempts, including the bot's comment on a later page."""
 
+    @staticmethod
+    def timeout(limit):
+        return limit
+
     def __init__(self):
         self.pr = {"number": 7, "head": {"sha": HEAD}, "base": {"sha": BASE},
                    "user": {"login": "author", "id": 42}, "title": "Clarify error text", "body": "",
@@ -106,7 +110,7 @@ class AssessmentTestCase(unittest.TestCase):
             "GITHUB_STEP_SUMMARY": str(self.summary),
         }))
         self.enterContext(patch("classifier.evidence._raw_diff",
-                                side_effect=lambda endpoint: self.github.diff))
+                                side_effect=lambda endpoint, timeout: self.github.diff))
         self.enterContext(patch.object(assess, "GitHub", return_value=self.github))
         self.model = self.enterContext(patch.object(assess, "run_model"))
 

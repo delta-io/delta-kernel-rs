@@ -313,10 +313,13 @@ the configured minimum for authors without write access is zero.
 
 The assessor compares the verified head with the [review base](#pr-change-patch-and-stacked-prs).
 It matches each file to its diff section, checks additions and deletions, and links removed
-or renamed paths to the merge base. Missing patches, binary changes and comparisons at
-GitHub's file limit leave the count unavailable. The model receives applicable guidance
-from the trusted checkout and human discussion, including replies to bots. Command-only
-comments and bot messages stay out of the assessment.
+or renamed paths to the merge base. If another file takes a renamed file's old path,
+citations to that path must include the URL for the intended revision.
+Missing patches, binary changes and comparisons at GitHub's file limit leave the count
+unavailable. The model receives human discussion, including replies to bots. Command-only
+comments and bot messages stay out of the assessment. Changed paths select directory rules
+and task-specific guides from the trusted checkout. An edit to a selected guide invalidates
+cached judgments even if the PR head stays the same.
 
 The [artifact reader](../classifier/record.py) accepts history from a matching default-branch
 verdict run and attempt. The report's `run` orders publications. Its `source` identifies the
@@ -329,8 +332,9 @@ Every assessment checks the author's permission in the target repository. Only `
 `maintain` and `admin` qualify for zero under the default policy. Reuse avoids model calls
 and still applies the current policy and permissions.
 
-The assessor starts a 13-minute budget at startup. Each model call gets at most 300 seconds
-or the time left, whichever is shorter. The versioned `assessment.json` binds the result
+GitHub reads and model calls share a 13-minute budget starting at assessor startup.
+Each request is limited to the time left. Model calls also have a 300-second limit.
+The versioned `assessment.json` binds the result
 to the PR, revision, workflow run and attempt. If the answer exceeds the saved record limit,
 the assessor saves a compact failure. An invalid current artifact yields an unavailable
 count. A superseded attempt signals `skip=true`. Unreadable publication order stops the

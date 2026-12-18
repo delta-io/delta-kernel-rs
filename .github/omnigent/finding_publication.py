@@ -13,6 +13,7 @@ import hashlib
 import json
 import re
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +57,13 @@ class PublicationError(RuntimeError):
 class GitHub:
     """Use the workflow's authenticated gh process without inspecting its credentials."""
 
+    def __init__(self, *, remaining: Callable[[], float] | None = None):
+        self._remaining = remaining
+
+    def timeout(self, limit: float) -> float:
+        """Cap each request at the caller's remaining budget, if supplied."""
+        return min(limit, self._remaining()) if self._remaining else limit
+
     def read(self, path: str) -> Any:
         """Read one GitHub API page, raising if the request fails or its JSON is unreadable."""
         return self._call("GET", path)
@@ -78,7 +86,7 @@ class GitHub:
         command = ["gh", "api", "--paginate", "--slurp", path, *arguments]
         try:
             result = subprocess.run(
-                command, capture_output=True, text=True, timeout=300, check=False)
+                command, capture_output=True, text=True, timeout=self.timeout(300), check=False)
         except (OSError, subprocess.TimeoutExpired) as error:
             raise PublicationError("GitHub response was not observed") from error
         if result.returncode:
@@ -99,7 +107,7 @@ class GitHub:
         try:
             result = subprocess.run(
                 command, input=json.dumps(payload) if payload is not None else None,
-                capture_output=True, text=True, timeout=60, check=False,
+                capture_output=True, text=True, timeout=self.timeout(60), check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             raise PublicationError("GitHub response was not observed") from error

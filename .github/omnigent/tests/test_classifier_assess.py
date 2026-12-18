@@ -10,7 +10,7 @@ from classifier_fixture import REPO, WORKFLOW, AssessmentTestCase, comment
 from classifier import assess
 from verdict import run_model
 from classifier.record import new_record, read_assessment
-from finding_publication import PublicationError
+from finding_publication import GitHub, PublicationError
 
 
 class AssessmentTest(AssessmentTestCase):
@@ -158,6 +158,55 @@ class AssessmentTest(AssessmentTestCase):
             self.assertEqual(run.call_args.kwargs["timeout"], 3.5)
             run_model("prompt", {}, {})
             self.assertEqual(run.call_args.kwargs["timeout"], 300)
+
+    def test_github_requests_share_the_deadline_and_stop_during_optional_history(self):
+        # GIVEN: Reading the PR leaves ten seconds for every subsequent request.
+        with patch("classifier.assess.monotonic", return_value=0) as clock, \
+                patch.object(assess, "GitHub", GitHub), \
+                patch("classifier.evidence._raw_diff", return_value=self.github.diff) as diff:
+            requests = []
+
+            def request(command, *, timeout, **kwargs):
+                endpoint = command[-1]
+                requests.append((endpoint, timeout))
+                if endpoint.endswith("/pulls/7"):
+                    clock.return_value = assess.ASSESSMENT_SECONDS - 10
+                if "pulls?state=closed" in endpoint:
+                    clock.return_value = assess.ASSESSMENT_SECONDS
+                read = self.github.pages if "--paginate" in command else self.github.read
+                return subprocess.CompletedProcess(command, 0, json.dumps(read(endpoint)))
+
+            # WHEN: The first optional read spends the remaining time.
+            with patch("finding_publication.subprocess.run", side_effect=request):
+                record = self.assess()
+
+        # THEN: Even paginated reads and the diff were capped. Checks and model calls never start.
+        self.assertEqual(requests[0][1], 60)
+        self.assertIn((f"repos/{REPO}/issues/7/comments?per_page=100", 10), requests)
+        self.assertTrue(all(timeout == 10 for _, timeout in requests[1:]))
+        self.assertEqual(diff.call_args.kwargs["timeout"], 10)
+        self.assertIn("pulls?state=closed", requests[-1][0])
+        self.assertEqual(record["reason"], "deadline")
+        self.model.assert_not_called()
+
+    def test_cache_hit_at_deadline_cannot_save_a_count(self):
+        old = self.assess()
+        self.remember(old)
+        self.model.reset_mock()
+        with patch("classifier.assess.monotonic", return_value=0) as clock:
+            def download(*args):
+                clock.return_value = assess.ASSESSMENT_SECONDS
+                return old, WORKFLOW
+
+            with patch("classifier.record._download", side_effect=download) as history, \
+                    patch("classifier.assess.add_context") as context:
+                record = self.assess()
+
+        history.assert_called_once()
+        context.assert_not_called()
+        self.model.assert_not_called()
+        self.assertEqual((record["reason"], record["reviewer_count"]), ("deadline", None))
+        self.assertEqual(read_assessment(new_record()), record)
 
     def test_failed_calls_save_only_the_failure_category(self):
         raw = "sensitive output"

@@ -29,7 +29,7 @@ RUN_MARKER = "<!-- classification-run "
 FAILURES = {
     "evidence": "The full change or human discussion could not be verified.",
     "model": "The assessment model failed or timed out.",
-    "deadline": "The assessment ran out of time before the next model call.",
+    "deadline": "The assessment ran out of time.",
     "conflict": "The readiness retry disagreed with the assessment of the change.",
     "record_size": "The assessment exceeded the saved record size limit.",
     "invalid": "The assessment failed validation.",
@@ -185,7 +185,8 @@ def _download(github, repo, number, run):
     if item["name"] != name or item["expired"] or item["size_in_bytes"] > MAX_RECORD_BYTES:
         raise ValueError("Missing history")
     endpoint = f"{prefix}/artifacts/{int(item['id'])}/zip"
-    response = subprocess.run(["gh", "api", endpoint], capture_output=True, check=True, timeout=60)
+    response = subprocess.run(["gh", "api", endpoint], capture_output=True, check=True,
+                              timeout=github.timeout(60))
     with ZipFile(BytesIO(response.stdout)) as archive:
         entry, = archive.infolist()
         if entry.filename != "assessment.json" or entry.file_size > MAX_RECORD_BYTES:

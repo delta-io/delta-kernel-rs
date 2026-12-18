@@ -6,6 +6,8 @@ from unittest.mock import patch
 from classifier_answers import PATH, answer
 from classifier_fixture import BASE, HEAD, PATCH, REPO, AssessmentTestCase, comment
 from classifier import evidence
+from classifier.record import new_record, read_assessment
+from finding_publication import PublicationError
 
 
 class EvidenceTest(AssessmentTestCase):
@@ -44,6 +46,7 @@ class EvidenceTest(AssessmentTestCase):
                          {"files": files, "patches": patches, "discussion": False})
         self.assertEqual(record["model_calls"], 0)
         self.model.assert_not_called()
+        self.assertEqual(read_assessment(new_record()), record)
 
     def test_unmatched_inline_reply_leaves_discussion_incomplete(self):
         # GIVEN: The REST reply names a root absent from the GraphQL thread list.
@@ -112,6 +115,7 @@ class EvidenceTest(AssessmentTestCase):
 
     def test_empty_files_require_the_empty_blob_and_matching_mode_header(self):
         path = "tools/__init__.py"
+        self.github.merge_base = "d" * 40
         for status, mode, index in [("added", "new", "0000000..e69de29"),
                                     ("removed", "deleted", "e69de29..0000000")]:
             with self.subTest(status=status):
@@ -119,7 +123,11 @@ class EvidenceTest(AssessmentTestCase):
                 header = f"diff --git a/{path} b/{path}\n{mode} file mode 100644\n"
                 self.github.diff = header + f"index {index}\n"
                 value = answer(path=path)
-                self.assertEqual(self.assess(value)["status"], "ok")
+                record = self.assess(value)
+                self.assertEqual(record["status"], "ok")
+                sha = HEAD if status == "added" else self.github.merge_base
+                self.assertEqual(record["sources"]["files"][path],
+                                 f"https://github.com/{REPO}/blob/{sha}/{path}")
                 self.github.diff = header + "index " + index.replace("e69de29", "a030442")
                 self.assertIsNone(self.assess(value)["reviewer_count"])
                 self.github.diff = f"diff --git a/{path} b/{path}\nindex {index}\n"
@@ -146,6 +154,28 @@ class EvidenceTest(AssessmentTestCase):
         self.assertTrue(packet["guidance"][0]["text"])
         self.assertEqual(packet["guidance"][1]["text"], "short")
 
+    def test_supplementary_context_records_omissions_and_stays_within_budget(self):
+        # GIVEN: Each endpoint can fail independently or return more context than fits.
+        merges = [dict(title="\U00020000" * 200, html_url="pr", merged_at="today")] * 10
+        run = dict(name="r" * 200, status="completed", conclusion="success", html_url="run")
+        runs = {"workflow_runs": [run] * 100, "total_count": 101}
+        failure = PublicationError("unavailable")
+        for responses, field, limit, gaps in (
+            ([failure, runs], "repository_checks", 10_000,
+             ["history unavailable", "additional workflow runs omitted"]),
+            ([merges, failure], "recent_merges", 22_000, ["repository checks unavailable"]),
+        ):
+            with self.subTest(field=field), \
+                    patch.object(self.github, "read", side_effect=responses):
+                # WHEN: The classifier adds optional context to the evidence.
+                packet = {"pr": {"head": HEAD}, "guidance": [{"text": "Guide"}], "gaps": []}
+                evidence.add_context(self.github, packet, REPO)
+                # THEN: The model receives a bounded list and a notice for each omission.
+                self.assertTrue(packet[field])
+                self.assertLessEqual(len(json.dumps(packet[field]).encode()), limit)
+                for gap in [*gaps, f"{field} shortened"]:
+                    self.assertEqual(packet["gaps"].count(gap), 1)
+
     def test_pure_rename_cites_each_revision_and_counts_zero_lines(self):
         # GIVEN: A file moved without edits after the branch diverged from its target.
         old = "kernel/src/old name.rs"
@@ -170,6 +200,42 @@ class EvidenceTest(AssessmentTestCase):
         self.model.reset_mock()
         self.assert_incomplete_evidence(self.assess(), files=True, patches=False)
 
+    def test_rename_and_replacement_at_the_same_path_need_revision_specific_citations(self):
+        # GIVEN: The original file moves and a replacement takes its name.
+        moved = "kernel/src/moved.rs"
+        self.github.merge_base = "d" * 40
+        self.github.pr["changed_files"] = 2
+        self.github.files = [
+            dict(filename=moved, previous_filename=PATH, status="renamed",
+                 additions=0, deletions=0),
+            dict(filename=PATH, status="added", additions=1, deletions=0),
+        ]
+        self.github.diff = (
+            f"diff --git a/{PATH} b/{moved}\nsimilarity index 100%\n"
+            f"rename from {PATH}\nrename to {moved}\n"
+            f"diff --git a/{PATH} b/{PATH}\nnew file mode 100644\n"
+            f"--- /dev/null\n+++ b/{PATH}\n@@ -0,0 +1 @@\n+pub mod replacement;"
+        )
+        prefix = f"https://github.com/{REPO}/blob"
+        before, after = f"{prefix}/{self.github.merge_base}/{PATH}", f"{prefix}/{HEAD}/{PATH}"
+
+        # WHEN: The model cites both revisions of the same path.
+        value = answer(path=moved)
+        value["evidence"]["risk"].update(path=PATH, url=before)
+        value["evidence"]["complexity"].update(path=PATH, url=after)
+        record = self.assess(value)
+
+        # THEN: Both targets survive validation when the saved artifact is read back.
+        self.assertEqual(record["status"], "ok")
+        self.assertEqual(record["sources"]["previous_files"][PATH], before)
+        self.assertEqual(record["sources"]["files"][PATH], after)
+        self.assertEqual(record["evidence"], value["evidence"])
+        self.assertEqual(read_assessment(new_record()), record)
+        for url in ("", f"{prefix}/{HEAD}/{moved}"):
+            with self.subTest(url=url):
+                value["evidence"]["risk"]["url"] = url
+                self.assertEqual(self.assess(value)["reason"], "invalid")
+
     def test_invalid_merge_base_stops_before_reading_the_patch(self):
         for base in (None, "g" * 40, BASE[:-1], BASE + "0"):
             with self.subTest(base=base), patch("classifier.evidence._raw_diff") as raw:
@@ -190,4 +256,18 @@ class EvidenceTest(AssessmentTestCase):
             record = self.assess()
         self.assertEqual(record["revision"]["scoped_base"], parent)
         self.assertEqual(record["sources"]["line_counts"]["other"], 2)
-        diff.assert_called_once_with(f"repos/{REPO}/compare/{parent}...{HEAD}")
+        diff.assert_called_once_with(f"repos/{REPO}/compare/{parent}...{HEAD}", timeout=60)
+
+    def test_changed_or_unresolvable_stack_parent_supersedes_an_assessed_scope(self):
+        # GIVEN: A prior assessment used a different stack parent.
+        revision = new_record()["revision"]
+        with patch("classifier.evidence.resolve_review_base", return_value=BASE) as resolve:
+            # WHEN: Publication rechecks the parent after a move or divergence.
+            with self.assertRaises(evidence.Superseded):
+                evidence.collect(self.github, revision, self.github.pr, expected_scope="f" * 40)
+            resolve.side_effect = ValueError("Diverged parent")
+            with self.assertRaises(evidence.Superseded):
+                evidence.collect(self.github, revision, self.github.pr, expected_scope=BASE)
+            # THEN: During initial assessment the same error remains a collection failure.
+            with self.assertRaisesRegex(ValueError, "Diverged parent"):
+                evidence.collect(self.github, revision, self.github.pr)

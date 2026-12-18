@@ -1,4 +1,4 @@
-"""Assess the verified PR with a read-only token. Only the publisher can update the PR.
+"""Read the verified PR and save the assessment without writing to GitHub.
 
     approve or report
            |
@@ -7,9 +7,7 @@
            +-- matching assessment ---> reuse all model judgments
            +-- otherwise -------------> assess the full change
 
-    assessment + author access + change size --> assessment.json --> classifier.publish
-
-The publisher rechecks the evidence and recomputes the count before it writes.
+    assessment + author access + change size --> assessment.json
 """
 
 from dataclasses import asdict
@@ -25,13 +23,14 @@ from verdict import run_model
 from .evidence import (
     Superseded, add_context, author_write_access, collect, current_pr, lines_changed,
 )
-from .golden import EvidenceError, summarize_tests
+from .golden import summarize_tests
 from .policy import Policy, recommendation
 from .record import (
     FAILURES, InvalidReport, cached_assessment, new_record, report, save_assessment, summary,
     unavailable,
 )
 from .rubric import ConflictingJudgments, judge, policy_inputs
+from .schema import EvidenceError
 
 MAX_PACKET_BYTES = 1_750_000
 ASSESSMENT_SECONDS = 13 * 60
@@ -39,9 +38,16 @@ ASSESSMENT_SECONDS = 13 * 60
 
 def main():
     deadline = monotonic() + ASSESSMENT_SECONDS
+
+    def remaining():
+        seconds = deadline - monotonic()
+        if seconds <= 0:
+            raise AssessmentFailure("deadline")
+        return seconds
+
     record = new_record()
     try:
-        classify(GitHub(), record, Policy(), deadline)
+        classify(GitHub(remaining=remaining), record, Policy(), remaining)
     except (Superseded, InvalidReport) as error:
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             output.write("skip=true\n")
@@ -50,16 +56,15 @@ def main():
             raise SystemExit("Invalid classification report ordering metadata.") from None
         summary(record, "Skipped a superseded, closed or draft PR.")
         return
-    except AssessmentFailure as error:
-        record = unavailable(record, str(error))
-    except Exception:
+    except Exception as error:
         # GitHub errors may contain the full patch or human discussion.
-        record = unavailable(record, "evidence")
+        reason = str(error) if isinstance(error, AssessmentFailure) else "evidence"
+        record = unavailable(record, "deadline" if monotonic() >= deadline else reason)
     record = save_assessment(record)
     summary(record, "Assessment saved." if record["status"] == "ok" else FAILURES[record["reason"]])
 
 
-def classify(github, record, policy, deadline):
+def classify(github, record, policy, remaining):
     """Apply the current policy and author access even when the model answer is reusable."""
     revision = record["revision"]
     pr = current_pr(github, revision)
@@ -69,9 +74,11 @@ def classify(github, record, policy, deadline):
     record.update(sources=sources, digests=digests, prior_run=previous.get("run"))
     access = author_write_access(github, revision["repository"], sources["author"])
     old = cached_assessment(github, record, previous)
+    remaining()
     if old is None:
         add_context(github, packet, revision["repository"])
-        answer = _assess(record, packet, deadline)
+        answer = _assess(record, packet, remaining)
+        remaining()
     else:
         record.update(reuse="full", reused_from=old["revision"]["run"])
         answer = {key: old[key] for key in ("change", "evidence", "kaizen")}
@@ -83,17 +90,15 @@ def classify(github, record, policy, deadline):
     record.pop("reason")
 
 
-def _assess(record, packet, deadline):
+def _assess(record, packet, remaining):
     """Share one budget across test batches, the assessment and any readiness retry."""
     def call(prompt, data, schema):
         if len(json.dumps(data)) > MAX_PACKET_BYTES:
             raise EvidenceError("Oversized evidence")
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            raise AssessmentFailure("deadline")
+        timeout = min(300, remaining())
         record["model_calls"] += 1
         try:
-            result = run_model(prompt, data, schema, timeout=min(300, remaining))
+            result = run_model(prompt, data, schema, timeout=timeout)
             result.check_returncode()
         except (subprocess.SubprocessError, OSError):
             raise AssessmentFailure("model") from None

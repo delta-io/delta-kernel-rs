@@ -97,9 +97,10 @@ def collect(github, revision, pr, coverage=None, *, expected_scope=None):
         "scoped_base": base, "merge_base": merge_base,
         "team_membership": "unknown",
     }
-    paths = {file["previous_filename"]: file["previous_url"]
-             for file in files if file.get("previous_filename")}
-    paths.update({file["path"]: file["url"] for file in files})
+    previous = {file["previous_filename"]: file["previous_url"]
+                for file in files if file.get("previous_filename")}
+    current = {file["path"]: file["url"] for file in files}
+    paths = previous | current
     urls = [identity["url"], *(c["url"] for c in discussion if c.get("url"))]
     projects = sorted({name for path in paths if "/" in path
                        and (name := path.split("/")[0]) not in ("", ".", "..")
@@ -112,6 +113,9 @@ def collect(github, revision, pr, coverage=None, *, expected_scope=None):
     sources = {"author": author, "files": paths, "line_counts": counts,
                "discussion": urls, "projects": projects,
                "areas": sorted({path.split("/")[0] for path in paths})}
+    # A replacement at a rename's old path makes that path alone ambiguous.
+    if reused := previous.keys() & current.keys():
+        sources["previous_files"] = {path: previous[path] for path in sorted(reused)}
     # Amending a commit message changes file links but leaves the patch intact. Rebasing the
     # same patch onto a different merge base changes the code it applies to.
     diff = [{k: v for k, v in f.items() if k not in ("url", "previous_url")} for f in files]
@@ -182,9 +186,9 @@ def _discussion(github, repo, number):
     return comments
 
 
-def _raw_diff(endpoint):
+def _raw_diff(endpoint, *, timeout):
     result = subprocess.run(["gh", "api", "-H", "Accept: application/vnd.github.diff", endpoint],
-                            capture_output=True, timeout=60, check=True)
+                            capture_output=True, timeout=timeout, check=True)
     return result.stdout.decode("utf-8")
 
 
@@ -219,7 +223,7 @@ def _change(github, repo, base, pr, coverage):
     # Read the unified diff even when the per-file API omits patches. It also carries mode
     # changes and rename headers that would otherwise disappear from the reuse decision.
     sections = {}
-    for section in file_sections(_raw_diff(endpoint)):
+    for section in file_sections(_raw_diff(endpoint, timeout=github.timeout(60))):
         old, new = section_paths(section)
         path = new or old
         if not section.startswith("diff --git ") or not path or path in sections:
@@ -261,7 +265,42 @@ def _change(github, repo, base, pr, coverage):
     selection = discover_guidance(ROOT, "", metadata)
     guidance = [{"path": path, "directories": scopes, "text": (ROOT / path).read_text()}
                 for path, scopes in {"AGENTS.md": ["."], **selection.guides}.items()]
-    return files, merge_base, guidance, selection.gaps
+    gaps = list(selection.gaps)
+    _add_referenced_guidance(files, guidance, gaps)
+    return files, merge_base, guidance, gaps
+
+
+def _add_referenced_guidance(files, guidance, gaps):
+    paths = {PurePosixPath(name) for file in files
+             for name in (file["path"], file.get("previous_filename")) if name}
+    # Select task-specific guides without following arbitrary links in Markdown.
+    references = {}
+    if any(is_test(path) or path.is_relative_to("test-utils") or path.stem == "test_utils"
+           for path in paths):
+        references["AGENTS/testing.md"] = {"scope": "Tests, test helpers and test tables"}
+    for name, directories in (
+        (".github/omnigent/TESTING.md", (".github/omnigent",)),
+        ("kernel/tests/README.md", ("kernel/tests/data",)),
+        ("kernel/src/metrics/README.md", ("kernel/src/metrics",)),
+        ("kernel/error_catalog/README.md",
+         ("kernel/error_catalog", "kernel/src/error/delta_error_condition")),
+        ("docs/user-guide/README.md", ("docs/user-guide",)),
+    ):
+        applicable = [directory for directory in directories
+                      if any(path.is_relative_to(directory) for path in paths)]
+        if applicable:
+            references[name] = {"directories": applicable}
+
+    root = ROOT.resolve(strict=True)
+    for name, scope in references.items():
+        try:
+            reference = (root / name).resolve(strict=True)
+            reference.relative_to(root)
+            contents = reference.read_text(encoding="utf-8")
+        except (OSError, RuntimeError, ValueError):
+            gaps.append(f"Unavailable guidance: {name}")
+        else:
+            guidance.append({"path": name, **scope, "text": contents})
 
 
 def add_context(github, packet, repo):
