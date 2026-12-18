@@ -23,12 +23,13 @@ use url::Url;
 use super::winner_rules::ROW_TRACKING_DOMAIN;
 use super::*;
 use crate::occ::test_support::{
-    WinnerTable, add, commit_info, date_is, domain, files_scope, manifest_checkpoint, metadata,
-    partitioned_add_batch, protocol, remove, removed_domain, test_engine, txn, with_added,
-    with_removed,
+    WinnerTable, add, commit_info, copy_table, date, date_is, domain, files_scope,
+    manifest_checkpoint, metadata, partitioned_add_batch, protocol, read_files_of, remove,
+    removed_domain, test_engine, txn, with_added, with_removed,
 };
 
 mod end_to_end;
+mod real_table;
 
 const DELETED_DATE: &str = "2026-10-01";
 const OTHER_DATE: &str = "2026-10-02";
