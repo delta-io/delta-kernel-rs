@@ -8,6 +8,7 @@ from unittest.mock import patch
 from classifier_answers import PATH, answer
 from classifier_fixture import REPO, WORKFLOW, AssessmentTestCase, comment
 from classifier import assess
+from verdict import run_model
 from classifier.record import new_record, read_assessment
 from finding_publication import PublicationError
 
@@ -148,6 +149,13 @@ class AssessmentTest(AssessmentTestCase):
                          [f"repos/{REPO}/collaborators/author/permission"])
         self.assertNotIn("author_write_access", json.dumps(self.model.call_args.args))
         self.assertEqual(record["minimums"]["author"], 1)
+
+    def test_model_launcher_honors_the_remaining_budget_and_verdict_default(self):
+        with patch("verdict.subprocess.run") as run:
+            run_model("prompt", {}, {}, timeout=3.5)
+            self.assertEqual(run.call_args.kwargs["timeout"], 3.5)
+            run_model("prompt", {}, {})
+            self.assertEqual(run.call_args.kwargs["timeout"], 300)
 
     def test_failed_calls_save_only_the_failure_category(self):
         raw = "sensitive output"
