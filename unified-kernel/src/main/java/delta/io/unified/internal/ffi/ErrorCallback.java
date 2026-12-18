@@ -8,6 +8,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import delta.io.unified.exceptions.CommitVersionGapException;
 import delta.io.unified.exceptions.DeltaException;
@@ -17,7 +19,6 @@ import delta.io.unified.exceptions.RustException.Diagnostics;
 import delta.io.unified.exceptions.RustKernelException;
 import delta.io.unified.internal.ffi.bindings.AllocateDeltaErrorFn;
 import delta.io.unified.internal.ffi.bindings.AllocateKernelErrorFn;
-import delta.io.unified.internal.ffi.bindings.CommitVersionGapErrorInfo;
 import delta.io.unified.internal.ffi.bindings.DeltaErrorInfo;
 import delta.io.unified.internal.ffi.bindings.ErrorAllocators;
 import delta.io.unified.internal.ffi.bindings.FfiSliceKernelStringSlice;
@@ -47,6 +48,10 @@ public final class ErrorCallback {
     /** Maximum source messages copied, including the root cause. */
     private static final int MAX_SOURCE_MESSAGES = 64;
     private static final int MAX_DELTA_ERROR_PARAMETERS = 1024;
+
+    private static final Pattern COMMIT_VERSION_GAP = Pattern.compile(
+        "Expected commit version ([0-9]{1,20}), but the next available commit is " +
+        "([0-9]{1,20})\\.(?:\\n|\\z)");
 
     private final FfiScope scope;
     private final Runtime runtime;
@@ -87,16 +92,8 @@ public final class ErrorCallback {
         try {
             KernelErrorInfo info = new KernelErrorInfo(runtime);
             info.useMemory(infoPointer);
-            int code = info.code.get();
-            String message = read(info.message);
-            Diagnostics diagnostics = readDiagnostics(info.sources, null);
-            if (code == KernelError.CommitVersionGap.discriminant()) {
-                CommitVersionGapErrorInfo gap = new CommitVersionGapErrorInfo(runtime);
-                gap.useMemory(infoPointer);
-                return record(new CapturedCommitVersionGap(
-                    message, diagnostics, gap.expected_version.get(), gap.observed_version.get()));
-            }
-            return record(new CapturedKernelError(code, message, diagnostics));
+            return record(new CapturedKernelError(
+                info.code.get(), read(info.message), readDiagnostics(info.sources, null)));
         } catch (Throwable failure) {
             return failedCapture(failure);
         }
@@ -179,7 +176,9 @@ public final class ErrorCallback {
     private Pointer record(CapturedError error) {
         pendingError.set(error);
         // Kernel treats the connector's pointer as opaque. Keep a code only for legacy fallback.
-        errorBuffer.putInt(0, error.etype());
+        int etype = error instanceof CapturedKernelError kernel
+            ? kernel.etype() : RustKernelException.UNKNOWN_ETYPE;
+        errorBuffer.putInt(0, etype);
         return errorBuffer.pointer();
     }
 
@@ -202,7 +201,7 @@ public final class ErrorCallback {
     /** This thread's pending error type, or -1; does not consume it. */
     public int lastEtype() {
         CapturedError error = pendingError.get();
-        return error == null ? RustKernelException.UNKNOWN_ETYPE : error.etype();
+        return error instanceof CapturedKernelError kernel ? kernel.etype() : -1;
     }
 
     /** This thread's pending message, or null; does not consume it. */
@@ -240,7 +239,6 @@ public final class ErrorCallback {
     }
 
     private interface CapturedError {
-        default int etype() { return RustKernelException.UNKNOWN_ETYPE; }
         String message();
         RustException toException(String operation);
     }
@@ -249,19 +247,19 @@ public final class ErrorCallback {
             implements CapturedError {
         @Override
         public RustKernelException toException(String operation) {
+            if (etype == KernelError.MissingVersionError.discriminant()) {
+                Matcher gap = COMMIT_VERSION_GAP.matcher(message);
+                if (gap.lookingAt()) {
+                    try {
+                        return new CommitVersionGapException(operation, message, diagnostics,
+                            Long.parseUnsignedLong(gap.group(1)),
+                            Long.parseUnsignedLong(gap.group(2)));
+                    } catch (NumberFormatException ignored) {
+                        // Preserve the native error if a version exceeds the u64 range.
+                    }
+                }
+            }
             return new RustKernelException(operation, etype, message, diagnostics);
-        }
-    }
-
-    private record CapturedCommitVersionGap(
-            String message, Diagnostics diagnostics, long expected, long observed)
-            implements CapturedError {
-        @Override
-        public int etype() { return KernelError.CommitVersionGap.discriminant(); }
-
-        @Override
-        public CommitVersionGapException toException(String operation) {
-            return new CommitVersionGapException(operation, message, diagnostics, expected, observed);
         }
     }
 

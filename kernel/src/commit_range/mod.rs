@@ -1466,7 +1466,11 @@ mod tests {
             Some(expected) => {
                 let error = files.next().unwrap().unwrap_err();
                 assert!(
-                    matches!(error.without_backtrace(), KernelError::CommitVersionGap { expected: missing, observed: 8 } if *missing == expected),
+                    matches!(
+                        error.without_backtrace(),
+                        KernelError::CommitVersionGap { expected: missing, observed: 8 }
+                            if *missing == expected
+                    ),
                     "{error:?}"
                 );
             }
@@ -1526,14 +1530,16 @@ mod tests {
         Some(KernelError::StartVersionNotFound { requested: 5, earliest: 6 }),
     )]
     #[case::missing_interior(
-        &[5, 7], (5, Some(7)), &[5, 7], &[5], Some(KernelError::CommitVersionGap { expected: 6, observed: 7 }),
+        &[5, 7], (5, Some(7)), &[5, 7], &[5],
+        Some(KernelError::CommitVersionGap { expected: 6, observed: 7 }),
     )]
     #[case::multiple_missing_versions(
         &[5, 9], (5, Some(7)), &[5], &[5],
         Some(KernelError::CommitVersionGap { expected: 6, observed: 9 }),
     )]
     #[case::proven_missing_tail(
-        &[5, 6, 8], (5, Some(7)), &[5, 6], &[5, 6], Some(KernelError::CommitVersionGap { expected: 7, observed: 8 }),
+        &[5, 6, 8], (5, Some(7)), &[5, 6], &[5, 6],
+        Some(KernelError::CommitVersionGap { expected: 7, observed: 8 }),
     )]
     #[case::unproven_missing_tail(&[5, 6], (5, Some(7)), &[5, 6], &[5, 6], None)]
     #[case::only_beyond_end(
@@ -1554,7 +1560,8 @@ mod tests {
     )]
     #[case::gap_beyond_complete_range(&[5, 6, 7, 9], (5, Some(7)), &[5, 6, 7], &[5, 6, 7], None)]
     #[case::unbounded_interior(
-        &[5, 6, 8, 9], (5, None), &[5, 6, 8, 9], &[5, 6], Some(KernelError::CommitVersionGap { expected: 7, observed: 8 }),
+        &[5, 6, 8, 9], (5, None), &[5, 6, 8, 9], &[5, 6],
+        Some(KernelError::CommitVersionGap { expected: 7, observed: 8 }),
     )]
     #[case::unbounded_missing_start(
         &[7, 8], (5, None), &[7, 8], &[],

@@ -971,9 +971,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_range_builder_build_errors_on_empty_range() -> KernelResult<()> {
-        // Table has only v=0, but we request a range starting at v=5: nothing at all is
-        // available in [5, latest], so this is EmptyLog, not MissingVersion -- the latter is
-        // reserved for a range where something was found, just not starting at v=5.
+        // The only commit is v0, so the requested range starting at v5 is empty.
         let (engine, table_root) = setup_engine_with_commits(0).await;
 
         let builder = unsafe {
@@ -1474,11 +1472,11 @@ mod tests {
     )]
     #[case::fail_on_data_loss_ends_without_proven_gap(vec![0, 1], Some(2), true, &[0, 1], None)]
     #[case::fail_on_data_loss_reports_proven_missing_end_version(
-        vec![0, 1, 3],
+        vec![0, 1, 5],
         Some(2),
         true,
         &[0, 1],
-        Some("Expected commit version 2, but the next available commit is 3.")
+        Some("Expected commit version 2, but the next available commit is 5.")
     )]
     #[tokio::test]
     async fn test_commit_range_commit_files_relaxed_range_with_gap(
@@ -1537,7 +1535,7 @@ mod tests {
         match expected_error {
             Some(message) => assert_extern_result_error_with_message(
                 last,
-                FFIKernelError::CommitVersionGap,
+                FFIKernelError::MissingVersionError,
                 Some(message),
             ),
             None => assert!(!ok_or_panic(last)),

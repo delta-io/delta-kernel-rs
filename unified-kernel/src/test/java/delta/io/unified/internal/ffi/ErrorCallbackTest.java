@@ -32,7 +32,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import delta.io.unified.exceptions.CommitVersionGapException;
 import delta.io.unified.exceptions.KernelError;
 import delta.io.unified.exceptions.RustKernelException;
-import delta.io.unified.internal.ffi.bindings.CommitVersionGapErrorInfo;
 import delta.io.unified.internal.ffi.bindings.ExternResultUsize;
 import delta.io.unified.internal.ffi.bindings.FfiScope;
 import delta.io.unified.internal.ffi.bindings.KernelErrorInfo;
@@ -79,22 +78,40 @@ class ErrorCallbackTest {
         }
     }
 
-    @Test
-    void commitVersionGapCopiesBothVersionsBeforeTheCallbackReturns() {
+    @ParameterizedTest
+    @ValueSource(strings = {"", "\nbacktrace"})
+    void commitVersionGapPreservesUnsignedVersionsAndDiagnostics(String suffix) {
+        String message = "Expected commit version 2, but the next available commit is "
+            + "18446744073709551615." + suffix;
+        Runtime runtime = FfiRuntime.runtime();
         try (FfiScope owner = FfiScope.confined()) {
-            ErrorCallback callback = new ErrorCallback(owner, FfiRuntime.runtime());
+            ErrorCallback callback = new ErrorCallback(owner, runtime);
             try (FfiScope input = FfiScope.confined()) {
-                CommitVersionGapErrorInfo gap = new CommitVersionGapErrorInfo(FfiRuntime.runtime());
-                gap.useMemory(input.alloc(Struct.size(gap)).pointer());
-                gap.base.code.set(KernelError.CommitVersionGap.discriminant());
-                gap.expected_version.set(2);
-                gap.observed_version.set(5);
-                assertNotNull(callback.captureKernel(Struct.getMemory(gap)));
+                var text = input.allocUtf8(message);
+                captureKernel(callback, KernelError.MissingVersionError.discriminant(),
+                    text.pointer(), text.size());
             }
-            CommitVersionGapException error = assertInstanceOf(
-                CommitVersionGapException.class, callback.toException("commit_files_next"));
+            CommitVersionGapException error = assertInstanceOf(CommitVersionGapException.class,
+                callback.toException("commit_range_commit_files_next"));
             assertEquals(2, error.getExpectedVersion());
-            assertEquals(5, error.getObservedVersion());
+            assertEquals(-1L, error.getObservedVersion());
+            assertEquals(KernelError.MissingVersionError.discriminant(), error.etype());
+            assertEquals(message, error.getMessage());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"Table version 2 is missing or unavailable for this log operation.",
+        "Expected commit version 2, but the next available commit is 18446744073709551616."})
+    void otherMissingVersionMessagesKeepTheirNativeError(String message) {
+        Runtime runtime = FfiRuntime.runtime();
+        try (FfiScope scope = FfiScope.confined()) {
+            ErrorCallback callback = new ErrorCallback(scope, runtime);
+            captureKernel(callback, KernelError.MissingVersionError.discriminant(),
+                utf8(runtime, message), message.length());
+            var error = callback.toException("commit_range_commit_files_next");
+            assertEquals(RustKernelException.class, error.getClass());
+            assertEquals(message, error.getMessage());
         }
     }
 

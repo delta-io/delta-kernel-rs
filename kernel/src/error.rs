@@ -374,6 +374,9 @@ pub enum KernelError {
     MissingVersion(Version),
 
     /// A commit-file iterator observed a later commit after a gap in the requested range.
+    /// The single-pass listing may have no target version for the catalog condition
+    /// `DELTA_VERSIONS_NOT_CONTIGUOUS`. Its display text also supplies both versions to FFI
+    /// callers.
     #[error("Expected commit version {expected}, but the next available commit is {observed}.")]
     CommitVersionGap {
         /// First commit version missing from the iterator.

@@ -9,17 +9,25 @@ public final class CommitVersionGapException extends RustKernelException {
     public CommitVersionGapException(
             String operation, String message, Diagnostics diagnostics,
             long expectedVersion, long observedVersion) {
-        super(operation, KernelError.CommitVersionGap.discriminant(), message, diagnostics);
+        super(operation, KernelError.MissingVersionError.discriminant(), message, diagnostics);
         this.expectedVersion = expectedVersion;
         this.observedVersion = observedVersion;
     }
 
-    /** Returns the first expected commit version that was missing. */
+    /**
+     * Returns the first expected commit version that was missing.
+     * The value preserves the unsigned 64-bit bit pattern. Use {@link Long#toUnsignedString(long)}
+     * for display and {@link Long#compareUnsigned(long, long)} for comparisons.
+     */
     public long getExpectedVersion() {
         return expectedVersion;
     }
 
-    /** Returns the first later commit observed, possibly beyond the requested end. */
+    /**
+     * Returns the first later commit observed, possibly beyond the requested end.
+     * The value preserves the unsigned 64-bit bit pattern. Use {@link Long#toUnsignedString(long)}
+     * for display and {@link Long#compareUnsigned(long, long)} for comparisons.
+     */
     public long getObservedVersion() {
         return observedVersion;
     }
