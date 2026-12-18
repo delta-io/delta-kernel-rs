@@ -16,6 +16,9 @@ pre-release-replacements = [
   { file = "../docs/user-guide/src/getting_started/installation.md", search = "delta_kernel_default_engine = \\{ version = \"[a-z0-9\\.-]+\"", replace = "delta_kernel_default_engine = { version = \"{{version}}\"" },
 ]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 delta_kernel = { path = "../kernel", version = "0.31.0", features = [
   "default-engine-base",

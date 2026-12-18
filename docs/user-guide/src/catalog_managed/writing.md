@@ -21,8 +21,10 @@ A catalog-managed write has four phases:
 
 3. HANDLE RESULT
    Committed: get post-commit snapshot, proceed to publish.
-   Conflict: check the winning commits. If none conflicts, start the next attempt after them and
-   retry. This needs `Committer::get_winning_commits`. Without it, start from a fresh snapshot.
+   Conflict: check the winning commits, for example with `occ::detect_conflicts`. If none
+   conflicts, start the next attempt after them and retry. This needs
+   `Committer::get_winning_commits`. Without it, load a fresh snapshot and recompute
+   the transaction and its reads.
    Retryable: transient I/O error, retry.
 
 4. PUBLISH
@@ -48,6 +50,11 @@ let snapshot = Snapshot::builder_for(path)
 ```
 
 ## Phase 2: Create a transaction and commit
+
+To check conflicts with [optimistic concurrency control (OCC)](https://docs.rs/delta_kernel_default_engine/latest/delta_kernel_default_engine/occ/),
+enable the `occ` feature of `delta_kernel_default_engine` and provide a `PlanExecutor`. Build
+`TxnInputs` from the same snapshot as the transaction. Record your reads and staged changes before
+`commit()`, and keep the read declaration and staging inputs for a retry.
 
 To begin a write, create a transaction with your catalog's `Committer`, add files, and
 call `commit()`:
@@ -108,7 +115,14 @@ Your committer then:
 ## Phase 3: Handle the result
 
 On success, `CommittedTransaction` provides the commit version and a **post-commit
-snapshot** that reflects the newly committed state:
+snapshot** that reflects the newly committed state.
+
+For a conflict, check the winners first. After `NoConflict`, call `into_next_attempt` on the
+same conflict view used for the check. Use its returned snapshot and committer to build the next
+transaction. Call `Reads::for_next_attempt` on the reads you checked, passing the returned
+snapshot. Use the result to rebuild `TxnInputs`.
+Alternatively, rescan and recompute the transaction and its reads. If winners cannot be listed,
+load a fresh snapshot and recompute the transaction and its reads.
 
 ```rust,ignore
 use delta_kernel::transaction::CommitResult;
@@ -138,10 +152,11 @@ match commit_result {
     CommitResult::Conflicted(conflicted) => {
         // Another writer already committed at this version.
         // `conflicted.conflict_version()` returns the version this transaction
-        // attempted. Check the winning commits first. Call
-        // `conflicted.into_next_attempt(&engine)` only if none of them conflicts. It returns the
-        // snapshot after the winning commits. It needs a committer that implements
-        // `get_winning_commits`. Without it, start from a fresh snapshot.
+        // attempted. Check the winning commits first, for example with
+        // `occ::detect_conflicts`. After `NoConflict`, call
+        // `conflicted.into_next_attempt(&engine)` on the same view and follow the
+        // read preservation steps above. If winners cannot be listed, load a fresh
+        // snapshot and recompute the transaction and its reads.
     }
     CommitResult::Retryable(retryable) => {
         // Transient I/O error. `retryable.error` gives the underlying cause;
