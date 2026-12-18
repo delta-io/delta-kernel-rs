@@ -32,7 +32,7 @@ pub(crate) use timestamp_ntz::{
 };
 pub(crate) use type_widening::{
     StagedTypeChange, TypeChange, check_recorded_type_changes, check_staged_type_changes,
-    is_column_type_change_allowed, record_type_changes, stage_type_changes,
+    is_allowed_type_change, is_column_type_change_allowed, record_type_changes, stage_type_changes,
     validate_type_changes_readable,
 };
 

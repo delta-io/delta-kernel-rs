@@ -23,8 +23,8 @@ pub(crate) use crate::expressions::{ColumnName, column_name};
 use crate::reserved_field_ids::FILE_NAME;
 use crate::schema::collation_utils::rewrite_collation_field_prefix;
 use crate::table_features::{
-    ColumnMappingMode, StaleAnnotationPolicy, validate_and_extract_column_mapping_annotations,
-    validate_column_mapping_id,
+    ColumnMappingMode, StaleAnnotationPolicy, is_allowed_type_change,
+    validate_and_extract_column_mapping_annotations, validate_column_mapping_id,
 };
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::{CollectInto, require};
@@ -2216,9 +2216,11 @@ impl PrimitiveType {
     /// Returns `true` if this primitive type is compatible with `target` for reading
     /// `stats_parsed` or `partitionValues_parsed` columns from checkpoint parquet files.
     ///
-    /// This is a superset of [`can_widen_to`]: it includes all Delta protocol type widening
-    /// rules plus physical Parquet encoding accommodations for checkpoint interop (see
-    /// [`is_checkpoint_cast_compatible`]).
+    /// This is a superset of [`can_widen_to`] plus physical Parquet encoding accommodations for
+    /// checkpoint interop (see [`is_checkpoint_cast_compatible`]). Statistics also accept every
+    /// type change the type widening table feature allows, such as `integer` -> `double`: a
+    /// checkpoint written before a column was widened keeps its statistics at the old type, which
+    /// the engine's Parquet reader casts to the new one.
     ///
     /// [`can_widen_to`]: PrimitiveType::can_widen_to
     /// [`is_checkpoint_cast_compatible`]: PrimitiveType::is_checkpoint_cast_compatible
@@ -2230,6 +2232,11 @@ impl PrimitiveType {
         self == target
             || self.can_widen_to(target)
             || self.is_checkpoint_cast_compatible(target, kind)
+            || (kind == CheckpointFieldKind::Stats
+                && is_allowed_type_change(
+                    &DataType::Primitive(self.clone()),
+                    &DataType::Primitive(target.clone()),
+                ))
     }
 }
 
