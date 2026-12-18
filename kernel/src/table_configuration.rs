@@ -1101,6 +1101,8 @@ impl TableConfiguration {
 
     // TODO(#3020): Unify scan-state schema construction and write-context serialization to call
     // this.
+    /// The logical partition fields of this table, each with its physical name.
+    #[internal_api]
     pub(crate) fn physical_partition_fields(
         &self,
     ) -> impl Iterator<Item = (&StructField, &str)> + '_ {
@@ -1117,6 +1119,15 @@ impl TableConfiguration {
                 }
                 field.map(|field| (field, field.physical_name(column_mapping_mode)))
             })
+    }
+
+    /// The nullable physical partition fields with their logical types.
+    #[internal_api]
+    pub(crate) fn physical_partition_schema(&self) -> KernelResult<StructType> {
+        let fields = self
+            .physical_partition_fields()
+            .map(|(field, name)| StructField::nullable(name, field.data_type().clone()));
+        StructType::try_new(fields)
     }
 
     /// Validates that all feature requirements for a given feature are satisfied.

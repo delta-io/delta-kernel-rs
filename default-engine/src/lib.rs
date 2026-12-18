@@ -34,6 +34,9 @@ pub mod executor;
 pub mod file_stream;
 pub mod filesystem;
 pub mod json;
+#[cfg(feature = "occ")]
+#[allow(dead_code, unused_imports)]
+mod occ;
 pub mod parquet;
 pub mod rest_store;
 pub mod stats;
