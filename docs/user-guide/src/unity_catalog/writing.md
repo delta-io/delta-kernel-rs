@@ -123,6 +123,7 @@ Parquet files and staging their metadata.
 Call `txn.commit()` with the committer to stage the commit and ratify it through UC.
 
 ```rust,ignore
+use delta_kernel::KernelError;
 use delta_kernel::transaction::CommitResult;
 
 match txn.commit(&engine, &committer)? {
@@ -134,22 +135,30 @@ match txn.commit(&engine, &committer)? {
         // Proceed to publish (next step)
     }
     CommitResult::Conflicted(conflicted) => {
-        // Another writer committed this version first. Rebase onto the new
-        // snapshot and retry. UCCommitter does not retry at this level.
+        // Another writer committed first. The view lists the winning commits.
     }
     CommitResult::Retryable(_retryable) => {
         // Transient I/O or server error after the UC HTTP client's own retry
         // budget was exhausted. Retry the commit from scratch.
     }
+    _ => return Err(KernelError::generic("unknown commit result").into()),
 }
 ```
 
 The REST client automatically retries transport-level failures (HTTP 5xx, connection errors)
 according to the retry knobs on `ClientConfigBuilder`. See [Client configuration and
 retries](./overview.md#client-configuration-and-retries).  Once that budget is exhausted,
-`UCCommitter` surfaces the failure as `CommitResult::Retryable`. Transaction-level retries
-(including rebasing after a `CommitResult::Conflicted`) are the connector's responsibility;
-`UCCommitter` does not retry commits itself.
+`UCCommitter` surfaces the failure as `CommitResult::Retryable`. Retries, including starting from a
+fresh snapshot after a conflict, are the connector's responsibility. `UCCommitter` does not retry
+commits itself.
+
+`UCCommitter` lists the winning commits from the published log and the catalog's ratified staged
+commits. When a commit conflicts, `commit` returns `CommitResult::Conflicted` with a
+`ConflictView`. A conflict at version 0 (a table creation race) is an error instead, because
+`UCCommitter` does not list the winners of version 0. Check the table for the winning commits before
+you write again. If the UC client replays a commit request, the first winner can be your own commit.
+For the mitigation, see the
+[`ConflictView` rustdoc](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.ConflictView.html).
 
 Under the hood, `UCCommitter::commit` does two things for versions >= 1:
 
@@ -246,6 +255,7 @@ checkpointing fails because it can only operate on published versions.
 
 ```rust,ignore
 use std::sync::Arc;
+use delta_kernel::KernelError;
 use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
 use delta_kernel_unity_catalog::{snapshot_builder_from_load_table, UCCommitter};
 use unity_catalog_delta_client_api::{Operation, TableIdentifier};
@@ -307,8 +317,9 @@ match txn.commit(&engine, &committer)? {
         // Checkpoint the published snapshot
         published_snapshot.checkpoint(&engine, None)?;
     }
-    CommitResult::Conflicted(_) => { /* rebase and retry */ }
+    CommitResult::Conflicted(_) => { /* another writer committed first */ }
     CommitResult::Retryable(_) => { /* retry the commit */ }
+    _ => return Err(KernelError::generic("unknown commit result").into()),
 }
 ```
 
