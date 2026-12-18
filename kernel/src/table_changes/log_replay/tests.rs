@@ -1822,7 +1822,7 @@ fn setup_duplicate_roots() -> TableChangesReplayCase {
     let (engine, table_root) = setup_adaptive_metadata_table();
     let first_root = LastManifestCommit::new(1, 0).unwrap();
     let matching_root = LastManifestCommit::new(1, 1).unwrap();
-    let checkpoint = minimal_checkpoint_action("_delta_log/_manifests/root.avro", 1).unwrap();
+    let checkpoint = minimal_checkpoint_action("_delta_log/_manifests/root.avro", 0).unwrap();
     let rows = vec![
         commit_info_line(2, Some(&first_root)),
         commit_info_line(2, Some(&matching_root)),

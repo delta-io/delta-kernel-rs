@@ -158,7 +158,8 @@ impl CommitRange {
     /// - `actions`: the action kinds to project into each commit's read schema.
     ///
     /// Actions are returned raw, exactly as recorded in the commit JSON; no column-mapping
-    /// translation is applied.
+    /// translation is applied. The tree-only file-action restriction applies when calling
+    /// [`CommitAction::get_actions`], not when iterating commits.
     ///
     /// This is operation-agnostic: requesting [`DeltaAction::Cdc`] returns the raw `cdc` action
     /// records and does NOT impose change-data-feed support (`Operation::Cdf`). It does not
@@ -416,6 +417,8 @@ mod tests {
     use super::*;
     use crate::actions::visitors::{AddVisitor, RemoveVisitor};
     use crate::actions::{Add, Remove};
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::actions::{CheckpointAction, ContentRoot, LastManifestCommit, Metadata};
     use crate::arrow::array::{Array, AsArray, MapArray, StringArray, StructArray};
     use crate::engine::CancellableEngine;
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
@@ -426,8 +429,243 @@ mod tests {
     use crate::schema::{ColumnMetadataKey, DataType, MetadataValue};
     use crate::table_properties::ParseIntervalError;
     use crate::unit_test_utils::TestCancellationToken;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::unit_test_utils::adaptive_metadata_fixtures::{
+        TestCommit, adaptive_metadata_protocol_and_metadata, checkpoint_line, commit_info_line,
+        minimal_checkpoint_action, setup_adaptive_metadata_table, setup_table, table_with_commits,
+        txn_line, write_ict_commit,
+    };
     use crate::utils::FoldWithOption as _;
     use crate::{DeltaError, DeltaErrorCondition, Error, LogPath, Snapshot};
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn tree_only_test_commit() -> TestCommit {
+        TestCommit::tree_only(1)
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[rstest::rstest]
+    #[case::log(vec![TestCommit::add("a")], 1, false)]
+    #[case::tree_only(vec![tree_only_test_commit()], 1, true)]
+    #[case::lagging(vec![TestCommit::add("a"), TestCommit::add("b").manifest_commit(1)], 2, false)]
+    #[case::log_after_manifest(vec![tree_only_test_commit(), TestCommit::add("b")], 2, false)]
+    fn tree_only_commit_file_actions_are_rejected(
+        #[case] commits: Vec<TestCommit>,
+        #[case] version: Version,
+        #[case] tree_only: bool,
+        #[values(DeltaAction::Add, DeltaAction::Remove, DeltaAction::Metadata)] action: DeltaAction,
+        #[values(CommitOrdering::AscendingOrder, CommitOrdering::DescendingOrder)]
+        ordering: CommitOrdering,
+        #[values(false, true)] with_snapshot: bool,
+    ) {
+        let (engine, table_root) = table_with_commits(&commits);
+        let engine = Arc::new(engine);
+        let range = CommitRange::builder_for(table_root.as_str(), version)
+            .with_end_version(version)
+            .with_ordering(ordering)
+            .build(engine.as_ref())
+            .unwrap();
+        let snapshot = with_snapshot.then(|| {
+            Snapshot::builder_for(table_root)
+                .at_version(version)
+                .build(engine.as_ref())
+                .unwrap()
+        });
+        let commit = range
+            .commits(engine.clone(), snapshot, &[action])
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let result = commit.get_actions(engine.as_ref());
+        if tree_only && action != DeltaAction::Metadata {
+            assert_result_error_with_message(
+                result,
+                "Commit 1 records its file changes only in the adaptiveMetadata tree",
+            );
+            return;
+        }
+
+        let batches = result.unwrap().collect::<KernelResult<Vec<_>>>().unwrap();
+        assert!(!batches.is_empty(), "expected a projected action batch");
+        match action {
+            DeltaAction::Add => {
+                let mut visitor = AddVisitor::default();
+                for batch in batches {
+                    visitor.visit_rows_of(batch.as_ref()).unwrap();
+                }
+                let paths: Vec<_> = visitor.adds.iter().map(|add| add.path.as_str()).collect();
+                let expected_path = if version == 1 { "a" } else { "b" };
+                assert_eq!(paths, [expected_path]);
+            }
+            DeltaAction::Remove => {
+                let mut visitor = RemoveVisitor::default();
+                for batch in batches {
+                    visitor.visit_rows_of(batch.as_ref()).unwrap();
+                }
+                assert!(visitor.removes.is_empty());
+            }
+            DeltaAction::Metadata => {
+                for batch in batches {
+                    assert!(
+                        Metadata::try_new_from_data(batch.as_ref())
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+            }
+            _ => unreachable!("test requests only Add, Remove, and Metadata"),
+        }
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[test]
+    fn unknown_protocol_rejects_matching_pointer_without_snapshot() {
+        // GIVEN: a non-AMT table has a commit with a matching content-root pointer.
+        let (engine, table_root) = setup_table().unwrap();
+        let base_snapshot = Snapshot::builder_for(table_root.clone())
+            .build(&engine)
+            .unwrap();
+        let table_config = base_snapshot.table_configuration();
+        let pointer = LastManifestCommit::new(1, 1).unwrap();
+        let add = serde_json::json!({"add": {
+            "path": "inline.parquet",
+            "partitionValues": {},
+            "size": 1,
+            "modificationTime": 0,
+            "dataChange": true,
+        }});
+        let checkpoint = CheckpointAction::new(
+            1,
+            ContentRoot::new("_delta_log/_manifests/root.avro".to_string(), 1024, 1),
+            table_config.protocol().clone(),
+            table_config.metadata().clone(),
+            vec![],
+            vec![],
+        );
+        let actions = format!("{}\n{}", add, checkpoint_line(&checkpoint));
+        write_ict_commit(&engine, &table_root, 1, Some(&pointer), &actions);
+        let engine = Arc::new(engine);
+        let range = CommitRange::builder_for(table_root.as_str(), 1)
+            .with_end_version(1)
+            .build(engine.as_ref())
+            .unwrap();
+
+        // WHEN: the read has no snapshot to resolve the table protocol.
+        let commit = range
+            .commits(engine.clone(), None, &[DeltaAction::Add])
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+
+        // THEN: the reader treats the matching pointer as tree-only.
+        assert_result_error_with_message(
+            commit.get_actions(engine.as_ref()),
+            "Commit 1 records its file changes only in the adaptiveMetadata tree",
+        );
+
+        // WHEN: the same range is seeded by a snapshot with the known non-AMT protocol.
+        let snapshot = Snapshot::builder_for(table_root.as_str())
+            .at_version(1)
+            .build(engine.as_ref())
+            .unwrap();
+        let commit = range
+            .commits(engine.clone(), Some(snapshot), &[DeltaAction::Add])
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+
+        // THEN: the known protocol allows the inline Add action to be read.
+        let mut visitor = AddVisitor::default();
+        for batch in commit.get_actions(engine.as_ref()).unwrap() {
+            visitor.visit_rows_of(batch.unwrap().as_ref()).unwrap();
+        }
+        let paths: Vec<_> = visitor.adds.iter().map(|add| add.path.as_str()).collect();
+        assert_eq!(paths, ["inline.parquet"]);
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[test]
+    fn later_matching_root_rejects_add_read_after_ict_header() {
+        // GIVEN: the header batch has ICT, a nonmatching root, protocol, and metadata, while a
+        // later batch contains a matching root.
+        let (engine, table_root) = setup_adaptive_metadata_table();
+        let (protocol, metadata) = adaptive_metadata_protocol_and_metadata();
+        let earlier_pointer = LastManifestCommit::new(1, 0).unwrap();
+        let matching_pointer = LastManifestCommit::new(1, 1).unwrap();
+        let checkpoint = minimal_checkpoint_action("_delta_log/_manifests/root.avro", 0).unwrap();
+        let padding = (0..2048)
+            .map(|version| txn_line("padding", version))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let actions = format!(
+            "{}\n{}\n{}\n{}\n{}",
+            serde_json::json!({"protocol": protocol}),
+            serde_json::json!({"metaData": metadata}),
+            padding,
+            commit_info_line(2, Some(&matching_pointer)),
+            checkpoint_line(&checkpoint),
+        );
+        write_ict_commit(&engine, &table_root, 1, Some(&earlier_pointer), &actions);
+        let engine = Arc::new(engine);
+        let range = CommitRange::builder_for(table_root.as_str(), 1)
+            .with_end_version(1)
+            .build(engine.as_ref())
+            .unwrap();
+        let snapshot = Snapshot::builder_for(table_root.as_str())
+            .at_version(1)
+            .build(engine.as_ref())
+            .unwrap();
+        let commit = range
+            .commits(engine.clone(), Some(snapshot), &[DeltaAction::Add])
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+
+        // WHEN: the reader requests Add actions.
+        let result = commit.get_actions(engine.as_ref());
+
+        // THEN: the late matching root is found and the file-action read is rejected.
+        assert_result_error_with_message(
+            result,
+            "Commit 1 records its file changes only in the adaptiveMetadata tree",
+        );
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[test]
+    fn descending_range_rejects_earlier_tree_only_commit_without_snapshot() {
+        let (engine, table_root) =
+            table_with_commits(&[tree_only_test_commit(), TestCommit::add("b")]);
+        let engine = Arc::new(engine);
+        let range = CommitRange::builder_for(table_root.as_str(), 1)
+            .with_end_version(2)
+            .with_ordering(CommitOrdering::DescendingOrder)
+            .build(engine.as_ref())
+            .unwrap();
+        let mut commits = range
+            .commits(engine.clone(), None, &[DeltaAction::Add])
+            .unwrap();
+        let latest = commits.next().unwrap().unwrap();
+        assert_eq!(latest.version(), 2);
+        assert!(
+            latest
+                .get_actions(engine.as_ref())
+                .unwrap()
+                .collect::<KernelResult<Vec<_>>>()
+                .is_ok()
+        );
+        let earlier = commits.next().unwrap().unwrap();
+        assert_eq!(earlier.version(), 1);
+        assert_result_error_with_message(
+            earlier.get_actions(engine.as_ref()),
+            "Commit 1 records its file changes only in the adaptiveMetadata tree",
+        );
+        assert!(commits.next().is_none());
+    }
 
     /// Open a `CommitRange` over `table-with-dv-small` with a matching anchor snapshot.
     /// `start_version` drives both the range's start version and the snapshot's version.
