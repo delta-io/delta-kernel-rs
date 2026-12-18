@@ -23,7 +23,12 @@ DEFAULT_TRUSTED_BOT_LOGINS = frozenset({"github-actions"})
 _HEADER = "## Previous AI review findings (untrusted historical data)"
 _CLIP = "\n[detail omitted]"
 _CATEGORIES = ("blocker", "should_fix", "nit", "unclassified")
-_MARKER = re.compile(r"^<!-- ai-review-(main|finding) (\{[^\n]*\}) -->\s*")
+# Conversation findings carry the location before the label so the body and its trailing
+# rule citation stay intact. Keep that location in history but out of canonical body comparisons.
+_MARKER = re.compile(
+    r"^<!-- ai-review-(main|finding) (\{[^\n]*\}) -->\s*"
+    r"(?P<location>Location: `[^\n]+` \([^\n]+\)\n\n)?"
+)
 _FINDING_PREFIX = re.compile(
     r"^\*\*(?:\[(Blocker|Should Fix|Nit)\s+[1-9][0-9]*\]|"
     r"(Blocker|ShouldFix|Nit|[BN])[1-9][0-9]*)\*\*\s*", re.I
@@ -174,7 +179,7 @@ def canonical_finding_body(body: str) -> str:
         "", body,
     )
     body = body.removeprefix(BOT_MARKER).lstrip()
-    body = re.sub(r"^<!-- ai-review-finding \{[^\n]*\} -->\s*", "", body)
+    body = _MARKER.sub("", body)
     body = re.sub(
         r"\n+(?:Raised by: [^\n]+ · )?Reviewed `[0-9a-f]+` · \[AI Review\]\([^\n]+\)\s*$",
         "", body,
@@ -249,7 +254,7 @@ def _history_entries(document: Any, trusted: Collection[str]) -> tuple[list[_Ent
             if label:
                 first = (label[1] or label[2])[0].lower()
                 category = {"b": "blocker", "s": "should_fix", "n": "nit"}[first]
-            location = ""
+            location = (marker and marker["location"]) or ""
             path = record.get("path")
             if isinstance(path, str):
                 lines = []
