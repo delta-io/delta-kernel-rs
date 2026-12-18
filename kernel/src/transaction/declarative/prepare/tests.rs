@@ -547,6 +547,7 @@ fn commits_deletion_vector_replacement(
     #[case] include_unmatched: bool,
     #[values(false, true)] extended_stats: bool,
 ) -> Result<()> {
+    // GIVEN: scan an active file before or after its first DV, optionally with historical stats.
     let (url, _dir) = crate::unit_test_utils::copy_test_table("table-with-dv-small")?;
     let executor = Arc::new(SyncPlanExecutor::default());
     let engine =
@@ -589,6 +590,8 @@ fn commits_deletion_vector_replacement(
     if extended_stats {
         files = files.project_patch(|p| {
             p.drop("stats")
+                .drop_at([STATS_PARSED_NAME], "maxValues")
+                .drop_at([STATS_PARSED_NAME], TIGHT_BOUNDS)
                 .append_at(
                     [STATS_PARSED_NAME],
                     StructField::not_null("extension", DataType::STRING),
@@ -600,6 +603,8 @@ fn commits_deletion_vector_replacement(
                     lit(17i64),
                 )
         })?;
+        original.as_object_mut().unwrap().remove("maxValues");
+        original.as_object_mut().unwrap().remove(TIGHT_BOUNDS);
         original["extension"] = json!("custom");
         original["minValues"]["historical"] = json!(17);
     }
@@ -615,16 +620,36 @@ fn commits_deletion_vector_replacement(
         .with_execution_mode::<Declarative>()
         .build(&engine)?;
     txn.commit_timestamp = 1234;
-    txn.stage_deletion_vector_updates_ref(descriptors, files)?;
+    let fresh = make_ref(
+        &executor,
+        &[add_with_stats("fresh", Stats::with_num_records(3))
+            .with_stats_schema(txn.stats_schema()?)],
+    )?;
+    // WHEN: commit the DV update and an ordinary Add with the transaction's write stats schema.
+    if version == 0 {
+        txn.stage_file_additions_ref(fresh)?;
+        txn.stage_deletion_vector_updates_ref(descriptors, files)?;
+    } else {
+        txn.stage_deletion_vector_updates_ref(descriptors, files)?;
+        txn.stage_file_additions_ref(fresh)?;
+    }
     txn.commit_declarative(&engine, &FileSystemCommitter)?
         .unwrap_committed();
+    // THEN: only the replacement Add is widened, and both DV actions preserve the scan fields.
     let committed = crate::Snapshot::builder_for(url.clone()).build(&engine)?;
     let adds = test_utils::read_actions_from_commit(&url, committed.version(), "add").unwrap();
     let removes =
         test_utils::read_actions_from_commit(&url, committed.version(), "remove").unwrap();
-    assert_eq!((adds.len(), removes.len()), (1, 1));
-    assert_eq!(adds[0]["deletionVector"], new_dv);
-    assert_eq!(adds[0]["dataChange"], true);
+    assert_eq!((adds.len(), removes.len()), (2, 1));
+    let fresh = adds.iter().find(|add| add["path"] == "fresh").unwrap();
+    let fresh_stats: serde_json::Value =
+        serde_json::from_str(fresh["stats"].as_str().unwrap()).unwrap();
+    assert_eq!(fresh_stats["numRecords"], 3);
+    assert!(fresh_stats.get("extension").is_none());
+    assert!(fresh_stats["minValues"].get("historical").is_none());
+    let replacement = adds.iter().find(|add| add["path"] == old["path"]).unwrap();
+    assert_eq!(replacement["deletionVector"], new_dv);
+    assert_eq!(replacement["dataChange"], true);
     assert_eq!(removes[0]["dataChange"], true);
     assert_eq!(removes[0]["deletionTimestamp"], 1234);
     assert_eq!(
@@ -639,17 +664,25 @@ fn commits_deletion_vector_replacement(
         "tags",
         "partitionValues",
     ] {
-        assert_eq!(adds[0][field], old[field]);
+        assert_eq!(replacement[field], old[field]);
     }
     let mut active = Vec::new();
     for batch in committed.scan_builder().build()?.scan_metadata(&engine)? {
         active = batch?.visit_scan_files(active, |files, file| files.push(file))?;
     }
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].dv_info.cardinality()?, Some(6));
+    assert_eq!(active.len(), 2);
+    assert_eq!(
+        active
+            .iter()
+            .find(|file| file.path != "fresh")
+            .unwrap()
+            .dv_info
+            .cardinality()?,
+        Some(6)
+    );
     original["tightBounds"] = json!(false);
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(adds[0]["stats"].as_str().unwrap()).unwrap(),
+        serde_json::from_str::<serde_json::Value>(replacement["stats"].as_str().unwrap()).unwrap(),
         original,
     );
     Ok(())
@@ -700,7 +733,7 @@ fn only_matching_paths_produce_dv_updates(
     )?;
     // WHEN: the transaction projects the matched paths before validation.
     txn.stage_deletion_vector_updates_ref(descriptors, scan)?;
-    let dv_updates = txn.prepare_dv_updates(&executor, &stats_schema)?.unwrap();
+    let dv_updates = txn.prepare_dv_updates(&executor)?.unwrap();
     let plan = PlanBuilder::relation_source(dv_updates.clone()).build()?;
 
     // THEN: each matched path has one Add and one Remove in separate retained rows.
@@ -720,7 +753,7 @@ fn only_matching_paths_produce_dv_updates(
             let path = action["path"].as_string::<i32>().value(row);
             let bounds = action["stats"].as_struct()["tightBounds"].as_boolean();
             assert!(bounds.is_valid(row) && bounds.value(row));
-            assert!(batch["isDvUpdate"].as_boolean().value(row));
+            assert!(batch["replacedDv"].as_struct().is_valid(row));
             assert_eq!(batch["path"].as_string::<i32>().value(row), path);
             paths.push(path.to_owned());
         }
@@ -739,6 +772,8 @@ fn only_matching_paths_produce_dv_updates(
 #[rstest]
 #[case::preserve(None)]
 #[case::missing_base_id(Some(("baseRowId", json!(null))))]
+#[case::negative_base_id(Some(("baseRowId", json!(-1))))]
+#[case::missing_commit_version(Some(("defaultRowCommitVersion", json!(null))))]
 #[case::negative_commit_version(Some(("defaultRowCommitVersion", json!(-1))))]
 fn dv_replacements_validate_and_preserve_row_ids(
     #[case] invalid_field: Option<(&str, serde_json::Value)>,
@@ -880,6 +915,7 @@ fn stage_descriptors(
 
 #[rstest]
 #[case::same_dv_id("sameDvId", "same DV identity")]
+#[case::decreasing_cardinality("smallerDv", "cardinality must not decrease")]
 #[case::null_descriptor("nullDv", "storageType")]
 #[case::invalid_new_descriptor("newOffset", "inline deletion vectors must not carry an offset")]
 #[case::invalid_old_descriptor("oldOffset", "inline deletion vectors must not carry an offset")]
@@ -911,6 +947,11 @@ fn invalid_deletion_vector_transaction_leaves_log_unchanged(
         "sameDvId" => {
             old_dv = dv;
             new_dv["cardinality"] = json!(2);
+        }
+        "smallerDv" => {
+            old_dv = dv;
+            old_dv["cardinality"] = json!(2);
+            old_dv["pathOrInlineDv"] = json!("11111");
         }
         "nullDv" => new_dv = serde_json::Value::Null,
         "newOffset" => new_dv["offset"] = json!(0),
@@ -974,6 +1015,7 @@ fn dv_commit_checks_effective_table_features(
     #[case] has_update: bool,
     #[case] expected: Option<&str>,
 ) -> Result<()> {
+    // GIVEN: an existing table with the requested DV and append-only properties.
     let dir = tempfile::tempdir().map_err(KernelError::from)?;
     let executor = Arc::new(SyncPlanExecutor::default());
     let engine =
@@ -1006,7 +1048,9 @@ fn dv_commit_checks_effective_table_features(
     let descriptors = stage_descriptors(&executor,has_update.then(||json!({
         "path":"file","deletionVector":{"storageType":"i","pathOrInlineDv":"00000","sizeInBytes":4,"cardinality":1}
     })))?;
+    // WHEN: stage the requested updates against the effective table configuration.
     let staged = txn.stage_deletion_vector_updates_ref(descriptors, scan);
+    // THEN: staging requires DVs enabled, and commit enforces append-only semantics.
     if !dv_enabled {
         assert_result_error_with_message(staged, expected.unwrap());
         assert!(txn.staged_data_changes.dv_updates.is_empty());

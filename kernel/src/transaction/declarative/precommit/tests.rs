@@ -164,6 +164,62 @@ fn record_count_is_present_and_non_negative(
 }
 
 #[rstest]
+#[case::neither(false, false, None)]
+#[case::adds(true, false, Some("fresh"))]
+#[case::dvs(false, true, Some("replacement"))]
+#[case::both(true, true, Some("numRecords"))]
+fn record_count_check_selects_action_types(
+    #[case] include_adds: bool,
+    #[case] include_dvs: bool,
+    #[case] error: Option<&str>,
+) -> KernelResult<()> {
+    // GIVEN: both types of Add have invalid counts.
+    let executor = SyncPlanExecutor::default();
+    let add = make_ref(
+        &executor,
+        &[add_with_stats("fresh", Stats::with_num_records(-1))],
+    )?;
+    let updates = stage_rows(
+        &executor,
+        precommit_input_schema(&STATS_SCHEMA)?,
+        [json!({"add": {"path": "replacement", "stats":{"numRecords":-2}}, "replacedDv":{}})],
+    )?;
+    let checks: CheckList = vec![Box::new(NumRecordsCheck {
+        include_adds,
+        include_dvs,
+    })];
+    // WHEN: pre-commit runs with this combination of selected action types.
+    let plan = build_plan(&[add], &[], &checks, &STATS_SCHEMA, Some(&updates))?;
+    // THEN: only selected action types can produce a record-count error.
+    assert_result(
+        validate_result(executor.execute_plan_into(plan)?, &checks),
+        error,
+    )
+}
+
+#[test]
+fn clustering_stats_check_skips_dv_replacements_with_logical_null_counts() -> KernelResult<()> {
+    // GIVEN: tight stats describe eight live nulls in a file with ten physical rows.
+    let executor = SyncPlanExecutor::default();
+    let updates = stage_rows(
+        &executor,
+        precommit_input_schema(&STATS_SCHEMA)?,
+        [json!({
+            "add":{"path":"replacement","stats":{"numRecords":10,"nullCount":{"physical.id":8}}},
+            "replacedDv":{"cardinality":2}
+        })],
+    )?;
+    let checks: CheckList = vec![Box::new(ClusteringStatsCheck::new([(
+        ColumnName::new(["physical.id"]),
+        DataType::LONG,
+    )])?)];
+    // WHEN: the file's stats are carried over to a DV replacement.
+    let plan = build_plan(&[], &[], &checks, &STATS_SCHEMA, Some(&updates))?;
+    // THEN: missing min/max for this column does not fail the commit.
+    validate_result(executor.execute_plan_into(plan)?, &checks)
+}
+
+#[rstest]
 #[case::empty(&[], None)]
 #[case::missing(&[add_with_stats("part", stats(None, None, None, None))],
     Some("[nullCount, minValues, maxValues]"))]
@@ -459,16 +515,15 @@ fn build_plan_rejects_unknown_check_name() {
     .append(StructField::nullable("extension", DataType::STRING)))]
 #[case::reordered_stats(SchemaStructPatchBuilder::new()
     .drop("numRecords").append(StructField::nullable("numRecords", DataType::LONG)))]
-fn dv_update_flag_marks_both_generated_actions(
+fn replaced_dv_marks_both_generated_actions(
     #[case] stats_patch: SchemaStructPatchBuilder,
 ) -> KernelResult<()> {
     // GIVEN: one ordinary Add and Remove, and one DV replacement at a third path.
     let executor = SyncPlanExecutor::default();
-    let stats_schema = Arc::new(stats_patch.build(&STATS_SCHEMA)?);
+    let dv_stats_schema = stats_patch.build(&STATS_SCHEMA)?;
     let add = make_ref(
         &executor,
-        &[add_with_stats("new", Stats::with_num_records(7))
-            .with_stats_schema(stats_schema.clone())],
+        &[add_with_stats("new", Stats::with_num_records(7))],
     )?;
     let remove = stage_rows(
         &executor,
@@ -477,12 +532,12 @@ fn dv_update_flag_marks_both_generated_actions(
     )?;
     let dv_updates = stage_rows(
         &executor,
-        precommit_input_schema(&stats_schema)?,
+        precommit_input_schema(&dv_stats_schema)?,
         [
             json!({"add": {"path": "dv", "baseRowId": 10, "defaultRowCommitVersion": 3,
                            "stats": {"numRecords": 5}},
-                   "path": "dv", "isDvUpdate": true}),
-            json!({"remove": {"path": "dv"}, "path": "dv", "isDvUpdate": true}),
+                   "path": "dv", "replacedDv": {"cardinality": 2}}),
+            json!({"remove": {"path": "dv"}, "path": "dv", "replacedDv": {"cardinality": 2}}),
         ],
     )?;
 
@@ -490,21 +545,22 @@ fn dv_update_flag_marks_both_generated_actions(
     #[derive(ToSchema, TryFromStructData)]
     struct Row {
         path: String,
-        is_dv_update: bool,
+        old_cardinality: Option<i64>,
         base_row_id: Option<i64>,
         default_row_commit_version: Option<i64>,
         num_records: Option<i64>,
     }
-    let input = build_input(&[add], &[remove], &stats_schema, Some(&dv_updates))?;
+    let input = build_input(&[add], &[remove], &STATS_SCHEMA, Some(&dv_updates))?;
+    assert!(!input.schema().contains(NUM_RECORDS));
     assert!(schemas_identical(
         input.schema(),
-        precommit_input_schema(&stats_schema)?.as_ref()
+        precommit_input_schema(&STATS_SCHEMA)?.as_ref()
     ));
     let input = input
         .project(
             Expression::struct_from([
                 col!("path"),
-                col!("isDvUpdate"),
+                col!("replacedDv.cardinality"),
                 col!("add.baseRowId"),
                 col!("add.defaultRowCommitVersion"),
                 col!("add.stats.numRecords"),
@@ -520,7 +576,7 @@ fn dv_update_flag_marks_both_generated_actions(
         .map(|r| {
             (
                 r.path.as_str(),
-                r.is_dv_update,
+                r.old_cardinality,
                 r.base_row_id,
                 r.default_row_commit_version,
                 r.num_records,
@@ -531,10 +587,10 @@ fn dv_update_flag_marks_both_generated_actions(
     assert_eq!(
         actual,
         [
-            ("dv", true, None, None, None),
-            ("dv", true, Some(10), Some(3), Some(5)),
-            ("new", false, None, None, Some(7)),
-            ("old", false, None, None, None),
+            ("dv", Some(2), None, None, None),
+            ("dv", Some(2), Some(10), Some(3), Some(5)),
+            ("new", None, None, None, Some(7)),
+            ("old", None, None, None, None),
         ]
     );
     Ok(())
