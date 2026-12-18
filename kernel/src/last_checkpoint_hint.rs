@@ -112,6 +112,13 @@ pub(crate) enum CheckpointType {
     Unknown,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HintIssue {
+    Warn(String),
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    Debug(String),
+}
+
 // `Serialize` is hand-written rather than derived so it can refuse `Unknown`: that variant is a
 // read-only fallback sentinel with no wire representation a writer should produce, and the derived
 // impl would emit the bogus string `"Unknown"`. Kernel never writes `Unknown` today, so this only
@@ -421,39 +428,41 @@ impl LastCheckpointHint {
         ))
     }
 
-    /// Returns why the hint is unsupported, or `None` when its checkpoint fields are consistent.
+    /// Returns why the hint is unsupported and the level used to log it.
     #[cfg(feature = "adaptive-metadata-in-dev")]
-    fn unsupported_format_reason(&self) -> Option<String> {
+    fn unsupported_format_reason(&self) -> Option<HintIssue> {
         match (
             self.checkpoint_type,
             &self.amt_checkpoint,
             &self.v2_checkpoint,
         ) {
             (Some(CheckpointType::Unknown), _, _) => {
-                Some("has an unrecognized checkpointType".into())
+                Some(HintIssue::Warn("has an unrecognized checkpointType".into()))
             }
             (Some(CheckpointType::AdaptiveMetadataTree), None, _) => {
-                Some("AMT hint has no amtCheckpoint".into())
+                Some(HintIssue::Warn("AMT hint has no amtCheckpoint".into()))
             }
-            (None, Some(_), _) => {
-                Some("has amtCheckpoint without an AdaptiveMetadataTree type".into())
-            }
-            (_, Some(_), Some(_)) => Some("has both amtCheckpoint and v2Checkpoint".into()),
+            (None, Some(_), _) => Some(HintIssue::Warn(
+                "has amtCheckpoint without an AdaptiveMetadataTree type".into(),
+            )),
+            (_, Some(_), Some(_)) => Some(HintIssue::Warn(
+                "has both amtCheckpoint and v2Checkpoint".into(),
+            )),
             (Some(CheckpointType::AdaptiveMetadataTree), Some(amt), None) => {
                 let action = amt.checkpoint.as_ref()?;
                 let action_version = action.version();
                 if Version::try_from(action_version) != Ok(self.version) {
-                    Some(format!(
+                    Some(HintIssue::Warn(format!(
                         "AMT hint at version {} embeds a checkpoint action at version {action_version}",
                         self.version
-                    ))
+                    )))
                 } else if action.content_root_version() != action_version {
-                    Some(format!(
+                    Some(HintIssue::Debug(format!(
                         "AMT hint at version {} embeds a checkpoint action with contentRoot.version {} and \
                          checkpointMetadata.version {action_version}",
                         self.version,
                         action.content_root_version()
-                    ))
+                    )))
                 } else {
                     None
                 }
@@ -464,9 +473,9 @@ impl LastCheckpointHint {
 
     /// Without manifest support, a tagged hint cannot identify a conventional checkpoint.
     #[cfg(not(feature = "adaptive-metadata-in-dev"))]
-    fn unsupported_format_reason(&self) -> Option<String> {
+    fn unsupported_format_reason(&self) -> Option<HintIssue> {
         self.checkpoint_type
-            .map(|_| "has an unsupported checkpointType".into())
+            .map(|_| HintIssue::Warn("has an unsupported checkpointType".into()))
     }
 
     /// Parses a hint from raw `_last_checkpoint` bytes, dropping oversized fields so the retained
@@ -552,14 +561,21 @@ impl LastCheckpointHint {
                     // is unrecognized or its AMT fields are inconsistent. Such a hint is dropped so
                     // the reader falls back to log replay.
                     .filter(|hint| {
-                        if let Some(problem) = hint.unsupported_format_reason() {
-                            warn!(
+                        let Some(issue) = hint.unsupported_format_reason() else {
+                            return true;
+                        };
+                        match issue {
+                            HintIssue::Warn(problem) => warn!(
                                 version = hint.version,
                                 "_last_checkpoint {problem}; dropping"
-                            );
-                            return false;
+                            ),
+                            #[cfg(feature = "adaptive-metadata-in-dev")]
+                            HintIssue::Debug(problem) => debug!(
+                                version = hint.version,
+                                "_last_checkpoint {problem}; dropping"
+                            ),
                         }
-                        true
+                        false
                     });
                 record_read_outcome(if result.is_some() {
                     LastCheckpointReadOutcome::Success
@@ -1050,8 +1066,10 @@ mod tests {
         let action = minimal_checkpoint_action("root", 4).unwrap();
         let hint = hint_with_action(5, 7, action);
         assert_eq!(
-            hint.unsupported_format_reason().as_deref(),
-            Some("AMT hint at version 5 embeds a checkpoint action at version 4")
+            hint.unsupported_format_reason(),
+            Some(HintIssue::Warn(
+                "AMT hint at version 5 embeds a checkpoint action at version 4".into()
+            ))
         );
     }
 
@@ -1062,11 +1080,11 @@ mod tests {
         action.content_root = ContentRoot::new("root".to_string(), 1, 4);
         let hint = hint_with_action(5, 7, action);
         assert_eq!(
-            hint.unsupported_format_reason().as_deref(),
-            Some(concat!(
+            hint.unsupported_format_reason(),
+            Some(HintIssue::Debug(concat!(
                 "AMT hint at version 5 embeds a checkpoint action with contentRoot.version 4 and ",
                 "checkpointMetadata.version 5"
-            ))
+            ).into()))
         );
     }
 
