@@ -10,8 +10,11 @@
 //! location, size, row-tracking numbers, deletion vector, tags, and, when the caller requests
 //! them, the Delta stats as `Add.stats_parsed` (see [`StatsRead`]) and the mapped file metadata
 //! fields such as `clusteringProvider` (see [`FileMetadataRead`]).
-//! `modificationTime` and `dataChange` have no AMT source and are supplied by the caller via
-//! [`ReadContext`].
+//! `modificationTime` is the entry's tracking `snapshot_timestamp` in milliseconds, truncated
+//! toward zero. An entry without one inherits it: a leaf entry from its parent `DataManifest`
+//! entry, then from the content root's commit timestamp; a root entry from the content root's
+//! commit timestamp (see [`ReadContext`]).
+//! `dataChange` has no AMT source and is supplied by the caller via [`ReadContext`].
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -35,9 +38,9 @@ use crate::content_tree::{
     AMT_FORMAT_VERSION, COLUMN_FILES, CONTENT_STATS_FIELD_NAME, CONTENT_TYPE, ColumnFile,
     ContentTreeNodeEntry, DV_INFO_COLUMNS, DataContentType, DataFileFormat, FILE_FORMAT,
     FILE_SIZE_IN_BYTES, FIRST_ROW_ID, FORMAT_VERSION, LOCATION, LOWER_BOUND, MANIFEST_DV,
-    MANIFEST_INFO, MODIFIED_SNAPSHOT_ID, PARTITION_SPEC_ID, RECORD_COUNT, SEQUENCE_NUMBER, TAGS,
-    TRACKING, TRACKING_COLUMNS, TRACKING_STATUS, TrackingInfo, TrackingStatus,
-    struct_expr_from_schema,
+    MANIFEST_INFO, MODIFIED_SNAPSHOT_ID, PARTITION_SPEC_ID, RECORD_COUNT, SEQUENCE_NUMBER,
+    SNAPSHOT_TIMESTAMP, TAGS, TRACKING, TRACKING_COLUMNS, TRACKING_STATUS, TimestampMicros,
+    TrackingInfo, TrackingStatus, struct_expr_from_schema,
 };
 use crate::engine_data::{
     EngineData, FilteredEngineData, GetData, RowVisitor, StructList, TypedGetData as _,
@@ -126,17 +129,12 @@ pub(crate) fn read_add_actions_from_amt(
 }
 
 /// Values the read path needs but cannot derive from an AMT entry, so the caller must supply them.
-///
-/// The context carries the table root that relative entry locations resolve against. The AMT entry
-/// also lacks the data file's modification time and a `dataChange` flag, so without this context
-/// the reader would have to invent both. Supplying them here keeps the function signature
-/// stable once a real source (e.g. the commit timestamp) is threaded through. Which Delta stats the
-/// caller reads is likewise a property of the read, not of the entry.
 pub(crate) struct ReadContext {
     /// The table root URL relative manifest locations resolve against.
     pub(crate) table_root: Url,
-    /// Emitted as `Add.modificationTime`.
-    pub(crate) modification_time: i64,
+    /// The `Add.modificationTime`, in milliseconds since the Unix epoch, of entries with no
+    /// snapshot timestamp of their own or from a parent: the content root's commit timestamp.
+    pub(crate) root_modification_time: i64,
     /// Emitted as `Add.dataChange`.
     pub(crate) data_change: bool,
     /// The Delta stats to emit as `Add.stats_parsed`, or `None` to emit no `stats_parsed`. Must
@@ -458,7 +456,8 @@ const LEAF_FILE_PATH_COLUMN: &str = "_file";
 const LEAF_ROW_INDEX_COLUMN: &str = "_row_index";
 
 /// The parts of reading manifest entries as `Add` actions that depend only on the kind of manifest
-/// (root or leaf): the read schema, row-tracking sources, and their helper columns.
+/// (root or leaf): the read schema, row-tracking and modification-time sources, and their helper
+/// columns.
 struct ManifestKind {
     /// The schema the manifest is read with.
     read_schema: SchemaRef,
@@ -466,7 +465,11 @@ struct ManifestKind {
     base_row_id: Expression,
     /// Expression producing `Add.defaultRowCommitVersion`.
     default_row_commit_version: Expression,
-    /// Columns the caller of [`EntryConverter::convert`] supplies for row tracking.
+    /// Expression producing the snapshot timestamp, in milliseconds, an entry has or inherits from
+    /// within the manifest tree. Null means `Add.modificationTime` falls back to
+    /// [`ReadContext::root_modification_time`].
+    modification_time: Expression,
+    /// Columns the caller of [`EntryConverter::convert`] supplies for the expressions above.
     helpers: SchemaRef,
 }
 
@@ -481,6 +484,7 @@ impl ManifestKind {
             )),
             base_row_id: col!(TRACKING, FIRST_ROW_ID),
             default_row_commit_version: col!(TRACKING, SEQUENCE_NUMBER),
+            modification_time: snapshot_timestamp_millis(col!(TRACKING, SNAPSHOT_TIMESTAMP)),
             helpers: schema_ref! {},
         }
     }
@@ -507,6 +511,10 @@ impl ManifestKind {
                 path(TRACKING, SEQUENCE_NUMBER),
                 path(SEQUENCE_NUMBER_HELPER),
             )),
+            modification_time: snapshot_timestamp_millis(expr!(coalesce(
+                path(TRACKING, SNAPSHOT_TIMESTAMP),
+                path(PARENT_SNAPSHOT_TIMESTAMP_HELPER),
+            ))),
             helpers: LEAF_HELPER_SCHEMA.clone(),
         }
     }
@@ -519,11 +527,16 @@ const FIRST_ROW_ID_HELPER: &str = "_firstRowId";
 /// Column appended to a leaf entry batch holding its parent's sequence number.
 const SEQUENCE_NUMBER_HELPER: &str = "_sequenceNumber";
 
+/// Column appended to a leaf entry batch holding its parent's snapshot timestamp, or null when the
+/// parent has none.
+const PARENT_SNAPSHOT_TIMESTAMP_HELPER: &str = "_parentSnapshotTimestamp";
+
 /// Schema of the leaf tracking helper columns.
 static LEAF_HELPER_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     Arc::new(StructType::new_unchecked([
         StructField::nullable(FIRST_ROW_ID_HELPER, DataType::LONG),
         StructField::nullable(SEQUENCE_NUMBER_HELPER, DataType::LONG),
+        StructField::nullable(PARENT_SNAPSHOT_TIMESTAMP_HELPER, DataType::TIMESTAMP),
     ]))
 });
 
@@ -603,10 +616,7 @@ impl EntryConverter {
         )?);
         let augmented = with_selected.append_columns(self.helper_schema.clone(), columns)?;
         let actions = self.evaluator.evaluate(augmented.as_ref()).map_err(|e| {
-            KernelError::generic(format!(
-                "Failed to convert AMT entries to Add actions (deletion vector offset and size \
-                 must fit in an i32): {e}"
-            ))
+            KernelError::generic(format!("Failed to convert AMT entries to Add actions: {e}"))
         })?;
         FilteredEngineData::try_new(actions, visitor.selection)
     }
@@ -637,6 +647,8 @@ struct LeafReadContext {
     next_first_row_id: i64,
     /// Parent sequence number inherited by leaf entries.
     parent_sequence_number: i64,
+    /// Snapshot timestamp of the parent `DataManifest` entry, for leaf entries without their own.
+    parent_snapshot_timestamp: Option<TimestampMicros>,
     converter: EntryConverter,
 }
 
@@ -654,8 +666,8 @@ impl LeafReadContext {
         parent: &TrackingInfo,
         converter: impl FnOnce() -> KernelResult<EntryConverter>,
     ) -> KernelResult<Self> {
-        // Root entries always carry explicit tracking values since nothing above them can be
-        // inherited from, so a null here is a malformed root rather than a value to inherit.
+        // A root entry's `sequence_number` and `first_row_id` have nothing to inherit from, so a
+        // null here is a malformed root.
         let require = |value: Option<i64>, field: &str| {
             value.ok_or_else(|| {
                 KernelError::missing_data(format!(
@@ -667,6 +679,7 @@ impl LeafReadContext {
         Ok(Self {
             next_first_row_id: require(parent.first_row_id, FIRST_ROW_ID)?,
             parent_sequence_number,
+            parent_snapshot_timestamp: parent.snapshot_timestamp,
             converter: converter()?,
         })
     }
@@ -693,13 +706,13 @@ impl LeafReadContext {
             let (first_row_ids, next) =
                 validate_and_assign_first_row_ids(with_selected, self.next_first_row_id)?;
             next_first_row_id = next;
-            let helper_type = ArrayType::new(DataType::LONG, true);
+            let inherited = |data_type: DataType, value: Scalar| {
+                ArrayData::try_new(ArrayType::new(data_type, true), vec![value; entries.len()])
+            };
             Ok(vec![
-                ArrayData::try_new(helper_type.clone(), first_row_ids)?,
-                ArrayData::try_new(
-                    helper_type,
-                    vec![Scalar::Long(self.parent_sequence_number); entries.len()],
-                )?,
+                ArrayData::try_new(ArrayType::new(DataType::LONG, true), first_row_ids)?,
+                inherited(DataType::LONG, Scalar::Long(self.parent_sequence_number))?,
+                inherited(DataType::TIMESTAMP, self.parent_snapshot_timestamp.into())?,
             ])
         })?;
         self.next_first_row_id = next_first_row_id;
@@ -903,11 +916,7 @@ fn make_entry_converter(
     let helper_schema = schema_with(&kind.helpers, [ADD_HELPER_SCHEMA.as_ref()]);
     let evaluator = engine.evaluation_handler().new_expression_evaluator(
         schema_with(&selected_schema, [helper_schema.as_ref()]),
-        Arc::new(build_entry_to_add_expression(
-            ctx,
-            &kind.base_row_id,
-            &kind.default_row_commit_version,
-        )?),
+        Arc::new(build_entry_to_add_expression(ctx, kind)?),
         DataType::from(ctx.add_schema().as_ref().clone()),
     )?;
     Ok(EntryConverter {
@@ -978,12 +987,11 @@ fn validate_and_assign_first_row_ids(
 /// Builds the transform mapping a [`ContentTreeNodeEntry`] row to a `{ add: Add }` struct matching
 /// [`ReadContext::add_schema`].
 ///
-/// `ctx` supplies the fields the AMT entry cannot; `base_row_id` and `default_row_commit_version`
-/// supply the row-tracking fields.
+/// `ctx` supplies the fields the AMT entry cannot; `kind` supplies the row-tracking and
+/// modification-time fields.
 fn build_entry_to_add_expression(
     ctx: &ReadContext,
-    base_row_id: &Expression,
-    default_row_commit_version: &Expression,
+    kind: &ManifestKind,
 ) -> KernelResult<Expression> {
     // TODO(#3320): read partition values from the entry's `partition` tuple once the read path
     // carries a partition spec; the AMT root written by the minimal blind-append path is
@@ -1006,12 +1014,15 @@ fn build_entry_to_add_expression(
             n if n == PARTITION_VALUES_NAME => empty_partition_values.clone(),
             n if n == SIZE_NAME => Expression::column([FILE_SIZE_IN_BYTES]),
             n if n == TAGS_NAME => Expression::column([TAGS]),
-            // The AMT entry carries neither of these; both come from the caller's `ReadContext`.
-            n if n == MODIFICATION_TIME_NAME => lit(ctx.modification_time),
+            n if n == MODIFICATION_TIME_NAME => Expression::coalesce([
+                kind.modification_time.clone(),
+                lit(ctx.root_modification_time),
+            ]),
+            // The AMT entry has no `dataChange`, so it comes from the caller's `ReadContext`.
             n if n == DATA_CHANGE_NAME => lit(ctx.data_change),
             n if n == DELETION_VECTOR_NAME => add_deletion_vector_expression(),
-            n if n == BASE_ROW_ID_NAME => base_row_id.clone(),
-            n if n == DEFAULT_ROW_COMMIT_VERSION_NAME => default_row_commit_version.clone(),
+            n if n == BASE_ROW_ID_NAME => kind.base_row_id.clone(),
+            n if n == DEFAULT_ROW_COMMIT_VERSION_NAME => kind.default_row_commit_version.clone(),
             n if n == STATS_PARSED => ctx.stats.as_ref()?.expression.as_ref().clone(),
             n if n == CLUSTERING_PROVIDER_NAME => ctx.file_metadata.clustering_provider.clone(),
             _ => return None,
@@ -1023,6 +1034,13 @@ fn build_entry_to_add_expression(
         ADD_NAME => Some(add.clone()),
         _ => None,
     })
+}
+
+/// Converts a TIMESTAMP expression to LONG milliseconds since the Unix epoch, rounded toward zero.
+fn snapshot_timestamp_millis(timestamp: Expression) -> Expression {
+    // A strict cast fails on an engine that cannot cast, instead of a NULL that silently falls
+    // back to the content root's commit timestamp.
+    Expression::cast_strict(timestamp, DataType::LONG) / lit(1000i64)
 }
 
 /// The [`MapType`] of `Add.partitionValues`, read from the action schema so callers match its
@@ -1425,12 +1443,15 @@ mod tests {
     use crate::unit_test_utils::shaped_parquet::{self, ReadShape};
     use crate::unit_test_utils::{TestCancellationToken, assert_result_error_with_message};
 
+    /// The content root commit timestamp [`read_ctx`] reads against, in milliseconds.
+    const ROOT_TIMESTAMP_MILLIS: i64 = 1234;
+
     /// The [`ReadContext`] the tests read against; [`expected_add_row`] reads its values back.
     /// Non-default values so a hard-coded `modificationTime` / `dataChange` would fail.
     fn read_ctx() -> ReadContext {
         ReadContext {
             table_root: table_root(),
-            modification_time: 1234,
+            root_modification_time: ROOT_TIMESTAMP_MILLIS,
             data_change: false,
             stats: None,
             file_metadata: no_file_metadata(),
@@ -1459,8 +1480,19 @@ mod tests {
 
     /// A leaf context under [`valid_parent`] for batches built by [`leaf_batch`].
     fn leaf_ctx(engine: &dyn Engine, removed: Predicate) -> LeafReadContext {
-        LeafReadContext::new(&valid_parent(), || {
-            make_entry_converter(engine, &read_ctx(), &leaf_kind(), removed)
+        leaf_ctx_under(engine, &valid_parent(), removed, &read_ctx())
+    }
+
+    /// A leaf context under `parent`, reading against `read_ctx`, for batches built by
+    /// [`leaf_batch`].
+    fn leaf_ctx_under(
+        engine: &dyn Engine,
+        parent: &TrackingInfo,
+        removed: Predicate,
+        read_ctx: &ReadContext,
+    ) -> LeafReadContext {
+        LeafReadContext::new(parent, || {
+            make_entry_converter(engine, read_ctx, &leaf_kind(), removed)
         })
         .unwrap()
     }
@@ -1558,7 +1590,7 @@ mod tests {
                     .unwrap(),
                 ),
                 Scalar::Long(size),
-                Scalar::Long(read_ctx().modification_time),
+                Scalar::Long(ROOT_TIMESTAMP_MILLIS),
                 Scalar::Boolean(read_ctx().data_change),
                 null_of("stats"),
                 null_of("tags"),
@@ -3133,8 +3165,8 @@ mod tests {
         let live = added_data_entry("live.parquet", 10, 5, 5, 1);
         assert_result_error_with_message(
             convert(&[entry, live]),
-            "deletion vector offset and size must fit in an i32): Invalid expression evaluation: \
-             Strict cast of Int64 to integer failed: Cast error: Can't cast value 2147483648",
+            "Failed to convert AMT entries to Add actions: Invalid expression evaluation: Strict \
+             cast of Int64 to integer failed: Cast error: Can't cast value 2147483648",
         );
     }
 
@@ -4027,5 +4059,156 @@ mod tests {
             read_tree_skipping(&engine, &checkpoint, Pred::lt(col!("phys_id"), lit(100i64))),
             "only supports format version",
         );
+    }
+
+    /// The `Add.modificationTime` of each selected row of `actions`.
+    fn modification_times(actions: FilteredEngineData) -> Vec<i64> {
+        let batch = filtered_to_batch(actions).try_into_record_batch().unwrap();
+        let add = batch.column_by_name(ADD_NAME).unwrap().as_struct();
+        let column = add.column_by_name(MODIFICATION_TIME_NAME).unwrap();
+        let times = column.as_primitive::<Int64Type>();
+        assert_eq!(times.null_count(), 0);
+        times.values().to_vec()
+    }
+
+    /// A data entry with `status` and the given `snapshot_timestamp`, in microseconds.
+    fn timestamped_entry(
+        path: &str,
+        status: TrackingStatus,
+        snapshot_micros: Option<i64>,
+    ) -> ContentTreeNodeEntry {
+        let mut entry = with_status(leaf_entry(path, 1, 1, Some(1), Some(3), Some(500)), status);
+        entry.tracking.snapshot_timestamp = snapshot_micros.map(TimestampMicros);
+        entry
+    }
+
+    #[test]
+    fn root_modification_time_uses_a_strict_cast() {
+        // A safe cast would turn an engine that cannot cast into a silent root fallback.
+        assert_eq!(
+            ManifestKind::root(None).modification_time,
+            Expression::cast_strict(col!(TRACKING, SNAPSHOT_TIMESTAMP), DataType::LONG)
+                / lit(1000i64)
+        );
+    }
+
+    #[rstest]
+    #[case::own_value(Some(5_000_000), 5_000)]
+    #[case::own_value_rounds_toward_zero(Some(-1_500), -1)]
+    #[case::inherits_root(None, ROOT_TIMESTAMP_MILLIS)]
+    fn root_entry_modification_time(
+        #[case] own_micros: Option<i64>,
+        #[case] expected: i64,
+        #[values(
+            TrackingStatus::Added,
+            TrackingStatus::Existing,
+            TrackingStatus::Modified
+        )]
+        status: TrackingStatus,
+    ) {
+        let engine = SyncEngine::new();
+        let entries = [timestamped_entry("a.parquet", status, own_micros)];
+        let actions = convert_root_entries_to_add_actions(
+            &engine,
+            entry_batch(&engine, &entries).as_ref(),
+            &read_ctx(),
+        )
+        .unwrap();
+        assert_eq!(modification_times(actions), vec![expected]);
+    }
+
+    #[rstest]
+    #[case::own_value(Some(5_000_000), Some(7_000_000), ROOT_TIMESTAMP_MILLIS, 5_000)]
+    #[case::inherits_parent(None, Some(7_000_999), ROOT_TIMESTAMP_MILLIS, 7_000)]
+    #[case::inherits_parent_rounds_toward_zero(None, Some(-1), ROOT_TIMESTAMP_MILLIS, 0)]
+    #[case::inherits_root(None, None, ROOT_TIMESTAMP_MILLIS, ROOT_TIMESTAMP_MILLIS)]
+    #[case::inherits_zero_root(None, None, 0, 0)]
+    fn leaf_entry_modification_time(
+        #[case] own_micros: Option<i64>,
+        #[case] parent_micros: Option<i64>,
+        #[case] root_modification_time: i64,
+        #[case] expected: i64,
+        #[values(
+            TrackingStatus::Added,
+            TrackingStatus::Existing,
+            TrackingStatus::Modified
+        )]
+        status: TrackingStatus,
+    ) {
+        let engine = SyncEngine::new();
+        let parent = TrackingInfo {
+            snapshot_timestamp: parent_micros.map(TimestampMicros),
+            ..valid_parent()
+        };
+        let read_ctx = ReadContext {
+            root_modification_time,
+            ..read_ctx()
+        };
+        let mut ctx = leaf_ctx_under(&engine, &parent, Predicate::FALSE, &read_ctx);
+        let entries = [timestamped_entry("a.parquet", status, own_micros)];
+        let actions = ctx
+            .convert_leaf_entries_to_add_actions(leaf_batch(&engine, &entries, 0).as_ref())
+            .unwrap();
+        assert_eq!(modification_times(actions), vec![expected]);
+    }
+
+    #[test]
+    fn leaf_modification_time_stays_aligned_across_removed_and_deleted_entries() {
+        // GIVEN: a parent with a 9 s snapshot timestamp, a manifest deletion vector that removes
+        // position 1, and a `Deleted` entry.
+        let engine = SyncEngine::new();
+        let parent = TrackingInfo {
+            snapshot_timestamp: Some(TimestampMicros(9_000_000)),
+            ..valid_parent()
+        };
+        let removed = manifest_dv_removed(mumbling_bitmap(&[1])).unwrap();
+        let mut ctx = leaf_ctx_under(&engine, &parent, removed, &read_ctx());
+        let entries = [
+            timestamped_entry("own.parquet", TrackingStatus::Added, Some(5_000_000)),
+            timestamped_entry("removed.parquet", TrackingStatus::Added, Some(1_000_000)),
+            timestamped_entry("deleted.parquet", TrackingStatus::Deleted, Some(2_000_000)),
+            timestamped_entry("inherits.parquet", TrackingStatus::Added, None),
+        ];
+
+        // WHEN: the leaf entries are converted to `Add` actions.
+        let actions = ctx
+            .convert_leaf_entries_to_add_actions(leaf_batch(&engine, &entries, 0).as_ref())
+            .unwrap();
+
+        // THEN: only the entry with its own timestamp and the entry that inherits the parent's
+        // remain, and each keeps its value.
+        assert_eq!(modification_times(actions), vec![5_000, 9_000]);
+    }
+
+    #[test]
+    fn read_add_actions_from_amt_inherits_each_leaf_parent_snapshot_timestamp() {
+        // GIVEN: leaves whose parents carry different snapshot timestamps, or none.
+        let engine = SyncEngine::in_memory();
+        let leaves: Vec<_> = [Some(5_000_000), Some(7_000_000), None]
+            .into_iter()
+            .enumerate()
+            .map(|(i, parent_micros)| {
+                let entries = [timestamped_entry(
+                    &format!("data{i}.parquet"),
+                    TrackingStatus::Added,
+                    None,
+                )];
+                let path = format!("metadata/leaf{i}.parquet");
+                let mut leaf = write_leaf(&engine, &path, &entries, 1, i as i64);
+                leaf.tracking.snapshot_timestamp = parent_micros.map(TimestampMicros);
+                leaf
+            })
+            .collect();
+        let checkpoint = write_root(&engine, &leaves);
+
+        // WHEN: the tree is read, so all leaves share one entry converter.
+        let actual: Vec<_> = read_add_actions_from_amt(&engine, &checkpoint, &read_ctx(), None)
+            .unwrap()
+            .flat_map(|actions| modification_times(actions.unwrap()))
+            .collect();
+
+        // THEN: each leaf's entry inherits its own parent's timestamp, or the root's when the
+        // parent has none.
+        assert_eq!(actual, vec![5_000, 7_000, ROOT_TIMESTAMP_MILLIS]);
     }
 }
