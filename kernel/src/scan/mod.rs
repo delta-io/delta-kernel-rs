@@ -1157,6 +1157,7 @@ impl Scan {
             stats_schema: physical_stats_read_schema,
             partition_schema: self.state_info.physical_partition_schema.as_deref(),
             trace_stats_projection: true,
+            stats_json_op: self.snapshot.table_configuration().stats_json_op(),
         };
         (checkpoint_schema, options)
     }
