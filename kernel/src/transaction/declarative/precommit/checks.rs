@@ -175,6 +175,7 @@ impl StagedDataCheck for DeletionVectorFieldsCheck {
     //   dv.sizeInBytes IS NULL OR dv.cardinality IS NULL OR
     //   dv.storageType NOT IN ('u', 'i', 'p') OR
     //   dv.sizeInBytes < 0 OR dv.cardinality < 0 OR dv.offset < 0 OR
+    //   (replacement Add AND dv.cardinality < COALESCE(replacedDv.cardinality, 0)) OR
     //   (dv.storageType = 'i' AND dv.offset IS NOT NULL)
     // )
     // The allowed storage types also include 'r' when adaptive-metadata-in-dev is enabled.
@@ -219,6 +220,16 @@ impl StagedDataCheck for DeletionVectorFieldsCheck {
                 (
                     col!("deletionVector.cardinality").lt(lit(0i64)),
                     lit("cardinality must be non-negative"),
+                ),
+                (
+                    Predicate::and(
+                        is_dv_update_add(),
+                        col!("deletionVector.cardinality").lt(Expression::coalesce([
+                            col!("replacedDv.cardinality"),
+                            lit(0i64),
+                        ])),
+                    ),
+                    lit("replacement deletion vector cardinality must not decrease"),
                 ),
                 (
                     col!("deletionVector.offset").lt(lit(0i32)),
@@ -411,10 +422,7 @@ impl StagedDataCheck for NumRecordsCheck {
 
     fn project_error(&self) -> Expression {
         let required = Expression::case_when(
-            [(
-                Predicate::from_expr(col!("isDvUpdate")),
-                lit(self.include_dvs),
-            )],
+            [(col!("replacedDv").is_not_null(), lit(self.include_dvs))],
             lit(self.include_adds),
         );
         let is_failed = Predicate::and_from([
@@ -446,10 +454,11 @@ impl StagedDataCheck for NumRecordsCheck {
     }
 }
 
-/// Requires `nullCount` for every physical clustering column on each staged add. When `numRecords`
-/// is missing or differs from `nullCount`, it also requires both `minValues` and `maxValues`.
-/// The error retains one failing file/column pair: `path`, `num_records`, the physical `column`
-/// name, `null_count`, and `has_min` and `has_max` Booleans. It does not retain the bound values.
+/// Requires `nullCount` for every physical clustering column on each newly written Add. When
+/// `numRecords` is missing or differs from `nullCount`, it also requires both `minValues` and
+/// `maxValues`. The error retains one failing file/column pair: `path`, `num_records`, the physical
+/// `column` name, `null_count`, and `has_min` and `has_max` Booleans. It does not retain the bound
+/// values.
 pub(in crate::transaction::declarative) struct ClusteringStatsCheck {
     columns: Vec<ColumnName>,
 }
@@ -502,13 +511,15 @@ impl ClusteringStatsCheck {
             Predicate::is_null(stat(MIN_VALUES)),
             Predicate::is_null(stat(MAX_VALUES)),
         );
-        let is_failed = Predicate::and(
-            Predicate::is_not_null(col!("add")),
+        // TODO(#4631): Validate carried-over clustering stats using the original DV and bounds.
+        let is_failed = Predicate::and_from([
+            col!("add").is_not_null(),
+            col!("replacedDv").is_null(),
             Predicate::or(
                 Predicate::is_null(stat(NULL_COUNT)),
                 Predicate::and(needs_bounds, missing_bounds),
             ),
-        );
+        ]);
         Expression::struct_with_nullability_from(
             [
                 col!("add.path"),
@@ -712,7 +723,7 @@ impl StagedDataCheck for DvRowTrackingCheck {
         results.dv_row_tracking.as_ref()
     }
 
-    // isDvUpdate AND add IS NOT NULL AND (
+    // replacedDv IS NOT NULL AND add IS NOT NULL AND (
     //   add.baseRowId IS NULL OR add.baseRowId < 0 OR
     //   add.defaultRowCommitVersion IS NULL OR add.defaultRowCommitVersion < 0
     // )
@@ -736,7 +747,7 @@ impl StagedDataCheck for DvRowTrackingCheck {
     }
 }
 
-/// Counts one Add per matched DV update for post-commit reporting.
+/// Counts matched DV updates for post-commit reporting.
 pub(in crate::transaction::declarative) struct ComputeNumDvUpdates;
 
 impl DynStagedDataCheck for ComputeNumDvUpdates {
@@ -746,19 +757,14 @@ impl DynStagedDataCheck for ComputeNumDvUpdates {
 
     fn aggregate(&self, input_schema: SchemaRef) -> Option<AggregateBuilder> {
         Some(
-            Aggregate::group_by(input_schema, [column_name!("isDvUpdate")])
-                .aggregate_as(Agg::count(column_name!("add")), "numDvUpdates"),
+            Aggregate::ungrouped(input_schema)
+                .aggregate_as(Agg::count(column_name!("replacedDv")), "numDvActions"),
         )
     }
 
     fn project_error(&self) -> Expression {
-        Expression::case_when(
-            [(
-                Predicate::from_expr(col!("isDvUpdate")),
-                col!("numDvUpdates"),
-            )],
-            null_lit(DataType::LONG),
-        )
+        // Each match contributes exactly two marked rows, one Add and one Remove.
+        col!("numDvActions") / lit(2i64)
     }
 
     fn error(&self, _: &CheckResults) -> KernelResult<Option<KernelError>> {
@@ -767,10 +773,7 @@ impl DynStagedDataCheck for ComputeNumDvUpdates {
 }
 
 fn is_dv_update_add() -> Predicate {
-    Predicate::and(
-        col!("add").is_not_null(),
-        Predicate::from_expr(col!("isDvUpdate")),
-    )
+    Predicate::and(col!("add").is_not_null(), col!("replacedDv").is_not_null())
 }
 
 fn file_context(path: Option<&str>) -> String {

@@ -19,7 +19,7 @@ use crate::plans::ir::nodes::Agg;
 use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt, RelationRef};
 use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
 use crate::scan::log_replay::{STATS_NAME, STATS_PARSED_NAME};
-use crate::schema::{DataType, schema_ref};
+use crate::schema::{DataType, StructField, schema_ref};
 use crate::transaction::actions::build_remove_action_projection;
 use crate::transaction::{Declarative, NonfileCommitActions, Transaction};
 use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
@@ -242,7 +242,13 @@ fn prepare_add_files(
 
 fn prepare_adds_removes_from_dv_updates(dv_updates: &RelationRef) -> KernelResult<PlanBuilder> {
     let widened = PlanBuilder::relation_source(dv_updates.clone()).project_patch(|patch| {
-        patch.replace_expr_at([ADD_NAME, STATS_NAME], TIGHT_BOUNDS, lit(false))
+        patch
+            .drop_if_exists_at([ADD_NAME, STATS_NAME], TIGHT_BOUNDS)
+            .append_at(
+                [ADD_NAME, STATS_NAME],
+                StructField::nullable(TIGHT_BOUNDS, DataType::BOOLEAN),
+                lit(false),
+            )
     })?;
     let serialize_stats = |action: &str| {
         Expression::struct_patch(ExpressionStructPatchBuilder::new_nested([action]).replace(

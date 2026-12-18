@@ -19,9 +19,10 @@ use super::{
     add_files_schema_with,
 };
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
+use crate::actions::{NUM_RECORDS, TIGHT_BOUNDS};
 use crate::committer::{CommitMetadata, CommitResponse, Committer};
 use crate::crc::FileStatsDelta;
-use crate::expressions::{Expression, col, column_name, lit, null_lit};
+use crate::expressions::{Expression, col, column_name, null_lit};
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt as _, RelationRef};
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
@@ -86,16 +87,12 @@ impl<S> Transaction<S, Declarative> {
         // === Pre-commit validation ===
         self.validate_operation_compatibility()?;
         self.validate_commit()?;
-        // All staged Adds and DV updates should share a stats schema. Use the first DV scan's
-        // schema when present so connector-supplied stats fields reach action preparation.
-        let stats_schema = match self.staged_data_changes.dv_updates.first() {
-            Some((_, scan_rows)) => parsed_column_schema(scan_rows.schema(), STATS_PARSED_NAME)?
-                .ok_or_else(|| KernelError::schema("DV updates require structured stats_parsed"))?,
-            None => self.stats_schema()?,
-        };
-        let dv_updates = self.prepare_dv_updates(executor, &stats_schema)?;
-        let num_dv_updates =
-            self.validate_file_actions(executor, &stats_schema, dv_updates.as_ref())?;
+        let dv_updates = self.prepare_dv_updates(executor)?;
+        let num_dv_updates = self.validate_file_actions(
+            executor,
+            self.stats_schema()?.as_ref(),
+            dv_updates.as_ref(),
+        )?;
 
         // === Action generation ===
         let nonfile = self.prepare_nonfile_actions(engine)?;
@@ -195,15 +192,13 @@ impl<S> Transaction<S, Declarative> {
 
     /// Matches staged DV updates with their scan rows and builds a single relation containing the
     /// replacement Add + Remove pair.
-    fn prepare_dv_updates(
-        &self,
-        executor: &dyn PlanExecutor,
-        stats_schema: &StructType,
-    ) -> KernelResult<Option<RelationRef>> {
+    fn prepare_dv_updates(&self, executor: &dyn PlanExecutor) -> KernelResult<Option<RelationRef>> {
         let staged_dv_updates = &self.staged_data_changes.dv_updates;
-        if staged_dv_updates.is_empty() {
+        let Some((_, scan_rows)) = staged_dv_updates.first() else {
             return Ok(None);
-        }
+        };
+        let stats_schema = parsed_column_schema(scan_rows.schema(), STATS_PARSED_NAME)?
+            .ok_or_else(|| KernelError::schema("DV updates require structured stats_parsed"))?;
 
         // Nest the requested DV update under a named struct because InnerJoin requires disjoint
         // top-level columns.
@@ -221,8 +216,15 @@ impl<S> Transaction<S, Declarative> {
         ])]));
 
         // Build projections from joined DV updates to the Add/Remove schema used by pre-commit.
-        let schema = precommit::precommit_input_schema(stats_schema)?;
-        let stats = project_struct_preserving_nulls([STATS_PARSED_NAME], stats_schema);
+        let schema = precommit::precommit_input_schema(&stats_schema)?;
+        let stats = project_struct_preserving_nulls([STATS_PARSED_NAME], &stats_schema);
+        // Even a newly introduced DV must have a `replacedDv` struct because pre-commit checks
+        // rely on its presence.
+        let replaced_dv = Expression::struct_from(
+            descriptor
+                .field_names()
+                .map(|name| Expression::column(["deletionVector", name])),
+        );
         let new_dv = col!("dvUpdate.deletionVector");
         let add = Arc::new(Expression::struct_from([
             build_dv_add_projection(self.data_change, new_dv.clone(), stats.clone()),
@@ -234,7 +236,7 @@ impl<S> Transaction<S, Declarative> {
             ),
             col!("path"),
             new_dv,
-            lit(true),
+            replaced_dv.clone(),
         ]));
         let remove = Arc::new(Expression::struct_from([
             null_lit(schema.field_at(&column_name!("add"))?.data_type().clone()),
@@ -247,7 +249,7 @@ impl<S> Transaction<S, Declarative> {
             ),
             col!("path"),
             dv_descriptor,
-            lit(true),
+            replaced_dv,
         ]));
 
         // Build the final InnerJoin + Project plan.
@@ -276,8 +278,8 @@ impl<S> Transaction<S, Declarative> {
         stats_schema: &StructType,
         dv_updates: Option<&RelationRef>,
     ) -> KernelResult<u64> {
-        // TODO: Add a pre-commit check that compares the number of staged DV requests with the
-        // number of matched updates and rejects missing scan files.
+        // TODO(#4632): Add a pre-commit check that compares the number of staged DV requests with
+        // the number of matched updates and rejects missing scan files.
         let checks = self.file_action_checks()?;
         let plan = precommit::build_plan(
             &self.staged_data_changes.add_files,
@@ -393,11 +395,12 @@ impl Transaction<UpdateTable, Declarative> {
     /// files. It stages relations to match by file path and generate remove/add actions at commit.
     /// Staging requires an existing table with deletion vectors enabled. The caller must supply
     /// unique file paths within each input relation and use the same structured stats schema
-    /// across calls and for any staged Adds. Only paths present in both relations in the same
+    /// across DV staging calls. Only paths present in both relations in the same
     /// call produce updates.
     /// The replacement Add preserves the file's row-tracking metadata and sets
     /// `stats.tightBounds` to false.
-    /// Staging does not execute the relations or validate their rows.
+    /// Staging does not execute the relations or validate their rows. Errors leave previously
+    /// staged relations unchanged.
     ///
     /// # Arguments
     ///
@@ -405,13 +408,13 @@ impl Transaction<UpdateTable, Declarative> {
     ///   column containing the new [`DeletionVectorDescriptor`] for each file. The caller must
     ///   encode the descriptor path according to its storage type.
     /// * `existing_data_files` - Selected [scan metadata](crate::scan::Scan::scan_metadata) rows
-    ///   covering every requested path. The nullable `stats_parsed` struct must include all fields
-    ///   of [`Transaction::stats_schema`] in any order, with an accurate physical row count in
-    ///   `numRecords`. Request [all indexed stats](crate::scan::StatsOptions::all_struct) and
-    ///   [include any additional clustering
-    ///   columns](crate::scan::StatsOptions::all_struct_with_extra_indexed). Both actions serialize
-    ///   the supplied struct, including additional fields at any struct level. The JSON `stats` and
-    ///   `partitionValues_parsed` columns are optional.
+    ///   covering every requested path. The nullable `stats_parsed` struct must include a LONG
+    ///   `numRecords` with the accurate physical row count. If present, `tightBounds` must be
+    ///   BOOLEAN. The scan stats schema is independent of the schema for newly staged Adds. Request
+    ///   [all indexed stats](crate::scan::StatsOptions::all_struct) and [include any additional
+    ///   clustering columns](crate::scan::StatsOptions::all_struct_with_extra_indexed). Both
+    ///   actions serialize the supplied struct, including additional fields at any struct level.
+    ///   The JSON `stats` and `partitionValues_parsed` columns are optional.
     ///
     /// See [`Declarative`] for the lifetime requirements of both relations.
     pub fn stage_deletion_vector_updates_ref(
@@ -421,13 +424,21 @@ impl Transaction<UpdateTable, Declarative> {
     ) -> KernelResult<()> {
         self.ensure_deletion_vectors_enabled()?;
         let actual = existing_data_files.schema();
+        // TODO(#4630): Structured scans should emit file-level stats even with no indexed columns.
         let stats = parsed_column_schema(actual, STATS_PARSED_NAME)?
             .ok_or_else(|| KernelError::schema("DV updates require structured stats_parsed"))?;
-        let required = self.stats_schema()?;
-        if !schema_is_subset(&required, &stats) {
-            return Err(KernelError::schema(format!(
-                "Expected stats_parsed to include {required:?}, got {stats:?}"
-            )));
+        if stats.field(NUM_RECORDS).map(StructField::data_type) != Some(&DataType::LONG) {
+            return Err(KernelError::schema(
+                "DV updates require LONG stats_parsed.numRecords",
+            ));
+        }
+        if stats
+            .field(TIGHT_BOUNDS)
+            .is_some_and(|field| field.data_type() != &DataType::BOOLEAN)
+        {
+            return Err(KernelError::schema(
+                "DV updates require BOOLEAN stats_parsed.tightBounds",
+            ));
         }
         let expected = scan_row_schema_with_parsed_columns(
             actual.contains(STATS_NAME),
@@ -456,22 +467,6 @@ fn validate_staged_schema(actual: &StructType, expected: &StructType) -> KernelR
         )));
     }
     Ok(())
-}
-
-fn schema_is_subset(required: &StructType, actual: &StructType) -> bool {
-    required.fields().all(|field| {
-        let Some(actual) = actual.field(field.name()) else {
-            return false;
-        };
-        match (actual.data_type(), field.data_type()) {
-            (DataType::Struct(actual_children), DataType::Struct(required_children)) => {
-                actual.is_nullable() == field.is_nullable()
-                    && actual.metadata() == field.metadata()
-                    && schema_is_subset(required_children, actual_children)
-            }
-            _ => actual == field,
-        }
-    })
 }
 
 fn parsed_column_schema(schema: &StructType, name: &str) -> KernelResult<Option<SchemaRef>> {
@@ -774,34 +769,36 @@ mod tests {
 
     #[test]
     fn dv_updates_require_a_read_snapshot() -> Result<()> {
+        // GIVEN: a DV-enabled update transaction without a read snapshot.
         let (engine, snapshot, _dir) = load_test_table("table-with-dv-small")?;
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Update, "test-engine", true)
             .with_execution_mode::<Declarative>()
             .build(engine.as_ref())?;
         txn.read_snapshot_opt = None;
-        assert_result_error_with_message(
-            txn.ensure_deletion_vectors_enabled(),
-            "require an existing table",
-        );
+        // WHEN: staging checks DV eligibility.
+        let result = txn.ensure_deletion_vectors_enabled();
+        // THEN: only existing tables are eligible.
+        assert_result_error_with_message(result, "require an existing table");
         Ok(())
     }
 
     #[rstest]
     #[case::json_only(SchemaStructPatchBuilder::new().drop(STATS_PARSED_NAME),
         "require structured stats_parsed")]
-    #[case::missing_bounds(SchemaStructPatchBuilder::new().drop_at([STATS_PARSED_NAME], "tightBounds"),
-        "Expected stats_parsed to include")]
-    #[case::missing_column(SchemaStructPatchBuilder::new()
-        .drop_at([STATS_PARSED_NAME, "minValues"], "value"), "Expected stats_parsed to include")]
+    #[case::missing_count(SchemaStructPatchBuilder::new().drop_at([STATS_PARSED_NAME], "numRecords"),
+        "require LONG stats_parsed.numRecords")]
+    #[case::wrong_bounds(SchemaStructPatchBuilder::new().replace_at([STATS_PARSED_NAME], "tightBounds",
+        StructField::nullable("tightBounds", DataType::STRING)), "require BOOLEAN stats_parsed.tightBounds")]
     #[case::wrong_count(SchemaStructPatchBuilder::new().replace_at([STATS_PARSED_NAME], "numRecords",
-        StructField::nullable("numRecords", DataType::STRING)), "Expected stats_parsed to include")]
+        StructField::nullable("numRecords", DataType::STRING)), "require LONG stats_parsed.numRecords")]
     #[case::different_extensions(SchemaStructPatchBuilder::new().append_at([STATS_PARSED_NAME],
         StructField::nullable("extension", DataType::LONG)), "same stats_parsed schema")]
     fn rejects_invalid_dv_scan_schema_before_staging(
         #[case] patch: SchemaStructPatchBuilder,
         #[case] error: &str,
     ) -> Result<()> {
+        // GIVEN: an existing DV-enabled table and one valid staged update.
         let (engine, snapshot, _tempdir) = load_test_table("table-with-dv-small")?;
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
@@ -824,13 +821,59 @@ mod tests {
             descriptors.clone(),
             RelationRef::new("files", schema),
         )?;
-        assert_result_error_with_message(
-            txn.stage_deletion_vector_updates_ref(descriptors, invalid),
-            error,
-        );
+        // WHEN: another staging call supplies an incompatible scan schema.
+        let result = txn.stage_deletion_vector_updates_ref(descriptors, invalid);
+        // THEN: the first update is still the only staged update.
+        assert_result_error_with_message(result, error);
         let staged = &txn.staged_data_changes.dv_updates;
         assert_eq!(staged.len(), 1);
         assert_eq!(staged[0].1.id(), "files");
+        Ok(())
+    }
+
+    #[rstest]
+    fn selects_checks_for_staged_dv_updates(
+        #[values(false, true)] row_tracking: bool,
+    ) -> Result<()> {
+        // GIVEN: an existing DV-enabled table with or without row tracking.
+        let dir = tempfile::tempdir().map_err(KernelError::from)?;
+        let engine = SyncEngine::new();
+        let snapshot = create_table(
+            dir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        )
+        .with_table_properties([
+            ("delta.enableDeletionVectors", "true"),
+            (
+                "delta.enableRowTracking",
+                if row_tracking { "true" } else { "false" },
+            ),
+        ])
+        .build(&engine)?
+        .commit(&engine, &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+        let mut txn = snapshot
+            .update_table(UpdateTableOperation::Update, "test-engine", true)
+            .with_execution_mode::<Declarative>()
+            .build(&engine)?;
+        let scan = scan_row_schema_with_parsed_columns(true, Some(txn.stats_schema()?), None)?;
+        let descriptors = schema_ref! {
+            nullable "path": STRING,
+            nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
+        };
+        // WHEN: a DV update is staged before selecting the checks.
+        txn.stage_deletion_vector_updates_ref(
+            RelationRef::new("requests", descriptors),
+            RelationRef::new("files", scan),
+        )?;
+        let checks = txn.file_action_checks()?;
+        let names: Vec<_> = checks.iter().map(|check| check.name()).collect();
+        // THEN: every update requires a record count, and only row-tracked tables require row IDs.
+        assert!(names.contains(&"numRecords"));
+        assert!(names.contains(&"numDvUpdates"));
+        assert_eq!(names.contains(&"dvRowTracking"), row_tracking);
         Ok(())
     }
 
