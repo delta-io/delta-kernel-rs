@@ -43,6 +43,8 @@ set(TestRunner "../../../tests/read-table-testing/run_test.sh")
 set(DatPath "../../../../acceptance/workloads")
 set(ExpectedPath "../../../tests/read-table-testing/expected-data")
 set(KernelTestPath "../../../../kernel/tests/data")
+set(IntervalYearMonthNarrowedPath
+  "../../../../ffi/tests/read-table-testing/interval-year-month-narrowed/")
 add_test(NAME read_and_print_all_prim COMMAND ${TestRunner} ${DatPath}/types_all_primitive_types/delta/ ${ExpectedPath}/all-prim-types.expected)
 add_test(NAME read_and_print_all_prim_cols COMMAND ${TestRunner} ${DatPath}/types_all_primitive_types/delta/ ${ExpectedPath}/all-prim-types-cols.expected -cdecimal_col,double_col)
 # The primitive-types fixture has no byte or short columns.
@@ -66,8 +68,10 @@ add_test(NAME read_projected_column_mapping COMMAND ${TestRunner} ${DatPath}/col
 add_test(NAME read_interval_year_month_schema COMMAND ${TestRunner}
   ../../../../acceptance/workloads/interval_types_intv_001_interval_ym_basic/delta/
   ${ExpectedPath}/interval-year-month-schema-data.expected "-cid,period -s")
-add_test(NAME read_interval_year_month_narrowed_schema COMMAND ${TestRunner}
-  ../../../../ffi/tests/read-table-testing/interval-year-month-narrowed/
+# This fixture has YEAR, MONTH, and YEAR TO MONTH fields. The -s option prints both the snapshot
+# and scan schemas, exercising each qualifier through both visitor paths.
+add_test(NAME read_interval_year_month_all_qualifiers_schema_and_scan COMMAND ${TestRunner}
+  "${IntervalYearMonthNarrowedPath}"
   ${ExpectedPath}/interval-year-month-narrowed-schema.expected "-s" schema-only)
 add_test(NAME snapshot_visit_metadata COMMAND ${TestRunner} ${KernelTestPath}/partition_cm/none/ ${ExpectedPath}/snapshot-metadata.expected -m)
 add_test(NAME commit_range_commit_files_basic_partitioned

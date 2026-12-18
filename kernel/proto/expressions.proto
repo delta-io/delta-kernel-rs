@@ -83,7 +83,9 @@ message DecimalData {
 }
 
 message IntervalYearMonthData {
+  // Signed month count; INTERVAL YEAR values must be divisible by 12.
   int32 months = 1;
+  // Qualifier used to interpret and validate the month count.
   delta.kernel.schema.IntervalYearMonthType interval_type = 2;
 }
 

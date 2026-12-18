@@ -8,7 +8,8 @@ use crate::FfiIntervalYearToMonthType;
 /// C-compatible descriptor for data types passed across FFI boundaries without a full schema.
 ///
 /// It is used by typed-null and clustering-column APIs. `Decimal` carries precision and scale;
-/// `IntervalYearMonth` carries its exact qualifier.
+/// `IntervalYearMonth` carries its exact qualifier, while `IntervalDayTime` carries only the
+/// family and does not preserve its qualifier.
 /// `NonPrimitive` marks types that need a schema visitor or opaque expression for their full
 /// structure. In C, this is a tagged union and only the payload selected by the tag is active.
 ///
@@ -51,7 +52,7 @@ pub enum FfiTypeDescriptor {
         /// Qualifier such as `INTERVAL YEAR` or `INTERVAL YEAR TO MONTH`.
         qualifier: FfiIntervalYearToMonthType,
     },
-    /// Day-time interval type.
+    /// Day-time interval family, without its qualifier.
     IntervalDayTime,
     /// A type this descriptor cannot reconstruct, such as a struct, array, map, variant, void,
     /// geometry, or geography.

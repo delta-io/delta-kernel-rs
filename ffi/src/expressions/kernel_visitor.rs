@@ -898,7 +898,7 @@ mod tests {
         )),
         FfiTypeDescriptor::IntervalDayTime
     )]
-    fn ffi_type_descriptor_maps_to_exact_data_type_and_null_expression(
+    fn ffi_type_descriptor_preserves_year_month_and_collapses_day_time_qualifiers(
         #[case] data_type: DataType,
         #[case] type_descriptor: FfiTypeDescriptor,
     ) {

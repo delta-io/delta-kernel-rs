@@ -164,6 +164,7 @@ pub struct EngineExpressionVisitor {
     /// Visits a typed null value belonging to the list identified by `sibling_list_id`.
     ///
     /// `nullable_type` carries decimal parameters and preserves year-month interval qualifiers.
+    /// Day-time interval descriptors carry only the family, without the qualifier.
     /// `FfiTypeDescriptor::NonPrimitive` reports types that require a schema visitor or opaque
     /// expression for reconstruction.
     pub visit_literal_null:
