@@ -1,0 +1,64 @@
+//! Helpers shared by the conflict tests.
+
+use std::path::Path;
+
+use serde_json::Value;
+use tempfile::TempDir;
+use url::Url;
+
+use crate::transaction::{Transaction, UpdateTableOperation};
+use crate::unit_test_utils::copy_test_table;
+use crate::{
+    Engine, FileMeta, KernelError, KernelResult, LogPath, Result, Snapshot, SnapshotRef, Version,
+};
+
+/// Writes one commit file at `version`, with one JSON action per line.
+pub(super) fn write_commit(log: &Path, version: Version, actions: &[Value]) -> Result<()> {
+    let lines: Vec<String> = actions.iter().map(Value::to_string).collect();
+    std::fs::write(log.join(format!("{version:020}.json")), lines.join("\n"))
+        .map_err(KernelError::from)?;
+    Ok(())
+}
+
+/// The snapshot of the latest version of the table at `url`.
+pub(super) fn latest_snapshot(engine: &dyn Engine, url: &Url) -> Result<SnapshotRef> {
+    Snapshot::builder_for(url.clone()).build(engine)
+}
+
+/// A write transaction on `snapshot`. The test passes its committer to `commit`.
+pub(super) fn write_txn(engine: &dyn Engine, snapshot: &SnapshotRef) -> Result<Transaction> {
+    snapshot
+        .clone()
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .build(engine)
+}
+
+/// Copies a small path-based table without deletion vectors. The table is at version 0.
+///
+/// The URL uses the resolved path, so it matches the paths Kernel lists (on macOS the temp
+/// directory lives under the `/var` symlink to `/private/var`).
+pub(super) fn copy_small_table() -> Result<(Url, TempDir)> {
+    let (url, tempdir) = copy_test_table("table-without-dv-small")?;
+    let table_path = std::fs::canonicalize(url.to_file_path().unwrap()).unwrap();
+    let url = Url::from_directory_path(table_path).unwrap();
+    Ok((url, tempdir))
+}
+
+/// Writes a staged commit at `version` in the table's `_staged_commits` folder and returns its
+/// log path. The commit file holds `{}`: the tests read only its version.
+pub(super) fn write_staged_winner(url: &Url, version: Version) -> KernelResult<LogPath> {
+    let staged_dir = url
+        .to_file_path()
+        .unwrap()
+        .join("_delta_log/_staged_commits");
+    std::fs::create_dir_all(&staged_dir).map_err(KernelError::from)?;
+    let uuid = format!("00000000-0000-0000-0000-{version:012}");
+    let file_name = format!("{version:020}.{uuid}.json");
+    std::fs::write(staged_dir.join(&file_name), "{}").map_err(KernelError::from)?;
+    let location = url.join(&format!("_delta_log/_staged_commits/{file_name}"))?;
+    LogPath::try_new(FileMeta {
+        location,
+        last_modified: 0,
+        size: 2,
+    })
+}

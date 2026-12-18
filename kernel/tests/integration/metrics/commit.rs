@@ -5,14 +5,20 @@
 
 use std::sync::{Arc, Mutex};
 
-use delta_kernel::Snapshot;
 use delta_kernel::arrow::array::Int32Array;
-use delta_kernel::committer::FileSystemCommitter;
+use delta_kernel::committer::{
+    CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata,
+};
+use delta_kernel::engine_data::FilteredEngineData;
 use delta_kernel::metrics::{MetricEvent, MetricsReporter, TableType, TransactionCommitSuccess};
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::schema::{DataType, StructField, schema_ref};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
+use delta_kernel::{
+    Engine, Error, KernelError, KernelResult, KernelResultIterator, Snapshot, Version,
+    WinningCommits,
+};
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::{
@@ -24,7 +30,7 @@ use url::Url;
 use super::table_type::{create_simple_table, make_committer};
 use super::{measuring_engine, simple_schema};
 use crate::common::write_utils::{
-    create_dv_table_with_files, get_scan_files, sequential_dv_descriptors,
+    FailFirstThenConflict, create_dv_table_with_files, get_scan_files, sequential_dv_descriptors,
 };
 
 /// Reporter that keeps the last `TransactionCommitSuccess` for field-level assertions.
@@ -289,6 +295,183 @@ async fn commit_conflict_emits_conflict_metric() -> delta_kernel::Result<()> {
     // THEN the second commit conflicts and emits exactly one conflict metric.
     assert!(matches!(result, CommitResult::Conflicted(_)));
     assert_eq!(reporter.transaction_commits.get(), 1);
+    assert_eq!(reporter.commit_conflicts.get(), 1);
+    assert_eq!(reporter.commit_errors.get(), 0);
+    Ok(())
+}
+
+/// Reports a conflict at the attempted version plus `version_offset`.
+struct ConflictAtOtherVersion {
+    version_offset: Version,
+}
+
+impl Committer for ConflictAtOtherVersion {
+    fn commit(
+        &self,
+        _engine: &dyn Engine,
+        _actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        Ok(CommitResponse::Conflict {
+            version: commit_metadata.version() + self.version_offset,
+        })
+    }
+
+    fn is_catalog_committer(&self) -> bool {
+        false
+    }
+
+    fn publish(&self, _engine: &dyn Engine, _metadata: PublishMetadata) -> KernelResult<()> {
+        Ok(())
+    }
+}
+
+/// Reports a conflict at the attempted version, and fails to list the winning commits.
+struct ConflictWithoutListing;
+
+impl Committer for ConflictWithoutListing {
+    fn commit(
+        &self,
+        _engine: &dyn Engine,
+        _actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        Ok(CommitResponse::Conflict {
+            version: commit_metadata.version(),
+        })
+    }
+
+    fn get_winning_commits(
+        &self,
+        _engine: &dyn Engine,
+        _table_root: &Url,
+        _conflict_version: Version,
+    ) -> delta_kernel::Result<WinningCommits> {
+        Err(KernelError::unsupported("no winner listing").into())
+    }
+
+    fn is_catalog_committer(&self) -> bool {
+        false
+    }
+
+    fn publish(&self, _engine: &dyn Engine, _metadata: PublishMetadata) -> KernelResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_conflict_at_another_version_emits_error_metric() -> delta_kernel::Result<()> {
+    // GIVEN a table at v0 and a snapshot pinned to it.
+    let (_temp_dir, table_url) = setup_empty_table()?;
+    let (engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
+    let engine = Arc::new(engine);
+    let snap = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+
+    reporter.reset();
+    // WHEN the committer reports a conflict at version 6 for an attempt at version 1.
+    let result = insert_data_with(
+        snap,
+        &engine,
+        vec![Arc::new(Int32Array::from(vec![1]))],
+        Box::new(ConflictAtOtherVersion { version_offset: 5 }),
+        "WRITE",
+        /* data_change */ true,
+        /* is_blind_append */ false,
+    )
+    .await;
+
+    // THEN the commit fails, and an error metric is emitted instead of a conflict metric.
+    assert_result_error_with_message(result, "Committer reported a conflict at version 6");
+    assert_eq!(reporter.commit_conflicts.get(), 0);
+    assert_eq!(reporter.commit_errors.get(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_with_unlisted_winners_fails_and_emits_conflict_metric() -> delta_kernel::Result<()>
+{
+    // GIVEN a table at v0 and a snapshot pinned to it.
+    let (_temp_dir, table_url) = setup_empty_table()?;
+    let (engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
+    let engine = Arc::new(engine);
+    let snap = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+
+    reporter.reset();
+    // WHEN the commit conflicts and the winners cannot be listed.
+    let result = insert_data_with(
+        snap,
+        &engine,
+        vec![Arc::new(Int32Array::from(vec![1]))],
+        Box::new(ConflictWithoutListing),
+        "WRITE",
+        /* data_change */ true,
+        /* is_blind_append */ false,
+    )
+    .await;
+
+    // THEN the commit fails with ConflictWinnersUnavailable, and emits one conflict metric.
+    assert!(
+        matches!(
+            &result,
+            Err(Error::Kernel(error))
+                if matches!(
+                    error.without_backtrace(),
+                    KernelError::ConflictWinnersUnavailable { .. }
+                )
+        ),
+        "unexpected result: {result:?}"
+    );
+    assert_eq!(reporter.commit_conflicts.get(), 1);
+    assert_eq!(reporter.commit_errors.get(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retried_commit_conflict_fails_with_outcome_unknown_and_emits_conflict_metric()
+-> delta_kernel::Result<()> {
+    // GIVEN a table at v0 and a snapshot pinned to it.
+    let (_temp_dir, table_url) = setup_empty_table()?;
+    let (engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
+    let engine = Arc::new(engine);
+    let snap = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+
+    reporter.reset();
+    // WHEN the first commit call fails with an IO error, so the commit is retryable.
+    let first_committer = FailFirstThenConflict::default();
+    let calls = first_committer.calls.clone();
+    let retryable = insert_data_with(
+        snap,
+        &engine,
+        vec![Arc::new(Int32Array::from(vec![1]))],
+        Box::new(first_committer),
+        "WRITE",
+        /* data_change */ true,
+        /* is_blind_append */ false,
+    )
+    .await?
+    .unwrap_retryable();
+    assert_eq!(reporter.commit_retryable_failures.get(), 1);
+
+    // AND the retried commit call conflicts.
+    let retry_committer = FailFirstThenConflict {
+        calls: calls.clone(),
+    };
+    let result = retryable
+        .transaction
+        .commit(engine.as_ref(), &retry_committer);
+
+    // THEN the commit fails with CommitOutcomeUnknown for version 1.
+    assert!(
+        matches!(
+            &result,
+            Err(Error::Kernel(error))
+                if matches!(
+                    error.without_backtrace(),
+                    KernelError::CommitOutcomeUnknown { version: 1 }
+                )
+        ),
+        "unexpected result: {result:?}"
+    );
     assert_eq!(reporter.commit_conflicts.get(), 1);
     assert_eq!(reporter.commit_errors.get(), 0);
     Ok(())

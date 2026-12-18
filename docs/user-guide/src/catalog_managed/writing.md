@@ -21,7 +21,10 @@ A catalog-managed write has four phases:
 
 3. HANDLE RESULT
    Committed: get post-commit snapshot, proceed to publish.
-   Conflict: rebase and retry.
+   Conflict: check the winning commits. If none conflicts, start the next attempt after them and
+   retry. This needs `Committer::get_winning_commits`. Without it, `commit` returns
+   `KernelError::ConflictWinnersUnavailable`. For when the transaction is not committed, see the
+   `Committer::commit` contract and [Implementing a catalog committer](committer.md).
    Retryable: transient I/O error, retry.
 
 4. PUBLISH
@@ -80,8 +83,9 @@ let commit_result = txn.commit(&engine, &committer)?;
 
 The `?` on `txn.commit(&engine, &committer)?` only propagates non-recoverable errors. Successful
 commits, conflicts, and retryable I/O errors arrive as the three variants of
-`CommitResult` in the match below. Everything else (auth errors, catalog protocol
-errors, etc.) bubbles out directly.
+`CommitResult` in the match below. A conflict also leaves through `?` as
+`KernelError::ConflictWinnersUnavailable` when Kernel cannot list the winners. Everything else
+(auth errors, catalog protocol errors, etc.) bubbles out directly.
 
 When `txn.commit()` runs, Kernel:
 
@@ -122,9 +126,28 @@ match commit_result {
         let published_snapshot = post_commit.publish(&engine, &committer)?;
     }
     CommitResult::Conflicted(conflicted) => {
-        // Another writer already committed at this version.
-        // `conflicted.conflict_version()` returns the version this transaction
-        // attempted. Rebase onto the new table state and retry with the same committer.
+        // Another writer already committed at this version. Before you rebase, run the landed
+        // check on the first winner (see `ConflictView`). Then run your conflict checks on the
+        // winners (`conflicted.winners()`). Without your own checks, run the whole operation
+        // again on a fresh snapshot.
+        check_winners(&conflicted)?; // Your conflict checks.
+        // `into_snapshot` builds the snapshot at the last winner. The next transaction holds
+        // none of this transaction's changes, so stage them again, including
+        // `with_transaction_id` if the first attempt set one.
+        let snapshot = conflicted.into_snapshot(&engine)?;
+        let committer = MyCatalogCommitter::new(catalog_client, table_id);
+        let mut next_txn = snapshot
+            .update_table(
+                UpdateTableOperation::Custom("INSERT".to_string()),
+                "my-app/1.0",
+                /* data_change */ true,
+            )
+            .build(&engine)?;
+        // Write the data again as in Phase 2, add the new files, and commit `next_txn`.
+        // Handle its result as in this match.
+        let new_add_metadata = /* write the data again, as in Phase 2 */;
+        next_txn.stage_file_additions(new_add_metadata);
+        let next_result = next_txn.commit(&engine, &committer)?;
     }
     CommitResult::Retryable(retryable) => {
         // Transient I/O error. `retryable.error` gives the underlying cause;
@@ -132,8 +155,10 @@ match commit_result {
         // `commit(&engine, &committer)` on it again without rebasing. Kernel
         // reaches this arm only for `KernelError::IOError`
         // variants; return other error kinds as-is rather than disguising
-        // them as IOError to force retry.
+        // them as IOError to force retry. If the retried call conflicts, `commit`
+        // returns `KernelError::CommitOutcomeUnknown`: check whether the earlier call landed.
     }
+    _ => return Err(KernelError::generic("unknown commit result").into()),
 }
 ```
 
