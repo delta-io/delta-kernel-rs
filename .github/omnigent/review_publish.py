@@ -193,12 +193,15 @@ def format_review_summary(
     counts_available: bool = True,
     checks_url: str | None = None,
     out_of_scope: str = "",
+    stale_base_warning: str = "",
 ) -> str:
     """Build the main AI review Conversation comment from findings with confirmed comment URLs."""
     confirmed = [finding for finding in findings if finding.get("url")]
     counts = Counter(finding["severity"] for finding in confirmed)
     headline = f"**{_finding_counts(counts)}**" if counts_available else "Finding counts unavailable."
     parts = [BOT_MARKER, f"## {AI_REVIEW_TITLE}", headline]
+    if stale_base_warning.strip():
+        parts.append(stale_base_warning.strip())
     if errors:
         parts.append("Publication incomplete: " + " ".join(dict.fromkeys(errors)))
     parts.append(

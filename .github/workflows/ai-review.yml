@@ -1393,6 +1393,20 @@ jobs:
           client-id: ${{ vars.OMNIGENT_BOT_APP_ID }}
           private-key: ${{ secrets.OMNIGENT_BOT_APP_KEY }}
 
+      - name: Check for stale-base file overlap
+        if: steps.review.outputs.ready == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 .github/omnigent/stale_base.py \
+            --metadata /tmp/pr_meta.json \
+            --patch /tmp/pr_diff.txt \
+            --repository "$REPO" \
+            --output /tmp/stale_base_warning.txt
+
       - name: Publish review findings and summary
         id: publish
         if: steps.review.outputs.ready == 'true'
@@ -1425,6 +1439,7 @@ jobs:
             --repository "$REPO" \
             --pr-number "$PR_NUMBER" \
             --trusted-bot-logins /tmp/trusted_bot_logins.json \
+            --stale-base-warning /tmp/stale_base_warning.txt \
             --output /tmp/publication_record.json
           clean_review="$(
             jq -r '(.complete == true) and ((.errors // []) | length == 0) and (((.findings // []) | map(select(.severity != "Nit")) | length) == 0)' \
