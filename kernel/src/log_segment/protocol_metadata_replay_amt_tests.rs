@@ -20,6 +20,7 @@ use crate::actions::{
 use crate::arrow::array::StringArray;
 use crate::committer::FileSystemCommitter;
 use crate::crc::{Crc, FileStats, FileStatsState};
+use crate::engine::CountingEngine;
 #[cfg(feature = "declarative-plans")]
 use crate::engine::DelegatingEngine;
 #[cfg(feature = "declarative-plans")]
@@ -2337,15 +2338,13 @@ async fn incremental_update_before_manifest_commit_keeps_hint_checkpoint_action(
     assert_eq!(action.version(), 2);
 }
 
-// A snapshot at 4 loaded from a CRC, so the build does no replay, on a log listed from an AMT
-// `_last_checkpoint` hint at content root 2 added by manifest commit 3. Commit 3 is deleted after
-// the build, so only the hint's embedded action can answer when the CRC's `lastManifestCommit`
-// names commit 3; a pointer naming a newer manifest commit reads that commit.
 #[rstest]
 #[case::pointer_names_hint_manifest_commit(
     commit_info(Some(pointer(3, 2))),
     pointer(3, 2),
-    "metadata/root.parquet"
+    2,
+    "metadata/root.parquet",
+    0
 )]
 #[case::pointer_names_other_manifest_commit(
     carrying_pointer(
@@ -2353,13 +2352,27 @@ async fn incremental_update_before_manifest_commit_keeps_hint_checkpoint_action(
         checkpoint_action_at_path(2, "metadata/v4.parquet", &[], one_column_schema()),
     ),
     pointer(4, 2),
-    "metadata/v4.parquet"
+    2,
+    "metadata/v4.parquet",
+    1
+)]
+#[case::pointer_names_newer_content_root(
+    carrying_pointer(
+        pointer(4, 3),
+        checkpoint_action_at_path(3, "metadata/v3.parquet", &[], one_column_schema()),
+    ),
+    pointer(4, 3),
+    3,
+    "metadata/v3.parquet",
+    1
 )]
 #[tokio::test]
 async fn latest_checkpoint_action_uses_hint_action_named_by_pointer(
     #[case] commit_4: String,
     #[case] crc_pointer: LastManifestCommit,
+    #[case] expected_version: i64,
     #[case] expected_path: &str,
+    #[case] expected_json_ops: u64,
 ) {
     // GIVEN: a CRC pointer and a hint with an embedded checkpoint action.
     let store = Arc::new(InMemory::new());
@@ -2375,21 +2388,19 @@ async fn latest_checkpoint_action_uses_hint_action_named_by_pointer(
     }
     put_amt_last_checkpoint_hint(&store, 2, 3, true, None, one_column_schema(), true).await;
     put_crc_with_pointer(&store, 4, Some(crc_pointer)).await;
-    let engine = non_plan_engine(store.clone());
-    let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
-    // WHEN: the hinted manifest commit is deleted after snapshot construction.
-    store
-        .delete(&delta_path_for_version(3, "json"))
-        .await
-        .unwrap();
+    let engine = CountingEngine::new(Arc::new(non_plan_engine(store.clone())));
 
-    // THEN: the selected action is available from the hint or the newer manifest commit.
+    // WHEN: a snapshot is built from the CRC and its latest checkpoint action is requested.
+    let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
     let action = snapshot
         .latest_checkpoint_action(&engine)
         .unwrap()
         .expect("checkpoint action present");
-    assert_eq!(action.version(), 2);
+
+    // THEN: the action comes from the preferred hint or manifest with the expected JSON reads.
+    assert_eq!(action.version(), expected_version);
     assert_eq!(action.path(), expected_path);
+    assert_eq!(engine.json.op_count(), expected_json_ops);
 }
 
 // Writes an AMT `_last_checkpoint` hint at `version` naming `manifest_commit_version` as the
