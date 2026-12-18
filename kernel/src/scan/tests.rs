@@ -501,9 +501,9 @@ fn test_scan_builder_accepts_predicate_on_unprojected_data_column() {
         nullable "a_float": FLOAT,
     };
     create_table(url, schema, "DefaultEngine", true)
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_committed();
 
@@ -532,9 +532,9 @@ fn test_scan_builder_rejects_predicate_on_projection_only_metadata_column() {
 
     let schema = schema_ref! { nullable "id": LONG };
     create_table(url, schema, "DefaultEngine", true)
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_committed();
 
@@ -1025,9 +1025,9 @@ fn scan_metadata_from_requires_timezone_support_only_for_timestamp_partitions(
     };
     let snapshot = create_table(table_root, schema, "SyncEngine", true)
         .with_data_layout(DataLayout::partitioned(["p"]))
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_post_commit_snapshot();
     let version = snapshot.version();
@@ -1992,13 +1992,9 @@ fn surviving_ids(parquet_bytes: Bytes, pred: &Pred) -> Vec<i64> {
                 .as_any()
                 .downcast_ref::<StructArray>()
                 .unwrap();
-            let stats = struct_field(add, "stats_parsed");
-            let min = struct_field(stats, MIN_VALUES);
-            min.column_by_name("id")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
+            let stats = get_column!(add, "stats_parsed", StructArray);
+            let min = get_column!(stats, MIN_VALUES, StructArray);
+            get_column!(min, "id", Int64Array)
                 .iter()
                 .flatten()
                 .collect::<Vec<_>>()
@@ -2006,15 +2002,6 @@ fn surviving_ids(parquet_bytes: Bytes, pred: &Pred) -> Vec<i64> {
         .collect();
     ids.sort_unstable();
     ids
-}
-
-fn struct_field<'a>(parent: &'a StructArray, name: &str) -> &'a StructArray {
-    parent
-        .column_by_name(name)
-        .unwrap()
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .unwrap()
 }
 
 fn standard_multi_rg() -> Bytes {
@@ -2747,9 +2734,9 @@ fn scan_builder_stats_output_schemas_match_scan_output(#[case] column_mapping_mo
         create_builder = create_builder.with_table_properties([("delta.columnMapping.mode", mode)]);
     }
     create_builder
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_committed();
 
@@ -2826,9 +2813,9 @@ fn scan_builder_stats_output_schemas_returns_none_without_data_columns(
         create_builder = create_builder.with_table_properties([("delta.columnMapping.mode", mode)]);
     }
     create_builder
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_committed();
 
@@ -2869,9 +2856,9 @@ fn scan_builder_stats_output_schemas_respect_explicit_columns_and_partitions(
         create_builder = create_builder.with_table_properties([("delta.columnMapping.mode", mode)]);
     }
     create_builder
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_committed();
 
@@ -2921,9 +2908,9 @@ fn scan_builder_stats_output_schemas_handle_extra_column_shapes() {
     create_table(table_root, schema, "DefaultEngine", true)
         .with_data_layout(DataLayout::partitioned(["part"]))
         .with_table_properties([("delta.dataSkippingNumIndexedCols", "1")])
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_committed();
 
@@ -2970,9 +2957,9 @@ fn scan_builder_stats_output_schemas_validate_selected_columns() {
     };
     create_table(table_root, schema, "DefaultEngine", true)
         .with_data_layout(DataLayout::partitioned(["part"]))
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_committed();
 
@@ -3026,9 +3013,9 @@ fn scan_builder_stats_output_schemas_follow_struct_columns(
         create_builder = create_builder.with_table_properties([("delta.columnMapping.mode", mode)]);
     }
     create_builder
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_committed();
 

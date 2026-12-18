@@ -81,8 +81,8 @@ fn test_create_table_with_geo_column_auto_enables_geospatial(
 
     let _ = create_table(&table_path, schema.clone(), "Test/1.0", true)
         .with_table_properties(cm_properties(cm_mode))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
@@ -104,8 +104,8 @@ fn test_create_table_with_geospatial_feature_signal_enables_feature() -> delta_k
 
     let _ = create_table(&table_path, schema, "Test/1.0", true)
         .with_table_properties([("delta.feature.geospatial", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
@@ -119,8 +119,8 @@ fn test_create_table_without_geo_column_omits_geospatial_feature() -> delta_kern
     let schema = schema_ref! { nullable "id": INTEGER };
 
     let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
@@ -140,7 +140,7 @@ fn test_create_table_with_partition_geo_column_rejected(
 
     let result = create_table(&table_path, top_level_schema(geo), "Test/1.0", true)
         .with_data_layout(DataLayout::partitioned(["geo"]))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        .build(engine.as_ref());
 
     assert_result_error_with_message(result, "Geospatial columns cannot be partition columns");
     Ok(())
@@ -154,7 +154,7 @@ fn test_create_table_with_clustering_geo_column_rejected(
 
     let result = create_table(&table_path, top_level_schema(geo), "Test/1.0", true)
         .with_data_layout(DataLayout::clustered(["geo"]))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        .build(engine.as_ref());
 
     assert_result_error_with_message(result, "unsupported type");
     Ok(())

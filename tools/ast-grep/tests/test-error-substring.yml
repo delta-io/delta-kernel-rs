@@ -1,0 +1,73 @@
+id: test-error-substring
+valid:
+  - |
+    fn production() {
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("missing"));
+    }
+  - |
+    #[test]
+    fn other_assertions() {
+        assert_eq!(result.unwrap_err().to_string(), "missing");
+        assert!(matches!(result, Err(Error::Missing)));
+        assert!(result.unwrap_err().to_string().contains("missing"));
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("missing"), "bad state");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains('x'));
+        let expected = 'x';
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains(expected));
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains(/* important */ "missing"));
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("missing"));
+    }
+  - |
+    #[test]
+    fn no_redundant_assertions() {
+        assert!(other.is_err());
+        assert!(result.unwrap_err().to_string().contains("missing"));
+        assert!(result.is_err(), "custom diagnostic");
+        assert!(result.unwrap_err().to_string().contains("missing"));
+        assert!(result.is_err()); // Keep this explanation.
+        assert!(result.unwrap_err().to_string().contains("missing"));
+        #[cfg(unix)]
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("missing"));
+        #[cfg(unix)]
+        /* This assertion is platform-specific. */
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("missing"));
+    }
+  - |
+    #[test]
+    fn preserves_multiline_literals() {
+        assert!(result.unwrap_err().to_string().contains(r"first
+    second"));
+        assert!(result.unwrap_err().to_string().contains("first
+    second"));
+    }
+invalid:
+  - |
+    #[rstest]
+    #[case("input")]
+    fn rejects_invalid_input(#[case] input: &str) {
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains(r"missing"));
+    }
+  - |
+    #[tokio::test]
+    async fn rejects_invalid_input() {
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("missing"));
+    }
+  - |
+    #[test]
+    fn preserves_other_assertions() {
+        assert!(other.is_err());
+        assert!(result.unwrap_err().to_string()
+            .contains("missing"));
+    }

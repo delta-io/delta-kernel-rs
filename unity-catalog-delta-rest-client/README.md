@@ -7,12 +7,13 @@ A Rust client for the Unity Catalog Delta APIs.
 
 It provides `UCDeltaTableClient` for the Delta-Tables endpoints:
 
-- Concrete HTTP methods for `load_table`, credential vending, `/config`, table and staging-table
-  creation, and metrics reporting.
+- Concrete HTTP methods for credential vending, `/config`, table and staging-table creation, and
+  metrics reporting.
 - An implementation of the `UpdateTableClient` trait (from `unity-catalog-delta-client-api`) for
   ratification requests through `update_table`.
+- An implementation of `LoadTableClient` for loading table metadata and catalog-tracked commits.
 
-`delta-kernel-unity-catalog::UCCommitter<C>` calls `update_table` through that trait.
+`delta-kernel-unity-catalog::UCCommitter<C>` calls `update_table` through `UpdateTableClient`.
 
 ```text
 +------------------------------------------------------------+
@@ -34,7 +35,7 @@ It provides `UCDeltaTableClient` for the Delta-Tables endpoints:
 
 ```rust,no_run
 use unity_catalog_delta_client_api::Operation;
-use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient};
+use unity_catalog_delta_rest_client::{ClientConfig, LoadTableClient, UCDeltaTableClient};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -60,6 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Use the same `UCDeltaTableClient` for table loads and ratification requests through
-`UpdateTableClient::update_table`. Table loads retain their configured retries; ratification
-requests are sent once.
+Import `LoadTableClient` to call `client.load_table(catalog, schema, table)` and `UpdateTableClient`
+to call `client.update_table`. Both return backend-independent API errors. Table loads retain their
+configured retries; ratification requests are sent once. See the `LoadTableClient` rustdoc for
+identity validation.

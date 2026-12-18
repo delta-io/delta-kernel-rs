@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use precommit::{
-    AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck, NumRecordsCheck,
-    PartitionValuesCheck, RemoveFileFieldsCheck,
+    AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck,
+    DeletionVectorFieldsCheck, FileActionUniquenessCheck, NoClusteringProviderCheck,
+    NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
 };
 use prepare::CommitBatches;
 use tracing::instrument;
@@ -19,7 +20,7 @@ use super::{
 };
 #[cfg(doc)]
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
-use crate::committer::{CommitMetadata, CommitResponse};
+use crate::committer::{CommitMetadata, CommitResponse, Committer};
 use crate::crc::FileStatsDelta;
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::plans::{PlanExecutor, PlanExecutorExt as _, RelationRef};
@@ -37,9 +38,9 @@ impl<S> Transaction<S, Declarative> {
     /// Consume the transaction and commit it to the table.
     ///
     /// See [`Transaction::commit`] for result semantics and validation requirements.
-    /// The executor runs plans against retained relations, which must remain valid for the duration
-    /// of the transaction (see [`Declarative`]). `engine` reads the table metadata needed to
-    /// prepare the commit.
+    /// The engine's plan executor runs plans against retained relations, which must remain valid
+    /// for the duration of the transaction (see [`Declarative`]). The engine also reads the table
+    /// metadata needed to prepare the commit.
     ///
     /// Declarative commits return no post-commit snapshot and do not update CRC statistics.
     /// Load a new snapshot to read the committed table. Deletion-vector updates, adaptive metadata,
@@ -72,8 +73,10 @@ impl<S> Transaction<S, Declarative> {
     pub(crate) fn commit_declarative(
         self,
         engine: &dyn Engine,
-        executor: &dyn PlanExecutor,
+        committer: &dyn Committer,
     ) -> Result<CommitResult<S, Declarative>> {
+        let executor = engine.require_plan_executor()?;
+        let executor = executor.as_ref();
         let commit_start = Instant::now();
 
         // === Pre-commit validation ===
@@ -97,6 +100,7 @@ impl<S> Transaction<S, Declarative> {
 
         // === Commit ===
         let commit_metadata = self.create_commit_metadata(
+            committer,
             commit_version,
             kernel_commit_info.in_commit_timestamp,
             protocol,
@@ -105,7 +109,7 @@ impl<S> Transaction<S, Declarative> {
         )?;
         let prepare_duration = commit_start.elapsed();
         let (commit_response, committer_duration) =
-            self.perform_commit(executor, actions, commit_metadata);
+            self.perform_commit(engine, committer, actions, commit_metadata);
 
         // === Result translation ===
         let post_commit_inputs = PostCommitInputs {
@@ -124,9 +128,8 @@ impl<S> Transaction<S, Declarative> {
         )
     }
 
-    /// Add files to include in this transaction. This API generally enables the engine to
-    /// add/append/insert data (files) to the table. Note that this API can be called multiple times
-    /// to add multiple relations.
+    /// Checks the schema and stages a relation describing file additions.
+    /// Each successful call retains another relation for the commit.
     ///
     /// The schema must equal [`Transaction::add_files_schema`], with the `stats` field replaced
     /// by [`Transaction::stats_schema`] and optional nullable `tags` and `clusteringProvider`
@@ -138,7 +141,7 @@ impl<S> Transaction<S, Declarative> {
     ///
     /// Staging does not execute the relation or validate its rows. See [`Declarative`] for
     /// relation lifetime requirements.
-    pub fn add_files_ref(&mut self, add_metadata: RelationRef) -> KernelResult<()> {
+    pub fn stage_file_additions_ref(&mut self, add_metadata: RelationRef) -> KernelResult<()> {
         let actual = add_metadata.schema();
         let expected = SchemaStructPatchBuilder::new()
             .replace(
@@ -157,16 +160,14 @@ impl<S> Transaction<S, Declarative> {
     /// Submits actions and returns the committer's response with its elapsed time.
     fn perform_commit(
         &self,
-        executor: &dyn PlanExecutor,
+        engine: &dyn Engine,
+        committer: &dyn Committer,
         actions: Vec<RelationRef>,
         commit_metadata: CommitMetadata,
     ) -> (KernelResult<CommitResponse>, Duration) {
         let committer_start = Instant::now();
-        let commit_response = self.committer.commit_declarative(
-            executor,
-            Box::new(actions.into_iter()),
-            commit_metadata,
-        );
+        let commit_response =
+            committer.commit_declarative(engine, Box::new(actions.into_iter()), commit_metadata);
         (commit_response, committer_start.elapsed())
     }
 
@@ -209,7 +210,19 @@ impl<S> Transaction<S, Declarative> {
             Box::new(PartitionValuesCheck::new(
                 self.effective_table_config.physical_partition_columns(),
             )?),
+            Box::new(DeletionVectorFieldsCheck),
         ];
+
+        if !self.skip_dedup_validation {
+            checks.push(Box::new(FileActionUniquenessCheck));
+        }
+
+        if !self
+            .effective_table_config
+            .is_feature_supported(&TableFeature::ClusteredTable)
+        {
+            checks.push(Box::new(NoClusteringProviderCheck));
+        }
 
         if self.data_change
             && self
@@ -248,9 +261,9 @@ impl<S> Transaction<S, Declarative> {
 }
 
 impl Transaction<UpdateTable, Declarative> {
-    /// Remove files from the table in this transaction. This API generally enables the engine to
-    /// delete data (at file-level granularity) from the table. Note that this API can be called
-    /// multiple times to remove multiple relations.
+    /// Checks the schema and stages a relation describing file removals.
+    /// Each successful call retains another relation for the commit. The data files remain in
+    /// storage after removal from the table.
     ///
     /// The schema for `remove_metadata` must equal [`scan_row_schema`], optionally extended with
     /// nullable `stats_parsed` and `partitionValues_parsed` structs emitted by the scan. Their
@@ -258,7 +271,7 @@ impl Transaction<UpdateTable, Declarative> {
     /// structs. Schema errors leave the staged relations unchanged.
     /// The relation must contain only the rows selected for removal. Staging does not execute
     /// the relation or validate its rows. See [`Declarative`] for relation lifetime requirements.
-    pub fn remove_files_ref(&mut self, remove_metadata: RelationRef) -> KernelResult<()> {
+    pub fn stage_file_removals_ref(&mut self, remove_metadata: RelationRef) -> KernelResult<()> {
         let actual = remove_metadata.schema();
         let expected = scan_row_schema_with_parsed_columns(
             parsed_column_schema(actual, STATS_PARSED_NAME)?,
@@ -269,11 +282,10 @@ impl Transaction<UpdateTable, Declarative> {
         Ok(())
     }
 
-    /// Update deletion vectors for files in the table.
+    /// Stages a pair of relations describing deletion vector updates.
     ///
-    /// This method can be called multiple times to update deletion vectors for different sets of
-    /// files. It stages relations to match by file path and generate remove/add actions at commit.
-    /// Staging does not execute the relations or validate their rows.
+    /// Each call retains both relations without executing them or validating their rows.
+    /// Committing declarative deletion vector updates is unsupported.
     ///
     /// # Arguments
     ///
@@ -284,7 +296,7 @@ impl Transaction<UpdateTable, Declarative> {
     ///   `stats.numRecords` value.
     ///
     /// See [`Declarative`] for the lifetime requirements of both relations.
-    pub fn update_deletion_vectors_ref(
+    pub fn stage_deletion_vector_updates_ref(
         &mut self,
         new_dv_descriptors: RelationRef,
         existing_data_files: RelationRef,
@@ -330,6 +342,7 @@ mod tests {
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
     use crate::arrow::array::RecordBatch;
     use crate::committer::FileSystemCommitter;
+    use crate::engine::DelegatingEngine;
     use crate::engine::arrow_conversion::{TryIntoArrow, TryIntoKernel};
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
     use crate::engine::sync::SyncEngine;
@@ -474,13 +487,13 @@ mod tests {
             "test-engine",
             true,
         )
-        .build(&engine, Box::new(FileSystemCommitter::new()))?
-        .commit(&engine)?
+        .build(&engine)?
+        .commit(&engine, &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_execution_mode::<Declarative>()
-            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+            .build(&engine)?;
         let schema = if is_add {
             Arc::new(
                 SchemaStructPatchBuilder::new()
@@ -493,18 +506,18 @@ mod tests {
         if !is_valid {
             let existing = RelationRef::new("existing", schema.clone());
             if is_add {
-                txn.add_files_ref(existing)?;
+                txn.stage_file_additions_ref(existing)?;
             } else {
-                txn.remove_files_ref(existing)?;
+                txn.stage_file_removals_ref(existing)?;
             }
         }
 
         // WHEN: The ref is submitted without being materialized by an executor.
         let candidate = RelationRef::new("candidate", patch.build(&schema)?);
         let result = if is_add {
-            txn.add_files_ref(candidate)
+            txn.stage_file_additions_ref(candidate)
         } else {
-            txn.remove_files_ref(candidate)
+            txn.stage_file_removals_ref(candidate)
         };
 
         // THEN: Valid schemas are accepted and rejected refs leave the existing staging unchanged.
@@ -568,7 +581,7 @@ mod tests {
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_execution_mode::<Declarative>()
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         let executor = SyncPlanExecutor::default();
 
         // WHEN: Scan metadata batches are retained and staged directly for removal.
@@ -587,7 +600,11 @@ mod tests {
                 schema.field(PARTITION_VALUES_PARSED_NAME),
                 expected_partitions.as_ref()
             );
-            txn.remove_files_ref(executor.create_ref("removes", Arc::new(schema), batch)?)?;
+            txn.stage_file_removals_ref(executor.create_ref(
+                "removes",
+                Arc::new(schema),
+                batch,
+            )?)?;
             batch_count += 1;
         }
 
@@ -618,9 +635,10 @@ mod tests {
         #[case] requires_num_records: bool,
         #[values(false, true)] append_only: bool,
         #[values(false, true)] data_change: bool,
+        #[values(false, true)] skip_dedup: bool,
     ) -> Result<()> {
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
-        let txn = create_table(
+        let builder = create_table(
             tempdir.path().to_string_lossy(),
             schema_ref! { nullable "id": LONG },
             "test-engine",
@@ -628,10 +646,24 @@ mod tests {
         )
         .with_table_properties(properties.iter().copied())
         .with_table_properties([("delta.appendOnly", append_only.to_string())])
-        .with_execution_mode::<Declarative>()
-        .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
+        .with_execution_mode::<Declarative>();
+        let builder = if skip_dedup {
+            builder.without_dedup_validation()
+        } else {
+            builder
+        };
+        let txn = builder.build(&SyncEngine::new())?;
         let checks = txn.file_action_checks()?;
-        let mut expected = vec!["addFields", "removeFields", "partitionValues"];
+        let mut expected = vec![
+            "addFields",
+            "removeFields",
+            "partitionValues",
+            "deletionVectorFields",
+        ];
+        if !skip_dedup {
+            expected.push("fileActionUniqueness");
+        }
+        expected.push("noClusteringProvider");
         if append_only && data_change {
             expected.push("appendOnly");
         }
@@ -670,9 +702,17 @@ mod tests {
         .with_table_properties([("delta.columnMapping.mode", column_mapping)])
         .with_data_layout(layout)
         .with_execution_mode::<Declarative>()
-        .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
-        let mut expected = vec!["addFields", "removeFields", "partitionValues"];
-        if !columns.is_empty() {
+        .build(&SyncEngine::new())?;
+        let mut expected = vec![
+            "addFields",
+            "removeFields",
+            "partitionValues",
+            "deletionVectorFields",
+            "fileActionUniqueness",
+        ];
+        if columns.is_empty() {
+            expected.push("noClusteringProvider");
+        } else {
             expected.push("clusteringStats");
         }
         let checks = txn.file_action_checks()?;
@@ -684,7 +724,7 @@ mod tests {
             ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
             nullable "stats": (txn.stats_schema()?),
         };
-        txn.add_files_ref(RelationRef::new("adds", source_schema))?;
+        txn.stage_file_additions_ref(RelationRef::new("adds", source_schema))?;
         precommit::build_plan(
             &txn.staged_data_changes.add_files,
             &txn.staged_data_changes.remove_files,
@@ -717,7 +757,7 @@ mod tests {
         .with_table_properties([("delta.columnMapping.mode", column_mapping)])
         .with_data_layout(DataLayout::partitioned(["part"]))
         .with_execution_mode::<Declarative>()
-        .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
+        .build(&SyncEngine::new())?;
         let physical_columns: Vec<String> = txn
             .effective_table_config
             .physical_partition_columns()
@@ -740,7 +780,7 @@ mod tests {
         });
         let executor = SyncPlanExecutor::default();
         let adds = stage_rows(&executor, schema, [row])?;
-        txn.add_files_ref(adds)?;
+        txn.stage_file_additions_ref(adds)?;
 
         // WHEN: the transaction validates its staged file actions.
         let result = txn.validate_file_actions(&executor);
@@ -760,6 +800,78 @@ mod tests {
     }
 
     #[rstest]
+    #[case::absent(false, None)]
+    #[case::null(true, None)]
+    #[case::set(true, Some("custom"))]
+    fn clustering_provider_requires_table_feature(
+        #[case] has_column: bool,
+        #[case] provider: Option<&str>,
+        #[values(false, true)] clustered: bool,
+    ) -> Result<()> {
+        // GIVEN: a table and a staged add with an absent, NULL, or set clusteringProvider.
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let layout = if clustered {
+            DataLayout::clustered(["id"])
+        } else {
+            DataLayout::None
+        };
+        let mut txn = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        )
+        .with_data_layout(layout)
+        .with_execution_mode::<Declarative>()
+        .build(&SyncEngine::new())?;
+        let schema = Arc::new(
+            SchemaStructPatchBuilder::new()
+                .replace("stats", StructField::nullable("stats", txn.stats_schema()?))
+                .build(add_files_schema_with(false, has_column))?,
+        );
+        let stats = clustered.then(|| {
+            json!({
+                "numRecords": 3,
+                "nullCount": {"id": 0},
+                "minValues": {"id": 1},
+                "maxValues": {"id": 2},
+            })
+        });
+        let mut row = json!({
+            "path": "file",
+            "partitionValues": {},
+            "size": 1,
+            "modificationTime": 1,
+            "stats": stats,
+        });
+        if has_column {
+            row["clusteringProvider"] = json!(provider);
+        }
+        let executor = SyncPlanExecutor::default();
+        txn.stage_file_additions_ref(stage_rows(&executor, schema, [row])?)?;
+
+        // WHEN: the transaction validates its staged file actions.
+        let result = txn.validate_file_actions(&executor);
+
+        // THEN: a set clusteringProvider passes only when the table supports the clustering
+        // feature.
+        if clustered || provider.is_none() {
+            result?;
+        } else {
+            let error = result.unwrap_err();
+            let is_invalid_state = matches!(
+                error.without_backtrace(),
+                KernelError::InvalidTransactionState(_)
+            );
+            assert!(is_invalid_state, "{error}");
+            let message = error.to_string();
+            let expected = "for 'file' sets clusteringProvider";
+            assert!(message.contains(expected), "{message}");
+        }
+        Ok(())
+    }
+
+    #[rstest]
     fn declarative_transaction_can_stage_relations(
         #[values(false, true)] add_files: bool,
         #[values(false, true)] remove_files: bool,
@@ -769,19 +881,19 @@ mod tests {
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_execution_mode::<Declarative>()
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         if add_files {
             let schema = schema_ref! {
                 ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
                 nullable "stats": (txn.stats_schema()?),
             };
-            txn.add_files_ref(RelationRef::new("adds", schema))?;
+            txn.stage_file_additions_ref(RelationRef::new("adds", schema))?;
         }
         if remove_files {
-            txn.remove_files_ref(RelationRef::new("removes", scan_row_schema()))?;
+            txn.stage_file_removals_ref(RelationRef::new("removes", scan_row_schema()))?;
         }
         if update_dvs {
-            txn.update_deletion_vectors_ref(
+            txn.stage_deletion_vector_updates_ref(
                 RelationRef::new(
                     "dvs",
                     schema_ref! {
@@ -797,6 +909,97 @@ mod tests {
         assert_eq!(txn.staged_data_changes.has_removes(), remove_files);
         assert_eq!(txn.staged_data_changes.has_dv_inputs(), update_dvs);
         assert_eq!(txn.staged_data_changes.has_dv_updates(), update_dvs);
+        if update_dvs {
+            let error = txn
+                .commit_declarative(engine.as_ref(), &FileSystemCommitter)
+                .unwrap_err();
+            let expected = "Declarative validation of staged DV updates";
+            let is_unsupported = matches!(
+                &error,
+                crate::Error::Kernel(err)
+                    if matches!(err.without_backtrace(), KernelError::Unsupported(_))
+            );
+            assert!(is_unsupported, "{error}");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::duplicate_adds(true, false, "multiple AddFile actions")]
+    #[case::duplicate_removes(false, true, "multiple RemoveFile actions")]
+    #[case::same_identity(true, true, "add DV None, remove DV None")]
+    fn duplicate_file_actions_prevent_commit(
+        #[case] add_files: bool,
+        #[case] remove_files: bool,
+        #[case] expected_error: &str,
+        #[values(false, true)] skip_dedup: bool,
+    ) -> Result<()> {
+        // GIVEN: an existing table and staged actions that violate file-action uniqueness.
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let executor = Arc::new(SyncPlanExecutor::default());
+        let engine =
+            DelegatingEngine::new(Arc::new(SyncEngine::new())).with_plan_executor(executor.clone());
+        let snapshot = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        )
+        .build(&engine)?
+        .commit(&engine, &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+        let builder = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_execution_mode::<Declarative>();
+        let builder = if skip_dedup {
+            builder.without_dedup_validation()
+        } else {
+            builder
+        };
+        let mut txn = builder.build(&engine)?;
+        let row = json!({
+            "path": "same.parquet", "size": 1, "modificationTime": 1, "partitionValues": {},
+        });
+        if add_files {
+            let schema = Arc::new(
+                SchemaStructPatchBuilder::new()
+                    .replace("stats", StructField::nullable("stats", txn.stats_schema()?))
+                    .build(txn.add_files_schema())?,
+            );
+            let rows = vec![row.clone(); if remove_files { 1 } else { 2 }];
+            txn.stage_file_additions_ref(stage_rows(&executor, schema, rows)?)?;
+        }
+        if remove_files {
+            let rows = vec![row; if add_files { 1 } else { 2 }];
+            txn.stage_file_removals_ref(stage_rows(&executor, scan_row_schema(), rows)?)?;
+        }
+
+        // WHEN: the declarative transaction attempts to commit.
+        let result = txn.commit_declarative(&engine, &FileSystemCommitter);
+
+        // THEN: validation prevents writing a commit unless the caller explicitly skips dedup.
+        let commit_path = tempdir.path().join("_delta_log/00000000000000000001.json");
+        if skip_dedup {
+            assert_eq!(result?.unwrap_committed().commit_version(), 1);
+            assert!(commit_path.exists());
+        } else {
+            let error = result.expect_err("duplicates must prevent a commit");
+            let crate::Error::Kernel(error) = error else {
+                panic!("{error}");
+            };
+            assert!(
+                matches!(
+                    error.without_backtrace(),
+                    KernelError::InvalidTransactionState(_)
+                ),
+                "{error}"
+            );
+            let message = error.to_string();
+            assert!(message.contains(expected_error), "{message}");
+            assert!(message.contains("same.parquet"), "{message}");
+            assert!(!commit_path.exists());
+        }
         Ok(())
     }
 
@@ -805,7 +1008,6 @@ mod tests {
         // GIVEN: A declarative create-table transaction with no staged data files.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
-        let executor = SyncPlanExecutor::default();
         let txn = create_table(
             tempdir.path().to_string_lossy(),
             schema_ref! { nullable "id": LONG },
@@ -813,11 +1015,11 @@ mod tests {
             true,
         )
         .with_execution_mode::<Declarative>()
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        .build(&engine)?;
 
         // WHEN: The create-table transaction commits.
         let committed = txn
-            .commit_declarative(&engine, &executor)?
+            .commit_declarative(&engine, &FileSystemCommitter)?
             .unwrap_committed();
 
         // THEN: The result has initial maintenance counts and no post-commit snapshot.
@@ -841,11 +1043,11 @@ mod tests {
         let txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_execution_mode::<Declarative>()
-            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+            .build(&engine)?;
 
         // WHEN: The existing-table transaction commits.
         let committed = txn
-            .commit_declarative(&engine, &executor)?
+            .commit_declarative(&engine, &FileSystemCommitter)?
             .unwrap_committed();
 
         // THEN: Both maintenance counts advance from the read snapshot, without returning one.
@@ -865,15 +1067,15 @@ mod tests {
     #[rstest]
     #[case::relation("relation", "relation")]
     #[case::commit_info("commit_info", "EngineData commit info")]
+    #[case::no_executor("no_executor", "this engine does not provide a PlanExecutor")]
     fn preparation_errors_never_submit(
         #[case] failure: &str,
         #[case] expected: &str,
     ) -> Result<()> {
-        // GIVEN: A transaction with an unavailable input relation or unsupported commit-info
-        // format.
+        // GIVEN: A transaction with an unavailable input relation, unsupported commit-info
+        // format, or an engine without an executor.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
-        let engine = SyncEngine::new();
-        let executor = SyncPlanExecutor::default();
+        let mut engine = DelegatingEngine::new(Arc::new(SyncEngine::new()));
         let committer = FailingCommitter::terminal();
         let calls = committer.calls.clone();
         let mut txn = create_table(
@@ -883,7 +1085,7 @@ mod tests {
             true,
         )
         .with_execution_mode::<Declarative>()
-        .build(&engine, Box::new(committer))?;
+        .build(&engine)?;
         let schema = schema_ref! {
             ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
             nullable "stats": (txn.stats_schema()?),
@@ -896,7 +1098,7 @@ mod tests {
         match failure {
             "relation" => {
                 let other_executor = SyncPlanExecutor::default();
-                txn.add_files_ref(stage_rows(&other_executor, schema, [row])?)?;
+                txn.stage_file_additions_ref(stage_rows(&other_executor, schema, [row])?)?;
             }
             "commit_info" => {
                 let schema = schema_ref! { nullable "custom": STRING };
@@ -908,14 +1110,22 @@ mod tests {
                 ));
                 txn.engine_commit_info = Some((Arc::new(ArrowEngineData::new(data)), schema));
             }
+            "no_executor" => engine = engine.without_plan_executor(),
             _ => unreachable!(),
         }
 
         // WHEN: Commit preparation encounters the error.
-        let error = txn.commit_declarative(&engine, &executor).unwrap_err();
+        let error = txn.commit_declarative(&engine, &committer).unwrap_err();
 
         // THEN: The committer is never called and no commit file is created.
         assert!(error.to_string().contains(expected), "{error}");
+        if failure == "no_executor" {
+            assert!(matches!(
+                error,
+                crate::Error::Kernel(ref error)
+                    if matches!(error.without_backtrace(), KernelError::Unsupported(_))
+            ));
+        }
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(
             !tempdir

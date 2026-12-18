@@ -1,8 +1,8 @@
 # Appending Data
 
 To append data to an existing Delta table, you create a `Transaction` from a
-[Snapshot](../concepts/architecture.md#snapshot), write Parquet files through the engine, register them,
-and commit. For a quick end-to-end example that creates a table and writes data, see
+[Snapshot](../concepts/architecture.md#snapshot), write Parquet files through the engine,
+stage their metadata, and commit. For an end-to-end example that creates a table and writes data, see
 [Quick Start: Writing a Table](../getting_started/quick_start_write.md).
 
 ## The write flow
@@ -13,7 +13,7 @@ Appending data to a Delta table follows these steps:
 2. Create a `Transaction` from the snapshot
 3. Create a `WriteState` and bind a `BoundWriteContext`
 4. [Write Parquet files](#writing-parquet-files) using the engine and `BoundWriteContext`
-5. Register the written files with the transaction via `add_files`
+5. Stage the written files' metadata with `stage_file_additions`
 6. Commit the transaction
 
 The following example assumes you already have an `engine: DefaultEngine`, which provides
@@ -43,7 +43,7 @@ let snapshot = Snapshot::builder_for(url).build(&engine)?;
 // 2. Create a transaction
 let mut txn = snapshot
     .update_table(UpdateTableOperation::Write, "my-app/1.0", /* data_change */ true)
-    .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    .build(&engine)?;
 
 // 3. Create write state and bind a write context
 let write_state = txn.write_state()?;
@@ -69,11 +69,11 @@ let file_metadata = engine
     .write_parquet(&data, &write_context)
     .await?;
 
-// 5. Register the files
-txn.add_files(file_metadata);
+// 5. Stage the written files for the commit
+txn.stage_file_additions(file_metadata);
 
 // 6. Commit
-match txn.commit(&engine)? {
+match txn.commit(&engine, &FileSystemCommitter)? {
     CommitResult::Committed(committed) => {
         println!("Committed version {}", committed.commit_version());
     }
@@ -91,7 +91,7 @@ writing against:
 ```rust,ignore
 let mut txn = snapshot
     .update_table(UpdateTableOperation::Write, "my-app/1.0", /* data_change */ true)
-    .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    .build(&engine)?;
 ```
 
 Pass the operation, connector name/version, and `data_change` to
@@ -156,7 +156,7 @@ For partitioned tables, see
 | Method | Returns | Purpose |
 |--------|---------|---------|
 | `table_root_dir()` | `&Url` | The table root URL |
-| `write_dir()` | `Url` | The URL for writing files |
+| `generate_write_dir()` | `Url` | A directory URL for a data file. The prefix can vary between calls. |
 | `logical_data_schema()` | `&SchemaRef` | The schema your connector input data must conform to when using this write context |
 | `physical_data_schema()` | `&SchemaRef` | The schema for the data written to Parquet |
 | `logical_to_physical()` | `ExpressionRef` | Expression that transforms logical data to physical |
@@ -184,7 +184,7 @@ let file_metadata = engine
 
 `DefaultEngine::write_parquet` handles the logical-to-physical transformation, generates a unique filename,
 writes the file, collects statistics, and returns file metadata that you pass to
-`txn.add_files()`.
+`txn.stage_file_additions()`.
 
 ### Using a custom engine
 
@@ -192,8 +192,9 @@ If you do not use `DefaultEngine`, write the files yourself. The expected flow i
 
 1. Evaluate `write_context.logical_to_physical()` to transform your logical data into
    physical data.
-2. Write the physical data under `write_context.write_dir()`, then pass the corresponding
-   add-file metadata to `txn.add_files()`.
+2. Call `write_context.generate_write_dir()` and append a filename to the returned URL.
+   Use that file URL both to write the Parquet data and to construct the file metadata.
+3. Stage the metadata with `txn.stage_file_additions()`.
 
 ```rust,ignore
 // Assume: data: Box<dyn EngineData> (logical), engine: impl Engine,
@@ -207,13 +208,16 @@ let evaluator = engine.evaluation_handler().new_expression_evaluator(
 )?;
 let physical_data = evaluator.evaluate(data.as_ref())?;
 
-// 2. Write `physical_data` under `write_context.write_dir()` in whatever way your
-// engine writes Parquet, producing `add_file_metadata` for the written file.
+// 2. Generate a destination for this file. Supply a unique Parquet filename.
+let file_url = write_context.generate_write_dir().join(&filename)?;
+// Write `physical_data` to `file_url` and build `add_file_metadata` from that same URL.
 
-txn.add_files(add_file_metadata);
+// 3. Stage the file for the commit
+txn.stage_file_additions(add_file_metadata);
 ```
 
-You can call `add_files` multiple times to write multiple files in one transaction.
+You can call `stage_file_additions` for each batch of files you've written. The files become
+part of the table when the transaction commits.
 
 > [!NOTE]
 > Set `data_change` in the builder constructor. Use `true` when adding records and `false` for
@@ -222,10 +226,11 @@ You can call `add_files` multiple times to write multiple files in one transacti
 
 ## Committing
 
-`commit()` consumes the transaction and returns a `CommitResult`:
+`commit()` consumes the transaction, takes the `Committer` that persists it, and returns a
+`CommitResult`:
 
 ```rust,ignore
-match txn.commit(&engine)? {
+match txn.commit(&engine, &FileSystemCommitter)? {
     CommitResult::Committed(committed) => {
         println!("Committed version {}", committed.commit_version());
     }
@@ -236,10 +241,9 @@ match txn.commit(&engine)? {
 ```
 
 > [!NOTE]
-> `commit()` returns a `CommitResult` with three variants: `Committed` on success, `Conflicted` if
-> another writer committed first, and `Retryable` for transient IO errors. Automatic conflict
-> resolution is not yet supported. A blind append to a table with no concurrent writers always
-> succeeds.
+> Only `CommitResult::Committed` confirms a new table version. If another writer committed
+> the same version first, `Conflicted` gives you the conflicting version. For a retryable I/O
+> error, `Retryable` gives you the transaction to try again.
 
 ## Blind appends
 
@@ -255,7 +259,7 @@ let txn = snapshot
         /* data_change */ true,
     )
     .with_blind_append()
-    .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    .build(&engine)?;
 ```
 
 Kernel records `isBlindAppend: true` in the commit's `commitInfo` action. This flag
@@ -292,7 +296,7 @@ let txn = snapshot
     )
     .with_operation_parameters([("mode", Some("Append")), ("predicate", None)])
     .with_operation_metrics([("numFiles", Some("1"))])
-    .build(&engine, Box::new(FileSystemCommitter::new()))?
+    .build(&engine)?
     .with_commit_info(engine_commit_info, commit_info_schema);
 ```
 
@@ -326,7 +330,7 @@ A successful commit returns a `CommittedTransaction` with access to a post-commi
 snapshot and post-commit statistics:
 
 ```rust,ignore
-let committed = match txn.commit(&engine)? {
+let committed = match txn.commit(&engine, &FileSystemCommitter)? {
     CommitResult::Committed(c) => c,
     _ => panic!("unexpected result"),
 };

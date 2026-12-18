@@ -34,11 +34,11 @@ pub(crate) mod column_default;
 pub use column_default::ColumnDefault;
 pub(crate) use column_default::{try_collect_column_defaults, validate_column_defaults_metadata};
 pub(crate) mod compare;
-#[cfg(feature = "schema-diff")]
 pub(crate) mod diff;
 pub(crate) mod generated_column;
 pub use generated_column::GeneratedColumn;
 mod metadata_key;
+pub(crate) use metadata_key::EXISTS_DEFAULT;
 pub use metadata_key::MetadataKey;
 
 pub(crate) mod collation_utils;
@@ -550,6 +550,15 @@ impl StructField {
             MetadataValue::Number(n) => Some(*n),
             _ => None,
         }
+    }
+
+    /// Returns this field's `delta.columnMapping.id` annotation. Use it where every field must
+    /// already have an ID. Returns an internal error if the annotation is missing or is not a
+    /// number. It does not check the range or the uniqueness of the ID.
+    pub(crate) fn required_column_mapping_id(&self) -> KernelResult<i64> {
+        self.column_mapping_id().ok_or_else(|| {
+            KernelError::internal_error(format!("Field '{}' has no column mapping ID", self.name()))
+        })
     }
 
     /// Returns this field's column default, parsed from its `CURRENT_DEFAULT`
