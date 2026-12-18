@@ -274,6 +274,7 @@ impl Transaction<UpdateTable, Declarative> {
     pub fn stage_file_removals_ref(&mut self, remove_metadata: RelationRef) -> KernelResult<()> {
         let actual = remove_metadata.schema();
         let expected = scan_row_schema_with_parsed_columns(
+            true,
             parsed_column_schema(actual, STATS_PARSED_NAME)?,
             parsed_column_schema(actual, PARTITION_VALUES_PARSED_NAME)?,
         )?;
