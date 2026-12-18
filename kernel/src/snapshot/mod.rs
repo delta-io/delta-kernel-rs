@@ -32,10 +32,7 @@ use crate::actions::{CheckpointAction, LastManifestCommit};
 use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA_SCHEMA};
 #[cfg(feature = "declarative-plans")]
 use crate::checkpoint::CheckpointInfo;
-use crate::checkpoint::{
-    CheckpointSpec, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
-    SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
-};
+use crate::checkpoint::{CheckpointSpec, CheckpointWriter, SelectedCheckpointType};
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
 #[cfg(feature = "declarative-cdf-in-dev")]
 use crate::commit_range::TableState;
@@ -60,9 +57,9 @@ use crate::metrics::events::{
 #[cfg(feature = "declarative-plans")]
 use crate::metrics::{CheckpointMetrics, CheckpointSource};
 use crate::metrics::{
-    CheckpointWriteMode, CheckpointWriteOutcome, ChecksumWriteOutcome, ChecksumWriteResolutionMode,
-    MetricId, PublishOutcome, PublishPhaseOutcome, SnapshotLoadMetricContext,
-    emit_protocol_metadata_load, emit_protocol_metadata_load_failure,
+    CheckpointWriteOutcome, ChecksumWriteOutcome, ChecksumWriteResolutionMode, MetricId,
+    PublishOutcome, PublishPhaseOutcome, SnapshotLoadMetricContext, emit_protocol_metadata_load,
+    emit_protocol_metadata_load_failure,
 };
 use crate::path::ParsedLogPath;
 #[cfg(feature = "declarative-plans")]
@@ -2089,63 +2086,11 @@ impl Snapshot {
             spec
         );
 
-        // Reject before validating `spec` so this error wins regardless of the requested format.
-        ensure_standalone_checkpoint_supported(self.table_configuration())?;
-
-        let v2_supported = self
-            .table_configuration()
-            .is_feature_supported(&TableFeature::V2Checkpoint);
-        match spec {
-            Some(CheckpointSpec::V2(cfg)) => {
-                if !v2_supported {
-                    return Err(Error::Kernel(KernelError::checkpoint_write(
-                        "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
-                    )));
-                }
-                if let V2CheckpointConfig::WithSidecar {
-                    file_actions_per_sidecar_hint: Some(0),
-                } = cfg
-                {
-                    return Err(Error::Kernel(KernelError::checkpoint_write(
-                        "file_actions_per_sidecar_hint must be greater than 0",
-                    )));
-                }
-            }
-            Some(CheckpointSpec::V1) if v2_supported => {
-                // TODO: remove this once we support writing V1 checkpoints even if table supports
-                // v2Checkpoint See <https://github.com/delta-io/delta-kernel-rs/issues/2454>.
-                return Err(Error::Kernel(KernelError::unsupported(
-                    "Kernel does not support writing V1 checkpoints when the table supports v2Checkpoint",
-                )));
-            }
-            _ => {}
-        }
-
-        let mode = match spec {
-            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar { .. })) => {
-                CheckpointWriteMode::V2WithSidecars
-            }
-            _ if v2_supported => CheckpointWriteMode::V2WithoutSidecars,
-            _ => CheckpointWriteMode::V1,
-        };
-        span.record("mode", mode.as_ref());
-
+        CheckpointWriter::validate_spec(self.table_configuration(), spec)?;
         let metrics = crate::checkpoint::metrics::CheckpointMetrics::new(&span);
         let _metrics_report = metrics.report_on_drop(span.clone());
-        let writer = Arc::clone(self).create_checkpoint_writer(engine)?;
-
-        let write_result = match spec {
-            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-                file_actions_per_sidecar_hint,
-            })) => {
-                let hint =
-                    file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT);
-                writer.write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone())
-            }
-            _ => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
-        };
-
-        let info = match write_result {
+        let writer = CheckpointWriter::for_snapshot(self.clone(), engine, spec)?;
+        let info = match writer.write(engine, &metrics) {
             Ok(info) => info,
             Err(KernelError::FileAlreadyExists(_)) => {
                 // NOTE: Per write_parquet_file's documentation, it should silently overwrite
@@ -2161,31 +2106,16 @@ impl Snapshot {
             Err(e) => return Err(Error::Kernel(e)),
         };
 
-        // Freeze duration before hint publication. ReportGeneratorLayer waits for the final API
-        // result, so hint and snapshot errors retain the checkpoint data duration.
+        let end = Instant::now();
         span.record(
             "duration_ns",
-            u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            u64::try_from((end - start).as_nanos()).unwrap_or(u64::MAX),
         );
-        // TODO(#3828): Report separate outcome and duration metrics for `_last_checkpoint`
-        // publication.
+        let checkpoint_type = writer.checkpoint_type();
         writer.finalize(engine, &info.last_checkpoint_stats)?;
-
         let checkpoint_log_path = ParsedLogPath::new(info.file_meta).ok_or_else(|| {
             KernelError::internal_error("Checkpoint path could not be parsed as a log path")
         })?;
-        let checkpoint_type = match mode {
-            CheckpointWriteMode::NotAttempted => {
-                return Err(KernelError::internal_error(
-                    "a successful checkpoint write must select a checkpoint mode",
-                )
-                .into());
-            }
-            CheckpointWriteMode::V1 => SelectedCheckpointType::V1,
-            CheckpointWriteMode::V2WithoutSidecars | CheckpointWriteMode::V2WithSidecars => {
-                SelectedCheckpointType::V2
-            }
-        };
         let new_log_segment = self
             .log_segment
             .try_new_with_checkpoint(checkpoint_log_path)?;
