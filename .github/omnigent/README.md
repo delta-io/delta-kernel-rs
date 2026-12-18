@@ -111,8 +111,9 @@ classifier.assess                         classifier.publish
 
 The classifier always considers the full scoped change, even after an incremental review.
 It counts additions and deletions before summarizing test patches.
-It can reuse validated scores when only the discussion changes. Each assessment checks the
-PR author's write access to the target repository independently of who requested the verdict.
+New human feedback triggers a full assessment on the next verdict. An unchanged repeat can
+reuse the entire model answer. Each assessment checks the PR author's write access to the
+target repository independently of who requested the verdict.
 See the [example report](reviewer/README.md#example-report),
 [policy](reviewer/README.md#classification-policy) and
 [replay instructions](reviewer/README.md#tune-and-replay).

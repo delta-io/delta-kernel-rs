@@ -373,13 +373,15 @@ test archive, makes the count unavailable because GitHub omits its contents from
 A second attempt can clarify an inconsistent readiness judgment. The Actions summary records
 calls, reuse, policy and publication outcomes.
 
-When the diff, target, scoped base, merge base, guidance, model and rubric match a validated
-prior run, the classifier keeps the change scores and API and persistence decisions. An
-amended commit message can reuse the scores. Rebasing the same patch onto new code requires
-a fresh assessment. New discussion, including a correction in a reply or the PR description,
-refreshes only remaining work and security.
-Missing or expired history triggers a fresh assessment. Python reapplies the current policy
-in either case.
+An unchanged repeat can reuse a validated model answer without a model call. The revision,
+scoped comparison, guidance, human discussion, sources, model and rubric must all match.
+Otherwise the classifier makes a fresh assessment, including when history is missing or expired.
+Python checks the author's access and applies the current policy in both cases.
+
+For example, a reviewer might point out that a changed field is saved to disk. On the next
+verdict the model checks that correction against the patch. If it confirms a persisted-data
+change, the default minimum rises to two even without a push. Editing the PR description or
+amending a commit also triggers a fresh assessment. A command-only comment does not.
 
 [The publisher](../classifier/publish.py) checks the verified revision, scope and evidence
 again. A closed or draft PR, superseded run, cancellation or failure before a verdict leaves the

@@ -147,24 +147,23 @@ def _download(github, repo, number, run):
 
 
 def cached_assessment(github, current, previous):
-    """Select the judgments a verdict can reuse after checking the original policy and inputs."""
+    """Return a validated assessment only for the same revision, evidence, model and rubric."""
     run = previous.get("source")
     if not run:
         return None
     revision = current["revision"]
     try:
         old, sha = _download(github, revision["repository"], revision["pr_number"], run)
-        expected = dict(revision, run=run, workflow_sha=sha, head=old["revision"]["head"])
+        # Validate the saved count under its original policy. The caller applies the current
+        # thresholds and author permissions even when the model judgments are reusable.
+        expected = dict(revision, run=run, workflow_sha=sha)
         versions = dict(current["versions"], policy=old["versions"]["policy"])
-        digests = dict(current["digests"], discussion=old["digests"]["discussion"])
         _validate_record(old, expected, versions, Policy(**old["policy"]))
+        # A reviewer can identify a missed behavior without changing a line of code.
+        # Keep the judgments and their citations together, including on discussion edits.
         if (old["status"] != "ok" or old["revision"]["scoped_base"] != revision["scoped_base"]
-                or old["digests"] != digests
-                or old["sources"]["files"].keys() != current["sources"]["files"].keys()):
+                or old["digests"] != current["digests"] or old["sources"] != current["sources"]):
             return None
-        exact = old["digests"] == current["digests"] and old["sources"] == current["sources"]
-        current["reuse"] = "full" if exact else "change"
-        current["reused_from"] = old["revision"]["run"]
         return old
     except (PublicationError, subprocess.SubprocessError, BadZipFile, OSError, ValueError,
             KeyError, TypeError, AttributeError, RuntimeError):

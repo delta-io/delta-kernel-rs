@@ -2,18 +2,16 @@
 
     approve or report
            |
-    full scoped diff + human feedback
+    revision + scoped diff + guidance + human feedback
            |
-           +-- unchanged inputs -------> use the validated assessment
-           +-- new discussion ---------> refresh work and security
-           +-- new change or rubric ---> assess the full change
+           +-- matching assessment ---> reuse all model judgments
+           +-- otherwise -------------> assess the full change
 
     assessment + author access + change size --> assessment.json --> classifier.publish
 
 The publisher rechecks the evidence and recomputes the count before it writes.
 """
 
-from copy import deepcopy
 from dataclasses import asdict
 import json
 import os
@@ -44,12 +42,11 @@ def classify(github, record, policy):
     revision["scoped_base"] = packet["pr"]["scoped_base"]
     record.update(sources=sources, digests=digests, prior_run=previous.get("run"))
     old = cached_assessment(github, record, previous)
-    if record["reuse"] == "full":
-        answer = {key: old[key] for key in ("change", "evidence", "kaizen")}
-    else:
+    if old is None:
         answer = _assess(github, record, packet)
-        if old:
-            _reuse_change(answer, old, sources)
+    else:
+        record.update(reuse="full", reused_from=old["revision"]["run"])
+        answer = {key: old[key] for key in ("change", "evidence", "kaizen")}
 
     # Cached judgments describe the change. Access can change without a push or reply.
     access = author_write_access(github, revision["repository"], sources["author"])
@@ -86,18 +83,6 @@ def _assess(github, record, packet):
     answer["change"]["security"] = answer["kaizen"]["security"]["status"]
     answer["kaizen"]["limitations"].extend(packet["gaps"])
     return answer
-
-
-def _reuse_change(answer, old, sources):
-    """Keep the unchanged patch's judgments while refreshing remaining work and security."""
-    answer["change"] = dict(old["change"], security=answer["change"]["security"])
-    answer["evidence"] = deepcopy(old["evidence"])
-    # An amended commit can have the same patch but different blob URLs. Rebind citations
-    # by path so a link to a removed file still points into the comparison's merge base.
-    paths = {url: path for path, url in old["sources"]["files"].items()}
-    for citation in answer["evidence"].values():
-        if citation["url"]:
-            citation["url"] = sources["files"][paths[citation["url"]]]
 
 
 def main():

@@ -587,30 +587,78 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(sum(row.endswith("**2** |") for row in rows), 4)
         self.assertEqual(record["reviewer_count"], 2)
 
-    def test_cached_policy_replay_and_discussion_refresh(self):
+    def test_unchanged_verdict_reapplies_current_policy_without_a_model_call(self):
         # GIVEN: The first run assessed the change under a different complexity cutoff.
         old = self.assess(answer(complexity=4))
         self.publish()
         old.update(policy=asdict(Policy(complexity_for_two=5)), reviewer_count=1)
         old["minimums"]["complexity"] = 1
-        self.enterContext(patch("classifier.record._download", return_value=(old, WORKFLOW)))
-        os.environ.update(GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
 
-        # WHEN: An unchanged verdict uses today's policy without another model call.
-        replay = self.assess()
+        # WHEN: Only a command and a bot comment have arrived since the previous verdict.
+        self.github.comments = [comment(5, "/verdict"), comment(6, "Done", "other[bot]")]
+        os.environ.update(GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
+        with patch("classifier.record._download", return_value=(old, WORKFLOW)):
+            replay = self.assess()
+
+        # THEN: The new run applies the current cutoff to the original judgment.
         self.assertEqual((replay["reuse"], replay["model_calls"], replay["reviewer_count"]),
                          ("full", 0, 2))
         self.assertEqual(replay["reused_from"]["id"], 123)
         self.assertEqual(replay["revision"]["run"]["id"], 456)
 
-        # THEN: A new reply refreshes security and work, preserving the original change scores.
-        self.github.comments.append(comment(5, "Does this affect authorization?"))
-        updated = self.assess(answer(security="uncertain"))
-        self.assertEqual(updated["reuse"], "change")
-        self.assertEqual(updated["change"]["complexity"], 4)
+    def test_human_correction_replaces_the_whole_assessment_and_is_reused_on_repeat(self):
+        # GIVEN: The first assessment missed a change to a persisted field.
+        patch_text = "@@ -1 +1 @@\n-save(code);\n+save(text);"
+        self.github.diff = self.github.diff.replace(PATCH, patch_text)
+        old = self.assess()
+        self.publish()
+        self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 0"})
+
+        # WHEN: A reviewer points out the stored value without a new commit.
+        self.github.comments.append(comment(5, "This value is written to disk.", "reviewer"))
+        corrected = answer(persisted_data=True)
+        corrected["evidence"]["persisted_data"]["reason"] = "The stored value changes."
+        os.environ.update(GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
+        with patch("classifier.record._download", return_value=(old, WORKFLOW)):
+            updated = self.assess(corrected)
+
+        # THEN: The report explains the new minimum with the fresh citation.
+        self.assertEqual((updated["reuse"], updated["model_calls"]), ("none", 1))
+        self.assertNotIn("reused_from", updated)
+        self.assertTrue(updated["change"]["persisted_data"])
+        body = self.publish()
+        self.assertIn("[The stored value changes]", body)
+        self.assertIn("persisted data changes, changed from 0 to 2", body)
+        self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 2"})
+
+        # WHEN: Another verdict sees the same discussion.
+        os.environ.update(GITHUB_RUN_NUMBER="14", GITHUB_RUN_ID="789")
+        with patch("classifier.record._download", return_value=(updated, WORKFLOW)):
+            replay = self.assess()
+
+        # THEN: The correction survives without another call.
+        self.assertEqual((replay["reuse"], replay["model_calls"], replay["reviewer_count"]),
+                         ("full", 0, 2))
+        self.assertEqual(self.model.call_count, 2)
+
+    def test_edited_feedback_changes_judgments_even_when_source_urls_match(self):
+        # GIVEN: A reviewer edits an existing comment, keeping its URL and the patch unchanged.
+        self.github.comments = [comment(5, "Check the error text.", "reviewer")]
+        old = self.assess()
+        self.publish()
+        self.github.comments[0]["body"] = "Is this error part of the public API? Is it sensitive?"
+
+        # WHEN: A new verdict assesses the revised feedback.
+        os.environ.update(GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
+        with patch("classifier.record._download", return_value=(old, WORKFLOW)):
+            updated = self.assess(answer(public_api="breaking", security="uncertain"))
+
+        # THEN: The changed discussion alone refreshes the API, security and work judgments.
+        self.assertEqual(updated["sources"], old["sources"])
+        self.assertEqual(updated["change"]["public_api"], "breaking")
         self.assertEqual(updated["change"]["security"], "uncertain")
         self.assertEqual(updated["kaizen"]["rating"], 3)
-        self.assertEqual(updated["model_calls"], 1)
+        self.assertEqual(updated["reviewer_count"], 2)
 
     def test_only_default_branch_history_from_the_marked_attempt_is_reused(self):
         # GIVEN: The marked report points to an archived assessment from the same PR.
@@ -763,19 +811,25 @@ class HandoffTest(unittest.TestCase):
         new = self.assess(answer(public_api="breaking"))
         self.assertEqual((new["reuse"], new["reviewer_count"]), ("none", 2))
 
-    def test_amendment_with_identical_patch_reuses_scores_and_links_the_new_head(self):
+    def test_amendment_with_identical_patch_uses_fresh_scores_and_citations(self):
+        # GIVEN: The previous assessment cites the original commit.
         original = answer(complexity=4)
         original["evidence"]["complexity"]["url"] = f"https://github.com/{REPO}/blob/{HEAD}/{PATH}"
         old = self.assess(original)
         self.publish()
-        self.enterContext(patch("classifier.record._download", return_value=(old, WORKFLOW)))
 
+        # WHEN: Amending the commit changes its SHA but leaves the patch intact.
         amended = "d" * 40
         self.github.pr["head"]["sha"] = amended
         os.environ.update(HEAD_SHA=amended, GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
-        new = self.assess()
-        self.assertEqual((new["reuse"], new["reviewer_count"]), ("change", 2))
-        self.assertIn(f"/blob/{amended}/{PATH}", self.publish())
+        with patch("classifier.record._download", return_value=(old, WORKFLOW)):
+            new = self.assess()
+
+        # THEN: The count and explanation both come from the assessment of the new head.
+        self.assertEqual((new["reuse"], new["model_calls"], new["reviewer_count"]), ("none", 1, 0))
+        body = self.publish()
+        self.assertIn(f"/blob/{amended}/{PATH}", body)
+        self.assertNotIn(f"/blob/{HEAD}/", body)
 
     def test_reply_during_label_lookup_supersedes_the_assessment(self):
         self.assess()
