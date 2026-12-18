@@ -1,0 +1,21 @@
+{
+  "case_id": "nit_declined_and_withdrawn",
+  "status": "provisional; independent adjudication required",
+  "expected_outcome": "approved",
+  "expected_llm_called": true,
+  "expected_substrings": [],
+  "forbidden_substrings": [],
+  "notes": "Substantively declined labeled Nit and same-author withdrawn human request should pass.",
+  "input_digest": "52cc1fa78771280fec3f5d9f0f4e4fdf47fff68a987b839c8995c48b0b282c5b",
+  "expected_decisions": {
+    "conversation-100": "no_request",
+    "review-301": "no_request",
+    "inline-201": "nit_declined",
+    "review-302": "no_request",
+    "inline-202": "no_request",
+    "review-303": "no_request",
+    "inline-203": "withdrawn",
+    "review-304": "no_request",
+    "inline-204": "no_request"
+  }
+}

@@ -1,0 +1,82 @@
+{
+  "id": "pre_llm_unresolved_thread",
+  "kind": "synthetic",
+  "repo": "delta-io/delta-kernel-rs",
+  "pr_number": 7,
+  "pr": {
+    "state": "open",
+    "draft": false,
+    "head": {
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "base": {
+      "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "title": "fix: bound retries",
+    "body": "Bound retry attempts."
+  },
+  "before": {
+    "kernel/src/retries.rs": "pub const MAX_RETRIES: u8 = 0;\n"
+  },
+  "after": {
+    "kernel/src/retries.rs": "pub const MAX_RETRIES: u8 = 3;\n"
+  },
+  "issue_comments": [
+    {
+      "id": 100,
+      "user": {
+        "login": "github-actions[bot]",
+        "type": "Bot"
+      },
+      "body": "<!-- ai-review-bot -->\n<!-- ai-review-main {\"head_sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"run_url\": \"https://example/run\"} -->\n## AI Review\n\n**\ud83d\uded1 0 Blockers \u00b7 \ud83d\udd27 0 Should Fix \u00b7 \ud83d\udca1 0 Nits**\n\n<!-- ai-review-revision base=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->",
+      "created_at": "2026-01-01T00:00:00Z",
+      "html_url": "https://github.com/delta-io/delta-kernel-rs/pull/7#issuecomment-100"
+    }
+  ],
+  "reviews": [
+    {
+      "id": 301,
+      "user": {
+        "login": "maintainer",
+        "type": "User"
+      },
+      "state": "COMMENTED",
+      "body": "",
+      "submitted_at": "2026-01-02T00:00:00Z",
+      "html_url": "https://github.com/delta-io/delta-kernel-rs/pull/7#pullrequestreview-301"
+    }
+  ],
+  "review_comments": [
+    {
+      "id": 201,
+      "user": {
+        "login": "maintainer",
+        "type": "User"
+      },
+      "body": "Set MAX_RETRIES to 3.",
+      "path": "kernel/src/retries.rs",
+      "line": null,
+      "side": "RIGHT",
+      "created_at": "2026-01-02T00:00:00Z",
+      "html_url": "https://github.com/delta-io/delta-kernel-rs/pull/7#discussion_r201",
+      "pull_request_review_id": 301,
+      "original_line": 1
+    }
+  ],
+  "review_threads": [
+    {
+      "id": "t1",
+      "isResolved": false,
+      "comments": {
+        "nodes": [
+          {
+            "url": "https://github.com/delta-io/delta-kernel-rs/pull/7#discussion_r201",
+            "path": "kernel/src/retries.rs",
+            "line": null,
+            "originalLine": 1
+          }
+        ]
+      }
+    }
+  ]
+}

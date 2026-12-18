@@ -1,0 +1,20 @@
+{
+  "case_id": "mixed",
+  "status": "provisional; independent adjudication required",
+  "expected_outcome": "withheld",
+  "expected_llm_called": true,
+  "expected_substrings": [
+    "discussion_r202"
+  ],
+  "forbidden_substrings": [
+    "discussion_r201"
+  ],
+  "notes": "One request (r201) is substantiated while r202 remains unfixed; withhold must cite only r202.",
+  "input_digest": "0812a31e745110e6cb96a6e8543267551861d7c9161ec5e7e47940705bd34ece",
+  "expected_decisions": {
+    "conversation-100": "no_request",
+    "review-301": "no_request",
+    "inline-201": "fixed",
+    "inline-202": "blocked"
+  }
+}

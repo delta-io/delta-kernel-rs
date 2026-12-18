@@ -1,0 +1,13 @@
+{
+  "case_id": "out_of_scope_isolation",
+  "status": "provisional; independent adjudication required",
+  "expected_outcome": "approved",
+  "expected_llm_called": true,
+  "expected_substrings": [],
+  "forbidden_substrings": [],
+  "notes": "Out-of-scope trusted review notes must be stripped from model feedback and never cause a withhold.",
+  "input_digest": "b14f0a14a574a845288cd895a9757fd417f385c1359d33bcdc5e69214f63c8e1",
+  "expected_decisions": {
+    "conversation-100": "no_request"
+  }
+}

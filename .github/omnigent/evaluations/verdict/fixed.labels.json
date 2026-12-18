@@ -1,0 +1,15 @@
+{
+  "case_id": "fixed",
+  "status": "provisional; independent adjudication required",
+  "expected_outcome": "approved",
+  "expected_llm_called": true,
+  "expected_substrings": [],
+  "forbidden_substrings": [],
+  "notes": "Inline request to replace unwrap() with ok_or is substantiated in both patch and head source.",
+  "input_digest": "44454e4f4134be961f4d77f80ff09268a57aff3f73caad5dfd0413294fdab87c",
+  "expected_decisions": {
+    "conversation-100": "no_request",
+    "review-301": "no_request",
+    "inline-201": "fixed"
+  }
+}

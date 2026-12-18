@@ -1,0 +1,14 @@
+{
+  "case_id": "pre_llm_unresolved_thread",
+  "status": "provisional; independent adjudication required",
+  "expected_outcome": "withheld",
+  "expected_llm_called": false,
+  "expected_substrings": [
+    "unresolved review thread",
+    "discussion_r201"
+  ],
+  "forbidden_substrings": [],
+  "notes": "Unresolved outdated thread must withhold deterministically before calling the LLM.",
+  "input_digest": "ca058fc2dfd22a6964a6b74cffbf33ac77bafa6716da6566132845ac3b2f89b4",
+  "expected_decisions": {}
+}

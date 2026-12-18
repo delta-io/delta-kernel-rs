@@ -27,9 +27,29 @@ on:
   workflow_dispatch:
     inputs:
       pr:
-        description: PR number to verify and approve.
-        required: true
+        description: PR number to verify (leave empty when evaluation_case is set).
+        required: false
+        default: ""
         type: string
+      dry_run:
+        description: Verify without posting PR comments or approving (runs on default branch).
+        required: false
+        default: false
+        type: boolean
+      evaluation_case:
+        description: Frozen verdict case to replay instead of verifying a live PR.
+        required: false
+        default: ""
+        type: choice
+        options:
+          - ""
+          - all
+          - fixed
+          - unsubstantiated
+          - mixed
+          - pre_llm_unresolved_thread
+          - nit_declined_and_withdrawn
+          - out_of_scope_isolation
 
 permissions:
   contents: read
@@ -66,6 +86,8 @@ jobs:
         id: trigger
         env:
           COMMENT_BODY: ${{ github.event.comment.body }}
+          DISPATCH_DRY_RUN: ${{ inputs.dry_run }}
+          DISPATCH_EVAL_CASE: ${{ inputs.evaluation_case }}
           DISPATCH_PR: ${{ inputs.pr }}
           EVENT_NAME: ${{ github.event_name }}
           FINAL_REVIEW_APP_ID: ${{ vars.FINAL_REVIEW_APP_ID }}
@@ -74,6 +96,8 @@ jobs:
           set -euo pipefail
 
           skip=false
+          n=""
+          eval_case=""
           case "$EVENT_NAME" in
             issue_comment)
               command="$(grep -E '^[[:space:]]*/verdict([[:space:]]|$)' <<<"$COMMENT_BODY" | head -n1 || true)"
@@ -87,7 +111,15 @@ jobs:
               n="$ISSUE_NUMBER"
               ;;
             workflow_dispatch)
-              n="$DISPATCH_PR"
+              eval_case="${DISPATCH_EVAL_CASE:-}"
+              if [ -n "$eval_case" ]; then
+                if [ -n "${DISPATCH_PR:-}" ]; then
+                  echo "::error::Specify either pr or evaluation_case, not both."
+                  exit 1
+                fi
+              else
+                n="${DISPATCH_PR:-}"
+              fi
               ;;
             *)
               echo "::error::Unexpected event '$EVENT_NAME'."
@@ -95,13 +127,16 @@ jobs:
               ;;
           esac
 
-          if ! [[ "$n" =~ ^[0-9]+$ ]]; then
-            echo "::error::Resolved PR number '$n' is not numeric."
-            exit 1
-          fi
-          if [ "$skip" != "true" ] && [ -z "${FINAL_REVIEW_APP_ID:-}" ]; then
-            echo "::error::/verdict requires repository variable FINAL_REVIEW_APP_ID."
-            exit 1
+          if [ -z "$eval_case" ]; then
+            if ! [[ "$n" =~ ^[0-9]+$ ]]; then
+              echo "::error::Resolved PR number '$n' is not numeric."
+              exit 1
+            fi
+            if [ "$skip" != "true" ] && [ "${DISPATCH_DRY_RUN:-false}" != "true" ] && \
+               [ -z "${FINAL_REVIEW_APP_ID:-}" ]; then
+              echo "::error::/verdict requires repository variable FINAL_REVIEW_APP_ID."
+              exit 1
+            fi
           fi
 
           echo "skip=$skip" >> "$GITHUB_OUTPUT"
@@ -180,10 +215,13 @@ jobs:
     timeout-minutes: 15
     if: >-
       needs.authorize.outputs.allowed == 'true' &&
-      vars.FINAL_REVIEW_APP_ID != '' &&
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (vars.FINAL_REVIEW_APP_ID != '' || inputs.dry_run || inputs.evaluation_case != '')
     concurrency:
-      group: ai-verdict-pr-${{ needs.authorize.outputs.pr_number }}
+      group: >-
+        ${{ (inputs.dry_run || inputs.evaluation_case != '') &&
+          format('ai-verdict-dry-run-{0}', github.run_id) ||
+          format('ai-verdict-pr-{0}', needs.authorize.outputs.pr_number) }}
       cancel-in-progress: true
     permissions:
       contents: read
@@ -251,8 +289,55 @@ jobs:
           npm ci
           echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
 
+      - name: Run verdict behavioral replay
+        id: evaluation
+        if: inputs.evaluation_case != ''
+        env:
+          EVALUATION_CASE: ${{ inputs.evaluation_case }}
+          MODEL: ${{ vars.MODEL }}
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.LLM_API_KEY }}
+          GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export ANTHROPIC_BASE_URL="${GATEWAY_BASE_URL%/}/anthropic"
+          runtime="$(python3 -c '
+          import json, pathlib
+          deps = json.loads(pathlib.Path(".github/omnigent/package.json").read_text())["dependencies"]
+          print(json.dumps(deps, sort_keys=True))
+          ')"
+          python3 .github/omnigent/verdict_eval.py run "$EVALUATION_CASE" \
+            --output /tmp/verdict-evaluation \
+            --model "$MODEL" \
+            --runtime "$runtime" \
+            --check-labels
+
+      - name: Validate verdict replay artifacts
+        id: evaluation_artifacts
+        if: always() && steps.evaluation.outcome != 'skipped'
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          PYTHONPATH: ${{ github.workspace }}/.github/omnigent
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          from pathlib import Path
+          from verdict_eval import verify_artifacts
+          verify_artifacts(Path("/tmp/verdict-evaluation"), os.environ["LLM_API_KEY"])
+          PYEOF
+
+      - name: Upload verdict replay evidence
+        if: always() && steps.evaluation_artifacts.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: verdict-evaluation-${{ inputs.evaluation_case }}-${{ github.run_id }}
+          path: /tmp/verdict-evaluation
+          retention-days: 7
+          if-no-files-found: error
+
       - name: Collect the live PR revision
         id: live_pr
+        if: inputs.evaluation_case == ''
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
@@ -283,6 +368,7 @@ jobs:
 
       # This GitHub-generated archive is untrusted reference data. Nothing from it may be executed.
       - name: Materialize PR source reference
+        if: inputs.evaluation_case == ''
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_REPO: ${{ steps.live_pr.outputs.head_repo }}
@@ -305,6 +391,7 @@ jobs:
 
       - name: Verify resolved feedback against the reviewed commit
         id: final-review
+        if: inputs.evaluation_case == ''
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -316,6 +403,7 @@ jobs:
           OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
           PR_SOURCE_ROOT: ${{ github.workspace }}/pr
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          VERDICT_DRY_RUN: ${{ inputs.dry_run }}
           ANTHROPIC_AUTH_TOKEN: ${{ secrets.LLM_API_KEY }}
           GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
         run: |
@@ -331,6 +419,9 @@ jobs:
     if: >-
       !cancelled() &&
       needs.authorize.outputs.allowed == 'true' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      !inputs.dry_run &&
+      inputs.evaluation_case == '' &&
       (needs.verify.result == 'failure' || needs.verify.outputs.withhold_body != '')
     permissions:
       pull-requests: write
@@ -377,6 +468,8 @@ jobs:
     if: >-
       vars.FINAL_REVIEW_APP_ID != '' &&
       needs.verify.outputs.verified_discussion != '' &&
+      !inputs.dry_run &&
+      inputs.evaluation_case == '' &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     environment: final-review
     concurrency:
