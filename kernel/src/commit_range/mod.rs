@@ -88,9 +88,9 @@ pub use summary::{CommitSummary, TableState};
 use url::Url;
 
 use crate::actions::{
-    ADD_FIELD, CDC_FIELD, CHECKPOINT_METADATA_FIELD, COMMIT_INFO_FIELD, DOMAIN_METADATA_FIELD,
-    METADATA_FIELD, Metadata, PROTOCOL_FIELD, Protocol, REMOVE_FIELD, SET_TRANSACTION_FIELD,
-    SIDECAR_FIELD,
+    ADD_FIELD, CDC_FIELD, CHECKPOINT_METADATA_FIELD, COMMIT_INFO_FIELD, COMMIT_INFO_NAME,
+    DOMAIN_METADATA_FIELD, METADATA_FIELD, Metadata, PROTOCOL_FIELD, Protocol, REMOVE_FIELD,
+    SET_TRANSACTION_FIELD, SIDECAR_FIELD,
 };
 use crate::path::ParsedLogPath;
 use crate::schema::{ArrayType, MapType, SchemaRef, StructField, StructType};
@@ -171,8 +171,9 @@ impl CommitRange {
     ///
     /// Returns [`KernelError::CommitRange`] if the range was built with commit range validation
     /// disabled, if `actions` is empty, or if `start_snapshot` belongs to a different table or its
-    /// version does not match the range anchor. Returns `Err` if `actions` contains duplicate kinds
-    /// or the table does not support scanning.
+    /// version does not match the range anchor. Returns `Err` if `actions` repeats a kind (two
+    /// `CommitInfo` entries conflict whatever their schemas) or the table does not support
+    /// scanning.
     pub fn commits(
         &self,
         engine: Arc<dyn Engine>,
@@ -347,13 +348,18 @@ impl Iterator for CommitActionsIterator {
 
 /// Build the nullable [`StructField`] that represents this action kind in the read schema.
 fn action_to_field(action: &DeltaAction) -> StructField {
+    let caller_commit_info;
     NullableActionTransform
         .transform_struct_field(match action {
             DeltaAction::Add => &ADD_FIELD,
             DeltaAction::Remove => &REMOVE_FIELD,
             DeltaAction::Metadata => &METADATA_FIELD,
             DeltaAction::Protocol => &PROTOCOL_FIELD,
-            DeltaAction::CommitInfo => &COMMIT_INFO_FIELD,
+            DeltaAction::CommitInfo(None) => &COMMIT_INFO_FIELD,
+            DeltaAction::CommitInfo(Some(schema)) => {
+                caller_commit_info = StructField::nullable(COMMIT_INFO_NAME, schema.clone());
+                &caller_commit_info
+            }
             DeltaAction::Cdc => &CDC_FIELD,
             DeltaAction::DomainMetadata => &DOMAIN_METADATA_FIELD,
             DeltaAction::SetTxn => &SET_TRANSACTION_FIELD,
@@ -417,11 +423,13 @@ mod tests {
     use crate::actions::visitors::{AddVisitor, RemoveVisitor};
     use crate::actions::{Add, Remove};
     use crate::arrow::array::{Array, AsArray, MapArray, StringArray, StructArray};
+    use crate::arrow::datatypes::Int64Type;
     use crate::engine::CancellableEngine;
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
     use crate::engine::sync::SyncEngine;
     use crate::engine_data::RowVisitor;
     use crate::object_store::memory::InMemory;
+    use crate::schema::schema_ref;
     #[cfg(feature = "declarative-cdf-in-dev")]
     use crate::schema::{ColumnMetadataKey, DataType, MetadataValue};
     use crate::table_properties::ParseIntervalError;
@@ -602,7 +610,7 @@ mod tests {
             .unwrap();
 
         let mut commit_iter = range
-            .commits(engine.clone(), None, &[DeltaAction::CommitInfo])
+            .commits(engine.clone(), None, &[DeltaAction::CommitInfo(None)])
             .unwrap();
         let commit = commit_iter.next().expect("v=0 commit").unwrap();
         let mut batches = commit.get_actions(engine.as_ref()).unwrap();
@@ -647,6 +655,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_commits_read_commit_info_with_caller_schema() {
+        // GIVEN: v=0 records keys that kernel does not read. v=1 lacks `userId` and
+        // `pipeline.runId`, which the caller declares not null.
+        let v0 = r#"{"commitInfo":{"inCommitTimestamp":700000,"timestamp":0,"operation":"WRITE","userId":"42","pipeline":{"runId":17}}}"#;
+        let v0 = format!("{v0}\n{ICT_PROTOCOL_LINE}\n{ICT_METADATA_ENABLED}");
+        let v1 = r#"{"commitInfo":{"inCommitTimestamp":700001,"timestamp":0,"pipeline":{}}}"#;
+        let (engine, table_root) = engine_with_commits(&[(0, v0.as_str()), (1, v1)]).await;
+        let range = CommitRange::builder_for(table_root, 0)
+            .with_end_version(1)
+            .build(engine.as_ref())
+            .unwrap();
+        let schema = schema_ref! {
+            nullable "operation": STRING,
+            not_null "userId": STRING,
+            nullable "pipeline": { not_null "runId": LONG },
+        };
+
+        // WHEN: the caller reads commitInfo with its own schema.
+        let actions = [DeltaAction::CommitInfo(Some(schema))];
+        let commits = range
+            .commits(engine.clone(), None, &actions)
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+
+        // THEN: the timestamps do not depend on the schema, v=0 returns the caller's keys, and
+        // v=1 returns nulls for the keys it lacks.
+        assert_eq!(commits[0].timestamp(), 700_000);
+        assert_eq!(commits[1].timestamp(), 700_001);
+        let first = single_commit_info_batch(&commits[0], engine.as_ref());
+        assert_eq!(first.column_names(), ["operation", "userId", "pipeline"]);
+        assert_eq!(first.column(0).as_string::<i32>().value(0), "WRITE");
+        assert_eq!(first.column(1).as_string::<i32>().value(0), "42");
+        let run_id = first.column(2).as_struct().column(0).clone();
+        assert_eq!(run_id.as_primitive::<Int64Type>().value(0), 17);
+        let second = single_commit_info_batch(&commits[1], engine.as_ref());
+        assert!(second.column(0).is_null(0));
+        assert!(second.column(1).is_null(0));
+        assert!(second.column(2).as_struct().column(0).is_null(0));
+    }
+
+    #[test]
+    fn test_commits_errors_on_commit_info_requested_twice() {
+        let (range, engine, anchor_snapshot) = open_test_range_at(0);
+        let schema = schema_ref! { nullable "operation": STRING };
+        let actions = [
+            DeltaAction::CommitInfo(None),
+            DeltaAction::CommitInfo(Some(schema)),
+        ];
+        let result = range.commits(engine, Some(anchor_snapshot), &actions);
+        assert_result_error_with_message(result.map(|_| ()), "'commitInfo'");
+    }
+
+    #[tokio::test]
     async fn test_commits_project_commit_info_map_value_shapes() {
         let commits = [
             (
@@ -674,7 +736,7 @@ mod tests {
             .unwrap();
 
         let mut commit_iter = range
-            .commits(engine.clone(), None, &[DeltaAction::CommitInfo])
+            .commits(engine.clone(), None, &[DeltaAction::CommitInfo(None)])
             .unwrap();
 
         let commit = commit_iter.next().expect("v=0 commit").unwrap();
@@ -753,7 +815,7 @@ mod tests {
             .commits(
                 engine.clone(),
                 None,
-                &[DeltaAction::CommitInfo, DeltaAction::Add],
+                &[DeltaAction::CommitInfo(None), DeltaAction::Add],
             )
             .unwrap();
         let commit = commit_iter.next().expect("v=0 commit").unwrap();
@@ -1150,7 +1212,7 @@ mod tests {
     )]
     #[case::skip_when_neither_pm(
         vec![(0u64, r#"{"commitInfo":{"timestamp":1000,"operation":"WRITE"}}"#.to_string())],
-        &[DeltaAction::CommitInfo],
+        &[DeltaAction::CommitInfo(None)],
         false,
     )]
     #[tokio::test]

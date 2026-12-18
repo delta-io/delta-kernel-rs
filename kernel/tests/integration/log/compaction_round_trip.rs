@@ -713,7 +713,7 @@ async fn commit_consumers_preserve_history_with_compaction()
         .with_end_version(3)
         .build(engine.as_ref())?;
     let mut versions = vec![];
-    for commit in range.commits(engine.clone(), None, &[DeltaAction::CommitInfo])? {
+    for commit in range.commits(engine.clone(), None, &[DeltaAction::CommitInfo(None)])? {
         let commit = commit?;
         versions.push(commit.version());
         let batches = commit

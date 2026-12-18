@@ -17,13 +17,18 @@ use crate::{Engine, FileDataReadResultIterator, KernelError, KernelResult, Resul
 ///
 /// Callers that need to read multiple action types pass a slice
 /// (e.g. `&[DeltaAction::Add, DeltaAction::Remove]`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeltaAction {
     Add,
     Remove,
     Metadata,
     Protocol,
-    CommitInfo,
+    /// `None` reads the `commitInfo` keys that kernel writes, such as `operation`. `Some(schema)`
+    /// reads the fields of `schema` instead. Every field is read as nullable, so a key that the
+    /// commit lacks reads as null. A value whose JSON type differs from its field fails
+    /// [`CommitAction::get_actions`] for that commit, other requested actions included. `schema`
+    /// does not affect [`CommitAction::timestamp`].
+    CommitInfo(Option<SchemaRef>),
     Cdc,
     DomainMetadata,
     SetTxn,
