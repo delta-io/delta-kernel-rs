@@ -1,4 +1,4 @@
-name = "delta_domain_demo"
+name = "delta_domain_metadata_proofs"
 version = "0.1.0"
 defaultTargets = ["DemoAudit"]
 
@@ -8,11 +8,11 @@ warningAsError = true
 
 [[require]]
 name = "delta_protocol"
-path = "../build/protocol"
+path = "../../build/protocol"
 
 [[require]]
 name = "aeneas"
-path = "../toolchain/aeneas/backends/lean"
+path = "../../toolchain/aeneas/backends/lean"
 
 [[lean_lib]]
 name = "DomainGenerated"
@@ -25,8 +25,8 @@ name = "DemoAudit"
 
 [[lean_lib]]
 name = "StdEquality"
-srcDir = "../library"
+srcDir = "../../models"
 
 [[lean_lib]]
 name = "StdHashing"
-srcDir = "../library"
+srcDir = "../../models"

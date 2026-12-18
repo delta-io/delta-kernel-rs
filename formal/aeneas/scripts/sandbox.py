@@ -12,6 +12,7 @@ from extract import HERE, ROOT
 @contextmanager
 def experiment_checkout(configuration, prefix="aeneas-experiment-", keep=False):
     """Overlay the pinned inputs and local experiment, without touching the user's checkout."""
+    (HERE / ".lake/packages").mkdir(parents=True, exist_ok=True)
     parent = Path.home() / ".worktrees/delta-kernel-rs"
     parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
@@ -20,7 +21,7 @@ def experiment_checkout(configuration, prefix="aeneas-experiment-", keep=False):
                    cwd=ROOT, check=True, capture_output=True)
     try:
         changed = subprocess.check_output(
-            ["git", "diff", "HEAD", "--name-only", "-z"], cwd=ROOT
+            ["git", "diff", "HEAD", "--no-renames", "--name-only", "-z"], cwd=ROOT
         ).decode().split("\0")
         for relative in sorted(set(filter(None, changed)) | set(configuration[0]["source_sha256"])):
             source = ROOT / relative

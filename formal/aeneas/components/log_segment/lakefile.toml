@@ -1,0 +1,24 @@
+name = "delta_log_segment_proofs"
+version = "0.1.0"
+defaultTargets = ["RefinementAudit"]
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+
+[[require]]
+name = "delta_protocol"
+path = "../../build/protocol"
+
+[[require]]
+name = "aeneas"
+path = "../../toolchain/aeneas/backends/lean"
+
+[[lean_lib]]
+name = "Generated"
+
+[[lean_lib]]
+name = "LogSegmentContracts"
+
+[[lean_lib]]
+name = "RefinementAudit"

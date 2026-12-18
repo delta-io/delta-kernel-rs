@@ -10,11 +10,11 @@ import subprocess
 import time
 
 from domain_demo import run
-from extract import HERE, ROOT, pinned_configuration, require_complete_llbc
+from extract import HERE, ROOT, link_dependency_cache, pinned_configuration, require_complete_llbc
 from sandbox import experiment_checkout
 from verify import check_tools, digest, prepare_protocol
 
-PACKAGE = "replay-demo"
+PACKAGE = "components/file_replay"
 SOURCE = "kernel/src/log_replay/mod.rs"
 GENERATED = {"Types.lean", "Funs.lean"}
 TEMPLATES = {"FunsExternal_Template.lean", "TypesExternal_Template.lean"}
@@ -34,7 +34,7 @@ def fixed_inputs(local):
     demo = local / PACKAGE
     paths = list((local.parent / "DeltaProtocol").glob("*.lean"))
     paths += [local.parent / "protocol/PROTOCOL.md"]
-    paths += list(demo.glob("*.lean")) + list((local / "library").glob("*.lean"))
+    paths += list(demo.glob("*.lean")) + list((local / "models").glob("*.lean"))
     paths += [demo / "ReplayGenerated" / name for name in
               ("FunsExternal.lean", "TypesExternal.lean")]
     settings = ("lakefile.toml", "lake-manifest.json", "lean-toolchain", "demo.lock.json")
@@ -93,7 +93,7 @@ def main():
         if digest(ROOT / path) != expected:
             raise SystemExit("Source differs from replay demo pin: " + path)
     fixed = fixed_inputs(HERE)
-    output = HERE / "build/replay-demo"
+    output = HERE / "build/file_replay"
     output.mkdir(parents=True, exist_ok=True)
     (output / "report.json").unlink(missing_ok=True)
     baseline = (ROOT / SOURCE).read_text()
@@ -121,8 +121,7 @@ def main():
     with experiment_checkout(configuration, "aeneas-replay-demo-") as (checkout, local):
         prepare_protocol(local)
         demo = local / PACKAGE
-        (demo / ".lake").mkdir(exist_ok=True)
-        (demo / ".lake/packages").symlink_to((HERE / ".lake/packages").resolve())
+        link_dependency_cache(demo, local)
         environment = dict(configuration[3],
                            CARGO_TARGET_DIR=str(HERE / "build/replay-probe-target"))
         selected = (*configuration[:3], environment)

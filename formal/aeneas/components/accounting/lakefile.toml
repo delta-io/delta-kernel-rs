@@ -1,4 +1,4 @@
-name = "delta_aeneas_refinement"
+name = "delta_accounting_proofs"
 version = "0.1.0"
 defaultTargets = ["RefinementAudit"]
 
@@ -8,11 +8,11 @@ warningAsError = true
 
 [[require]]
 name = "delta_protocol"
-path = "build/protocol"
+path = "../../build/protocol"
 
 [[require]]
 name = "aeneas"
-path = "toolchain/aeneas/backends/lean"
+path = "../../toolchain/aeneas/backends/lean"
 
 [[lean_lib]]
 name = "Generated"
@@ -34,6 +34,3 @@ name = "RefinementAudit"
 
 [[lean_lib]]
 name = "Accounting"
-
-[[lean_lib]]
-name = "LogSegmentContracts"

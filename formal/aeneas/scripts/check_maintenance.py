@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-from extract import HERE, pinned_configuration, run_logged
+from extract import HERE, component_path, link_dependency_cache, pinned_configuration, run_logged
 from sandbox import experiment_checkout
 from verify import check_tools, digest, prepare_protocol, proof_inputs
 
@@ -35,11 +35,14 @@ def main():
     report = {}
     with experiment_checkout(configuration, "aeneas-maintenance-", args.keep_worktree) as (checkout, local):
         prepare_protocol(local)
+        package = component_path("log_segment", local)
+        link_dependency_cache(package, local)
         environment = dict(configuration[3], CARGO_TARGET_DIR=str(HERE / "build/mutation-rust-target"))
         source = checkout / RUST_SOURCE
-        replacement = (HERE / "maintenance/countdown.rs").read_text()
+        replacement = (HERE / "fixtures/log_segment/countdown.rs").read_text()
         source.write_text(replacement)
-        stale = subprocess.run([sys.executable, str(local / "extract.py"), "--check"],
+        extractor = str(local / "scripts/extract.py")
+        stale = subprocess.run([sys.executable, extractor, "--component", "log_segment", "--check"],
                                cwd=checkout, env=environment, capture_output=True, text=True)
         if stale.returncode == 0 or "Source differs" not in stale.stderr:
             raise SystemExit("Refactor was not detected by source pins")
@@ -49,13 +52,14 @@ def main():
             lock = json.loads((local / "toolchain.lock.json").read_text())
             lock["source_sha256"][RUST_SOURCE] = digest(source)
             (local / "toolchain.lock.json").write_text(json.dumps(lock, indent=2) + "\n")
-            run_logged([sys.executable, str(local / "extract.py")], output / (label + "-extract.log"), environment)
+            run_logged([sys.executable, extractor, "--component", "log_segment"],
+                       output / (label + "-extract.log"), environment)
 
         def check(label, should_pass):
             log = output / (label + "-proof.log")
             started = time.monotonic()
             with log.open("w") as stream:
-                result = subprocess.run([lake, "build"], cwd=local, env=environment,
+                result = subprocess.run([lake, "build"], cwd=package, env=environment,
                                         stdout=stream, stderr=subprocess.STDOUT)
             errors = [line for line in log.read_text().splitlines() if line.startswith("error:")]
             if (result.returncode == 0) != should_pass:
@@ -74,13 +78,14 @@ def main():
         check("unchanged-proof", False)
         if proof_inputs(local) != fixed:
             raise SystemExit("A proof input changed before the maintenance check")
-        theorem = local / "LogSegmentContracts.lean"
+        theorem = package / "LogSegmentContracts.lean"
         before, old_body, after = proof_parts(theorem.read_text())
-        repair = (HERE / "maintenance/countdown.proof").read_text() + "\n"
+        repair = (HERE / "fixtures/log_segment/countdown.proof").read_text() + "\n"
         theorem.write_text(before + repair + after)
         check("local-repair", True)
         changed = {path for path, sha in proof_inputs(local).items() if fixed.get(path) != sha}
-        if changed != {"aeneas/LogSegmentContracts.lean"} or proof_parts(theorem.read_text())[::2] != (before, after):
+        expected = {str(theorem.relative_to(local.parent))}
+        if changed != expected or proof_parts(theorem.read_text())[::2] != (before, after):
             raise SystemExit("The repair changed more than the designated implementation proof body")
         report["repair"] = dict(old_body_lines=len(old_body.splitlines()),
                                 new_body_lines=len(repair.splitlines()),

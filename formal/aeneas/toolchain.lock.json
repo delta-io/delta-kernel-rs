@@ -14,13 +14,6 @@
     "default_features": false
   },
   "lean": "leanprover/lean4:v4.35.0",
-  "targets": [
-    "delta_kernel::crc::file_stats::FileStatsDelta::net_files",
-    "delta_kernel::crc::file_stats::FileStatsDelta::net_bytes",
-    "delta_kernel::crc::file_stats::FileStatsDelta::record_add",
-    "delta_kernel::crc::file_stats::FileStatsDelta::record_remove",
-    "delta_kernel::log_segment::commit_versions::first_gap"
-  ],
   "archives_sha256": {
     "aeneas-5a392f4-source.tar.gz": "e96ef31bc558da6ad1b8447e98eee046c0d3844f2b16e12647be9e90798f583f",
     "charon-454586e9-source.tar.gz": "412d57ac0379110e9f7a2d1386a22268549e19b28ac3a71d1a31e7907d9bfb12",
@@ -45,5 +38,22 @@
     "formal/DeltaProtocol/Legality.lean": "f9cf5c60ae8cbd0ea07d0ae6cd229b95b962092e8e059541ac9f5906523ad675",
     "formal/DeltaProtocol/Artifacts.lean": "0e1cffe13ec1a8f9818bb5fe13123b45535c321c7f0cd872c3687f24994c0dc1",
     "formal/DeltaProtocol/ReplayPlans.lean": "459c5bddc8b76f8c7b475f3be49e2a2b03ca1de294014126626df525496ab026"
+  },
+  "components": {
+    "accounting": {
+      "namespace": "KernelCrc",
+      "targets": [
+        "delta_kernel::crc::file_stats::FileStatsDelta::net_files",
+        "delta_kernel::crc::file_stats::FileStatsDelta::net_bytes",
+        "delta_kernel::crc::file_stats::FileStatsDelta::record_add",
+        "delta_kernel::crc::file_stats::FileStatsDelta::record_remove"
+      ]
+    },
+    "log_segment": {
+      "namespace": "KernelCrc",
+      "targets": [
+        "delta_kernel::log_segment::commit_versions::first_gap"
+      ]
+    }
   }
 }

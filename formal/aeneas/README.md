@@ -4,21 +4,41 @@ This package regenerates Lean from production Rust and proves contracts about th
 functions. It is an experiment in keeping implementation proofs separate from protocol semantics.
 Read [DESIGN.md](DESIGN.md) for the research, abstraction choices, and maintenance rules.
 
+## Layout
+
+Each component owns its Lean package, generated bindings, contracts, and axiom audit.
+
+| Location | Verified boundary |
+| --- | --- |
+| [`components/accounting/`](components/accounting/Accounting.lean) | Gross Add/Remove counters and their signed observations. |
+| [`components/log_segment/`](components/log_segment/LogSegmentContracts.lean) | Version continuity and its conditional connection to protocol coverage. |
+| [`components/domain_metadata/`](components/domain_metadata/README.md) | The production domain merge loop and lookup semantics. |
+| [`components/file_replay/`](components/file_replay/README.md) | File identity, mutable key recording, and checkpoint membership. |
+| `models/` | Shared standard-library equality and hashing models. Component-specific collection models are in the external binding files. |
+| `scripts/` | Extraction, proof checks, mutations, and capability probes. |
+| `fixtures/log_segment/` | An alternative Rust loop and its local proof repair for the maintenance check. |
+
+`Types.lean` and `Funs.lean` are generated. `TypesExternal.lean` and `FunsExternal.lean` are
+handwritten library models, not additional Rust extraction. The packages share pinned dependency
+downloads while keeping their generated code and build outputs separate.
+
 ## Working protocol demo
 
-See [the domain reconciliation demo](domain-demo/README.md) for a proof of the unchanged production
-merge loop, including latest-update semantics, tombstones, preservation of unrelated domains, and
-incremental/full equivalence. `python3 domain_demo.py` regenerates Rust translations and checks
-fixed proofs against equivalent refactors and an intentional bug. Its explicit String-key HashMap
-library boundary and caller assumptions are documented with the demo.
+See [the domain reconciliation demo](components/domain_metadata/README.md) for a proof of the
+unchanged production merge loop, including latest-update semantics, tombstones, preservation of
+unrelated domains, and incremental/full equivalence. `python3 scripts/domain_demo.py` regenerates
+Rust translations and checks fixed proofs against equivalent refactors and an intentional bug.
+Its explicit String-key HashMap library boundary and caller assumptions are documented with the
+demo.
 
-The [replay extension](replay-demo/README.md) proves production file-key equality, mutable recording,
-and checkpoint suppression. Induction over calls to the extracted mutable method establishes the
-seen-set invariant used by checkpoint decisions, assuming complete decoded inputs and a correct
-phase handoff. Extraction compiles the mutable method's trace calls out with an explicit cfg;
-logging effects are outside the proof. `python3 replay_demo.py` checks fixed proofs against
+The [replay extension](components/file_replay/README.md) proves production file-key equality,
+mutable recording, and checkpoint suppression. Induction over calls to the extracted mutable
+method establishes the seen-set invariant used by checkpoint decisions, assuming complete
+decoded inputs and a correct phase handoff. Extraction compiles the mutable method's trace
+calls out with an explicit cfg; logging effects are outside the proof.
+`python3 scripts/replay_demo.py` checks fixed proofs against
 comparison/recording refactors and incorrect identity/recording/selection mutations. The production
-visitor loop remains outside extraction. Both demos share standard-library models in `library/`.
+visitor loop remains outside extraction. Both demos share standard-library models in `models/`.
 
 ## What is established
 
@@ -34,7 +54,7 @@ visitor loop remains outside extraction. Both demos share standard-library model
 
 The last two results identify the limits of gross accounting; they are not a newly reproduced
 public-API bug. The production policy, decoder, commit aggregation, callers, persistence, and
-`Snapshot::build` are not extracted. No full CRC or snapshot refinement theorem is claimed.
+`SnapshotBuilder::build` are not extracted. No full CRC or snapshot refinement theorem is claimed.
 The zero-counter state in the witness is explicit input, not a proved production constructor.
 Only Add-call composition is proved for CRC accounting; Remove has a single-call contract.
 
@@ -70,15 +90,15 @@ models. Further production restructuring should be evaluated against that mainte
 With the `CHARON` and `LAKE` tool locations configured, run:
 
 ```sh
-python3 probe_log_segment.py
-python3 probe_log_segment.py --constants values
-python3 check_maintenance.py
+python3 scripts/probe_boundaries.py
+python3 scripts/probe_boundaries.py --constants values
+python3 scripts/check_maintenance.py
 ```
 
 The probes use an unmodified detached checkout of the pinned production revision. They attempt
 extraction of the original continuity validator, shared constructor, and compaction selector,
 without opaque application bodies or logging changes. Reports are written under
-`build/log-segment-boundary-{initializers,values}`; completing the probe is not proof success.
+`build/boundaries/log_segment/{initializers,values}`; completing the probe is not proof success.
 With constant initializers, the validator encounters unsupported dynamic traits and the other
 entry points encounter mixed recursive tracing declarations. Evaluating constants gets past the
 recursive-declaration error, but dynamic traits still block the constructor (`KernelError`) and
@@ -87,10 +107,11 @@ required translator work. No end-to-end constructor or selector proof is claimed
 
 The maintenance check replaces the increasing cursor with a remaining-record counter in a
 disposable checkout. The original implementation proof must fail. The script then replaces only
-the body of `first_gap_spec` using `maintenance/countdown.proof`; it preserves the statement, version
-projection, output predicate, protocol sources, and downstream proofs byte-for-byte. Those proofs
-and the axiom audit must pass after the local repair. Finally, changing the loop to skip its last
-adjacency must fail the repaired proof after successful extraction. The report is
+the body of `first_gap_spec` using `fixtures/log_segment/countdown.proof`; it preserves the
+statement, version projection, output predicate, protocol sources, and downstream proofs
+byte-for-byte. Those proofs and the axiom audit must pass after the local repair. Finally,
+changing the loop to skip its last adjacency must fail the repaired proof after successful
+extraction. The report is
 `build/maintenance/report.json`. `--keep-worktree` retains a debugging checkout when requested;
 normal runs remove it. The alternative Rust fixture is not used by the production crate.
 
@@ -110,14 +131,16 @@ results. No application functions are replaced by handwritten models. Generated 
 optional histogram, whose operations are outside extraction. Aeneas's machine arithmetic and Vec
 models, rustc/Charon/Aeneas translation, and Lean's kernel are trusted.
 
-The independent Delta definitions are reused. Proof-only compatibility adjustments explicitly unfold `Option.filter` and CHECK predicates and
-avoid deprecated tactic lemma names. Existing definitions and theorem statements are unchanged. The verification command copies protocol sources byte-for-byte into
-ignored `build/protocol`; this isolates the newer toolchain's build cache from the main package.
+The independent Delta definitions are reused. Proof-only compatibility adjustments explicitly
+unfold `Option.filter` and CHECK predicates and avoid deprecated tactic lemma names. Existing
+definitions and theorem statements are unchanged. The verification command copies protocol
+sources byte-for-byte into ignored `build/protocol`; this isolates the newer toolchain's build
+cache from the main package.
 
 ## Reproduce
 
 Tools and source inputs are pinned in `toolchain.lock.json`; Lean dependencies are pinned in
-`lake-manifest.json`. Use:
+each component's `lake-manifest.json`. Use:
 
 - Aeneas release `nightly-2026.11.09-5a392f4` from
   <https://github.com/AeneasVerif/aeneas/releases/tag/nightly-2026.11.09-5a392f4>.
@@ -135,34 +158,70 @@ mkdir -p toolchain
 ln -s /path/to/aeneas-bundle toolchain/aeneas
 export CHARON=/path/to/charon/target/release/charon
 export LAKE=/path/to/lean-4.35.0/bin/lake
-python3 verify.py --mutations
+python3 scripts/verify.py --mutations
 ```
 
 `verify.py` checks source pins, freshly extracts the production Cargo package, compares generated
-Lean, builds the proofs, and audits transitive axioms. It fails on partial Charon artifacts or
-unexpected external templates. Only Lean's `propext`, `Classical.choice`, and `Quot.sound` axioms
-are allowed. It records evidence in ignored `build/verification.json` and logs beside it.
+Lean, builds the accounting and log-segment proofs, and audits transitive axioms. Use
+`--component accounting` or `--component log_segment` to check one package. It fails on partial
+Charon artifacts or unexpected external templates. Only Lean's `propext`, `Classical.choice`, and
+`Quot.sound` axioms are allowed. It records evidence in ignored `build/verification.json`;
+extraction/proof logs live under `build/accounting/` and `build/log_segment/`.
+
+The domain and file-replay checks use their own source/interface pins:
+
+```sh
+python3 scripts/domain_demo.py
+python3 scripts/replay_demo.py
+```
 
 `--mutations` creates and removes a disposable detached worktree under
 `~/.worktrees/delta-kernel-rs/`. It never patches the current or original experiment worktree.
 It checks that a local-variable refactor preserves the fixed proofs, while omitting the Add count
-fails the fixed accounting contract after successful extraction. A further mutation skips the first adjacency in the continuity loop and must fail its fixed
-contract. All source edits must first fail the stale-source gate. Protocol definitions, mappings, and theorem files stay fixed.
+fails the fixed accounting contract after successful extraction. A further mutation skips the
+first adjacency in the continuity loop and must fail its fixed contract. All source edits must
+first fail the stale-source gate. Protocol definitions, mappings, and theorem files stay fixed.
 
 After an intentional production edit, review and update the affected `source_sha256` entries,
-run `python3 extract.py` to regenerate, then run `python3 verify.py --mutations`. A pin update does
-not establish correctness: the unchanged contracts must still prove. New functions outside the
-listed extraction roots remain unverified; the input pins are change-review triggers, not proof
-coverage. Do not weaken a contract just to restore a green build.
+run `python3 scripts/extract.py` to regenerate, then run
+`python3 scripts/verify.py --mutations`. A pin update does not establish correctness: the unchanged
+contracts must still prove. New functions outside the listed extraction roots remain unverified;
+the input pins are change-review triggers, not proof coverage. Do not weaken a contract just to
+restore a green build.
+
+## Snapshot target
+
+Whole-Snapshot correctness is a larger goal than the component contracts above. The intended
+boundary is the actual Snapshot constructors, incremental updates, and observable operations,
+under explicit Engine/storage contracts. A constructor must establish the invariant and every
+operation must preserve it or return observations allowed by the protocol. See the
+[Snapshot module boundary](DESIGN.md#snapshot-as-a-module-boundary) for the proposed proof cut.
+
+Probe the current committed Snapshot implementation without replacing Kernel functions:
+
+```sh
+python3 scripts/probe_boundaries.py --area snapshot --revision current --constants values
+```
+
+The pinned tools translate the version and file-stat getter bodies, with external type/model
+obligations. They do not produce complete Charon artifacts for the builder, constructors, or
+transaction/domain readers. Diagnostics include schema-transform associated-type mismatches and
+region/compiler failures. Partial artifacts are rejected. These are extraction results, not
+Snapshot proofs; changing the abstraction relation alone does not resolve these failures.
+
+The intended correctness gate is a Lean proof-build failure after fresh Rust extraction, run as
+part of CI. Ordinary `cargo check` does not check these proofs. Complete extraction of the builder
+and a lazy reader is the next prerequisite; no whole-Snapshot gate exists in this package.
 
 ## Reuse audit
 
 The older Aeneas worktree contains a larger, identity-aware accounting implementation and proofs
 about it. Its replay policy differs from this branch. Those production changes and their positive
 refinement claims were not ported. The small extraction/arithmetic infrastructure and abstraction
-counterexample were inspected and rebuilt against this branch; broader results were not reproduced.
-The earlier `AccountsFor` premise was removed from this pilot's protocol contract: supplying correct
-input accounting would assume the central missing obligation instead of proving it.
+counterexample were inspected and rebuilt against this branch; broader results were not
+reproduced. The earlier `AccountsFor` premise was removed from this pilot's protocol contract:
+supplying correct input accounting would assume the central missing obligation instead of
+proving it.
 
 ## Verification results
 
@@ -178,11 +237,12 @@ On the branch baseline plus the helper factoring:
   fails on mixed mutually recursive declarations generated by tracing callsites. No opaque
   replacement or altered logging configuration was used to turn that failure into proof evidence.
   The isolated arithmetic helpers avoid that dependency. Reproduce with
-  `python3 probe_producer.py`; its nonzero exit is an extraction failure, not a proof result.
+  `python3 scripts/probe_producer.py`; its nonzero exit is an extraction failure, not a proof result.
 
 The mutation report is generated locally rather than checked in. The experiment establishes a
-small working proof boundary and a concrete limit to broader extraction. It does not establish maintenance cost for a complete snapshot refinement. The LogSegment
-experiment adds a full loop proof, but its caller obligations remain explicit.
+small working proof boundary and a concrete limit to broader extraction. It does not establish
+maintenance cost for a complete snapshot refinement. The LogSegment experiment adds a full loop
+proof, but its caller obligations remain explicit.
 
 The existing public-API example also reproduces the known refresh overcount on this branch:
 

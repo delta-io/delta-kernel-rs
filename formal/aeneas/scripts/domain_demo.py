@@ -9,11 +9,12 @@ import shutil
 import subprocess
 import time
 
-from extract import HERE, ROOT, pinned_configuration, require_complete_llbc
+from extract import HERE, ROOT, link_dependency_cache, pinned_configuration, require_complete_llbc
 from sandbox import experiment_checkout
 from verify import check_tools, digest, prepare_protocol
 
-DEMO = HERE / "domain-demo"
+PACKAGE = "components/domain_metadata"
+DEMO = HERE / PACKAGE
 SOURCE = "kernel/src/crc/delta.rs"
 GENERATED = {"Types.lean", "Funs.lean"}
 TEMPLATES = {"TypesExternal_Template.lean", "FunsExternal_Template.lean"}
@@ -45,11 +46,11 @@ def run(command, cwd, log, environment):
 
 
 def fixed_inputs(local):
-    demo = local / "domain-demo"
+    demo = local / PACKAGE
     paths = list((local.parent / "DeltaProtocol").glob("*.lean"))
     paths += [local.parent / "protocol/PROTOCOL.md"]
     paths += list(demo.glob("*.lean"))
-    paths += list((local / "library").glob("*.lean"))
+    paths += list((local / "models").glob("*.lean"))
     external = ("TypesExternal.lean", "FunsExternal.lean")
     paths += [demo / "DomainGenerated" / name for name in external]
     settings = ("lakefile.toml", "lake-manifest.json", "lean-toolchain", "demo.lock.json")
@@ -81,7 +82,7 @@ def extract(checkout, local, output, configuration, lock):
         if digest(generated / name) != lock["external_interfaces_sha256"][name]:
             raise SystemExit("External interface changed; review model: " + name)
     for name in GENERATED:
-        shutil.copyfile(generated / name, local / "domain-demo/DomainGenerated" / name)
+        shutil.copyfile(generated / name, local / PACKAGE / "DomainGenerated" / name)
 
 
 def main():
@@ -97,7 +98,7 @@ def main():
         if digest(ROOT / path) != expected:
             raise SystemExit("Source differs from domain demo pin: " + path)
     fixed = fixed_inputs(HERE)
-    output = HERE / "build/domain-demo"
+    output = HERE / "build/domain_metadata"
     output.mkdir(parents=True, exist_ok=True)
     (output / "report.json").unlink(missing_ok=True)
     baseline = (ROOT / SOURCE).read_text()
@@ -112,11 +113,10 @@ def main():
     sandbox = experiment_checkout(configuration, "aeneas-domain-demo-", args.keep_worktree)
     with sandbox as (checkout, local):
         prepare_protocol(local)
-        demo = local / "domain-demo"
-        (demo / ".lake").mkdir(exist_ok=True)
-        (demo / ".lake/packages").symlink_to((HERE / ".lake/packages").resolve())
+        demo = local / PACKAGE
+        link_dependency_cache(demo, local)
         environment = dict(
-            configuration[3], CARGO_TARGET_DIR=str(HERE / "build/domain-demo-rust-target")
+            configuration[3], CARGO_TARGET_DIR=str(HERE / "build/domain_metadata-target")
         )
         selected = (*configuration[:3], environment)
         for label, replacement, expected in cases:

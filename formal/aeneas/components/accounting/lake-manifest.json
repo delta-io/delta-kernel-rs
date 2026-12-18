@@ -8,7 +8,7 @@
       "name": "aeneas",
       "manifestFile": "lake-manifest.json",
       "inherited": false,
-      "dir": "../toolchain/aeneas/backends/lean",
+      "dir": "../../toolchain/aeneas/backends/lean",
       "copy": false,
       "configFile": "lakefile.lean"
     },
@@ -18,7 +18,7 @@
       "name": "delta_protocol",
       "manifestFile": "lake-manifest.json",
       "inherited": false,
-      "dir": "../build/protocol",
+      "dir": "../../build/protocol",
       "copy": false,
       "configFile": "lakefile.toml"
     },
@@ -131,7 +131,7 @@
       "configFile": "lakefile.toml"
     }
   ],
-  "name": "delta_replay_demo",
+  "name": "delta_accounting_proofs",
   "lakeDir": ".lake",
   "fixedToolchain": false
 }

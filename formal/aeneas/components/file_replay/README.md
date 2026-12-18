@@ -2,7 +2,7 @@
 
 This package proves production file-key equality, mutable file-key recording, and the read-only
 deduplication decision used by the parallel checkpoint scan. The contracts reuse the pinned
-[Delta protocol's Action Reconciliation rules](../../protocol/PROTOCOL.md#action-reconciliation):
+[Delta protocol's Action Reconciliation rules](../../../protocol/PROTOCOL.md#action-reconciliation):
 logical files are identified by `(path, deletion-vector unique ID)`, and a newer action suppresses
 an older action for the same identity, including a Remove suppressing a checkpoint Add.
 
@@ -16,12 +16,12 @@ proved by this package.
 
 ## Run
 
-With the [pinned tools configured](../README.md#reproduce), run from the repository root:
+With the [pinned tools configured](../../README.md#reproduce), run from the repository root:
 
 ```sh
-python3 formal/aeneas/replay_demo.py
-python3 formal/aeneas/probe_replay.py
-python3 formal/aeneas/probe_replay.py --verification-cfg --target file-deduplication
+python3 formal/aeneas/scripts/replay_demo.py
+python3 formal/aeneas/scripts/probe_replay.py
+python3 formal/aeneas/scripts/probe_replay.py --verification-cfg --target file-deduplication
 ```
 
 The demo extracts the production Cargo package in a disposable worktree, checks for partial Charon
@@ -49,7 +49,7 @@ installed by the runner.
 Fresh baseline extraction must match the checked-in generated files. After an intentional source
 change, review the source pins, regenerate with `--refresh-generated`, and review the diff.
 Changing pins is not proof evidence. Reports and per-case Rust diffs, extracted code, and
-diagnostics are written under `../build/replay-demo`. Neither script modifies production Rust in the
+diagnostics are written under `../../build/file_replay`. Neither script modifies production Rust in the
 working branch. The probes report extraction outcomes; extraction alone is not a correctness proof.
 
 ## Reading the proof
@@ -103,7 +103,7 @@ seen-set membership theorem. Neither the executor nor scan filters are verified 
 
 ## Library boundary and scope
 
-String and Option equality come from the shared [StdEquality.lean](../library/StdEquality.lean).
+String and Option equality come from the shared [StdEquality.lean](../../models/StdEquality.lean).
 The logical HashSet model in `ReplayGenerated/FunsExternal.lean` invokes the extracted Rust key
 comparison through its Eq instance for both membership and insertion; it does not silently
 substitute protocol equality. A list represents set contents, with duplicates harmless to
@@ -112,7 +112,7 @@ The model trusts Rust's logical set semantics, including the Eq/Hash compatibili
 HashSet, and does not verify hashing or allocation. A change to the key's hashing implementation
 therefore requires review of this assumption even if these membership proofs still pass.
 
-[StdHashing.lean](../library/StdHashing.lean) supplies shared unobservable hasher-state types and
+[StdHashing.lean](../../models/StdHashing.lean) supplies shared unobservable hasher-state types and
 fails closed on unsupported direct hashing calls. `url.Url` is an uninterpreted payload preserved
 without inspection by the extracted method; URL operations are outside extraction. The imported
 external definitions are transparent, and the axiom audit checks their transitive dependencies.

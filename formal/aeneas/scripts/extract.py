@@ -12,9 +12,24 @@ import subprocess
 import tempfile
 
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parent.parent
 ROOT = HERE.parent.parent
 EXPECTED_FILES = {"Types.lean", "Funs.lean"}
+
+
+def component_path(name, here=HERE):
+    """Locate one independent Lean component package."""
+    return here / "components" / name
+
+
+def link_dependency_cache(package, here=HERE):
+    """Share the pinned Lean dependencies without sharing component build outputs."""
+    cache = here / ".lake/packages"
+    cache.mkdir(parents=True, exist_ok=True)
+    destination = package / ".lake/packages"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if not destination.exists() and not destination.is_symlink():
+        destination.symlink_to(cache.resolve(), target_is_directory=True)
 
 
 def run_logged(command, log, environment):
@@ -55,14 +70,15 @@ def pinned_configuration():
     return lock, aeneas, charon, environment
 
 
-def translate(configuration, output, logs):
+def translate(configuration, component, output, logs):
     """Translate the selected production bodies, rejecting additional external templates."""
     lock, aeneas, charon, environment = configuration
+    selected = lock["components"][component]
     output.mkdir(parents=True, exist_ok=True)
     logs.mkdir(parents=True, exist_ok=True)
     llbc = output / "net.llbc"
     command = [charon, "cargo", "--preset=aeneas", "--sysroot", "default"]
-    for target in lock["targets"]:
+    for target in selected["targets"]:
         command.extend(["--start-from", target])
     command.extend([
         "--dest-file", str(llbc), "--", "--locked", "-p", "delta_kernel",
@@ -71,7 +87,7 @@ def translate(configuration, output, logs):
     run_logged(command, logs / "extraction-charon.log", environment)
     require_complete_llbc(llbc)
     run_logged([
-        str(aeneas), "-backend", "lean", "-namespace", "KernelCrc", "-dest", str(output),
+        str(aeneas), "-backend", "lean", "-namespace", selected["namespace"], "-dest", str(output),
         "-subdir", "Generated", "-split-files", "-no-progress-bar", "-abort-on-error",
         str(llbc),
     ], logs / "extraction-aeneas.log", environment)
@@ -84,30 +100,38 @@ def translate(configuration, output, logs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Compare without rewriting Lean files")
+    names = json.loads((HERE / "toolchain.lock.json").read_text())["components"]
+    parser.add_argument("--component", choices=names,
+                        help="Select a component; the default extracts each component")
     arguments = parser.parse_args()
     configuration = pinned_configuration()
-    build = HERE / "build"
-    build.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="extract-", dir=build) as temporary:
-        generated, llbc = translate(configuration, Path(temporary), build)
-        changed = []
-        for filename in sorted(EXPECTED_FILES):
-            source = generated / filename
-            destination = HERE / "Generated" / filename
-            if arguments.check:
-                if source.read_bytes() != destination.read_bytes():
-                    changed.append(filename)
-                    print("".join(difflib.unified_diff(
-                        destination.read_text().splitlines(keepends=True),
-                        source.read_text().splitlines(keepends=True),
-                        fromfile=str(destination), tofile="regenerated/" + filename,
-                    )), end="")
-            else:
-                shutil.copyfile(source, destination)
-        if changed:
-            raise SystemExit("Generated Lean differs: " + ", ".join(changed))
-        shutil.copyfile(llbc, build / "net.llbc")
-    print("Production extraction matches Generated/." if arguments.check else "Regenerated Lean.")
+    selected = [arguments.component] if arguments.component else names
+    for component in selected:
+        build = HERE / "build" / component
+        build.mkdir(parents=True, exist_ok=True)
+        destination = component_path(component) / "Generated"
+        destination.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="extract-", dir=build) as temporary:
+            generated, llbc = translate(configuration, component, Path(temporary), build)
+            changed = []
+            for filename in sorted(EXPECTED_FILES):
+                source = generated / filename
+                saved = destination / filename
+                if arguments.check:
+                    if source.read_bytes() != saved.read_bytes():
+                        changed.append(filename)
+                        print("".join(difflib.unified_diff(
+                            saved.read_text().splitlines(keepends=True),
+                            source.read_text().splitlines(keepends=True),
+                            fromfile=str(saved), tofile="regenerated/" + filename,
+                        )), end="")
+                else:
+                    shutil.copyfile(source, saved)
+            if changed:
+                raise SystemExit("Generated Lean differs: " + ", ".join(changed))
+            shutil.copyfile(llbc, build / "net.llbc")
+        print(component + (": production extraction matches Generated/." if arguments.check
+                           else ": regenerated Lean."))
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 # A protocol invariant proved about production Rust
 
 The demo proves the domain-metadata reconciliation rule from the pinned
-[Delta protocol, Action Reconciliation](../../protocol/PROTOCOL.md#action-reconciliation):
+[Delta protocol, Action Reconciliation](../../../protocol/PROTOCOL.md#action-reconciliation):
 the latest update for a domain wins, tombstones suppress earlier values, and unrelated domains
 remain unchanged. It also proves that two incremental merges give the same domain observations
 as one full merge of the same ordered actions.
@@ -12,11 +12,11 @@ the independent `DeltaProtocol` specification; no Kernel concepts are added to t
 
 ## Run the demo
 
-Configure the pinned tools using [the parent setup instructions](../README.md#reproduce), then,
+Configure the pinned tools using [the parent setup instructions](../../README.md#reproduce), then,
 from the repository root, run:
 
 ```sh
-python3 formal/aeneas/domain_demo.py
+python3 formal/aeneas/scripts/domain_demo.py
 ```
 
 `CHARON` selects the pinned Charon binary; `LAKE` selects Lean 4.35's `lake`. The runner uses the
@@ -37,7 +37,7 @@ The guarded-update case required making tuple handling in the proof script indep
 extracted continuation's shape. The runner checks the resulting single proof against every case;
 it does not install a case-specific repair. Refactors beyond these examples may need local repairs.
 
-The terminal reports each extraction and proof outcome. Inspect `../build/domain-demo/report.json`
+The terminal reports each extraction and proof outcome. Inspect `../../build/domain_metadata/report.json`
 for source and proof hashes, and each case directory for the Rust diff, extracted Lean, compiler
 log, and proof log. The generated translations must compile before a negative proof result counts.
 For the seeded bug, Lean reaches the impossible requirement that a queried domain be both
@@ -97,9 +97,9 @@ Aeneas template files contain placeholders and are retained only in ignored extr
 the proof package imports the explicit models instead.
 
 `DomainGenerated/TypesExternal.lean` and `FunsExternal.lean` model the logical contents of String-key
-`HashMap`s. String equality is imported from the shared [StdEquality.lean](../library/StdEquality.lean). The representation is an association list;
+`HashMap`s. String equality is imported from the shared [StdEquality.lean](../../models/StdEquality.lean). The representation is an association list;
 insert replaces a key and remove erases it. Hash-table layout, hashing, allocation failures, and
-arbitrary user-defined key equality are outside this model. The shared [StdHashing.lean](../library/StdHashing.lean) makes unsupported direct hashing calls fail
+arbitrary user-defined key equality are outside this model. The shared [StdHashing.lean](../../models/StdHashing.lean) makes unsupported direct hashing calls fail
 closed. No Delta function is replaced by a model.
 
 These transparent library definitions are a trusted semantic boundary. An axiom audit cannot
@@ -122,5 +122,5 @@ but does not test proof resilience to a changed Lean term. The report records ge
 these cases can be distinguished.
 
 A structural rewrite can require a local implementation-proof repair while preserving the
-protocol contract. The separate [LogSegment maintenance experiment](../README.md#unchanged-code-extraction-and-maintenance-checks)
+protocol contract. The separate [LogSegment maintenance experiment](../../README.md#unchanged-code-extraction-and-maintenance-checks)
 measures that case. No experiment here establishes automatic resilience to arbitrary Rust changes.
