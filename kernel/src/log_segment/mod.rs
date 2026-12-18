@@ -53,6 +53,7 @@ use crate::{
     Predicate, PredicateRef, Result, RowVisitor, StorageHandler, Version,
 };
 
+mod commit_versions;
 mod crc_replay;
 mod domain_metadata_replay;
 mod protocol_metadata_replay;
@@ -2288,15 +2289,16 @@ pub(crate) fn validate_start_version_available(
 
 /// Validates that each commit version immediately follows the previous version.
 pub(crate) fn validate_commit_files_contiguous(commits: &[ParsedLogPath]) -> KernelResult<()> {
-    for [prev, next] in commits.array_windows() {
-        let Some(expected_version) = prev.version.checked_add(1) else {
-            return Err(KernelError::invalid_log_segment(format!(
-                "Expected contiguous commit files, but the version after {prev:?} overflows"
-            )));
-        };
-        if expected_version != next.version {
-            return Err(KernelError::MissingVersion(expected_version));
-        }
+    if let Some((previous_index, expected)) =
+        commit_versions::first_gap(commits, |commit| commit.version)
+    {
+        return Err(match expected {
+            Some(version) => KernelError::MissingVersion(version),
+            None => KernelError::invalid_log_segment(format!(
+                "Expected contiguous commit files, but the version after {:?} overflows",
+                commits[previous_index]
+            )),
+        });
     }
     Ok(())
 }

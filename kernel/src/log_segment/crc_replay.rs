@@ -490,8 +490,7 @@ impl CrcReplayAccumulator {
         let Some(fs) = self.current_commit_adds.as_mut() else {
             return Ok(());
         };
-        fs.gross_add_files += 1;
-        fs.gross_add_bytes += size_to_u64(size)?;
+        fs.record_add(size_to_u64(size)?);
         if let Some(hist) = fs.net_histogram.as_mut() {
             hist.insert(size)?;
         }
@@ -516,8 +515,7 @@ impl CrcReplayAccumulator {
                 let Some(fs) = self.current_commit_removes.as_mut() else {
                     return Ok(());
                 };
-                fs.gross_remove_files += 1;
-                fs.gross_remove_bytes += size_to_u64(s)?;
+                fs.record_remove(size_to_u64(s)?);
                 if let Some(hist) = fs.net_histogram.as_mut() {
                     hist.remove(s)?;
                 }

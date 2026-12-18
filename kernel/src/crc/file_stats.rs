@@ -180,6 +180,18 @@ pub(crate) fn is_incremental_safe_operation(operation: &str) -> bool {
 }
 
 impl FileStatsDelta {
+    /// Records one gross Add contribution, without updating the histogram.
+    pub(crate) fn record_add(&mut self, size: u64) {
+        self.gross_add_files += 1;
+        self.gross_add_bytes += size;
+    }
+
+    /// Records one gross Remove contribution, without updating the histogram.
+    pub(crate) fn record_remove(&mut self, size: u64) {
+        self.gross_remove_files += 1;
+        self.gross_remove_bytes += size;
+    }
+
     /// Adds another delta's gross totals and net histogram, using matching bin boundaries.
     /// If either delta has no histogram, the combined delta has none.
     pub(crate) fn accumulate(&mut self, source: &Self) {

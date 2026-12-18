@@ -36,6 +36,9 @@ pre-release-hook = [
 # TODO(#3483): remove once the upstream fix lands.
 redundant_field_names = "allow"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(delta_kernel_aeneas)'] }
+
 [dependencies]
 delta_kernel_derive = { path = "../derive-macros", version = "0.30.1" }
 bytes = "1.10"

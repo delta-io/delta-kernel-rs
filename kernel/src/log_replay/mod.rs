@@ -18,7 +18,9 @@ use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
 use derive_more::Constructor;
-use tracing::{trace, warn};
+#[cfg(not(delta_kernel_aeneas))]
+use tracing::trace;
+use tracing::warn;
 use url::Url;
 
 use crate::engine_data::GetData;
@@ -129,13 +131,16 @@ impl Deduplicator for FileActionDeduplicator<'_> {
         // unique Add + Remove pair in the log. For example:
         // https://github.com/delta-io/delta/blob/master/spark/src/test/resources/delta/table-with-dv-large/_delta_log/00000000000000000001.json
 
+        // Verification excludes logging; these arguments must remain side-effect free.
         if self.seen_file_keys.contains(&key) {
+            #[cfg(not(delta_kernel_aeneas))]
             trace!(
                 "Ignoring duplicate ({}, {:?}) in scan, is log {}",
                 key.path, key.dv_unique_id, self.is_log_batch
             );
             true
         } else {
+            #[cfg(not(delta_kernel_aeneas))]
             trace!(
                 "Including ({}, {:?}) in scan, is log {}",
                 key.path, key.dv_unique_id, self.is_log_batch
