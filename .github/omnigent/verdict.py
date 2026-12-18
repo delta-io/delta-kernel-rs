@@ -151,7 +151,7 @@ def is_classification_report(kind, item):
 
 
 def read_comments(github, repo, number, trusted):
-    """Read all public discussion in chronological order, omitting prior verdict and classification notices.
+    """Read public discussion in time order, omitting prior verdict and classifier notices.
 
     Each comment carries a `timestamp`. An inline comment takes its review's submission time,
     so replies and reviews sort by when the reviewer's text became visible.

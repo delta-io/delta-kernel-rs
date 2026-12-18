@@ -37,10 +37,14 @@ _SCHEMA = {
 }
 
 
+class EvidenceError(ValueError):
+    """The input is incomplete or too large to assess."""
+
+
 def summarize_tests(files: list[dict], call) -> tuple[list[dict], list[dict]]:
     """Replace test patches with cited summaries only when the change includes golden files.
 
-    Raise ValueError if a batch cannot cover every fragment or a quote cannot be verified.
+    Raise EvidenceError for unusable inputs and ValueError for invalid model findings.
     """
     if not any(is_golden(path) for file in files for path in _paths(file)):
         return files, []
@@ -56,7 +60,7 @@ def summarize_tests(files: list[dict], call) -> tuple[list[dict], list[dict]]:
         reply = call(_PROMPT, {"fragments": batch}, _SCHEMA)
         findings.extend(_validate(batch, reply))
     if len(json.dumps(findings)) > 1_500_000:
-        raise ValueError("Summarized test evidence exceeds the input limit")
+        raise EvidenceError("Summarized test evidence exceeds the input limit")
     return remaining, findings
 
 
@@ -75,7 +79,7 @@ def is_test(path):
 
 def _paths(file):
     if not isinstance(file.get("path"), str) or not file["path"].strip():
-        raise ValueError("Missing file path")
+        raise EvidenceError("Missing file path")
     yield PurePosixPath(file["path"])
     if file.get("previous_filename"):
         yield PurePosixPath(file["previous_filename"])
@@ -87,7 +91,7 @@ def _batches(files):
         fragment["id"] = str(identity)
         if len(batch) == 10 or len(json.dumps({"fragments": [*batch, fragment]})) > 100_000:
             if not batch or len(json.dumps({"fragments": [fragment]})) > 100_000:
-                raise ValueError("Test fragment exceeds the input limit")
+                raise EvidenceError("Test fragment exceeds the input limit")
             yield batch
             batch = []
         batch.append(fragment)
@@ -97,12 +101,12 @@ def _batches(files):
 
 def _fragments(file):
     if not isinstance(file.get("url"), str) or not file["url"].strip():
-        raise ValueError("Missing test URL")
+        raise EvidenceError("Missing test URL")
     patch = file.get("patch")
     metadata_only = (file.get("metadata_only")
                      and file.get("additions") == file.get("deletions") == 0)
     if not isinstance(patch, str) or (not patch.strip() and not metadata_only):
-        raise ValueError("Missing test patch")
+        raise EvidenceError("Missing test patch")
     metadata = {key: value for key, value in file.items() if key != "patch"}
     metadata["patch_sha256"] = hashlib.sha256(patch.encode()).hexdigest()
     metadata["patch_characters"] = len(patch)
@@ -115,7 +119,7 @@ def _fragments(file):
         line_size = len(json.dumps(numbered)) - 2  # The enclosing quotes belong to the patch.
         if size + line_size > 60_000:
             if len(json.dumps(f"1|{line}")) > 60_000:
-                raise ValueError("Test line exceeds the fragment limit")
+                raise EvidenceError("Test line exceeds the fragment limit")
             yield dict(metadata, patch_start=start, patch_end=end, patch="".join(lines))
             start, lines, size = end, [], 2
             numbered = f"1|{line}"

@@ -149,6 +149,9 @@ flowchart TD
     E -->|verified| F["approve (environment final-review): recheck PR and discussion"]
     F -->|changed| G["Job fails"]
     F -->|unchanged| H["App APPROVE pinned to head commit"]
+    H --> I["Assess reviewer count"]
+    R -->|withheld verdict posted| I
+    I --> J["Publish observation"]
 ```
 
 | Job | Token and secrets | Responsibility |

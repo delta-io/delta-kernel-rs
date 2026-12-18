@@ -169,8 +169,11 @@ def _discussion(github, repo, number):
         for page in github.pages("graphql", "-f", f"query={THREADS}", "-f", f"owner={owner}",
                                  "-f", f"name={name}", "-F", f"number={number}"):
             for thread in page["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]:
+                nodes = thread["comments"]["nodes"]
+                if not nodes:
+                    raise ValueError("Incomplete review threads")
                 # REST reply IDs can exceed GraphQL's signed 32-bit databaseId.
-                root = int(thread["comments"]["nodes"][0]["fullDatabaseId"])
+                root = int(nodes[0]["fullDatabaseId"])
                 for item in threads.pop(root, []):
                     item.update(resolved=thread["isResolved"], outdated=thread["isOutdated"])
         if threads:

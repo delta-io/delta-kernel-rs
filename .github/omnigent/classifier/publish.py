@@ -218,7 +218,7 @@ def _recheck(github, current, record):
             raise Superseded()
         if record["status"] == "ok" and (record["digests"] != digests
                                          or record["sources"] != sources):
-            record = current
+            record = dict(current, reason="mismatch")
 
     # Reading a large diff and paginated discussion can take several requests. Check for a
     # push, edit, draft conversion or close after those requests, immediately before writing.

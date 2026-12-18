@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from dataclasses import asdict, replace
 from io import BytesIO
 from pathlib import Path
@@ -144,6 +145,7 @@ class GitHubFixture:
         self.diff = f"diff --git a/{PATH} b/{PATH}\n--- a/{PATH}\n+++ b/{PATH}\n{PATCH}"
         self.comments = []
         self.inline = []
+        self.thread_comments = [{"fullDatabaseId": "3300000012"}]
         self.labels = {"unrelated"}
         self.reports = []
         self.writes = []
@@ -170,7 +172,7 @@ class GitHubFixture:
             return [self.inline]
         if endpoint == "graphql":
             threads = [{"isResolved": False, "isOutdated": True,
-                        "comments": {"nodes": [{"fullDatabaseId": "3300000012"}]}}]
+                        "comments": {"nodes": self.thread_comments}}]
             pr = {"reviewThreads": {"nodes": threads}}
             return [{"data": {"repository": {"pullRequest": pr}}}]
         if "/reviews?" in endpoint:
@@ -300,14 +302,19 @@ class HandoffTest(unittest.TestCase):
         self.assertIn("could not be verified", self.publish())
 
     def test_cached_change_rechecks_access_on_loss_and_restoration_without_model_calls(self):
+        # GIVEN: A writer's PR qualifies for zero reviewers.
         old = self.assess()
         self.publish()
+
+        # WHEN: The author loses and regains write access without changing the PR.
         for number, role, count in [(13, "read", 1), (14, "maintain", 0)]:
             os.environ.update(GITHUB_RUN_NUMBER=str(number), GITHUB_RUN_ID=str(number + 200))
             self.github.permission["permission"] = role
             self.github.pr["author_association"] = "CONTRIBUTOR" if count else "COLLABORATOR"
             with patch("classifier.record._download", return_value=(old, WORKFLOW)):
                 current = self.assess()
+
+            # THEN: Each verdict applies the current author minimum to the same judgment.
             self.assertEqual((current["reuse"], current["model_calls"]), ("full", 0))
             self.assertEqual(current["reviewer_count"], count)
             body = self.publish()
@@ -369,13 +376,79 @@ class HandoffTest(unittest.TestCase):
         self.assertFalse(failed["completeness"]["patches"])
         self.assertEqual(self.model.call_count, 1)
 
+    def assert_incomplete_evidence(self, record, *, files, patches):
+        self.assertEqual(record["status"], "unavailable")
+        self.assertEqual(record["reason"], "evidence")
+        self.assertIsNone(record["reviewer_count"])
+        self.assertEqual(record["completeness"],
+                         {"files": files, "patches": patches, "discussion": False})
+        self.assertEqual(record["model_calls"], 0)
+        self.model.assert_not_called()
+
+    def test_unmatched_inline_reply_leaves_discussion_incomplete(self):
+        # GIVEN: The REST reply names a root absent from the GraphQL thread list.
+        self.github.inline = [dict(comment(12, "Question"), in_reply_to_id=111)]
+        # WHEN: The classifier collects the complete diff and human feedback.
+        record = self.assess()
+        # THEN: Only discussion is incomplete, which still prevents a recommendation.
+        self.assert_incomplete_evidence(record, files=True, patches=True)
+
+    def test_unstacked_comparison_must_include_every_changed_file(self):
+        self.github.pr["changed_files"] = 2
+        self.assert_incomplete_evidence(self.assess(), files=False, patches=False)
+
+    def test_matching_inventory_is_insufficient_at_the_comparison_limit(self):
+        # GIVEN: Every file has metadata and a matching patch just below GitHub's cap.
+        files = [(PATH, 1, 1)] + [(f"file{i}.rs", 1, 1) for i in range(298)]
+        self.github.set_files(files)
+        record = self.assess()
+        self.assertEqual(record["status"], "ok")
+        self.assertEqual(record["reviewer_count"], 1)
+        self.assertEqual(record["completeness"],
+                         {"files": True, "patches": True, "discussion": True})
+        self.model.assert_called_once()
+
+        # WHEN: One more complete file brings the comparison to the cap.
+        self.github.set_files(files + [("last.rs", 1, 1)])
+        self.model.reset_mock()
+        record = self.assess()
+
+        # THEN: The classifier cannot rule out truncation even when the counts agree.
+        self.assert_incomplete_evidence(record, files=False, patches=False)
+
+    def test_each_file_needs_exactly_one_diff_section(self):
+        # GIVEN: Both files belong to the PR, but only the first always has a section.
+        section = self.github.diff + "\n"
+        self.github.set_files([(PATH, 1, 1), ("second.rs", 1, 1)])
+        complete = self.github.diff
+        extra = section.replace(PATH, "extra.rs")
+        for case, diff in [("missing", section), ("duplicate", complete + section),
+                           ("extra", complete + extra)]:
+            with self.subTest(case=case):
+                # WHEN: The classifier matches diff sections to file metadata.
+                self.github.diff = diff
+                self.model.reset_mock()
+                record = self.assess()
+                # THEN: The inventory alone cannot establish patch coverage.
+                self.assert_incomplete_evidence(record, files=True, patches=False)
+
     def test_verified_mode_change_needs_no_text_patch(self):
+        # GIVEN: A complete mode change accounts for both zero line counts.
         self.github.files[0].update(additions=0, deletions=0)
-        self.github.diff = f"diff --git a/{PATH} b/{PATH}\nold mode 100644\nnew mode 100755"
+        header = f"diff --git a/{PATH} b/{PATH}\nold mode 100644\nnew mode 100755"
+        self.github.diff = header
         self.assertEqual(self.assess()["reviewer_count"], 0)
         self.assertIn("new mode 100755", self.model.call_args.args[1]["files"][0]["headers"])
-        self.github.diff = self.github.diff.rsplit("\n", 1)[0]
-        self.assertIsNone(self.assess()["reviewer_count"])
+
+        # WHEN: The new mode is missing or a binary change accompanies the valid mode change.
+        for diff in [header.rsplit("\n", 1)[0], header + "\nGIT binary patch",
+                     header + f"\nBinary files a/{PATH} and b/{PATH} differ"]:
+            with self.subTest(diff=diff):
+                self.github.diff = diff
+                self.model.reset_mock()
+                record = self.assess()
+                # THEN: Zero line counts can no longer establish patch coverage.
+                self.assert_incomplete_evidence(record, files=True, patches=False)
 
     def test_empty_files_require_the_empty_blob_and_matching_mode_header(self):
         path = "tools/__init__.py"
@@ -393,14 +466,25 @@ class HandoffTest(unittest.TestCase):
                 self.assertIsNone(self.assess(value)["reviewer_count"])
 
     def test_directory_guidance_survives_a_large_root_guide(self):
-        with patch("classifier.evidence.discover_guidance") as discover:
+        # GIVEN: The root guide alone exceeds the entire guidance budget.
+        root = self.path.parent
+        (root / "ffi").mkdir()
+        (root / "AGENTS.md").write_text("g" * 40_000)
+        (root / "ffi/AGENTS.md").write_text("short")
+        with patch("classifier.evidence.ROOT", root), \
+                patch("classifier.evidence.discover_guidance") as discover:
             discover.return_value.guides = {"ffi/AGENTS.md": ["ffi"]}
             discover.return_value.gaps = []
+            # WHEN: Both guides share the model's input budget.
             self.assess()
+
+        # THEN: The model sees the truncation notice and the entire directory guide.
         packet = self.model.call_args.args[1]
         self.assertLessEqual(len(json.dumps(packet["guidance"])), 32_000)
         self.assertEqual([g["path"] for g in packet["guidance"]], ["AGENTS.md", "ffi/AGENTS.md"])
-        self.assertTrue(all(g["text"] for g in packet["guidance"]))
+        self.assertIn("Shortened guidance: AGENTS.md", packet["gaps"])
+        self.assertTrue(packet["guidance"][0]["text"])
+        self.assertEqual(packet["guidance"][1]["text"], "short")
 
     def test_stack_scope_excludes_inherited_files(self):
         # GIVEN: The PR has a parent and includes its changes in GitHub's cumulative count.
@@ -451,6 +535,31 @@ class HandoffTest(unittest.TestCase):
         self.assertIn("301 changed lines, above the [limit of 300]", body)
         self.assertIn("| **Change size** | **301 changed lines** | **1** |", body)
         self.assertIn("| **Author write access** | **No** | **1** |", body)
+
+    def test_input_limits_after_a_golden_batch_are_distinct_from_invalid_replies(self):
+        # GIVEN: The first ten fragments fill one batch and receive a valid summary.
+        batch = [(f"tests/{i}.snap", 1, 1) for i in range(10)]
+        findings = [dict(id=str(i), change="mechanical", summary="Updates expected output.",
+                         test_cases=[], limitations=[], before_lines=None, after_lines=None)
+                    for i in range(len(batch))]
+        for tail, padding, reason, calls in (
+            ([("next.snap", 1, 1), ("long.snap", 1, 1)], 60_001, "evidence", 1),
+            ([(PATH, 1, 1)], assess.MAX_PACKET_BYTES, "evidence", 1),
+            ([("next.snap", 1, 1)], 0, "invalid", 2),
+        ):
+            with self.subTest(tail=tail):
+                self.github.set_files(batch + tail)
+                self.github.diff = self.github.diff.rstrip("\n") + "x" * padding + "\n"
+                self.model.side_effect = [self.response({"findings": findings}), self.response({})]
+
+                # WHEN: The next batch or final packet is oversized, or the next reply is empty.
+                record = self.assess()
+
+                # THEN: Only a valid input reaches the second call and can fail reply validation.
+                self.assertEqual(record["status"], "unavailable")
+                self.assertEqual(record["reason"], reason)
+                self.assertEqual(record["model_calls"], calls)
+                self.assertIsNone(record["reviewer_count"])
 
     def test_size_includes_all_files_before_golden_summaries(self):
         # GIVEN: The implementation is tiny. The full comparison crosses 600 lines.
@@ -698,15 +807,39 @@ class HandoffTest(unittest.TestCase):
                     self.assertEqual(self.assess()["reuse"], "none")
             download.assert_called_once()
 
+    def test_corrupt_history_falls_back_to_one_fresh_assessment(self):
+        # GIVEN: The report points to a previous successful assessment.
+        self.assess()
+        self.publish()
+        os.environ.update(GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
+        for error in (zlib.error("Bad compressed data"), EOFError("Truncated archive")):
+            with self.subTest(error=error):
+                # WHEN: Reading the optional archive fails during decompression.
+                self.model.reset_mock()
+                with patch("classifier.record._download", side_effect=error) as download:
+                    fresh = self.assess()
+
+                # THEN: The new run produces its own count from the complete current evidence.
+                download.assert_called_once()
+                self.model.assert_called_once()
+                self.assertEqual((fresh["status"], fresh["reuse"], fresh["model_calls"]),
+                                 ("ok", "none", 1))
+                self.assertEqual(fresh["reviewer_count"], 0)
+
     def test_older_run_or_attempt_never_overwrites_a_newer_report(self):
+        # GIVEN: A rerun has already published its assessment.
         os.environ.update(GITHUB_RUN_ATTEMPT="2", ASSESSMENT_ATTEMPT="2")
         self.assess()
         self.publish()
         self.github.writes.clear()
+
+        # WHEN: The original attempt and attempt 99 of an older run finish late.
         for number, attempt in [(12, 1), (11, 99)]:
             os.environ.update(GITHUB_RUN_NUMBER=str(number), ASSESSMENT_ATTEMPT=str(attempt))
             publisher.main()
             assess.main()
+
+        # THEN: Run number takes precedence over attempt, even before the model call.
         self.assertEqual(self.github.writes, [])
         self.assertEqual(self.model.call_count, 1)
         self.assertIn("Skipped", self.summary.read_text())
@@ -760,7 +893,10 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(len(self.github.permission_requests), 1)
 
     def test_changed_pr_evidence_discards_result_before_writing(self):
+        # GIVEN: The assessment is ready but has not yet been published.
         self.assess()
+
+        # WHEN: The PR changes state, revision, description or discussion.
         for update in ({"draft": True}, {"state": "closed"}, {"head": {"sha": BASE}},
                        {"base": {"sha": HEAD}}, {"body": "New evidence"}):
             with self.subTest(update=update), patch.dict(self.github.pr, update):
@@ -768,6 +904,8 @@ class HandoffTest(unittest.TestCase):
                 self.assertFalse(self.github.writes)
         self.github.comments.append(comment(55, "Please reconsider."))
         publisher.main()
+
+        # THEN: No stale result reaches the comment or labels.
         self.assertFalse(self.github.writes)
 
     def test_pushes_between_verdicts_and_late_publication_keep_the_last_assessed_head(self):
@@ -853,10 +991,92 @@ class HandoffTest(unittest.TestCase):
         self.assertFalse(self.github.writes)
         self.assertEqual(self.github.reports[0]["body"], first)
 
-    def test_incomplete_live_diff_is_an_evidence_failure(self):
+    def test_empty_thread_during_publication_clears_a_previous_zero(self):
+        # GIVEN: A human has replied inline since the previous verdict.
         self.assess()
-        self.github.diff = self.github.diff.rsplit("\n", 1)[0]
-        self.assertIn("full change or human discussion", self.publish())
+        self.publish()
+        self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 0"})
+        self.github.inline = [dict(comment(12, "Question"), in_reply_to_id=3300000012)]
+        os.environ.update(GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
+        self.assertEqual(self.assess()["status"], "ok")
+
+        # WHEN: The publisher cannot identify the root comment in the live thread.
+        self.github.thread_comments.clear()
+        body = self.publish()
+
+        # THEN: The report explains the missing evidence and the old zero disappears.
+        self.assertIn("Reviewer count unavailable", body)
+        self.assertIn("full change or human discussion", body)
+        self.assertEqual(self.github.labels, {"unrelated"})
+
+    def test_live_read_failure_clears_count_after_success_or_model_timeout(self):
+        # GIVEN: A published count and a later assessment with evidence to recheck.
+        self.assess(answer(complexity=4))
+        self.publish()
+        self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 2"})
+        os.environ.update(GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
+        read = self.github.read
+
+        def fail_compare(endpoint):
+            if "/compare/" in endpoint:
+                raise PublicationError("Comparison unavailable")
+            return read(endpoint)
+
+        truncated = self.github.diff.rsplit("\n", 1)[0]
+        for status in ("ok", "unavailable"):
+            if status == "unavailable":
+                self.model.side_effect = subprocess.TimeoutExpired(["model"], 300)
+            record = self.assess()
+            self.assertEqual(record["status"], status)
+            self.assertIn("digests", record)
+
+            # WHEN: Only the comparison fails. Both PR revision checks can still succeed.
+            for failure, fault in [
+                ("compare", patch.object(self.github, "read", side_effect=fail_compare)),
+                ("missing section", patch.object(self.github, "diff", "")),
+                ("truncated", patch.object(self.github, "diff", truncated)),
+                ("timeout", patch("classifier.evidence._raw_diff",
+                                  side_effect=subprocess.TimeoutExpired(["gh"], 60))),
+                ("exit", patch("classifier.evidence._raw_diff",
+                               side_effect=subprocess.CalledProcessError(1, ["gh"]))),
+            ]:
+                with self.subTest(status=status, failure=failure), fault, \
+                        patch.dict(self.github.reports[0]), \
+                        patch.object(self.github, "labels", self.github.labels.copy()):
+                    body = self.publish()
+
+                    # THEN: The live read failure takes precedence over the model outcome.
+                    self.assertIn("Reviewer count unavailable", body)
+                    self.assertIn("full change or human discussion", body)
+                    self.assertEqual(self.github.labels, {"unrelated"})
+
+    def test_valid_artifact_disagreeing_with_live_evidence_clears_the_count(self):
+        # GIVEN: The assessment matches a known version of the repository guidance.
+        root = self.path.parent
+        guide = root / "AGENTS.md"
+        self.enterContext(patch("classifier.evidence.ROOT", root))
+        discovery = self.enterContext(patch("classifier.evidence.discover_guidance"))
+        discovery.return_value.guides, discovery.return_value.gaps = {}, []
+        guide.write_text("Original guidance")
+        original = self.assess()
+        sources = original["sources"]
+        counts = sources["line_counts"]
+        for change, saved, guidance in [
+            ("author", dict(sources, author={"id": 99, "login": "other"}), "Original guidance"),
+            ("size", dict(sources, line_counts=dict(counts, other=3)), "Original guidance"),
+            ("guidance", sources, "Revised guidance"),
+        ]:
+            with self.subTest(change=change):
+                # WHEN: Either the saved sources or the live guide changes independently.
+                self.github.labels.add("human-reviewers: 2")
+                self.path.write_text(json.dumps(dict(original, sources=saved)))
+                guide.write_text(guidance)
+                body = self.publish()
+
+                # THEN: Neither input can be blamed for the disagreement.
+                self.assertIn("Reviewer count unavailable", body)
+                self.assertIn("The assessment did not match the current PR evidence.", body)
+                self.assertEqual(self.github.labels, {"unrelated"})
 
     def test_missing_or_invalid_artifact_clears_only_classifier_labels(self):
         # GIVEN: A valid assessment supplies the expected revision, policy and sources.
@@ -868,8 +1088,6 @@ class HandoffTest(unittest.TestCase):
                        {"minimums": dict(original["minimums"], size=1)},
                        {"size_raised_count": True},
                        {"sources": dict(original["sources"], line_counts=dict(counts, docs=True))},
-                       {"sources": dict(original["sources"], line_counts=dict(counts, other=3))},
-                       {"sources": dict(original["sources"], author={"id": 99, "login": "other"})},
                        {"revision": dict(original["revision"], scoped_base=None)},
                        {"digests": dict(original["digests"], discussion="invalid")},
                        {"minimums": dict(original["minimums"], risk=True)},
@@ -887,7 +1105,7 @@ class HandoffTest(unittest.TestCase):
                 # THEN: No count survives and the PR's unrelated labels stay intact.
                 self.assertEqual(self.github.labels, {"unrelated"})
                 self.assertIn("Reviewer count unavailable", body)
-        self.assertNotIn("full change", self.summary.read_text())
+                self.assertIn("The assessment artifact was missing or invalid.", body)
 
     def test_pr_description_changed_during_collection_skips_publication(self):
         self.assess()
@@ -903,7 +1121,52 @@ class HandoffTest(unittest.TestCase):
             publisher.main()
         self.assertIn("Publication failed", self.summary.read_text())
 
+    def test_report_precedes_label_writes_and_blocks_an_older_retry_after_failed_cleanup(self):
+        # GIVEN: The first publisher records its run before adding the count label.
+        first = self.assess(answer(complexity=4))
+        self.publish()
+        self.assertEqual(self.github.writes, [
+            ("POST", f"repos/{REPO}/issues/7/comments"),
+            ("POST", f"repos/{REPO}/issues/7/labels"),
+        ])
+        write = self.github.write
+
+        def fail_delete(method, endpoint, payload):
+            if method == "DELETE":
+                raise PublicationError("Delete failed")
+            return write(method, endpoint, payload)
+
+        # WHEN: The next publisher adds the new count but both deletes fail.
+        later = {"GITHUB_RUN_NUMBER": "13", "GITHUB_RUN_ID": "456"}
+        with patch.dict(os.environ, later):
+            second = self.assess()
+            with patch.object(self.github, "write", side_effect=fail_delete) as spy, \
+                    self.assertRaises(SystemExit):
+                publisher.main()
+
+            # THEN: The newer marker survives the partial update.
+            self.assertEqual([call.args[0] for call in spy.call_args_list],
+                             ["PATCH", "POST", "DELETE", "DELETE"])
+            _, previous = publisher.report(self.github, second["revision"])
+            self.assertEqual(previous["run"], second["revision"]["run"])
+            self.assertEqual(self.github.labels,
+                             {"unrelated", "human-reviewers: 0", "human-reviewers: 2"})
+
+        # WHEN: The older publisher retries with its original artifact.
+        self.github.writes.clear()
+        self.path.write_text(json.dumps(first))
+        publisher.main()
+
+        # THEN: Only the newer publisher can repair the labels.
+        self.assertEqual(self.github.writes, [])
+        self.assertIn("Skipped", self.summary.read_text())
+        os.environ.update(later)
+        self.path.write_text(json.dumps(second))
+        self.assertIn("0 human reviewers required", self.publish())
+        self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 0"})
+
     def test_recover_after_only_the_new_label_was_added(self):
+        # GIVEN: The previous verdict left a count of two.
         self.github.labels.add("human-reviewers: 2")
         write = self.github.write
         failed = False
@@ -915,21 +1178,33 @@ class HandoffTest(unittest.TestCase):
                 raise PublicationError("Connection lost before removing the old label")
             return write(method, endpoint, payload)
 
+        # WHEN: The first delete fails after the publisher adds the zero label.
         self.assess()
         with patch.object(self.github, "write", side_effect=interrupt_delete):
             self.publish()
+
+        # THEN: The retry removes the old count without posting the new one twice.
         self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 0"})
         self.assertEqual(self.github.writes.count(("POST", f"repos/{REPO}/issues/7/labels")), 1)
 
     def test_unchanged_and_manually_edited_labels(self):
+        # GIVEN: The current report and count label agree.
         self.assess()
         self.publish()
         self.github.writes.clear()
+
+        # WHEN: The publisher retries the same assessment.
         body = self.publish()
+
+        # THEN: It updates the report alone until someone changes the labels manually.
         self.assertNotIn("changed from", body)
         self.assertEqual(self.github.writes, [("PATCH", f"repos/{REPO}/issues/comments/100")])
+
+        # WHEN: A maintainer replaces the correct label with two conflicting counts.
         self.github.labels = {"unrelated", "human-reviewers: 1", "human-reviewers: 2"}
         self.publish()
+
+        # THEN: The publisher restores exactly the assessed count.
         self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 0"})
 
     def test_timeout_and_publication_failure_are_reported_without_raw_evidence(self):
@@ -948,10 +1223,14 @@ class WorkflowTest(unittest.TestCase):
         path = Path(__file__).resolve().parents[2] / "workflows/ai-verdict.yml"
         self.jobs = yaml.safe_load(path.read_text())["jobs"]
 
+    def classifier_step(self, job, module):
+        step, = (step for step in self.jobs[job]["steps"]
+                 if f"python3 -m classifier.{module}" in step.get("run", "").splitlines())
+        return step
+
     def test_entry_points_import_with_only_the_standard_library(self):
         for job, module in (("classify", "assess"), ("publish_classification", "publish")):
-            step, = (step for step in self.jobs[job]["steps"]
-                     if f"python3 -m classifier.{module}" in step.get("run", ""))
+            step = self.classifier_step(job, module)
             root = Path(__file__).resolve().parents[3]
             subprocess.run([sys.executable, "-ES", "-c", f"import classifier.{module}"],
                            cwd=root / step["working-directory"], check=True)
@@ -973,7 +1252,7 @@ class WorkflowTest(unittest.TestCase):
             "queue": "max",
         })
 
-    def test_isolated_permissions_and_attempt_specific_artifact(self):
+    def test_isolated_permissions(self):
         classify, publish = self.jobs["classify"], self.jobs["publish_classification"]
         for job, access in ((classify, "read"), (publish, "write")):
             self.assertTrue(job["continue-on-error"])
@@ -986,14 +1265,37 @@ class WorkflowTest(unittest.TestCase):
                 if "actions/checkout" in step.get("uses", ""):
                     self.assertEqual(step["with"]["ref"], "${{ github.sha }}")
                     self.assertFalse(step["with"]["persist-credentials"])
-            for field in ("needs.authorize.outputs.pr_number", "needs.verify.outputs.head_sha",
-                          "needs.verify.outputs.base_sha"):
-                self.assertIn(field, json.dumps(job))
         self.assertIn("secrets.LLM_API_KEY", json.dumps(classify))
         self.assertIn("egress-policy", json.dumps(classify))
         self.assertNotIn("secrets.", json.dumps(publish))
+
+    def test_classifier_steps_share_the_verified_revision_and_attempt_specific_artifact(self):
+        # GIVEN: Assessment and publication run in separate jobs.
+        classify, publish = self.jobs["classify"], self.jobs["publish_classification"]
         upload = next(s for s in classify["steps"] if "upload-artifact" in s.get("uses", ""))
         download = next(s for s in publish["steps"] if s.get("id") == "download")
+
+        # WHEN: Actions passes inputs to the two Python processes.
+        assess_env = self.classifier_step("classify", "assess")["env"]
+        publish_env = self.classifier_step("publish_classification", "publish")["env"]
+
+        # THEN: Both processes receive the same verified revision and model.
+        for env in (assess_env, publish_env):
+            self.assertEqual(env["PR_NUMBER"], "${{ needs.authorize.outputs.pr_number }}")
+            self.assertEqual(env["HEAD_SHA"], "${{ needs.verify.outputs.head_sha }}")
+            self.assertEqual(env["BASE_SHA"], "${{ needs.verify.outputs.base_sha }}")
+            self.assertEqual(env["MODEL"], "${{ vars.MODEL }}")
+        self.assertEqual(assess_env["VERDICT"],
+                         "${{ needs.approve.result == 'success' && 'approved' || 'withheld' }}")
+        self.assertEqual(assess_env["DEFAULT_BRANCH"],
+                         "${{ github.event.repository.default_branch }}")
+
+        # THEN: Publication reads the assessment from the attempt that produced it.
+        self.assertEqual(assess_env["ASSESSMENT_PATH"], upload["with"]["path"])
+        self.assertTrue(upload["with"]["path"].endswith("/assessment.json"))
+        self.assertEqual(publish_env["DOWNLOAD"], "${{ steps.download.outcome }}")
+        self.assertEqual(publish_env["ASSESSMENT_PATH"],
+                         download["with"]["path"] + "/assessment.json")
         self.assertEqual(upload["with"]["name"], download["with"]["name"])
         self.assertEqual(classify["outputs"]["attempt"], "${{ github.run_attempt }}")
         self.assertEqual(classify["env"]["ASSESSMENT_ATTEMPT"], "${{ github.run_attempt }}")

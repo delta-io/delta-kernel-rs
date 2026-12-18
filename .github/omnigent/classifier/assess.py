@@ -23,7 +23,7 @@ from verdict import run_model
 from .evidence import (
     Superseded, add_context, author_write_access, collect, current_pr, lines_changed,
 )
-from .golden import summarize_tests
+from .golden import EvidenceError, summarize_tests
 from .policy import (
     RETRY, RUBRIC, SCHEMA, Policy, UnclearReadiness, recommendation, validate,
 )
@@ -63,7 +63,7 @@ def _assess(github, record, packet):
 
     def call(prompt, data, schema):
         if len(json.dumps(data).encode()) > MAX_PACKET_BYTES:
-            raise ValueError("Oversized evidence")
+            raise EvidenceError("Oversized evidence")
         record["reason"] = "model"
         record["model_calls"] += 1
         result = run_model(prompt, data, schema)
@@ -96,7 +96,10 @@ def main():
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             output.write("skip=true\n")
         return
-    except Exception:
+    except Exception as error:
+        # Building the next batch can fail after a valid model reply.
+        if isinstance(error, EvidenceError):
+            record["reason"] = "evidence"
         # Model responses, patches and API errors can include arbitrary PR text.
         failure = dict(new_record(), reason=record.get("reason", "invalid"),
                        model_calls=record["model_calls"], reuse=record["reuse"])

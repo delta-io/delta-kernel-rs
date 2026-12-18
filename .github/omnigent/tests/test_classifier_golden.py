@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 try:
-    from classifier.golden import summarize_tests
+    from classifier.golden import EvidenceError, summarize_tests
 finally:
     sys.path.pop(0)
 
@@ -84,23 +84,35 @@ class GoldenTest(unittest.TestCase):
         self.assertEqual(recovered, patch)
 
     def test_incomplete_or_misleading_summaries_fail_closed(self):
-        for rows in (
-            [], [finding(), finding()], [finding("2"), finding("1")],
-            [finding(), finding("1", path="unexpected.rs")],
-            [finding(), finding("1", limitations="none")],
-            [finding(), finding("1", summary=" ")],
-            [finding(), finding("1", before_lines=[2, 3])],
-            [finding(), finding("1", after_lines=[1, 1])],
-            [finding(), finding("1", after_lines=[3, 4])],
-            [finding(), finding("1", before_lines=[True, 2])],
+        # GIVEN: Two complete findings cover both fragments of the same batch.
+        files = [changed(GOLDEN), changed("kernel/tests/case.rs")]
+        call = Mock(return_value={"findings": [finding(), finding("1")]})
+        _, findings = summarize_tests(files, call)
+        self.assertEqual([row["id"] for row in findings], ["0", "1"])
+
+        # WHEN: The model omits a finding or returns an invalid field or quote.
+        invalid = "Invalid or duplicate test finding"
+        for rows, expected in (
+            ([], "Expected one finding per test fragment"),
+            ([finding(), finding()], invalid),
+            ([finding("2"), finding("1")], invalid),
+            ([finding(), finding("1", path="unexpected.rs")], invalid),
+            ([finding(), finding("1", limitations="none")], "Invalid test limitations"),
+            ([finding(), finding("1", summary=" ")], invalid),
+            ([finding(), finding("1", before_lines=[2, 3])], "Invalid test quote side"),
+            ([finding(), finding("1", after_lines=[1, 1])], "Invalid test quote side"),
+            ([finding(), finding("1", after_lines=[3, 4])], "Invalid test quote range"),
+            ([finding(), finding("1", before_lines=[True, 2])], "Invalid test quote range"),
         ):
-            with self.subTest(rows=rows), self.assertRaises(ValueError):
-                summarize_tests([changed(GOLDEN), changed("kernel/tests/case.rs")],
-                                Mock(return_value={"findings": rows}))
+            # THEN: Each case fails at the corresponding validation rule.
+            with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, expected):
+                summarize_tests(files, Mock(return_value={"findings": rows}))
 
     def test_missing_patch_cannot_be_replaced_by_a_summary(self):
-        with self.assertRaises(ValueError):
-            summarize_tests([changed(GOLDEN, "")], Mock(return_value={"findings": [finding()]}))
+        call = Mock(return_value={"findings": [finding()]})
+        with self.assertRaisesRegex(EvidenceError, "Missing test patch"):
+            summarize_tests([changed(GOLDEN, "")], call)
+        call.assert_not_called()
 
     def test_empty_golden_and_long_unicode_quotes_preserve_coverage(self):
         empty = dict(changed(GOLDEN, ""), status="added", additions=0, deletions=0,

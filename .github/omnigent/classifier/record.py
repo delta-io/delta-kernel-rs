@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import subprocess
 from zipfile import BadZipFile, ZipFile
+import zlib
 
 from finding_publication import PublicationError
 from verdict import fingerprint, is_classification_report
@@ -29,6 +30,7 @@ FAILURES = {
     "model": "The assessment model failed or timed out.",
     "invalid": "The assessment failed validation.",
     "artifact": "The assessment artifact was missing or invalid.",
+    "mismatch": "The assessment did not match the current PR evidence.",
 }
 
 
@@ -165,8 +167,8 @@ def cached_assessment(github, current, previous):
                 or old["digests"] != current["digests"] or old["sources"] != current["sources"]):
             return None
         return old
-    except (PublicationError, subprocess.SubprocessError, BadZipFile, OSError, ValueError,
-            KeyError, TypeError, AttributeError, RuntimeError):
+    except (PublicationError, subprocess.SubprocessError, BadZipFile, EOFError, zlib.error,
+            OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
         return None
 
 
