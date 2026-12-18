@@ -346,6 +346,11 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
     }
 
     #[internal_api]
+    pub(crate) fn is_staged_commit(&self) -> bool {
+        self.file_type == LogPathFileType::StagedCommit
+    }
+
+    #[internal_api]
     pub(crate) fn is_checkpoint(&self) -> bool {
         CheckpointInstance::of(self).is_some()
     }

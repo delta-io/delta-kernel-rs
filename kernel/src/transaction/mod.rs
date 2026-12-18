@@ -1478,7 +1478,10 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         }
         tracing::Span::current().record("failure_reason", CommitFailureReason::Conflict.as_ref());
         let winners = self.list_conflict_winners(engine, committer, attempted_version)?;
-        Ok(CommitResult::Conflicted(ConflictView::new(winners)))
+        Ok(CommitResult::Conflicted(ConflictView::new(
+            winners,
+            self.read_snapshot_opt,
+        )))
     }
 
     /// Lists the winning commits of a conflict at `version`. Any error from the listing, and
