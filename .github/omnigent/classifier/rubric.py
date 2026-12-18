@@ -5,6 +5,7 @@ import re
 
 from .schema import check_types
 
+# Bump this when scoring instructions or validation rules change to invalidate cached judgments.
 RUBRIC_VERSION = 4
 
 RUBRIC = """Assess the whole supplied change and the engineering work that remains.
