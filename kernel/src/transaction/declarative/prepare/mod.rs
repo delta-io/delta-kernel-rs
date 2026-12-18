@@ -9,13 +9,16 @@ use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use crate::actions::{
     ADD_NAME, ADD_SCHEMA, COMMIT_INFO_NAME, DOMAIN_METADATA_NAME, DomainMetadata, METADATA_NAME,
-    NUM_RECORDS, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME, get_commit_schema,
+    NUM_RECORDS, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME, TIGHT_BOUNDS, get_commit_schema,
 };
-use crate::expressions::{Expression, Scalar, UnaryExpressionOp, col, column_name, lit, null_lit};
+use crate::expressions::{
+    Expression, ExpressionStructPatchBuilder, Scalar, UnaryExpressionOp, col, column_name, lit,
+    null_lit,
+};
 use crate::plans::ir::nodes::Agg;
 use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt, RelationRef};
 use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
-use crate::scan::log_replay::STATS_PARSED_NAME;
+use crate::scan::log_replay::{STATS_NAME, STATS_PARSED_NAME};
 use crate::schema::{DataType, schema_ref};
 use crate::transaction::actions::build_remove_action_projection;
 use crate::transaction::{Declarative, NonfileCommitActions, Transaction};
@@ -34,10 +37,8 @@ impl<S> Transaction<S, Declarative> {
         engine: &dyn Engine,
         executor: &dyn PlanExecutor,
         nonfile: &NonfileCommitActions,
+        dv_updates: Option<&RelationRef>,
     ) -> KernelResult<CommitBatches> {
-        if !self.staged_data_changes.dv_updates.is_empty() {
-            return Err(KernelError::unsupported("Declarative DV update actions"));
-        }
         if self.is_adaptive_metadata_enabled() {
             return Err(KernelError::unsupported(
                 "Declarative adaptive metadata actions",
@@ -92,6 +93,10 @@ impl<S> Transaction<S, Declarative> {
                 remove,
             )?;
             action_plans.push(remove_plan);
+        }
+
+        if let Some(dv_updates) = dv_updates {
+            action_plans.push(prepare_adds_removes_from_dv_updates(dv_updates)?);
         }
 
         // UnionAll can reorder rows, so keep CommitInfo in its own relation to be written first.
@@ -233,6 +238,30 @@ fn prepare_add_files(
         },
     ));
     project_to_actions(adds, ADD_NAME, add)
+}
+
+fn prepare_adds_removes_from_dv_updates(dv_updates: &RelationRef) -> KernelResult<PlanBuilder> {
+    let widened = PlanBuilder::relation_source(dv_updates.clone()).project_patch(|patch| {
+        patch.replace_expr_at([ADD_NAME, STATS_NAME], TIGHT_BOUNDS, lit(false))
+    })?;
+    let serialize_stats = |action: &str| {
+        Expression::struct_patch(ExpressionStructPatchBuilder::new_nested([action]).replace(
+            STATS_NAME,
+            Expression::unary(
+                UnaryExpressionOp::TO_JSON,
+                Expression::column([action, STATS_NAME]),
+            ),
+        ))
+    };
+    let add = serialize_stats(ADD_NAME)?;
+    let remove = serialize_stats(REMOVE_NAME)?;
+    let schema = get_commit_schema();
+    let columns = schema.fields().map(|field| match field.name().as_str() {
+        ADD_NAME => add.clone(),
+        REMOVE_NAME => remove.clone(),
+        _ => null_lit(field.data_type().clone()),
+    });
+    widened.project(Expression::struct_from(columns), schema.clone())
 }
 
 /// Returns the total physical rows across all staged adds, or None when there are no adds.

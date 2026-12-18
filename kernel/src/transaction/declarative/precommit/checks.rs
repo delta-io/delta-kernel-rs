@@ -1,6 +1,6 @@
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-use super::{CheckResults, StagedDataCheck, invalid_summary};
+use super::{CheckResults, DynStagedDataCheck, StagedDataCheck, invalid_summary};
 use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use crate::expressions::{ColumnName, Expression, Predicate, col, column_name, lit, null_lit};
@@ -170,7 +170,7 @@ impl StagedDataCheck for DeletionVectorFieldsCheck {
     }
 
     // With dv = deletionVector, the failure predicate is:
-    // dv IS NOT NULL AND (
+    // (dv IS NOT NULL OR this is a DV replacement Add) AND (
     //   dv.storageType IS NULL OR dv.pathOrInlineDv IS NULL OR
     //   dv.sizeInBytes IS NULL OR dv.cardinality IS NULL OR
     //   dv.storageType NOT IN ('u', 'i', 'p') OR
@@ -236,7 +236,7 @@ impl StagedDataCheck for DeletionVectorFieldsCheck {
             null_lit(DataType::STRING),
         );
         let failed = Predicate::and(
-            col!("deletionVector").is_not_null(),
+            Predicate::or(col!("deletionVector").is_not_null(), is_dv_update_add()),
             message.clone().is_not_null(),
         );
         Expression::struct_with_nullability_from([col!("path"), message], Expression::from(failed))
@@ -386,9 +386,12 @@ impl StagedDataCheck for AppendOnlyCheck {
     }
 }
 
-/// Requires every staged add to have a non-null, non-negative `stats.numRecords` value.
+/// Requires a non-negative record count on replacement Adds or on all Adds when required.
 /// The materialized error contains the add `path` and the invalid `num_records` value.
-pub(in crate::transaction::declarative) struct NumRecordsCheck;
+pub(in crate::transaction::declarative) struct NumRecordsCheck {
+    pub(in crate::transaction::declarative) include_adds: bool,
+    pub(in crate::transaction::declarative) include_dvs: bool,
+}
 
 /// The file and record count retained when record-count validation fails.
 #[derive(ToSchema, TryFromStructData)]
@@ -407,13 +410,21 @@ impl StagedDataCheck for NumRecordsCheck {
     }
 
     fn project_error(&self) -> Expression {
-        let is_failed = Predicate::and(
-            Predicate::is_not_null(col!("add")),
+        let required = Expression::case_when(
+            [(
+                Predicate::from_expr(col!("isDvUpdate")),
+                lit(self.include_dvs),
+            )],
+            lit(self.include_adds),
+        );
+        let is_failed = Predicate::and_from([
+            col!("add").is_not_null(),
+            Predicate::from_expr(required),
             Predicate::or(
                 Predicate::is_null(col!("add.stats.numRecords")),
                 Predicate::lt(col!("add.stats.numRecords"), lit(0i64)),
             ),
-        );
+        ]);
         Expression::struct_with_nullability_from(
             [col!("add.path"), col!("add.stats.numRecords")],
             Expression::from(is_failed),
@@ -683,6 +694,83 @@ impl StagedDataCheck for PartitionValuesCheck {
              partition columns [{expected}]"
         )))
     }
+}
+
+/// Requires replacement Adds to carry the existing file's row-tracking metadata.
+pub(in crate::transaction::declarative) struct DvRowTrackingCheck;
+
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct DvRowTrackingError {
+    path: Option<String>,
+}
+
+impl StagedDataCheck for DvRowTrackingCheck {
+    type ErrorInfo = DvRowTrackingError;
+    const NAME: &'static str = "dvRowTracking";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.dv_row_tracking.as_ref()
+    }
+
+    // isDvUpdate AND add IS NOT NULL AND (
+    //   add.baseRowId IS NULL OR add.baseRowId < 0 OR
+    //   add.defaultRowCommitVersion IS NULL OR add.defaultRowCommitVersion < 0
+    // )
+    fn project_error(&self) -> Expression {
+        let invalid = Predicate::or_from(
+            [col!("add.baseRowId"), col!("add.defaultRowCommitVersion")]
+                .into_iter()
+                .flat_map(|value| [value.clone().is_null(), value.lt(lit(0i64))]),
+        );
+        Expression::struct_with_nullability_from(
+            [col!("path")],
+            Expression::from(Predicate::and(is_dv_update_add(), invalid)),
+        )
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        Ok(KernelError::invalid_transaction_state(format!(
+            "DV update {} requires preserving pre-existing baseRowId and defaultRowCommitVersion",
+            file_context(sample.path.as_deref())
+        )))
+    }
+}
+
+/// Counts one Add per matched DV update for post-commit reporting.
+pub(in crate::transaction::declarative) struct ComputeNumDvUpdates;
+
+impl DynStagedDataCheck for ComputeNumDvUpdates {
+    fn name(&self) -> &'static str {
+        "numDvUpdates"
+    }
+
+    fn aggregate(&self, input_schema: SchemaRef) -> Option<AggregateBuilder> {
+        Some(
+            Aggregate::group_by(input_schema, [column_name!("isDvUpdate")])
+                .aggregate_as(Agg::count(column_name!("add")), "numDvUpdates"),
+        )
+    }
+
+    fn project_error(&self) -> Expression {
+        Expression::case_when(
+            [(
+                Predicate::from_expr(col!("isDvUpdate")),
+                col!("numDvUpdates"),
+            )],
+            null_lit(DataType::LONG),
+        )
+    }
+
+    fn error(&self, _: &CheckResults) -> KernelResult<Option<KernelError>> {
+        Ok(None)
+    }
+}
+
+fn is_dv_update_add() -> Predicate {
+    Predicate::and(
+        col!("add").is_not_null(),
+        Predicate::from_expr(col!("isDvUpdate")),
+    )
 }
 
 fn file_context(path: Option<&str>) -> String {
