@@ -5,19 +5,21 @@ use delta_kernel::committer::{
 };
 use delta_kernel::engine::sync::plan::SyncPlanExecutor;
 use delta_kernel::expressions::{Expression, PredicateRef, Scalar, lit};
+use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::plans::{Operation, PlanBuilder, PlanResult};
 use delta_kernel::scan::state::ScanFile as ScanStateFile;
 use delta_kernel::schema::{DataType, StructField, StructType, schema_ref};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::winner_file_columns::column::KIND;
-use delta_kernel::transaction::{CommitResult, ConflictView, UpdateTableOperation};
+use delta_kernel::transaction::{CommitResult, ConflictView, Transaction, UpdateTableOperation};
 use delta_kernel::{
     Engine, FilteredEngineData, KernelResult, KernelResultIterator, Snapshot, SnapshotRef, Version,
 };
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use test_utils::{add_commit, read_actions_from_commit};
 use url::Url;
 
 use super::winner_rules::ROW_TRACKING_DOMAIN;
@@ -561,6 +563,36 @@ fn scan_paths(snapshot: &SnapshotRef, predicate: Option<PredicateRef>) -> Vec<St
             .unwrap();
     }
     paths
+}
+
+/// Sets `delta.isolationLevel` to `level` in a metadata commit after the latest version of the
+/// table at `url`. Kernel refuses to set the property, so the commit is written by hand.
+fn set_isolation_level(url: &Url, level: &str) {
+    let mut metadata = read_actions_from_commit(url, 0, "metaData")
+        .unwrap()
+        .remove(0);
+    metadata["configuration"]["delta.isolationLevel"] = level.into();
+    let latest = Snapshot::builder_for(url.as_str())
+        .build(&test_engine())
+        .unwrap()
+        .version();
+    // The table has in-commit timestamps, so the commit carries one.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let commit_info = json!({"commitInfo": {
+        "inCommitTimestamp": now_ms,
+        "timestamp": now_ms,
+        "operation": "SET TBLPROPERTIES",
+    }});
+    let body = [
+        commit_info.to_string(),
+        json!({ "metaData": metadata }).to_string(),
+    ]
+    .join("\n");
+    let store = LocalFileSystem::new();
+    futures::executor::block_on(add_commit(url.as_str(), &store, latest + 1, body)).unwrap();
 }
 
 // === Winners that the committer cannot list ===
