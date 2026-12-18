@@ -443,8 +443,10 @@ pub trait KernelPredicateEvaluator {
     ///
     /// To prevent wrong data skipping, the predicate evaluator always returns NULL for a NULL check
     /// over anything except for literals and columns with known values. So we must push the NULL
-    /// check down through supported operations (AND as well as null-intolerant comparisons like
-    /// `<`, `!=`, etc) until it reaches columns and literals where it can do some good, e.g.:
+    /// check down through supported operations (AND, null-intolerant comparisons like `<`, `!=`,
+    /// etc, and `[NOT] IN` over a nonempty literal list, since a NULL column satisfies neither
+    /// form; empty lists don't qualify because `NULL NOT IN []` is true) until it reaches columns
+    /// and literals where it can do some good, e.g.:
     ///
     /// ```text
     /// WHERE a < 10 AND (b < 20 OR c < 30)
@@ -1119,6 +1121,47 @@ pub trait DataSkippingPredicateEvaluator {
         };
         self.finish_eval_pred_junction(op, &mut preds.into_iter(), false)
     }
+
+    /// A (possibly inverted) IN-list check, e.g. `<col> [NOT] IN <array-value>`, rewritten as a
+    /// junction of per-element `[NOT] <col> = <element>` stat comparisons.
+    ///
+    /// Returns `None` for shapes stats cannot decide safely: a non-array value, an empty list
+    /// (no element to compare), `NOT IN` over a list containing NULL, and floating lists with
+    /// zero/NaN members or any inverted floating list.
+    fn eval_pred_in(&self, col: &ColumnName, val: &Scalar, inverted: bool) -> Option<Self::Output> {
+        let Scalar::Array(array) = val else {
+            return None;
+        };
+        let values = array.array_elements();
+        // NOT IN with a NULL element cannot be true when no value matches. Keep it conservative
+        // rather than turning that fact into a constant that could discard Remove actions.
+        if inverted && values.iter().any(Scalar::is_null) {
+            return None;
+        }
+        // Arrow distinguishes signed zeros, and footer bounds may omit NaNs, so avoid pruning on
+        // zero/NaN IN values and all floating NOT IN lists. This is intentionally stricter than
+        // `=`, whose signed-zero behavior is tracked by
+        // https://github.com/delta-io/delta-kernel-rs/issues/2441.
+        if values.iter().any(|value| match value {
+            Scalar::Float(value) => inverted || *value == 0.0 || value.is_nan(),
+            Scalar::Double(value) => inverted || *value == 0.0 || value.is_nan(),
+            _ => false,
+        }) {
+            return None;
+        }
+        // Comparisons are linear in list length. Do not materialize a list per file or row.
+        let mut comparisons = values.iter().filter(|value| !value.is_null()).peekable();
+        // Without an element to compare, the evaluator cannot validate the column's type.
+        comparisons.peek()?;
+        let mut comparisons = comparisons
+            .map(|value| DataSkippingPredicateEvaluator::eval_pred_eq(self, col, value, inverted));
+        DataSkippingPredicateEvaluator::finish_eval_pred_junction(
+            self,
+            JunctionPredicateOp::Or,
+            &mut comparisons,
+            inverted,
+        )
+    }
 }
 
 impl<T: DataSkippingPredicateEvaluator + ?Sized> KernelPredicateEvaluator for T {
@@ -1149,36 +1192,7 @@ impl<T: DataSkippingPredicateEvaluator + ?Sized> KernelPredicateEvaluator for T 
     }
 
     fn eval_pred_in(&self, col: &ColumnName, val: &Scalar, inverted: bool) -> Option<Self::Output> {
-        let Scalar::Array(array) = val else {
-            return None;
-        };
-        let values = array.array_elements();
-        // NOT IN with a NULL element cannot be true when no value matches. Keep it conservative
-        // rather than turning that fact into a constant that could discard Remove actions.
-        if inverted && values.iter().any(Scalar::is_null) {
-            return None;
-        }
-        // Arrow distinguishes signed zeros (#2441), and footer bounds may omit NaNs. Avoid
-        // pruning zero/NaN IN values and all floating NOT IN lists until those cases are safe.
-        if values.iter().any(|value| match value {
-            Scalar::Float(value) => inverted || *value == 0.0 || value.is_nan(),
-            Scalar::Double(value) => inverted || *value == 0.0 || value.is_nan(),
-            _ => false,
-        }) {
-            return None;
-        }
-        // Comparisons are linear in list length. Do not materialize a list per file or row.
-        let mut comparisons = values.iter().filter(|value| !value.is_null()).peekable();
-        // Without an element to compare, the evaluator cannot validate the column's type.
-        comparisons.peek()?;
-        let mut comparisons = comparisons
-            .map(|value| DataSkippingPredicateEvaluator::eval_pred_eq(self, col, value, inverted));
-        DataSkippingPredicateEvaluator::finish_eval_pred_junction(
-            self,
-            JunctionPredicateOp::Or,
-            &mut comparisons,
-            inverted,
-        )
+        DataSkippingPredicateEvaluator::eval_pred_in(self, col, val, inverted)
     }
 
     fn eval_pred_binary_scalars(
