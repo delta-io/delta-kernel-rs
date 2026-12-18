@@ -1,5 +1,7 @@
 """Validate model judgments against the supplied evidence before applying reviewer policy."""
 
+from copy import deepcopy
+
 RUBRIC_VERSION = 3
 
 RUBRIC = """Assess the whole supplied change and the engineering work that remains.
@@ -139,6 +141,7 @@ def _check_types(value, schema):
 def validate(answer, sources):
     """Reject unsupported claims. Apply the security floor before checking readiness."""
     _check_types(answer, SCHEMA)
+    answer = deepcopy(answer)
     work = answer["kaizen"]
     security = work["security"]
     if (not work["summary"].strip() or not work["rationale"].strip()

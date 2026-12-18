@@ -36,6 +36,15 @@ class RubricTest(unittest.TestCase):
             self.assertEqual(count(record), 1)
             self.assertTrue(record["kaizen"]["blockers"])
 
+    def test_repeated_validation_preserves_the_response_and_adds_each_gap_once(self):
+        reply = answer(security="uncertain")
+        call = Mock(return_value=reply)
+        packet = dict(PACKET, gaps=["Check status unavailable"])
+        for _ in range(2):
+            result = judge(packet, SOURCES, call)
+            self.assertEqual(result["kaizen"]["limitations"], packet["gaps"])
+            self.assertEqual(reply, answer(security="uncertain"))
+
     def test_invalid_fields_and_citations_fail_without_retry(self):
         for edit in (
             lambda a: a["change"].pop("uncertainty"),
