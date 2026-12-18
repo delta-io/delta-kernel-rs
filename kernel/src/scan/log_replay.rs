@@ -160,6 +160,7 @@ impl ScanLogReplayProcessor {
             synthesize_json,
         } = stats_options;
         let timestamp_timezone_name = partition_values_options.timestamp_timezone.as_deref();
+        let json_synthesis_op = synthesize_json.then(|| state_info.stats_json_op);
 
         // Create metrics first so we can pass them to DataSkippingFilter
         let metrics = Arc::new(ScanMetrics::default());
@@ -244,7 +245,7 @@ impl ScanLogReplayProcessor {
                     stats_schema_for_transform.clone(),
                     false, /* has_stats_parsed */
                     skip_stats,
-                    synthesize_json,
+                    json_synthesis_op,
                     partition_schema_for_transform.clone(),
                     false, /* has_partition_values_parsed */
                     timestamp_timezone_name,
@@ -258,7 +259,7 @@ impl ScanLogReplayProcessor {
                     stats_schema_for_transform,
                     has_stats_parsed,
                     skip_stats,
-                    synthesize_json,
+                    json_synthesis_op,
                     partition_schema_for_transform,
                     has_partition_values_parsed,
                     timestamp_timezone_name,
@@ -699,14 +700,15 @@ fn build_stats_output_projection(
 /// - `physical_stats_read_schema`: Schema for parsing stats from JSON for data skipping and
 ///   structured output, or None if structured stats are not needed.
 /// - `has_stats_parsed`: Whether checkpoint has pre-parsed stats_parsed column. When true and
-///   `synthesize_json` is true, stats output uses `COALESCE(add.stats, ToJson(add.stats_parsed))`
+///   `synthesize_json` is `Some(op)`, stats output uses `COALESCE(add.stats, op(add.stats_parsed))`
 ///   so that `ScanFile.stats` is populated even when the checkpoint lacks JSON stats
 ///   (writeStatsAsJson=false).
 /// - `skip_stats`: When true, replaces the stats column with a null literal, avoiding reads of the
 ///   JSON stats column in checkpoint parquet files.
-/// - `synthesize_json`: When false, disables the `ToJson(add.stats_parsed)` fallback regardless of
-///   `has_stats_parsed`. Compatible parsed-stats checkpoints produce null JSON stats and can omit
-///   the JSON stats column; JSON-only checkpoints and commits retain `add.stats` as fallback input.
+/// - `synthesize_json`: The JSON-encoding operator for the `stats_parsed` fallback. `None` disables
+///   the fallback regardless of `has_stats_parsed`. Compatible parsed-stats checkpoints produce
+///   null JSON stats and can omit the JSON stats column; JSON-only checkpoints and commits retain
+///   `add.stats` as fallback input.
 /// - `partition_schema`: Schema of typed partition columns for data skipping, or None if partition
 ///   value parsing is not needed.
 /// - `has_partition_values_parsed`: Whether the source carries a native `partitionValues_parsed`
@@ -721,19 +723,19 @@ fn get_add_transform_expr(
     physical_stats_read_schema: Option<SchemaRef>,
     has_stats_parsed: bool,
     skip_stats: bool,
-    synthesize_json: bool,
+    synthesize_json: Option<UnaryExpressionOp>,
     partition_schema: Option<SchemaRef>,
     has_partition_values_parsed: bool,
     timestamp_timezone: Option<&str>,
 ) -> ExpressionRef {
     let stats_expr = if skip_stats {
         Arc::new(null_lit(DataType::STRING))
-    } else if has_stats_parsed && synthesize_json {
+    } else if let Some(json_op) = synthesize_json.filter(|_| has_stats_parsed) {
         // Checkpoint may lack JSON stats when writeStatsAsJson=false. Fall back to
         // serializing stats_parsed so ScanFile.stats is populated either way.
         Arc::new(Expression::coalesce([
             col!("add.stats"),
-            Expression::unary(UnaryExpressionOp::TO_JSON, col!("add.stats_parsed")),
+            Expression::unary(json_op, col!("add.stats_parsed")),
         ]))
     } else if has_stats_parsed {
         // The compatible checkpoint projection can omit add.stats when JSON output is disabled.
@@ -979,11 +981,13 @@ mod tests {
     use std::time::Duration;
 
     use rstest::rstest;
+    use serde_json::json;
 
     use super::{
-        ScanLogReplayProcessor, ScanPartitionValuesOptions, ScanStatsOptions,
+        SCAN_ROW_SCHEMA, ScanLogReplayProcessor, ScanPartitionValuesOptions, ScanStatsOptions,
         get_add_transform_expr, scan_action_iter,
     };
+    use crate::actions::{ADD_NAME, LOG_ADD_SCHEMA, MIN_VALUES};
     use crate::arrow::array::StringArray;
     use crate::engine::sync::SyncEngine;
     use crate::expressions::{
@@ -1004,9 +1008,15 @@ mod tests {
         add_batch_with_remove, add_batch_with_remove_and_partition, run_with_validate_callback,
     };
     use crate::scan::{COMMIT_READ_SCHEMA, PhysicalPredicate};
-    use crate::schema::{DataType, MetadataColumnSpec, SchemaRef, schema_ref};
+    use crate::schema::{
+        DataType, MetadataColumnSpec, SchemaRef, SchemaStructPatchBuilder, StructField, schema,
+        schema_ref,
+    };
     use crate::table_features::ColumnMappingMode;
-    use crate::unit_test_utils::{assert_result_error_with_message, string_array_to_engine_data};
+    use crate::unit_test_utils::{
+        MICROSECOND_TIMESTAMP, assert_min_ts_in_stats_json, assert_result_error_with_message,
+        evaluate_on_json_rows, string_array_to_engine_data,
+    };
     use crate::{
         DeltaErrorCondition, Engine, EngineData, Error, Expression as Expr, ExpressionEvaluator,
         ExpressionRef, KernelError, KernelResult, Result,
@@ -1211,6 +1221,7 @@ mod tests {
             eligible_physical_stats_columns: HashSet::new(),
             skip_row_transforms: false,
             dv_normalization_root: None,
+            stats_json_op: UnaryExpressionOp::TO_JSON,
         });
         let (iter, _metrics) = scan_action_iter(
             &SyncEngine::new(),
@@ -1549,6 +1560,54 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::millisecond(UnaryExpressionOp::TO_JSON, "2026-07-02T15:55:55.298Z")]
+    #[case::full_precision(
+        UnaryExpressionOp::ToJson { full_precision_timestamps: true },
+        MICROSECOND_TIMESTAMP
+    )]
+    fn add_transform_synthesizes_stats_json_with_stats_json_op(
+        #[case] stats_json_op: UnaryExpressionOp,
+        #[case] expected_bound: &str,
+    ) -> KernelResult<()> {
+        let stats_parsed = StructField::nullable(
+            "stats_parsed",
+            schema! { nullable MIN_VALUES: { nullable "ts": TIMESTAMP } },
+        );
+        let checkpoint_schema = Arc::new(
+            SchemaStructPatchBuilder::new()
+                .append_at([ADD_NAME], stats_parsed)
+                .build(&LOG_ADD_SCHEMA)?,
+        );
+        let transform = get_add_transform_expr(
+            None,  // physical_stats_read_schema
+            true,  // has_stats_parsed
+            false, // skip_stats
+            Some(stats_json_op),
+            None,  // partition_schema
+            false, // has_partition_values_parsed
+            None,  // timestamp_timezone
+        );
+
+        let rows = evaluate_on_json_rows(
+            &SyncEngine::new(),
+            checkpoint_schema,
+            transform,
+            SCAN_ROW_SCHEMA.clone(),
+            &[json!({ ADD_NAME: {
+                "path": "a",
+                "partitionValues": {},
+                "size": 1,
+                "modificationTime": 0,
+                "dataChange": true,
+                "stats": null,
+                "stats_parsed": { MIN_VALUES: { "ts": MICROSECOND_TIMESTAMP } },
+            } })],
+        )?;
+        assert_min_ts_in_stats_json(&rows[0]["stats"], expected_bound);
+        Ok(())
+    }
+
     /// Walk `expr` and count `Unary { op: ToJson, .. }` occurrences anywhere in the tree.
     // Closures wrap `count_to_json` to dereference `&Arc<Expression>` -> `&Expression`;
     // clippy doesn't see the auto-deref so flags them as redundant.
@@ -1615,9 +1674,9 @@ mod tests {
         // Synthesis enabled: COALESCE branch present -> exactly one ToJson.
         let with_synthesis = get_add_transform_expr(
             Some(stats_schema.clone()),
-            true,  // has_stats_parsed
-            false, // skip_stats
-            true,  // synthesize_json
+            true,                             // has_stats_parsed
+            false,                            // skip_stats
+            Some(UnaryExpressionOp::TO_JSON), // synthesize_json
             partition_schema.clone(),
             false, // has_partition_values_parsed
             None,  // timestamp_timezone
@@ -1633,7 +1692,7 @@ mod tests {
             Some(stats_schema),
             true,  // has_stats_parsed
             false, // skip_stats
-            false, // synthesize_json
+            None,  // synthesize_json
             partition_schema,
             false, // has_partition_values_parsed
             None,  // timestamp_timezone
