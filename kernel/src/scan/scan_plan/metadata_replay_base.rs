@@ -164,6 +164,42 @@ mod tests {
     };
     use crate::unit_test_utils::{assert_scan_plan_metrics, load_test_table};
 
+    type ReplayBaseFixture = (Arc<dyn Engine>, Arc<Snapshot>, Option<tempfile::TempDir>);
+
+    fn compacted_snapshot(crc_version: Version) -> Result<ReplayBaseFixture> {
+        let (engine, latest, tempdir) =
+            load_test_table("v1-multi-part-partitioned-struct-stats-only")?;
+        let base = Snapshot::builder_for(latest.table_root())
+            .at_version(crc_version)
+            .build(engine.as_ref())?;
+        let crc = base.crc_at_version().expect("fixture CRC").clone();
+        assert!(crc.all_files().is_some());
+        let log_root = latest.log_segment().log_root.clone();
+        let commits: Vec<_> = (0..=5).map(|v| format!("{log_root}{v:020}.json")).collect();
+        let paths: Vec<_> = commits.iter().map(String::as_str).collect();
+        let compacted = format!("{log_root}{:020}.{:020}.compacted.json", 4, 5);
+        let mut segment = log_segment(log_root.clone(), &paths, None);
+        segment.listed.ascending_compaction_files =
+            vec![crate::unit_test_utils::create_log_path(&compacted)];
+        segment
+            .listed
+            .ascending_commit_files
+            .retain(|p| p.version < 4);
+        let segment =
+            crate::log_segment::LogSegment::try_new(segment.listed, log_root, Some(5), None)?;
+        let target = Snapshot::builder_for(latest.table_root())
+            .at_version(5)
+            .build(engine.as_ref())?;
+        let snapshot = Arc::new(Snapshot::new_with_crc(
+            segment,
+            target.table_configuration().clone(),
+            Some(crc),
+            false,
+            false,
+        )?);
+        Ok((engine, snapshot, tempdir))
+    }
+
     fn assert_replay_base_signal_matches_report(
         snapshot: Arc<Snapshot>,
         engine: &dyn Engine,
@@ -346,6 +382,8 @@ mod tests {
     #[case::crc_without_all_files("crc_without_all_files")]
     #[case::checkpoint_only("checkpoint_only")]
     #[case::log_only("log_only")]
+    #[case::crc_before_compaction("crc_before_compaction")]
+    #[case::crc_inside_compaction("crc_inside_compaction")]
     fn replay_base_signal_matches_planner_report(#[case] fixture: &str) -> Result<()> {
         let (engine, snapshot, _tempdir) = match fixture {
             "exact_crc" => {
@@ -422,6 +460,8 @@ mod tests {
                 )?);
                 (engine, snapshot, tempdir)
             }
+            "crc_before_compaction" => compacted_snapshot(3)?,
+            "crc_inside_compaction" => compacted_snapshot(4)?,
             _ => unreachable!("unknown fixture"),
         };
         assert_replay_base_signal_matches_report(snapshot, engine.as_ref())?;
@@ -451,37 +491,7 @@ mod tests {
         #[case] crc_version: Version,
         #[case] use_crc: bool,
     ) -> Result<()> {
-        // Given a CRC with allFiles and a compaction covering versions 4 and 5.
-        let (engine, latest, _tempdir) =
-            load_test_table("v1-multi-part-partitioned-struct-stats-only")?;
-        let base = Snapshot::builder_for(latest.table_root())
-            .at_version(crc_version)
-            .build(engine.as_ref())?;
-        let crc = base.crc_at_version().expect("fixture CRC").clone();
-        assert!(crc.all_files().is_some());
-        let log_root = latest.log_segment().log_root.clone();
-        let commits: Vec<_> = (0..=5).map(|v| format!("{log_root}{v:020}.json")).collect();
-        let paths: Vec<_> = commits.iter().map(String::as_str).collect();
-        let compacted = format!("{log_root}{:020}.{:020}.compacted.json", 4, 5);
-        let mut segment = log_segment(log_root.clone(), &paths, None);
-        segment.listed.ascending_compaction_files =
-            vec![crate::unit_test_utils::create_log_path(&compacted)];
-        segment
-            .listed
-            .ascending_commit_files
-            .retain(|p| p.version < 4);
-        let segment =
-            crate::log_segment::LogSegment::try_new(segment.listed, log_root, Some(5), None)?;
-        let target = Snapshot::builder_for(latest.table_root())
-            .at_version(5)
-            .build(engine.as_ref())?;
-        let snapshot = Snapshot::new_with_crc(
-            segment,
-            target.table_configuration().clone(),
-            Some(crc),
-            false,
-            false,
-        )?;
+        let (engine, snapshot, _tempdir) = compacted_snapshot(crc_version)?;
         // When selecting the scan replay base.
         let selected = ResolvedMetadataReplayBase::try_new(
             &snapshot,

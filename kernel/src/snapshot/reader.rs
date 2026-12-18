@@ -131,6 +131,8 @@ impl<'a> SnapshotReader<'a> {
     /// [`ScanMetadataReplayBase::CrcWithAllFiles`], a declarative metadata scan plan for this
     /// snapshot starts from the retained CRC `allFiles` state and does not open any checkpoint file
     /// for that replay base.
+    /// Returns [`ScanMetadataReplayBase::Unsupported`] for adaptive-metadata snapshots; callers
+    /// should fall back to resolving checkpoint information in that case.
     ///
     /// Scan planning still applies scan-specific support checks before using the base, such as
     /// timestamp partition handling.
