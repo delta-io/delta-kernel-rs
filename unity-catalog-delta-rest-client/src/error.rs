@@ -1,3 +1,4 @@
+use reqwest::StatusCode;
 use thiserror::Error;
 
 /// REST-specific errors for the Unity Catalog client.
@@ -49,6 +50,11 @@ impl From<Error> for unity_catalog_delta_client_api::Error {
     fn from(e: Error) -> Self {
         match e {
             Error::Api(api_err) => api_err,
+            Error::HttpStatusError { status, message }
+                if status == StatusCode::SERVICE_UNAVAILABLE.as_u16() =>
+            {
+                Self::ServiceUnavailable(message)
+            }
             e => unity_catalog_delta_client_api::Error::Generic(e.to_string()),
         }
     }

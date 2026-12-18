@@ -251,12 +251,7 @@ async fn test_write_stats_for_complex_type_columns(
 
     let result_schema = batches[0].schema();
     let combined = delta_kernel::arrow::compute::concat_batches(&result_schema, &batches)?;
-    let ids: Vec<i64> = combined
-        .column_by_name("id")
-        .unwrap()
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap()
+    let ids: Vec<i64> = test_utils::get_column!(combined, "id", Int64Array)
         .values()
         .iter()
         .copied()

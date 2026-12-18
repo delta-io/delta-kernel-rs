@@ -14,11 +14,15 @@ use crate::committer::{
     CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata,
 };
 #[cfg(feature = "declarative-plans")]
+use crate::engine::DelegatingEngine;
+#[cfg(feature = "declarative-plans")]
 use crate::engine::arrow_conversion::TryFromArrow;
 use crate::engine::arrow_conversion::TryIntoArrow;
 use crate::engine::arrow_data::ArrowEngineData;
 #[cfg(feature = "declarative-plans")]
 use crate::engine::arrow_data::EngineDataArrowExt;
+#[cfg(feature = "declarative-plans")]
+use crate::engine::sync::SyncEngine;
 #[cfg(feature = "declarative-plans")]
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::engine_data::FilteredEngineData;
@@ -53,11 +57,10 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
         &self,
         builder: TransactionBuilder<T>,
         engine: &dyn Engine,
-        committer: Box<dyn Committer>,
     ) -> Result<Transaction<T, Self>>;
 
     /// Stages an add-file metadata batch in the selected execution mode.
-    fn add_files<S: 'static>(
+    fn stage_file_additions<S: 'static>(
         &self,
         txn: &mut Transaction<S, Self>,
         metadata: Box<dyn EngineData>,
@@ -65,7 +68,7 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
     ) -> KernelResult<()>;
 
     /// Stages only the selected scan-metadata rows for removal.
-    fn remove_files(
+    fn stage_file_removals(
         &self,
         txn: &mut Transaction<UpdateTable, Self>,
         metadata: FilteredEngineData,
@@ -77,10 +80,13 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
         &self,
         txn: Transaction<S, Self>,
         engine: &dyn Engine,
+        committer: &dyn Committer,
         state: &Self::State,
     ) -> Result<SnapshotRef> {
         let root = txn.effective_table_config.table_root().clone();
-        let committed = self.commit(txn, engine, state)?.unwrap_committed();
+        let committed = self
+            .commit(txn, engine, committer, state)?
+            .unwrap_committed();
         Snapshot::builder_for(root)
             .at_version(committed.commit_version())
             .build(engine)
@@ -91,6 +97,7 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
         &self,
         txn: Transaction<S, Self>,
         engine: &dyn Engine,
+        committer: &dyn Committer,
         state: &Self::State,
     ) -> Result<CommitResult<S, Self>>;
 }
@@ -104,28 +111,27 @@ impl TransactionTestHelper for Imperative {
         &self,
         builder: TransactionBuilder<T>,
         engine: &dyn Engine,
-        committer: Box<dyn Committer>,
     ) -> Result<Transaction<T, Self>> {
-        T::build(builder, engine, committer)
+        T::build(builder, engine)
     }
 
-    fn add_files<S: 'static>(
+    fn stage_file_additions<S: 'static>(
         &self,
         txn: &mut Transaction<S, Self>,
         metadata: Box<dyn EngineData>,
         _state: &Self::State,
     ) -> KernelResult<()> {
-        txn.add_files(metadata);
+        txn.stage_file_additions(metadata);
         Ok(())
     }
 
-    fn remove_files(
+    fn stage_file_removals(
         &self,
         txn: &mut Transaction<UpdateTable, Self>,
         metadata: FilteredEngineData,
         _state: &Self::State,
     ) -> KernelResult<()> {
-        txn.remove_files(metadata);
+        txn.stage_file_removals(metadata);
         Ok(())
     }
 
@@ -133,10 +139,13 @@ impl TransactionTestHelper for Imperative {
         &self,
         txn: Transaction<S, Self>,
         engine: &dyn Engine,
+        committer: &dyn Committer,
         state: &Self::State,
     ) -> Result<SnapshotRef> {
         let root = txn.effective_table_config.table_root().clone();
-        let committed = self.commit(txn, engine, state)?.unwrap_committed();
+        let committed = self
+            .commit(txn, engine, committer, state)?
+            .unwrap_committed();
         let snapshot = committed
             .post_commit_snapshot()
             .expect("imperative commits must return a post-commit snapshot")
@@ -153,9 +162,10 @@ impl TransactionTestHelper for Imperative {
         &self,
         txn: Transaction<S, Self>,
         engine: &dyn Engine,
+        committer: &dyn Committer,
         _state: &Self::State,
     ) -> Result<CommitResult<S, Self>> {
-        txn.commit(engine)
+        txn.commit(engine, committer)
     }
 }
 
@@ -171,28 +181,27 @@ impl TransactionTestHelper for Declarative {
         &self,
         builder: TransactionBuilder<T>,
         engine: &dyn Engine,
-        committer: Box<dyn Committer>,
     ) -> Result<Transaction<T, Self>> {
-        T::build(builder.with_execution_mode::<Self>(), engine, committer)
+        T::build(builder.with_execution_mode::<Self>(), engine)
     }
 
-    fn add_files<S: 'static>(
+    fn stage_file_additions<S: 'static>(
         &self,
         txn: &mut Transaction<S, Self>,
         metadata: Box<dyn EngineData>,
         state: &Self::State,
     ) -> KernelResult<()> {
-        txn.add_files_ref(retain_metadata(state, "adds", metadata)?)?;
+        txn.stage_file_additions_ref(retain_metadata(state, "adds", metadata)?)?;
         Ok(())
     }
 
-    fn remove_files(
+    fn stage_file_removals(
         &self,
         txn: &mut Transaction<UpdateTable, Self>,
         metadata: FilteredEngineData,
         state: &Self::State,
     ) -> KernelResult<()> {
-        txn.remove_files_ref(retain_metadata(
+        txn.stage_file_removals_ref(retain_metadata(
             state,
             "removes",
             metadata.apply_selection_vector()?,
@@ -204,9 +213,16 @@ impl TransactionTestHelper for Declarative {
         &self,
         txn: Transaction<S, Self>,
         engine: &dyn Engine,
+        committer: &dyn Committer,
         state: &Self::State,
     ) -> Result<CommitResult<S, Self>> {
-        txn.commit_declarative(engine, state)
+        let commit_engine = DelegatingEngine::new(Arc::new(SyncEngine::new()))
+            .with_evaluation_handler(engine.evaluation_handler())
+            .with_storage_handler(engine.storage_handler())
+            .with_json_handler(engine.json_handler())
+            .with_parquet_handler(engine.parquet_handler())
+            .with_plan_executor(Arc::new(state.clone()));
+        txn.commit_declarative(&commit_engine, committer)
     }
 }
 
@@ -216,7 +232,6 @@ pub(super) trait TestTransactionType: TransactionType + Sized {
     fn build<M: ExecutionMode>(
         builder: TransactionBuilder<Self, M>,
         engine: &dyn Engine,
-        committer: Box<dyn Committer>,
     ) -> Result<Transaction<Self, M>>;
 }
 
@@ -224,9 +239,8 @@ impl TestTransactionType for CreateTable {
     fn build<M: ExecutionMode>(
         builder: TransactionBuilder<Self, M>,
         engine: &dyn Engine,
-        committer: Box<dyn Committer>,
     ) -> Result<Transaction<Self, M>> {
-        builder.build(engine, committer)
+        builder.build(engine)
     }
 }
 
@@ -234,9 +248,8 @@ impl TestTransactionType for UpdateTable {
     fn build<M: ExecutionMode>(
         builder: TransactionBuilder<Self, M>,
         engine: &dyn Engine,
-        committer: Box<dyn Committer>,
     ) -> Result<Transaction<Self, M>> {
-        builder.build(engine, committer)
+        builder.build(engine)
     }
 }
 
@@ -277,7 +290,7 @@ pub(super) fn add_dummy_file<S: 'static, M: TransactionTestHelper>(
     txn: &mut Transaction<S, M>,
     state: &M::State,
 ) -> KernelResult<()> {
-    helper.add_files(
+    helper.stage_file_additions(
         txn,
         Box::new(ArrowEngineData::new(dummy_add_file(txn)?)),
         state,
@@ -379,11 +392,11 @@ impl Committer for FailingCommitter {
     #[cfg(feature = "declarative-plans")]
     fn commit_declarative(
         &self,
-        executor: &dyn crate::plans::PlanExecutor,
+        engine: &dyn Engine,
         actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse> {
-        self.submit(|| FileSystemCommitter::new().commit_declarative(executor, actions, metadata))
+        self.submit(|| FileSystemCommitter::new().commit_declarative(engine, actions, metadata))
     }
 
     fn is_catalog_committer(&self) -> bool {

@@ -6,15 +6,15 @@ An existing helper defect normally belongs in a separate PR. Adding a caller alo
 make repairing that helper an in-scope requirement. For a finding about an existing helper,
 identify caller misuse or a concrete regression caused by the changed integration. Report that
 failure against the changed caller; a separate helper fix can resolve it as a prerequisite.
-Unrelated improvements and existing defects unaffected by the PR belong in the separate
-"Out of scope / existing issues" section, never in blocking issues or required PR fixes.
+Classify unrelated improvements and existing defects unaffected by this PR as out of scope.
+They never count as blocking issues or required PR fixes.
 State the scope rationale and distinguish an existing defect from an optional suggestion.
 If causality is uncertain, report that uncertainty as a non-blocking question rather than
 claiming the issue is pre-existing or making it a blocker. Inspect surrounding code before deciding.
 
 A nearby source TODO/FIXME with an issue reference is evidence of a known problem, not evidence
-that the PR cannot worsen it. Include the existing issue link when reporting that problem in the
-out-of-scope section. Do not conduct a general audit of unchanged code. A TODO/FIXME added or
+that the PR cannot worsen it. Cite the issue when reporting that problem.
+Do not conduct a general audit of unchanged code. A TODO/FIXME added or
 modified by this PR without an issue reference remains an in-scope note; executable `todo!()`
 or `unimplemented!()` must be assessed for their actual behavior.
 

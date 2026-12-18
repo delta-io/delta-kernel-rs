@@ -26,17 +26,17 @@ pub use deletion_vector_writer::{
     FfiDvWriterOutput, deletion_vector_add_indexes, dv_writer_finalize, dv_writer_write,
     free_deletion_vector, free_dv_writer, new_deletion_vector, new_dv_writer,
 };
-use delta_kernel::EngineData;
 use delta_kernel::committer::{Committer, FileSystemCommitter};
 use delta_kernel::schema::SchemaRef;
-use delta_kernel::transaction::create_table::{
-    CreateTableTransaction, CreateTableTransactionBuilder,
-};
+use delta_kernel::transaction::create_table::CreateTableTransactionBuilder;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{
-    CommittedTransaction, Transaction, UpdateTableOperation, UpdateTableTransactionBuilder,
+    CommitResult, CommittedTransaction, CreateTable, Transaction, UpdateTable,
+    UpdateTableOperation, UpdateTableTransactionBuilder,
 };
+use delta_kernel::{Engine, EngineData};
 use delta_kernel_ffi_macros::handle_descriptor;
+use derive_more::{Deref, DerefMut};
 pub use partition_value::{
     ExclusivePartitionValueMap, free_partition_value_map, partition_value_map_insert_binary,
     partition_value_map_insert_bool, partition_value_map_insert_byte,
@@ -111,6 +111,57 @@ pub struct ExclusiveCommittedTransaction;
 #[handle_descriptor(target = dyn Committer, mutable = true, sized = false)]
 pub struct MutableCommitter;
 
+/// A transaction paired with the committer its C caller chose when building it.
+///
+/// The C API binds the committer at build time and commits without one, so transaction handles
+/// carry both.
+#[derive(Deref, DerefMut)]
+pub struct FfiTransaction<STATE = UpdateTable> {
+    #[deref]
+    #[deref_mut]
+    transaction: Transaction<STATE>,
+    committer: Box<dyn Committer>,
+}
+
+/// The create-table counterpart of [`FfiTransaction`].
+pub type FfiCreateTableTransaction = FfiTransaction<CreateTable>;
+
+impl<STATE: 'static> FfiTransaction<STATE> {
+    fn new(transaction: Transaction<STATE>, committer: Box<dyn Committer>) -> Self {
+        Self {
+            transaction,
+            committer,
+        }
+    }
+
+    fn map(self, map: impl FnOnce(Transaction<STATE>) -> Transaction<STATE>) -> Self {
+        Self::new(map(self.transaction), self.committer)
+    }
+
+    fn try_map(
+        self,
+        map: impl FnOnce(Transaction<STATE>) -> KernelResult<Transaction<STATE>>,
+    ) -> KernelResult<Self> {
+        Ok(Self::new(map(self.transaction)?, self.committer))
+    }
+
+    fn with_operation_metrics(self, metrics: HashMap<String, Option<String>>) -> Self {
+        self.map(|txn| txn.with_operation_metrics(metrics))
+    }
+
+    fn with_commit_info(self, commit_info: Box<dyn EngineData>, schema: SchemaRef) -> Self {
+        self.map(|txn| txn.with_commit_info(commit_info, schema))
+    }
+
+    fn with_domain_metadata(self, domain: String, configuration: String) -> Self {
+        self.map(|txn| txn.with_domain_metadata(domain, configuration))
+    }
+
+    fn commit(self, engine: &dyn Engine) -> delta_kernel::Result<CommitResult<STATE>> {
+        self.transaction.commit(engine, self.committer.as_ref())
+    }
+}
+
 #[cfg(test)]
 use create_table::{collect_create_table_columns, create_table_txn_builder_with_data_layout_impl};
 
@@ -147,10 +198,10 @@ mod tests {
     use delta_kernel_ffi::engine_data::{ArrowFFIData, get_engine_data};
     use delta_kernel_ffi::error::FFIKernelError;
     use delta_kernel_ffi::ffi_test_utils::{
-        TEST_ERROR_ALLOCATORS, allocate_bytes, allocate_str, assert_extern_result_error_contains,
-        assert_extern_result_error_with_message, build_snapshot, build_update_table_txn,
-        engine_handle_for_store, error_only_engine_handle, ok_or_panic, recover_bytes,
-        recover_error, recover_string,
+        TEST_ERROR_ALLOCATORS, allocate_bytes, allocate_str, assert_extern_result_delta_error,
+        assert_extern_result_error_contains, assert_extern_result_error_with_message,
+        build_snapshot, build_update_table_txn, engine_handle_for_store, error_only_engine_handle,
+        ok_or_panic, recover_bytes, recover_error, recover_string,
     };
     use delta_kernel_ffi::tests::get_default_engine;
     use itertools::Itertools;
@@ -1689,12 +1740,11 @@ mod tests {
         });
 
         let result = unsafe { update_table_txn_commit(txn, engine.shallow_copy()) };
-        assert_extern_result_error_with_message(
+        assert_extern_result_delta_error(
             result,
-            FFIKernelError::UnsupportedError,
-            Some(
-                "Unsupported: Domain metadata operations require writer version 7 and the 'domainMetadata' writer feature",
-            ),
+            "DELTA_DOMAIN_METADATA_NOT_SUPPORTED",
+            "Detected DomainMetadata action(s) for domains myDomain, but \
+             DomainMetadataTableFeature is not enabled.",
         );
 
         unsafe { free_engine(engine) };
@@ -2071,6 +2121,129 @@ mod tests {
                 &TEST_ERROR_ALLOCATORS,
             ))
         }
+    }
+
+    #[rstest]
+    #[case::ordinary(&[], false)]
+    #[case::collated(&["ICU.en_US.72"], false)]
+    #[case::invalid(&["invalid"], true)]
+    #[tokio::test]
+    async fn collation_statistics_schema_preserves_borrowed_inputs(
+        #[case] collations: &[&str],
+        #[case] invalid: bool,
+        #[values(false, true)] create_table: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: a live write transaction whose physical data schema contains a string.
+        let (store, _kernel_engine, table_url) =
+            test_utils::engine_store_setup("ffi_collation_statistics", None);
+        let (path, engine, builder) = create_table_txn_builder(
+            true,
+            &store,
+            &table_url,
+            vec![StructField::nullable("text", DataType::STRING)],
+        );
+        if create_table {
+            let txn = ok_or_panic(unsafe {
+                create_table_txn_builder_build(builder, engine.shallow_copy())
+            });
+            assert_collation_statistics_schema_ownership(
+                txn,
+                create_table_txn_stats_schema_with_collations,
+                free_create_table_txn,
+                &engine,
+                collations,
+                invalid,
+            );
+        } else {
+            build_and_commit(builder, &engine);
+            let txn = unsafe {
+                build_update_transaction(
+                    &path,
+                    &engine,
+                    true,
+                    "test",
+                    KernelUpdateTableOperation::Write,
+                )
+            };
+            assert_collation_statistics_schema_ownership(
+                txn,
+                update_table_txn_stats_schema_with_collations,
+                free_update_table_txn,
+                &engine,
+                collations,
+                invalid,
+            );
+        }
+        unsafe { free_engine(engine) };
+        Ok(())
+    }
+
+    fn assert_collation_statistics_schema_ownership<T>(
+        txn: T,
+        stats_schema: unsafe extern "C" fn(
+            *const T,
+            FfiStringArray,
+            Handle<SharedExternEngine>,
+        ) -> ExternResult<Handle<crate::SharedSchema>>,
+        free_txn: unsafe extern "C" fn(T),
+        engine: &Handle<SharedExternEngine>,
+        collations: &[&str],
+        invalid: bool,
+    ) {
+        let identifiers: Vec<_> = collations.iter().map(|value| ffi_str(value)).collect();
+
+        // WHEN: the schema accessor borrows the transaction on both success and failure.
+        let result = unsafe {
+            stats_schema(
+                &txn,
+                FfiStringArray::new_unsafe(&identifiers),
+                engine.shallow_copy(),
+            )
+        };
+        let requested_schema = if invalid {
+            assert_extern_result_error_contains(
+                result,
+                FFIKernelError::StatsValidationError,
+                "Invalid statistics collation",
+            );
+            None
+        } else {
+            Some(ok_or_panic(result))
+        };
+        assert_extern_result_error_contains(
+            unsafe {
+                stats_schema(
+                    std::ptr::null(),
+                    FfiStringArray::empty(),
+                    engine.shallow_copy(),
+                )
+            },
+            FFIKernelError::GenericError,
+            "transaction must not be null",
+        );
+        let schema = ok_or_panic(unsafe {
+            stats_schema(&txn, FfiStringArray::empty(), engine.shallow_copy())
+        });
+
+        // THEN: the transaction remains usable, and the independent schema outlives it.
+        unsafe { free_txn(txn) };
+        assert_eq!(
+            unsafe { schema.as_ref() }
+                .field("numRecords")
+                .unwrap()
+                .data_type(),
+            &DataType::LONG,
+        );
+        if let Some(schema) = requested_schema {
+            assert_eq!(
+                unsafe { schema.as_ref() }
+                    .field("statsWithCollation")
+                    .is_some(),
+                !collations.is_empty(),
+            );
+            unsafe { free_schema(schema) };
+        }
+        unsafe { free_schema(schema) };
     }
 
     /// Create a [`CreateTableTransactionBuilder`] handle via the FFI, using the given schema
@@ -4542,7 +4715,10 @@ mod tests {
             ExternResult::Err(e) => {
                 // Clean up the error to prevent leaks
                 let error = unsafe { recover_error(e) };
-                assert_eq!(error.etype, FFIKernelError::TableAlreadyExistsAtPath);
+                assert_eq!(
+                    error.condition.as_deref(),
+                    Some("DELTA_TABLE_ALREADY_EXISTS")
+                );
                 assert!(
                     error.message.contains("already exists"),
                     "Expected 'already exists' error, got: {}",
@@ -4607,8 +4783,8 @@ mod tests {
             "test-engine/1.0",
             true,
         )
-        .build(&kernel_engine, Box::new(FileSystemCommitter::new()))?
-        .commit(&kernel_engine)?
+        .build(&kernel_engine)?
+        .commit(&kernel_engine, &FileSystemCommitter)?
         .unwrap_committed();
         let engine = engine_handle_for_store(store);
 
@@ -4972,14 +5148,16 @@ mod tests {
         let mut add_txn = snapshot
             .clone()
             .update_table(UpdateTableOperation::Write, "test-engine/1.0", true)
-            .build(kernel_engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(kernel_engine.as_ref())?;
         let add_files_schema = add_txn.add_files_schema();
         let add_metadata = test_utils::create_add_files_metadata(
             add_files_schema,
             vec![(&data_file_path, parquet_len as i64, 1_000_000, Some(4))],
         )?;
-        add_txn.add_files(add_metadata);
-        let _ = add_txn.commit(kernel_engine.as_ref())?.unwrap_committed();
+        add_txn.stage_file_additions(add_metadata);
+        let _ = add_txn
+            .commit(kernel_engine.as_ref(), &FileSystemCommitter)?
+            .unwrap_committed();
 
         // Build and write a connector-authored DV file deleting rows 1 and 2 (ids 20, 30).
         let mut dv = KernelDeletionVector::new();

@@ -25,7 +25,7 @@ use crate::arrow::array::{
     Array, ArrayRef, BooleanArray, Int64Array, ListArray, RecordBatch, StringArray,
 };
 use crate::arrow::compute::filter_record_batch;
-use crate::arrow::datatypes::Schema as ArrowSchema;
+use crate::arrow::datatypes::{DataType as ArrowDataType, FieldRef, Schema as ArrowSchema};
 use crate::arrow::row::{OwnedRow, RowConverter, SortField};
 use crate::engine::arrow_conversion::{TryFromArrow as _, TryIntoArrow as _};
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
@@ -42,12 +42,14 @@ use crate::parquet::arrow::arrow_writer::ArrowWriterOptions;
 use crate::parquet::basic::Compression;
 use crate::parquet::file::properties::{WriterProperties, WriterVersion};
 use crate::plans::ir::nodes::{
-    DynamicScan, FILE_META_SCHEMA, FileType, Operator, ParquetDataPageFormat, Project, RelationId,
-    RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
+    Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Operator, ParquetDataPageFormat, Project,
+    RelationId, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, Values,
+    WriteJson, WriteMultiFileParquet, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
-use crate::schema::{ArrayType, DataType, SchemaRef, StructType};
+use crate::schema::compare::fields_equal_ignoring_metadata;
+use crate::schema::{ArrayType, DataType, SchemaRef, StructField, StructType};
 use crate::table_properties::ParquetCompressionCodec;
 use crate::{
     EvaluationHandler as _, FileMeta, FilteredEngineData, KernelError, KernelResult,
@@ -58,6 +60,7 @@ use crate::{
 ///
 /// Scans read files through the sync module's Arrow read core, which also backs the
 /// [`JsonHandler`] and [`ParquetHandler`] traits. [`IoOperation`]s use the sync storage handler.
+/// Multi-file Parquet writes without a row-count target accumulate nonempty input into one file.
 ///
 /// All I/O is performed synchronously via [`futures::executor::block_on`]; cloud-backed stores are
 /// not supported (see [`super`] module docs).
@@ -237,6 +240,10 @@ impl SyncPlanExecutor {
             Operator::WriteParquet(write) => {
                 self.eval_write_parquet(&write, inputs.iter().flat_map(|&i| results[i].iter()))
             }
+            Operator::WriteMultiFileParquet(write) => self.eval_write_multi_file_parquet(
+                &write,
+                inputs.iter().flat_map(|&i| results[i].iter()),
+            ),
             Operator::SemiJoin(join) => {
                 eval_semi_join(join, &results[inputs[0]], &results[inputs[1]])
             }
@@ -249,41 +256,39 @@ impl SyncPlanExecutor {
     fn eval_write_json<'a>(
         &self,
         write: &WriteJson,
-        input: impl Iterator<Item = &'a RecordBatch> + Clone + Send,
+        input: impl Iterator<Item = &'a RecordBatch>,
     ) -> KernelResult<Vec<RecordBatch>> {
         let WriteJson {
-            schema,
+            output_schema,
+            stats_agg,
+            write_schema,
             file_path,
             overwrite,
             // This executor preserves input order even when `ordered` is false.
             ordered: _ordered,
         } = write;
-        let arrow_schema: ArrowSchema = schema
+        let arrow_schema: ArrowSchema = write_schema
             .as_ref()
             .try_into_arrow()
             .map_err(|err| KernelError::schema(format!("Unsupported write schema: {err}")))?;
-        for batch in input.clone() {
-            if batch.schema().as_ref() != &arrow_schema {
+        let input = input.cloned().collect_vec();
+        for batch in &input {
+            if !Self::arrow_schemas_equal_ignoring_metadata(batch.schema().as_ref(), &arrow_schema)
+            {
                 return Err(KernelError::schema(
                     "Write input batch schema does not match the declared schema",
                 ));
             }
         }
-        if input.clone().all(|batch| batch.num_rows() == 0) {
-            return Err(KernelError::generic(
-                "Write requires at least one input row",
-            ));
-        }
-        let bytes = to_json_bytes(input.map(|batch| {
-            Ok(FilteredEngineData::with_all_rows_selected(Box::new(
-                ArrowEngineData::new(batch.clone()),
-            )))
-        }))?;
-        Ok(vec![self.write_file_result(
-            file_path,
-            bytes.into(),
-            *overwrite,
-        )?])
+        let encode = |batches: Vec<RecordBatch>| {
+            to_json_bytes(batches.into_iter().map(|batch| {
+                Ok(FilteredEngineData::with_all_rows_selected(Box::new(
+                    ArrowEngineData::new(batch),
+                )))
+            }))
+        };
+        let stats = stats_aggregate(stats_agg, write_schema, output_schema, &FILE_META_SCHEMA)?;
+        self.eval_file_write(&stats, output_schema, file_path, *overwrite, input, encode)
     }
 
     fn eval_write_parquet<'a>(
@@ -291,52 +296,66 @@ impl SyncPlanExecutor {
         write: &WriteParquet,
         input: impl Iterator<Item = &'a RecordBatch>,
     ) -> KernelResult<Vec<RecordBatch>> {
-        let input = input.cloned().collect::<Vec<_>>();
+        let (schema, options) = Self::parquet_schema_and_options(
+            &write.write_schema,
+            write.compression_codec,
+            write.data_page_format,
+        )?;
+        let encode = |batches: Vec<RecordBatch>| {
+            // Input order is preserved even when `ordered` is false.
+            Self::generate_parquet_bytes(&write.write_schema, schema, options, batches.iter())
+        };
+        let stats = stats_aggregate(
+            &write.stats_agg,
+            &write.write_schema,
+            &write.output_schema,
+            &FILE_META_SCHEMA,
+        )?;
+        let input = input.cloned().collect_vec();
+        let (path, overwrite) = (&write.file_path, write.overwrite);
+        self.eval_file_write(&stats, &write.output_schema, path, overwrite, input, encode)
+    }
+
+    /// Runs the steps shared by single-file writes: rejects inputs without rows, computes the
+    /// statistics, encodes and writes the file, then returns its metadata followed by the
+    /// statistics. Validation, statistics, and encoding finish before the destination is created
+    /// or replaced.
+    fn eval_file_write(
+        &self,
+        stats: &Aggregate,
+        output_schema: &SchemaRef,
+        file_path: &url::Url,
+        overwrite: bool,
+        input: Vec<RecordBatch>,
+        encode: impl FnOnce(Vec<RecordBatch>) -> KernelResult<Vec<u8>>,
+    ) -> KernelResult<Vec<RecordBatch>> {
         if input.iter().all(|batch| batch.num_rows() == 0) {
             return Err(KernelError::generic(
                 "Write requires at least one input row",
             ));
         }
-        let stats = if write.stats_agg.is_empty() {
+        let stats = if stats.aggs.is_empty() {
             vec![]
         } else {
-            eval_aggregate(&write.to_aggregate()?, &input)?
+            eval_aggregate(stats, &input)?
         };
-        let output_schema = Arc::new(write.output_schema.as_ref().try_into_arrow()?);
-        let schema: Arc<ArrowSchema> = Arc::new(write.write_schema.as_ref().try_into_arrow()?);
-        let options = Self::parquet_writer_options(
-            &write.write_schema,
-            &schema,
-            write.compression_codec,
-            write.data_page_format,
-        )?;
-        // Input order is preserved even when `ordered` is false.
-        let batches = input.into_iter().map(|batch| {
-            validate_file_values_for_write(&batch, &write.write_schema)?;
-            Ok(batch)
-        });
-        let bytes = to_parquet_bytes(schema, options, batches)?;
-        let meta = self.write_file_result(&write.file_path, bytes.into(), write.overwrite)?;
-        let columns = meta
-            .columns()
-            .iter()
-            .chain(stats.iter().flat_map(|batch| batch.columns()))
-            .cloned()
-            .collect_vec();
-        Ok(vec![RecordBatch::try_new(output_schema, columns)?])
+        let output_schema = Arc::new(output_schema.as_ref().try_into_arrow()?);
+        let bytes = encode(input)?;
+        let meta = self.write_file_result(file_path, bytes.into(), overwrite)?;
+        Ok(vec![append_stats(output_schema, meta, &stats)?])
     }
 
     /// Applies codec and data-page choices while preserving `FILE` annotations.
     /// Unspecified options and compression levels use parquet-rs defaults.
-    fn parquet_writer_options(
+    fn parquet_schema_and_options(
         write_schema: &StructType,
-        schema: &ArrowSchema,
         compression_codec: Option<ParquetCompressionCodec>,
         data_page_format: Option<ParquetDataPageFormat>,
-    ) -> KernelResult<ArrowWriterOptions> {
-        let options = data_file_writer_options(schema, write_schema)?;
+    ) -> KernelResult<(Arc<ArrowSchema>, ArrowWriterOptions)> {
+        let schema = Arc::new(write_schema.try_into_arrow()?);
+        let options = data_file_writer_options(&schema, write_schema)?;
         if compression_codec.is_none() && data_page_format.is_none() {
-            return Ok(options);
+            return Ok((schema, options));
         }
         let mut properties = WriterProperties::builder();
         if let Some(codec) = compression_codec {
@@ -356,7 +375,148 @@ impl SyncPlanExecutor {
                 ParquetDataPageFormat::DataPageV2 => WriterVersion::PARQUET_2_0,
             });
         }
-        Ok(options.with_properties(properties.build()))
+        Ok((schema, options.with_properties(properties.build())))
+    }
+
+    /// Encodes and validates input batches as one Parquet file. Callers reject empty input
+    /// before encoding.
+    fn generate_parquet_bytes<'a>(
+        write_schema: &StructType,
+        schema: Arc<ArrowSchema>,
+        options: ArrowWriterOptions,
+        input: impl Iterator<Item = &'a RecordBatch> + Send,
+    ) -> KernelResult<Vec<u8>> {
+        let arrow_schema = schema.clone();
+        let batches = input.cloned().map(move |batch| {
+            if !Self::arrow_schemas_equal_ignoring_metadata(batch.schema().as_ref(), &arrow_schema)
+            {
+                return Err(KernelError::schema(
+                    "Write input batch schema does not match the declared schema",
+                ));
+            }
+            validate_file_values_for_write(&batch, write_schema)?;
+            Ok(batch)
+        });
+        to_parquet_bytes(schema, options, batches)
+    }
+
+    /// Compares Arrow schemas by ordered fields, ignoring field metadata.
+    fn arrow_schemas_equal_ignoring_metadata(left: &ArrowSchema, right: &ArrowSchema) -> bool {
+        left.fields().len() == right.fields().len()
+            && left
+                .fields()
+                .iter()
+                .zip(right.fields().iter())
+                .all(|(left, right)| Self::arrow_fields_equal_ignoring_metadata(left, right))
+    }
+
+    /// Compares Arrow fields by name, nullability, and data type, ignoring field metadata.
+    fn arrow_fields_equal_ignoring_metadata(left: &FieldRef, right: &FieldRef) -> bool {
+        left.name() == right.name()
+            && left.is_nullable() == right.is_nullable()
+            && Self::arrow_data_types_equal_ignoring_metadata(left.data_type(), right.data_type())
+    }
+
+    /// Compares Arrow data types recursively, ignoring metadata on struct, list, and map fields.
+    /// Other types compare exactly, including their parameters.
+    fn arrow_data_types_equal_ignoring_metadata(
+        left: &ArrowDataType,
+        right: &ArrowDataType,
+    ) -> bool {
+        match (left, right) {
+            (ArrowDataType::Struct(left), ArrowDataType::Struct(right)) => {
+                left.len() == right.len()
+                    && left.iter().zip(right.iter()).all(|(left, right)| {
+                        Self::arrow_fields_equal_ignoring_metadata(left, right)
+                    })
+            }
+            (ArrowDataType::List(left), ArrowDataType::List(right))
+            | (ArrowDataType::LargeList(left), ArrowDataType::LargeList(right))
+            | (ArrowDataType::ListView(left), ArrowDataType::ListView(right))
+            | (ArrowDataType::LargeListView(left), ArrowDataType::LargeListView(right)) => {
+                Self::arrow_fields_equal_ignoring_metadata(left, right)
+            }
+            (
+                ArrowDataType::FixedSizeList(left, left_size),
+                ArrowDataType::FixedSizeList(right, right_size),
+            ) => left_size == right_size && Self::arrow_fields_equal_ignoring_metadata(left, right),
+            (ArrowDataType::Map(left, left_sorted), ArrowDataType::Map(right, right_sorted)) => {
+                left_sorted == right_sorted
+                    && Self::arrow_fields_equal_ignoring_metadata(left, right)
+            }
+            _ => left == right,
+        }
+    }
+
+    fn eval_write_multi_file_parquet<'a>(
+        &self,
+        write: &WriteMultiFileParquet,
+        input: impl Iterator<Item = &'a RecordBatch>,
+    ) -> KernelResult<Vec<RecordBatch>> {
+        let (schema, options) = Self::parquet_schema_and_options(
+            &write.write_schema,
+            write.compression_codec,
+            write.data_page_format,
+        )?;
+        // Buffer encoded files so a later schema mismatch, even in an empty batch, leaves no files.
+        let aggregate = stats_aggregate(
+            &write.stats_agg,
+            &write.write_schema,
+            &write.output_schema,
+            &FILE_META_SCHEMA,
+        )?;
+        let serialize = |batches: &[RecordBatch]| -> KernelResult<_> {
+            if batches.iter().all(|batch| batch.num_rows() == 0) {
+                return Ok(None);
+            }
+            let bytes = Self::generate_parquet_bytes(
+                &write.write_schema,
+                schema.clone(),
+                options.clone(),
+                batches.iter(),
+            )?;
+            let stats = if aggregate.aggs.is_empty() {
+                Vec::new()
+            } else {
+                eval_aggregate(&aggregate, batches)?
+            };
+            Ok(Some((bytes, stats)))
+        };
+        let mut files = Vec::new();
+        let mut batches = Vec::new();
+        let mut rows = 0u64;
+        for batch in input {
+            if !Self::arrow_schemas_equal_ignoring_metadata(
+                batch.schema().as_ref(),
+                schema.as_ref(),
+            ) {
+                return Err(KernelError::schema(
+                    "WriteMultiFileParquet input schema does not match",
+                ));
+            }
+            batches.push(batch.clone());
+            rows = rows.saturating_add(batch.num_rows() as u64);
+            if write
+                .target_rows_per_file
+                .is_some_and(|target| rows >= target.get())
+            {
+                files.extend(serialize(&batches)?);
+                batches.clear();
+                rows = 0;
+            }
+        }
+        if !batches.is_empty() {
+            files.extend(serialize(&batches)?);
+        }
+        let output_schema: Arc<ArrowSchema> =
+            Arc::new(write.output_schema.as_ref().try_into_arrow()?);
+        let mut output = Vec::new();
+        for (bytes, stats) in files {
+            let path = write.generate_file_url()?;
+            let meta = self.write_file_result(&path, bytes.into(), false)?;
+            output.push(append_stats(output_schema.clone(), meta, &stats)?);
+        }
+        Ok(output)
     }
 
     fn write_file_result(
@@ -607,6 +767,62 @@ fn dynamic_scan_files(
     Ok(files)
 }
 
+/// Builds the ungrouped aggregate computing a write's `stats_agg` from its resolved
+/// `output_schema`. Errors unless `output_schema` is `descriptor_schema` followed by each
+/// statistic's output field over `write_schema`, in `stats_agg` order and ignoring field metadata,
+/// so the executor rejects an inconsistent node before writing.
+fn stats_aggregate(
+    stats_agg: &[StatsAgg],
+    write_schema: &StructType,
+    output_schema: &SchemaRef,
+    descriptor_schema: &SchemaRef,
+) -> KernelResult<Aggregate> {
+    let file_fields = descriptor_schema.num_fields();
+    let resolves = |(field, stats): (&StructField, &StatsAgg)| {
+        stats
+            .agg
+            .output_field(write_schema, Some(stats.name.clone()))
+            .is_ok_and(|expected| fields_equal_ignoring_metadata(field, &expected))
+    };
+    let consistent = output_schema.num_fields() == file_fields + stats_agg.len()
+        && output_schema
+            .fields()
+            .take(file_fields)
+            .eq(descriptor_schema.fields())
+        && output_schema
+            .fields()
+            .skip(file_fields)
+            .zip(stats_agg)
+            .all(resolves);
+    if !consistent {
+        return Err(KernelError::schema(
+            "Write output schema must be file metadata followed by its statistics",
+        ));
+    }
+    Ok(Aggregate {
+        group_by: vec![],
+        aggs: stats_agg.iter().map(|stats| stats.agg.clone()).collect(),
+        schema: Arc::new(StructType::try_new(
+            output_schema.fields().skip(file_fields).cloned(),
+        )?),
+    })
+}
+
+/// Appends a write's single-row statistics batch, if any, to its file metadata row.
+fn append_stats(
+    output_schema: Arc<ArrowSchema>,
+    meta: RecordBatch,
+    stats: &[RecordBatch],
+) -> KernelResult<RecordBatch> {
+    let columns = meta
+        .columns()
+        .iter()
+        .chain(stats.iter().flat_map(|batch| batch.columns()))
+        .cloned()
+        .collect_vec();
+    Ok(RecordBatch::try_new(output_schema, columns)?)
+}
+
 fn eval_project(project: Project, input: &[RecordBatch]) -> KernelResult<Vec<RecordBatch>> {
     let Some(first_batch) = input.first() else {
         return Ok(vec![]);
@@ -773,15 +989,23 @@ fn values_to_record_batch(values: Values) -> KernelResult<RecordBatch> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZero;
+
+    use prost::Message as _;
     use rstest::rstest;
     use test_utils::assert_batches_sorted_eq;
     use url::Url;
+    use uuid::Uuid;
 
     use super::*;
+    use crate::CollectInto;
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
     use crate::arrow::array::{AsArray, StructArray};
     use crate::arrow::buffer::{BooleanBuffer, NullBuffer};
+    #[cfg(feature = "arrow-60")]
+    use crate::arrow::compute::concat_batches;
     use crate::arrow::datatypes::{DataType as ArrowDataType, Field, Int64Type};
+    use crate::arrow::util::pretty::pretty_format_batches;
     use crate::engine::arrow_utils::parse_json_impl;
     #[cfg(feature = "arrow-60")]
     use crate::engine::file_groups;
@@ -794,8 +1018,9 @@ mod tests {
     use crate::parquet::basic::{Compression, LogicalType, PageType};
     use crate::parquet::file::reader::FileReader;
     use crate::parquet::file::serialized_reader::SerializedFileReader;
-    use crate::plans::ir::nodes::{Agg, ParquetDataPageFormat, StatsAgg};
-    use crate::plans::{PlanBuilder, PlanExecutorExt};
+    use crate::plans::ir::nodes::{Agg, FILE_META_SCHEMA, ParquetDataPageFormat, StatsAgg};
+    use crate::plans::proto::plan as proto_plan;
+    use crate::plans::{FileNamer, PlanBuilder, PlanExecutorExt};
     use crate::schema::{MapType, MetadataValue, StructField, ToSchema as _, schema, schema_ref};
     use crate::table_properties::ParquetCompressionCodec;
     use crate::unit_test_utils::assert_result_error_with_message;
@@ -808,17 +1033,20 @@ mod tests {
         file_type: FileType,
     ) -> KernelResult<Plan> {
         let inputs = Vec::from_iter(inputs);
+        let schema = inputs[0].schema().clone();
         match file_type {
-            FileType::Json => PlanBuilder::write_json(inputs, path.clone(), overwrite, ordered),
-            FileType::Parquet => {
-                let schema = inputs[0].schema().clone();
-                PlanBuilder::write_parquet(
-                    inputs,
-                    WriteParquet::new(schema, path.clone())
-                        .with_overwrite(overwrite)
-                        .with_ordered(ordered),
-                )
-            }
+            FileType::Json => PlanBuilder::write_json(
+                inputs,
+                WriteJson::new(path.clone())
+                    .with_overwrite(overwrite)
+                    .with_ordered(ordered),
+            ),
+            FileType::Parquet => PlanBuilder::write_parquet(
+                inputs,
+                WriteParquet::new(schema, path.clone())
+                    .with_overwrite(overwrite)
+                    .with_ordered(ordered),
+            ),
         }?
         .build()
     }
@@ -835,14 +1063,26 @@ mod tests {
                 .eq(plan.schema.fields().take(FILE_META_SCHEMA.num_fields()))
         );
         let output_schema: ArrowSchema = plan.schema.as_ref().try_into_arrow()?;
-        let (file_type, path, schema) = match &plan.nodes.last().unwrap().op {
-            Operator::WriteJson(write) => (FileType::Json, &write.file_path, &write.schema),
-            Operator::WriteParquet(write) => {
-                (FileType::Parquet, &write.file_path, &write.write_schema)
-            }
-            _ => panic!("expected a write"),
-        };
-        let (path, schema) = (path.clone(), schema.clone());
+        let (file_type, path, schema) = plan
+            .nodes
+            .iter()
+            .rev()
+            .find_map(|node| match &node.op {
+                Operator::WriteJson(write) => {
+                    Some((FileType::Json, Some(&write.file_path), &write.write_schema))
+                }
+                Operator::WriteParquet(write) => Some((
+                    FileType::Parquet,
+                    Some(&write.file_path),
+                    &write.write_schema,
+                )),
+                Operator::WriteMultiFileParquet(write) => {
+                    Some((FileType::Parquet, None, &write.write_schema))
+                }
+                _ => None,
+            })
+            .expect("expected a write");
+        let (path, schema) = (path.cloned(), schema.clone());
         let read_schema: ArrowSchema = schema.as_ref().try_into_arrow()?;
         let meta_schema: Arc<ArrowSchema> =
             Arc::new(FileMeta::schema_ref().as_ref().try_into_arrow()?);
@@ -863,6 +1103,7 @@ mod tests {
             Ok(Box::new(ArrowEngineData::new(metadata)) as Box<dyn crate::EngineData>)
         });
         let meta = FileMeta::collect_batches(data)?;
+        let path = path.unwrap_or_else(|| meta.location.clone());
         assert_eq!(meta, executor.storage.head(&path)?);
         assert_eq!(
             meta.size,
@@ -887,10 +1128,10 @@ mod tests {
         #[values(false, true)] ordered: bool,
         #[values(false, true)] in_memory: bool,
         #[values(false, true)] overwrite: bool,
-    ) -> KernelResult<()> {
-        let dir = tempfile::tempdir()?;
+    ) -> crate::Result<()> {
+        let dir = tempfile::tempdir().map_err(KernelError::from)?;
         let path = if in_memory {
-            Url::parse("memory:///nested/output")?
+            Url::parse("memory:///nested/output").map_err(KernelError::from)?
         } else {
             Url::from_file_path(dir.path().join("nested/output")).unwrap()
         };
@@ -986,12 +1227,12 @@ mod tests {
     #[rstest]
     fn write_rejects_empty_input(
         #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
-    ) -> KernelResult<()> {
+    ) -> crate::Result<()> {
         let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
         let input =
             PlanBuilder::values(schema_ref! { not_null "id": LONG }, vec![vec![1i64.into()]])?
                 .filter(Predicate::FALSE)?;
-        let path = Url::parse("memory:///output")?;
+        let path = Url::parse("memory:///output").map_err(KernelError::from)?;
         let original = Bytes::from_static(b"original contents");
         executor.storage.put(&path, original.clone(), false)?;
         let plan = write_plan([input], &path, true, false, file_type)?;
@@ -1004,16 +1245,138 @@ mod tests {
     }
 
     #[rstest]
-    #[case::wrong_type(schema_ref! { not_null "id": STRING }, "bad".into())]
-    #[case::missing_field(schema_ref! { not_null "other": LONG }, 1i64.into())]
-    #[case::wrong_nullability(schema_ref! { nullable "id": LONG }, 1i64.into())]
-    fn write_json_rejects_mismatched_batch_without_writing(
+    fn write_returns_statistics_over_all_inputs(
+        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
+    ) -> crate::Result<()> {
+        // GIVEN: commit-shaped add/remove rows, where add "b" has no size. The write inputs are an
+        // empty filtered copy of the rows and then the same three rows twice.
+        let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
+        let path = Url::parse("memory:///output").map_err(KernelError::from)?;
+        let file = schema! { not_null "path": STRING, nullable "size": LONG };
+        let schema = schema_ref! { nullable "add": (file.clone()), nullable "remove": (file) };
+        let batch = parse_json_impl(
+            &StringArray::from(vec![
+                r#"{"add":{"path":"a","size":10}}"#,
+                r#"{"add":{"path":"b"}}"#,
+                r#"{"remove":{"path":"c","size":5}}"#,
+            ]),
+            schema.clone(),
+        )?;
+        let rows =
+            PlanBuilder::relation_source(executor.create_ref("rows", schema.clone(), batch)?);
+        let inputs = [rows.clone().filter(Predicate::FALSE)?, rows.clone(), rows];
+        let stats_agg = [
+            StatsAgg::new("num_actions", Agg::CountStar),
+            StatsAgg::new("num_adds", Agg::count(column_name!("add"))),
+            StatsAgg::new("add_bytes", Agg::sum(column_name!("add.size"))),
+            StatsAgg::new("num_removes", Agg::count(column_name!("remove"))),
+            StatsAgg::new("remove_bytes", Agg::sum(column_name!("remove.size"))),
+        ];
+
+        // WHEN: one write with action counts and byte sums consumes all three inputs
+        let plan = match file_type {
+            FileType::Json => {
+                PlanBuilder::write_json(inputs, WriteJson::new(path).with_stats_agg(stats_agg))
+            }
+            FileType::Parquet => PlanBuilder::write_parquet(
+                inputs,
+                WriteParquet::new(schema, path).with_stats_agg(stats_agg),
+            ),
+        }?
+        .build()?;
+
+        // THEN: the file holds both copies of each row, and the statistics cover both copies. The
+        // counts skip null structs and the sums skip the missing size.
+        #[rustfmt::skip]
+        let expected_rows = &[
+            "+---------------------+--------------------+",
+            "| add                 | remove             |",
+            "+---------------------+--------------------+",
+            "|                     | {path: c, size: 5} |",
+            "|                     | {path: c, size: 5} |",
+            "| {path: a, size: 10} |                    |",
+            "| {path: a, size: 10} |                    |",
+            "| {path: b, size: }   |                    |",
+            "| {path: b, size: }   |                    |",
+            "+---------------------+--------------------+",
+        ];
+        #[rustfmt::skip]
+        let expected_stats = &[
+            "+-------------+----------+-----------+-------------+--------------+",
+            "| num_actions | num_adds | add_bytes | num_removes | remove_bytes |",
+            "+-------------+----------+-----------+-------------+--------------+",
+            "| 6           | 4        | 20        | 2           | 10           |",
+            "+-------------+----------+-----------+-------------+--------------+",
+        ];
+        write_and_check_output(&executor, plan, expected_rows, expected_stats)?;
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::unresolved(vec![], vec![StatsAgg::new("n", Agg::CountStar)])]
+    #[case::changed_type(vec![StatsAgg::new("n", Agg::CountStar)],
+        vec![StatsAgg::new("n", Agg::min(column_name!("name")))])]
+    fn write_rejects_inconsistent_statistics_without_writing(
+        #[case] resolved: Vec<StatsAgg>,
+        #[case] replacement: Vec<StatsAgg>,
+        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
+    ) -> crate::Result<()> {
+        // GIVEN: a write whose statistics were replaced after the builder resolved its output
+        // schema, so the output schema lacks a statistics column or declares it with the type and
+        // nullability of a different statistic of the same name
+        let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
+        let path = Url::parse("memory:///output").map_err(KernelError::from)?;
+        let schema = schema_ref! { not_null "id": LONG, nullable "name": STRING };
+        let input = PlanBuilder::values(schema.clone(), vec![vec![1i64.into(), "a".into()]])?;
+        let mut plan = match file_type {
+            FileType::Json => PlanBuilder::write_json(
+                [input],
+                WriteJson::new(path.clone()).with_stats_agg(resolved),
+            ),
+            FileType::Parquet => PlanBuilder::write_parquet(
+                [input],
+                WriteParquet::new(schema, path.clone()).with_stats_agg(resolved),
+            ),
+        }?
+        .build()?;
+        match &mut plan.nodes.last_mut().unwrap().op {
+            Operator::WriteJson(write) => write.stats_agg = replacement,
+            Operator::WriteParquet(write) => write.stats_agg = replacement,
+            _ => panic!("expected a write"),
+        }
+
+        // WHEN: the executor runs the write
+        let result = executor.execute_op(Operation::QueryPlan(plan));
+
+        // THEN: it rejects the inconsistent node before creating the destination
+        assert!(matches!(result, Err(KernelError::Schema(message))
+            if message.contains("followed by its statistics")));
+        assert!(executor.storage.head(&path).is_err());
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::wrong_type(schema_ref! { not_null "id": STRING }, "bad".into(), false)]
+    #[case::missing_field(schema_ref! { not_null "other": LONG }, 1i64.into(), false)]
+    #[case::wrong_nullability(schema_ref! { nullable "id": LONG }, 1i64.into(), false)]
+    #[case::metadata_only(
+        schema_ref! { (StructField::not_null("id", DataType::LONG).with_metadata([("tag", "other")])) },
+        1i64.into(), true
+    )]
+    #[case::unparseable_field_id_metadata(
+        schema_ref! { (StructField::not_null("id", DataType::LONG)
+            .with_metadata([("parquet.field.id", "not-a-number")])) },
+        1i64.into(), true
+    )]
+    fn write_json_checks_batch_schema_before_writing(
         #[case] schema: SchemaRef,
         #[case] value: Scalar,
+        #[case] accepted: bool,
         #[values(false, true)] valid_prefix: bool,
-    ) -> KernelResult<()> {
+    ) -> crate::Result<()> {
+        // GIVEN: an existing destination and batches declared with a matching schema.
         let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
-        let path = Url::parse("memory:///output")?;
+        let path = Url::parse("memory:///output").map_err(KernelError::from)?;
         let original = Bytes::from_static(b"original contents");
         executor.storage.put(&path, original.clone(), false)?;
         let inputs = (0..=usize::from(valid_prefix))
@@ -1026,20 +1389,657 @@ mod tests {
         let Operator::Values(values) = &mut plan.nodes[last_input].op else {
             panic!("expected Values");
         };
+        // WHEN: the executor receives the case's schema for the last input batch.
         values.schema = schema;
         values.rows = vec![vec![value]];
-        assert!(matches!(
-            executor.execute_op(Operation::QueryPlan(plan)),
-            Err(KernelError::Schema(_))
-        ));
+        let result = executor.execute_op(Operation::QueryPlan(plan));
+
+        // THEN: metadata differences are accepted; structural mismatches preserve the destination.
+        if accepted {
+            result?;
+            let expected = "{\"id\":1}\n".repeat(1 + usize::from(valid_prefix));
+            assert_eq!(
+                get_bytes(executor.storage.store(), &path)?,
+                Bytes::from(expected)
+            );
+        } else {
+            assert!(matches!(result, Err(KernelError::Schema(_))));
+            assert_eq!(get_bytes(executor.storage.store(), &path)?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn write_parquet_rejects_reordered_batch_schema_without_writing() -> KernelResult<()> {
+        // GIVEN: an existing destination and a union whose second input reorders the fields.
+        let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
+        let path = Url::parse("memory:///output")?;
+        let original = Bytes::from_static(b"original contents");
+        executor.storage.put(&path, original.clone(), false)?;
+        let ab = PlanBuilder::values(
+            schema_ref! { nullable "a": LONG, nullable "b": LONG },
+            vec![vec![1i64.into(), 10i64.into()]],
+        )?;
+        let ba = PlanBuilder::values(
+            schema_ref! { nullable "b": LONG, nullable "a": LONG },
+            vec![vec![20i64.into(), 2i64.into()]],
+        )?;
+        let write = WriteParquet::new(
+            schema_ref! { nullable "a": LONG, nullable "b": LONG },
+            path.clone(),
+        )
+        .with_overwrite(true);
+
+        // WHEN: a union of both inputs feeds the Parquet write.
+        let rows = PlanBuilder::union_all([ab, ba])?;
+        let plan = PlanBuilder::write_parquet([rows], write)?.build()?;
+        let result = executor.execute_op(Operation::QueryPlan(plan));
+
+        // THEN: the writer rejects the reordered batch and preserves the destination.
+        assert!(matches!(result, Err(KernelError::Schema(_))));
         assert_eq!(get_bytes(executor.storage.store(), &path)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn write_json_accepts_nested_metadata_only_difference() -> KernelResult<()> {
+        // GIVEN: an existing destination and a batch whose nested field metadata differs.
+        let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
+        let path = Url::parse("memory:///output")?;
+        let original = Bytes::from_static(b"original contents");
+        executor.storage.put(&path, original.clone(), false)?;
+        let inputs = [PlanBuilder::values(
+            schema_ref! { nullable "s": { not_null "id": LONG } },
+            vec![vec![Scalar::Struct(StructData::try_new(
+                schema_ref! { not_null "id": LONG },
+                vec![1i64.into()],
+            )?)]],
+        )?];
+        let mut plan = write_plan(inputs, &path, true, false, FileType::Json)?;
+        let last_input = *plan.nodes.last().unwrap().inputs.last().unwrap();
+        let Operator::Values(values) = &mut plan.nodes[last_input].op else {
+            panic!("expected Values");
+        };
+        // WHEN: the input batch carries metadata only on its nested field.
+        values.schema = schema_ref! {
+            nullable "s": { (StructField::not_null("id", DataType::LONG).with_metadata([("tag", "other")])) },
+        };
+        values.rows = vec![vec![Scalar::Struct(StructData::try_new(
+            schema_ref! { (StructField::not_null("id", DataType::LONG).with_metadata([("tag", "other")])) },
+            vec![1i64.into()],
+        )?)]];
+
+        // THEN: the write succeeds and the destination holds the row.
+        executor.execute_op(Operation::QueryPlan(plan))?;
+        assert_eq!(
+            get_bytes(executor.storage.store(), &path)?,
+            Bytes::from_static(b"{\"s\":{\"id\":1}}\n")
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    fn write_rejects_late_statistic_error_before_publishing(
+        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
+    ) -> KernelResult<()> {
+        // GIVEN: rows whose SUM overflows during write statistics.
+        let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
+        let path = Url::parse("memory:///output")?;
+        let input = PlanBuilder::values(
+            schema_ref! { not_null "id": LONG },
+            vec![vec![(i64::MAX - 1).into()], vec![2i64.into()]],
+        )?;
+        let stats = [StatsAgg::new("sum", Agg::sum(column_name!("id")))];
+        let schema = schema_ref! { not_null "id": LONG };
+        let plan = match file_type {
+            FileType::Json => {
+                PlanBuilder::write_json([input], WriteJson::new(path.clone()).with_stats_agg(stats))
+            }
+            FileType::Parquet => PlanBuilder::write_parquet(
+                [input],
+                WriteParquet::new(schema, path.clone()).with_stats_agg(stats),
+            ),
+        }?
+        .build()?;
+
+        // WHEN: the statistics evaluation fails before the file is published.
+        let result = executor.execute_op(Operation::QueryPlan(plan));
+
+        // THEN: the error is returned and nothing is published.
+        assert!(result.is_err());
+        assert!(executor.storage.head(&path).is_err());
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::list(|field| ArrowDataType::List(field))]
+    #[case::large_list(|field| ArrowDataType::LargeList(field))]
+    #[case::list_view(|field| ArrowDataType::ListView(field))]
+    #[case::large_list_view(|field| ArrowDataType::LargeListView(field))]
+    #[case::fixed_size_list(|field| ArrowDataType::FixedSizeList(field, 3))]
+    #[case::map_value(|field| ArrowDataType::Map(
+        Field::new("entries", ArrowDataType::Struct(vec![
+            Field::new("key", ArrowDataType::Int64, false).into(), field,
+        ].into()), false).into(), false,
+    ))]
+    #[case::struct_(|field| ArrowDataType::Struct(vec![field].into()))]
+    fn arrow_schema_comparison_recurses_containers(
+        #[case] container: fn(FieldRef) -> ArrowDataType,
+    ) {
+        let plain = |name: &str| FieldRef::from(Field::new(name, ArrowDataType::Int64, true));
+        let metadata = std::collections::HashMap::from([("k".to_owned(), "v".to_owned())]);
+        let tagged =
+            FieldRef::from(Field::new("a", ArrowDataType::Int64, true).with_metadata(metadata));
+        // Metadata is ignored inside containers; a renamed child is a mismatch.
+        assert!(SyncPlanExecutor::arrow_data_types_equal_ignoring_metadata(
+            &container(plain("a")),
+            &container(tagged),
+        ));
+        assert!(!SyncPlanExecutor::arrow_data_types_equal_ignoring_metadata(
+            &container(plain("a")),
+            &container(plain("b")),
+        ));
+        let nested = |names: [&str; 2]| {
+            FieldRef::from(Field::new(
+                "s",
+                ArrowDataType::Struct(names.map(plain).to_vec().into()),
+                true,
+            ))
+        };
+        assert!(!SyncPlanExecutor::arrow_data_types_equal_ignoring_metadata(
+            &container(nested(["a", "b"])),
+            &container(nested(["b", "a"])),
+        ));
+    }
+
+    #[test]
+    fn arrow_schema_comparison_checks_container_parameters() {
+        let field = || FieldRef::from(Field::new("a", ArrowDataType::Int64, true));
+        assert!(!SyncPlanExecutor::arrow_data_types_equal_ignoring_metadata(
+            &ArrowDataType::FixedSizeList(field(), 3),
+            &ArrowDataType::FixedSizeList(field(), 4),
+        ));
+        assert!(!SyncPlanExecutor::arrow_data_types_equal_ignoring_metadata(
+            &ArrowDataType::Map(field(), false),
+            &ArrowDataType::Map(field(), true),
+        ));
+    }
+
+    /// In-memory or temporary-directory storage with its executor and base URL.
+    fn storage_and_executor(
+        in_memory: bool,
+        memory_base: &str,
+    ) -> KernelResult<(Option<tempfile::TempDir>, SyncPlanExecutor, Url)> {
+        let dir = if in_memory {
+            None
+        } else {
+            Some(tempfile::tempdir()?)
+        };
+        let base = match &dir {
+            Some(dir) => Url::from_directory_path(dir.path()).unwrap(),
+            None => Url::parse(memory_base).map_err(KernelError::from)?,
+        };
+        let executor = SyncPlanExecutor::new(in_memory.then(|| Arc::new(InMemory::new()) as _));
+        Ok((dir, executor, base))
+    }
+
+    /// Pretty-formats `values` rows of `schema` as sorted expected table lines.
+    fn expected_table(schema: SchemaRef, values: Vec<Vec<Scalar>>) -> KernelResult<Vec<String>> {
+        let batch = values_to_record_batch(Values::new(schema, values))?;
+        let formatted = pretty_format_batches(&[batch])?.to_string();
+        let mut lines: Vec<String> = formatted.trim().lines().map(str::to_owned).collect();
+        let num_lines = lines.len();
+        if num_lines > 3 {
+            lines.as_mut_slice()[2..num_lines - 1].sort_unstable();
+        }
+        Ok(lines)
+    }
+
+    /// Reads one stored Parquet file's rows.
+    fn read_parquet_batches(bytes: Bytes) -> KernelResult<Vec<RecordBatch>> {
+        Ok(ParquetRecordBatchReaderBuilder::try_new(bytes)?
+            .build()?
+            .collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// A multi-file Parquet write with fresh UUID names beneath `base`.
+    fn multi_write(
+        schema: SchemaRef,
+        base: Url,
+        stats_agg: impl CollectInto<Vec<StatsAgg>>,
+    ) -> crate::Result<WriteMultiFileParquet> {
+        WriteMultiFileParquet::try_new(
+            schema,
+            base,
+            FileNamer::UuidParquet { prefix: None },
+            stats_agg,
+        )
+    }
+
+    /// Builds one filtered single-row values input per id. `input_kind` selects absent inputs or
+    /// flattens everything into a retained relation, possibly with an empty stream.
+    fn id_inputs(
+        executor: &SyncPlanExecutor,
+        schema: &SchemaRef,
+        ids: &[Option<i64>],
+        input_kind: &str,
+    ) -> KernelResult<Vec<PlanBuilder>> {
+        let mut inputs = ids
+            .iter()
+            .map(|id| {
+                if input_kind == "absent" {
+                    return PlanBuilder::values(schema.clone(), vec![]);
+                }
+                PlanBuilder::values(schema.clone(), vec![vec![id.unwrap_or_default().into()]])?
+                    .filter(Predicate::literal(id.is_some()))
+            })
+            .collect::<KernelResult<Vec<_>>>()?;
+        if input_kind == "retained" {
+            let batches = PlanBuilder::union_all(inputs)?.build()?;
+            inputs = vec![PlanBuilder::relation_source(
+                executor.execute_and_retain("inputs", batches)?,
+            )];
+        } else if input_kind == "empty_stream" {
+            inputs = vec![PlanBuilder::relation_source(executor.retain_relation(
+                "inputs",
+                schema.clone(),
+                vec![],
+            )?)];
+        }
+        Ok(inputs)
+    }
+
+    #[rstest]
+    #[case::no_inputs(&[], "batches")]
+    #[case::absent_relations(&[None, None], "absent")]
+    #[case::empty_batches(&[None, None], "batches")]
+    #[case::retained_empty_batches(&[None, None], "retained")]
+    #[case::retained_empty_stream(&[], "empty_stream")]
+    fn write_multi_file_parquet_without_rows_publishes_no_files(
+        #[case] ids: &[Option<i64>],
+        #[case] input_kind: &str,
+        #[values(false, true)] in_memory: bool,
+    ) -> crate::Result<()> {
+        // GIVEN: inputs with no rows; the absent cases have no present input at all.
+        let (_dir, executor, base) = storage_and_executor(in_memory, "memory:///files/")?;
+        let schema = schema_ref! { not_null "id": LONG };
+        let inputs = id_inputs(&executor, &schema, ids, input_kind)?;
+        let write = multi_write(schema, base.clone(), [])?;
+
+        // WHEN: the write executes with no rows to emit.
+        let no_present_inputs = inputs.is_empty() || input_kind == "absent";
+        let files = PlanBuilder::write_multi_file_parquet(inputs, write);
+
+        // THEN: no present input is an error; empty present inputs emit no files or rows.
+        if no_present_inputs {
+            assert_result_error_with_message(files, "at least one present input");
+        } else {
+            let actual = executor.eval_plan(files?.build()?)?;
+            assert_eq!(actual.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        }
+        assert_eq!(executor.storage.list_from(&base, None)?.count(), 0);
+        Ok(())
+    }
+
+    #[rustfmt::skip]
+    const TWO_IDS: &[&str] = &[
+        "+----+",
+        "| id |",
+        "+----+",
+        "| 1  |",
+        "| 2  |",
+        "+----+",
+    ];
+
+    #[rstest]
+    #[case::populated(&[Some(1), Some(2)], "batches")]
+    #[case::mixed(&[None, Some(1), None, Some(2), None], "batches")]
+    #[case::retained_mixed(&[None, Some(1), None, Some(2), None], "retained")]
+    fn write_multi_file_parquet_returns_stored_files_once_for_shared_consumers(
+        #[case] ids: &[Option<i64>],
+        #[case] input_kind: &str,
+        #[values(false, true)] in_memory: bool,
+    ) -> crate::Result<()> {
+        // GIVEN: populated inputs, possibly flattened into one retained relation.
+        let (_dir, executor, base) = storage_and_executor(in_memory, "memory:///files/")?;
+        let schema = schema_ref! { not_null "id": LONG };
+        let inputs = id_inputs(&executor, &schema, ids, input_kind)?;
+        let write = multi_write(schema.clone(), base.clone(), [])?;
+        let files = PlanBuilder::write_multi_file_parquet(inputs, write)?;
+        assert_eq!(files.schema(), &*FILE_META_SCHEMA);
+
+        // WHEN: two consumers execute the same configured write in one plan.
+        let plan = PlanBuilder::union_all([files.clone(), files])?.build()?;
+        let actual = executor
+            .execute_op(Operation::QueryPlan(plan))?
+            .into_data()?
+            .map(|data| data.try_into_record_batch())
+            .collect::<KernelResult<Vec<_>>>()?;
+
+        // THEN: both consumers share the one completed file; its rows read back as written.
+        let stored = executor
+            .storage
+            .list_from(&base, None)?
+            .collect::<KernelResult<Vec<_>>>()?;
+        assert_eq!(stored.len(), 1);
+        let mut rows = Vec::new();
+        for meta in &stored {
+            let bytes = get_bytes(executor.storage.store(), &meta.location)?;
+            assert_eq!(meta.size, bytes.len() as u64);
+            let name = meta.location.path_segments().unwrap().next_back().unwrap();
+            Uuid::parse_str(name.strip_suffix(".parquet").unwrap()).unwrap();
+            let row = vec![
+                meta.location.to_string().into(),
+                (meta.size as i64).into(),
+                meta.last_modified.into(),
+            ];
+            rows.extend([row.clone(), row]);
+            assert_batches_sorted_eq!(TWO_IDS, &read_parquet_batches(bytes)?);
+        }
+        let expected = expected_table(FILE_META_SCHEMA.clone(), rows)?;
+        let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+        assert_batches_sorted_eq!(expected, &actual);
+
+        // AND: a scan over the stored files reads the input rows back.
+        let read = PlanBuilder::scan_parquet(stored, &[], schema)?.build()?;
+        assert_batches_sorted_eq!(TWO_IDS, &executor.eval_plan(read)?);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::no_target(None, &[2, 3, 0, 1], &[(0..6)])]
+    #[case::combine(Some(10), &[3, 4, 3], &[(0..10)])]
+    #[case::overshoot(Some(10), &[6, 0, 6], &[(0..12)])]
+    #[case::remainder(Some(10), &[6, 6, 2], &[(0..12), (12..14)])]
+    #[case::undershoot(Some(10), &[3, 4], &[(0..7)])]
+    #[case::oversized_batch(Some(10), &[25], &[(0..25)])]
+    #[case::small_target(Some(1), &[2, 3], &[(0..2), (2..5)])]
+    #[case::largest_target(Some(u64::MAX), &[2, 3], &[(0..5)])]
+    #[case::empty_batches(Some(10), &[0, 0], &[])]
+    #[case::empty_batches_without_target(None, &[0, 0], &[])]
+    #[allow(
+        clippy::single_range_in_vec_init,
+        reason = "Each range describes one output file."
+    )]
+    fn write_multi_file_parquet_groups_whole_batches_toward_row_target(
+        #[case] target_rows: Option<u64>,
+        #[case] batch_sizes: &[usize],
+        #[case] expected_files: &[std::ops::Range<i64>],
+    ) -> crate::Result<()> {
+        // GIVEN: batches of distinct rows and an optional row-count target.
+        let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
+        let base = Url::parse("memory:///files/").map_err(KernelError::from)?;
+        let schema = schema_ref! { not_null "id": LONG };
+        let mut next_id = 0i64;
+        let inputs = batch_sizes
+            .iter()
+            .map(|&size| {
+                let rows = (0..size.max(1))
+                    .map(|_| {
+                        let id = next_id;
+                        next_id += i64::from(size != 0);
+                        vec![id.into()]
+                    })
+                    .collect();
+                PlanBuilder::values(schema.clone(), rows)?.filter(Predicate::literal(size != 0))
+            })
+            .collect::<KernelResult<Vec<_>>>()?;
+        let mut write = multi_write(
+            schema.clone(),
+            base.clone(),
+            [
+                StatsAgg::new("count", Agg::CountStar),
+                StatsAgg::new("minimum", Agg::min(column_name!("id"))),
+                StatsAgg::new("maximum", Agg::max(column_name!("id"))),
+            ],
+        )?;
+        if let Some(target_rows) = target_rows {
+            write = write.with_target_rows_per_file(NonZero::new(target_rows).unwrap());
+        }
+        let files = PlanBuilder::write_multi_file_parquet(inputs, write)?;
+
+        // WHEN: two consumers share the write and read each descriptor's file with its statistics.
+        let read_schema = schema_ref! {
+            not_null "id": LONG,
+            not_null "count": LONG,
+            nullable "minimum": LONG,
+            nullable "maximum": LONG,
+        };
+        let scan = DynamicScan {
+            schema: read_schema.clone(),
+            file_type: FileType::Parquet,
+            base_url: base.clone(),
+            file_constant_columns: ["count", "minimum", "maximum"].map(str::to_owned).to_vec(),
+            path_column: column_name!("location"),
+            file_size_column: column_name!("size"),
+            last_modified_column: column_name!("last_modified"),
+            dv_column: None,
+        };
+        let plan = PlanBuilder::union_all([files.clone(), files])?
+            .dynamic_scan(scan)?
+            .build()?;
+        let actual = executor.eval_plan(plan)?;
+
+        // THEN: every file's rows carry that same file's count, minimum and maximum.
+        if expected_files.is_empty() {
+            assert_eq!(actual.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        } else {
+            let rows = expected_files
+                .iter()
+                .flat_map(|range| {
+                    range.clone().flat_map(move |id| {
+                        let row = vec![
+                            id.into(),
+                            (range.end - range.start).into(),
+                            range.start.into(),
+                            (range.end - 1).into(),
+                        ];
+                        [row.clone(), row]
+                    })
+                })
+                .collect();
+            let expected = expected_table(read_schema, rows)?;
+            let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+            assert_batches_sorted_eq!(expected, &actual);
+        }
+
+        // AND: shared consumers write only the expected number of files.
+        assert_eq!(
+            executor.storage.list_from(&base, None)?.count(),
+            expected_files.len()
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::wrong_type(schema_ref! { not_null "id": STRING }, vec![vec!["bad".into()]])]
+    #[case::wrong_type_empty_batch(schema_ref! { not_null "id": STRING }, vec![])]
+    #[case::wrong_nullability(schema_ref! { nullable "id": LONG }, vec![vec![1i64.into()]])]
+    #[case::missing_field(schema_ref! { not_null "other": LONG }, vec![vec![1i64.into()]])]
+    fn write_multi_file_parquet_rejects_late_mismatched_batch_before_publishing(
+        #[case] invalid_schema: SchemaRef,
+        #[case] invalid_rows: Vec<Vec<Scalar>>,
+        #[values(false, true)] in_memory: bool,
+    ) -> crate::Result<()> {
+        // GIVEN: a full target-sized batch followed by an invalid, possibly empty batch.
+        let (_dir, executor, base) = storage_and_executor(in_memory, "memory:///files/")?;
+        let schema = schema_ref! { not_null "id": LONG };
+        let valid = values_to_record_batch(Values::new(schema.clone(), vec![vec![1i64.into()]]))?;
+        let invalid = values_to_record_batch(Values::new(invalid_schema, invalid_rows))?;
+        let write = multi_write(schema, base.clone(), [])?
+            .with_target_rows_per_file(NonZero::new(1).unwrap());
+
+        // WHEN: execution reaches the invalid batch after completing the first file in memory.
+        let error = executor
+            .eval_write_multi_file_parquet(&write, [&valid, &invalid].into_iter())
+            .expect_err("mismatched input must fail");
+
+        // THEN: validation fails before any file is published.
+        assert!(matches!(error.without_backtrace(), KernelError::Schema(_)));
+        assert_eq!(executor.storage.list_from(&base, None)?.count(), 0);
+        Ok(())
+    }
+
+    #[rstest]
+    fn write_multi_file_parquet_rejects_late_statistic_error_before_publishing(
+        #[values(false, true)] in_memory: bool,
+    ) -> crate::Result<()> {
+        // GIVEN: a valid file group followed by a group whose SUM overflows.
+        let (_dir, executor, base) = storage_and_executor(in_memory, "memory:///files/")?;
+        let schema = schema_ref! { not_null "id": LONG };
+        let inputs = [vec![0i64, 1], vec![i64::MAX, 1]]
+            .into_iter()
+            .map(|ids| {
+                PlanBuilder::values(
+                    schema.clone(),
+                    ids.into_iter().map(|id| vec![id.into()]).collect(),
+                )
+            })
+            .collect::<KernelResult<Vec<_>>>()?;
+        let write = multi_write(
+            schema,
+            base.clone(),
+            [StatsAgg::new("sum", Agg::sum(column_name!("id")))],
+        )?
+        .with_target_rows_per_file(NonZero::new(2).unwrap());
+        let plan = PlanBuilder::write_multi_file_parquet(inputs, write)?.build()?;
+
+        // WHEN: the later file's statistics fail after the earlier group was serialized.
+        let result = executor.eval_plan(plan);
+
+        // THEN: no file has been published.
+        assert_result_error_with_message(result, "overflow");
+        assert_eq!(executor.storage.list_from(&base, None)?.count(), 0);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::no_prefix(FileNamer::UuidParquet { prefix: None }, "")]
+    #[case::sidecar(FileNamer::for_sidecar(7), "00000000000000000007.checkpoint.")]
+    fn write_multi_file_parquet_serialized_namer_uses_nested_base(
+        #[case] file_namer: FileNamer,
+        #[case] expected_prefix: &str,
+        #[values(false, true)] in_memory: bool,
+    ) -> crate::Result<()> {
+        // GIVEN: cloned writers using a serialized naming strategy and an escaped output directory.
+        let (_dir, executor, base) = storage_and_executor(in_memory, "memory:///files/")?;
+        let schema = schema_ref! { not_null "id": LONG };
+        let base = base
+            .join("nested%20files/output/")
+            .map_err(KernelError::from)?;
+        let config = proto_plan::FileNamer::from(&file_namer).encode_to_vec();
+        let decoded =
+            proto_plan::FileNamer::decode(config.as_slice()).map_err(KernelError::generic_err)?;
+        let write =
+            WriteMultiFileParquet::try_new(schema.clone(), base.clone(), decoded.try_into()?, [])?;
+        let first = PlanBuilder::write_multi_file_parquet(
+            [PlanBuilder::values(
+                schema.clone(),
+                vec![vec![1i64.into()]],
+            )?],
+            write.clone(),
+        )?;
+        let second = PlanBuilder::write_multi_file_parquet(
+            [PlanBuilder::values(
+                schema.clone(),
+                vec![vec![2i64.into()]],
+            )?],
+            write,
+        )?;
+        // WHEN: both writers execute and one writer has two consumers.
+        let plan = PlanBuilder::union_all([first.clone(), first, second])?.build()?;
+        let actual = executor.eval_plan(plan)?;
+        // THEN: fresh names retain the prefix under the nested base and identify readable files.
+        let stored = executor
+            .storage
+            .list_from(&base, None)?
+            .collect::<KernelResult<Vec<_>>>()?;
+        assert_eq!(stored.len(), 2);
+        let mut names = actual
+            .iter()
+            .flat_map(|batch| {
+                batch["location"].as_string::<i32>().iter().map(|location| {
+                    location
+                        .unwrap()
+                        .strip_prefix(base.as_str())
+                        .unwrap()
+                        .to_owned()
+                })
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names.len(), 3);
+        names.dedup();
+        assert_eq!(names.len(), 2);
+        for name in names {
+            let uuid = name
+                .strip_prefix(expected_prefix)
+                .unwrap()
+                .strip_suffix(".parquet")
+                .unwrap();
+            Uuid::parse_str(uuid).unwrap();
+            assert!(
+                stored
+                    .iter()
+                    .any(|meta| meta.location == base.join(&name).unwrap())
+            );
+        }
+        let scan = PlanBuilder::scan_parquet(stored, &[], schema)?.build()?;
+        assert_batches_sorted_eq!(
+            ["+----+", "| id |", "+----+", "| 1  |", "| 2  |", "+----+"].as_slice(),
+            &executor.eval_plan(scan)?
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::file("files", None, "base URL must be hierarchical")]
+    #[case::query("files/?x", None, "base URL must be hierarchical")]
+    #[case::fragment("files/#x", None, "base URL must be hierarchical")]
+    #[case::opaque("data:files/", None, "base URL must be hierarchical")]
+    #[case::parent_prefix("files/", Some("../"), "'.' or '..' segment")]
+    #[case::absolute_prefix("files/", Some("file:///"), "nonempty relative file path")]
+    #[case::root_prefix("files/", Some("/"), "must not start with '/'")]
+    #[case::query_prefix("files/", Some("part?"), "nonempty relative file path")]
+    #[case::fragment_prefix("files/", Some("part#"), "nonempty relative file path")]
+    #[case::backslash_prefix("files/", Some("part\\"), "separate path segments")]
+    fn write_multi_file_parquet_invalid_destination_leaves_storage_untouched(
+        #[case] base_url: &str,
+        #[case] prefix: Option<&str>,
+        #[case] expected_error: &str,
+        #[values(false, true)] in_memory: bool,
+    ) -> crate::Result<()> {
+        // GIVEN: an invalid base URL or naming prefix.
+        let (_dir, executor, root) = storage_and_executor(in_memory, "memory:///test-root/")?;
+        let schema = schema_ref! { not_null "id": LONG };
+        let input = PlanBuilder::values(schema.clone(), vec![vec![1i64.into()]])?;
+        // WHEN: construction checks the base, and execution checks the generated file path.
+        let result = WriteMultiFileParquet::try_new(
+            schema,
+            root.join(base_url).map_err(KernelError::from)?,
+            FileNamer::UuidParquet {
+                prefix: prefix.map(str::to_owned),
+            },
+            [],
+        )
+        .and_then(|write| {
+            let plan = PlanBuilder::write_multi_file_parquet([input], write)?.build()?;
+            executor.eval_plan(plan).map_err(crate::Error::from)
+        });
+        // THEN: invalid destinations leave storage untouched.
+        if prefix.is_some() {
+            assert!(matches!(&result, Err(crate::Error::Kernel(error))
+                if matches!(error.without_backtrace(), KernelError::UnsupportedFileUri(_))));
+        }
+        assert_result_error_with_message(result, expected_error);
+        assert_eq!(executor.storage.list_from(&root, None)?.count(), 0);
         Ok(())
     }
 
     #[rustfmt::skip]
     #[rstest]
     #[case::scalar_without_stats(
-        &["amount"], vec![],
+        (&["amount"][..], vec![]),
         &[
             "+--------+",
             "| amount |",
@@ -1053,7 +2053,7 @@ mod tests {
         &[],
     )]
     #[case::struct_with_count(
-        &["amount", "stats"], vec![StatsAgg::new("count", Agg::CountStar)],
+        (&["amount", "stats"][..], vec![StatsAgg::new("count", Agg::CountStar)]),
         &[
             "+--------+-----------------+",
             "| amount | stats           |",
@@ -1073,14 +2073,16 @@ mod tests {
         ],
     )]
     #[case::nested_with_scalar_and_struct_stats(
-        &["amount", "stats", "items", "region"],
-        vec![
-            StatsAgg::new("count", Agg::CountStar),
-            StatsAgg::new("amount_count", Agg::count(column_name!("amount"))),
-            StatsAgg::new("amount_sum", Agg::sum(column_name!("amount"))),
-            StatsAgg::new("region_count", Agg::count(column_name!("region"))),
-            StatsAgg::new("first_stats", Agg::first_non_null(column_name!("stats"))),
-        ],
+        (
+            &["amount", "stats", "items", "region"][..],
+            vec![
+                StatsAgg::new("count", Agg::CountStar),
+                StatsAgg::new("amount_count", Agg::count(column_name!("amount"))),
+                StatsAgg::new("amount_sum", Agg::sum(column_name!("amount"))),
+                StatsAgg::new("region_count", Agg::count(column_name!("region"))),
+                StatsAgg::new("first_stats", Agg::first_non_null(column_name!("stats"))),
+            ],
+        ),
         &[
             "+--------+-----------------+----------------------+--------+",
             "| amount | stats           | items                | region |",
@@ -1100,11 +2102,11 @@ mod tests {
         ],
     )]
     fn write_parquet_writes_all_columns_and_preserves_struct_stats(
-        #[case] schema_fields: &[&str],
-        #[case] stats_agg: Vec<StatsAgg>,
+        #[case] input: (&[&str], Vec<StatsAgg>),
         #[case] expected_write: &[&str],
         #[case] expected_stats: &[&str],
         #[values(false, true)] input_has_field_ids: bool,
+        #[values(false, true)] multiple_files: bool,
         #[values(
             (None, Compression::UNCOMPRESSED),
             (Some(ParquetCompressionCodec::Uncompressed), Compression::UNCOMPRESSED),
@@ -1119,10 +2121,11 @@ mod tests {
             (Some(ParquetDataPageFormat::DataPageV1), PageType::DATA_PAGE),
             (Some(ParquetDataPageFormat::DataPageV2), PageType::DATA_PAGE_V2),
         )] page_format: (Option<ParquetDataPageFormat>, PageType),
-    ) -> KernelResult<()> {
+    ) -> crate::Result<()> {
         // GIVEN: populated nested inputs, physical field metadata and optional Parquet settings.
+        let (schema_fields, stats_agg) = input;
         let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
-        let path = Url::parse("memory:///output.parquet")?;
+        let path = Url::parse("memory:///output.parquet").map_err(KernelError::from)?;
         let stats_type = |with_ids: bool| schema! {
             (StructField::nullable("numRecords", DataType::LONG)
                 .with_metadata(with_ids.then_some(("parquet.field.id", 2i64)))),
@@ -1155,20 +2158,37 @@ mod tests {
             r#"{"region":"FR"}"#,
         ]), input_schema.clone())?;
         let rows = PlanBuilder::relation_source(executor.create_ref("rows", input_schema, batch)?);
-        // WHEN: the single-file writer executes with the requested physical options.
-        let mut write = WriteParquet::new(write_schema, path.clone()).with_stats_agg(stats_agg);
-        if let Some(codec) = codec.0 { write = write.with_compression_codec(codec); }
-        if let Some(format) = page_format.0 { write = write.with_data_page_format(format); }
-        let plan = PlanBuilder::write_parquet(
-            [rows.clone(), rows],
-            write,
-        )?
+        // WHEN: either generic writer executes with the requested physical options.
+        let plan = if multiple_files {
+            let mut write = WriteMultiFileParquet::try_new(
+                write_schema,
+                Url::parse("memory:///").map_err(KernelError::from)?,
+                FileNamer::UuidParquet { prefix: None },
+                stats_agg,
+            )?;
+            if let Some(codec) = codec.0 { write = write.with_compression_codec(codec); }
+            if let Some(format) = page_format.0 { write = write.with_data_page_format(format); }
+            PlanBuilder::write_multi_file_parquet(
+                [rows.clone(), rows],
+                write,
+            )?
+        } else {
+            let mut write = WriteParquet::new(write_schema, path.clone()).with_stats_agg(stats_agg);
+            if let Some(codec) = codec.0 { write = write.with_compression_codec(codec); }
+            if let Some(format) = page_format.0 { write = write.with_data_page_format(format); }
+            PlanBuilder::write_parquet(
+                [rows.clone(), rows],
+                write,
+            )?
+        }
         .build()?;
-        // THEN: output rows, statistics, schema and field IDs survive the codec/page selection.
+        // THEN: decoded values, statistics, schema and field IDs survive the codec/page selection.
         write_and_check_output(&executor, plan, expected_write, expected_stats)?;
-        let bytes = get_bytes(executor.storage.store(), &path)?;
+        let file = executor.storage.list_from(&Url::parse("memory:///").map_err(KernelError::from)?, None)?
+            .exactly_one().unwrap_or_else(|_| panic!("expected one output file"))?;
+        let bytes = get_bytes(executor.storage.store(), &file.location)?;
         assert_parquet_physical_options(bytes.clone(), codec.1, page_format.1)?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).map_err(KernelError::from)?;
         let fields = reader.parquet_schema().root_schema().get_fields();
         assert_eq!(fields.len(), schema_fields.len());
         assert_eq!(fields[0].get_basic_info().id(), 1);
@@ -1201,15 +2221,17 @@ mod tests {
         bytes: Bytes,
         compression: Compression,
         page_type: PageType,
-    ) -> KernelResult<()> {
-        let reader = SerializedFileReader::new(bytes)?;
+    ) -> crate::Result<()> {
+        let reader = SerializedFileReader::new(bytes).map_err(KernelError::from)?;
         for index in 0..reader.num_row_groups() {
-            let group = reader.get_row_group(index)?;
+            let group = reader.get_row_group(index).map_err(KernelError::from)?;
             for column in 0..group.num_columns() {
                 assert_eq!(group.metadata().column(column).compression(), compression);
-                let mut pages = group.get_column_page_reader(column)?;
+                let mut pages = group
+                    .get_column_page_reader(column)
+                    .map_err(KernelError::from)?;
                 let mut data_pages = 0;
-                while let Some(page) = pages.get_next_page()? {
+                while let Some(page) = pages.get_next_page().map_err(KernelError::from)? {
                     if page.page_type() != PageType::DICTIONARY_PAGE {
                         assert_eq!(page.page_type(), page_type);
                         data_pages += 1;
@@ -1239,13 +2261,14 @@ mod tests {
         "| 1  | 7     |",
         "+----+-------+",
     ])]
-    fn write_parquet_statistics_match_the_declared_schema(
+    fn write_statistics_match_the_declared_schema(
         #[case] empty_first: bool,
         #[case] expected_rows: &[&str],
         #[values(false, true)] different_metadata: bool,
-    ) -> KernelResult<()> {
+        #[values("json", "parquet", "multi_file_parquet")] writer: &str,
+    ) -> crate::Result<()> {
         let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
-        let path = Url::parse("memory:///output.parquet")?;
+        let path = Url::parse("memory:///output.parquet").map_err(KernelError::from)?;
         let input = |tag| {
             PlanBuilder::values(
                 schema_ref! {
@@ -1260,14 +2283,34 @@ mod tests {
         } else {
             Predicate::TRUE
         })?;
-        let write = PlanBuilder::write_parquet(
-            [first, input(if different_metadata { "B" } else { "A" })?],
-            WriteParquet::new(schema_ref! { nullable "id": LONG, nullable "score": LONG }, path.clone())
-                .with_stats_agg([StatsAgg::new("peak", Agg::max(column_name!("score")))]),
-        );
+        let inputs = [first, input(if different_metadata { "B" } else { "A" })?];
+        let schema = schema_ref! { nullable "id": LONG, nullable "score": LONG };
+        let stats = [StatsAgg::new("peak", Agg::max(column_name!("score")))];
+        let write = match writer {
+            "json" => PlanBuilder::write_json(
+                inputs,
+                WriteJson::new(path.clone()).with_stats_agg(stats),
+            )
+            .map_err(crate::Error::from),
+            "parquet" => PlanBuilder::write_parquet(
+                inputs,
+                WriteParquet::new(schema, path.clone()).with_stats_agg(stats),
+            )
+            .map_err(crate::Error::from),
+            "multi_file_parquet" => PlanBuilder::write_multi_file_parquet(
+                inputs,
+                WriteMultiFileParquet::try_new(
+                    schema,
+                    Url::parse("memory:///").map_err(KernelError::from)?,
+                    FileNamer::UuidParquet { prefix: None },
+                    stats,
+                )?,
+            ),
+            _ => panic!("unexpected writer {writer}"),
+        };
         if different_metadata {
-            assert!(matches!(write, Err(KernelError::Schema(_))));
-            assert!(executor.storage.head(&path).is_err());
+            assert_result_error_with_message(write, "statistics must match every input");
+            assert_eq!(executor.storage.list_from(&Url::parse("memory:///").map_err(KernelError::from)?, None)?.count(), 0);
         } else {
             let expected_stats = &[
                 "+------+",
@@ -1308,14 +2351,16 @@ mod tests {
         #[case] problem: Option<&str>,
         #[case] expected_file: &[&str],
         #[values(false, true)] valid_prefix: bool,
+        #[values(false, true)] multiple_files: bool,
         #[values(
             None, Some(ParquetDataPageFormat::DataPageV1), Some(ParquetDataPageFormat::DataPageV2),
         )]
         page_format: Option<ParquetDataPageFormat>,
-    ) -> KernelResult<()> {
-        // GIVEN: FILE values and field IDs with default or explicit codec/page options.
+    ) -> crate::Result<()> {
+        // GIVEN: FILE values and physical field IDs with optional compression and page format.
         let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
-        let path = Url::parse("memory:///output.parquet")?;
+        let base = Url::parse("memory:///").map_err(KernelError::from)?;
+        let path = base.join("output.parquet").map_err(KernelError::from)?;
         let original = Bytes::from_static(b"original contents");
         executor.storage.put(&path, original.clone(), false)?;
         let schema = schema_ref! {
@@ -1333,17 +2378,37 @@ mod tests {
                     .map(PlanBuilder::relation_source)
             })
             .collect::<KernelResult<Vec<_>>>()?;
-        // WHEN: the writer validates and persists the FILE-annotated schema.
-        let mut config = WriteParquet::new(schema.clone(), path.clone()).with_overwrite(true);
-        if let Some(format) = page_format {
-            config = config.with_compression_codec(ParquetCompressionCodec::Snappy)
-                .with_data_page_format(format);
+        // WHEN: either writer validates and persists the FILE-annotated schema.
+        let write = if multiple_files {
+            let mut write = WriteMultiFileParquet::try_new(
+                schema.clone(),
+                base.clone(),
+                FileNamer::UuidParquet { prefix: None },
+                [],
+            )?.with_target_rows_per_file(NonZero::new(1).unwrap());
+            if let Some(format) = page_format {
+                write = write.with_compression_codec(ParquetCompressionCodec::Snappy)
+                    .with_data_page_format(format);
+            }
+            PlanBuilder::write_multi_file_parquet(
+                inputs,
+                write,
+            )?
+        } else {
+            let mut write = WriteParquet::new(schema.clone(), path.clone()).with_overwrite(true);
+            if let Some(format) = page_format {
+                write = write.with_compression_codec(ParquetCompressionCodec::Snappy)
+                    .with_data_page_format(format);
+            }
+            PlanBuilder::write_parquet(
+                inputs,
+                write,
+            )?
         }
-        let write = PlanBuilder::write_parquet(inputs, config)?
-            .project_file_meta()?
-            .build()?;
-        let result = executor.execute_plan_into::<FileMeta>(write);
-        // THEN: invalid values preserve the destination; valid values retain FILE and field IDs.
+        .project_file_meta()?
+        .build()?;
+        let result = executor.execute_plan_into::<Vec<FileMeta>>(write);
+        // THEN: invalid values leave storage untouched; valid values retain FILE and field IDs.
         let problem = if cfg!(feature = "arrow-60") {
             problem
         } else {
@@ -1353,36 +2418,44 @@ mod tests {
             let error = result.expect_err("FILE write must fail");
             assert!(error.to_string().contains(problem), "{error}");
             assert_eq!(get_bytes(executor.storage.store(), &path)?, original);
+            assert_eq!(executor.storage.list_from(&base, None)?.count(), 1);
             return Ok(());
         }
         assert!(!expected_file.is_empty());
         #[cfg(feature = "arrow-60")]
         {
-            let file = result?;
-            let bytes = get_bytes(executor.storage.store(), &file.location)?;
-            assert_parquet_physical_options(
-                bytes.clone(),
-                if page_format.is_some() { Compression::SNAPPY } else { Compression::UNCOMPRESSED },
-                if page_format == Some(ParquetDataPageFormat::DataPageV2) {
-                    PageType::DATA_PAGE_V2
-                } else { PageType::DATA_PAGE },
-            )?;
-            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
-            let groups = file_groups(reader.parquet_schema().root_schema());
-            assert_eq!(groups.len(), 1);
-            assert_eq!(groups[0].path, "file");
-            assert_eq!(groups[0].id, Some(10));
-            assert_eq!(
-                groups[0].sub_field_ids,
-                (11..17).map(Some).collect::<Vec<_>>()
-            );
-            let scan = PlanBuilder::scan_parquet([file], &[], schema)?.build()?;
-            let actual = executor.eval_plan(scan)?;
-            assert_eq!(actual.len(), 1);
-            assert_eq!(actual[0].schema(), batch.schema());
-            assert_eq!(actual[0].num_rows(), 1 + usize::from(valid_prefix));
-            if valid_prefix { assert!(actual[0]["file"].is_null(0)); }
-            assert_batches_sorted_eq!(expected_file, &[actual[0].slice(usize::from(valid_prefix), 1)]);
+            let files = result?;
+            for file in &files {
+                let bytes = get_bytes(executor.storage.store(), &file.location)?;
+                assert_parquet_physical_options(
+                    bytes.clone(),
+                    if page_format.is_some() {
+                        Compression::SNAPPY
+                    } else { Compression::UNCOMPRESSED },
+                    if page_format == Some(ParquetDataPageFormat::DataPageV2) {
+                        PageType::DATA_PAGE_V2
+                    } else { PageType::DATA_PAGE },
+                )?;
+                let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+                    .map_err(KernelError::from)?;
+                let groups = file_groups(reader.parquet_schema().root_schema());
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0].path, "file");
+                assert_eq!(groups[0].id, Some(10));
+                assert_eq!(
+                    groups[0].sub_field_ids,
+                    (11..17).map(Some).collect::<Vec<_>>()
+                );
+            }
+            let scan = PlanBuilder::scan_parquet(files, &[], schema)?.build()?;
+            let batches = executor.eval_plan(scan)?;
+            for actual in &batches {
+                assert_eq!(actual.schema(), batch.schema());
+            }
+            let actual = concat_batches(&batch.schema(), &batches).map_err(KernelError::from)?;
+            assert_eq!(actual.num_rows(), 1 + usize::from(valid_prefix));
+            if valid_prefix { assert!(actual["file"].is_null(0)); }
+            assert_batches_sorted_eq!(expected_file, &[actual.slice(usize::from(valid_prefix), 1)]);
         }
         Ok(())
     }
@@ -1593,7 +2666,7 @@ mod tests {
     #[rstest]
     fn typed_map_projects_present_runtime_entries(
         #[values(false, true)] nullable: bool,
-    ) -> KernelResult<()> {
+    ) -> crate::Result<()> {
         // GIVEN: keys and values vary per row, with a numeric value requiring an explicit cast.
         let map_type = MapType::new(DataType::STRING, DataType::STRING, nullable);
         let source = PlanBuilder::values(
@@ -1644,7 +2717,7 @@ mod tests {
     fn typed_map_preserves_empty_and_nullable_values(
         #[case] nullable: bool,
         #[case] empty: bool,
-    ) -> KernelResult<()> {
+    ) -> crate::Result<()> {
         // GIVEN: nullable runtime values, including a typed NULL, and an explicit MAP type.
         let map_type = MapType::new(DataType::STRING, DataType::STRING, nullable);
         let source = PlanBuilder::values(
@@ -1712,7 +2785,7 @@ mod tests {
         #[case] value: Expression,
         #[case] extra: bool,
         #[case] expected_error: &str,
-    ) -> KernelResult<()> {
+    ) -> crate::Result<()> {
         // GIVEN: invalid producer input with a strict string-to-string declaration.
         let source = PlanBuilder::values(
             schema_ref! { not_null "key": STRING, nullable "null": STRING, not_null "number": LONG },
@@ -1746,7 +2819,7 @@ mod tests {
     #[case::wrong_declared_nullability(MapType::new(DataType::STRING, DataType::STRING, false).into())]
     fn typed_map_rejects_incompatible_projection_type(
         #[case] output: DataType,
-    ) -> KernelResult<()> {
+    ) -> crate::Result<()> {
         // GIVEN: the requested projection type disagrees with the MAP declaration.
         let source =
             PlanBuilder::values(schema_ref! { not_null "id": LONG }, vec![vec![1i64.into()]])?;

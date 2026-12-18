@@ -7,6 +7,9 @@
 # to /tmp/bench-comment.md; the companion benchmark-post-comment.yml workflow
 # downloads it as an artifact and posts the PR comment in base-branch context.
 #
+# BENCH_JAVA17_HOME and BENCH_JAVA25_HOME optionally override hosted JAVA_HOME_17_X64
+# and JAVA_HOME_25_X64.
+#
 # Expects the following environment variables:
 #
 #   BASE_REF   - base branch ref (e.g. "main")
@@ -24,22 +27,26 @@
 
 set -euo pipefail
 shopt -s extglob
+source "$(dirname "${BASH_SOURCE[0]}")/run-unified-benchmarks.sh"
 
 # ---------------------------------------------------------------------------
 # 1. Parse the /bench comment
-#    Syntax: /bench [--tags <csv>] [--filter <regex>] [--archive]
+#    Syntax: /bench [--suite <all|rust|unified>] [--tags <csv>] [--filter <regex>] [--archive]
+#      --suite   selects all, rust, or unified (automatic PR runs default to rust)
 #      --tags    sets BENCH_TAGS (comma-separated tag list); defaults to "base"
 #                when the comment is just /bench (or COMMENT is unset, i.e.
 #                the auto-trigger path)
 #      --filter  Criterion name regex passed as a positional arg to cargo bench
 # ---------------------------------------------------------------------------
 
-# Auto-trigger path leaves COMMENT unset; treat that the same as a bare /bench.
+# Auto-trigger path leaves COMMENT unset; the tag default matches a bare /bench.
 COMMENT="${COMMENT:-}"
 
 ARGS="${COMMENT#/bench}"
 ARGS="${ARGS##+( )}"
 
+SUITE="all"
+[[ "${TRIGGER:-}" == auto-push ]] && SUITE="rust"
 TAGS=""
 FILTER=""
 ARCHIVE_RESULTS=false
@@ -58,6 +65,7 @@ else
   i=0
   while [[ $i -lt ${#TOKENS[@]} ]]; do
     case "${TOKENS[$i]}" in
+      --suite)  i=$((i + 1)); SUITE="${TOKENS[$i]:-}" ;;
       --tags)   i=$((i + 1)); TAGS="${TOKENS[$i]:-}"   ;;
       --filter) i=$((i + 1)); FILTER="${TOKENS[$i]:-}" ;;
       --archive) ARCHIVE_RESULTS=true ;;
@@ -66,6 +74,20 @@ else
     i=$((i + 1))
   done
 fi
+
+case "$SUITE" in
+  all|rust|unified) ;;
+  *) echo "Invalid suite: '$SUITE' (expected all, rust, or unified)" >&2; exit 1 ;;
+esac
+if [[ "$SUITE" != rust ]]; then
+python3 - "$FILTER" <<'PYREGEX'
+import re
+import sys
+re.compile(sys.argv[1])
+PYREGEX
+fi
+
+echo "Parsed suite:  $SUITE"
 
 # Default: if nothing was parsed, run with BENCH_TAGS=base
 if [[ -z "$TAGS" && -z "$FILTER" ]]; then
@@ -99,10 +121,22 @@ if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   printf 'results_dir=%s\narchive_results=true\n' "$BENCH_RESULTS_DIR" >> "$GITHUB_OUTPUT"
 fi
 BENCH_COMPARISON_DIR=$(mktemp -d "$RUNNER_TEMP/bench-comparison.XXXXXX")
+# Keep the PR runner's helper available after checking out the base revision.
+UNIFIED_BENCH_HELPER="$BENCH_COMPARISON_DIR/unified_benchmarks.py"
+cp "$(dirname "${BASH_SOURCE[0]}")/unified_benchmarks.py" "$UNIFIED_BENCH_HELPER"
 MERGE_SHA=$(git rev-parse HEAD)
 printf 'Benchmark phase: changes, commit: %s\n' "$MERGE_SHA"
-(cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/changes/criterion" \
-  cargo bench --locked --bench workload_bench -- --save-baseline changes "$FILTER")
+if [[ "$SUITE" != unified ]]; then
+  (cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/changes/criterion" \
+    cargo bench --locked --bench workload_bench -- --save-baseline changes "$FILTER")
+else
+  echo "Rust suite not selected at changes revision; skipping Criterion."
+fi
+if [[ "$SUITE" != rust ]]; then
+  run_unified_benchmarks changes
+else
+  echo "Unified suite not selected at changes revision; skipping Java build and measurement."
+fi
 
 # ---------------------------------------------------------------------------
 # 4. Switch to the base branch and benchmark it
@@ -111,8 +145,17 @@ printf 'Benchmark phase: changes, commit: %s\n' "$MERGE_SHA"
 git fetch origin -- "$BASE_REF"
 git checkout FETCH_HEAD
 printf 'Benchmark phase: base, commit: %s\n' "$(git rev-parse HEAD)"
-(cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/base/criterion" \
-  cargo bench --locked --bench workload_bench -- --save-baseline base "$FILTER")
+if [[ "$SUITE" != unified ]]; then
+  (cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/base/criterion" \
+    cargo bench --locked --bench workload_bench -- --save-baseline base "$FILTER")
+else
+  echo "Rust suite not selected at base revision; skipping Criterion."
+fi
+if [[ "$SUITE" != rust ]]; then
+  run_unified_benchmarks base
+else
+  echo "Unified suite not selected at base revision; skipping Java build and measurement."
+fi
 
 # ---------------------------------------------------------------------------
 # 5. Compare baselines with critcmp and format as a markdown comment
@@ -130,14 +173,32 @@ git checkout "$MERGE_SHA"
 # Use `critcmp` to compare the Criterion output for `base` and `changes`, so its parser handles the
 # output format rather than duplicating that parsing here.
 #
-# parse_critcmp.py records whether any benchmark regressed past its fail
-# threshold in this file; benchmark.yml's gate step reads it to fail the job.
+# This flag combines regressions from both suites for the workflow gate.
 export BENCH_REGRESSION_FILE=/tmp/bench-regression.txt
-critcmp --target-dir "$BENCH_RESULTS_DIR/base" --export base > "$BENCH_COMPARISON_DIR/base.json"
-critcmp --target-dir "$BENCH_RESULTS_DIR/changes" --export changes \
-  > "$BENCH_COMPARISON_DIR/changes.json"
-COMPARISON=$(critcmp "$BENCH_COMPARISON_DIR/base.json" "$BENCH_COMPARISON_DIR/changes.json" \
-  | python3 benchmarks/ci/parse_critcmp.py)
+RUST_COMPARISON=false
+if python3 - "$BENCH_RESULTS_DIR" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+sys.exit(0 if all(any((root / phase / "criterion").rglob("benchmark.json"))
+                 for phase in ("base", "changes")) else 1)
+PY
+then
+  RUST_COMPARISON=true
+  critcmp --target-dir "$BENCH_RESULTS_DIR/base" --export base > "$BENCH_COMPARISON_DIR/base.json"
+  critcmp --target-dir "$BENCH_RESULTS_DIR/changes" --export changes \
+    > "$BENCH_COMPARISON_DIR/changes.json"
+  COMPARISON=$(critcmp "$BENCH_COMPARISON_DIR/base.json" "$BENCH_COMPARISON_DIR/changes.json" \
+    | python3 benchmarks/ci/parse_critcmp.py)
+else
+  printf 'false' > "$BENCH_REGRESSION_FILE"
+  if [[ "$SUITE" == unified ]]; then
+    COMPARISON=$'## Benchmark results\n\nRust suite not selected.'
+  else
+    COMPARISON=$'## Benchmark results: no Rust comparison\n\nNo matching Rust measurements on one or both revisions.'
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # 6. Write results to /tmp/bench-comment.md
@@ -145,12 +206,24 @@ COMPARISON=$(critcmp "$BENCH_COMPARISON_DIR/base.json" "$BENCH_COMPARISON_DIR/ch
 #    downloads it and posts the PR comment in base-branch context.
 # ---------------------------------------------------------------------------
 SHORT_SHA="${HEAD_SHA:0:7}"
+export BENCH_JMH_REGRESSION_FILE="$BENCH_COMPARISON_DIR/jmh-regression.txt"
+export BENCH_JMH_COMPARISONS_FILE="$BENCH_COMPARISON_DIR/jmh-comparisons.txt"
+python3 benchmarks/ci/parse_jmh.py "$BENCH_RESULTS_DIR/unified" > "$BENCH_COMPARISON_DIR/jmh.md"
+if [[ "$(cat "$BENCH_JMH_REGRESSION_FILE")" == true ]]; then
+  printf 'true' > "$BENCH_REGRESSION_FILE"
+fi
+REGRESSED=$(cat "$BENCH_REGRESSION_FILE")
+if [[ "$RUST_COMPARISON" == false && "$(cat "$BENCH_JMH_COMPARISONS_FILE")" == 0 ]]; then
+  VERDICT="No comparable benchmarks"
+else
+  VERDICT=$(BENCH_COMBINED_REGRESSED="$REGRESSED" PYTHONPATH=benchmarks/ci python3 -c 'import os; from parse_critcmp import render_verdict; print(render_verdict(os.environ["BENCH_COMBINED_REGRESSED"] == "true", os.environ.get("BENCH_IGNORE_FAILURE") == "true"))')
+fi
 
 # Metadata footer shows commit + what fired this run + the active tags/filter +
 # when the comment was last refreshed, so a reviewer can tell at a glance which
 # configuration produced the displayed numbers (the same comment is reused
 # across auto-trigger and /bench runs).
-SUMMARY="Commit: \`${SHORT_SHA}\` &middot; Trigger: ${TRIGGER:-auto-push}"
+SUMMARY="Suite: \`${SUITE}\` &middot; Commit: \`${SHORT_SHA}\` &middot; Trigger: ${TRIGGER:-auto-push}"
 [[ -n "$TAGS" ]]   && SUMMARY+=" &middot; Tags: \`${TAGS}\`"
 [[ -n "$FILTER" ]] && SUMMARY+=" &middot; Filter: \`${FILTER}\`"
 SUMMARY+=" &middot; Updated: $(TZ=America/Los_Angeles date '+%Y-%m-%d %H:%M %Z')"
@@ -160,7 +233,10 @@ SUMMARY+=" &middot; Updated: $(TZ=America/Los_Angeles date '+%Y-%m-%d %H:%M %Z')
 # the same comment instead of stacking new ones.
 {
   echo "<!-- delta-kernel-bench-comment -->"
-  echo "$COMPARISON"
+  echo "## Benchmark results: $VERDICT"
+  echo
+  echo "$COMPARISON" | sed '1s/^## Benchmark results.*/### Rust Kernel (Criterion)/'
+  cat "$BENCH_COMPARISON_DIR/jmh.md"
   echo "<sub>${SUMMARY}</sub>"
 } > /tmp/bench-comment.md
 

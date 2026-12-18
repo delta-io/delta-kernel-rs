@@ -838,9 +838,8 @@ pub struct FfiEngineBuilder {
     error_allocators: ErrorAllocators,
     options: HashMap<String, String>,
     object_store_backend: ObjectStoreBackend,
-    /// Configuration for multithreaded executor. If Some, use a multi-threaded executor
-    /// If None, use the default single-threaded background executor.
-    multithreaded_executor_config: Option<MultithreadedExecutorConfig>,
+    /// The task executor the engine runs its async work on.
+    executor: EngineExecutor,
     /// Read-path I/O concurrency config for the JSON and Parquet handlers. `None` fields fall back
     /// to the engine's defaults.
     io_config: IoConcurrencyConfig,
@@ -854,6 +853,20 @@ pub(crate) struct IoConcurrencyConfig {
     buffer_size: Option<NonZero<usize>>,
     /// Maximum number of rows per yielded batch. `None` uses the engine default.
     batch_size: Option<NonZero<usize>>,
+}
+
+/// Which task executor [`builder_build`] gives the engine. The last executor call on a builder
+/// wins.
+#[cfg(feature = "default-engine-base")]
+#[derive(Default)]
+pub(crate) enum EngineExecutor {
+    /// A new single-threaded background executor, owned by the engine.
+    #[default]
+    Background,
+    /// A new multi-threaded runtime, owned by the engine.
+    OwnedMultiThread(MultithreadedExecutorConfig),
+    /// An executor shared with other engines through a [`SharedTaskExecutor`] handle.
+    Shared(Arc<TokioMultiThreadExecutor>),
 }
 
 #[cfg(feature = "default-engine-base")]
@@ -912,7 +925,7 @@ fn get_engine_builder_impl(
         error_allocators,
         options: HashMap::default(),
         object_store_backend: ObjectStoreBackend::default(),
-        multithreaded_executor_config: None,
+        executor: EngineExecutor::default(),
         io_config: IoConcurrencyConfig::default(),
     });
     Ok(builder.into())
@@ -968,7 +981,8 @@ fn builder_with_option_impl(
 }
 
 /// Configure the builder to use a multi-threaded executor instead of the default
-/// single-threaded background executor.
+/// single-threaded background executor. Replaces any executor set by an earlier executor call on
+/// this builder.
 ///
 /// # Parameters
 /// - `builder`: The engine builder to configure.
@@ -990,11 +1004,99 @@ pub unsafe extern "C" fn builder_with_multithreaded_executor(
     let worker_threads = (worker_threads != 0).then_some(worker_threads);
     let max_blocking_threads = (max_blocking_threads != 0).then_some(max_blocking_threads);
 
-    builder.multithreaded_executor_config = Some(MultithreadedExecutorConfig {
+    builder.executor = EngineExecutor::OwnedMultiThread(MultithreadedExecutorConfig {
         worker_threads,
         max_blocking_threads,
     });
     builder.into()
+}
+
+/// An opaque handle with shared (Arc-like) ownership of a multi-threaded task executor that several
+/// engines can run on.
+///
+/// The caller keeps the executor alive until nothing uses it: call [`free_task_executor`] only
+/// after every builder configured with [`builder_with_task_executor`] has been built or released
+/// with [`free_engine_builder`], and every engine built from those builders has been released with
+/// [`free_engine`], along with the handles created from those engines, such as scan iterators.
+/// Reference counting makes an earlier release memory safe; the ordering is meant to keep the
+/// release that shuts the runtime down in a call the connector controls.
+///
+/// Whichever call releases the last reference must not run on a thread the executor itself runs or
+/// inside an async context of any Tokio runtime: Tokio panics when a runtime is dropped there.
+#[cfg(feature = "default-engine-base")]
+#[handle_descriptor(target=TokioMultiThreadExecutor, mutable=false, sized=true)]
+pub struct SharedTaskExecutor;
+
+/// Create a multi-threaded task executor that engines can share through
+/// [`builder_with_task_executor`].
+///
+/// Each engine built with [`builder_with_multithreaded_executor`] or with the default
+/// single-threaded executor owns its own threads. A connector that keeps many engines alive, for
+/// example one per table, can instead build them all on one executor, so the number of threads no
+/// longer grows with the number of engines.
+///
+/// # Parameters
+/// - `worker_threads`: Number of worker threads. Pass 0 to use Tokio's default.
+/// - `max_blocking_threads`: Maximum number of blocking threads. Pass 0 to use Tokio's default,
+///   which allows hundreds; pass a non-zero value to cap the executor's total thread count.
+///
+/// # Safety
+///
+/// `error_allocators` must be non-null, aligned, and point to an initialized [`ErrorAllocators`]
+/// for this call. The caller owns the returned handle and must release it with
+/// [`free_task_executor`].
+#[cfg(feature = "default-engine-base")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn get_multithreaded_task_executor(
+    worker_threads: usize,
+    max_blocking_threads: usize,
+    error_allocators: *const ErrorAllocators,
+) -> ExternResult<Handle<SharedTaskExecutor>> {
+    let error_allocators = unsafe { *error_allocators };
+    let result = catch_panic(|| -> KernelResult<Handle<SharedTaskExecutor>> {
+        let executor = TokioMultiThreadExecutor::new_owned_runtime(
+            (worker_threads != 0).then_some(worker_threads),
+            (max_blocking_threads != 0).then_some(max_blocking_threads),
+        )?;
+        Ok(Arc::new(executor).into())
+    });
+    unsafe { result.into_extern_result(&error_allocators) }
+}
+
+/// Configure the builder to run the engine on a shared executor instead of creating its own.
+///
+/// The builder takes its own reference to the executor by incrementing its reference count, and
+/// the engine built from it keeps that reference. `executor` stays owned by the caller, who must
+/// call [`free_task_executor`] only after every builder and engine using it has been released; see
+/// [`SharedTaskExecutor`]. Replaces any executor set by an earlier executor call on this builder.
+///
+/// # Safety
+///
+/// Caller must pass a valid engine builder handle and a valid executor handle. The builder handle
+/// is consumed; the returned handle owns the builder with the executor applied.
+#[cfg(feature = "default-engine-base")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn builder_with_task_executor(
+    builder: Handle<ExclusiveEngineBuilder>,
+    executor: Handle<SharedTaskExecutor>,
+) -> Handle<ExclusiveEngineBuilder> {
+    let mut builder = unsafe { builder.into_inner() };
+    builder.executor = EngineExecutor::Shared(unsafe { executor.clone_as_arc() });
+    builder.into()
+}
+
+/// Release the caller's reference to a shared executor.
+///
+/// # Safety
+///
+/// Caller must pass a valid executor handle and must not use it after this call. Call it only after
+/// every builder and engine using the executor has been released. If it releases the last
+/// reference, it must not run on a thread the executor itself runs or inside an async context of
+/// any Tokio runtime; see [`SharedTaskExecutor`].
+#[cfg(feature = "default-engine-base")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn free_task_executor(executor: Handle<SharedTaskExecutor>) {
+    unsafe { executor.drop_handle() }
 }
 
 /// Configure read-path I/O concurrency for the engine's JSON and Parquet handlers.
@@ -1102,7 +1204,7 @@ pub unsafe extern "C" fn builder_build(
             builder_box.url,
             builder_box.options,
             builder_box.object_store_backend,
-            builder_box.multithreaded_executor_config,
+            builder_box.executor,
             builder_box.io_config,
             error_allocators,
         )
@@ -1143,7 +1245,7 @@ fn get_default_default_engine_impl(
         url?,
         Default::default(),
         ObjectStoreBackend::default(),
-        None,
+        EngineExecutor::default(),
         IoConcurrencyConfig::default(),
         error_allocators,
     )
@@ -1164,16 +1266,13 @@ fn engine_to_handle(
     engine.into()
 }
 
-/// Build the default engine
-///
-/// If `executor_config` is `Some`, uses a multi-threaded executor that owns its runtime. Otherwise,
-/// uses the default single-threaded background executor.
+/// Build the default engine on the task executor that `executor` selects.
 #[cfg(feature = "default-engine-base")]
 fn get_default_engine_impl(
     url: Url,
     options: HashMap<String, String>,
     object_store_backend: ObjectStoreBackend,
-    executor_config: Option<MultithreadedExecutorConfig>,
+    executor: EngineExecutor,
     io_config: IoConcurrencyConfig,
     error_allocators: ErrorAllocators,
 ) -> KernelResult<Handle<SharedExternEngine>> {
@@ -1185,7 +1284,7 @@ fn get_default_engine_impl(
             rest_engine::build_rest_object_store(&url, &options, rest.as_ref())?
         }
     };
-    build_engine_from_store(store, executor_config, io_config, error_allocators)
+    build_engine_from_store(store, executor, io_config, error_allocators)
 }
 
 /// Assemble a default engine from a pre-built [`ObjectStore`], applying executor and read-path I/O
@@ -1193,14 +1292,14 @@ fn get_default_engine_impl(
 #[cfg(feature = "default-engine-base")]
 pub(crate) fn build_engine_from_store(
     store: Arc<dyn ObjectStore>,
-    executor_config: Option<MultithreadedExecutorConfig>,
+    executor: EngineExecutor,
     io_config: IoConcurrencyConfig,
     error_allocators: ErrorAllocators,
 ) -> KernelResult<Handle<SharedExternEngine>> {
     use delta_kernel_default_engine::DefaultEngineBuilder;
 
     // The builder is generic over the executor type, so apply the shared I/O config via a generic
-    // helper to both branches without naming the concrete builder type.
+    // helper to each executor variant without naming the concrete builder type.
     fn apply_io_config<E>(
         builder: DefaultEngineBuilder<E>,
         io_config: &IoConcurrencyConfig,
@@ -1215,16 +1314,23 @@ pub(crate) fn build_engine_from_store(
         }
     }
 
-    let engine: Arc<dyn Engine> = if let Some(config) = executor_config {
-        let executor = TokioMultiThreadExecutor::new_owned_runtime(
-            config.worker_threads,
-            config.max_blocking_threads,
-        )?;
-        let builder = DefaultEngineBuilder::new(store).with_task_executor(Arc::new(executor));
-        Arc::new(apply_io_config(builder, &io_config).build())
-    } else {
-        let builder = apply_io_config(DefaultEngineBuilder::new(store), &io_config);
-        Arc::new(builder.build())
+    let engine: Arc<dyn Engine> = match executor {
+        EngineExecutor::Background => {
+            let builder = apply_io_config(DefaultEngineBuilder::new(store), &io_config);
+            Arc::new(builder.build())
+        }
+        EngineExecutor::OwnedMultiThread(config) => {
+            let executor = TokioMultiThreadExecutor::new_owned_runtime(
+                config.worker_threads,
+                config.max_blocking_threads,
+            )?;
+            let builder = DefaultEngineBuilder::new(store).with_task_executor(Arc::new(executor));
+            Arc::new(apply_io_config(builder, &io_config).build())
+        }
+        EngineExecutor::Shared(executor) => {
+            let builder = DefaultEngineBuilder::new(store).with_task_executor(executor);
+            Arc::new(apply_io_config(builder, &io_config).build())
+        }
     };
 
     Ok(engine_to_handle(engine, error_allocators))
@@ -1998,6 +2104,7 @@ mod tests {
     use std::ptr::NonNull;
 
     use delta_kernel::actions::Metadata;
+    use delta_kernel::object_store::local::LocalFileSystem;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::object_store::path::Path;
     use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt as _};
@@ -3274,6 +3381,77 @@ mod tests {
 
         unsafe { free_snapshot(snapshot) }
         unsafe { free_engine(engine) }
+        Ok(())
+    }
+
+    // Miri anchor for get_multithreaded_task_executor, builder_with_task_executor and
+    // free_task_executor (no other test calls them).
+    #[cfg(feature = "default-engine-base")]
+    #[test]
+    fn test_engines_share_one_task_executor() -> KernelResult<()> {
+        let tmp_dir = tempfile::tempdir()?;
+        let table_root = tmp_dir
+            .path()
+            .to_str()
+            .ok_or_else(|| delta_kernel::KernelError::generic("Invalid path"))?;
+        {
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(seed_v1_table(&LocalFileSystem::new(), table_root, 2))?;
+        }
+
+        // GIVEN: one shared executor and two builders attached to it.
+        let executor = unsafe {
+            ok_or_panic(get_multithreaded_task_executor(
+                2,
+                0,
+                &TEST_ERROR_ALLOCATORS,
+            ))
+        };
+        let executor_refs = || Arc::strong_count(&unsafe { executor.clone_as_arc() }) - 1;
+        let new_builder = || unsafe {
+            ok_or_panic(get_engine_builder(
+                kernel_string_slice!(table_root),
+                &TEST_ERROR_ALLOCATORS,
+            ))
+        };
+        let builders = [new_builder(), new_builder()]
+            .map(|b| unsafe { builder_with_task_executor(b, executor.shallow_copy()) });
+        // THEN: each builder holds one reference to the same executor.
+        assert_eq!(executor_refs(), 3);
+
+        // WHEN: a third builder takes the shared executor, then switches to its own runtime.
+        let replaced =
+            unsafe { builder_with_task_executor(new_builder(), executor.shallow_copy()) };
+        let replaced = unsafe { builder_with_multithreaded_executor(replaced, 1, 0) };
+        // THEN: the later call replaced the shared executor and dropped its reference.
+        assert_eq!(executor_refs(), 3);
+        unsafe { free_engine_builder(replaced) };
+
+        // WHEN: engines are built from the two builders.
+        let engines = builders.map(|b| unsafe { ok_or_panic(builder_build(b)) });
+        // THEN: the engines run on the shared executor and hold references to it.
+        assert!(executor_refs() > 3);
+
+        // WHEN: each engine loads a snapshot and is released.
+        for engine in engines {
+            let snapshot =
+                unsafe { build_snapshot(kernel_string_slice!(table_root), engine.shallow_copy()) };
+            unsafe { free_snapshot(snapshot) };
+            unsafe { free_engine(engine) };
+        }
+        // THEN: only the caller's handle is left, so freeing it releases the last reference.
+        assert_eq!(executor_refs(), 1);
+        unsafe { free_task_executor(executor) };
+
+        // WHEN/THEN: an executor accepts zero worker threads and a non-zero blocking limit.
+        let defaults = unsafe {
+            ok_or_panic(get_multithreaded_task_executor(
+                0,
+                4,
+                &TEST_ERROR_ALLOCATORS,
+            ))
+        };
+        unsafe { free_task_executor(defaults) };
         Ok(())
     }
 

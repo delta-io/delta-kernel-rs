@@ -2,11 +2,16 @@
 //!
 //! TODO(#2201): Add end-to-end tests for insert + scan + checkpoint on partitioned tables.
 
+use std::error::Error as _;
+
 use delta_kernel::committer::FileSystemCommitter;
+use delta_kernel::expressions::ColumnName;
+use delta_kernel::schema::{ArrayType, DataType, MapType, schema_ref};
 use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::TableFeature;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
+use delta_kernel::{DeltaErrorCondition, Error, KernelError};
 use rstest::rstest;
 use test_utils::test_table_setup;
 
@@ -21,8 +26,8 @@ fn test_create_table_partitioned_basic(#[case] partition_col: &str) -> delta_ker
 
     let _ = create_table(&table_path, schema, "Test/1.0", true)
         .with_data_layout(DataLayout::partitioned([partition_col]))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     assert_eq!(snapshot.version(), 0);
@@ -65,8 +70,8 @@ fn test_create_table_with_materialize_partition_columns_partitioned_and_not(
         builder = builder.with_data_layout(DataLayout::partitioned(["date"]));
     }
     let _ = builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     assert!(
@@ -76,5 +81,90 @@ fn test_create_table_with_materialize_partition_columns_partitioned_and_not(
         "MaterializePartitionColumns should be enabled (partitioned={partitioned})"
     );
 
+    Ok(())
+}
+
+#[rstest]
+#[case::nested(&["date.child"], DeltaErrorCondition::DeltaUnsupportedNestedFieldInOperation,
+    "0AKDC", "fieldName", "date.child")]
+#[case::duplicate(&["date", "date"], DeltaErrorCondition::DeltaDuplicateColumnsFoundPartitionColumns,
+    "42711", "duplicateCols", "date")]
+#[case::missing(&["missing"], DeltaErrorCondition::DeltaPartitionColumnNotFound,
+    "42703", "columnName", "missing")]
+fn partition_validation_returns_delta_error(
+    #[case] columns: &[&str],
+    #[case] condition: DeltaErrorCondition,
+    #[case] sql_state: &str,
+    #[case] parameter_name: &str,
+    #[case] parameter_value: &str,
+) -> delta_kernel::Result<()> {
+    // GIVEN: a create-table location and an invalid partition declaration.
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    // WHEN: the public builder validates the declaration.
+    let error = create_table(&table_path, partition_test_schema()?, "test", true)
+        .with_data_layout(DataLayout::Partitioned {
+            columns: columns
+                .iter()
+                .map(ColumnName::from_naive_str_split)
+                .collect(),
+        })
+        .build(engine.as_ref())
+        .unwrap_err();
+    // THEN: the catalog fields identify the failure and retain its original Kernel cause.
+    let Error::Delta(error) = error else {
+        panic!("expected Delta error: {error:?}")
+    };
+    assert_eq!(error.condition(), condition);
+    assert_eq!(error.sql_state(), Some(sql_state));
+    assert!(
+        error
+            .parameters()
+            .iter()
+            .any(|p| p.name() == parameter_name && p.value() == parameter_value)
+    );
+    assert!(matches!(
+        error
+            .source()
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .unwrap()
+            .without_backtrace(),
+        KernelError::Generic(_)
+    ));
+    Ok(())
+}
+
+#[rstest]
+#[case::array(ArrayType::new(DataType::INTEGER, true).into())]
+#[case::map(MapType::new(DataType::STRING, DataType::INTEGER, true).into())]
+#[case::struct_type(delta_kernel::schema::schema! { nullable "nested": INTEGER }.into())]
+fn create_rejects_complex_partition_type(#[case] data_type: DataType) -> delta_kernel::Result<()> {
+    // GIVEN: a create-table location and an invalid partition declaration.
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let schema = schema_ref! { nullable "id": INTEGER, nullable "p": (data_type.clone()) };
+    // WHEN: the public builder validates the declaration.
+    let error = create_table(&table_path, schema, "test", true)
+        .with_data_layout(DataLayout::partitioned(["p"]))
+        .build(engine.as_ref())
+        .unwrap_err();
+    // THEN: the catalog fields identify the failure and retain its original Kernel cause.
+    let Error::Delta(error) = error else {
+        panic!("expected Delta error")
+    };
+    assert_eq!(
+        error.condition(),
+        DeltaErrorCondition::DeltaInvalidPartitionColumnType
+    );
+    assert_eq!(error.parameters()[0].value(), "p");
+    assert_eq!(error.parameters()[1].value(), data_type.to_string());
+    assert!(matches!(
+        error
+            .source()
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .unwrap()
+            .without_backtrace(),
+        KernelError::Generic(_)
+    ));
     Ok(())
 }

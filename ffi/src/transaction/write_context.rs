@@ -5,7 +5,7 @@ use delta_kernel::expressions::Scalar;
 use delta_kernel::transaction::{
     BoundWriteContext, BoundWriteContextBuilder, RowTrackingMetadataColumns, WriteState,
 };
-use delta_kernel::{KernelError, KernelResult};
+use delta_kernel::{KernelError, KernelResult, Result};
 use delta_kernel_ffi_macros::handle_descriptor;
 
 use super::partition_value::{ExclusivePartitionValueMap, PartitionValueMap};
@@ -393,9 +393,9 @@ pub unsafe extern "C" fn create_table_txn_get_partitioned_write_context(
 }
 
 fn partitioned_write_context_impl(
-    build: impl FnOnce(HashMap<String, Scalar>) -> KernelResult<BoundWriteContext>,
+    build: impl FnOnce(HashMap<String, Scalar>) -> Result<BoundWriteContext>,
     partition_values: PartitionValueMap,
-) -> KernelResult<Handle<SharedWriteContext>> {
+) -> Result<Handle<SharedWriteContext>> {
     let context = build(partition_values.inner)?;
     Ok(Arc::new(context).into())
 }
@@ -483,17 +483,14 @@ pub unsafe extern "C" fn get_write_path(
     allocate_fn(kernel_string_slice!(write_path))
 }
 
-/// Get the recommended directory URL for writing data files from a BoundWriteContext handle.
-/// Connectors should write files as `<write_dir>/<uuid>.parquet`. For a partitioned write context
-/// this includes the Hive-style partition prefix (e.g. `year=2024/`) when column mapping is off, or
-/// a random prefix when column mapping or `delta.randomizeFilePrefixes` is on.
+/// Generates the recommended directory URL for a data file without creating the directory.
+/// If column mapping or `delta.randomizeFilePrefixes` is enabled, each call chooses a random
+/// prefix. Reuse the result for the file write and path resolution. Otherwise, the URL points to
+/// the Hive-style partition directory (e.g. `year=2024/`) or the table root for unpartitioned data.
 ///
 /// The returned URL is URI-encoded. Engines that write to a local filesystem must URI-decode it
 /// once before using it as a path; the still-encoded URL (plus the file name) is what
 /// [`resolve_file_path`] expects to produce the `add.path` recorded in the Delta log.
-///
-/// A fresh random prefix is generated on each call when column mapping or random prefixes are
-/// enabled, so call this once per file batch and reuse the result.
 ///
 /// # Safety
 /// Engine is responsible for providing a valid BoundWriteContext pointer
@@ -503,7 +500,7 @@ pub unsafe extern "C" fn get_write_dir(
     allocate_fn: AllocateStringFn,
 ) -> NullableCvoid {
     let write_context = unsafe { write_context.as_ref() };
-    let write_dir = write_context.write_dir().to_string();
+    let write_dir = write_context.generate_write_dir().to_string();
     allocate_fn(kernel_string_slice!(write_dir))
 }
 

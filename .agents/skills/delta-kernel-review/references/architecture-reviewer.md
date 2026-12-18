@@ -25,18 +25,8 @@ Ignore line-level bugs and all style. Evaluate ONLY the shape of the change:
 
 If you catch yourself writing a finding about a single line's behavior, delete it.
 
-## Output Format
-
-When `pr_url_prefix` is provided, render every file reference as a markdown hyperlink: `[path:lines](<pr_url_prefix>/path#Lstart-Lend)`.
-
-Budget: at most 5 findings. Each finding must include:
-
-- **Smell**: the named smell (bad cut, API commitment, speculative generality, duplicated concept, wrong altitude)
-- **Where**: file and item (struct/trait/fn name, not just a line)
-- **Cost of keeping it**: what gets harder over time if this merges as-is
-- **Better cut**: a sketch of the alternative shape, in a few sentences or a short signature sketch
-
-If the shape is sound, say so explicitly and name what was done well — don't manufacture issues. A clean bill of health from this review is a meaningful signal.
+Keep at most five findings. Name each design problem, affected file and item, the cost of
+keeping the design and a concrete alternative.
 
 ## Anatomy of a strong finding
 
@@ -69,3 +59,5 @@ or two of them is an opinion:
    visibility; cite the sibling you found, or say you looked and found none.
 
 ${ci_environment}
+
+${reviewer_result}

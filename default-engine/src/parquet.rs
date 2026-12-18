@@ -243,14 +243,13 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
         Ok(DataFileMetadata::new(file_meta, stats))
     }
 
-    /// Write `data` to a new parquet file under the [`BoundWriteContext::write_dir`] and return
-    /// Add action metadata ready for [`Transaction::add_files`].
+    /// Writes `data` to a new Parquet file in the directory from
+    /// [`BoundWriteContext::generate_write_dir`] and returns metadata for [`stage_file_additions`].
     ///
     /// The metadata schema does not contain the `dataChange` column. Kernel uses the
     /// `data_change` flag supplied when constructing the transaction builder.
     ///
-    /// [`BoundWriteContext::write_dir`]: delta_kernel::transaction::BoundWriteContext::write_dir
-    /// [`Transaction::add_files`]: delta_kernel::transaction::Transaction::add_files
+    /// [`stage_file_additions`]: delta_kernel::transaction::Transaction::stage_file_additions
     pub async fn write_parquet_file(
         &self,
         data: Box<dyn EngineData>,
@@ -258,7 +257,7 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
     ) -> KernelResult<Box<dyn EngineData>> {
         let file_metadata = self
             .write_parquet(
-                &write_context.write_dir(),
+                &write_context.generate_write_dir(),
                 data,
                 write_context.stats_columns(),
                 write_context.physical_data_schema().as_ref(),
@@ -1538,13 +1537,7 @@ mod tests {
         assert!(now - last_modified < 10_000);
 
         // Check numRecords from stats
-        let num_records = stats
-            .column_by_name(NUM_RECORDS)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .value(0);
+        let num_records = test_utils::get_column!(stats, NUM_RECORDS, Int64Array).value(0);
         assert_eq!(num_records, 3);
 
         // check we can read back
