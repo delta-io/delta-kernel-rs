@@ -302,6 +302,7 @@ impl MetricEvent {
             Self::TransactionCommitSuccess(e) => e.record_bool(name, value),
             Self::DomainMetadataLoadSuccess(e) => e.record_bool(name, value),
             Self::SetTransactionLoadSuccess(e) => e.record_bool(name, value),
+            Self::ChecksumWriteSuccess(e) => e.record_bool(name, value),
 
             // No bool fields set during span lifetime — a runtime record() on these is a bug.
             Self::LogSegmentLoadSuccess(_) => Err(LogSegmentLoadSuccess::SPAN_NAME),
@@ -311,7 +312,6 @@ impl MetricEvent {
             Self::PublishCompleted(_) => Err(PublishCompleted::SPAN_NAME),
             Self::LastCheckpointReadCompleted(_) => Err(LastCheckpointReadCompleted::SPAN_NAME),
             Self::CheckpointWriteSuccess(_) => Err(CheckpointWriteSuccess::SPAN_NAME),
-            Self::ChecksumWriteSuccess(_) => Err(ChecksumWriteSuccess::SPAN_NAME),
             Self::ScanPlanGenerationCompleted(_) => Err(ScanPlanReport::SPAN_NAME),
             Self::DeclarativeCheckpointWriteCompleted(_) => {
                 Err(DeclarativeCheckpointWriteReport::SPAN_NAME)
@@ -2073,6 +2073,13 @@ pub struct ChecksumWriteSuccess {
     pub ctx: MetricContext,
     /// Final result returned by the API.
     pub outcome: ChecksumWriteOutcome,
+    /// Whether this call wrote an incrementally derived CRC with
+    /// `delta.setTransactionRetentionDuration` configured at the base or written version.
+    /// Includes CRCs precomputed before this call, regardless of whether any entries expired.
+    pub incremental_with_retention: bool,
+    /// Whether `incremental_with_retention` is true and the base CRC has a complete
+    /// `setTransactions` field, including an empty array. Excludes entries from new commits.
+    pub incremental_with_retention_and_base_set_transactions: bool,
     /// CRC construction path selected during this call.
     pub resolution_mode: ChecksumWriteResolutionMode,
     /// Wall-clock time from API entry to return.
@@ -2086,6 +2093,8 @@ impl ChecksumWriteSuccess {
         Self {
             ctx: MetricContext::from_attrs(attrs),
             outcome: ChecksumWriteOutcome::Written { bytes_written: 0 },
+            incremental_with_retention: false,
+            incremental_with_retention_and_base_set_transactions: false,
             resolution_mode: ChecksumWriteResolutionMode::NotAttempted,
             duration: Duration::default(),
         }
@@ -2097,6 +2106,17 @@ impl ChecksumWriteSuccess {
                 self.outcome = ChecksumWriteOutcome::Written {
                     bytes_written: value,
                 }
+            }
+            _ => return Err(Self::SPAN_NAME),
+        }
+        Ok(())
+    }
+
+    fn record_bool(&mut self, name: &str, value: bool) -> Result<(), &'static str> {
+        match name {
+            "incremental_with_retention" => self.incremental_with_retention = value,
+            "incremental_with_retention_and_base_set_transactions" => {
+                self.incremental_with_retention_and_base_set_transactions = value;
             }
             _ => return Err(Self::SPAN_NAME),
         }
@@ -2124,11 +2144,15 @@ impl fmt::Display for ChecksumWriteSuccess {
             outcome,
             resolution_mode,
             duration,
+            ..
         } = self;
         write!(
             f,
             "ChecksumWriteSuccess(outcome={outcome}, resolution_mode={resolution_mode}, \
-             duration={duration:?}"
+             duration={duration:?}, incremental_with_retention={}, \
+             incremental_with_retention_and_base_set_transactions={}",
+            self.incremental_with_retention,
+            self.incremental_with_retention_and_base_set_transactions,
         )?;
         if let ChecksumWriteOutcome::Written { bytes_written } = outcome {
             write!(f, ", bytes_written={bytes_written}")?;
@@ -3337,6 +3361,8 @@ mod tests {
             MetricEvent::ChecksumWriteSuccess(ChecksumWriteSuccess {
                 ctx: ctx.clone(),
                 outcome: ChecksumWriteOutcome::AlreadyExists,
+                incremental_with_retention: false,
+                incremental_with_retention_and_base_set_transactions: false,
                 resolution_mode: ChecksumWriteResolutionMode::Cached,
                 duration: Duration::ZERO,
             }),
@@ -3425,6 +3451,8 @@ mod tests {
         let event = MetricEvent::ChecksumWriteSuccess(ChecksumWriteSuccess {
             ctx: MetricContext::new(MetricId::new()),
             outcome: ChecksumWriteOutcome::Written { bytes_written: 100 },
+            incremental_with_retention: true,
+            incremental_with_retention_and_base_set_transactions: true,
             resolution_mode: mode,
             duration,
         });

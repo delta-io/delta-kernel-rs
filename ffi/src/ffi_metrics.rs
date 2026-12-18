@@ -1101,6 +1101,7 @@ impl MetricEvent {
                 outcome,
                 resolution_mode,
                 duration,
+                ..
             }) => Self::ChecksumWriteSuccess(ChecksumWriteSuccess {
                 ctx: ctx.into(),
                 outcome: (*outcome).into(),
@@ -1882,12 +1883,15 @@ mod tests {
             (Duration::from_nanos(u64::MAX), u64::MAX)
         )]
         durations: (Duration, u64),
+        #[values((false, false), (true, false), (true, true))] retention_flags: (bool, bool),
     ) {
         let (mode, expected_mode) = modes;
         let (duration, expected_duration_ns) = durations;
         let event = kernel::MetricEvent::ChecksumWriteSuccess(kernel::ChecksumWriteSuccess {
             ctx: kernel::MetricContext::new(delta_kernel::metrics::MetricId::new()),
             outcome,
+            incremental_with_retention: retention_flags.0,
+            incremental_with_retention_and_base_set_transactions: retention_flags.1,
             resolution_mode: mode,
             duration,
         });
