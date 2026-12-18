@@ -93,6 +93,49 @@ def report(github, revision):
     return item, previous
 
 
+def mark_report(visible, record, previous, decisive):
+    """Link the visible report to the attempt behind its count and the latest accepted run."""
+    run = record["revision"]["run"]
+    count = record["reviewer_count"]
+    state = {"run": run, "count": count, "source": previous.get("source")}
+    if count is not None:
+        state.update(source=run, inputs=_inputs(record))
+        if decisive:
+            state["decisive"] = decisive
+    return visible + _marker(dict(state, report_digest=fingerprint(visible)))
+
+
+def retained_report(item, previous, record):
+    """Keep an intact report for a retry or overlapping assessment of the same inputs."""
+    if (not item or record["status"] != "ok" or not previous.get("source")
+            or previous.get("inputs") != _inputs(record)):
+        return None
+    visible = item["body"].rpartition(RUN_MARKER)[0]
+    if (previous.get("report_digest") != fingerprint(visible)
+            or type(previous.get("count")) is not int or previous["count"] not in (0, 1, 2)):
+        return None
+    run = record["revision"]["run"]
+    if previous["run"] == run:
+        if previous["source"] == run and previous["count"] != record["reviewer_count"]:
+            return None
+        return item["body"]
+    if previous["run"] == record["prior_run"]:
+        # An ordinary repeat already saw this report at assessment time.
+        return None
+    # Keep the first complete answer but stop any intervening run from replacing it.
+    return visible + _marker(dict(previous, run=run))
+
+
+def _inputs(record):
+    # The discussion digest includes the PR head, target and scoped base.
+    return fingerprint([record["digests"], record["versions"], record["policy"],
+                        record["sources"]["author"], record["author_write_access"]])
+
+
+def _marker(state):
+    return f"{RUN_MARKER}{json.dumps(state)} -->"
+
+
 def unavailable(record, reason):
     """Keep only workflow metadata and evidence identifiers on failure."""
     failure = dict(new_record(), reason=reason, model_calls=record["model_calls"],

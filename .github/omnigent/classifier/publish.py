@@ -5,18 +5,18 @@
     valid assessment                   -> update the report and reconcile the label
 """
 
-import json
 import re
 import subprocess
 import unicodedata
 from urllib.parse import quote
 
 from finding_publication import GitHub, PublicationError
-from verdict import CLASSIFICATION_MARKER, fingerprint
+from verdict import CLASSIFICATION_MARKER
 
 from .evidence import Superseded, collect, current_pr, lines_changed
 from .record import (
-    FAILURES, RUN_MARKER, InvalidReport, new_record, read_assessment, report, summary,
+    FAILURES, InvalidReport, mark_report, new_record, read_assessment, report, retained_report,
+    summary,
 )
 
 LABELS = {count: f"human-reviewers: {count}" for count in range(3)}
@@ -47,28 +47,10 @@ def _assessment(record, key):
         return f"{score}/5 · {SCORES[key][score - 1]}"
     if key == "security":
         return {"none": "None identified", "sensitive": "Sensitive",
-                "uncertain": "Uncertain"}[change[key]]
+                "uncertain": "Uncertain"}[record["kaizen"]["security"]["status"]]
     applies = (change[key] if key == "persisted_data"
                else change["public_api"] == key.removesuffix("_api"))
     return "Yes" if applies else "No"
-
-
-def _inputs(record):
-    # The discussion digest includes the PR head, target and scoped base. A policy or model
-    # change can legitimately produce a new count even when the PR itself did not change.
-    return fingerprint([record["digests"], record["versions"], record["policy"],
-                        record["sources"]["author"], record["author_write_access"]])
-
-
-def _overlap(record, previous):
-    """An ordinary repeat saw the report at assessment time. An overlapping run missed it."""
-    if (record["status"] != "ok" or not previous.get("source")
-            or previous.get("inputs") != _inputs(record)):
-        return False
-    if previous["run"] == record["revision"]["run"]:
-        # A publisher retry must preserve the original result behind an advanced marker.
-        return previous["run"] != previous["source"]
-    return previous["run"] != record["prior_run"]
 
 
 def _author_explanation(record, old, policy_url):
@@ -152,7 +134,7 @@ def render(record, previous):
              f"[{head[:7]}]({repo}/commit/{head}) · "
              f"[Workflow run]({repo}/actions/runs/{run['id']}/attempts/{run['attempt']})")
     count = record["reviewer_count"]
-    state = {"run": run, "count": count, "source": previous.get("source")}
+    decisive = None
     heading = "## [Experimental] Kaptain Kernel Classification: "
     if count is None:
         heading += "Reviewer count unavailable"
@@ -162,13 +144,11 @@ def render(record, previous):
         heading += f"{count} human reviewer{'s' if count != 1 else ''} required"
         explanation = _explanation(record, previous, policy)
         rows = ["| Criterion | Assessment | Reviewers |", "| --- | --- | ---: |"]
-        state["source"] = run
-        state["inputs"] = _inputs(record)
         for key, label in CRITERIA.items():
             minimum = record["minimums"][key]
             cells = [label, _assessment(record, key), str(minimum)]
             if minimum == count and count > 0:
-                state.setdefault("decisive", key)
+                decisive = decisive or key
                 cells = [f"**{cell}**" for cell in cells]
             rows.append("| " + " | ".join(cells) + " |")
         rows.append(f"| **Final classification** | **Highest applicable count** | **{count}** |")
@@ -179,11 +159,7 @@ def render(record, previous):
         "Informational only. GitHub merge rules are unchanged.", "", "</details>",
         "",
     ])
-    return visible + _marker(dict(state, report_digest=fingerprint(visible)))
-
-
-def _marker(state):
-    return f"{RUN_MARKER}{json.dumps(state)} -->"
+    return mark_report(visible, record, previous, decisive)
 
 
 def publish(github, current):
@@ -193,27 +169,26 @@ def publish(github, current):
     issue = f"repos/{repo}/issues/{number}"
     item, previous = report(github, revision)
     record = read_assessment(current)
-    # A marker and a matching label can survive an edit that removed the explanation.
-    visible = item["body"].rpartition(RUN_MARKER)[0] if item else ""
-    retain = (_overlap(record, previous)
-              and previous.get("report_digest") == fingerprint(visible)
-              and _count_labels(github, issue) == {LABELS.get(previous.get("count"))})
+    retained = retained_report(item, previous, record)
+    retry = retained is not None and previous["source"] == revision["run"]
+    if retained and not retry and _count_labels(github, issue) != {LABELS[previous["count"]]}:
+        retained = None
     record = _recheck(github, current, record)
-    if item is not None:
+    if item is None:
+        github.write("POST", f"{issue}/comments", {"body": render(record, previous)})
+    elif retry and record["status"] == "ok":
+        # Rendering against our own comment would lose the original change in reviewer count.
+        _reconcile_labels(github, issue, record["reviewer_count"])
+        return record
+    else:
         endpoint = f"repos/{repo}/issues/comments/{item['id']}"
-        if retain and record["status"] == "ok":
-            # Advance the ordering marker even when keeping another run's answer. Otherwise
-            # an intervening run could replace that answer after this duplicate finishes.
-            run = revision["run"]
-            if previous["run"] != run:
-                body = visible + _marker(dict(previous, run=run))
-                github.write("PATCH", endpoint, {"body": body})
+        if retained and record["status"] == "ok":
+            if retained != item["body"]:
+                github.write("PATCH", endpoint, {"body": retained})
             if _count_labels(github, issue) == {LABELS[previous["count"]]}:
                 return None
             # A manual edit interrupted publication. Only our validated artifact can repair it.
         github.write("PATCH", endpoint, {"body": render(record, previous)})
-    else:
-        github.write("POST", f"{issue}/comments", {"body": render(record, previous)})
 
     # Persist the ordering decision before changing labels so a failed update still blocks
     # older runs. Reconcile against labels read after the potentially slow evidence checks.

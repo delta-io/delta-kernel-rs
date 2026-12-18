@@ -216,6 +216,7 @@ jobs:
         with:
           egress-policy: block
           disable-sudo-and-containers: true
+          # Keep classify in sync with verify. Only classify needs the artifact services.
           allowed-endpoints: >
             api.github.com:443
             codeload.github.com:443

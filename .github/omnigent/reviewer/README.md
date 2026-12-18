@@ -372,11 +372,12 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from classifier.policy import Policy, recommendation
+from classifier.rubric import policy_inputs
 
 record = json.loads(Path("assessment.json").read_text())
 policy = Policy(**record["policy"])
 for candidate in (policy, replace(policy, max_lines_for_one=800)):
-    print(recommendation(record["change"], candidate,
+    print(recommendation(policy_inputs(record), candidate,
                          author_write_access=record["author_write_access"],
                          lines_changed=sum(record["sources"]["line_counts"].values())))
 PY
@@ -408,9 +409,12 @@ Changing the scoring instructions requires a `RUBRIC_VERSION` bump and fresh mod
 
 [The publisher](../classifier/publish.py) checks the verified revision, scope and evidence
 again. A closed or draft PR, superseded run, cancellation or failure before a verdict leaves the
-prior report alone. If evidence is incomplete, a model fails or the artifact is invalid, the
-report says **Reviewer count unavailable** and the publisher removes the count label. Check the
-Actions summary if a write fails. GitHub updates comments and labels in separate requests.
+prior report alone. A change to the revision, review scope or discussion also skips publication.
+
+If the revision, scope and discussion still match but the saved evidence differs from the live
+PR, the publisher reports **Reviewer count unavailable** and removes the count label. Incomplete
+evidence, a model failure or an invalid artifact has the same effect. Check the Actions summary
+if a write fails. GitHub updates comments and labels in separate requests.
 The publisher reads labels after the comment write, verifies changes and retries a partial
 update once. Rerunning just the publisher retries the same assessment after rechecking the PR.
 If feedback or code changed, request a new verdict. The next verdict also reconciles manual label edits.

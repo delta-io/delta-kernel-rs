@@ -138,6 +138,21 @@ class PublicationTest(AssessmentTestCase):
             self.assertIn("[limit of 300]", body)
             self.assertEqual(self.github.labels, {"unrelated", f"human-reviewers: {count}"})
 
+    def test_security_alone_requires_one_reviewer_and_cites_the_changed_file(self):
+        for status in ("sensitive", "uncertain"):
+            with self.subTest(status=status):
+                self.github.reports.clear()
+                self.github.labels = {"unrelated"}
+                reply = answer(security=status)
+                reply["kaizen"]["security"]["evidence"][0]["reason"] = "Checks [access]."
+                record = self.assess(reply)
+                body = self.publish()
+                url = record["sources"]["files"][PATH]
+                self.assertIn("1 human reviewer required", body)
+                self.assertIn(f"[Checks &#91;access&#93;](<{url}>) (security concerns).", body)
+                self.assertIn(f"| **Security concerns** | **{status.title()}** | **1** |", body)
+                self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 1"})
+
     def test_size_tied_with_author_access_explains_the_change(self):
         self.github.permission["permission"] = "read"
         self.github.set_files([(PATH, 200, 101)])
@@ -370,7 +385,8 @@ class PublicationTest(AssessmentTestCase):
         self.assess()
         body = self.publish()
         self.assertIn(f"/commit/{latest}", body)
-        self.assertIn("changed from 1 to 0", body)
+        self.assertIn("(additive public API, all criteria qualify for zero, changed from 1 to 0).",
+                      body)
         self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 0"})
 
     def test_amendment_with_identical_patch_uses_fresh_scores_and_citations(self):
@@ -546,13 +562,21 @@ class PublicationTest(AssessmentTestCase):
 
     def test_label_write_without_the_requested_label_fails_publication(self):
         self.assess()
-        with patch.object(self.github, "write", return_value=[]), self.assertRaises(SystemExit):
+        with patch.object(self.github, "write", return_value=[]) as write, \
+                self.assertRaisesRegex(SystemExit, "Classification publication failed"):
             publisher.main()
+        issue = f"repos/{REPO}/issues/7"
+        self.assertEqual([call.args[:2] for call in write.call_args_list], [
+            ("POST", f"{issue}/comments"),
+            ("POST", f"{issue}/labels"),
+            ("POST", f"{issue}/labels"),
+        ])
+        self.assertEqual(self.github.labels, {"unrelated"})
         self.assertIn("Publication failed", self.summary.read_text())
 
     def test_report_precedes_label_writes_and_blocks_an_older_retry_after_failed_cleanup(self):
         # GIVEN: The first publisher records its run before adding the count label.
-        first = self.assess(answer(complexity=4))
+        first = self.assess(answer(public_api="breaking"))
         self.publish()
         self.assertEqual(self.github.writes, [
             ("POST", f"repos/{REPO}/issues/7/comments"),
@@ -576,6 +600,9 @@ class PublicationTest(AssessmentTestCase):
             # THEN: The newer marker survives the partial update.
             self.assertEqual([call.args[0] for call in spy.call_args_list],
                              ["PATCH", "POST", "DELETE", "DELETE"])
+            original = self.github.reports[0]["body"]
+            self.assertIn("breaking public API, all criteria qualify for zero, changed from 2 to 0",
+                          original)
             _, previous = report(self.github, second["revision"])
             self.assertEqual(previous["run"], second["revision"]["run"])
             self.assertEqual(self.github.labels,
@@ -589,9 +616,9 @@ class PublicationTest(AssessmentTestCase):
         # THEN: Only the newer publisher can repair the labels.
         self.assertEqual(self.github.writes, [])
         self.assertIn("Skipped", self.summary.read_text())
-        os.environ.update(later)
+        os.environ.update(later, GITHUB_RUN_ATTEMPT="2")
         self.path.write_text(json.dumps(second))
-        self.assertIn("0 human reviewers required", self.publish())
+        self.assertEqual(self.publish(), original)
         self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 0"})
 
     def test_recover_after_only_the_new_label_was_added(self):
@@ -625,9 +652,9 @@ class PublicationTest(AssessmentTestCase):
         # WHEN: The publisher retries the same assessment.
         body = self.publish()
 
-        # THEN: It updates the report alone until someone changes the labels manually.
+        # THEN: Neither the complete report nor the matching label needs a write.
         self.assertNotIn("changed from", body)
-        self.assertEqual(self.github.writes, [("PATCH", f"repos/{REPO}/issues/comments/100")])
+        self.assertEqual(self.github.writes, [])
 
         # WHEN: A maintainer replaces the correct label with two conflicting counts.
         self.github.labels = {"unrelated", "human-reviewers: 1", "human-reviewers: 2"}
@@ -635,6 +662,12 @@ class PublicationTest(AssessmentTestCase):
 
         # THEN: The publisher restores exactly the assessed count.
         self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 0"})
+
+        # WHEN: The marker survives an edit to the visible comment.
+        self.github.reports[0]["body"] = body.replace("0 human reviewers", "2 human reviewers")
+
+        # THEN: The same attempt repairs the comment from its validated artifact.
+        self.assertEqual(self.publish(), body)
 
     def test_timeout_and_publication_failure_are_reported_without_raw_evidence(self):
         self.model.side_effect = subprocess.TimeoutExpired(["claude"], 300, output=b"raw payload")

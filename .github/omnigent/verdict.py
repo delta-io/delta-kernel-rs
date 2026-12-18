@@ -151,8 +151,10 @@ def is_classification_report(kind, item):
 
 
 def read_comments(github, repo, number, trusted):
-    """Read public discussion in time order, omitting prior verdict and classifier notices.
+    """Read public discussion in time order.
 
+    Skip trusted bot withhold notices and the workflow's classification report. Keep approval
+    reviews and human replies to the bot in the discussion.
     Each comment carries a `timestamp`. An inline comment takes its review's submission time,
     so replies and reviews sort by when the reviewer's text became visible.
     """

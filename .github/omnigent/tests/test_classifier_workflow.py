@@ -62,8 +62,20 @@ class WorkflowTest(unittest.TestCase):
                     self.assertEqual(step["with"]["ref"], "${{ github.sha }}")
                     self.assertFalse(step["with"]["persist-credentials"])
         self.assertIn("secrets.LLM_API_KEY", json.dumps(classify))
-        self.assertIn("egress-policy", json.dumps(classify))
         self.assertNotIn("secrets.", json.dumps(publish))
+
+    def test_classify_only_adds_artifact_services_to_verifier_egress(self):
+        def endpoints(job):
+            step, = (step for step in self.jobs[job]["steps"]
+                     if "harden-runner" in step.get("uses", ""))
+            self.assertEqual(step["with"]["egress-policy"], "block")
+            return set(step["with"]["allowed-endpoints"].split())
+
+        artifacts = {"results-receiver.actions.githubusercontent.com:443",
+                     "*.blob.core.windows.net:443"}
+        verify = endpoints("verify")
+        self.assertTrue(verify.isdisjoint(artifacts))
+        self.assertEqual(endpoints("classify"), verify | artifacts)
 
     def test_classifier_steps_share_the_verified_revision_and_attempt_specific_artifact(self):
         # GIVEN: Assessment and publication run in separate jobs.
