@@ -799,7 +799,7 @@ static DELETION_VECTORS_INFO: FeatureInfo = FeatureInfo {
 static TIMESTAMP_NANOSECOND_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    feature_requirements: &[FeatureRequirement::Enabled(
+    feature_requirements: &[FeatureRequirement::Supported(
         TableFeature::TimestampWithoutTimezone,
     )],
     kernel_support: KernelSupport::Supported,
