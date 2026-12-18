@@ -1,0 +1,81 @@
+{
+  "id": "fixed",
+  "kind": "synthetic",
+  "repo": "delta-io/delta-kernel-rs",
+  "pr_number": 7,
+  "pr": {
+    "state": "open",
+    "draft": false,
+    "head": {
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "base": {
+      "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "title": "fix: avoid unwrap in count parser",
+    "body": "Return an error when count is missing."
+  },
+  "before": {
+    "kernel/src/count.rs": "fn read_count(value: Option<usize>) -> Result<usize, &'static str> {\n    Ok(value.unwrap())\n}\n"
+  },
+  "after": {
+    "kernel/src/count.rs": "fn read_count(value: Option<usize>) -> Result<usize, &'static str> {\n    value.ok_or(\"missing count\")\n}\n"
+  },
+  "issue_comments": [
+    {
+      "id": 100,
+      "user": {
+        "login": "github-actions[bot]",
+        "type": "Bot"
+      },
+      "body": "<!-- ai-review-bot -->\n<!-- ai-review-main {\"head_sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"run_url\": \"https://example/run\"} -->\n## AI Review\n\n**\ud83d\uded1 0 Blockers \u00b7 \ud83d\udd27 0 Should Fix \u00b7 \ud83d\udca1 0 Nits**\n\n<!-- ai-review-revision base=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->",
+      "created_at": "2026-01-01T00:00:00Z",
+      "html_url": "https://github.com/delta-io/delta-kernel-rs/pull/7#issuecomment-100"
+    }
+  ],
+  "reviews": [
+    {
+      "id": 301,
+      "user": {
+        "login": "maintainer",
+        "type": "User"
+      },
+      "state": "COMMENTED",
+      "body": "",
+      "submitted_at": "2026-01-02T00:00:00Z",
+      "html_url": "https://github.com/delta-io/delta-kernel-rs/pull/7#pullrequestreview-301"
+    }
+  ],
+  "review_comments": [
+    {
+      "id": 201,
+      "user": {
+        "login": "maintainer",
+        "type": "User"
+      },
+      "body": "Please replace unwrap() with ok_or(\"missing count\") so None returns Err.",
+      "path": "kernel/src/count.rs",
+      "line": 2,
+      "side": "RIGHT",
+      "created_at": "2026-01-02T00:00:00Z",
+      "html_url": "https://github.com/delta-io/delta-kernel-rs/pull/7#discussion_r201",
+      "pull_request_review_id": 301
+    }
+  ],
+  "review_threads": [
+    {
+      "id": "t1",
+      "isResolved": true,
+      "comments": {
+        "nodes": [
+          {
+            "url": "https://github.com/delta-io/delta-kernel-rs/pull/7#discussion_r201",
+            "path": "kernel/src/count.rs",
+            "line": 2,
+            "originalLine": 2
+          }
+        ]
+      }
+    }
+  ]
+}

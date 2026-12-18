@@ -891,8 +891,12 @@ class FinalReviewTest(unittest.TestCase):
     def test_verdict_runs_only_on_its_command_or_dispatch(self):
         workflow = self.workflow()
         self.assertEqual(set(workflow[True]), {"issue_comment", "workflow_dispatch"})
-        pr = workflow[True]["workflow_dispatch"]["inputs"]["pr"]
-        self.assertEqual((pr["required"], pr["type"]), (True, "string"))
+        inputs = workflow[True]["workflow_dispatch"]["inputs"]
+        self.assertEqual((inputs["pr"]["required"], inputs["pr"]["type"]), (False, "string"))
+        self.assertEqual((inputs["dry_run"]["default"], inputs["dry_run"]["type"]),
+                         (False, "boolean"))
+        self.assertEqual(inputs["evaluation_case"]["type"], "choice")
+        self.assertEqual(inputs["evaluation_case"]["default"], "")
         self.assertEqual(workflow["permissions"], {"contents": "read"})
         self.assertEqual(workflow["concurrency"]["group"], "ai-verdict-${{ github.run_id }}")
         self.assertEqual(list(workflow["jobs"]), ["authorize", "verify", "report", "approve"])
@@ -944,9 +948,9 @@ class FinalReviewTest(unittest.TestCase):
                      "github.event.repository.default_branch)"):
             self.assertIn(part, verify["if"])
         self.assertEqual(verify["permissions"], {"contents": "read", "pull-requests": "read"})
-        self.assertEqual(verify["concurrency"], {
-            "group": "ai-verdict-pr-${{ needs.authorize.outputs.pr_number }}",
-            "cancel-in-progress": True})
+        self.assertTrue(verify["concurrency"]["cancel-in-progress"])
+        self.assertIn("ai-verdict-pr-", verify["concurrency"]["group"])
+        self.assertIn("ai-verdict-dry-run-", verify["concurrency"]["group"])
         self.assertEqual(set(verify["outputs"]),
                          {"base_sha", "head_sha", "verified_discussion", "withhold_body"})
         harden = next(step for step in verify["steps"] if "harden-runner" in step.get("uses", ""))
@@ -977,6 +981,10 @@ class FinalReviewTest(unittest.TestCase):
         self.assertEqual(report["needs"], ["authorize", "verify"])
         self.assertEqual(report["permissions"], {"pull-requests": "write"})
         for part in ("!cancelled()", "needs.authorize.outputs.allowed == 'true'",
+                     "github.ref == format('refs/heads/{0}', "
+                     "github.event.repository.default_branch)",
+                     "!inputs.dry_run",
+                     "inputs.evaluation_case == ''",
                      "needs.verify.result == 'failure'",
                      "needs.verify.outputs.withhold_body != ''"):
             self.assertIn(part, report["if"])
@@ -1032,6 +1040,8 @@ class FinalReviewTest(unittest.TestCase):
         self.assertEqual(set(approve["needs"]), {"authorize", "verify"})
         for part in ("vars.FINAL_REVIEW_APP_ID != ''",
                      "needs.verify.outputs.verified_discussion != ''",
+                     "!inputs.dry_run",
+                     "inputs.evaluation_case == ''",
                      "github.ref == format('refs/heads/{0}', "
                      "github.event.repository.default_branch)"):
             self.assertIn(part, approve["if"])

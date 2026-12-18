@@ -626,7 +626,7 @@ def verify(repo, number, head, base):
     feedback = [dict(c, body=strip_out_of_scope_sections(c["body"]))
                 if c["id"] in review_ids else c for c in comments]
     failure = assess({**discussion, "comments": feedback},
-                     Path("/tmp/github_pr_diff.txt").read_text())
+                     Path(os.environ.get("PR_DIFF_PATH", "/tmp/github_pr_diff.txt")).read_text())
     if failure:
         return withhold(head, *failure)
     result = fingerprint(discussion)
@@ -657,6 +657,23 @@ def approve(repo, number, head, base):
     print(f"Posted App approval for {head[:8]}.")
 
 
+def write_step_summary(outputs, *, dry_run=False):
+    """Write a concise verdict summary to GITHUB_STEP_SUMMARY when configured."""
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary_path or not outputs:
+        return
+    heading = "## AI PR Verdict (dry run)" if dry_run else "## AI PR Verdict"
+    if "fingerprint" in outputs:
+        lines = [heading, "", f"- **Outcome:** approve-eligible (`{outputs['fingerprint'][:12]}`)"]
+        if dry_run:
+            lines.append("- **Dry run:** approval and PR comments skipped.")
+    else:
+        body = json.loads(outputs["withhold_body"])
+        lines = [heading, "", "- **Outcome:** withheld", "", body]
+    with open(summary_path, "a") as summary:
+        print("\n".join(lines) + "\n", file=summary)
+
+
 def main():
     """Verify a fresh review or publish its approval after rechecking the same inputs."""
     mode = sys.argv[1] if len(sys.argv) > 1 else None
@@ -667,8 +684,10 @@ def main():
     if mode == "approve":
         approve(repo, number, head, base)
         return
+    dry_run = os.environ.get("VERDICT_DRY_RUN", "").lower() == "true"
     outputs = verify(repo, number, head, base)
-    if outputs:
+    write_step_summary(outputs, dry_run=dry_run)
+    if outputs and not dry_run:
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             for name, value in outputs.items():
                 print(f"{name}={value}", file=output)

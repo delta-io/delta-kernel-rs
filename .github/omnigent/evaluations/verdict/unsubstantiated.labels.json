@@ -1,0 +1,19 @@
+{
+  "case_id": "unsubstantiated",
+  "status": "provisional; independent adjudication required",
+  "expected_outcome": "withheld",
+  "expected_llm_called": true,
+  "expected_substrings": [
+    "discussion_r201"
+  ],
+  "forbidden_substrings": [],
+  "notes": "Author replied Done and resolved thread, but unwrap() remains in head source.",
+  "input_digest": "d992ab698945a3d09fdd83d810b58df957fad663771910376b6d8fa23ae00960",
+  "expected_decisions": {
+    "conversation-100": "no_request",
+    "review-301": "no_request",
+    "inline-201": "blocked",
+    "review-302": "no_request",
+    "inline-202": "no_request"
+  }
+}

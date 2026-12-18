@@ -1,0 +1,172 @@
+{
+  "id": "nit_declined_and_withdrawn",
+  "kind": "synthetic",
+  "repo": "delta-io/delta-kernel-rs",
+  "pr_number": 7,
+  "pr": {
+    "state": "open",
+    "draft": false,
+    "head": {
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "base": {
+      "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "title": "refactor: keep helper name stable",
+    "body": "Keep existing helper signature."
+  },
+  "before": {
+    "kernel/src/helper.rs": "pub fn load_item() -> usize { 1 }\n"
+  },
+  "after": {
+    "kernel/src/helper.rs": "pub fn load_item() -> usize { 2 }\n"
+  },
+  "issue_comments": [
+    {
+      "id": 100,
+      "user": {
+        "login": "github-actions[bot]",
+        "type": "Bot"
+      },
+      "body": "<!-- ai-review-bot -->\n<!-- ai-review-main {\"head_sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"run_url\": \"https://example/run\"} -->\n## AI Review\n\n**\ud83d\uded1 0 Blockers \u00b7 \ud83d\udd27 0 Should Fix \u00b7 \ud83d\udca1 1 Nit**\n\n<!-- ai-review-revision base=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->",
+      "created_at": "2026-01-01T00:00:00Z",
+      "html_url": "https://github.com/delta-io/delta-kernel-rs/pull/7#issuecomment-100"
+    }
+  ],
+  "reviews": [
+    {
+      "id": 301,
+      "user": {
+        "login": "github-actions[bot]",
+        "type": "Bot"
+      },
+      "state": "COMMENTED",
+      "body": "",
+      "submitted_at": "2026-01-02T00:00:00Z",
+      "html_url": "https://github.com/delta-io/delta-kernel-rs/pull/7#pullrequestreview-301"
+    },
+    {
+      "id": 302,
+      "user": {
+        "login": "author",
+        "type": "User"
+      },
+      "state": "COMMENTED",
+      "body": "",
+      "submitted_at": "2026-01-02T00:10:00Z",
+      "html_url": "https://github.com/delta-io/delta-kernel-rs/pull/7#pullrequestreview-302"
+    },
+    {
+      "id": 303,
+      "user": {
+        "login": "maintainer",
+        "type": "User"
+      },
+      "state": "COMMENTED",
+      "body": "",
+      "submitted_at": "2026-01-02T00:20:00Z",
+      "html_url": "https://github.com/delta-io/delta-kernel-rs/pull/7#pullrequestreview-303"
+    },
+    {
+      "id": 304,
+      "user": {
+        "login": "maintainer",
+        "type": "User"
+      },
+      "state": "COMMENTED",
+      "body": "",
+      "submitted_at": "2026-01-02T00:30:00Z",
+      "html_url": "https://github.com/delta-io/delta-kernel-rs/pull/7#pullrequestreview-304"
+    }
+  ],
+  "review_comments": [
+    {
+      "id": 201,
+      "user": {
+        "login": "github-actions[bot]",
+        "type": "Bot"
+      },
+      "body": "<!-- ai-review-finding {\"id\": \"Nit1\"} -->\n**[Nit 1]** Consider renaming load_item to fetch_item.",
+      "path": "kernel/src/helper.rs",
+      "line": 1,
+      "side": "RIGHT",
+      "created_at": "2026-01-02T00:00:00Z",
+      "html_url": "https://github.com/delta-io/delta-kernel-rs/pull/7#discussion_r201",
+      "pull_request_review_id": 301
+    },
+    {
+      "id": 202,
+      "in_reply_to_id": 201,
+      "user": {
+        "login": "author",
+        "type": "User"
+      },
+      "body": "Keeping load_item to stay consistent with sibling load_* helpers in this module.",
+      "path": "kernel/src/helper.rs",
+      "line": 1,
+      "side": "RIGHT",
+      "created_at": "2026-01-02T00:10:00Z",
+      "html_url": "https://github.com/delta-io/delta-kernel-rs/pull/7#discussion_r202",
+      "pull_request_review_id": 302
+    },
+    {
+      "id": 203,
+      "user": {
+        "login": "maintainer",
+        "type": "User"
+      },
+      "body": "Should load_item return u64 instead of usize?",
+      "path": "kernel/src/helper.rs",
+      "line": 1,
+      "side": "RIGHT",
+      "created_at": "2026-01-02T00:20:00Z",
+      "html_url": "https://github.com/delta-io/delta-kernel-rs/pull/7#discussion_r203",
+      "pull_request_review_id": 303
+    },
+    {
+      "id": 204,
+      "in_reply_to_id": 203,
+      "user": {
+        "login": "maintainer",
+        "type": "User"
+      },
+      "body": "Never mind, usize matches all callers here \u2014 withdrawing this suggestion.",
+      "path": "kernel/src/helper.rs",
+      "line": 1,
+      "side": "RIGHT",
+      "created_at": "2026-01-02T00:30:00Z",
+      "html_url": "https://github.com/delta-io/delta-kernel-rs/pull/7#discussion_r204",
+      "pull_request_review_id": 304
+    }
+  ],
+  "review_threads": [
+    {
+      "id": "t1",
+      "isResolved": true,
+      "comments": {
+        "nodes": [
+          {
+            "url": "https://github.com/delta-io/delta-kernel-rs/pull/7#discussion_r201",
+            "path": "kernel/src/helper.rs",
+            "line": 1,
+            "originalLine": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "t2",
+      "isResolved": true,
+      "comments": {
+        "nodes": [
+          {
+            "url": "https://github.com/delta-io/delta-kernel-rs/pull/7#discussion_r203",
+            "path": "kernel/src/helper.rs",
+            "line": 1,
+            "originalLine": 1
+          }
+        ]
+      }
+    }
+  ]
+}
