@@ -38,6 +38,16 @@ from test_finding_publication import FakeGitHub, complete_review, finding, publi
 BASE, OLD, HEAD = "a" * 40, "b" * 40, "c" * 40
 
 
+def patch_section(path, *changes):
+    """Build one unified hunk with an unchanged context line on both sides."""
+    old = 1 + sum(line.startswith("-") for line in changes)
+    new = 1 + sum(line.startswith("+") for line in changes)
+    return (
+        f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+        f"@@ -1,{old} +1,{new} @@\n context\n" + "\n".join(changes) + "\n"
+    )
+
+
 def history(*, login="github-actions", author_type="Bot", marker=True, commit=OLD):
     return {
         "data": {
@@ -70,22 +80,24 @@ class IncrementalReviewTest(unittest.TestCase):
             "status": "ahead",
             "merge_base_commit": {"sha": OLD},
             "base_commit": {"sha": OLD},
-            "files": [{"filename": "a.rs"}],
+            "files": [{"filename": "a.rs", "status": "modified"}],
             "total_commits": 1,
             "commits": [{"parents": [{"sha": OLD}]}],
         }
+        self.diff = patch_section("a.rs", "+    return Err(error);")
         self.calls = []
 
     def compare(self, repository, base, head, diff):
         self.calls.append((repository, base, head, diff))
-        return "incremental diff" if diff else self.comparison
+        return self.diff if diff else self.comparison
 
-    def select(self, document=None):
+    def select(self, document=None, *, force_full=False):
         return select_review_diff(
             metadata=self.metadata,
             history=history() if document is None else document,
             full_diff="complete PR diff",
             compare=self.compare,
+            force_full=force_full,
         )
 
     def assertFull(self, document=None):
@@ -99,7 +111,9 @@ class IncrementalReviewTest(unittest.TestCase):
     def test_verified_ancestor_uses_incremental_range(self):
         selection = self.select()
         self.assertEqual(selection.mode, "incremental")
-        self.assertEqual(selection.diff, "incremental diff")
+        self.assertEqual(selection.diff, self.diff)
+        self.assertEqual(selection.reason, "eligible_update")
+        self.assertEqual((selection.file_count, selection.line_count), (1, 1))
         self.assertEqual(selection.files, self.comparison["files"])
         self.assertIn(OLD + ".." + HEAD, selection.scope)
         self.assertEqual([c[1:] for c in self.calls], [(OLD, HEAD, False), (OLD, HEAD, True)])
@@ -109,24 +123,131 @@ class IncrementalReviewTest(unittest.TestCase):
         selection = self.select()
         self.assertEqual(selection.diff, "")
         self.assertEqual(selection.mode, "metadata_only")
+        self.assertEqual(selection.reason, "unchanged_revision")
         self.assertIn("description", selection.scope)
         self.assertEqual(self.calls, [])
 
     def test_empty_update_on_new_head_still_requires_code_review(self):
         self.comparison["files"] = []
-        self.compare = lambda *args: "" if args[-1] else self.comparison
-        self.assertEqual(self.select().mode, "incremental")
+        self.diff = ""
+        selection = self.select()
+        self.assertEqual(selection.mode, "incremental")
+        self.assertEqual((selection.file_count, selection.line_count), (0, 0))
 
-    def test_declaration_matches_in_small_updates(self):
-        for path, line in (("README.md", "+Note: small"), ("code.rs", "-Self::run();")):
-            with self.subTest(path=path):
-                self.comparison["files"] = [{"filename": path}]
-                self.compare = lambda *args: line if args[-1] else self.comparison
-                self.assertEqual(self.select().reason, "rust_declaration")
+    def test_rust_declarations_and_ordinary_edits_on_either_side(self):
+        # GIVEN: Each update adds or removes one line in a single file.
+        for path, line, declaration in (
+            ("README.md", "Note: updates are small.", None),
+            (".github/workflows/ai-review.yml", "    name: Verify", None),
+            (".github/omnigent/helper.py", "def helper():", None),
+            ("README.md", "pub fn example() {}", None),
+            ("code.rs", "    Self::do_work()?;", None),
+            ("code.rs", "    Type::method();", None),
+            ("code.rs", "    let x = 1;", None),
+            ("code.rs", "    field: Option<T>,", "field_or_parameter"),
+            ("code.rs", "    field: crate::types::Value,", "field_or_parameter"),
+            ("code.rs", "    r#type: ::std::string::String,", "field_or_parameter"),
+            ("code.rs", "    arg: &str,", "field_or_parameter"),
+            ("code.rs", "    mut arg: crate::Input,", "field_or_parameter"),
+            ("code.rs", "    -> crate::Output {", "return_type"),
+            ("code.rs", ") -> Result<i64> {", "return_type"),
+            ("code.rs", "    -> Result<i64>", "return_type"),
+            ("code.rs", "pub fn changed() {}", "visibility"),
+            ("code.rs", "    pub(crate) value: i64,", "visibility"),
+            ("code.rs", "async fn helper() {}", "function"),
+            ("code.rs", "trait Read {", "trait"),
+            ("code.rs", "impl<T> Read for File<T> {", "implementation"),
+            ("tests/read.rs", "fn private_helper() {}", "function"),
+        ):
+            for sign in ("+", "-"):
+                with self.subTest(path=path, line=line, sign=sign):
+                    self.comparison["files"] = [{"filename": path, "status": "modified"}]
+                    self.diff = patch_section(path, sign + line)
+
+                    # WHEN: Compare automatic selection with an explicit full request.
+                    selection = self.select()
+                    forced = self.select(force_full=True)
+
+                    # THEN: Only real Rust declarations trigger automatic full review.
+                    self.assertEqual(selection.mode, "full" if declaration else "incremental")
+                    self.assertEqual(
+                        selection.reason, "rust_declaration" if declaration else "eligible_update"
+                    )
+                    self.assertEqual(selection.declaration, declaration)
+                    self.assertEqual((selection.file_count, selection.line_count), (1, 1))
+                    self.assertEqual((forced.mode, forced.reason), ("full", "explicit_full"))
+                    self.assertIsNone(forced.declaration)
+
+    def test_mixed_files_context_and_missing_final_newlines(self):
+        # GIVEN: A declaration in context and Markdown examples alongside a changed Rust call.
+        self.comparison["files"] = [
+            {"filename": path, "status": "modified"} for path in ("src/lib.rs", "README.md")
+        ]
+        rust = (
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n"
+            "@@ -1,2 +1,2 @@\n pub fn unchanged() {\n-    old();\n+    Self::work();\n"
+            "@@ -50 +50 @@ fn context() {\n-old()\n\\ No newline at end of file\n"
+            "+new()\n\\ No newline at end of file\n"
+        )
+        docs = patch_section("README.md", "-pub fn old() {}", "+Note: updated")
+
+        # WHEN: Both file orders must keep the changed lines associated with their paths.
+        for diff in (docs + rust, rust + docs):
+            with self.subTest(first=diff.splitlines()[0]):
+                self.diff = diff
+                selection = self.select()
+
+                # THEN: Only the changed lines count. The context cannot force full review.
+                self.assertEqual(selection.reason, "eligible_update")
+                self.assertEqual((selection.file_count, selection.line_count), (2, 6))
+
+    def test_quoted_git_header_must_match_both_file_headers(self):
+        # GIVEN: Git quotes the UTF-8 bytes in a path that also contains a space.
+        self.comparison["files"] = [{"filename": "café file.rs", "status": "modified"}]
+        old = r'"a/caf\303\251 file.rs"'
+        new = r'"b/caf\303\251 file.rs"'
+        self.diff = self.diff.replace("a/a.rs", old).replace("b/a.rs", new)
+
+        # WHEN: Only the first line of the patch disagrees with the comparison.
+        valid = self.select()
+        self.diff = self.diff.replace(new, '"b/other file.rs"', 1)
+
+        # THEN: An unambiguous path permits incremental review. A mismatch requires full review.
+        self.assertEqual(valid.reason, "eligible_update")
+        self.assertEqual(self.assertFull().reason, "ambiguous_diff")
+
+    def test_declaration_in_later_rust_file_or_hunk_requires_full_review(self):
+        # GIVEN: A small update starts with a call, followed by a declaration.
+        first = patch_section("a.rs", "+work();")
+        for paths, later, category in (
+            (["a.rs", "b.rs"], patch_section("b.rs", "+pub fn added() {}"), "visibility"),
+            (["a.rs"], "@@ -20,1 +21,0 @@\n-    field: Option<T>,\n", "field_or_parameter"),
+        ):
+            with self.subTest(category=category):
+                self.comparison["files"] = [
+                    {"filename": path, "status": "modified"} for path in paths
+                ]
+                self.diff = first + later
+
+                # WHEN: The selector checks every changed Rust line.
+                selection = self.assertFull()
+
+                # THEN: The declaration alone forces full review below the size thresholds.
+                self.assertEqual(selection.reason, "rust_declaration")
+                self.assertEqual(selection.declaration, category)
+                self.assertEqual(selection.line_count, 2)
+
+    def test_new_test_function_still_requires_full_review(self):
+        self.comparison["files"] = [{"filename": "tests/new.rs", "status": "added"}]
+        self.diff = (
+            "diff --git a/tests/new.rs b/tests/new.rs\nnew file mode 100644\n"
+            "--- /dev/null\n+++ b/tests/new.rs\n@@ -0,0 +1,2 @@\n+#[test]\n+fn smoke() {}\n"
+        )
+        self.assertEqual(self.assertFull().declaration, "function")
 
     def test_base_change_requires_full_review(self):
         self.metadata["base"]["sha"] = "d" * 40
-        self.assertFull()
+        self.assertEqual(self.assertFull().reason, "base_changed")
         self.assertEqual(self.calls, [])
 
     def test_untrusted_or_legacy_baselines_require_full_review(self):
@@ -138,7 +259,7 @@ class IncrementalReviewTest(unittest.TestCase):
             history(commit=HEAD),
         ):
             with self.subTest(document=document):
-                self.assertFull(document)
+                self.assertEqual(self.assertFull(document).reason, "no_baseline")
         self.assertEqual(self.calls, [])
 
     def test_newest_incomplete_review_does_not_reuse_older_baseline(self):
@@ -165,6 +286,7 @@ class IncrementalReviewTest(unittest.TestCase):
             ({"files": [{}] * 300}, "incomplete_files"),
             ({"files": [{}] * 101}, "missing_metadata"),
             ({"files": [{"status": "modified"}]}, "missing_metadata"),
+            ({"files": [{"filename": "", "status": "modified"}]}, "missing_metadata"),
         ):
             with self.subTest(update=update):
                 previous = self.comparison.copy()
@@ -302,23 +424,109 @@ class IncrementalReviewTest(unittest.TestCase):
         body = BOT_MARKER + "\nReview text\n\n" + revision_marker(BASE, HEAD)
         self.assertEqual(strip_review_body(body), "Review text")
 
-    def test_major_rework_requires_full_review(self):
-        from review_incremental import major_change_reason
+    def test_dependencies_wire_formats_moves_and_removals_require_full_review(self):
+        for path in ("kernel/Cargo.toml", "Cargo.lock", "api/messages.proto"):
+            with self.subTest(path=path):
+                self.comparison["files"] = [{"filename": path, "status": "modified"}]
+                self.diff = patch_section(path, "+dependency")
+                self.assertEqual(self.assertFull().reason, "dependency_or_wire")
+        self.comparison["files"] = [{
+            "filename": "new.rs", "previous_filename": "old.rs", "status": "renamed",
+        }]
+        self.diff = (
+            "diff --git a/old.rs b/new.rs\nsimilarity index 100%\n"
+            "rename from old.rs\nrename to new.rs\n"
+        )
+        self.assertEqual(self.assertFull().reason, "move_or_deletion")
+        self.comparison["files"] = [{"filename": "old.rs", "status": "removed"}]
+        self.diff = (
+            "diff --git a/old.rs b/old.rs\ndeleted file mode 100644\n"
+            "--- a/old.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-fn removed() {}\n"
+        )
+        self.assertEqual(self.assertFull().reason, "move_or_deletion")
 
-        for files, diff, reason in [
-            ([{"filename": "Cargo.toml"}], "+dependency = '2'", "structural_change"),
-            ([{"filename": "kernel/api.rs"}], "+pub fn changed() {}", "rust_declaration"),
-            ([{"filename": "kernel/api.rs"}], "+    value: Option<i64>,", "rust_declaration"),
-            ([{"filename": "kernel/api.rs"}], "+) -> Result<i64> {", "rust_declaration"),
-            ([{"filename": "kernel/api.rs", "status": "renamed"}], "+code", "structural_change"),
-            ([{"filename": "a.rs"}], "\n".join(["+changed"] * 201), "line_limit"),
-            ([{"filename": f"{i}.rs"} for i in range(21)], "+code", "file_limit"),
-        ]:
+    def test_file_threshold_counts_the_whole_comparison(self):
+        for count, reason in ((20, "eligible_update"), (21, "file_limit")):
+            with self.subTest(count=count):
+                paths = [f"src/file_{index}.rs" for index in range(count)]
+                self.comparison["files"] = [
+                    {"filename": path, "status": "modified", "changes": 1} for path in paths
+                ]
+                self.diff = "".join(patch_section(path, "+work();") for path in paths)
+                selection = self.select()
+                self.assertEqual((selection.file_count, selection.line_count), (count, count))
+                self.assertEqual(selection.reason, reason)
+                self.assertEqual(selection.mode, "incremental" if count == 20 else "full")
+
+    def test_line_threshold_counts_additions_and_removals_across_file_types(self):
+        # GIVEN: Header-like hunk content counts as changed text, unlike actual file headers.
+        self.comparison["files"] = [
+            {"filename": path, "status": "modified"} for path in ("README.md", "code.rs")
+        ]
+        docs = patch_section("README.md", *(["--- old"] * 50 + ["+++ new"] * 50))
+        rust = ["-old();"] * 50 + ["+new();"] * 50
+
+        # WHEN: An extra declaration exceeds the limit by one line.
+        self.diff = docs + patch_section("code.rs", *rust)
+        boundary = self.select()
+        self.diff = docs + patch_section("code.rs", *rust, "+fn another() {}")
+        over = self.assertFull()
+
+        # THEN: The limit is inclusive and wins over a later declaration check.
+        self.assertEqual((boundary.reason, boundary.line_count), ("eligible_update", 200))
+        self.assertEqual((over.reason, over.line_count), ("line_limit", 201))
+
+    def test_ambiguous_sections_or_malformed_hunks_require_full_review(self):
+        valid = self.diff
+        for diff in (
+            "+missing section\n",
+            patch_section("other.rs", "+work();"),
+            valid.replace("+++ b/a.rs", "+++ b/README.md"),
+            valid.replace("diff --git a/a.rs b/a.rs", "diff --git a/b.rs b/b.rs"),
+            valid.replace("--- a/a.rs\n", ""),
+            valid.replace("@@ -1,1 +1,2 @@", "@@ malformed @@"),
+            valid.replace("+1,2 @@", "+1,3 @@"),
+            valid.replace("@@ -1", "+fn outside_hunk() {}\n@@ -1"),
+            valid.replace("@@ -1", "+pub fn hidden() {}\n--- a/a.rs\n+++ b/a.rs\n@@ -1"),
+            valid + "+extra line\n",
+            valid + valid,
+            valid + patch_section("unexpected.md", "+Note: extra"),
+            "diff --git a/a.rs b/a.rs\nBinary files a/a.rs and b/a.rs differ\n",
+        ):
+            with self.subTest(diff=diff):
+                self.diff = diff
+                self.assertEqual(self.assertFull().reason, "ambiguous_diff")
+
+    def test_comparison_files_must_match_the_patch_sections_and_change_counts(self):
+        changed = {"filename": "a.rs", "status": "modified", "changes": 1}
+        for files in (
+            [],
+            [changed, changed],
+            [changed, {**changed, "filename": "missing.rs"}],
+            [{**changed, "changes": 2}],
+            [{**changed, "changes": True}],
+            [{**changed, "additions": 1.0}],
+            [{**changed, "deletions": False}],
+            [{**changed, "status": "added"}],
+            [{"filename": "a.rs"}],
+        ):
             with self.subTest(files=files):
-                self.assertEqual(major_change_reason(files, diff), reason)
-        self.assertIsNone(major_change_reason([{"filename": "a.rs"}], "+    return Err(error);"))
-        self.compare = lambda *args: "+pub fn changed() {}" if args[-1] else self.comparison
-        self.assertFull()
+                self.comparison["files"] = files
+                self.assertEqual(self.assertFull().reason, "ambiguous_diff")
+
+    def test_supplied_counts_must_match_each_side_of_the_patch(self):
+        self.diff = patch_section("a.rs", "-old();", "+new();")
+        for counts, reason in (
+            ({}, "eligible_update"),
+            ({"changes": 2, "additions": 1, "deletions": 1}, "eligible_update"),
+            ({"deletions": 1}, "eligible_update"),
+            ({"additions": 2}, "ambiguous_diff"),
+            ({"deletions": 0}, "ambiguous_diff"),
+            ({"changes": 2, "additions": 2, "deletions": 0}, "ambiguous_diff"),
+        ):
+            with self.subTest(counts=counts):
+                self.comparison["files"] = [dict(filename="a.rs", status="modified", **counts)]
+                self.assertEqual(self.select().reason, reason)
 
     def test_explicit_full_review_overrides_even_unchanged_head(self):
         self.metadata["head"]["sha"] = OLD
@@ -331,6 +539,7 @@ class IncrementalReviewTest(unittest.TestCase):
         )
         self.assertEqual(selection.diff, "whole PR")
         self.assertEqual(selection.mode, "full")
+        self.assertEqual(selection.reason, "explicit_full")
         self.assertIn("explicit", selection.scope)
         self.assertEqual(self.calls, [])
 
@@ -392,7 +601,7 @@ class IncrementalReviewTest(unittest.TestCase):
             review_base_sha=BASE, compare=self.compare,
         )
         self.assertEqual(selection.mode, "incremental")
-        self.assertEqual(selection.diff, "incremental diff")
+        self.assertEqual(selection.diff, self.diff)
         self.assertEqual(self.metadata["base"]["sha"], "d" * 40)
 
     def test_workflow_passes_authorized_override_to_context_builder(self):

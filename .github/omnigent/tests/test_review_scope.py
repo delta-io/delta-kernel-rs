@@ -539,6 +539,7 @@ class ReviewScopeTest(unittest.TestCase):
             ("", GITHUB_BASE, 0, "eligible_update", False),
             (stack, PARENT, 0, "eligible_update", False),
             ("", GITHUB_BASE, 0, "eligible_update", True),
+            (stack, PARENT, 0, "rust_declaration", False),
             (stack, PARENT, 0, "explicit_full", False),
             (stack, PARENT, 0, "base_changed", False),
             (stack, PARENT, 0, "unchanged_revision", True),
@@ -565,7 +566,12 @@ class ReviewScopeTest(unittest.TestCase):
                     guide.write_text("Read this convention through the guidance reader.")
                 body += "\n\n" + "界" * 4096 if large else ""
                 (temp / "pr_meta.json").write_text(json.dumps(_metadata(body)))
-                baseline = "9" * 40 if mode == "incremental" else HEAD
+                compared = reason in ("eligible_update", "rust_declaration")
+                baseline = "9" * 40 if compared else HEAD
+                # A lone carriage return is content within one Git line. Exercise both the
+                # comparison subprocess and the full patch read through the real workflow.
+                update = ("+field: crate::Type," if reason == "rust_declaration"
+                          else "+Self::first_update();\r// same line\n+followup_change();")
                 previous_base = GITHUB_BASE if reason == "base_changed" else review_base
                 history = {"data": {"repository": {"pullRequest": {"reviews": {"nodes": [{
                     "author": {"login": "github-actions", "__typename": "Bot"},
@@ -591,7 +597,7 @@ class ReviewScopeTest(unittest.TestCase):
                     "    print(json.dumps(dict(status='ahead',\n"
                     f"        base_commit=dict(sha={baseline!r}),\n"
                     f"        merge_base_commit=dict(sha={baseline!r}), files=[dict(\n"
-                    "            filename='unified-kernel/native-ffi/helper.c',\n"
+                    "            filename='unified-kernel/native-ffi/helper.rs',\n"
                     "            status='modified')],\n"
                     "        total_commits=2, commits=[\n"
                     f"            dict(sha={ADVANCED!r}, parents=[dict(sha={baseline!r})]),\n"
@@ -599,13 +605,14 @@ class ReviewScopeTest(unittest.TestCase):
                     "    raise SystemExit(0)\n"
                     "if '-H' in sys.argv:\n"
                     "    def section(path, changes):\n"
+                    "        count = changes.count('\\n') + 1\n"
                     "        return (f'diff --git a/{path} b/{path}\\n'\n"
-                    "                f'--- a/{path}\\n+++ b/{path}\\n@@ -0,0 +1 @@\\n{changes}')\n"
-                    "    native = 'unified-kernel/native-ffi/helper.c'\n"
-                    "    diff = section('ffi/src/lib.rs', '+child_change();') + '\\n'\n"
+                    "                f'--- a/{path}\\n+++ b/{path}\\n@@ -0,0 +1,{count} @@\\n{changes}')\n"
+                    "    native = 'unified-kernel/native-ffi/helper.rs'\n"
+                    "    diff = section('ffi/src/lib.rs', '+child_change();\\r// tail') + '\\n'\n"
                     "    diff += section(native, '+helper();')\n"
                     f"    if '/compare/{baseline}...' in sys.argv[2]:\n"
-                    "        diff = section(native, '+first_update();\\n+followup_change();')\n"
+                    f"        diff = section(native, {update!r})\n"
                     f"    if {large!r}:\n"
                     "        diff += '界' * 40_000 + 'end of patch'\n"
                     f"    if '/compare/{GITHUB_BASE}...' in sys.argv[2]:\n"
@@ -629,6 +636,7 @@ class ReviewScopeTest(unittest.TestCase):
                         "PATH": f"{temp}:{os.environ['PATH']}",
                         "TEST_ROOT": str(temp),
                         "TEST_PATCH_BYTES": str(patch_bytes),
+                        "REVIEW_METRICS": str(temp / "events"),
                         "FORCE_FULL_REVIEW": str(reason == "explicit_full").lower(),
                         "GITHUB_OUTPUT": str(temp / "github-output"),
                         "GUIDANCE_SOURCE_ROOT": str(guidance),
@@ -688,8 +696,17 @@ class ReviewScopeTest(unittest.TestCase):
                 calls = (temp / "api-calls").read_text().splitlines()
                 self.assertTrue(calls)
                 expected_bases = {review_base, GITHUB_BASE}
-                if mode == "incremental":
+                if compared:
                     expected_bases.add(baseline)
+                    events = (temp / "events").read_text()
+                    self.assertNotIn(update.splitlines()[0], events)
+                    scope = next(e for e in map(json.loads, events.splitlines()) if e["event"] == "scope")
+                    self.assertEqual(scope["reason"], reason)
+                    self.assertEqual(
+                        (scope["files"], scope["changed"]), (1, update.count("\n") + 1)
+                    )
+                    expected = "field_or_parameter" if reason == "rust_declaration" else None
+                    self.assertEqual(scope["declaration"], expected)
                 self.assertEqual(
                     {call for call in calls if "/compare/" in call and call.endswith(f"...{HEAD}")},
                     {f"repos/{REPOSITORY}/compare/{base}...{HEAD}" for base in expected_bases},
@@ -697,12 +714,14 @@ class ReviewScopeTest(unittest.TestCase):
                 output = (temp / "github-output").read_text()
                 self.assertIn(f"base_sha={GITHUB_BASE}\n", output)
                 self.assertIn(f"review_base_sha={review_base}\n", output)
-                full = (temp / review_base).read_text()
-                self.assertEqual((temp / "pr_diff.txt").read_text(), full)
-                selected = (temp / baseline).read_text() if mode == "incremental" else full
+                full = (temp / review_base).read_bytes().decode("utf-8")
+                self.assertEqual((temp / "pr_diff.txt").read_bytes().decode("utf-8"), full)
+                selected = full
+                if mode == "incremental":
+                    selected = (temp / baseline).read_bytes().decode("utf-8")
                 description = body.split("\n---------\n", 1)[-1]
                 for name in ("orchestrator_task.md", "child_task_pr_data.md"):
-                    prompt = (temp / name).read_text()
+                    prompt = (temp / name).read_bytes().decode("utf-8")
                     self.assertIn("## PR Description\n" + description, prompt)
                     self.assertNotIn("[PR description truncated", prompt)
                     if "\n---------\n" in body:
@@ -730,8 +749,8 @@ class ReviewScopeTest(unittest.TestCase):
                     self.assertNotIn("Complete PR diff for title and description", prompt)
                     self.assertNotIn("Complete PR diff truncated", prompt)
 
-                self.assertIn("+ancestor_change();", (temp / "github_pr_diff.txt").read_text())
-                self.assertNotIn("+followup_change();", (temp / "pr_diff.txt").read_text())
+                self.assertIn(b"+ancestor_change();", (temp / "github_pr_diff.txt").read_bytes())
+                self.assertNotIn("+followup_change();", full)
                 self.assertEqual(
                     json.loads((temp / "review_scope.json").read_text()), {"mode": mode}
                 )
@@ -744,7 +763,7 @@ class ReviewScopeTest(unittest.TestCase):
         self, temp: Path, mode: str, full: str, selected: str, *, stacked: bool, prior: bool
     ) -> None:
         # GIVEN: The fake GitHub responses identify the patches each role should receive.
-        tasks = {"orchestrator": (temp / "orchestrator_task.md").read_text()}
+        tasks = {"orchestrator": (temp / "orchestrator_task.md").read_bytes().decode("utf-8")}
         for standing_rule in ("Disprove never counts", "Retry failed reviewers", "a verdict per submitted ID"):
             self.assertNotIn(standing_rule, tasks["orchestrator"])
 
@@ -765,7 +784,7 @@ class ReviewScopeTest(unittest.TestCase):
                 needs_full = mode == "full" or extra
                 self.assertEqual(task.count(full), int(needs_full))
                 self.assertEqual(task.count("+child_change();"), int(needs_full))
-                self.assertEqual(task.count("+first_update();"), int(mode == "incremental"))
+                self.assertEqual(task.count("+Self::first_update();"), int(mode == "incremental"))
                 self.assertEqual(task.count("+followup_change();"), int(mode == "incremental"))
                 self.assertEqual(task.count("## PR Diff"), int(mode != "metadata_only"))
                 if mode == "incremental":
