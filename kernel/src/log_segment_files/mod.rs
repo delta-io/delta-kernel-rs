@@ -218,7 +218,10 @@ fn validate_amt_listing(
              before version {latest_first_commit}, but the first listed commit is {first:?}"
         )));
     }
-    // A time-travel snapshot or an unbackfilled catalog commit can end before the manifest commit.
+    // A snapshot can end before the manifest commit, including for time travel, a catalog version,
+    // or a latest listing that does not yet show that commit. The hint's checkpoint action
+    // describes state at its checkpoint version, which is at or before the snapshot end, so the
+    // listed commits after it rebuild the snapshot.
     if end_version
         .or(last)
         .is_some_and(|end| manifest_commit_version > end)

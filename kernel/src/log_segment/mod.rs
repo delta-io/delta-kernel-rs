@@ -181,8 +181,8 @@ pub(crate) struct LogSegment {
     pub(crate) last_checkpoint_metadata: Option<LastCheckpointHint>,
 }
 
-/// The AMT checkpoint a [`LogSegment`]'s commits build on in place of a checkpoint file. See
-/// [`LogSegment::amt_base`].
+/// The AMT checkpoint action that a [`LogSegment`]'s commits are replayed on top of when the
+/// segment has no checkpoint file. See [`LogSegment::amt_base`].
 #[cfg(feature = "adaptive-metadata-in-dev")]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AmtBase<'a> {

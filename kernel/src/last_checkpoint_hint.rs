@@ -369,6 +369,19 @@ impl LastCheckpointHint {
         )
     }
 
+    /// Whether this hint and `pointer` name the same content root and manifest commit.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    pub(crate) fn amt_key_matches_pointer(&self, pointer: Option<&LastManifestCommit>) -> bool {
+        let Some(pointer) = pointer else {
+            return false;
+        };
+        let Some(manifest_version) = self.amt_manifest_commit_version() else {
+            return false;
+        };
+        u64::try_from(pointer.content_root_version).ok() == Some(self.version)
+            && u64::try_from(pointer.version).ok() == Some(manifest_version)
+    }
+
     /// Whether this hint describes the checkpoint a log segment selected, given that segment's
     /// `checkpoint_parts`. Multiple checkpoints can share a version, so a matching version alone is
     /// not enough: the hint's own identity must equal the selected checkpoint's.
@@ -423,11 +436,19 @@ impl LastCheckpointHint {
             }
             (_, Some(_), Some(_)) => Some("has both amtCheckpoint and v2Checkpoint".into()),
             (Some(CheckpointType::AdaptiveMetadataTree), Some(amt), None) => {
-                let action_version = amt.checkpoint.as_ref()?.version();
+                let action = amt.checkpoint.as_ref()?;
+                let action_version = action.version();
                 if Version::try_from(action_version) != Ok(self.version) {
                     Some(format!(
                         "AMT hint at version {} embeds a checkpoint action at version {action_version}",
                         self.version
+                    ))
+                } else if action.content_root_version() != action_version {
+                    Some(format!(
+                        "AMT hint at version {} embeds a checkpoint action with contentRoot.version {} and \
+                         checkpointMetadata.version {action_version}",
+                        self.version,
+                        action.content_root_version()
                     ))
                 } else {
                     None
@@ -636,6 +657,8 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::actions::ContentRoot;
     use crate::engine::sync::SyncEngine;
     use crate::engine::{CancellableEngine, DelegatingEngine};
     use crate::metrics::MetricEvent;
@@ -973,6 +996,17 @@ mod tests {
             ]}}"#,
         false
     )]
+    #[case::embedded_content_root_version_mismatch(
+        r#"{"version": 5, "size": -1, "checkpointType": "AdaptiveMetadataTree", "amtCheckpoint": {
+            "manifestCommitVersion": 7, "checkpoint": [
+                {"checkpointMetadata": {"version": 5}},
+                {"contentRoot": {"path": "metadata/root", "sizeInBytes": 1, "version": 4}},
+                {"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}},
+                {"metaData": {"id": "t", "format": {"provider": "parquet", "options": {}},
+                    "schemaString": "{\"type\":\"struct\",\"fields\":[]}", "partitionColumns": [], "configuration": {}}}
+            ]}}"#,
+        false
+    )]
     fn try_read_drops_unrecognized_or_inconsistent_checkpoint_type(
         #[case] json: &str,
         #[case] retained: bool,
@@ -1014,6 +1048,21 @@ mod tests {
         assert_eq!(
             hint.unsupported_format_reason().as_deref(),
             Some("AMT hint at version 5 embeds a checkpoint action at version 4")
+        );
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[test]
+    fn unsupported_amt_action_root_version_reports_both_versions() {
+        let mut action = minimal_checkpoint_action("root", 5).unwrap();
+        action.content_root = ContentRoot::new("root".to_string(), 1, 4);
+        let hint = hint_with_action(5, 7, action);
+        assert_eq!(
+            hint.unsupported_format_reason().as_deref(),
+            Some(concat!(
+                "AMT hint at version 5 embeds a checkpoint action with contentRoot.version 4 and ",
+                "checkpointMetadata.version 5"
+            ))
         );
     }
 

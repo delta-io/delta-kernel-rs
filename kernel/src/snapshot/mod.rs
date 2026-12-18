@@ -334,7 +334,8 @@ impl Snapshot {
     }
 
     /// `captured_checkpoint_action` is the checkpoint action found during the build; `None` means
-    /// not captured, not known absent. An embedded hint action may take precedence.
+    /// not captured, not known absent. A preferred hint action may take precedence unless replay
+    /// captured the action named by the same pointer.
     /// `last_manifest_commit` is how the build resolved `lastManifestCommit` without the CRC. A CRC
     /// at the snapshot version takes precedence, since it records the value authoritatively,
     /// including its absence.
@@ -366,17 +367,17 @@ impl Snapshot {
         #[cfg(feature = "adaptive-metadata-in-dev")]
         let captured_checkpoint_action = {
             let hint = log_segment.amt_hint_with_action();
-            match (hint, last_manifest_commit.get()) {
-                // A captured pointer action can be older than the hint's action.
-                (Some(hint), Some(pointer))
-                    if hint
-                        .preferred_amt_action(pointer.as_ref())
-                        .is_ok_and(|action| action.is_none()) =>
-                {
-                    captured_checkpoint_action
-                }
-                (Some(_), _) => None,
-                (None, _) => captured_checkpoint_action,
+            let pointer = last_manifest_commit.get().and_then(Option::as_ref);
+            match hint {
+                Some(hint) => match hint.preferred_amt_action(pointer) {
+                    Ok(Some(_)) if hint.amt_key_matches_pointer(pointer) => {
+                        captured_checkpoint_action
+                    }
+                    Ok(Some(_)) => None,
+                    Ok(None) => captured_checkpoint_action,
+                    Err(_) => None,
+                },
+                None => captured_checkpoint_action,
             }
         };
         Self {
@@ -479,8 +480,9 @@ impl Snapshot {
 
     /// The latest AMT `checkpoint` action this snapshot covers, or `None` when the table has no
     /// checkpoint action at this version (a classic non-AMT table, or an AMT table that has none
-    /// yet). The hint's embedded action takes precedence when its content root is newer than the
-    /// one named by [`Self::last_manifest_commit`], or its manifest commit is newer on a tie.
+    /// yet). The hint's embedded action is preferred when its content-root and manifest-commit key
+    /// is at least as new as [`Self::last_manifest_commit`]. If replay captured the action named by
+    /// an equal key, the captured action is used.
     ///
     /// # Errors
     /// Returns an error if `lastManifestCommit` or the manifest commit cannot be read, or if the

@@ -1915,6 +1915,50 @@ fn classic_metadata_commit() -> String {
 
 // A snapshot before the manifest commit uses the hint's action when it supports AMT, or scans
 // older history when the action predates AMT enablement.
+#[tokio::test]
+async fn snapshot_replays_when_amt_hint_content_root_version_is_older() {
+    let store = Arc::new(InMemory::new());
+    let table_root = Url::parse("memory:///").unwrap();
+    add_commit(
+        table_root.as_str(),
+        store.as_ref(),
+        0,
+        protocol_and_metadata_lines(one_column_schema(), &[]),
+    )
+    .await
+    .unwrap();
+    for version in 1..=3 {
+        add_commit(
+            table_root.as_str(),
+            store.as_ref(),
+            version,
+            commit_info(None),
+        )
+        .await
+        .unwrap();
+    }
+    put_amt_last_checkpoint_hint(
+        &store,
+        2,
+        4,
+        true,
+        Some(1),
+        test_schema_flat_with_column_mapping(),
+        true,
+    )
+    .await;
+
+    let engine = non_plan_engine(store);
+    let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
+
+    assert_eq!(snapshot.version(), 3);
+    assert_eq!(
+        snapshot.schema().fields().count(),
+        one_column_schema().fields().count()
+    );
+    assert!(snapshot.log_segment().last_checkpoint_metadata.is_none());
+}
+
 #[rstest]
 #[case::no_pm_in_range(commit_info(None), false, true, 1)]
 #[case::newer_metadata_in_range(
@@ -2131,7 +2175,7 @@ async fn table_before_manifest_commit(
             .await
             .unwrap();
     }
-    put_amt_last_checkpoint_hint(&store, 2, 4, embeds_action, schema, amt_enabled).await;
+    put_amt_last_checkpoint_hint(&store, 2, 4, embeds_action, None, schema, amt_enabled).await;
     (store, root)
 }
 
@@ -2150,8 +2194,8 @@ fn build_before_manifest_commit(
 }
 
 #[tokio::test]
-async fn listed_manifest_commit_and_equal_hint_serve_the_same_action() {
-    // GIVEN: the hint and the listed manifest commit carry the same checkpoint action.
+async fn equal_hint_and_pointer_use_the_captured_log_action() {
+    // GIVEN: the hint and newest commit name the same action, but carry different copies.
     let store = Arc::new(InMemory::new());
     let table_root = Url::parse("memory:///").unwrap();
     for version in [2, 3] {
@@ -2164,7 +2208,7 @@ async fn listed_manifest_commit_and_equal_hint_serve_the_same_action() {
         .await
         .unwrap();
     }
-    put_amt_last_checkpoint_hint(&store, 2, 4, true, one_column_schema(), true).await;
+    put_amt_last_checkpoint_hint(&store, 2, 4, true, None, one_column_schema(), true).await;
     let engine = non_plan_engine(store.clone());
     let hint = LastCheckpointHint::try_read(
         engine.storage_handler().as_ref(),
@@ -2173,8 +2217,10 @@ async fn listed_manifest_commit_and_equal_hint_serve_the_same_action() {
     )
     .unwrap()
     .unwrap();
-    let expected_action = hint.amt_checkpoint_action().unwrap();
-    let commit = carrying_pointer(pointer(4, 2), checkpoint_line(expected_action));
+    let hint_action = hint.amt_checkpoint_action().unwrap();
+    let log_action =
+        new_checkpoint_action(2, "metadata/log-root.parquet", &[], one_column_schema());
+    let commit = carrying_pointer(pointer(4, 2), checkpoint_line(&log_action));
     add_commit(table_root.as_str(), store.as_ref(), 4, commit)
         .await
         .unwrap();
@@ -2185,9 +2231,9 @@ async fn listed_manifest_commit_and_equal_hint_serve_the_same_action() {
         .log_segment()
         .read_last_checkpoint_action_from_pointer(&engine, &pointer(4, 2))
         .unwrap();
-    // THEN: both sources produce the same action.
-    assert_eq!(action.as_ref(), expected_action);
+    // THEN: replay keeps the manifest commit's action when the pointer key matches the hint.
     assert_eq!(action.as_ref(), &pointed_action);
+    assert_ne!(action.as_ref(), hint_action);
 }
 
 // Writes an AMT `_last_checkpoint` hint at `version` naming `manifest_commit_version` as the
@@ -2197,6 +2243,7 @@ async fn put_amt_last_checkpoint_hint(
     version: i64,
     manifest_commit_version: i64,
     embeds_action: bool,
+    content_root_version: Option<i64>,
     schema: SchemaRef,
     amt_enabled: bool,
 ) {
@@ -2204,6 +2251,10 @@ async fn put_amt_last_checkpoint_hint(
         serde_json::json!({ "manifestCommitVersion": manifest_commit_version });
     if embeds_action {
         let mut action = new_checkpoint_action(version, "metadata/root.parquet", &[], schema);
+        if let Some(root_version) = content_root_version {
+            action.content_root =
+                ContentRoot::new("metadata/root.parquet".to_string(), 1, root_version);
+        }
         if !amt_enabled {
             action.protocol = protocol_before_amt(action.protocol());
             assert!(
