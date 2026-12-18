@@ -151,7 +151,7 @@ def is_classification_report(kind, item):
 
 
 def read_comments(github, repo, number, trusted):
-    """Read all public discussion in chronological order, omitting earlier withhold notices.
+    """Read public discussion in time order, omitting prior verdict and classifier notices.
 
     Each comment carries a `timestamp`. An inline comment takes its review's submission time,
     so replies and reviews sort by when the reviewer's text became visible.
@@ -164,6 +164,8 @@ def read_comments(github, repo, number, trusted):
                        ("inline", f"pulls/{number}/comments")):
         for page in github.pages(f"{prefix}/{path}?per_page=100"):
             for item in page:
+                if is_classification_report(kind, item):
+                    continue
                 user = item["user"] or {}
                 author = user.get("login")
                 is_bot = user.get("type") == "Bot" and normalize_login(author) in trusted

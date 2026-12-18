@@ -42,6 +42,8 @@ class GitHubFixture:
         self.inline = []
         self.thread_comments = [{"fullDatabaseId": "3300000012"}]
         self.reports = []
+        self.labels = {"unrelated"}
+        self.writes = []
 
     def set_files(self, changes):
         """Build a complete comparison from (path, additions, deletions) tuples."""
@@ -57,6 +59,8 @@ class GitHubFixture:
         self.diff = "".join(sections)
 
     def pages(self, endpoint, *args):
+        if "/labels?" in endpoint:
+            return [[], [{"name": name} for name in self.labels]]
         if "/issues/7/comments?" in endpoint:
             return [self.comments, self.reports]
         if "/pulls/7/comments?" in endpoint:
@@ -87,6 +91,20 @@ class GitHubFixture:
         if "pulls?state=closed" in endpoint:
             return []
         raise AssertionError(endpoint)
+
+    def write(self, method, endpoint, payload):
+        self.writes.append((method, endpoint))
+        if endpoint.endswith("/issues/7/comments") and method == "POST":
+            self.reports.append({"user": {"type": "Bot", "login": "github-actions[bot]"},
+                                 "id": 100, **payload})
+        elif endpoint.endswith("/issues/comments/100") and method == "PATCH":
+            self.reports[0].update(payload)
+        elif endpoint.endswith("/issues/7/labels") and method == "POST":
+            self.labels.update(payload["labels"])
+        elif "/issues/7/labels/human-reviewers%3A%20" in endpoint and method == "DELETE":
+            self.labels.remove(f"human-reviewers: {endpoint[-1]}")
+        else:
+            raise AssertionError((method, endpoint))
 
 
 def comment(number, text, login="author"):

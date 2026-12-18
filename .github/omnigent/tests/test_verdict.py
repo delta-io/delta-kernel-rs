@@ -198,6 +198,36 @@ class FinalReviewTest(unittest.TestCase):
             self.assertEqual(self.snapshot_with(pages=[page])["comments"][0]["id"],
                              "review-4")
 
+    def test_only_the_classifier_report_is_absent_from_verification_and_its_hash(self):
+        # GIVEN: A human and other bots quote the marker. The workflow also uses it inline.
+        marker = gate.CLASSIFICATION_MARKER
+        bot = "github-actions[bot]"
+        page = [self.issue_comment(1, bot, marker + "\nReport"),
+                self.issue_comment(2, "other[bot]", marker),
+                self.issue_comment(3, bot, "Quote\n" + marker),
+                self.issue_comment(4, bot, marker + " more"),
+                self.issue_comment(5, "github-actions", marker),
+                self.issue_comment(6, bot, marker)]
+        page[-1]["user"]["type"] = "User"
+
+        other_kinds = [page[0].copy()]
+
+        def snapshot():
+            pages = [[page], [other_kinds], [other_kinds]]
+            with patch.object(gate.GitHub, "pages", side_effect=pages):
+                return {"comments": gate.read_comments(gate.GitHub(), "o/r", "7", set())}
+
+        # WHEN: Only the conversation report is refreshed.
+        original = snapshot()
+        page[0]["body"] = marker + "\nUpdated"
+
+        # THEN: Verification still considers the reviews, inline comments and quoted markers.
+        self.assertEqual({c["id"] for c in original["comments"]},
+                         {"review-1", "inline-1", *(f"conversation-{n}" for n in range(2, 7))})
+        self.assertEqual(gate.fingerprint(original), gate.fingerprint(snapshot()))
+        page[-1]["body"] += " Please reconsider."
+        self.assertNotEqual(gate.fingerprint(original), gate.fingerprint(snapshot()))
+
     def test_unresolved_threads_lists_every_open_thread_on_every_page(self):
         def thread_page(resolved, url):
             return {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [{
@@ -895,7 +925,8 @@ class FinalReviewTest(unittest.TestCase):
         self.assertEqual((pr["required"], pr["type"]), (True, "string"))
         self.assertEqual(workflow["permissions"], {"contents": "read"})
         self.assertEqual(workflow["concurrency"]["group"], "ai-verdict-${{ github.run_id }}")
-        self.assertEqual(list(workflow["jobs"]), ["authorize", "verify", "report", "approve"])
+        self.assertEqual(list(workflow["jobs"]), ["authorize", "verify", "report", "approve",
+                                                  "classify", "publish_classification"])
         condition = workflow["jobs"]["authorize"]["if"]
         self.assertIn("contains(github.event.comment.body, '/verdict')", condition)
         self.assertIn("!endsWith(github.actor, '[bot]')", condition)
