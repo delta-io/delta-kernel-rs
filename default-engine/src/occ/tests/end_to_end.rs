@@ -1,12 +1,27 @@
+//! Commit races between a losing transaction T and its winners, on real tables in temporary
+//! directories.
+//!
+//! Each test stages T, commits the winners, and commits T. The commit returns the conflict view,
+//! and `detect_conflicts` checks the inputs of T against it. Most tests have T delete partition
+//! `a` and declare the files it read, with the winner writing first. Some have T update a deletion
+//! vector instead. The helpers at the top build the tables and stage T. Tests that need another
+//! shape of T stage it inline.
+
+use std::collections::HashMap;
+
+use delta_kernel::Version;
+use delta_kernel::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use delta_kernel::engine::arrow_data::ArrowEngineData;
+use delta_kernel::engine_data::FilteredEngineData;
 use delta_kernel::expressions::{Predicate, col};
+use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::scan::PartitionValuesOptions;
 use delta_kernel::schema::{DataType, SchemaRef, StructField, StructType};
 use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::transaction::Transaction;
 use rstest::rstest;
 use test_utils::{
-    AddFilePartitionKeyModify, create_add_files_metadata, into_record_batch,
+    AddFilePartitionKeyModify, add_commit, create_add_files_metadata, into_record_batch,
     modify_add_file_partition_keys,
 };
 
@@ -419,6 +434,410 @@ fn two_partition_columns_must_both_match(
     // THEN T conflicts only when the winner's partition matches both columns of the read scope
     let detection = detect_winners(&engine, &view, &inputs).unwrap();
     assert_eq!(outcome(detection), expected);
+}
+
+/// T adds a file under the path of an existing file, with no remove and no declared reads. A
+/// winner removes that file, so the add counts as a remove for delete-delete.
+#[test]
+fn re_added_file_conflicts_with_a_winner_remove_of_the_same_path() {
+    let (url, _dir) = kernel_table();
+    let engine = test_engine();
+    let snapshot = snapshot_at(&url, 1);
+    let mut loser = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::Write, "Test/1.0", false)
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap();
+    let inputs = TxnInputs::new(&snapshot, UpdateTableOperation::Write)
+        .unwrap()
+        .with_data_change(false)
+        .with_reads(Reads::new(ReadScope::Nothing));
+    let inputs = stage_add(&mut loser, inputs, "part", "part=a/file-a.parquet", "a");
+    let (winner, _) = delete_partition_a(&snapshot, &engine);
+    let winner_version = winner
+        .commit(&engine)
+        .unwrap()
+        .unwrap_committed()
+        .commit_version();
+    assert_eq!(winner_version, 2);
+
+    let view = commit_expecting_conflict(loser, &engine);
+    let detection = detect_winners(&engine, &view, &inputs).unwrap();
+    let expected = ConflictDetection::Conflict(Conflict {
+        version: 2,
+        operation: Some("DELETE".into()),
+        kind: ConflictKind::File(FileCheck::DeleteDelete),
+    });
+    assert_eq!(detection, expected);
+}
+
+/// The scan files of `snapshot` with no predicate, one entry for each batch of the scan.
+fn all_scan_files(snapshot: &SnapshotRef, engine: &dyn Engine) -> Vec<FilteredEngineData> {
+    snapshot
+        .clone()
+        .scan_builder()
+        .build()
+        .unwrap()
+        .scan_metadata(engine)
+        .unwrap()
+        .map(|metadata| metadata.unwrap().scan_files)
+        .collect()
+}
+
+/// T updates the deletion vector of every file of `table-with-dv-small`, and reads every file. A
+/// winner removes every file first, so the winner's removes are read-delete conflicts for T.
+#[test]
+fn dv_update_of_file_removed_by_winner_conflicts_as_read_delete() {
+    // GIVEN a T that updates the DV of every file and reads every file of the table
+    let (url, _tmp) = copy_table("table-with-dv-small").unwrap();
+    let engine = test_engine();
+    let snapshot = Snapshot::builder_for(url.as_str()).build(&engine).unwrap();
+    let read_version = snapshot.version();
+    let paths = scan_paths(&snapshot, None);
+    let dv_path = paths[0].clone();
+
+    let descriptor = DeletionVectorDescriptor {
+        storage_type: DeletionVectorStorageType::PersistedRelative,
+        path_or_inline_dv: "dv-new.bin".into(),
+        offset: Some(0),
+        size_in_bytes: 1,
+        cardinality: 1,
+    };
+    let mut loser = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::Delete, "Test/1.0", true)
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap();
+    let inputs = TxnInputs::new(&snapshot, UpdateTableOperation::Delete)
+        .unwrap()
+        .with_dv_updated_files([dv_path.clone()]);
+    loser
+        .update_deletion_vectors(
+            HashMap::from([(dv_path, descriptor)]),
+            all_scan_files(&snapshot, &engine).into_iter().map(Ok),
+        )
+        .unwrap();
+    let read_scan = snapshot.clone().scan_builder().build().unwrap();
+    let read_files = read_files_of(&read_scan, &engine).unwrap();
+    let inputs = inputs.with_reads(Reads::new(ReadScope::Files(read_files)));
+
+    // WHEN a winner removes every file, including the one whose DV T updates
+    let mut winner = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::Delete, "Test/1.0", true)
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap();
+    for metadata in snapshot
+        .clone()
+        .scan_builder()
+        .build()
+        .unwrap()
+        .scan_metadata(&engine)
+        .unwrap()
+    {
+        winner.remove_files(metadata.unwrap().scan_files);
+    }
+    let winner_version = winner
+        .commit(&engine)
+        .unwrap()
+        .unwrap_committed()
+        .commit_version();
+    assert_eq!(winner_version, read_version + 1);
+
+    // THEN the winner's remove is a read-delete for T
+    let view = commit_expecting_conflict(loser, &engine);
+    let detection = detect_winners(&engine, &view, &inputs).unwrap();
+    let expected = ConflictDetection::Conflict(Conflict {
+        version: winner_version,
+        operation: Some("DELETE".into()),
+        kind: ConflictKind::File(FileCheck::ReadDelete),
+    });
+    assert_eq!(detection, expected);
+}
+
+/// With no reads declared, T reads the whole table, so a winner's remove of any file conflicts.
+#[test]
+fn undeclared_reads_conflict_with_a_winner_remove_of_any_file() {
+    let (url, _dir) = kernel_table();
+    let engine = test_engine();
+    let snapshot = snapshot_at(&url, 1);
+    let mut loser = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::Write, "Test/1.0", true)
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap();
+    let inputs = stage_add(
+        &mut loser,
+        TxnInputs::new(&snapshot, UpdateTableOperation::Write).unwrap(),
+        "part",
+        "part=a/loser.parquet",
+        "a",
+    );
+    // The winner removes a file of partition `b`, which T did not declare.
+    let (winner, _) = remove_partition(&snapshot, &engine, "b");
+    assert_eq!(
+        winner
+            .commit(&engine)
+            .unwrap()
+            .unwrap_committed()
+            .commit_version(),
+        2
+    );
+
+    let view = commit_expecting_conflict(loser, &engine);
+    let detection = detect_winners(&engine, &view, &inputs).unwrap();
+    assert_eq!(
+        detection,
+        ConflictDetection::Conflict(Conflict {
+            version: 2,
+            operation: Some("DELETE".into()),
+            kind: ConflictKind::File(FileCheck::ReadDelete),
+        })
+    );
+}
+
+/// Starts a DELETE of the files of partition `value`. Returns the transaction, and the inputs of T
+/// that declare those files as its reads and removes.
+fn remove_partition(
+    snapshot: &SnapshotRef,
+    engine: &dyn Engine,
+    value: &str,
+) -> (Transaction, TxnInputs) {
+    let (mut txn, inputs) = removal_attempt(
+        snapshot,
+        engine,
+        Some(equals("part", value)),
+        UpdateTableOperation::Delete,
+        true,
+    );
+    txn.ack_row_tracking_preservation();
+    (txn, inputs)
+}
+
+/// T writes an app ID that a winner also writes, so the winner's `txn` conflicts with T.
+#[test]
+fn app_id_written_by_a_winner_conflicts_with_the_same_app_id_in_t() {
+    let (url, _dir) = kernel_table();
+    let engine = test_engine();
+    let snapshot = snapshot_at(&url, 1);
+    let loser = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::Write, "Test/1.0", true)
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap()
+        .with_transaction_id("app".to_string(), 1);
+    let inputs = TxnInputs::new(&snapshot, UpdateTableOperation::Write)
+        .unwrap()
+        .with_written_app_ids(["app"]);
+    let winner = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::Write, "Test/1.0", true)
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap()
+        .with_transaction_id("app".to_string(), 1);
+    assert_eq!(
+        winner
+            .commit(&engine)
+            .unwrap()
+            .unwrap_committed()
+            .commit_version(),
+        2
+    );
+
+    let view = commit_expecting_conflict(loser, &engine);
+    let detection = detect_winners(&engine, &view, &inputs).unwrap();
+    assert_eq!(
+        detection,
+        ConflictDetection::Conflict(Conflict {
+            version: 2,
+            operation: Some("WRITE".into()),
+            kind: ConflictKind::Winner(WinnerRule::TxnConflict),
+        })
+    );
+}
+
+/// Writes a commit at `version` of the table at `url`, with the raw `actions`. The kernel never
+/// writes such a commit, so these tests use it for malformed winner actions.
+fn write_raw_commit(url: &Url, version: Version, actions: &[Value]) {
+    let store = LocalFileSystem::new();
+    let body = Vec::from_iter(actions.iter().map(Value::to_string)).join("\n");
+    futures::executor::block_on(add_commit(url.as_str(), &store, version, body)).unwrap();
+}
+
+/// Runs a T that removes partition `a` at version 1, against a winner at version 2 with `actions`.
+/// Returns the detection of T.
+fn detect_malformed_winner(actions: &[Value]) -> KernelResult<ConflictDetection> {
+    let (url, _dir) = kernel_table();
+    let engine = test_engine();
+    let (loser, inputs) = delete_partition_a(&snapshot_at(&url, 1), &engine);
+    write_raw_commit(&url, 2, actions);
+    let view = commit_expecting_conflict(loser, &engine);
+    detect_winners(&engine, &view, &inputs)
+}
+
+/// A winner with a NULL `path` in a file action fails detection in the file-row check.
+#[test]
+fn malformed_winner_file_fails_detection_through_the_real_reader() {
+    let result = detect_malformed_winner(&[commit_info("OPTIMIZE"), remove_without_path()]);
+    assert_error(result, ExpectedError::InvalidLog);
+}
+
+/// An add without `partitionValues` from the real reader has a NULL `partition`, so it matches.
+#[test]
+fn add_without_partition_values_conflicts_through_the_real_reader() {
+    let actions = vec![
+        commit_info("WRITE"),
+        json!({"add": {"path": "part=a/winner.parquet", "size": 1, "modificationTime": 0,
+                       "dataChange": true}}),
+    ];
+    let detection = detect_malformed_winner(&actions).unwrap();
+    assert_eq!(
+        outcome(detection),
+        conflict(2, Some("WRITE"), File(FileCheck::ReadAppend))
+    );
+}
+
+/// Under WriteSerializable, an operation that changes data keeps the append check, even without a
+/// data change. Other operations that change no data drop to SnapshotIsolation under either level.
+#[rstest]
+#[case::optimize_under_write_serializable(
+    "WriteSerializable",
+    UpdateTableOperation::Optimize,
+    false,
+    None
+)]
+#[case::optimize_under_serializable("Serializable", UpdateTableOperation::Optimize, false, None)]
+#[case::write_without_data_change_under_write_serializable(
+    "WriteSerializable",
+    UpdateTableOperation::Write,
+    false,
+    conflict(3, Some("WRITE"), File(FileCheck::ReadAppend))
+)]
+#[case::write_without_data_change_under_serializable(
+    "Serializable",
+    UpdateTableOperation::Write,
+    false,
+    None
+)]
+#[case::write_with_data_change_under_serializable(
+    "Serializable",
+    UpdateTableOperation::Write,
+    true,
+    conflict(3, Some("WRITE"), File(FileCheck::ReadAppend))
+)]
+fn isolation_level_decides_whether_a_winner_append_conflicts(
+    #[case] isolation_level: &str,
+    #[case] operation: UpdateTableOperation,
+    #[case] data_change: bool,
+    #[case] expected: Option<Conflict>,
+) {
+    // GIVEN a table with the isolation level of the case, and a T that removes partition `a` and
+    // adds a file to it under the case's operation and data change flag
+    let (url, _dir) = kernel_table();
+    set_isolation_level(&url, isolation_level);
+    let engine = test_engine();
+    let snapshot = snapshot_at(&url, 2);
+    let (mut loser, inputs) = removal_attempt(
+        &snapshot,
+        &engine,
+        Some(partition_a()),
+        operation,
+        data_change,
+    );
+    let inputs = stage_add(&mut loser, inputs, "part", "part=a/rewritten.parquet", "a");
+    loser.ack_row_tracking_preservation();
+    // WHEN a winner appends to partition `a`, which T read, and commits first
+    commit_adds(&url, "part", &[("part=a/winner.parquet", "a")]);
+    let view = commit_expecting_conflict(loser, &engine);
+
+    // THEN the case's expected outcome holds: a conflict, or no conflict at version 3
+    let detection = detect_winners(&engine, &view, &inputs).unwrap();
+    assert_eq!(
+        detection,
+        expected.map_or(
+            ConflictDetection::NoConflict(NoConflict { version: 3 }),
+            ConflictDetection::Conflict
+        )
+    );
+}
+
+/// Under WriteSerializable, a winner INSERT that is a blind append doesn't conflict with a DELETE.
+/// A winner that is not a blind append conflicts with it.
+#[rstest]
+#[case::winner_is_blind_append(true, None)]
+#[case::winner_is_not_blind_append(false, conflict(3, Some("WRITE"), File(FileCheck::ReadAppend)))]
+fn delete_against_winner_insert_depends_on_whether_the_winner_is_a_blind_append(
+    #[case] winner_is_blind_append: bool,
+    #[case] expected: Option<Conflict>,
+) {
+    let (url, _dir) = kernel_table();
+    set_isolation_level(&url, "WriteSerializable");
+    let engine = test_engine();
+    let snapshot = snapshot_at(&url, 2);
+    let (loser, inputs) = delete_partition_a(&snapshot, &engine);
+    let builder = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::Write, "Test/1.0", true);
+    let builder = if winner_is_blind_append {
+        builder.with_blind_append()
+    } else {
+        builder
+    };
+    let mut winner = builder
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap();
+    let batch = partitioned_add_batch(
+        winner.add_files_schema(),
+        "part",
+        "part=a/winner.parquet",
+        "a",
+    );
+    winner.add_files(Box::new(batch));
+    assert_eq!(
+        winner
+            .commit(&engine)
+            .unwrap()
+            .unwrap_committed()
+            .commit_version(),
+        3
+    );
+
+    let view = commit_expecting_conflict(loser, &engine);
+    let detection = detect_winners(&engine, &view, &inputs).unwrap();
+    assert_eq!(
+        detection,
+        expected.map_or(
+            ConflictDetection::NoConflict(NoConflict { version: 3 }),
+            ConflictDetection::Conflict
+        )
+    );
+}
+
+/// Both transactions remove the files of partition `a`. The winner's remove is a read-delete for T.
+#[test]
+fn read_delete_race_conflicts_with_the_winner_remove() {
+    let (url, _dir) = kernel_table();
+    let engine = test_engine();
+    let snapshot = snapshot_at(&url, 1);
+    let (loser, inputs) = delete_partition_a(&snapshot, &engine);
+    let (winner, _) = delete_partition_a(&snapshot, &engine);
+    assert_eq!(
+        winner
+            .commit(&engine)
+            .unwrap()
+            .unwrap_committed()
+            .commit_version(),
+        2
+    );
+
+    let view = commit_expecting_conflict(loser, &engine);
+    let detection = detect_winners(&engine, &view, &inputs).unwrap();
+    let expected = ConflictDetection::Conflict(Conflict {
+        version: 2,
+        operation: Some("DELETE".into()),
+        kind: ConflictKind::File(FileCheck::ReadDelete),
+    });
+    assert_eq!(detection, expected);
 }
 
 #[rstest]
