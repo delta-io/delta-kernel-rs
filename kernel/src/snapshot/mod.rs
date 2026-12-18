@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use delta_kernel_derive::internal_api;
-use tracing::{debug, error, info, instrument, trace, warn};
+use tracing::{debug, error, info, instrument, trace};
 use url::Url;
 
 #[cfg(feature = "declarative-plans")]
@@ -32,10 +32,7 @@ use crate::actions::{CheckpointAction, LastManifestCommit};
 use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA_SCHEMA};
 #[cfg(feature = "declarative-plans")]
 use crate::checkpoint::CheckpointInfo;
-use crate::checkpoint::{
-    CheckpointSpec, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
-    SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
-};
+use crate::checkpoint::{CheckpointSpec, CheckpointWriter, SelectedCheckpointType};
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
 #[cfg(feature = "declarative-cdf-in-dev")]
 use crate::commit_range::TableState;
@@ -60,15 +57,15 @@ use crate::metrics::events::{
 #[cfg(feature = "declarative-plans")]
 use crate::metrics::{CheckpointMetrics, CheckpointSource};
 use crate::metrics::{
-    CheckpointWriteMode, CheckpointWriteOutcome, ChecksumWriteOutcome, ChecksumWriteResolutionMode,
-    MetricId, PublishOutcome, PublishPhaseOutcome, SnapshotLoadMetricContext,
-    emit_protocol_metadata_load, emit_protocol_metadata_load_failure,
+    CheckpointWriteOutcome, ChecksumWriteOutcome, ChecksumWriteResolutionMode, MetricId,
+    PublishOutcome, PublishPhaseOutcome, SnapshotLoadMetricContext, emit_protocol_metadata_load,
+    emit_protocol_metadata_load_failure,
 };
 use crate::path::ParsedLogPath;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::ir::nodes::WriteJson;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{PlanBuilder, PlanExecutorExt};
+use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
 use crate::scan::ScanBuilder;
 #[cfg(feature = "declarative-plans")]
@@ -411,8 +408,17 @@ impl Snapshot {
         &self,
         engine: &dyn Engine,
     ) -> Option<CheckpointResolveResult> {
+        self.checkpoint_info_for_plan(engine, None)
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn checkpoint_info_for_plan(
+        &self,
+        engine: &dyn Engine,
+        executor: Option<&dyn PlanExecutor>,
+    ) -> Option<CheckpointResolveResult> {
         let start = Instant::now();
-        let mut resolved = self.checkpoint_info_inner(engine)?;
+        let mut resolved = self.checkpoint_info_inner(engine, executor)?;
         resolved.metrics.info = resolved.result.as_ref().ok().cloned();
         resolved.metrics.duration_ns =
             u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -420,7 +426,11 @@ impl Snapshot {
     }
 
     #[cfg(feature = "declarative-plans")]
-    fn checkpoint_info_inner(&self, engine: &dyn Engine) -> Option<CheckpointResolveResult> {
+    fn checkpoint_info_inner(
+        &self,
+        engine: &dyn Engine,
+        executor: Option<&dyn PlanExecutor>,
+    ) -> Option<CheckpointResolveResult> {
         let Some(version) = self.log_segment.checkpoint_version else {
             let _ = self.checkpoint_info.set(None);
             return None;
@@ -450,13 +460,23 @@ impl Snapshot {
                 metrics,
             });
         }
-        let resolved = match engine.require_plan_executor() {
-            Ok(executor) => CheckpointInfo::resolve(executor.as_ref(), self.log_segment())?,
-            Err(error) => CheckpointResolveResult {
-                result: Err(error),
-                metrics,
+        let acquired;
+        let executor = match executor {
+            Some(executor) => executor,
+            None => match engine.require_plan_executor() {
+                Ok(executor) => {
+                    acquired = executor;
+                    acquired.as_ref()
+                }
+                Err(error) => {
+                    return Some(CheckpointResolveResult {
+                        result: Err(error),
+                        metrics,
+                    });
+                }
             },
         };
+        let resolved = CheckpointInfo::resolve(executor, self.log_segment())?;
         // Publish selected-checkpoint metadata only after every fallible operation succeeds.
         if let Ok(info) = &resolved.result {
             let _ = self.checkpoint_info.set(Some(info.clone()));
@@ -1302,10 +1322,25 @@ impl Snapshot {
         self.get_domain_metadata_internal(CLUSTERING_DOMAIN_NAME, engine, correlation_id)
     }
 
+    fn get_domain_metadatas_internal(
+        &self,
+        engine: &dyn Engine,
+        domains: Option<&HashSet<&str>>,
+        correlation_id: Option<&str>,
+    ) -> KernelResult<DomainMetadataMap> {
+        self.read_domain_metadatas(
+            engine,
+            #[cfg(feature = "declarative-plans")]
+            None,
+            domains,
+            correlation_id,
+        )
+    }
+
     /// Load domain metadata: if Complete in the CRC, answer from the cache; else if every
-    /// requested domain is in a Partial cache, also answer from the cache; else if a stale Complete
-    /// CRC no older than an AMT checkpoint action is held, scan only the commits after it and
-    /// reconcile against its map; else full log replay. `domains == None` means load all.
+    /// requested domain is in a Partial cache, also answer from the cache. On a miss, replay with
+    /// the supplied executor or use handlers. Handlers can scan only the commits after a stale
+    /// Complete CRC no older than an AMT checkpoint action. `domains == None` means load all.
     ///
     /// Reports metrics: `DomainMetadataLoadSuccess` or `DomainMetadataLoadFailure`.
     #[instrument(
@@ -1315,9 +1350,10 @@ impl Snapshot {
         err,
         fields(report, operation_id = %MetricId::new(), correlation_id = correlation_id.unwrap_or(""), from_cache, num_domains_returned)
     )]
-    fn get_domain_metadatas_internal(
+    pub(crate) fn read_domain_metadatas(
         &self,
         engine: &dyn Engine,
+        #[cfg(feature = "declarative-plans")] executor: Option<&dyn PlanExecutor>,
         domains: Option<&HashSet<&str>>,
         correlation_id: Option<&str>,
     ) -> KernelResult<DomainMetadataMap> {
@@ -1363,6 +1399,28 @@ impl Snapshot {
                     }
                 }
             }
+        }
+        #[cfg(feature = "declarative-plans")]
+        if let Some(executor) = executor {
+            let actions = ActionSet {
+                domain_metadata: true,
+                ..Default::default()
+            };
+            let plan = MetadataPlanner::new(self.log_segment(), actions, false)
+                .replay()?
+                .build()?;
+            let batches = executor.execute_plan(plan)?.into_data()?;
+            let active = scan_domain_metadata_actions(
+                batches.map(|batch| {
+                    batch.map(|actions| ActionsBatch {
+                        actions,
+                        is_log_batch: false,
+                    })
+                }),
+                domains,
+            )?;
+            record_metric(false, active.len());
+            return Ok(active);
         }
         // A stale but authoritative (`Complete`) CRC roots a tail-only scan over the commits after
         // it, skipping the checkpoint. A stale `Partial` CRC (one whose file lacked the
@@ -2019,7 +2077,8 @@ impl Snapshot {
     ///
     /// If a checkpoint already exists at this version, returns
     /// [`CheckpointWriteResult::AlreadyExists`] with the original snapshot unchanged.
-    /// Otherwise, writes a checkpoint parquet file and the `_last_checkpoint` file and returns
+    /// Otherwise, writes a checkpoint and publishes its `_last_checkpoint` hint unless this
+    /// snapshot records a newer checkpoint. Returns
     /// [`CheckpointWriteResult::Written`] with an updated [`SnapshotRef`] whose log segment
     /// reflects the new checkpoint. Commits and compaction files subsumed by the checkpoint are
     /// dropped from the returned snapshot.
@@ -2047,10 +2106,11 @@ impl Snapshot {
     /// Note:
     ///     - It is still possible that an existing checkpoint gets overwritten if that checkpoint
     ///       was written by a concurrent writer.
-    ///     - This function uses [`crate::ParquetHandler::write_parquet_file`] and
-    ///       [`crate::StorageHandler::head`], which may not be implemented by all engines. If you
-    ///       are using the default engine, make sure to build it with the multi-threaded executor
-    ///       if you want to use this method.
+    ///     - V1 uses a full plan executor when available, except for structured statistics on
+    ///       tables with collations. The handler path uses
+    ///       [`crate::ParquetHandler::write_parquet_file`] and [`crate::StorageHandler::head`],
+    ///       which may not be implemented by all engines. If you are using the default engine, make
+    ///       sure to build it with the multi-threaded executor if you want to use this method.
     ///
     /// [`CheckpointSpec`]: crate::checkpoint::CheckpointSpec
     ///
@@ -2089,103 +2149,26 @@ impl Snapshot {
             spec
         );
 
-        // Reject before validating `spec` so this error wins regardless of the requested format.
-        ensure_standalone_checkpoint_supported(self.table_configuration())?;
-
-        let v2_supported = self
-            .table_configuration()
-            .is_feature_supported(&TableFeature::V2Checkpoint);
-        match spec {
-            Some(CheckpointSpec::V2(cfg)) => {
-                if !v2_supported {
-                    return Err(Error::Kernel(KernelError::checkpoint_write(
-                        "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
-                    )));
-                }
-                if let V2CheckpointConfig::WithSidecar {
-                    file_actions_per_sidecar_hint: Some(0),
-                } = cfg
-                {
-                    return Err(Error::Kernel(KernelError::checkpoint_write(
-                        "file_actions_per_sidecar_hint must be greater than 0",
-                    )));
-                }
-            }
-            Some(CheckpointSpec::V1) if v2_supported => {
-                // TODO: remove this once we support writing V1 checkpoints even if table supports
-                // v2Checkpoint See <https://github.com/delta-io/delta-kernel-rs/issues/2454>.
-                return Err(Error::Kernel(KernelError::unsupported(
-                    "Kernel does not support writing V1 checkpoints when the table supports v2Checkpoint",
-                )));
-            }
-            _ => {}
-        }
-
-        let mode = match spec {
-            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar { .. })) => {
-                CheckpointWriteMode::V2WithSidecars
-            }
-            _ if v2_supported => CheckpointWriteMode::V2WithoutSidecars,
-            _ => CheckpointWriteMode::V1,
-        };
-        span.record("mode", mode.as_ref());
-
+        CheckpointWriter::validate_spec(self.table_configuration(), spec)?;
         let metrics = crate::checkpoint::metrics::CheckpointMetrics::new(&span);
         let _metrics_report = metrics.report_on_drop(span.clone());
-        let writer = Arc::clone(self).create_checkpoint_writer(engine)?;
-
-        let write_result = match spec {
-            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-                file_actions_per_sidecar_hint,
-            })) => {
-                let hint =
-                    file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT);
-                writer.write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone())
-            }
-            _ => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
+        let mut writer = CheckpointWriter::for_snapshot(self.clone(), engine, spec)?;
+        let write_start = Instant::now();
+        let Some(info) = writer.write(engine, &metrics)? else {
+            span.record("outcome", CheckpointWriteOutcome::AlreadyExists.as_ref());
+            return Ok((CheckpointWriteResult::AlreadyExists, Arc::clone(self)));
         };
 
-        let info = match write_result {
-            Ok(info) => info,
-            Err(KernelError::FileAlreadyExists(_)) => {
-                // NOTE: Per write_parquet_file's documentation, it should silently overwrite
-                // existing files, so we log a warning but still return the correct result.
-                warn!(
-                    "ParquetHandler::write_parquet_file unexpectedly failed on \
-                    FileAlreadyExists for version {}",
-                    self.version()
-                );
-                span.record("outcome", CheckpointWriteOutcome::AlreadyExists.as_ref());
-                return Ok((CheckpointWriteResult::AlreadyExists, Arc::clone(self)));
-            }
-            Err(e) => return Err(Error::Kernel(e)),
-        };
-
-        // Freeze duration before hint publication. ReportGeneratorLayer waits for the final API
-        // result, so hint and snapshot errors retain the checkpoint data duration.
+        let end = Instant::now();
         span.record(
             "duration_ns",
-            u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            u64::try_from((end - start).as_nanos()).unwrap_or(u64::MAX),
         );
-        // TODO(#3828): Report separate outcome and duration metrics for `_last_checkpoint`
-        // publication.
-        writer.finalize(engine, &info.last_checkpoint_stats)?;
-
+        let checkpoint_type = writer.checkpoint_type();
+        writer.finish(engine, &info, write_start)?;
         let checkpoint_log_path = ParsedLogPath::new(info.file_meta).ok_or_else(|| {
             KernelError::internal_error("Checkpoint path could not be parsed as a log path")
         })?;
-        let checkpoint_type = match mode {
-            CheckpointWriteMode::NotAttempted => {
-                return Err(KernelError::internal_error(
-                    "a successful checkpoint write must select a checkpoint mode",
-                )
-                .into());
-            }
-            CheckpointWriteMode::V1 => SelectedCheckpointType::V1,
-            CheckpointWriteMode::V2WithoutSidecars | CheckpointWriteMode::V2WithSidecars => {
-                SelectedCheckpointType::V2
-            }
-        };
         let new_log_segment = self
             .log_segment
             .try_new_with_checkpoint(checkpoint_log_path)?;

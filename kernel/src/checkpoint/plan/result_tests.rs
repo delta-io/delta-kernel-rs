@@ -24,7 +24,7 @@ fn result_rows() -> KernelResult<Vec<Value>> {
             "size": 17, "lastModified": 19,
         },
         "protocol": Protocol::try_new_modern(TableFeature::EMPTY_LIST, TableFeature::EMPTY_LIST)?,
-        "metaData": metadata["metaData"], "numProtocols": 1, "numMetadata": 1,
+        "metaData": metadata["metaData"], "numProtocols": 1, "numMetadata": 1, "numRemoves": 0,
     })])
 }
 
@@ -70,6 +70,7 @@ fn result_batches(
 #[case::missing_root(|rows: &mut Vec<Value>| rows[0]["root"] = Value::Null, "cannot be null")]
 #[case::missing_action_count(|rows: &mut Vec<Value>| rows[0]["statistics"]["numActions"] = Value::Null, "cannot be null")]
 #[case::missing_add_count(|rows: &mut Vec<Value>| rows[0]["statistics"]["numOfAddFiles"] = Value::Null, "cannot be null")]
+#[case::missing_remove_count(|rows: &mut Vec<Value>| rows[0]["numRemoves"] = Value::Null, "cannot be null")]
 #[case::missing_byte_count(|rows: &mut Vec<Value>| rows[0]["statistics"]["sizeInBytes"] = Value::Null, "cannot be null")]
 #[case::missing_root_location(|rows: &mut Vec<Value>| rows[0]["root"]["location"] = Value::Null, "cannot be null")]
 #[case::missing_root_size(|rows: &mut Vec<Value>| rows[0]["root"]["size"] = Value::Null, "cannot be null")]
