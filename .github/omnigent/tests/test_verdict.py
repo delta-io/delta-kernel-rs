@@ -721,7 +721,8 @@ class FinalReviewTest(unittest.TestCase):
                       "quote": "Errors are returned to the caller.",
                       "inline_patch_quote": "return Err(error);"}
 
-    def docs_finding(self, fix=PROSE_FIX, reviewer="docs-reviewer", finding_id="Nit1", *, explanation=""):
+    def docs_finding(self, fix=PROSE_FIX, reviewer="docs-reviewer", finding_id="Nit1", *,
+                     explanation=""):
         suggested_fix = f"**Suggested fix:** {fix}\n" if fix is not None else ""
         rendered = format_finding({
             "id": finding_id,
@@ -737,17 +738,19 @@ class FinalReviewTest(unittest.TestCase):
         evidence = dict(self.EVIDENCE, patch=self.PROSE_PATCH, description=decision["quote"])
         scope = (inline["id"],)
         check = gate.verification_problems
+        code_required = "requires code evidence"
         self.assertEqual(check([inline], evidence, [decision], description_only=scope), [])
         self.assertTrue(gate.quoted("return Err(other);", self.PROSE_PATCH, "patch"))
         for name, result, allowed, expected in (
-                ("unconfirmed scope", decision, (), "requires code evidence"),
-                ("other id confirmed", decision, ("inline-2",), "requires code evidence"),
-                ("description alone", dict(decision, inline_patch_quote=""), scope, "requires code evidence"),
+                ("unconfirmed scope", decision, (), code_required),
+                ("other id confirmed", decision, ("inline-2",), code_required),
+                ("description alone", dict(decision, inline_patch_quote=""), scope, code_required),
                 ("wrong file", dict(decision, inline_patch_quote="return Err(other);"), scope,
-                 "requires code evidence"),
-                ("wrong description", dict(decision, quote="Errors are ignored."), scope, "quote did not match"),
+                 code_required),
+                ("wrong description", dict(decision, quote="Errors are ignored."), scope,
+                 "quote did not match"),
                 ("title instead of description", dict(decision, source="title"), scope,
-                 "requires code evidence")):
+                 code_required)):
             with self.subTest(name=name):
                 found = check([inline], evidence, [result], description_only=allowed)
                 self.assertEqual(len(found), 1)
@@ -756,61 +759,82 @@ class FinalReviewTest(unittest.TestCase):
     def test_only_trusted_inline_docs_nits_with_one_unfenced_description_fix_are_candidates(self):
         inline = self.docs_finding()
         trusted = gate.trusted_logins()
-        fenced = "**Explanation:** Here is an example:\n\n```markdown\n**Suggested fix:** {}\n```\n\n"
+        fenced = ("**Explanation:** Here is an example:\n\n```markdown\n"
+                  "**Suggested fix:** {}\n```\n\n")
         self.assertTrue(gate.is_inline_description_candidate(inline, trusted))
         self.assertTrue(gate.is_inline_description_candidate(
             self.docs_finding(explanation=fenced.format("Remove the panic.")), trusted))
         for name, comment in (
                 ("human", dict(inline, author="reviewer", author_type="User")),
                 ("untrusted bot", dict(inline, author="other[bot]")),
-                ("missing marker", dict(inline, body=inline["body"].removeprefix(f"{BOT_MARKER}\n"))),
+                ("missing marker",
+                 dict(inline, body=inline["body"].removeprefix(f"{BOT_MARKER}\n"))),
                 ("missing footer", dict(inline, body=gate.strip_finding_footer(inline["body"]))),
                 ("code request", self.docs_finding("Remove the panic.")),
                 ("rustdoc", self.docs_finding("Update the description in the doc comment.")),
-                ("description then code", self.docs_finding("Update the PR description and add a regression test.")),
+                ("description then code",
+                 self.docs_finding("Update the PR description and add a regression test.")),
                 ("only fenced fix", self.docs_finding(None, explanation=fenced.format(
                     "Update the PR description to explain the error."))),
-                ("multiple fix fields", self.docs_finding(self.PROSE_FIX + "\n**Suggested fix:** Add a test.")),
+                ("multiple fix fields",
+                 self.docs_finding(self.PROSE_FIX + "\n**Suggested fix:** Add a test.")),
                 ("code reviewer", self.docs_finding(reviewer="architecture-reviewer")),
-                ("merged reporters", self.docs_finding(reviewer="docs-reviewer, maintainer-claude-reviewer")),
+                ("merged reporters",
+                 self.docs_finding(reviewer="docs-reviewer, maintainer-claude-reviewer")),
                 ("blocker", self.docs_finding(finding_id="Blocker1"))):
             with self.subTest(name=name):
                 self.assertFalse(gate.is_inline_description_candidate(comment, trusted))
 
     def test_assess_keeps_scope_check_isolated_and_rejects_description_first_mixed_requests(self):
         # GIVEN: The evidence check accepts two quotes, but the scope check may disagree.
-        mixed = self.docs_finding("Mention in the description that it returns an error, and remove the panic.")
+        mixed = self.docs_finding(
+            "Mention in the description that it returns an error, and remove the panic.")
+        ambiguous = self.docs_finding("Mention in the description that it may be empty.")
+        invalid = "the verifier returned invalid inline description classifications."
         for name, comment, confirmed in (
                 ("description only", self.docs_finding(), ["inline-1"]),
                 ("mixed fix", mixed, []),
-                ("ambiguous description", self.docs_finding("Mention in the description that it may be empty."), []),
+                ("ambiguous description", ambiguous, []),
                 ("unrecognized ID", mixed, ["inline-404"]),
                 ("duplicate ID", mixed, ["inline-1", "inline-1"]),
-                ("malformed ID", mixed, [1])):
-            with self.subTest(name=name), patch.object(gate, "source_excerpts", return_value={}), \
-                 patch.object(gate, "run_verifier", side_effect=[[self.PROSE_DECISION], confirmed]) as run, \
-                 contextlib.redirect_stdout(io.StringIO()):
-                discussion = dict(self.discussion, body=self.PROSE_DECISION["quote"], comments=[comment])
+                ("malformed ID", mixed, [[]])):
+            replies = [[self.PROSE_DECISION], confirmed]
+            with (
+                self.subTest(name=name),
+                patch.object(gate, "source_excerpts", return_value={}),
+                patch.object(gate, "run_verifier", side_effect=replies) as run,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                discussion = dict(self.discussion, body=self.PROSE_DECISION["quote"],
+                                  comments=[comment])
                 # WHEN: The verdict runs its evidence and scope checks.
                 result = gate.assess(discussion, self.PROSE_PATCH)
-                # THEN: Only the original finding goes to the scope check; invalid results fail closed.
+                # THEN: The scope check sees only the finding, and invalid results fail closed.
                 self.assertEqual(run.call_count, 2)
                 self.assertEqual(run.call_args.args[2], {"inline-1": comment["body"]})
                 self.assertEqual(result is None, name == "description only")
                 if name in ("mixed fix", "ambiguous description"):
                     self.assertIn("requires code evidence", result[1][0])
                 elif name.endswith(" ID"):
-                    self.assertEqual(result, ("the verifier returned invalid inline description classifications.", []))
+                    self.assertEqual(result, (invalid, []))
 
     def test_assess_withholds_when_the_inline_scope_check_times_out(self):
-        discussion = dict(self.discussion, body=self.PROSE_DECISION["quote"], comments=[self.docs_finding()])
+        # GIVEN: The evidence model succeeds, then the scope check times out.
+        discussion = dict(self.discussion, body=self.PROSE_DECISION["quote"],
+                          comments=[self.docs_finding()])
         first = CompletedProcess([], 0, json.dumps({
             "is_error": False, "structured_output": {"decisions": [self.PROSE_DECISION]},
         }), "")
-        with patch.dict(os.environ, {"MODEL": "m"}), patch.object(gate, "source_excerpts", return_value={}), \
-             patch.object(gate.subprocess, "run", side_effect=[first, subprocess.TimeoutExpired([], 300)]), \
-             contextlib.redirect_stdout(io.StringIO()):
+        replies = [first, subprocess.TimeoutExpired([], 300)]
+        with (
+            patch.dict(os.environ, {"MODEL": "m"}),
+            patch.object(gate, "source_excerpts", return_value={}),
+            patch.object(gate.subprocess, "run", side_effect=replies),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            # WHEN: The verdict runs both checks.
             result = gate.assess(discussion, self.PROSE_PATCH)
+        # THEN: It withholds approval with a timeout reason instead of raising.
         self.assertEqual(result, ("the verifier model timed out.", []))
 
     def test_withdrawal_requires_a_later_comment_by_the_same_reviewer_in_the_same_thread(self):

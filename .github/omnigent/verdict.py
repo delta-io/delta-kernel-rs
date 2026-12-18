@@ -59,10 +59,10 @@ For each entry return its id, a status, a source, a quote, an inline_patch_quote
 an evidence_comment_id and a reason:
 - fixed: the evidence demonstrates every requested change or an agreed equivalent. Set source
   to "patch" or "source" for any code, test, config or file change. Set source to "title" or
-  "description" ONLY for a request to change the PR title or PR description. NEVER accept PR title or
-  description text as evidence for a code, test, config or file change. For an inline description
-  fix, set inline_patch_quote to whole lines from the commented file's patch that substantiate
-  the code change described.
+  "description" ONLY for a request to change the PR title or PR description. NEVER accept a PR
+  title or description as evidence for a code, test, config or file change. For an inline
+  description fix, set inline_patch_quote to whole lines from the commented file's patch that
+  substantiate the code change described.
   Each quote must be verbatim, whole contiguous line(s) from the selected source, not a single
   token. A reply claiming a fix, an outdated diff hunk, a resolved thread, or an attempted change
   is not evidence. For a requested deletion, an excerpt marked absent is evidence.
@@ -448,7 +448,7 @@ def _later_evidence(comment, decision, positions, comments):
 
 
 def is_inline_description_candidate(comment, trusted):
-    """Select trusted, solely Docs-attributed inline Nits for a separate scope check."""
+    """Select trusted Docs-only inline Nits with one unfenced description-fix directive."""
     if not comment.get("path") or not is_bot_comment(comment, trusted):
         return False
     body = comment.get("body") or ""
@@ -589,7 +589,7 @@ def run_verifier(instructions, schema, payload, key):
 
 
 def inline_description_scope(comments, decisions):
-    """Confirm metadata-only scope independently of the submitted PR description and patch."""
+    """Confirm PR-description-only scope from the original finding, without fix evidence."""
     claimed = {d["id"] for d in decisions if isinstance(d, dict) and isinstance(d.get("id"), str)
                and d.get("status") == "fixed" and d.get("source") == "description"}
     if not claimed:
