@@ -405,8 +405,7 @@ fn validate_updated_field(
                     keys.iter().map(|key| format!("'{key}'")).join(", ")
                 )));
             }
-            FieldChangeKind::Renamed
-            | FieldChangeKind::NullabilityLoosened
+            FieldChangeKind::NullabilityLoosened
             | FieldChangeKind::ContainerNullabilityLoosened { .. } => {}
         }
     }

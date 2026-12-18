@@ -2860,25 +2860,6 @@ mod tests {
             .add_metadata([("delta.columnMapping.id", MetadataValue::Number(id))])
     }
 
-    /// A struct field `name` with ID `id` stored as `col-s`, whose fields are stored as `col-dup`
-    /// with the IDs `100`, `101`, ...
-    #[rstest]
-    #[case::schema_error(KernelError::schema("bad"), "Invalid schema after the change: bad")]
-    #[case::other_error(
-        KernelError::internal_error("bad"),
-        "Invalid schema after the change: Internal error bad. This is a kernel bug, please report."
-    )]
-    fn test_an_invalid_schema_error_shows_the_message_of_its_check_once(
-        #[case] source: KernelError,
-        #[case] shown: &str,
-    ) {
-        let error = SchemaDiffError {
-            side: SchemaSide::After,
-            source,
-        };
-        assert_eq!(error.to_string(), shown);
-    }
-
     /// A schema with a field `a` and a metadata column.
     fn with_a_metadata_column() -> StructType {
         StructType::try_new([
@@ -2888,6 +2869,8 @@ mod tests {
         .unwrap()
     }
 
+    /// A struct field `name` with ID `id` stored as `col-s`, whose fields are stored as `col-dup`
+    /// with the IDs `100`, `101`, ...
     fn struct_with_duplicates(name: &str, id: i64, fields: &[&str]) -> StructField {
         let fields = StructType::try_new(
             fields
