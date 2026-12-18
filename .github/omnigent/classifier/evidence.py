@@ -1,7 +1,7 @@
 """Collect the full scoped change and human discussion at the verdict's verified revision."""
 
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 from urllib.parse import quote
@@ -11,7 +11,10 @@ from review_guidance import discover_guidance, section_paths
 from review_scope import resolve_review_base
 from verdict import fingerprint, pr_problem, read_comments
 
+from .golden import is_golden, is_test
+
 ROOT = Path(__file__).resolve().parents[3]
+FILE_KINDS = ("tests", "goldens", "docs", "generated", "other")
 THREADS = """query($owner:String!, $name:String!, $number:Int!, $endCursor:String) {
   repository(owner:$owner, name:$name) { pullRequest(number:$number) {
     reviewThreads(first:100, after:$endCursor) {
@@ -100,7 +103,13 @@ def collect(github, revision, pr, coverage=None, *, expected_scope=None):
     projects = sorted({name for path in paths if "/" in path
                        and (name := path.split("/")[0]) not in ("", ".", "..")
                        and (ROOT / name / "Cargo.toml").is_file()})
-    sources = {"author": author, "files": paths, "discussion": urls, "projects": projects,
+    # Count the verified comparison before the model sees any summaries. A rename can have
+    # two citation paths, but it contributes its additions and deletions only once.
+    counts = dict.fromkeys(FILE_KINDS, 0)
+    for file in files:
+        counts[_file_kind(file["path"])] += file["additions"] + file["deletions"]
+    sources = {"author": author, "files": paths, "line_counts": counts,
+               "discussion": urls, "projects": projects,
                "areas": sorted({path.split("/")[0] for path in paths})}
     # Amending a commit message changes file links but leaves the patch intact. Rebasing the
     # same patch onto a different merge base changes the code it applies to.
@@ -113,6 +122,31 @@ def collect(github, revision, pr, coverage=None, *, expected_scope=None):
     return ({"completeness": coverage, "pr": identity, "discussion": discussion,
              "files": files, "guidance": guidance,
              "areas": sources["areas"], "projects": projects, "gaps": gaps}, sources, digests)
+
+
+def lines_changed(sources):
+    """Count every changed line, including files with no recognized category."""
+    counts = sources["line_counts"]
+    if (counts.keys() != set(FILE_KINDS)
+            or any(type(n) is not int or n < 0 for n in counts.values())):
+        raise ValueError("Invalid line counts")
+    return sum(counts.values())
+
+
+def _file_kind(filename):
+    # Categories are estimates for tuning only. In particular, inline Rust tests share
+    # their implementation's path. No path or file extension can reduce the size minimum.
+    path = PurePosixPath(filename)
+    if is_golden(path):
+        return "goldens"
+    if is_test(path):
+        return "tests"
+    if "docs" in path.parts or path.suffix in (".md", ".mdx", ".rst"):
+        return "docs"
+    if ("generated" in path.parts or path.stem == "generated"
+            or path.name in ("Cargo.lock", "package-lock.json")):
+        return "generated"
+    return "other"
 
 
 def _discussion(github, repo, number):
@@ -196,6 +230,8 @@ def _change(github, repo, base, pr, coverage):
     files = []
     for entry in metadata:
         path, status = entry["filename"], entry["status"]
+        if any(type(entry[k]) is not int or entry[k] < 0 for k in ("additions", "deletions")):
+            raise ValueError("Invalid line counts")
         section = sections.pop(path)
         headers, separator, hunks = section.partition("\n@@")
         patch = (separator + hunks).removeprefix("\n")

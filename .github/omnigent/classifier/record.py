@@ -19,7 +19,7 @@ from zipfile import BadZipFile, ZipFile
 from finding_publication import PublicationError
 from verdict import fingerprint, is_classification_report
 
-from .evidence import Superseded, author_identity
+from .evidence import Superseded, author_identity, lines_changed
 from .policy import POLICY_VERSION, RUBRIC_VERSION, Policy, recommendation, validate
 
 MAX_RECORD_BYTES = 2_000_000
@@ -111,9 +111,10 @@ def _validate_record(record, revision, versions, policy):
         raise ValueError("Inconsistent security assessment")
     checked = validate({"change": change, "evidence": record["evidence"],
                         "kaizen": deepcopy(record["kaizen"])}, record["sources"])
-    decision = {key: record[key] for key in ("minimums", "reviewer_count")}
     expected = recommendation(record["change"], policy,
-                              author_write_access=record["author_write_access"])
+                              author_write_access=record["author_write_access"],
+                              lines_changed=lines_changed(record["sources"]))
+    decision = {key: record[key] for key in expected}
     if checked["kaizen"] != record["kaizen"] or fingerprint(decision) != fingerprint(expected):
         raise ValueError("Inconsistent classification")
 
@@ -178,7 +179,12 @@ def summary(record, outcome):
         text += (f"\nVerdict {os.environ['VERDICT']}. Model calls {record['model_calls']}. "
                  f"Reuse {record['reuse']}. Policy v{POLICY_VERSION}.\n")
     if record["status"] == "ok":
+        counts = record["sources"]["line_counts"]
+        breakdown = ", ".join(f"{n} {kind}" for kind, n in counts.items())
+        raised = "yes" if record["size_raised_count"] else "no"
         text += (f"\nReviewer count **{record['reviewer_count']}**\n\n"
+                 f"Changed lines **{lines_changed(record['sources'])}** ({breakdown}). "
+                 f"Size raised the count: **{raised}**.\n\n"
                  f"`{json.dumps(record['minimums'])}`\n")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
         output.write(text)

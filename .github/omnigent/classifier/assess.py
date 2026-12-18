@@ -8,7 +8,7 @@
            +-- new discussion ---------> refresh work and security
            +-- new change or rubric ---> assess the full change
 
-    assessment + author write access + policy --> assessment.json --> classifier.publish
+    assessment + author access + change size --> assessment.json --> classifier.publish
 
 The publisher rechecks the evidence and recomputes the count before it writes.
 """
@@ -22,7 +22,9 @@ from pathlib import Path
 from finding_publication import GitHub
 from verdict import run_model
 
-from .evidence import Superseded, add_context, author_write_access, collect, current_pr
+from .evidence import (
+    Superseded, add_context, author_write_access, collect, current_pr, lines_changed,
+)
 from .golden import summarize_tests
 from .policy import (
     RETRY, RUBRIC, SCHEMA, Policy, UnclearReadiness, recommendation, validate,
@@ -51,7 +53,8 @@ def classify(github, record, policy):
 
     # Cached judgments describe the change. Access can change without a push or reply.
     access = author_write_access(github, revision["repository"], sources["author"])
-    decision = recommendation(answer["change"], policy, author_write_access=access)
+    decision = recommendation(answer["change"], policy, author_write_access=access,
+                              lines_changed=lines_changed(sources))
     record.update(answer, status="ok", author_write_access=access,
                   policy=asdict(policy), **decision)
     record.pop("reason")

@@ -239,6 +239,7 @@ Sharing an executor changes who controls shutdown (complexity 5/5).
 | Breaking public API | No | 0 |
 | Persisted data changes | No | 0 |
 | Security concerns | None identified | 0 |
+| Change size | 412 changed lines | 1 |
 | Author write access | Yes | 0 |
 | **Final classification** | **Highest applicable count** | **2** |
 
@@ -253,27 +254,30 @@ exact revisions. Expanding it shows every minimum. Bold rows tie for the highest
 
 ### Classification policy
 
-[The model rubric](../classifier/policy.py) scores the full PR, excluding inherited stack changes,
-even after an incremental review. Complexity rates the design change, risk rates the consequences
-of a mistake, and uncertainty rates how hard it is to establish the impact. Each runs from 1 to 5.
-Python applies the inclusive settings in `Policy` and takes the largest row minimum.
+If any row calls for two reviewers, suggest two. If every row allows zero, suggest zero.
+Otherwise, suggest one. Python applies these defaults from [`Policy`](../classifier/policy.py).
+A dash means that row never calls for that count under the defaults.
 
-| Criterion | Zero through | Two starting at |
-| --- | --- | --- |
-| Complexity | `max_complexity_for_zero = 1` | `complexity_for_two = 4` |
-| Risk | `max_risk_for_zero = 2` | `risk_for_two = 4` |
-| Uncertainty | `max_uncertainty_for_zero = 2` | `uncertainty_for_two = 5` |
+| Criterion | Possible values | 0 reviewers | 1 reviewer | 2 reviewers |
+| --- | --- | --- | --- | --- |
+| Complexity | 1 (mechanical) to 5 (architectural) | 1 | 2-3 | 4-5 |
+| Risk | 1 (negligible) to 5 (critical) | 1-2 | 3 | 4-5 |
+| Uncertainty about impact | 1 (very low) to 5 (impact unclear) | 1-2 | 3-4 | 5 |
+| Adds a public API | Yes or no | No | Yes | - |
+| Breaks a public API or documented contract | Yes or no | No | - | Yes |
+| Changes persisted data or metadata | Yes or no | No | - | Yes |
+| Security concerns | None, sensitive or uncertain | None | Sensitive or uncertain | - |
+| Change size | Additions + deletions | 0-300 | 301-600 | 601 or more |
+| Author has repository write access | Yes, no or unverified | Yes | No or unverified | - |
 
-Scores between the cutoffs give one. If cutoffs overlap, two wins. The other rows contribute
-zero unless the corresponding condition applies.
+**Which lines count?** Even after an incremental review, Python counts every addition and
+deletion in the full scoped diff. A replacement counts twice. A pure rename adds zero.
+Inherited stack changes are excluded. Tests, golden outputs, documentation and generated
+files all count before any model summaries. A missing or incomplete diff yields an unavailable
+count. A small change can still require two reviewers if a mistake could corrupt data.
 
-| Condition | Setting | Range |
-| --- | --- | --- |
-| Add a public API | `additive_api_minimum = 1` | 0 to 2 |
-| Break a public API or documented behavior | `breaking_api_minimum = 2` | 0 to 2 |
-| Change persisted data or metadata | `persisted_data_minimum = 2` | 0 to 2 |
-| Change sensitive behavior or leave security impact uncertain | `security_minimum = 1` | 1 to 2 |
-| Author lacks repository write access | `author_without_write_access_minimum = 1` | 0 to 2 |
+For example, 200 additions and 101 deletions require at least one reviewer. Splitting out one
+line brings the size row to zero. The PR still needs one if it adds a public method.
 
 The classifier looks up the PR author's effective permission in the target repository once
 per assessment, including when it reuses every model judgment. GitHub's `write`, `maintain`
@@ -304,9 +308,20 @@ change. Neither that rating nor the verdict outcome enters the count.
 
 ### Tune and replay
 
-To suggest two reviewers less often, raise a two-reviewer cutoff. To let more changes qualify
-for zero, raise a zero cutoff. Compare saved examples before editing `Policy` and increment
-`POLICY_VERSION` when its defaults change. For example, download the run's
+Set `max_lines_for_zero` and `max_lines_for_one` to nonnegative, inclusive limits in ascending
+order. Raising either permits larger changes in that band. For model scores, increase
+`max_*_for_zero` to allow more zeros or increase `*_for_two` to require two less often.
+Score cutoffs range from 1 to 5. Two wins if score ranges overlap. The remaining minimums
+accept 0 to 2, except `security_minimum`, which accepts 1 to 2.
+
+**Observe the effect of size.** In successful `assessment.json` files, `size_raised_count`
+is true only when removing the size rule would lower the recommendation. Count each assessed
+revision once. The Actions summary also shows the line totals in `sources.line_counts`.
+These path-based estimates group golden outputs, tests, docs, generated files and other files.
+Inline tests share the implementation's path. Category estimates never affect the total.
+
+Compare saved examples before editing `Policy` and increment `POLICY_VERSION` when its
+defaults change. For example, download the run's
 `classification-pr-{pr_number}-{run_id}-{run_attempt}` artifact and run this from the repo root
 beside the extracted `assessment.json` file.
 
@@ -315,18 +330,18 @@ PYTHONPATH=.github/omnigent python3 - <<'PY'
 import json
 from dataclasses import replace
 from pathlib import Path
-from classifier.policy import Policy, reviewer_minimums
+from classifier.policy import Policy, recommendation
 
 record = json.loads(Path("assessment.json").read_text())
 policy = Policy(**record["policy"])
-for candidate in (policy, replace(policy, complexity_for_two=5)):
-    rows = reviewer_minimums(record["change"], candidate,
-                             author_write_access=record["author_write_access"])
-    print(max(rows.values()), rows)
+for candidate in (policy, replace(policy, max_lines_for_one=800)):
+    print(recommendation(record["change"], candidate,
+                         author_write_access=record["author_write_access"],
+                         lines_changed=sum(record["sources"]["line_counts"].values())))
 PY
 ```
 
-A complexity score of 4 then contributes one. A risk score of 4 still contributes two.
+With the larger limit, a 700-line change contributes one. A risk score of 4 still contributes two.
 Changing the scoring instructions requires a `RUBRIC_VERSION` bump and fresh model judgments.
 
 ### How a verdict reaches the sidebar

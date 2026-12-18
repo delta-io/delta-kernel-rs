@@ -42,12 +42,12 @@ def summarize_tests(files: list[dict], call) -> tuple[list[dict], list[dict]]:
 
     Raise ValueError if a batch cannot cover every fragment or a quote cannot be verified.
     """
-    if not any(_golden(path) for file in files for path in _paths(file)):
+    if not any(is_golden(path) for file in files for path in _paths(file)):
         return files, []
     tests, remaining = [], []
     for file in files:
         # A rename across the test boundary can add or remove production behavior.
-        if all(_test(path) for path in _paths(file)):
+        if all(is_test(path) for path in _paths(file)):
             tests.append(file)
         else:
             remaining.append(file)
@@ -60,23 +60,25 @@ def summarize_tests(files: list[dict], call) -> tuple[list[dict], list[dict]]:
     return remaining, findings
 
 
+def is_golden(path):
+    """Recognize expected output files by directory or extension."""
+    return (bool({"golden", "goldens", "golden_data", "__snapshots__"}.intersection(path.parts))
+            or path.suffix in (".golden", ".snap"))
+
+
+def is_test(path):
+    """Recognize test paths, including golden outputs."""
+    return (is_golden(path) or "tests" in path.parts or "test" in path.parts
+            or path.name == "tests.rs" or path.name.endswith(("_test.rs", "_tests.rs"))
+            or (path.name.startswith("test_") and path.suffix == ".py"))
+
+
 def _paths(file):
     if not isinstance(file.get("path"), str) or not file["path"].strip():
         raise ValueError("Missing file path")
     yield PurePosixPath(file["path"])
     if file.get("previous_filename"):
         yield PurePosixPath(file["previous_filename"])
-
-
-def _golden(path):
-    return (bool({"golden", "goldens", "golden_data", "__snapshots__"}.intersection(path.parts))
-            or path.suffix in (".golden", ".snap"))
-
-
-def _test(path):
-    return (_golden(path) or "tests" in path.parts or "test" in path.parts
-            or path.name == "tests.rs" or path.name.endswith(("_test.rs", "_tests.rs"))
-            or (path.name.startswith("test_") and path.suffix == ".py"))
 
 
 def _batches(files):

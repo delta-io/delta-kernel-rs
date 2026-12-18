@@ -14,7 +14,7 @@ from urllib.parse import quote
 from finding_publication import GitHub, PublicationError
 from verdict import CLASSIFICATION_MARKER, fingerprint
 
-from .evidence import Superseded, collect, current_pr
+from .evidence import Superseded, collect, current_pr, lines_changed
 from .record import FAILURES, RUN_MARKER, new_record, read_assessment, report, summary
 
 LABELS = {count: f"human-reviewers: {count}" for count in range(3)}
@@ -22,6 +22,8 @@ CRITERIA = {
     "complexity": "Complexity", "risk": "Risk", "uncertainty": "Uncertainty",
     "additive_api": "Additive public API", "breaking_api": "Breaking public API",
     "persisted_data": "Persisted data changes", "security": "Security concerns",
+    "size": "Change size",
+    # Cite author access only when the change itself would need fewer reviewers.
     "author": "Author write access",
 }
 SCORES = {
@@ -32,6 +34,9 @@ SCORES = {
 
 
 def _assessment(record, key):
+    if key == "size":
+        lines = lines_changed(record["sources"])
+        return f"{lines:,} changed line{'s' if lines != 1 else ''}"
     if key == "author":
         return {True: "Yes", False: "No", None: "Unverified"}[record["author_write_access"]]
     change = record["change"]
@@ -86,6 +91,20 @@ def _author_explanation(record, old, policy_url):
     return text + "."
 
 
+def _size_explanation(record, old, policy_url):
+    """Use the same inclusive limits for the explanation and the deterministic size row."""
+    count = record["reviewer_count"]
+    policy = record["policy"]
+    limit = policy["max_lines_for_one" if count == 2 else "max_lines_for_zero"]
+    size = _assessment(record, "size")
+    comparison = "above" if count else "within"
+    reviewers = "one reviewer" if count == 2 else "zero reviewers"
+    text = f"The PR has {size}, {comparison} the [limit of {limit:,}]({policy_url}) for {reviewers}"
+    if old is not None and old != count:
+        text += f" (changed from {old} to {count})"
+    return text + "."
+
+
 def _explanation(record, previous, policy_url):
     count = record["reviewer_count"]
     old = previous.get("count")
@@ -96,6 +115,8 @@ def _explanation(record, previous, policy_url):
         key = previous["decisive"]
     if key == "author":
         return _author_explanation(record, old, policy_url)
+    if key == "size":
+        return _size_explanation(record, old, policy_url)
     if key == "security":
         citation = record["kaizen"]["security"]["evidence"][0]
     else:

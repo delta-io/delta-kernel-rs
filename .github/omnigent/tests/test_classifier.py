@@ -23,7 +23,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from classifier import assess, publish as publisher
-from classifier.policy import Policy, reviewer_count, reviewer_minimums
+from classifier.policy import Policy, recommendation, reviewer_count, reviewer_minimums
 from finding_publication import PublicationError
 
 HEAD, BASE, WORKFLOW = "a" * 40, "b" * 40, "c" * 40
@@ -62,26 +62,47 @@ class PolicyTest(unittest.TestCase):
             (dict(security="sensitive"), 1), (dict(security="uncertain"), 1),
         ]:
             with self.subTest(changes=changes):
-                count = reviewer_count(CHANGE | changes, Policy(), author_write_access=True)
+                count = reviewer_count(CHANGE | changes, Policy(), author_write_access=True,
+                                       lines_changed=2)
                 self.assertEqual(count, expected)
 
     def test_author_floor_cannot_lower_a_change_minimum(self):
         for access, floor in [(True, 0), (False, 1), (None, 1)]:
             for change, minimum in [({}, 0), ({"complexity": 2}, 1), ({"complexity": 5}, 2)]:
                 with self.subTest(access=access, change=change):
-                    count = reviewer_count(CHANGE | change, Policy(), author_write_access=access)
+                    count = reviewer_count(CHANGE | change, Policy(), author_write_access=access,
+                                           lines_changed=2)
                     self.assertEqual(count, max(minimum, floor))
 
     def test_tunable_author_floor_requires_verified_access_for_zero(self):
         for n in (0, 1, 2):
             policy = Policy(author_without_write_access_minimum=n)
-            self.assertEqual(reviewer_count(CHANGE, policy, author_write_access=True), 0)
-            self.assertEqual(reviewer_count(CHANGE, policy, author_write_access=False), n)
-            self.assertEqual(reviewer_count(CHANGE, policy, author_write_access=None), max(1, n))
+            for access, expected in ((True, 0), (False, n), (None, max(1, n))):
+                count = reviewer_count(CHANGE, policy, author_write_access=access, lines_changed=2)
+                self.assertEqual(count, expected)
+
+    def test_size_minimum_and_when_it_changes_the_result(self):
+        for lines, floor in [(0, 0), (300, 0), (301, 1), (600, 1), (601, 2)]:
+            for risk, other in [(1, 0), (3, 1), (5, 2)]:
+                with self.subTest(lines=lines, risk=risk):
+                    result = recommendation(dict(CHANGE, risk=risk), Policy(),
+                                            author_write_access=True, lines_changed=lines)
+                    self.assertEqual(result["minimums"]["size"], floor)
+                    self.assertEqual(result["reviewer_count"], max(other, floor))
+                    self.assertIs(result["size_raised_count"], floor > other)
+
+    def test_custom_size_limits_and_invalid_line_counts(self):
+        policy = Policy(max_lines_for_zero=0, max_lines_for_one=1)
+        for lines in (0, 1, 2):
+            self.assertEqual(reviewer_count(CHANGE, policy, author_write_access=True,
+                                            lines_changed=lines), lines)
+        for invalid in (True, 3.0, -1, None):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "change size"):
+                reviewer_count(CHANGE, policy, author_write_access=True, lines_changed=invalid)
 
     def test_inclusive_cutoffs_and_ties(self):
         def count(change, policy=Policy()):
-            return reviewer_count(change, policy, author_write_access=True)
+            return reviewer_count(change, policy, author_write_access=True, lines_changed=2)
 
         for key, expected in [("complexity", [0, 1, 1, 2, 2]), ("risk", [0, 0, 1, 2, 2]),
                               ("uncertainty", [0, 0, 1, 1, 2])]:
@@ -91,17 +112,22 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(count(CHANGE | dict(complexity=4), policy), 1)
         self.assertEqual(count(CHANGE | dict(complexity=4, risk=4), policy), 2)
         rows = reviewer_minimums(CHANGE | dict(complexity=4, public_api="breaking"), Policy(),
-                                 author_write_access=True)
+                                 author_write_access=True, lines_changed=2)
         self.assertEqual(rows, dict(complexity=2, risk=0, uncertainty=0, additive_api=0,
-                                    breaking_api=2, persisted_data=0, security=0, author=0))
+                                    breaking_api=2, persisted_data=0, security=0, author=0, size=0))
 
     def test_policy_rejects_invalid_settings_even_for_inactive_rules(self):
         for key in asdict(Policy()):
-            for invalid in (True, 1.0, -1, 3 if key.endswith("minimum") else 6):
+            invalids = [True, 1.0, -1]
+            if not key.startswith("max_lines_"):
+                invalids.append(3 if key.endswith("minimum") else 6)
+            for invalid in invalids:
                 with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
                     replace(Policy(), **{key: invalid})
         with self.assertRaises(ValueError):
             Policy(security_minimum=0)
+        with self.assertRaisesRegex(ValueError, "ascending"):
+            Policy(max_lines_for_zero=601)
 
 
 class GitHubFixture:
@@ -121,6 +147,19 @@ class GitHubFixture:
         self.labels = {"unrelated"}
         self.reports = []
         self.writes = []
+
+    def set_files(self, changes):
+        """Build a complete comparison from (path, additions, deletions) tuples."""
+        self.pr["changed_files"] = len(changes)
+        self.files = []
+        sections = []
+        for path, added, deleted in changes:
+            self.files.append(dict(filename=path, status="modified",
+                                   additions=added, deletions=deleted))
+            header = (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                      f"@@ -1,{deleted} +1,{added} @@\n")
+            sections.append(header + "-old\n" * deleted + "+new\n" * added)
+        self.diff = "".join(sections)
 
     def pages(self, endpoint, *args):
         if "/labels?" in endpoint:
@@ -374,8 +413,84 @@ class HandoffTest(unittest.TestCase):
 
         # THEN: Both jobs fetch the full child range rather than the inherited files.
         self.assertEqual(record["revision"]["scoped_base"], parent)
+        self.assertEqual(record["sources"]["line_counts"]["other"], 2)
         self.assertEqual([call.args[0] for call in diff.call_args_list],
                          [f"repos/{REPO}/compare/{parent}...{HEAD}"] * 2)
+
+    def test_split_change_reduces_size_floor_and_updates_the_same_report(self):
+        # GIVEN: Additions and deletions together cross the two-reviewer limit.
+        self.github.set_files([(PATH, 300, 301)])
+        first = self.assess()
+        self.assertTrue(first["size_raised_count"])
+        self.assertIn("601 changed lines, above the [limit of 600]", self.publish())
+        self.assertIn("Size raised the count: **yes**", self.summary.read_text())
+
+        # WHEN: Two pushes split work out of the PR, reaching each inclusive boundary.
+        for run, lines, old, count in [(13, 600, 2, 1), (14, 300, 1, 0)]:
+            head = f"{run:040x}"
+            os.environ.update(GITHUB_RUN_NUMBER=str(run), GITHUB_RUN_ID=str(run + 200),
+                              HEAD_SHA=head)
+            self.github.pr["head"]["sha"] = head
+            self.github.set_files([(PATH, lines // 2, lines // 2)])
+            result = self.assess()
+            body = self.publish()
+
+            # THEN: Each label and the linked explanation describe the current scoped diff.
+            self.assertEqual(result["reviewer_count"], count)
+            self.assertIn(f"{lines} changed lines", body)
+            self.assertIn(f"changed from {old} to {count}", body)
+            self.assertIn("[limit of 300]", body)
+            self.assertEqual(self.github.labels, {"unrelated", f"human-reviewers: {count}"})
+
+    def test_size_tied_with_author_access_explains_the_change(self):
+        self.github.permission["permission"] = "read"
+        self.github.set_files([(PATH, 200, 101)])
+        record = self.assess()
+        self.assertFalse(record["size_raised_count"])
+        body = self.publish()
+        self.assertIn("301 changed lines, above the [limit of 300]", body)
+        self.assertIn("| **Change size** | **301 changed lines** | **1** |", body)
+        self.assertIn("| **Author write access** | **No** | **1** |", body)
+
+    def test_size_includes_all_files_before_golden_summaries(self):
+        # GIVEN: The implementation is tiny. The full comparison crosses 600 lines.
+        self.github.set_files([(PATH, 1, 1), ("tests/case.rs", 100, 100),
+                               ("tests/golden/out.rs", 90, 110), ("README.md", 50, 49),
+                               ("kernel/src/generated.rs", 50, 50)])
+        findings = [dict(id=str(i), change="mechanical", summary="Updates expected output.",
+                         test_cases=[], limitations=[], before_lines=None, after_lines=None)
+                    for i in range(2)]
+        self.model.side_effect = [self.response({"findings": findings}), self.response(answer())]
+
+        # WHEN: The final model call receives summaries in place of the test patches.
+        record = self.assess()
+        self.assertEqual(record["model_calls"], 2)
+        self.assertEqual(len(self.model.call_args.args[1]["files"]), 3)
+
+        # THEN: The policy and the publisher still see every original changed line.
+        self.assertEqual(record["sources"]["line_counts"],
+                         dict(other=2, tests=200, goldens=200, docs=99, generated=100))
+        self.assertEqual(record["reviewer_count"], 2)
+        self.assertIn("601 changed lines", self.publish())
+
+    def test_cached_judgments_use_current_size_limits(self):
+        # GIVEN: A cached decision used a more permissive size limit.
+        self.github.set_files([(PATH, 200, 101)])
+        old = self.assess()
+        self.publish()
+        old["policy"]["max_lines_for_zero"] = 400
+        old["minimums"]["size"] = 0
+        old.update(reviewer_count=0, size_raised_count=False)
+
+        # WHEN: A verdict reuses the judgments without any new code or feedback.
+        os.environ.update(GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
+        with patch("classifier.record._download", return_value=(old, WORKFLOW)):
+            current = self.assess()
+
+        # THEN: The current policy raises the recommendation without calling the model.
+        self.assertEqual((current["reuse"], current["model_calls"]), ("full", 0))
+        self.assertEqual(current["reviewer_count"], 1)
+        self.assertTrue(current["size_raised_count"])
 
     def test_ratings_are_independent_and_security_is_reassessed(self):
         for rating in (None, 5, 4, 3, 2, 1):
@@ -465,7 +580,8 @@ class HandoffTest(unittest.TestCase):
         self.assertIn(policy, body)
         self.assertIn(f"/commit/{HEAD}", body)
         rows = [line for line in body.splitlines() if line.startswith("|")]
-        self.assertEqual(len(rows), 11)
+        self.assertEqual(len(rows), 12)
+        self.assertIn("| Change size | 2 changed lines | 0 |", rows)
         self.assertIn("| Author write access | Yes | 0 |", rows)
         self.assertTrue(all(row.count("|") == 4 for row in rows))
         self.assertEqual(sum(row.endswith("**2** |") for row in rows), 4)
@@ -689,10 +805,16 @@ class HandoffTest(unittest.TestCase):
         self.assertIn("full change or human discussion", self.publish())
 
     def test_missing_or_invalid_artifact_clears_only_classifier_labels(self):
+        # GIVEN: A valid assessment supplies the expected revision, policy and sources.
         original = self.assess()
+        counts = original["sources"]["line_counts"]
         for update in (None, {"schema_version": 2}, {"reviewer_count": False},
                        {"author_write_access": 1}, {"author_write_access": False},
                        {"minimums": dict(original["minimums"], author=1)},
+                       {"minimums": dict(original["minimums"], size=1)},
+                       {"size_raised_count": True},
+                       {"sources": dict(original["sources"], line_counts=dict(counts, docs=True))},
+                       {"sources": dict(original["sources"], line_counts=dict(counts, other=3))},
                        {"sources": dict(original["sources"], author={"id": 99, "login": "other"})},
                        {"revision": dict(original["revision"], scoped_base=None)},
                        {"digests": dict(original["digests"], discussion="invalid")},
@@ -700,12 +822,15 @@ class HandoffTest(unittest.TestCase):
                        {"revision": dict(original["revision"], pr_number=9)},
                        {"policy": dict(original["policy"], risk_for_two=1)}):
             with self.subTest(update=update):
+                # WHEN: The publisher finds a missing or inconsistent assessment.
                 self.github.labels.add("human-reviewers: 2")
                 if update is None:
                     self.path.unlink()
                 else:
                     self.path.write_text(json.dumps(original | update))
                 body = self.publish()
+
+                # THEN: No count survives and the PR's unrelated labels stay intact.
                 self.assertEqual(self.github.labels, {"unrelated"})
                 self.assertIn("Reviewer count unavailable", body)
         self.assertNotIn("full change", self.summary.read_text())

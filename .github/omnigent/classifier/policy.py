@@ -1,6 +1,7 @@
 """Validate the two independent judgments and calculate the suggested human review count.
 
     PR author's repository write access -----------+
+    scoped additions + deletions ------------------+
     code evidence --> scores and API/data flags ---+--> row minimums --> max --> count
     security --------------------------------------+
            |
@@ -11,7 +12,7 @@ The work rating can change after a reply without changing the scope of human rev
 
 from dataclasses import asdict, dataclass
 
-POLICY_VERSION = 2
+POLICY_VERSION = 3
 RUBRIC_VERSION = 1
 
 
@@ -30,23 +31,33 @@ class Policy:
     persisted_data_minimum: int = 2
     security_minimum: int = 1
     author_without_write_access_minimum: int = 1
+    max_lines_for_zero: int = 300
+    max_lines_for_one: int = 600
 
     def __post_init__(self):
         for name, value in asdict(self).items():
+            if name in ("max_lines_for_zero", "max_lines_for_one"):
+                if type(value) is not int or value < 0:
+                    raise ValueError(f"Invalid policy setting {name}")
+                continue
             low, high = (0, 2) if name.endswith("_minimum") else (1, 5)
             if name == "security_minimum":
                 low = 1
             if type(value) is not int or not low <= value <= high:
                 raise ValueError(f"Invalid policy setting {name}")
+        if self.max_lines_for_zero > self.max_lines_for_one:
+            raise ValueError("Line limits must be in ascending order")
 
 
-def reviewer_minimums(change, policy, *, author_write_access: bool | None):
+def reviewer_minimums(change, policy, *, author_write_access: bool | None, lines_changed: int):
     """Return every row, including ties, so the explanation uses the same rules as the label."""
     def minimum(score, zero_through, two_at):
         if score >= two_at:
             return 2
         return 0 if score <= zero_through else 1
 
+    if type(lines_changed) is not int or lines_changed < 0:
+        raise ValueError("Invalid change size")
     if author_write_access is None:
         # A failed lookup must never qualify an author for zero, even under a relaxed policy.
         author_minimum = max(1, policy.author_without_write_access_minimum)
@@ -66,18 +77,23 @@ def reviewer_minimums(change, policy, *, author_write_access: bool | None):
         "persisted_data": policy.persisted_data_minimum if change["persisted_data"] else 0,
         "security": policy.security_minimum if change["security"] != "none" else 0,
         "author": author_minimum,
+        "size": minimum(lines_changed, policy.max_lines_for_zero, policy.max_lines_for_one + 1),
     }
 
 
-def recommendation(change, policy, *, author_write_access: bool | None):
-    """Return the count and the row minimums that explain it."""
-    rows = reviewer_minimums(change, policy, author_write_access=author_write_access)
-    return {"minimums": rows, "reviewer_count": max(rows.values())}
+def recommendation(change, policy, *, author_write_access: bool | None, lines_changed: int):
+    """Report whether removing the size rule would actually change the recommendation."""
+    rows = reviewer_minimums(change, policy, author_write_access=author_write_access,
+                             lines_changed=lines_changed)
+    without_size = max(n for key, n in rows.items() if key != "size")
+    return {"minimums": rows, "reviewer_count": max(rows.values()),
+            "size_raised_count": rows["size"] > without_size}
 
 
-def reviewer_count(change, policy, *, author_write_access: bool | None):
+def reviewer_count(change, policy, *, author_write_access: bool | None, lines_changed: int):
     """Return just the count for a policy replay."""
-    return recommendation(change, policy, author_write_access=author_write_access)["reviewer_count"]
+    return recommendation(change, policy, author_write_access=author_write_access,
+                          lines_changed=lines_changed)["reviewer_count"]
 
 
 RUBRIC = """Assess the whole supplied change and the engineering work that remains.

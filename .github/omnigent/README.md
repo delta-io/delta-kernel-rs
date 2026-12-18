@@ -99,7 +99,7 @@ each with its own permissions. The jobs share only the assessment artifact and w
 ```text
 classifier.assess                         classifier.publish
        |                                         |
-       +-- evidence.py   full scoped PR ---------+ recheck live inputs
+       +-- evidence.py   scoped diff and size ---+ recheck live inputs
        +-- golden.py     test summaries          |
        +-- GitHub        author write access     |
        +-- policy.py     scores and rules -------+ recompute all minimums
@@ -110,6 +110,7 @@ classifier.assess                         classifier.publish
 ```
 
 The classifier always considers the full scoped change, even after an incremental review.
+It counts additions and deletions before summarizing test patches.
 It can reuse validated scores when only the discussion changes. Each assessment checks the
 PR author's write access to the target repository independently of who requested the verdict.
 See the [example report](reviewer/README.md#example-report),
