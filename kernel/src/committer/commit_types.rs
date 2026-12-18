@@ -350,14 +350,13 @@ impl CommitMetadata {
 }
 
 /// `CommitResponse` is the result of committing a transaction via a catalog. The committer uses
-/// this type to indicate whether or not the commit was successful or conflicted. The kernel then
-/// transforms the associated [`Transaction`] into the appropriate state.
+/// this type to indicate whether or not the commit was successful or conflicted.
 ///
 /// If the commit was successful, the committer returns `CommitResponse::Committed` with the commit
 /// version set. If the commit conflicted (e.g. another writer committed to the same version), the
-/// Committer returns `CommitResponse::Conflict` with the version that was attempted.
-///
-/// [`Transaction`]: crate::transaction::Transaction
+/// Committer returns `CommitResponse::Conflict` with the version that was attempted. See
+/// [`Committer::commit`](crate::committer::Committer::commit) for when a committer may report a
+/// conflict.
 #[derive(Debug)]
 pub enum CommitResponse {
     Committed { file_meta: crate::FileMeta },
