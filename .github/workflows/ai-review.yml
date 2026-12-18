@@ -1269,8 +1269,9 @@ jobs:
           import sys
 
           sys.path.insert(0, ".github/omnigent")
-          from inline_review import extract_inline_findings
-          from review_incremental import publication_findings, stamp_complete_review
+          from finding_publication import complete_review
+          from inline_review import validate_report
+          from review_incremental import publication_findings
           from review_events import record, roles
           from review_publish import extract_marked_review
 
@@ -1326,49 +1327,35 @@ jobs:
                   "::notice::Truncated review copies ignored in the reviewer output: "
                   f"{start_count - end_count}."
               )
-          if len(body) > 60_000:
-              print("::error::AI review exceeded the 60000-character publication limit.")
-              sys.exit(1)
-          if any(ord(char) < 32 and char not in "\n\t" for char in body):
-              print("::error::AI review contains unsupported control characters.")
-              sys.exit(1)
-
           try:
-              body, findings = extract_inline_findings(body, marker)
+              report = validate_report(body)
           except ValueError as error:
-              print(f"::error::AI finding metadata is invalid: {error}.")
+              print(f"::error::Invalid AI review report ({error}). No findings will be published.")
               sys.exit(1)
-          scope = json.loads(pathlib.Path("/tmp/review_scope.json").read_text())
-          findings = publication_findings(findings, scope["mode"])
-          pathlib.Path("/tmp/inline_findings.json").write_text(json.dumps(findings))
+          record("report", length=len(body), replays=start_count - end_count,
+                 findings=len(report["findings"]), notes=len(report["out_of_scope"]))
 
+          scope = json.loads(pathlib.Path("/tmp/review_scope.json").read_text())
+          report["findings"] = publication_findings(report["findings"], scope["mode"])
           review_base = os.environ["REVIEW_BASE_SHA"]
           head = os.environ["HEAD_SHA"]
           repository = os.environ["REPO"]
           if review_base != os.environ["GITHUB_BASE_SHA"]:
-              body = (
+              report["assessment"] = (
                   f"Reviewed range: [`{review_base}...{head}`]"
                   f"(https://github.com/{repository}/compare/{review_base}...{head}).\n\n"
-                  + body
+                  + report["assessment"]
               )
-          body = stamp_complete_review(body, review_base, head)
-          pathlib.Path("/tmp/review_output.txt").write_text(body + "\n")
+          pathlib.Path("/tmp/review_report.json").write_text(json.dumps(report))
+          # Preserve a readable Check even if App authentication or publication fails.
+          pathlib.Path("/tmp/review_output.txt").write_text(complete_review(report) + "\n")
           PYEOF
-
-          if [ ! -s /tmp/review_output.txt ]; then
-            echo "::error::AI review was incomplete or produced no publishable output."
-            exit 1
-          fi
-
-          delim="REVIEW_$(openssl rand -hex 8)"
-          echo "review_text<<${delim}" >> "$GITHUB_OUTPUT"
-          cat /tmp/review_output.txt >> "$GITHUB_OUTPUT"
-          echo "${delim}" >> "$GITHUB_OUTPUT"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
 
       - name: Mint App token
         id: app-token
         if: >-
-          steps.review.outputs.review_text != '' &&
+          steps.review.outputs.ready == 'true' &&
           vars.OMNIGENT_BOT_APP_ID != ''
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
         with:
@@ -1376,8 +1363,10 @@ jobs:
           private-key: ${{ secrets.OMNIGENT_BOT_APP_KEY }}
 
       - name: Publish review findings and summary
-        if: steps.review.outputs.review_text != ''
+        if: steps.review.outputs.ready == 'true'
         env:
+          REVIEW_BASE_SHA: ${{ steps.context.outputs.review_base_sha }}
+          REVIEW_METRICS: ${{ runner.temp }}/ai-review.jsonl
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           HEAD_SHA: ${{ steps.context.outputs.head_sha }}
           PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
@@ -1391,8 +1380,8 @@ jobs:
           fi
           python3 .github/omnigent/finding_publication.py \
             "${metadata_only[@]}" \
-            --review /tmp/review_output.txt \
-            --findings /tmp/inline_findings.json \
+            --report /tmp/review_report.json \
+            --review-base-sha "$REVIEW_BASE_SHA" \
             --github-pr-patch /tmp/github_pr_diff.txt \
             --pr-change-patch /tmp/pr_diff.txt \
             --head-sha "$HEAD_SHA" \
@@ -1400,8 +1389,7 @@ jobs:
             --repository "$REPO" \
             --pr-number "$PR_NUMBER" \
             --trusted-bot-logins /tmp/trusted_bot_logins.json \
-            --output /tmp/publication_record.json \
-            --check-output /tmp/check-summary.txt
+            --output /tmp/publication_record.json
 
       - name: Publish non-blocking PR check
         continue-on-error: true
@@ -1415,7 +1403,8 @@ jobs:
           HEAD_SHA: ${{ steps.context.outputs.head_sha }}
           PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
           REPO: ${{ github.repository }}
-          REVIEW_READY: ${{ steps.review.outputs.review_text != '' }}
+          REVIEW_METRICS: ${{ runner.temp }}/ai-review.jsonl
+          REVIEW_READY: ${{ steps.review.outputs.ready == 'true' }}
           JOB_CANCELLED: ${{ job.status == 'cancelled' }}
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         run: |
@@ -1423,10 +1412,7 @@ jobs:
 
           if [ "$REVIEW_READY" = "true" ]; then
             title="AI review completed"
-            summary_file=/tmp/check-summary.txt
-            if [ ! -s "$summary_file" ]; then
-              summary_file=/tmp/review_output.txt
-            fi
+            summary_file=/tmp/review_output.txt
           else
             title="AI review unavailable"
             summary_file=/tmp/check-summary.txt
@@ -1461,6 +1447,11 @@ jobs:
                 )
               }
             }' > /tmp/check-run.json
+
+          if [ -n "${REVIEW_METRICS:-}" ]; then
+            jq -c '{event:"check", length:(.output.summary | length)}' /tmp/check-run.json \
+              >> "$REVIEW_METRICS" || echo "::warning::Could not measure the Check summary."
+          fi
 
           if [ "$REVIEW_READY" != "true" ] && [ "$JOB_CANCELLED" != "true" ]; then
             jq '{body: ("<!-- ai-review-unavailable -->\n## AI review unavailable\n\n" +

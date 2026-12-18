@@ -31,10 +31,9 @@ from review_incremental import (
     publication_findings,
     revision_marker,
     select_review_diff,
-    stamp_complete_review,
 )
 from review_publish import BOT_MARKER, strip_review_body
-from test_finding_publication import FakeGitHub, finding, publish
+from test_finding_publication import FakeGitHub, complete_review, finding, publish, report
 
 BASE, OLD, HEAD = "a" * 40, "b" * 40, "c" * 40
 
@@ -183,19 +182,110 @@ class IncrementalReviewTest(unittest.TestCase):
         self.assertEqual(self.assertFull().reason, "missing_diff")
 
     def test_previous_head_deleted_lines_cannot_be_published_inline(self):
-        findings = [{"id": "Blocker1", "side": "LEFT"}, {"id": "Blocker2", "side": "RIGHT"}]
+        findings = [dict(finding("Blocker1"), side="LEFT"), finding("Blocker2")]
         converted = publication_findings(findings, "incremental")
-        self.assertEqual(len(converted), 2)
         self.assertEqual(converted[0], {
-            "id": "Blocker1", "path": None, "line": None, "side": None,
+            **findings[0], "previous_location": ["file.rs", 1],
+            "path": None, "line": None, "side": None,
         })
         self.assertEqual(converted[1], findings[1])
         github = FakeGitHub()
-        record = publish(github, publication_findings([{**finding(), "side": "LEFT"}], "incremental"))
+        record = publish(github, converted[:1])
         self.assertTrue(record["complete"], record["errors"])
         self.assertEqual(record["findings"][0]["placement"], "conversation")
         self.assertIn("A retained claim.", github.issues[1]["body"])
         self.assertEqual(publication_findings(findings, "full"), findings)
+
+    def test_identical_deletions_keep_separate_locations_and_discussions(self):
+        # GIVEN: Both deletions have the same claim and neither can use GitHub's PR base.
+        github = FakeGitHub()
+        entries = publication_findings([
+            dict(finding("Blocker1", line=77), side="LEFT"),
+            dict(finding("Blocker2", line=98), side="LEFT"),
+        ], "incremental")
+
+        # WHEN: Publish the same update twice.
+        first = publish(github, entries)
+        second = publish(github, entries)
+        check = complete_review(report(entries))
+
+        # THEN: Each location has its own discussion, reused on the second run.
+        self.assertEqual(len(first["findings"]), 2)
+        self.assertEqual(len(github.issues), 3)
+        self.assertFalse(github.inline)
+        for i, line in enumerate((77, 98)):
+            location = f"`file.rs:{line}` (previous reviewed head)"
+            self.assertIn(location, check)
+            self.assertIn(location, github.issues[i + 1]["body"])
+            self.assertEqual(second["findings"][i]["delivery"], "reused")
+            self.assertEqual(second["findings"][i]["url"], first["findings"][i]["url"])
+
+        # WHEN: A later review confirms the claim without a location.
+        repeated = publish(github, [finding("Blocker1", line=None)], head_sha=HEAD)
+
+        # THEN: Neither deleted line uniquely identifies the discussion to reuse.
+        self.assertEqual(repeated["findings"][0]["delivery"], "new")
+        self.assertNotIn(repeated["findings"][0]["url"], [f["url"] for f in first["findings"]])
+
+    def test_unanchored_finding_reuses_a_unique_deletion_across_heads(self):
+        # GIVEN: Other deletions share either the claim or its severity.
+        github = FakeGitHub()
+        deleted = publication_findings([
+            dict(finding("ShouldFix1", line=77), side="LEFT"),
+            dict(finding("Nit1", line=98), side="LEFT"),
+            dict(finding("ShouldFix2", "A different claim.", line=99), side="LEFT"),
+        ], "incremental")
+        first = publish(github, deleted)
+
+        # WHEN: A later patch no longer contains the deletion and the attribution changes.
+        claim = finding("ShouldFix1", "A retained claim.\n\nRaised by: docs-reviewer", line=None)
+        second = publish(
+            github, [claim], head_sha=HEAD,
+            run_url="https://github.com/example/project/actions/runs/2",
+        )
+
+        # THEN: The matching severity and canonical claim identify the original discussion.
+        repeated = second["findings"][0]
+        self.assertEqual(repeated["delivery"], "reused")
+        self.assertEqual(repeated["url"], first["findings"][0]["url"])
+        self.assertEqual(repeated["source_head_sha"], first["head_sha"])
+
+    def test_deletion_reuse_requires_a_trusted_marked_discussion(self):
+        # GIVEN: The original discussion loses its trusted author or identifying metadata.
+        for change in ("author", "marker", "fingerprint", "id"):
+            with self.subTest(change=change):
+                github = FakeGitHub()
+                entries = publication_findings([dict(finding(), side="LEFT")], "incremental")
+                publish(github, entries)
+                comment = github.issues[1]
+                if change == "author":
+                    comment["user"]["type"] = "User"
+                elif change == "marker":
+                    comment["body"] = comment["body"].removeprefix(BOT_MARKER)
+                else:
+                    comment["body"] = comment["body"].replace(f'"{change}"', '"unknown"')
+
+                # WHEN: The same claim returns without a location.
+                result = publish(github, [finding(line=None)], head_sha=HEAD)
+
+                # THEN: The earlier comment cannot establish the destination.
+                self.assertEqual(result["findings"][0]["delivery"], "new")
+
+    def test_unanchored_claim_does_not_share_a_current_deletion_discussion(self):
+        # GIVEN: A distinct unanchored claim and a deletion use the same wording.
+        github = FakeGitHub()
+        entries = publication_findings([
+            dict(finding("Nit1", line=77), side="LEFT"), finding("Nit2", line=None),
+        ], "incremental")
+        first = publish(github, entries)
+
+        # WHEN: Only the unanchored claim remains on the next head.
+        second = publish(github, [finding(line=None)], head_sha=HEAD)
+
+        # THEN: The two comments stay distinct and the exact match takes precedence.
+        deleted, unanchored = first["findings"]
+        self.assertNotEqual(deleted["url"], unanchored["url"])
+        self.assertEqual(second["findings"][0]["url"], unanchored["url"])
 
     def test_pr_text_findings_stay_in_conversation_even_on_changed_lines(self):
         # Both placement patches replace file.rs:1, so either side would accept an inline comment.
@@ -246,9 +336,8 @@ class IncrementalReviewTest(unittest.TestCase):
 
     def test_clean_main_comments_advance_baseline_for_each_revision(self):
         github = FakeGitHub()
-        current = "No blocking issues\n" + revision_marker(BASE, HEAD)
         for commit in (OLD, HEAD):
-            record = publish(github, [], review=current.replace(HEAD, commit), head_sha=commit)
+            record = publish(github, [], review_base_sha=BASE, head_sha=commit)
             self.assertTrue(record["complete"], record["errors"])
             self.assertEqual(latest_reviewed_revision(self.published_history(github)), (BASE, commit))
 
@@ -261,37 +350,27 @@ class IncrementalReviewTest(unittest.TestCase):
 
     def test_newer_incomplete_main_comment_blocks_older_baseline(self):
         github = FakeGitHub()
-        publish(github, [], review="Clean\n" + revision_marker(BASE, OLD), head_sha=OLD)
+        publish(github, [], review_base_sha=BASE, head_sha=OLD)
         github.failures["Nit1"] = "ambiguous-missing"
-        record = publish(github, [finding()], review="Clean\n" + revision_marker(BASE, HEAD),
+        record = publish(github, [finding()], review_base_sha=BASE,
                          head_sha=HEAD)
         self.assertFalse(record["complete"])
         self.assertNotIn("ai-review-revision", github.issues[-1]["body"])
         self.assertIsNone(latest_reviewed_revision(self.published_history(github)))
 
     def test_only_complete_matching_publication_can_establish_baseline(self):
-        # GIVEN: publication may fail or carry a stamp for another commit.
-        for failure, marker_head in (
-            (None, HEAD),
-            ("reject", HEAD),
-            ("ambiguous-missing", HEAD),
-            (None, OLD),
-        ):
-            with self.subTest(failure=failure, head=marker_head):
+        for failure in (None, "reject", "ambiguous-missing"):
+            with self.subTest(failure=failure):
                 github = FakeGitHub()
                 if failure:
                     github.failures["Nit1"] = failure
-                review = stamp_complete_review("Clean", BASE, marker_head)
-                # WHEN: the publisher attempts to deliver the validated review's findings.
-                publish(github, [finding()], review=review, head_sha=HEAD)
-                # THEN: only confirmed delivery with a matching stamp establishes a baseline.
-                expected = ((BASE, HEAD) if failure in (None, "reject")
-                            and marker_head == HEAD else None)
+                publish(github, [finding()], review_base_sha=BASE, head_sha=HEAD)
+                expected = (BASE, HEAD) if failure in (None, "reject") else None
                 self.assertEqual(latest_reviewed_revision(self.published_history(github)), expected)
 
     def test_main_comment_requires_trusted_author_and_matching_head_metadata(self):
         github = FakeGitHub()
-        publish(github, [], review="Clean\n" + revision_marker(BASE, HEAD), head_sha=HEAD)
+        publish(github, [], review_base_sha=BASE, head_sha=HEAD)
         for change in ("author", "head", "ambiguous", "malformed"):
             with self.subTest(change=change):
                 document = self.published_history(github)
@@ -388,16 +467,6 @@ class IncrementalReviewTest(unittest.TestCase):
                 self.comparison.update(update)
                 self.assertEqual(self.assertFull().reason, "nonlinear_history")
                 self.comparison = previous
-
-    def test_stamping_replaces_model_supplied_revision(self):
-        # GIVEN: a review may contain revision markers supplied by the model.
-        review = "## Blocking issues\n### Blocker1\nKeep this finding."
-        for supplied in ("", revision_marker(BASE, OLD), revision_marker(BASE, OLD) * 2):
-            with self.subTest(supplied=supplied):
-                # WHEN: validation stamps the review with the actual reviewed revisions.
-                stamped = stamp_complete_review(review + "\n" + supplied, BASE, HEAD)
-                # THEN: the human-readable review and exactly one trusted stamp remain.
-                self.assertEqual(stamped, review + "\n\n" + revision_marker(BASE, HEAD))
 
     def test_invalid_revision_is_rejected(self):
         with self.assertRaises(ValueError):

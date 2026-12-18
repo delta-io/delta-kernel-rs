@@ -1,109 +1,113 @@
-"""Define the finding-output contract and parse review metadata and unified diffs."""
+"""Validate the orchestrator's single report and identify GitHub-reviewable diff positions."""
 
 from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from typing import Any
 
-INLINE_FINDING_FIELDS = ("id", "path", "line", "side", "body")
-INLINE_FINDING_SIDES = ("LEFT", "RIGHT")
+from review_publish import FINDING_SEVERITIES, parse_finding_id
+from reviewer_result import decode_json, validate_coordinates
+
 RULE_CITATION_RE = re.compile(r"Rule: rule_[0-9]{2,}")
-RULE_CITATION_EXAMPLE = "Rule: rule_01"
 _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_FORBIDDEN = re.compile(r"[\x00-\x08\x0b-\x1f\ud800-\udfff]|<!--\s*ai[-_]review[-_]", re.I)
+_MAX_REPORT_CHARS = 60_000
+_MAX_BODY_CHARS = 10_000
 
 
-def extract_inline_findings(
-    review: str, marker: str
-) -> tuple[str, list[dict[str, Any]]]:
-    """Remove and decode the per-run inline-finding block from a review."""
-    start, end = _inline_markers(marker)
-    if review.count(start) != 1 or review.count(end) != 1:
-        raise ValueError("inline review output must contain one location block")
+def validate_report(text: str) -> dict[str, Any]:
+    """Reject the entire extracted response if any record is invalid.
 
-    start_index = review.index(start)
-    payload_start = start_index + len(start)
-    end_index = review.index(end, payload_start)
-    document = json.loads(review[payload_start:end_index].strip())
-    if not isinstance(document, dict) or set(document) != {"findings"}:
-        raise ValueError("inline review document must contain only 'findings'")
-    findings = document["findings"]
-    if not isinstance(findings, list):
-        raise ValueError("inline review findings must be a list")
+    GitHub placement is a separate decision. A well-formed coordinate outside the placement
+    patches still carries useful evidence for a Conversation comment.
+    """
+    _validate_text(text, "report")
+    try:
+        report = decode_json(text)
+    except ValueError:
+        raise ValueError("Expected a single JSON object with unique keys") from None
 
-    clean_review = (review[:start_index] + review[end_index + len(end) :]).strip()
-    if not clean_review:
-        raise ValueError("inline review has no human-readable content")
-    return clean_review, findings
+    if not isinstance(report, dict) or report.keys() != {"assessment", "findings", "out_of_scope"}:
+        raise ValueError("Expected only assessment, findings and out_of_scope")
+    _validate_text(report["assessment"], "assessment")
+    if not isinstance(report["findings"], list) or not isinstance(report["out_of_scope"], list):
+        raise ValueError("Both finding groups must be arrays")
+
+    counts = Counter()
+    for index, finding in enumerate(report["findings"]):
+        if not isinstance(finding, dict) or finding.keys() != {
+            "id", "path", "line", "side", "body"
+        }:
+            raise ValueError("Invalid finding fields")
+        severity, number = parse_finding_id(finding["id"])
+        counts[severity] += 1
+        if number != str(counts[severity]):
+            raise ValueError("Number findings consecutively from 1 per severity")
+        if finding["path"] is not None:
+            _validate_text(finding["path"], f"findings[{index}].path")
+        validate_coordinates(finding)
+        _validate_text(finding["body"], f"findings[{index}].body", limit=_MAX_BODY_CHARS)
+
+    for index, note in enumerate(report["out_of_scope"]):
+        if not isinstance(note, dict) or note.keys() != {"id", "severity", "body"}:
+            raise ValueError("Invalid out-of-scope fields")
+        if (
+            note["id"] != f"OutOfScope{index + 1}"
+            or note["severity"] not in FINDING_SEVERITIES.values()
+        ):
+            raise ValueError("Invalid out-of-scope ID or severity")
+        _validate_text(note["body"], f"out_of_scope[{index}].body", limit=_MAX_BODY_CHARS)
+    return report
 
 
 def inline_prompt_instructions(marker: str) -> str:
-    """Return a complete inline-review output contract using the per-run marker."""
-    start, end = _inline_markers(marker)
-    review_start = f"<!-- AI_REVIEW_START_{marker} -->"
-    review_end = f"<!-- AI_REVIEW_END_{marker} -->"
-    example = json.dumps(
-        {
-            "findings": [
-                dict(
-                    zip(
-                        INLINE_FINDING_FIELDS,
-                        (
-                            "Nit1",
-                            "kernel/src/file.rs",
-                            10,
-                            "RIGHT",
-                            (
-                                "Complete, concise finding with failure mode, "
-                                "reviewer attribution, and suggested fix."
-                            ),
-                        ),
-                        strict=True,
-                    )
-                )
-            ]
-        },
-        separators=(",", ":"),
-    )
+    """Supply the successful response format and its per-run delimiters."""
+    example = {
+        "assessment": "The assertion can miss a regression. The helper issue predates this change.",
+        "findings": [{
+            "id": "ShouldFix1", "path": "kernel/src/example.rs", "line": 81, "side": "RIGHT",
+            "body": (
+                "An unrelated error passes the test.\n\nRaised by: test-coverage-reviewer\n"
+                "Explanation: The assertion accepts any error.\n"
+                "Suggested fix: Check the expected error variant."
+            ),
+        }],
+        "out_of_scope": [{
+            "id": "OutOfScope1", "severity": "Should Fix",
+            "body": (
+                "The helper drops a read error.\n\nRaised by: maintainer-claude-reviewer\n"
+                "Explanation: The failure reproduces on the base in unchanged helper code.\n"
+                "Suggested fix: Propagate the error in a follow-up."
+            ),
+        }],
+    }
     return f"""
+For a completed review, return one JSON object between the exact markers below. Put each
+marker on its own line, first and last in your response. Use exactly the keys shown in this
+example. Do not add a Markdown report, a code fence around the object or a second copy.
 
-Findings can appear inline or in the PR Conversation. For a completed
-review, use this complete response layout, with both the human-readable review
-and the machine-readable block inside the outer review markers:
+<!-- AI_REVIEW_START_{marker} -->
+{json.dumps(example, separators=(",", ":"))}
+<!-- AI_REVIEW_END_{marker} -->
 
-{review_start}
-<human-readable review grouped under the section headings below, with findings and Summary>
-{start}
-{example}
-{end}
-{review_end}
+Write a nonempty assessment of review scope, conclusions and coverage gaps. Keep both arrays,
+using [] for an empty group. Include each retained finding exactly once.
 
-Do not close the outer review before the machine-readable block. For a completed
-review, the outer review end marker must be the final line of your response.
+- findings: encode severity in the ID ({", ".join(prefix + "1" for prefix in FINDING_SEVERITIES)}).
+  Use a repository-relative path without backticks, a positive integer line and RIGHT for added
+  or context lines on the head, LEFT for deleted lines on the old side. Use three nulls for PR
+  text or if no changed-line location fits. Preserve the actual evidence location in the body.
+- out_of_scope: use OutOfScope1, OutOfScope2, etc. Choose the severity from
+  {", ".join(FINDING_SEVERITIES.values())}. Include the location and scope rationale in the body.
 
-Use `## Blocking issues`, `## Non-blocking notes`, and
-`## Out of scope / existing issues` for the nonempty finding groups, followed by `## Summary`.
-Keep out-of-scope findings under their own section with `### OutOfScope 1` headings and separate
-`OutOfScope1` IDs, even when in-scope findings move to individual comments. They must not appear
-in this JSON block or count as required fixes.
-
-Include every final retained Blocker, Should Fix and Nit from the in-scope sections in this block.
-Use null for path, line and side when no usable changed line exists. Include each retained finding
-exactly once in the Markdown report and exactly once in the JSON block. Use Markdown headings
-`### Blocker 1`, `### Should Fix 1` or `### Nit 1`, numbering from 1 within each severity.
-Use compact JSON IDs such as `Blocker1`, `ShouldFix1` or `Nit1`; pair each Markdown finding
-with its JSON entry by severity and number.
-Preserve a reviewer's rule citation, such as `{RULE_CITATION_EXAMPLE}`, in both the Markdown
-finding and JSON body.
-The citation is body text; keep the existing five JSON fields. It does not set severity or replace
-evidence, reviewer attribution, the suggested fix, or required checking.
-Keep the Summary to an overall assessment rather than repeating finding details.
-Do not add an entry for the Summary. Use the repository-relative path with no
-backticks. Use {INLINE_FINDING_SIDES[1]} and the head-file line
-number for additions or context; use {INLINE_FINDING_SIDES[0]} and the base-file
-line number only for deleted lines. Every non-null location must occur in the supplied
-unified diff. Use an empty findings list when there are no findings. Do not wrap
-the JSON in a Markdown code fence.
+Number records consecutively from 1 per ID prefix with no leading zeros. Use Markdown within
+each nonempty body (up to {_MAX_BODY_CHARS} characters). Keep the entire JSON object within
+{_MAX_REPORT_CHARS} characters. Python supplies counts, revision metadata and publication links.
+Omit control characters except newlines and tabs from all fields. Cite reserved review markers
+by name in prose. A literal marker in any field, including a Markdown code example, invalidates
+the entire report.
 """
 
 
@@ -175,6 +179,16 @@ def diff_sections(diff: str) -> dict[str, str]:
     return sections
 
 
+def _validate_text(value: Any, field: str, *, limit: int = _MAX_REPORT_CHARS) -> None:
+    # Check decoded strings too. Escapes can hide controls and runner-owned publication markers.
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be nonempty text")
+    if len(value) > limit:
+        raise ValueError(f"{field} exceeds {limit} characters")
+    if _FORBIDDEN.search(value):
+        raise ValueError(f"{field} contains a control character or reserved review marker")
+
+
 def _diff_path(value: str) -> str | None:
     value = value.split("\t", 1)[0]
     if value == "/dev/null":
@@ -182,10 +196,3 @@ def _diff_path(value: str) -> str | None:
     if value.startswith(("a/", "b/")):
         value = value[2:]
     return value
-
-
-def _inline_markers(marker: str) -> tuple[str, str]:
-    return (
-        f"<!-- AI_REVIEW_INLINE_START_{marker} -->",
-        f"<!-- AI_REVIEW_INLINE_END_{marker} -->",
-    )
