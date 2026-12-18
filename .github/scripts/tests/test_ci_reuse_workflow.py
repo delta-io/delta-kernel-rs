@@ -122,5 +122,21 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn('--ffi-changed "$FFI_CHANGED"', guard['run'])
 
 
+class BenchmarkCommentWorkflowTest(unittest.TestCase):
+    def test_result_and_failure_comments_replace_the_same_benchmark_comment(self):
+        workflow = yaml.safe_load(
+            (Path(__file__).resolve().parents[2] / 'workflows/benchmark-post-comment.yml').read_text()
+        )
+        for job_name in ('post-comment', 'post-failure-comment'):
+            with self.subTest(job=job_name):
+                steps = workflow['jobs'][job_name]['steps']
+                find = next(step for step in steps if 'find-comment@' in step.get('uses', ''))
+                post = next(step for step in steps if 'create-or-update-comment@' in step.get('uses', ''))
+                self.assertEqual(find['with']['body-includes'], '<!-- delta-kernel-bench-comment -->')
+                self.assertEqual(post['with']['comment-id'], '${{ steps.find.outputs.comment-id }}')
+                self.assertEqual(post['with']['edit-mode'], 'replace')
+                self.assertEqual(post['with']['issue-number'], '${{ steps.pr.outputs.number }}')
+
+
 if __name__ == '__main__':
     unittest.main()

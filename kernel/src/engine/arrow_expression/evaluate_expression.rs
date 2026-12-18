@@ -669,7 +669,7 @@ fn evaluate_case_when(
             let array_index = arrays.len();
             let is_scalar = values.len() == 1;
             arrays.push(values);
-            // Scalar results, like literal-only IN, use source row 0 for every output row.
+            // A single-row result is treated as a scalar: every output row reads source row 0.
             for (row, original_row) in output_rows.enumerate() {
                 output_row_sources[original_row] = (array_index, if is_scalar { 0 } else { row });
             }
@@ -685,8 +685,9 @@ fn evaluate_case_when(
         if true_count == 0 {
             continue;
         }
-        // Every remaining row is TRUE, so skip filtering: either a full-length all-TRUE mask or a
-        // scalar TRUE from a literal-only IN predicate (FALSE and NULL scalars were skipped above).
+        // Every remaining row is TRUE, so skip filtering: either a full-length all-TRUE mask or
+        // a single-row condition treated as a scalar TRUE (FALSE and NULL scalars were skipped
+        // above).
         if condition.len() == 1
             || (condition.len() == remaining_rows.len() && true_count == remaining_rows.len())
         {
@@ -1061,7 +1062,7 @@ pub fn evaluate_predicate(
                     // and map elements/needles are unsupported: `logical_eq` returns `false` for
                     // them, so they never match, not even a structurally identical value.
                     let exists = ad.array_elements().iter().any(|e| lit.logical_eq(e));
-                    Ok(BooleanArray::from(vec![exists]))
+                    Ok(BooleanArray::from(vec![exists; batch.num_rows()]))
                 }
                 (l, r) => Err(KernelError::invalid_expression(format!(
                     "Invalid right value for (NOT) IN comparison, left is: {l} right is: {r}"
@@ -1724,12 +1725,7 @@ mod tests {
         .unwrap();
 
         // Extract the original nested struct for comparison
-        let original_nested = nested_batch
-            .column_by_name("nested")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let original_nested = test_utils::get_column!(nested_batch, "nested", StructArray);
         let nested_result = result_nested
             .as_any()
             .downcast_ref::<StructArray>()
@@ -1847,12 +1843,7 @@ mod tests {
 
         // Verify the copy is identical to original nested struct
         let copy_result = result_copy.as_any().downcast_ref::<StructArray>().unwrap();
-        let original_nested = nested_batch
-            .column_by_name("nested")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let original_nested = test_utils::get_column!(nested_batch, "nested", StructArray);
 
         for i in 0..2 {
             assert_eq!(
@@ -1912,12 +1903,7 @@ mod tests {
         let expr = Expr::struct_patch(patch).unwrap();
         let result =
             evaluate_expression(&expr, &batch, Some(&DataType::from(output_schema.clone())));
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("reference invalid input field names")
-        );
+        assert_result_error_with_message(result, "reference invalid input field names");
 
         // Test unused insertion keys
         let insertion_patch =
@@ -1926,13 +1912,7 @@ mod tests {
         let expr2 = Expr::struct_patch(insertion_patch).unwrap();
         let result2 =
             evaluate_expression(&expr2, &batch, Some(&DataType::from(output_schema.clone())));
-        assert!(result2.is_err());
-        assert!(
-            result2
-                .unwrap_err()
-                .to_string()
-                .contains("reference invalid input field names")
-        );
+        assert_result_error_with_message(result2, "reference invalid input field names");
 
         // Test column count mismatch -- too many output schema fields
         let drop_patch = ExpressionStructPatchBuilder::new().drop("a");
@@ -1946,13 +1926,7 @@ mod tests {
         let expr3 = Expr::struct_patch(drop_patch).unwrap();
         let result3 =
             evaluate_expression(&expr3, &batch, Some(&DataType::from(wrong_output_schema)));
-        assert!(result3.is_err());
-        assert!(
-            result3
-                .unwrap_err()
-                .to_string()
-                .contains("Too many fields in output schema")
-        );
+        assert_result_error_with_message(result3, "Too many fields in output schema");
 
         // Test column count mismatch -- too few output schema fields
         let drop_patch = ExpressionStructPatchBuilder::new().drop("a");
@@ -1962,25 +1936,13 @@ mod tests {
         let expr3 = Expr::struct_patch(drop_patch).unwrap();
         let result3 =
             evaluate_expression(&expr3, &batch, Some(&DataType::from(wrong_output_schema)));
-        assert!(result3.is_err());
-        assert!(
-            result3
-                .unwrap_err()
-                .to_string()
-                .contains("Too few fields in output schema")
-        );
+        assert_result_error_with_message(result3, "Too few fields in output schema");
 
         // Test missing output schema
         let patch = ExpressionStructPatchBuilder::new();
         let expr4 = Expr::struct_patch(patch).unwrap();
         let result4 = evaluate_expression(&expr4, &batch, None);
-        assert!(result4.is_err());
-        assert!(
-            result4
-                .unwrap_err()
-                .to_string()
-                .contains("Data type is required")
-        );
+        assert_result_error_with_message(result4, "Data type is required");
     }
 
     #[test]
@@ -2048,12 +2010,7 @@ mod tests {
         };
         let expr = Expr::struct_patch(patch).unwrap();
         let result = evaluate_expression(&expr, &batch, Some(&DataType::from(output_schema)));
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("reference invalid input field names")
-        );
+        assert_result_error_with_message(result, "reference invalid input field names");
     }
 
     #[test]

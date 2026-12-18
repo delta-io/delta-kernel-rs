@@ -4,8 +4,8 @@ use serde::Deserialize;
 use tracing::instrument;
 use unity_catalog_delta_client_api::{
     CatalogConfig, CommitReport, CreateStagingTableRequest, CreateStagingTableResponse,
-    CreateTableRequest, CredentialsResponse, LoadTableResponse, MetricsReport, Operation,
-    ReportMetricsRequest, TableIdentifier, UpdateTableClient, UpdateTableRequest,
+    CreateTableRequest, CredentialsResponse, LoadTableClient, LoadTableResponse, MetricsReport,
+    Operation, ReportMetricsRequest, TableIdentifier, UpdateTableClient, UpdateTableRequest,
 };
 use url::Url;
 
@@ -35,8 +35,12 @@ fn table_path(catalog: &str, schema: &str, table: &str) -> String {
 
 /// Connector-facing HTTP client for the Unity Catalog Delta-Tables API.
 ///
-/// Loads and creates tables, vends storage credentials, and implements [`UpdateTableClient`] for
-/// ratification requests. Clones share the underlying HTTP connection pool.
+/// Loads and creates tables, vends storage credentials, and implements [`LoadTableClient`] and
+/// [`UpdateTableClient`] for table loads and ratification requests. Clones share the underlying
+/// HTTP connection pool.
+///
+/// Import [`LoadTableClient`] and [`UpdateTableClient`] to use their methods. Both return
+/// backend-independent API errors.
 #[derive(Debug, Clone)]
 pub struct UCDeltaTableClient {
     http_client: reqwest::Client,
@@ -60,29 +64,6 @@ impl UCDeltaTableClient {
             base_url: config.workspace_url.clone(),
             http_client,
             config,
-        }
-    }
-
-    /// `GET /delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}`:
-    /// fetch the table's metadata plus inline unpublished commits.
-    #[instrument(skip_all, fields(catalog = catalog.as_ref(), schema = schema.as_ref(), table = table.as_ref()))]
-    pub async fn load_table(
-        &self,
-        catalog: impl AsRef<str>,
-        schema: impl AsRef<str>,
-        table: impl AsRef<str>,
-    ) -> Result<LoadTableResponse> {
-        let (catalog, schema, table) = (catalog.as_ref(), schema.as_ref(), table.as_ref());
-        let url = self.base_url.join(&table_path(catalog, schema, table))?;
-
-        let response =
-            execute_with_retry(&self.config, || self.http_client.get(url.clone()).send()).await?;
-        match response.status() {
-            StatusCode::NOT_FOUND => Err(unity_catalog_delta_client_api::Error::TableNotFound(
-                format!("{catalog}.{schema}.{table}"),
-            )
-            .into()),
-            _ => handle_response(response).await,
         }
     }
 
@@ -203,6 +184,33 @@ impl UCDeltaTableClient {
     }
 }
 
+impl LoadTableClient for UCDeltaTableClient {
+    #[instrument(skip(self))]
+    async fn load_table(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> unity_catalog_delta_client_api::Result<LoadTableResponse> {
+        let result: crate::error::Result<LoadTableResponse> = async {
+            let url = self.base_url.join(&table_path(catalog, schema, table))?;
+
+            let response =
+                execute_with_retry(&self.config, || self.http_client.get(url.clone()).send())
+                    .await?;
+            match response.status() {
+                StatusCode::NOT_FOUND => Err(unity_catalog_delta_client_api::Error::TableNotFound(
+                    format!("{catalog}.{schema}.{table}"),
+                )
+                .into()),
+                _ => handle_response(response).await,
+            }
+        }
+        .await;
+        result.map_err(Into::into)
+    }
+}
+
 impl UpdateTableClient for UCDeltaTableClient {
     #[instrument(skip(self))]
     async fn update_table(
@@ -210,6 +218,9 @@ impl UpdateTableClient for UCDeltaTableClient {
         target: &TableIdentifier,
         request: UpdateTableRequest,
     ) -> unity_catalog_delta_client_api::Result<()> {
+        let submitted_version = request
+            .try_extract_staged_commit()?
+            .map(|commit| commit.version);
         let result: crate::error::Result<()> = async {
             let path = format!(
                 "delta/v1/catalogs/{}/schemas/{}/tables/{}",
@@ -223,11 +234,25 @@ impl UpdateTableClient for UCDeltaTableClient {
             handle_empty_response(response).await
         }
         .await;
-        result.map_err(|error| match &error {
+        result.map_err(|error| match (&error, submitted_version) {
+            // UC defines version conflicts in DeltaErrorType:
+            // https://github.com/unitycatalog/unitycatalog/blob/main/api/delta.yaml
+            // Value enforces an object-shaped error; typed deserialization rejects duplicate keys.
+            (Error::HttpStatusError { status, message }, Some(version))
+                if *status == StatusCode::CONFLICT.as_u16()
+                    && serde_json::from_str::<serde_json::Value>(message).is_ok_and(|body| {
+                        body.get("error").is_some_and(serde_json::Value::is_object)
+                    })
+                    && serde_json::from_str::<DeltaErrorResponse>(message).is_ok_and(|body| {
+                        body.error.error_type == COMMIT_VERSION_CONFLICT_EXCEPTION
+                    }) =>
+            {
+                unity_catalog_delta_client_api::Error::CommitVersionConflict { version }
+            }
             // The update-table API uses HTTP 429 ResourceExhaustedException for a full
             // unpublished-commit queue; ordinary throttling uses TooManyRequestsException.
             // https://github.com/unitycatalog/unitycatalog/blob/main/api/delta.yaml
-            Error::HttpStatusError { status, message }
+            (Error::HttpStatusError { status, message }, _)
                 if *status == StatusCode::TOO_MANY_REQUESTS.as_u16()
                     && serde_json::from_str::<DeltaErrorResponse>(message).is_ok_and(|body| {
                         body.error.error_type == "ResourceExhaustedException"
@@ -239,6 +264,8 @@ impl UpdateTableClient for UCDeltaTableClient {
         })
     }
 }
+
+const COMMIT_VERSION_CONFLICT_EXCEPTION: &str = "CommitVersionConflictException";
 
 #[derive(Deserialize)]
 struct DeltaErrorResponse {

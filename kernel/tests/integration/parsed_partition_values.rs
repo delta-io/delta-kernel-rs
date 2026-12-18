@@ -412,12 +412,9 @@ async fn parsed_partition_values_read_foreign_empty_string(
         let batch = filter_record_batch(&batch, &BooleanArray::from(selection)).unwrap();
         let pv = get_column!(batch, "partitionValues_parsed", StructArray);
 
-        let p_str = pv.column_by_name("p_str").unwrap();
-        let p_str = p_str.as_any().downcast_ref::<StringArray>().unwrap();
-        let p_bin = pv.column_by_name("p_bin").unwrap();
-        let p_bin = p_bin.as_any().downcast_ref::<BinaryArray>().unwrap();
-        let p_int = pv.column_by_name("p_int").unwrap();
-        let p_int = p_int.as_any().downcast_ref::<Int32Array>().unwrap();
+        let p_str = get_column!(pv, "p_str", StringArray);
+        let p_bin = get_column!(pv, "p_bin", BinaryArray);
+        let p_int = get_column!(pv, "p_int", Int32Array);
 
         // Identical whether read from the map (JSON commit) or the checkpoint's native column.
         assert!(!p_str.is_null(0), "string \"\" reconstructs as \"\"");
@@ -1154,9 +1151,9 @@ fn create_timestamp_partition_table_with_parsed_partition(
                 },
             ),
         ])
-        .build(engine, Box::new(FileSystemCommitter::new()))
+        .build(engine)
         .unwrap()
-        .commit(engine)
+        .commit(engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_post_commit_snapshot()
 }

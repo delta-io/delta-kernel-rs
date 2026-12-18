@@ -2,7 +2,7 @@
 
 use super::committed::commit_result_to_committed_handle;
 use super::*;
-use crate::delta_types::FfiColumnNameArray;
+use crate::delta_types::{FfiColumnNameArray, FfiStringArray};
 use crate::panic::catch_panic;
 
 /// A handle for a create-table transaction (`Transaction<CreateTable>`).
@@ -11,7 +11,7 @@ use crate::panic::catch_panic;
 /// creation: adding files, late-bound commit information, domain metadata, and committing.
 /// Operations like
 /// file removal, blind append, and deletion vector updates are not available.
-#[handle_descriptor(target=CreateTableTransaction, mutable=true, sized=true)]
+#[handle_descriptor(target=FfiCreateTableTransaction, mutable=true, sized=true)]
 pub struct ExclusiveCreateTableTransaction;
 
 // ============================================================================
@@ -40,7 +40,8 @@ pub unsafe extern "C" fn create_table_txn_with_transaction_id(
     let result = catch_panic(|| {
         let txn = unsafe { *txn.into_inner() };
         let app_id: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&app_id) };
-        app_id.map(|app_id| Box::new(txn.with_transaction_id(app_id, version)).into())
+        app_id
+            .map(|app_id| Box::new(txn.map(|txn| txn.with_transaction_id(app_id, version))).into())
     });
     unsafe { result.into_extern_result(&engine) }
 }
@@ -61,7 +62,11 @@ pub unsafe extern "C" fn create_table_txn_with_operation_metrics(
     let result = catch_panic(|| {
         let txn = unsafe { *txn.into_inner() };
         unsafe {
-            apply_nullable_string_map(txn, metrics, CreateTableTransaction::with_operation_metrics)
+            apply_nullable_string_map(
+                txn,
+                metrics,
+                FfiCreateTableTransaction::with_operation_metrics,
+            )
         }
         .map(|txn| Box::new(txn).into())
     });
@@ -90,7 +95,7 @@ pub unsafe extern "C" fn create_table_txn_with_commit_info(
                 txn,
                 commit_info,
                 schema,
-                CreateTableTransaction::with_commit_info,
+                FfiCreateTableTransaction::with_commit_info,
             )
         }
         .map(|txn| Box::new(txn).into())
@@ -133,7 +138,7 @@ pub unsafe extern "C" fn create_table_txn_with_domain_metadata(
                 txn,
                 domain,
                 configuration,
-                CreateTableTransaction::with_domain_metadata,
+                FfiCreateTableTransaction::with_domain_metadata,
             )
         }
         .map(|txn| Box::new(txn).into())
@@ -141,9 +146,36 @@ pub unsafe extern "C" fn create_table_txn_with_domain_metadata(
     unsafe { result.into_extern_result(&engine) }
 }
 
-/// Add file metadata to a create-table transaction for files that have been written. The metadata
-/// contains information about files written during the transaction that will be added to the
-/// Delta log during commit.
+/// Returns the expected file-statistics schema, including the requested collation bounds.
+///
+/// An empty identifier list returns the ordinary statistics schema. Identifiers and statistics
+/// columns are validated by [`Transaction::stats_schema_with_collations`]. The returned schema
+/// is independently owned and must be released with [`crate::free_schema`]. The transaction
+/// remains owned by the caller on success and error.
+///
+/// # Safety
+///
+/// `engine` must be a valid borrowed handle. A non-null `txn` must point to a valid create-table
+/// transaction handle, borrowed for this call; null returns an error. `collations` and its string
+/// payloads must remain valid for this call and follow the [`crate::FfiSlice`] contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn create_table_txn_stats_schema_with_collations(
+    txn: *const Handle<ExclusiveCreateTableTransaction>,
+    collations: FfiStringArray,
+    engine: Handle<SharedExternEngine>,
+) -> ExternResult<Handle<crate::SharedSchema>> {
+    let engine = unsafe { engine.as_ref() };
+    let result = catch_panic(|| -> KernelResult<_> {
+        let txn = unsafe { txn.as_ref() }
+            .ok_or_else(|| delta_kernel::KernelError::generic("transaction must not be null"))?;
+        let collations = unsafe { collations.try_to_strings() }?;
+        let schema = unsafe { txn.as_ref() }.stats_schema_with_collations(&collations)?;
+        Ok(schema.into())
+    });
+    unsafe { result.into_extern_result(&engine) }
+}
+
+/// Stages metadata for files already written. A successful commit adds them to the new table.
 ///
 /// # Safety
 ///
@@ -155,7 +187,7 @@ pub unsafe extern "C" fn create_table_txn_add_files(
 ) {
     let txn = unsafe { txn.as_mut() };
     let write_metadata = unsafe { write_metadata.into_inner() };
-    txn.add_files(write_metadata);
+    txn.stage_file_additions(write_metadata);
 }
 
 /// Attempt to commit a create-table transaction. On success, returns a handle to the
@@ -601,8 +633,8 @@ fn create_table_txn_builder_build_impl(
     extern_engine: &dyn ExternEngine,
 ) -> delta_kernel::Result<Handle<ExclusiveCreateTableTransaction>> {
     let engine = extern_engine.engine();
-    let create_txn = builder.build(engine.as_ref(), committer)?;
-    Ok(Box::new(create_txn).into())
+    let create_txn = builder.build(engine.as_ref())?;
+    Ok(Box::new(FfiTransaction::new(create_txn, committer)).into())
 }
 
 /// Free a [`CreateTableTransactionBuilder`] without building.

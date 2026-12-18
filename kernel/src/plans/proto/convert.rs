@@ -24,7 +24,7 @@ use crate::file_namer::FileNamer;
 use crate::plans::ir::nodes::{
     Agg, Aggregate, DynamicScan, FileType, Filter, InnerJoin, JoinKey, JoinKeyField, JoinKeyType,
     Operator, ParquetDataPageFormat, PrefixSum, Project, RelationRef, ScanFile, ScanJson,
-    ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
+    ScanParquet, SemiJoin, StatsAgg, Values, WriteJson, WriteMultiFileParquet, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation};
@@ -192,6 +192,7 @@ impl From<&Operator> for proto_plan::Operator {
             Operator::PrefixSum(n) => Op::PrefixSum(n.into()),
             Operator::WriteJson(n) => Op::WriteJson(n.into()),
             Operator::WriteParquet(n) => Op::WriteParquet(n.into()),
+            Operator::WriteMultiFileParquet(n) => Op::WriteMultiFileParquet(n.into()),
             Operator::SemiJoin(n) => Op::SemiJoin(n.into()),
             Operator::InnerJoin(n) => Op::InnerJoin(n.into()),
             Operator::UnionAll(_) => Op::UnionAll(proto_plan::UnionAllNode {}),
@@ -266,10 +267,12 @@ impl From<&Project> for proto_plan::ProjectNode {
 impl From<&WriteJson> for proto_plan::WriteJsonNode {
     fn from(node: &WriteJson) -> Self {
         Self {
+            output_schema: Some(node.output_schema.as_ref().into()),
             file_path: node.file_path.to_string(),
             overwrite: node.overwrite,
             ordered: node.ordered,
-            schema: Some(node.schema.as_ref().into()),
+            write_schema: Some(node.write_schema.as_ref().into()),
+            stats_agg: node.stats_agg.iter().map(Into::into).collect(),
         }
     }
 }
@@ -288,14 +291,35 @@ impl From<&WriteParquet> for proto_plan::WriteParquetNode {
                 .data_page_format
                 .map(|format| proto_plan::ParquetDataPageFormat::from(format) as i32),
             write_schema: Some(node.write_schema.as_ref().into()),
-            stats_agg: node
-                .stats_agg
-                .iter()
-                .map(|stats| proto_plan::write_parquet_node::StatsAgg {
-                    name: stats.name.clone(),
-                    agg: Some((&stats.agg).into()),
-                })
-                .collect(),
+            stats_agg: node.stats_agg.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<&StatsAgg> for proto_plan::StatsAgg {
+    fn from(stats: &StatsAgg) -> Self {
+        Self {
+            name: stats.name.clone(),
+            agg: Some((&stats.agg).into()),
+        }
+    }
+}
+
+impl From<&WriteMultiFileParquet> for proto_plan::WriteMultiFileParquetNode {
+    fn from(node: &WriteMultiFileParquet) -> Self {
+        Self {
+            write_schema: Some(node.write_schema.as_ref().into()),
+            base_url: node.base_url.to_string(),
+            output_schema: Some(node.output_schema.as_ref().into()),
+            stats_agg: node.stats_agg.iter().map(Into::into).collect(),
+            target_rows_per_file: node.target_rows_per_file.map(|target| target.get()),
+            file_namer: Some((&node.file_namer).into()),
+            compression_codec: node
+                .compression_codec
+                .map(|codec| proto_plan::ParquetCompressionCodec::from(codec) as i32),
+            data_page_format: node
+                .data_page_format
+                .map(|format| proto_plan::ParquetDataPageFormat::from(format) as i32),
         }
     }
 }
@@ -1250,9 +1274,11 @@ impl TryFrom<proto_schema::MetadataValue> for MetadataValue {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZero;
     use std::sync::Arc;
 
     use bytes::Bytes;
+    use prost::Message as _;
     use rstest::rstest;
     use url::Url;
 
@@ -1277,11 +1303,12 @@ mod tests {
         Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, InnerJoin, JoinKey,
         JoinKeyField, JoinKeyType, Operator, ParquetDataPageFormat, PrefixSum, Project,
         RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, UnionAll, Values,
-        WriteJson, WriteParquet,
+        WriteJson, WriteMultiFileParquet, WriteParquet,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::expressions::expression::Kind as ExprKind;
     use crate::plans::proto::expressions::predicate::Kind as PredKind;
+    use crate::plans::proto::plan::operator::Op as PlanOp;
     use crate::plans::proto::{
         expressions as proto_expr, operation as proto_op, plan as proto_plan,
         schema as proto_schema,
@@ -1295,7 +1322,7 @@ mod tests {
     #[cfg(feature = "geo-type-in-dev")]
     use crate::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
     use crate::table_properties::ParquetCompressionCodec;
-    use crate::{FileMeta, FileSlice, KernelResult};
+    use crate::{FileMeta, FileSlice, KernelError, KernelResult};
 
     // === Test helpers ===
 
@@ -1657,13 +1684,17 @@ mod tests {
         "prefix_sum"
     )]
     #[case(Operator::UnionAll(UnionAll), "union_all")]
-    #[case(Operator::WriteJson(WriteJson {
-        file_path: Url::parse("memory:///out.json").unwrap(), overwrite: false,
-        schema: sample_schema(), ordered: true,
-    }), "write_json")]
+    #[case(Operator::WriteJson(
+        WriteJson::new(Url::parse("memory:///out.json").unwrap()).with_ordered(true),
+    ), "write_json")]
     #[case(Operator::WriteParquet(WriteParquet::new(
         sample_schema(), Url::parse("memory:///out.parquet").unwrap(),
     )), "write_parquet")]
+    #[case(Operator::WriteMultiFileParquet(WriteMultiFileParquet::try_new(
+        sample_schema(), Url::parse("memory:///files/").unwrap(),
+        FileNamer::UuidParquet { prefix: None },
+        [],
+    ).unwrap()), "write_multi_file_parquet")]
     fn from_operator(#[case] op: Operator, #[case] expected: &str) {
         use proto_plan::operator::Op;
         let kind = match proto_plan::Operator::from(&op).op.unwrap() {
@@ -1681,12 +1712,71 @@ mod tests {
             Op::UnionAll(_) => "union_all",
             Op::WriteJson(_) => "write_json",
             Op::WriteParquet(_) => "write_parquet",
+            Op::WriteMultiFileParquet(_) => "write_multi_file_parquet",
         };
         assert_eq!(kind, expected);
     }
 
     #[rstest]
+    #[case::engine_policy(None, &[])]
+    #[case::row_target(Some(10), &[0x18, 0x0a])]
+    #[case::largest_target(
+        Some(u64::MAX),
+        &[0x18, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01],
+    )]
+    fn write_multi_file_parquet_wire_preserves_row_target_options(
+        #[case] target_rows: Option<u64>,
+        #[case] target_wire: &[u8],
+    ) -> crate::Result<()> {
+        // GIVEN: a multi-file write with an optional row target.
+        let defaults = WriteMultiFileParquet::try_new(
+            sample_schema(),
+            Url::parse("memory:///files/").map_err(KernelError::from)?,
+            FileNamer::UuidParquet { prefix: None },
+            [],
+        )?;
+        assert_eq!(defaults.target_rows_per_file, None);
+        let mut write = defaults.clone();
+        if let Some(target_rows) = target_rows {
+            write = write.with_target_rows_per_file(NonZero::new(target_rows).unwrap());
+        }
+        let input = PlanBuilder::scan_parquet([sample_file_meta()], &[], sample_schema())?;
+        let plan = PlanBuilder::write_multi_file_parquet([input], write)?.build()?;
+
+        // WHEN: the operation is encoded and decoded through the public wire API.
+        let Some(proto_op::operation::Op::QueryPlan(plan)) = decode(&Operation::QueryPlan(plan)).op
+        else {
+            panic!("expected QueryPlan");
+        };
+        let Some(proto_plan::operator::Op::WriteMultiFileParquet(write)) =
+            &plan.nodes.last().unwrap().op.as_ref().unwrap().op
+        else {
+            panic!("expected WriteMultiFileParquet");
+        };
+
+        // THEN: option presence, field numbers, and the naming strategy survive serialization.
+        assert_eq!(write.target_rows_per_file, target_rows);
+        assert_eq!(
+            FileNamer::try_from(write.file_namer.clone().unwrap())?,
+            defaults.file_namer
+        );
+        let mut expected = b"\x0a\x0e\x0a\x0c\x0a\x02id\x12\x04\x0a\x02\x08\x03\x18\x01\
+            \x12\x10memory:///files/"
+            .to_vec();
+        expected.extend_from_slice(target_wire);
+        expected.extend([0x3a, 0x02, 0x0a, 0x00]);
+        let output_schema: proto_schema::StructType = FILE_META_SCHEMA.as_ref().into();
+        assert_eq!(write.output_schema, Some(output_schema.clone()));
+        let schema_wire = output_schema.encode_to_vec();
+        expected.extend([0x4a, u8::try_from(schema_wire.len()).unwrap()]);
+        expected.extend(schema_wire);
+        assert_eq!(prost::Message::encode_to_vec(write), expected);
+        Ok(())
+    }
+
+    #[rstest]
     #[case::json(FileType::Json, false, None, None)]
+    #[case::json_stats(FileType::Json, true, None, None)]
     #[case::parquet(FileType::Parquet, false, None, None)]
     #[case::parquet_stats(FileType::Parquet, true, None, None)]
     #[case::uncompressed(
@@ -1710,33 +1800,26 @@ mod tests {
         #[case] format: Option<(ParquetDataPageFormat, i32)>,
         #[values(false, true)] overwrite: bool,
         #[values(false, true)] ordered: bool,
-    ) -> KernelResult<()> {
-        // GIVEN: a write with optional statistics and Parquet physical settings.
-        let node = WriteJson {
-            file_path: Url::parse("memory:///output%20file")?,
-            overwrite,
-            ordered,
-            schema: sample_schema(),
+    ) -> crate::Result<()> {
+        // GIVEN: a JSON or Parquet write plan over one scan, with an optional row count statistic
+        // and optional Parquet physical settings
+        let file_path = Url::parse("memory:///output%20file").map_err(KernelError::from)?;
+        let stats_agg = if with_stats {
+            vec![StatsAgg::new("row_count", Agg::CountStar)]
+        } else {
+            vec![]
         };
-        let (path, actual_overwrite, actual_ordered, schema) = match file_type {
-            FileType::Json => {
-                let proto = proto_plan::WriteJsonNode::from(&node);
-                (
-                    proto.file_path,
-                    proto.overwrite,
-                    proto.ordered,
-                    proto.schema,
-                )
-            }
+        let input = PlanBuilder::scan_parquet([sample_file_meta()], &[], sample_schema())?;
+        let plan = match file_type {
+            FileType::Json => PlanBuilder::write_json(
+                [input],
+                WriteJson::new(file_path.clone())
+                    .with_stats_agg(stats_agg)
+                    .with_overwrite(overwrite)
+                    .with_ordered(ordered),
+            ),
             FileType::Parquet => {
-                let stats_agg = if with_stats {
-                    vec![StatsAgg::new("row_count", Agg::CountStar)]
-                } else {
-                    vec![]
-                };
-                let input =
-                    PlanBuilder::scan_parquet([sample_file_meta()], &[], node.schema.clone())?;
-                let mut write = WriteParquet::new(node.schema.clone(), node.file_path.clone())
+                let mut write = WriteParquet::new(sample_schema(), file_path.clone())
                     .with_stats_agg(stats_agg)
                     .with_overwrite(overwrite)
                     .with_ordered(ordered);
@@ -1746,54 +1829,143 @@ mod tests {
                 if let Some((format, _)) = format {
                     write = write.with_data_page_format(format);
                 }
-                let plan = PlanBuilder::write_parquet([input], write)?.build()?;
-                let Operator::WriteParquet(write) = &plan.nodes.last().unwrap().op else {
-                    panic!("expected WriteParquet");
-                };
-                let expected = if with_stats {
-                    FILE_META_SCHEMA.add([StructField::not_null("row_count", DataType::LONG)])?
-                } else {
-                    FILE_META_SCHEMA.as_ref().clone()
-                };
-                assert_eq!(write.output_schema.as_ref(), &expected);
-                assert_eq!(write.output_schema, plan.schema);
-                // WHEN: the public wire API serializes the plan and a consumer decodes it.
-                let Some(proto_op::operation::Op::QueryPlan(mut proto)) =
-                    decode(&Operation::QueryPlan(plan)).op
-                else {
-                    panic!("expected QueryPlan");
-                };
-                let Some(proto_plan::operator::Op::WriteParquet(proto)) =
-                    proto.nodes.pop().unwrap().op.unwrap().op
-                else {
-                    panic!("expected WriteParquet");
-                };
-
-                // THEN: physical settings retain presence alongside schemas, statistics and flags.
-                assert_eq!(proto.compression_codec, codec.map(|(_, value)| value));
-                assert_eq!(proto.data_page_format, format.map(|(_, value)| value));
-                assert_eq!(proto.output_schema, Some((&expected).into()));
-                let expected_stats = if with_stats {
-                    vec![proto_plan::write_parquet_node::StatsAgg {
-                        name: "row_count".into(),
-                        agg: Some((&Agg::CountStar).into()),
-                    }]
-                } else {
-                    vec![]
-                };
-                assert_eq!(proto.stats_agg, expected_stats);
-                (
-                    proto.file_path,
-                    proto.overwrite,
-                    proto.ordered,
-                    proto.write_schema,
-                )
+                PlanBuilder::write_parquet([input], write)
             }
+        }?
+        .build()?;
+        let expected = if with_stats {
+            FILE_META_SCHEMA.add([StructField::not_null("row_count", DataType::LONG)])?
+        } else {
+            FILE_META_SCHEMA.as_ref().clone()
         };
-        assert_eq!(path, node.file_path.as_str());
+        assert_eq!(plan.schema.as_ref(), &expected);
+
+        // WHEN: the public wire API serializes the plan and a consumer decodes it
+        let Some(proto_op::operation::Op::QueryPlan(mut proto)) =
+            decode(&Operation::QueryPlan(plan)).op
+        else {
+            panic!("expected QueryPlan");
+        };
+        let (path, actual_overwrite, actual_ordered, schema, stats, output_schema, physical) =
+            match proto.nodes.pop().unwrap().op.unwrap().op.unwrap() {
+                PlanOp::WriteJson(n) => (
+                    n.file_path,
+                    n.overwrite,
+                    n.ordered,
+                    n.write_schema,
+                    n.stats_agg,
+                    n.output_schema,
+                    (None, None),
+                ),
+                PlanOp::WriteParquet(n) => (
+                    n.file_path,
+                    n.overwrite,
+                    n.ordered,
+                    n.write_schema,
+                    n.stats_agg,
+                    n.output_schema,
+                    (n.compression_codec, n.data_page_format),
+                ),
+                _ => panic!("expected a write"),
+            };
+
+        // THEN: the decoded node keeps the write options, schema, and physical settings, and
+        // carries the statistics and the output schema the builder resolved
+        let expected_stats = if with_stats {
+            vec![proto_plan::StatsAgg {
+                name: "row_count".into(),
+                agg: Some((&Agg::CountStar).into()),
+            }]
+        } else {
+            vec![]
+        };
+        assert_eq!(path, file_path.as_str());
         assert_eq!(actual_overwrite, overwrite);
         assert_eq!(actual_ordered, ordered);
-        assert_eq!(schema, Some(node.schema.as_ref().into()));
+        assert_eq!(schema, Some(sample_schema().as_ref().into()));
+        assert_eq!(stats, expected_stats);
+        assert_eq!(output_schema, Some((&expected).into()));
+        let expected_physical = (
+            codec.map(|(_, value)| value),
+            format.map(|(_, value)| value),
+        );
+        assert_eq!(physical, expected_physical);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::defaults(None, None)]
+    #[case::uncompressed(Some((ParquetCompressionCodec::Uncompressed, 1)), None)]
+    #[case::snappy_v1(
+        Some((ParquetCompressionCodec::Snappy, 2)),
+        Some((ParquetDataPageFormat::DataPageV1, 1))
+    )]
+    #[case::gzip_v2(
+        Some((ParquetCompressionCodec::Gzip, 3)),
+        Some((ParquetDataPageFormat::DataPageV2, 2))
+    )]
+    #[case::lz4(Some((ParquetCompressionCodec::Lz4, 4)), None)]
+    #[case::lz4_raw(Some((ParquetCompressionCodec::Lz4Raw, 5)), None)]
+    #[case::zstd(Some((ParquetCompressionCodec::Zstd, 6)), None)]
+    fn from_write_multi_file_parquet(
+        #[case] codec: Option<(ParquetCompressionCodec, i32)>,
+        #[case] format: Option<(ParquetDataPageFormat, i32)>,
+        #[values(None, Some("00000000000000000007.checkpoint."))] prefix: Option<&str>,
+    ) -> crate::Result<()> {
+        // GIVEN: optional naming and physical settings with per-file statistics.
+        let schema = sample_schema();
+        let base_url = Url::parse("memory:///output%20files/").map_err(KernelError::from)?;
+        let file_namer = FileNamer::UuidParquet {
+            prefix: prefix.map(str::to_owned),
+        };
+        let output_schema =
+            FILE_META_SCHEMA.add([StructField::not_null("count", DataType::LONG)])?;
+        let mut write = WriteMultiFileParquet::try_new(
+            schema.clone(),
+            base_url.clone(),
+            file_namer.clone(),
+            [StatsAgg::new("count", Agg::CountStar)],
+        )?;
+        if let Some((codec, _)) = codec {
+            write = write.with_compression_codec(codec);
+        }
+        if let Some((format, _)) = format {
+            write = write.with_data_page_format(format);
+        }
+        assert_eq!(write.output_schema.as_ref(), &output_schema);
+        let input = PlanBuilder::scan_parquet([sample_file_meta()], &[], schema.clone())?;
+        let plan = PlanBuilder::write_multi_file_parquet([input], write)?.build()?;
+        assert_eq!(plan.schema.as_ref(), &output_schema);
+
+        // WHEN: the public wire API serializes the plan and a consumer decodes it.
+        let Some(proto_op::operation::Op::QueryPlan(mut proto)) =
+            decode(&Operation::QueryPlan(plan)).op
+        else {
+            panic!("expected QueryPlan");
+        };
+        let Some(proto_plan::operator::Op::WriteMultiFileParquet(proto)) =
+            proto.nodes.pop().unwrap().op.unwrap().op
+        else {
+            panic!("expected WriteMultiFileParquet");
+        };
+
+        // THEN: physical settings retain presence alongside the schema, path, naming and
+        // statistics.
+        assert_eq!(proto.compression_codec, codec.map(|(_, value)| value));
+        assert_eq!(proto.data_page_format, format.map(|(_, value)| value));
+        assert_eq!(proto.write_schema, Some(schema.as_ref().into()));
+        assert_eq!(proto.base_url, base_url.as_str());
+        assert_eq!(FileNamer::try_from(proto.file_namer.unwrap())?, file_namer);
+        assert_eq!(proto.output_schema, Some((&output_schema).into()));
+        assert_eq!(proto.stats_agg.len(), 1);
+        assert_eq!(proto.stats_agg[0].name, "count");
+        assert_eq!(proto.stats_agg[0].agg, Some((&Agg::CountStar).into()));
+        let stats_wire = proto_plan::WriteMultiFileParquetNode {
+            stats_agg: proto.stats_agg,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert_eq!(stats_wire[0], 0x42);
         Ok(())
     }
 
@@ -1915,7 +2087,7 @@ mod tests {
         #[case] base_url: Url,
         #[case] expected_base_url: &str,
         #[case] dv_column: Option<ColumnName>,
-    ) -> KernelResult<()> {
+    ) -> crate::Result<()> {
         let expect_dv_column = dv_column.is_some();
         let node = DynamicScan::try_new(
             &sample_dynamic_scan_input_schema(),

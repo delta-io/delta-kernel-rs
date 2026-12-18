@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -14,13 +14,16 @@ use crate::committer::{
     CommitMetadata, CommitProtocolMetadata, CommitResponse, CommitType, Committer,
 };
 use crate::crc::{CrcDelta, FileStatsDelta};
-use crate::error::KernelError;
+use crate::error::{DeltaError, KernelError};
 use crate::expressions::ColumnName;
 use crate::log_segment::LogSegment;
 use crate::metrics::{CommitFailureReason, MetricId};
 use crate::path::{LogRoot, ParsedLogPath};
+#[cfg(feature = "declarative-plans")]
+use crate::scan::log_replay::DELETION_VECTOR_NAME;
 use crate::scan::log_replay::STATS_NAME;
 pub use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, TAGS_NAME};
+use crate::schema::collation_utils::valid_versioned_collation_identifier;
 use crate::schema::void_utils::validate_schema_for_write;
 use crate::schema::{
     ColumnDefault, GeneratedColumn, MapType, SchemaRef, SchemaStructPatchBuilder, StructField,
@@ -160,6 +163,22 @@ static ADD_FILE_TAGS_FIELD: LazyLock<StructField> = LazyLock::new(|| {
 static ADD_FILE_CLUSTERING_PROVIDER_FIELD: LazyLock<StructField> =
     LazyLock::new(|| StructField::nullable(CLUSTERING_PROVIDER_NAME, DataType::STRING));
 
+/// Returns the optional staged add-file column names.
+#[cfg(feature = "declarative-plans")]
+pub(crate) fn optional_add_files_field_names() -> [&'static str; 3] {
+    [
+        ADD_FILE_TAGS_FIELD.name(),
+        ADD_FILE_CLUSTERING_PROVIDER_FIELD.name(),
+        DELETION_VECTOR_NAME,
+    ]
+}
+
+/// Returns the optional staged remove-file column names.
+#[cfg(feature = "declarative-plans")]
+pub(crate) fn optional_remove_files_field_names() -> [&'static str; 1] {
+    [DELETION_VECTOR_NAME]
+}
+
 static TAGS_ADD_FILES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     ..(BASE_ADD_FILES_SCHEMA.fields().cloned()),
     (&ADD_FILE_TAGS_FIELD),
@@ -218,9 +237,10 @@ pub struct UpdateTable;
 #[derive(Debug)]
 pub struct CreateTable;
 
-/// A transaction represents an in-progress write to a table. After creating a transaction, changes
-/// to the table may be staged via the transaction methods before calling `commit` to commit the
-/// changes to the table.
+/// A transaction collects pending changes to a table.
+///
+/// Staging leaves the current table version unchanged. Only a
+/// [`CommitResult::Committed`] outcome confirms that the changes became a new table version.
 ///
 /// The type parameter `STATE` controls which table operations are available:
 /// - [`UpdateTable`] (default): Full API for modifying existing tables.
@@ -245,8 +265,8 @@ pub struct CreateTable;
 /// ```rust,ignore
 /// let txn = snapshot
 ///     .update_table(UpdateTableOperation::Write, "my-app/1.0", /* data_change */ true)
-///     .build(&engine, Box::new(FileSystemCommitter::new()))?;
-/// txn.commit(&engine)?;
+///     .build(&engine)?;
+/// txn.commit(&engine, &FileSystemCommitter)?;
 /// ```
 ///
 /// Schema changes cannot be added to a built transaction:
@@ -303,7 +323,6 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // Whether to emit a Metadata action. True for CREATE TABLE and transactions with staged
     // schema or property changes, false otherwise.
     should_emit_metadata: bool,
-    committer: Box<dyn Committer>,
     operation: CommitOperation,
     operation_parameters: Option<HashMap<String, Option<String>>>,
     operation_metrics: Option<HashMap<String, Option<String>>>,
@@ -369,7 +388,7 @@ enum ManifestWrite {
     /// [`with_root_manifest_file`](Transaction::with_root_manifest_file).
     RootFile(RootManifestFile),
     /// In-progress manifest (content-tree) commit, staged via
-    /// [`with_manifest_commit`](Transaction::with_manifest_commit).
+    /// [`stage_manifest_commit`](Transaction::stage_manifest_commit).
     Commit(ManifestCommitState),
 }
 
@@ -501,10 +520,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// The base schema that the [`Engine`]'s [`ParquetHandler`] is expected to use when reporting
     /// information about a Parquet write operation back to Kernel.
     ///
-    /// Concretely, it is the expected schema for [`EngineData`] passed to [`add_files`], as it is
-    /// the base for constructing an add_file. Each row represents metadata about a
-    /// file to be added to the table. Kernel takes this information and extends it to the full
-    /// add_file action schema, adding internal fields (e.g., baseRowID) as necessary.
+    /// Each row of the [`EngineData`] passed to [`stage_file_additions`] describes one data file.
+    /// Kernel extends that metadata with any internal fields needed for the full add action.
     ///
     /// The `stats` field contains file-level statistics. The schema returned here shows the base
     /// structure; the actual stats written by `DefaultEngine::write_parquet` include dynamically
@@ -512,15 +529,19 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// data schema and table configuration. See [`stats_schema`] for the table-specific expected
     /// stats schema.
     ///
-    /// The returned schema contains the required metadata columns. Batches passed to [`add_files`]
-    /// may append nullable [`tags`](TAGS_NAME) (`map<string, string>`, with nullable values) and/or
+    /// The returned schema contains the required metadata columns. Staged batches may append
+    /// nullable [`tags`](TAGS_NAME) (`map<string, string>`, with nullable values) and/or
     /// [`clusteringProvider`](CLUSTERING_PROVIDER_NAME) (`string`) columns, in that order.
     /// Each value is copied into the file's Add action. An absent column or null value leaves
     /// the field unset; batches may differ in which optional columns they include.
-    /// A non-null `clusteringProvider` requires the `clustering` writer feature and must name the
-    /// implementation that clustered the file.
     ///
-    /// [`add_files`]: crate::transaction::Transaction::add_files
+    /// `clusteringProvider` names the clustering implementation that clustered the file. Only an
+    /// operation that clusters files, such as an OPTIMIZE that reclusters the table, should set
+    /// it. Regular writes such as appends and inserts should leave it unset. An unset value marks
+    /// the file as unclustered, so a later clustering run may pick it up. A non-null value
+    /// requires the `clustering` writer feature, and the commit fails without it.
+    ///
+    /// [`stage_file_additions`]: crate::transaction::Transaction::stage_file_additions
     /// [`ParquetHandler`]: crate::ParquetHandler
     /// [`stats_schema`]: Transaction::stats_schema
     pub fn add_files_schema(&self) -> &'static SchemaRef {
@@ -572,6 +593,58 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         self.effective_table_config
             .stats_schema_builder()
             .with_required_physical_columns(self.physical_clustering_columns.as_deref())
+            .build()
+    }
+
+    /// Returns the file statistics schema with bounds for the requested collation versions.
+    ///
+    /// Each identifier must have the form `Provider.Name.Version`, with nonempty parts, and be
+    /// unique ignoring ASCII case. The version may contain dots. Binary collation uses the ordinary
+    /// bounds and must not be requested here. Collation bounds contain only indexed physical
+    /// STRING columns, including nested struct fields; arrays, maps, and file columns are excluded.
+    /// Every indexed STRING column is eligible, regardless of its collation annotation. The
+    /// connector supplies the bounds it computes using the named collation; this schema describes
+    /// where those values can appear. Kernel transports and serializes the values.
+    ///
+    /// This accessor only constructs a schema. When writing collation statistics, the connector
+    /// must satisfy the RFC's `collations` writer-feature requirements and should update the
+    /// `collations` domain metadata's `writeVersions` when introducing a new collation version.
+    /// This method does not enable features, update domain metadata, or change column annotations.
+    ///
+    /// An empty identifier list, or no indexed STRING columns, returns [`Self::stats_schema`]. See
+    /// the [collated-string RFC](https://github.com/delta-io/delta/blob/master/protocol_rfcs/collated-string-type.md).
+    pub fn stats_schema_with_collations(
+        &self,
+        collation_identifiers: &[String],
+    ) -> KernelResult<SchemaRef> {
+        let mut seen = HashSet::new();
+        for identifier in collation_identifiers {
+            require!(
+                valid_versioned_collation_identifier(identifier),
+                KernelError::stats_validation(format!(
+                    "Invalid statistics collation '{identifier}': \
+                     expected non-binary Provider.Name.Version"
+                ))
+            );
+            require!(
+                seen.insert(identifier.to_ascii_lowercase()),
+                KernelError::stats_validation(format!(
+                    "Duplicate statistics collation '{identifier}'"
+                ))
+            );
+        }
+        if collation_identifiers.is_empty() {
+            return self.stats_schema();
+        }
+        let columns = self.stats_columns();
+        let collations: BTreeMap<_, _> = collation_identifiers
+            .iter()
+            .map(|identifier| (identifier.clone(), columns.clone()))
+            .collect();
+        self.effective_table_config
+            .stats_schema_builder()
+            .with_required_physical_columns(self.physical_clustering_columns.as_deref())
+            .with_collation_stats(Some(&collations))
             .build()
     }
 
@@ -646,8 +719,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// produce valid files.
     ///
     /// We perform this same check during [`commit`](Transaction::commit) as defense-in-depth, for
-    /// callers that directly use [`add_files`](Transaction::add_files) without going through
-    /// [`write_state`](Self::write_state)
+    /// callers that use [`Transaction::stage_file_additions`] without calling
+    /// [`write_state`](Self::write_state).
     fn validate_for_data_write(&self) -> KernelResult<()> {
         validate_schema_for_write(&self.effective_table_config.logical_schema())
     }
@@ -668,7 +741,10 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// Returns an error if the table has an empty or unsupported schema, or if the table declares
     /// column defaults, CHECK constraints, or generated columns that the connector has not
     /// acknowledged.
-    pub fn write_state(&self) -> KernelResult<Arc<WriteState>> {
+    ///
+    /// For an existing table with no columns, this returns
+    /// `DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_NO_COLUMNS`.
+    pub fn write_state(&self) -> Result<Arc<WriteState>> {
         self.ensure_schema_non_empty_for_write_state()?;
         self.ensure_column_defaults_acknowledged()?;
         #[cfg(feature = "check-constraints-in-dev")]
@@ -708,12 +784,11 @@ struct PostCommitInputs {
 
 impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// Initializes shared transaction fields from builder intent and the supplied table
-    /// configuration, committer, operation, span, and timestamp. Builders fill table-specific
+    /// configuration, operation, span, and timestamp. Builders fill table-specific
     /// fields via struct update before returning the transaction.
     fn new(
         common_state: TransactionBuilderState,
         effective_table_config: TableConfiguration,
-        committer: Box<dyn Committer>,
         operation: CommitOperation,
         span: tracing::Span,
         commit_timestamp: i64,
@@ -732,7 +807,6 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             effective_table_config,
             should_emit_protocol: false,
             should_emit_metadata: false,
-            committer,
             operation,
             operation_parameters: common_state.operation_parameters,
             operation_metrics: common_state.operation_metrics,
@@ -791,8 +865,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         ) {
             (true, true) | (false, false) => Ok(()),
             (false, true) => Err(KernelError::generic(
-                "This table is catalog-managed and requires a catalog committer. \
-                 Please provide a catalog committer via UpdateTableTransactionBuilder::build().",
+                "This table is catalog-managed and requires a catalog committer.",
             )),
             (true, false) => Err(KernelError::generic(
                 "This table is path-based and cannot be committed to with a catalog committer.",
@@ -804,6 +877,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// validates the committer, and assembles the protocol/metadata state.
     fn create_commit_metadata(
         &self,
+        committer: &dyn Committer,
         commit_version: Version,
         in_commit_timestamp: Option<i64>,
         new_protocol: Option<Protocol>,
@@ -813,7 +887,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         let log_root = LogRoot::new(self.effective_table_config.table_root().clone())?;
         let is_create = self.is_create_table();
         let commit_type = Self::determine_commit_type(is_create, &self.effective_table_config);
-        Self::validate_commit_type(self.committer.is_catalog_committer(), &commit_type)?;
+        Self::validate_commit_type(committer.is_catalog_committer(), &commit_type)?;
         // For create-table: previous P&M is None (no prior table), new P&M is set.
         // For existing table with metadata change: previous P&M is from snapshot, new P&M
         // is from effective config.
@@ -993,7 +1067,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     /// Reject data file writes (add/remove/DV) against an empty-schema table.
     /// CREATE TABLE and metadata-only commits are exempt.
-    fn ensure_schema_non_empty_for_data_writes(&self) -> KernelResult<()> {
+    fn ensure_schema_non_empty_for_data_writes(&self) -> Result<()> {
         if self.is_create_table() {
             return Ok(());
         }
@@ -1005,16 +1079,20 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     /// Reject write-state creation on empty-schema tables, so engines fail before staging any
     /// parquet. CREATE TABLE is exempt.
-    fn ensure_schema_non_empty_for_write_state(&self) -> KernelResult<()> {
+    fn ensure_schema_non_empty_for_write_state(&self) -> Result<()> {
         if self.is_create_table() {
             return Ok(());
         }
         if self.effective_table_config.logical_schema().num_fields() == 0 {
-            return Err(KernelError::generic(
+            // TODO(#3421): Remove the generic error following the migration.
+            let source = KernelError::generic(
                 "Cannot write data files to a Delta table with empty schema; \
                  use `snapshot.update_table(UpdateTableOperation::AlterTable, engine_info, false)` and \
                  `add_column(...)` to add at least one column before writing data",
-            ));
+            );
+            return Err(
+                DeltaError::cannot_write_table_without_columns(Some(Box::new(source))).into(),
+            );
         }
         Ok(())
     }
@@ -1196,7 +1274,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// Performs all pre-commit validations based on configured transaction settings.
     /// This method does not introspect into staged file-actions (see validate_file_actions
     /// instead).
-    fn validate_commit(&self) -> KernelResult<()> {
+    fn validate_commit(&self) -> Result<()> {
         // Kernel cannot distinguish Remove actions and DV updates that only delete rows from those
         // that accompany copied or updated rows, so both require the preservation acknowledgment.
         if self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates() {
@@ -1220,7 +1298,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             return Err(KernelError::generic(format!(
                 "app_id {} already exists in transaction",
                 dup.app_id
-            )));
+            ))
+            .into());
         }
 
         self.validate_blind_append_semantics()?;
@@ -1254,7 +1333,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                     "Cannot add and remove data in the same transaction when Change Data Feed is enabled (delta.enableChangeDataFeed = true). \
                      This would require writing CDC files for DML operations, which is not yet supported. \
                      Consider using separate transactions: one to add files, another to remove files or update deletion vectors."
-                )
+                ).into()
             );
         }
 
@@ -1676,8 +1755,8 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::actions::CommitInfo;
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
+    use crate::actions::{COLLATION_STATS, CommitInfo};
     use crate::arrow::array::{
         ArrayRef, Float64Array, Int32Array, Int64Array, NullArray, StringArray,
     };
@@ -1741,7 +1820,6 @@ mod tests {
                 ..Default::default()
             },
             snapshot.table_configuration().clone(),
-            Box::new(FileSystemCommitter::new()),
             UpdateTableOperation::Write.into(),
             expected_span.clone(),
             expected_commit_timestamp,
@@ -1754,7 +1832,6 @@ mod tests {
             effective_table_config,
             should_emit_protocol,
             should_emit_metadata,
-            committer,
             operation,
             operation_parameters,
             operation_metrics,
@@ -1794,7 +1871,6 @@ mod tests {
         assert_eq!(&effective_table_config, snapshot.table_configuration());
         assert!(!should_emit_protocol);
         assert!(!should_emit_metadata);
-        assert!(!committer.is_catalog_committer());
         assert_eq!(operation, UpdateTableOperation::Write.into());
         assert!(operation_parameters.is_none());
         assert!(operation_metrics.is_none());
@@ -1830,7 +1906,6 @@ mod tests {
         let first = Transaction::<UpdateTable>::new(
             TransactionBuilderState::default(),
             snapshot.table_configuration().clone(),
-            Box::new(FileSystemCommitter::new()),
             UpdateTableOperation::Write.into(),
             tracing::Span::none(),
             1234,
@@ -1838,7 +1913,6 @@ mod tests {
         let second = Transaction::<UpdateTable>::new(
             TransactionBuilderState::default(),
             snapshot.table_configuration().clone(),
-            Box::new(FileSystemCommitter::new()),
             UpdateTableOperation::Write.into(),
             tracing::Span::none(),
             1234,
@@ -1873,7 +1947,6 @@ mod tests {
                 skip_dedup_validation: true,
             },
             snapshot.table_configuration().clone(),
-            Box::new(MockCatalogCommitter),
             CommitOperation::CreateTable,
             tracing::Span::none(),
             expected_commit_timestamp,
@@ -1888,7 +1961,6 @@ mod tests {
         assert_eq!(transaction.operation_parameters, Some(expected_parameters));
         assert_eq!(transaction.operation_metrics, Some(expected_metrics));
         assert_eq!(transaction.user_domain_metadata_additions, expected_domains);
-        assert!(transaction.committer.is_catalog_committer());
         assert_eq!(transaction.commit_timestamp, expected_commit_timestamp);
         assert_eq!(
             transaction.set_transactions,
@@ -2008,7 +2080,7 @@ mod tests {
     fn create_dv_transaction(snapshot: Arc<Snapshot>, engine: &dyn Engine) -> Result<Transaction> {
         snapshot
             .update_table(UpdateTableOperation::Delete, "test_engine", true)
-            .build(engine, Box::new(FileSystemCommitter::new()))
+            .build(engine)
     }
 
     // TODO: create a finer-grained unit tests for transactions (issue#1091)
@@ -2024,7 +2096,7 @@ mod tests {
             true,
         )
         .with_data_layout(layout)
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        .build(&engine)?;
 
         let expected = schema! {
             not_null "path": STRING,
@@ -2044,6 +2116,245 @@ mod tests {
     }
 
     #[test]
+    fn test_stats_schema_with_collations_preserves_nested_physical_strings() -> Result<()> {
+        // GIVEN: indexed nested strings alongside scalar and container columns.
+        let engine = SyncEngine::in_memory();
+        let txn = create_table(
+            "memory:///t",
+            schema_ref! {
+                nullable "id": LONG,
+                nullable "physical.with.dot": {
+                    nullable "name": STRING,
+                    nullable "age": INTEGER,
+                },
+                nullable "items": [nullable STRING],
+            },
+            "test",
+            true,
+        )
+        .build(&engine)?;
+
+        // WHEN: an engine requests bounds for two versions of the same collation.
+        let schema =
+            txn.stats_schema_with_collations(&["ICU.en_US.72".into(), "ICU.en_US.73.1".into()])?;
+
+        // THEN: each version retains its own nullable string bounds with exact field names.
+        let bounds = schema! {
+            nullable MIN_VALUES: { nullable "physical.with.dot": { nullable "name": STRING } },
+            nullable MAX_VALUES: { nullable "physical.with.dot": { nullable "name": STRING } },
+        };
+        let expected = schema! {
+            nullable "ICU.en_US.72": (bounds.clone()),
+            nullable "ICU.en_US.73.1": (bounds),
+        };
+        assert_eq!(
+            schema.field("statsWithCollation").unwrap().data_type(),
+            &DataType::from(expected)
+        );
+        assert_eq!(txn.stats_schema_with_collations(&[])?, txn.stats_schema()?);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::empty(&[""], "Invalid statistics collation")]
+    #[case::unversioned(&["ICU.en_US"], "Invalid statistics collation")]
+    #[case::empty_provider(&[".en_US.72"], "Invalid statistics collation")]
+    #[case::empty_name(&["ICU..72"], "Invalid statistics collation")]
+    #[case::empty_version(&["ICU.en_US."], "Invalid statistics collation")]
+    #[case::binary(&["SPARK.UTF8_BINARY.1"], "Invalid statistics collation")]
+    #[case::duplicate(&["ICU.en_US.72", "ICU.en_US.72"], "Duplicate statistics collation")]
+    #[case::case_insensitive_duplicate(&["ICU.en_US.72", "icu.EN_us.72"], "Duplicate statistics collation")]
+    fn invalid_collations_are_rejected_independently_of_indexed_columns(
+        #[case] identifiers: &[&str],
+        #[case] message: &str,
+        #[values(DataType::STRING, DataType::LONG)] data_type: DataType,
+        #[values(0, 1)] indexed_columns: i32,
+    ) -> Result<()> {
+        let engine = SyncEngine::in_memory();
+        let limit = indexed_columns.to_string();
+        let txn = create_table(
+            "memory:///t",
+            schema_ref! { nullable "name": (data_type) },
+            "test",
+            true,
+        )
+        .with_table_properties([("delta.dataSkippingNumIndexedCols", limit.as_str())])
+        .build(&engine)?;
+        let identifiers: Vec<_> = identifiers.iter().map(|id| (*id).to_owned()).collect();
+        assert_result_error_with_message(txn.stats_schema_with_collations(&identifiers), message);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::clustered(DataLayout::clustered(["name"]), true)]
+    #[case::unclustered(DataLayout::None, false)]
+    fn collation_stats_include_required_clustering_columns(
+        #[case] layout: DataLayout,
+        #[case] clustered: bool,
+    ) -> Result<()> {
+        // GIVEN: only the first column is indexed, while clustering can require the string.
+        let engine = SyncEngine::in_memory();
+        let txn = create_table(
+            "memory:///t",
+            schema_ref! { nullable "id": LONG, nullable "name": STRING },
+            "test",
+            true,
+        )
+        .with_data_layout(layout)
+        .with_table_properties([("delta.dataSkippingNumIndexedCols", "1")])
+        .build(&engine)?;
+        let identifiers = ["ICU.en_US.72".to_owned()];
+
+        // WHEN: the public accessor applies the required clustering columns.
+        let actual = txn.stats_schema_with_collations(&identifiers)?;
+
+        // THEN: the string has both collation bounds only when clustering requires it.
+        let strings = schema! { nullable "name": STRING };
+        let expected = schema! { nullable "ICU.en_US.72": {
+            nullable MIN_VALUES: (strings.clone()),
+            nullable MAX_VALUES: (strings),
+        } };
+        if clustered {
+            assert_eq!(
+                actual.field(COLLATION_STATS).unwrap().data_type(),
+                &expected.into()
+            );
+        } else {
+            assert!(actual.field(COLLATION_STATS).is_none());
+        }
+
+        Ok(())
+    }
+
+    #[rstest]
+    fn collation_stats_respect_explicit_columns_and_partition_layout(
+        #[values(false, true)] partitioned: bool,
+    ) -> Result<()> {
+        // GIVEN: an explicit column list that includes an unannotated string partition column.
+        let engine = SyncEngine::in_memory();
+        let layout = if partitioned {
+            DataLayout::partitioned(["partition"])
+        } else {
+            DataLayout::None
+        };
+        let txn = create_table(
+            "memory:///t",
+            schema_ref! {
+                nullable "partition": STRING,
+                nullable "unselected": STRING,
+                nullable "nested": { nullable "name": STRING, nullable "id": LONG },
+            },
+            "test",
+            true,
+        )
+        .with_data_layout(layout)
+        .with_table_properties([
+            ("delta.dataSkippingNumIndexedCols", "0"),
+            ("delta.dataSkippingStatsColumns", "partition,nested.name"),
+        ])
+        .build(&engine)?;
+
+        // WHEN: requesting bounds for a collation without filtering by column annotations.
+        let actual = txn.stats_schema_with_collations(&["ICU.en_US.72".into()])?;
+
+        // THEN: explicit selection overrides the count limit, and partition columns stay excluded.
+        let strings = if partitioned {
+            schema! { nullable "nested": { nullable "name": STRING } }
+        } else {
+            schema! {
+                nullable "partition": STRING,
+                nullable "nested": { nullable "name": STRING },
+            }
+        };
+        let expected = schema! { nullable "ICU.en_US.72": {
+            nullable MIN_VALUES: (strings.clone()),
+            nullable MAX_VALUES: (strings),
+        } };
+        assert_eq!(
+            actual.field(COLLATION_STATS).unwrap().data_type(),
+            &DataType::from(expected)
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::no_string_columns(schema_ref! { nullable "id": LONG }, "-1")]
+    #[case::string_outside_limit(schema_ref! { nullable "id": LONG, nullable "name": STRING }, "1")]
+    #[case::no_indexed_columns(schema_ref! { nullable "name": STRING }, "0")]
+    fn collation_stats_omit_unindexed_strings(
+        #[case] data_schema: SchemaRef,
+        #[case] indexed_columns: &str,
+    ) -> Result<()> {
+        let engine = SyncEngine::in_memory();
+        let txn = create_table("memory:///t", data_schema, "test", true)
+            .with_table_properties([("delta.dataSkippingNumIndexedCols", indexed_columns)])
+            .build(&engine)?;
+        assert_eq!(
+            txn.stats_schema_with_collations(&["ICU.en_US.72".into()])?,
+            txn.stats_schema()?
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    fn collation_stats_exclude_file_fields_before_applying_the_indexed_projection(
+        #[values(6, 7, 8)] indexed_columns: i32,
+        #[values(false, true)] nested_file: bool,
+        #[values(false, true)] use_shared_builder: bool,
+    ) -> Result<()> {
+        // GIVEN: a file's six subfields followed by ordinary strings with the same names.
+        let engine = SyncEngine::in_memory();
+        let limit = indexed_columns.to_string();
+        let file_type = if nested_file {
+            DataType::from(schema! { nullable "file": (DataType::file_type()) })
+        } else {
+            DataType::file_type()
+        };
+        let txn = create_table(
+            "memory:///t",
+            schema_ref! {
+                nullable "asset": (file_type),
+                nullable "ordinary": { nullable "uri": STRING, nullable "content_type": STRING },
+            },
+            "test",
+            true,
+        )
+        .with_table_properties([("delta.dataSkippingNumIndexedCols", limit.as_str())])
+        .build(&engine)?;
+
+        // WHEN: either entry point builds collation bounds at each indexed-column boundary.
+        let actual = if use_shared_builder {
+            let collations = BTreeMap::from([("ICU.en_US.72".to_owned(), txn.stats_columns())]);
+            txn.effective_table_config
+                .stats_schema_builder()
+                .with_collation_stats(Some(&collations))
+                .build()?
+        } else {
+            txn.stats_schema_with_collations(&["ICU.en_US.72".into()])?
+        };
+
+        // THEN: file fields consume their slots but never become collation bounds.
+        if indexed_columns == 6 {
+            assert_eq!(actual, txn.stats_schema()?);
+        } else {
+            let strings = if indexed_columns == 7 {
+                schema! { nullable "ordinary": { nullable "uri": STRING } }
+            } else {
+                schema! { nullable "ordinary": { nullable "uri": STRING, nullable "content_type": STRING } }
+            };
+            let expected = schema! { nullable "ICU.en_US.72": {
+                nullable MIN_VALUES: (strings.clone()),
+                nullable MAX_VALUES: (strings),
+            } };
+            assert_eq!(
+                actual.field(COLLATION_STATS).unwrap().data_type(),
+                &DataType::from(expected)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_new_deletion_vector_path() -> Result<()> {
         let engine = SyncEngine::new();
         let path =
@@ -2055,7 +2366,7 @@ mod tests {
             .unwrap();
         let txn = snapshot
             .update_table(UpdateTableOperation::Write, "default engine", true)
-            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+            .build(&engine)?;
         let write_state = txn.write_state().unwrap();
         let write_context = write_state.write_context_builder().build().unwrap();
 
@@ -2085,7 +2396,7 @@ mod tests {
         let txn = snapshot
             .clone()
             .update_table(UpdateTableOperation::Write, "default engine", true)
-            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+            .build(&engine)?;
 
         // Independently built transactions must retain their own write schemas.
         let initial_write_state = txn.write_state()?;
@@ -2099,7 +2410,7 @@ mod tests {
         let txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .add_column(StructField::nullable("fresh_column", DataType::INTEGER))
-            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+            .build(&engine)?;
 
         let updated_write_state = txn.write_state()?;
         let updated_write_context = updated_write_state.write_context_builder().build()?;
@@ -2134,7 +2445,8 @@ mod tests {
             })?;
 
         // WHEN: Each schema change commits and its table version is reloaded.
-        let snapshot = helper.commit_and_reload(txn, engine.as_ref(), &state)?;
+        let snapshot =
+            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
         assert!(snapshot.schema().contains("first_column"));
 
         let txn = helper.build_txn(
@@ -2142,9 +2454,9 @@ mod tests {
                 .update_table(UpdateTableOperation::Write, "test-engine", true)
                 .add_column(StructField::nullable("second_column", DataType::STRING)),
             engine.as_ref(),
-            Box::new(FileSystemCommitter::new()),
         )?;
-        let snapshot = helper.commit_and_reload(txn, engine.as_ref(), &state)?;
+        let snapshot =
+            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
         // THEN: Both added columns persist in the order they were introduced.
         let schema = snapshot.schema();
@@ -2176,19 +2488,19 @@ mod tests {
         let txn = helper.build_txn(
             create_table("memory:///set_nullable", schema, "test", true),
             engine.as_ref(),
-            Box::new(FileSystemCommitter::new()),
         )?;
         // WHEN: The table is created and the ID is changed to nullable.
-        let snapshot = helper.commit_and_reload(txn, engine.as_ref(), &state)?;
+        let snapshot =
+            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
         let txn = helper.build_txn(
             snapshot
                 .update_table(UpdateTableOperation::Write, "test-engine", true)
                 .set_nullable(column_name!("id")),
             engine.as_ref(),
-            Box::new(FileSystemCommitter::new()),
         )?;
-        let snapshot = helper.commit_and_reload(txn, engine.as_ref(), &state)?;
+        let snapshot =
+            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
         // THEN: Both columns are nullable in the committed table state.
         assert!(snapshot.schema().field("id").unwrap().is_nullable());
@@ -2215,7 +2527,8 @@ mod tests {
                     )
             })?;
         // WHEN: The schema changes commit and the new table version is reloaded.
-        let snapshot = helper.commit_and_reload(txn, engine.as_ref(), &state)?;
+        let snapshot =
+            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
         // THEN: The nested field retains its type and nullability.
         let schema = snapshot.schema();
@@ -2244,7 +2557,8 @@ mod tests {
         stage_dummy_file(&helper, &mut txn, &state)?;
 
         // WHEN: The schema and staged file commit together.
-        let snapshot = helper.commit_and_reload(txn, engine.as_ref(), &state)?;
+        let snapshot =
+            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
         // THEN: The committed schema contains the added field.
         assert!(snapshot.schema().contains("fresh_column"));
@@ -2288,7 +2602,7 @@ mod tests {
             let (engine, snapshot) = setup_non_dv_table();
             let mut txn = snapshot
                 .update_table(UpdateTableOperation::Write, "test-engine", true)
-                .build(&engine, Box::new(FileSystemCommitter::new()))
+                .build(&engine)
                 .unwrap();
             let table_config = try_table_config(&txn, schema, writer_features).unwrap();
             txn.replace_effective_table_config(table_config);
@@ -2327,7 +2641,7 @@ mod tests {
             let (engine, snapshot) = setup_non_dv_table();
             snapshot
                 .update_table(UpdateTableOperation::Write, "test-engine", true)
-                .build(&engine, Box::new(FileSystemCommitter::new()))
+                .build(&engine)
                 .unwrap()
         }
 
@@ -2403,7 +2717,7 @@ mod tests {
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
         let txn = snapshot
             .update_table(UpdateTableOperation::Write, "default engine", true)
-            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+            .build(&engine)?;
 
         let write_state = txn.write_state()?;
         let write_context = write_state
@@ -2453,7 +2767,7 @@ mod tests {
         let txn = snapshot
             .clone()
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+            .build(&engine)?;
         let write_state = txn.write_state()?;
         let wc = write_state
             .write_context_builder()
@@ -2560,7 +2874,7 @@ mod tests {
                 ("delta.feature.materializePartitionColumns", "supported"),
                 ("delta.columnMapping.mode", cm),
             ])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
 
         let write_state = txn.write_state()?;
         let wc = write_state
@@ -2669,7 +2983,7 @@ mod tests {
         let snapshot = Snapshot::builder_for(url).build(&engine)?;
         let txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+            .build(&engine)?;
         let write_state = txn.write_state()?;
         let mut builder = write_state.write_context_builder();
         if let Some(partition_values) = partition_values {
@@ -2677,7 +2991,8 @@ mod tests {
         }
         let err = builder.build().unwrap_err();
         assert!(
-            matches!(err, KernelError::InvalidPartitionValues(_)),
+            matches!(&err, Error::Kernel(source)
+                if matches!(source.without_backtrace(), KernelError::InvalidPartitionValues(_))),
             "unexpected error: {err}"
         );
         let err = err.to_string();
@@ -2694,7 +3009,7 @@ mod tests {
         Ok(())
     }
 
-    /// Tests that update_deletion_vectors validates table protocol requirements.
+    /// Tests that stage_deletion_vector_updates validates table protocol requirements.
     /// Validates that attempting DV updates on unsupported tables returns protocol error.
     #[test]
     fn test_update_deletion_vectors_unsupported_table() -> Result<()> {
@@ -2702,7 +3017,7 @@ mod tests {
         let mut txn = create_dv_transaction(snapshot, &engine)?;
 
         let dv_map = HashMap::new();
-        let result = txn.update_deletion_vectors(dv_map, std::iter::empty());
+        let result = txn.stage_deletion_vector_updates(dv_map, std::iter::empty());
 
         let err = result.expect_err("Should fail on table without DV support");
         let err_msg = err.to_string();
@@ -2720,7 +3035,7 @@ mod tests {
         let mut txn = create_dv_transaction(snapshot, engine.as_ref())?;
 
         let err = txn
-            .update_deletion_vectors(HashMap::new(), std::iter::empty())
+            .stage_deletion_vector_updates(HashMap::new(), std::iter::empty())
             .expect_err("DV updates should require delta.enableDeletionVectors=true");
 
         assert!(
@@ -2734,7 +3049,7 @@ mod tests {
         Ok(())
     }
 
-    /// Tests that update_deletion_vectors validates DV descriptors match scan files.
+    /// Tests that stage_deletion_vector_updates validates DV descriptors match scan files.
     /// Validates detection of mismatch between provided DV descriptors and actual files.
     #[test]
     fn test_update_deletion_vectors_mismatch_count() -> Result<()> {
@@ -2745,7 +3060,7 @@ mod tests {
         let descriptor = create_test_dv_descriptor("non_existent");
         dv_map.insert("non_existent_file.parquet".to_string(), descriptor);
 
-        let result = txn.update_deletion_vectors(dv_map, std::iter::empty());
+        let result = txn.stage_deletion_vector_updates(dv_map, std::iter::empty());
 
         assert!(
             result.is_err(),
@@ -2784,7 +3099,7 @@ mod tests {
             create_test_dv_descriptor("missing"),
         );
 
-        let result = txn.update_deletion_vectors(
+        let result = txn.stage_deletion_vector_updates(
             dv_map,
             scan_metadata
                 .into_iter()
@@ -2828,7 +3143,7 @@ mod tests {
         let mut dv_map = HashMap::new();
         dv_map.insert(existing_path, create_test_dv_descriptor("matched"));
 
-        let result = txn.update_deletion_vectors(
+        let result = txn.stage_deletion_vector_updates(
             dv_map,
             scan_metadata
                 .into_iter()
@@ -2847,7 +3162,7 @@ mod tests {
         Ok(())
     }
 
-    /// Tests that update_deletion_vectors handles empty DV updates correctly as a no-op.
+    /// Tests that stage_deletion_vector_updates handles empty DV updates correctly as a no-op.
     /// This edge case occurs when a DELETE operation matches no rows.
     #[test]
     fn test_update_deletion_vectors_empty_inputs() -> Result<()> {
@@ -2855,7 +3170,7 @@ mod tests {
         let mut txn = create_dv_transaction(snapshot, &engine)?;
 
         let dv_map = HashMap::new();
-        let result = txn.update_deletion_vectors(dv_map, std::iter::empty());
+        let result = txn.stage_deletion_vector_updates(dv_map, std::iter::empty());
 
         assert!(
             result.is_ok(),
@@ -2870,7 +3185,7 @@ mod tests {
         let (engine, snapshot) = setup_dv_enabled_table();
         let mut txn = create_dv_transaction(snapshot.clone(), &engine)?;
         let scan = snapshot.scan_builder().build()?;
-        txn.update_deletion_vectors(
+        txn.stage_deletion_vector_updates(
             HashMap::new(),
             Transaction::scan_metadata_to_engine_data(scan.scan_metadata(&engine)?),
         )?;
@@ -2905,7 +3220,7 @@ mod tests {
     // ============================================================================
     fn add_dummy_file<STATE: 'static>(txn: &mut Transaction<STATE>) {
         let batch = create_valid_add_file_batch(false /* all_nullable */);
-        txn.add_files(Box::new(ArrowEngineData::new(batch)));
+        txn.stage_file_additions(Box::new(ArrowEngineData::new(batch)));
     }
 
     type ExistingTableTransaction<M = Imperative> = (
@@ -2939,11 +3254,7 @@ mod tests {
             "test-engine",
             data_change,
         ));
-        let txn = helper.build_txn(
-            builder,
-            engine.as_ref(),
-            Box::new(FileSystemCommitter::new()),
-        )?;
+        let txn = helper.build_txn(builder, engine.as_ref())?;
         Ok((engine, txn, tempdir))
     }
 
@@ -2956,7 +3267,9 @@ mod tests {
             &[TableFeature::IcebergNativeV4Preview],
         ));
         add_dummy_file(&mut txn);
-        let err = txn.commit(engine.as_ref()).unwrap_err();
+        let err = txn
+            .commit(engine.as_ref(), &FileSystemCommitter)
+            .unwrap_err();
         assert!(
             err.to_string().contains("icebergNativeV4"),
             "unexpected error: {err}"
@@ -2978,11 +3291,11 @@ mod tests {
             true,
         )
         .with_table_properties([("delta.enableIcebergNativeV4", "true")])
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        .build(&engine)?;
         add_dummy_file(&mut txn);
 
         assert_result_error_with_message(
-            txn.commit(&engine),
+            txn.commit(&engine, &FileSystemCommitter),
             "commits to icebergNativeV4-preview tables cannot include file actions",
         );
         assert!(!table_path.join("_delta_log").exists());
@@ -3039,17 +3352,20 @@ mod tests {
                     true,
                 ),
                 &engine,
-                Box::new(FileSystemCommitter::new()),
             )?;
             // WHEN: Commit receives private intent that the public builder would reject.
             txn.operation = operation;
-            helper.commit(txn, &engine, &state).map(|_| ())
+            helper
+                .commit(txn, &engine, &FileSystemCommitter, &state)
+                .map(|_| ())
         } else {
             let (engine, mut txn, _tempdir) =
                 create_existing_table_txn_in_mode(&helper, true, |builder| builder)?;
             // WHEN: Commit receives private intent that the public builder would reject.
             txn.operation = operation;
-            helper.commit(txn, engine.as_ref(), &state).map(|_| ())
+            helper
+                .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)
+                .map(|_| ())
         };
 
         // THEN: Commit rejects the invalid operation with the expected validation error.
@@ -3134,7 +3450,7 @@ mod tests {
             .next()
             .expect("test table has scan metadata")?
             .scan_files;
-        helper.remove_files(&mut txn, remove_data, &state)?;
+        helper.stage_file_removals(&mut txn, remove_data, &state)?;
 
         // WHEN: Blind-append validation inspects the staged actions.
         let result = txn.validate_blind_append_semantics();
@@ -3182,7 +3498,6 @@ mod tests {
                 true,
             ),
             engine.as_ref(),
-            Box::new(FileSystemCommitter::new()),
         )?;
         // Create-table builders do not expose with_blind_append(). Set the field directly to
         // exercise the defensive runtime check.
@@ -3216,7 +3531,7 @@ mod tests {
         )?;
         // No files added — commit should fail with blind append validation
         let err = helper
-            .commit(txn, _engine.as_ref(), &state)
+            .commit(txn, _engine.as_ref(), &FileSystemCommitter, &state)
             .expect_err("Blind append with no adds should fail");
         assert!(
             err.to_string()
@@ -3236,7 +3551,7 @@ mod tests {
         )?;
         stage_dummy_file(&helper, &mut txn, &state)?;
         helper
-            .commit(txn, engine.as_ref(), &state)?
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
             .unwrap_committed();
         Ok(())
     }
@@ -3253,13 +3568,13 @@ mod tests {
     ) -> Result<()> {
         let state = helper.new_state(None);
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let committer = FailingCommitter::io(with_backtrace);
         let mut txn = helper.build_txn(
             snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
             engine.as_ref(),
-            Box::new(FailingCommitter::io(with_backtrace)),
         )?;
         stage_dummy_file(&helper, &mut txn, &state)?;
-        let result = helper.commit(txn, engine.as_ref(), &state)?;
+        let result = helper.commit(txn, engine.as_ref(), &committer, &state)?;
         assert!(
             matches!(result, CommitResult::Retryable(_)),
             "Expected Retryable, got: {result:?}"
@@ -3274,7 +3589,8 @@ mod tests {
                 "Unexpected error: {}",
                 retryable.error
             );
-            let result = helper.commit(retryable.transaction, engine.as_ref(), &state)?;
+            let result =
+                helper.commit(retryable.transaction, engine.as_ref(), &committer, &state)?;
             assert!(matches!(result, CommitResult::Retryable(_)));
         }
         Ok(())
@@ -3453,7 +3769,7 @@ mod tests {
             ("delta.columnMapping.mode", column_mapping_mode),
             ("delta.feature.rowTracking", "supported"),
         ])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build(engine.as_ref())?;
         let mut metadata = txn.effective_table_config.metadata().clone();
         for (key, value) in row_tracking_state.properties() {
             metadata = metadata.with_configuration_entry(key, value);
@@ -3564,15 +3880,15 @@ mod tests {
         let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
 
         // Try to commit with a catalog committer to a non-catalog-managed table
-        let committer = Box::new(MockCatalogCommitter);
         let txn = helper
             .build_txn(
                 snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
                 &engine,
-                committer,
             )
             .unwrap();
-        let err = helper.commit(txn, &engine, &state).unwrap_err();
+        let err = helper
+            .commit(txn, &engine, &MockCatalogCommitter, &state)
+            .unwrap_err();
         assert!(matches!(
             err,
             Error::Kernel(KernelError::Generic(e)) if e.contains("This table is path-based and cannot be committed to with a catalog committer")
@@ -3589,15 +3905,15 @@ mod tests {
 
         // Create a non-catalog-managed table using a catalog committer
         let schema = schema_ref! { nullable "id": INTEGER };
-        let committer = Box::new(MockCatalogCommitter);
         let txn = helper
             .build_txn(
                 create_table("memory:///", schema, "test-engine", true),
                 &engine,
-                committer,
             )
             .unwrap();
-        let err = helper.commit(txn, &engine, &state).unwrap_err();
+        let err = helper
+            .commit(txn, &engine, &MockCatalogCommitter, &state)
+            .unwrap_err();
         assert!(matches!(
             err,
             Error::Kernel(KernelError::Generic(e)) if e.contains("This table is path-based and cannot be committed to with a catalog committer")
@@ -3635,7 +3951,7 @@ mod tests {
         #[cfg(feature = "declarative-plans")]
         fn commit_declarative(
             &self,
-            _executor: &dyn crate::plans::PlanExecutor,
+            _engine: &dyn Engine,
             _actions: Box<dyn Iterator<Item = crate::plans::RelationRef> + '_>,
             commit_metadata: CommitMetadata,
         ) -> KernelResult<CommitResponse> {
@@ -3719,11 +4035,10 @@ mod tests {
         let mut txn = helper.build_txn(
             snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
             &engine,
-            Box::new(committer),
         )?;
         stage_dummy_file(&helper, &mut txn, &state)?;
 
-        let result = helper.commit(txn, &engine, &state)?;
+        let result = helper.commit(txn, &engine, &committer, &state)?;
         assert!(
             matches!(result, CommitResult::Conflicted(_)),
             "Expected Conflicted from capturing committer"
@@ -3835,21 +4150,21 @@ mod tests {
                 .clone()
                 .update_table(UpdateTableOperation::Write, "test-engine", true),
             &engine,
-            Box::new(FileSystemCommitter::new()),
         )?;
         let losing_txn = helper.build_txn(
             snapshot
                 .update_table(UpdateTableOperation::Write, "test-engine", true)
                 .with_transaction_id("loser", 7),
             &engine,
-            Box::new(FileSystemCommitter::new()),
         )?;
         let state = helper.new_state(None);
 
         // WHEN: The first commits and the second attempts to write the occupied version.
-        let committed = helper.commit(txn, &engine, &state)?.unwrap_committed();
+        let committed = helper
+            .commit(txn, &engine, &FileSystemCommitter, &state)?
+            .unwrap_committed();
         assert_eq!(committed.commit_version(), expected_version);
-        let result = helper.commit(losing_txn, &engine, &state)?;
+        let result = helper.commit(losing_txn, &engine, &FileSystemCommitter, &state)?;
 
         // THEN: The losing transaction is preserved and its actions are absent from the table.
         let CommitResult::Conflicted(conflicted) = result else {
@@ -3888,12 +4203,11 @@ mod tests {
                 true,
             ),
             &engine,
-            Box::new(committer),
         )?;
         stage_dummy_file(&helper, &mut txn, &state)?;
 
         // WHEN: Submission fails without an automatic retry.
-        let result = helper.commit(txn, &engine, &state)?;
+        let result = helper.commit(txn, &engine, &committer, &state)?;
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         let CommitResult::Retryable(retryable) = result else {
             panic!("expected retryable I/O failure")
@@ -3911,7 +4225,7 @@ mod tests {
         assert!(retryable.transaction.staged_data_changes.has_adds());
         assert_eq!(
             helper
-                .commit(retryable.transaction, &engine, &state)?
+                .commit(retryable.transaction, &engine, &committer, &state)?
                 .unwrap_committed()
                 .commit_version(),
             0
@@ -3935,9 +4249,9 @@ mod tests {
                 true,
             ),
             &engine,
-            Box::new(committer),
         )?;
-        let Error::Kernel(error) = helper.commit(txn, &engine, &state).unwrap_err() else {
+        let Error::Kernel(error) = helper.commit(txn, &engine, &committer, &state).unwrap_err()
+        else {
             panic!("expected a kernel submission error")
         };
         assert!(matches!(
@@ -3970,7 +4284,6 @@ mod tests {
                 true,
             ),
             &engine,
-            Box::new(committer),
         )?;
         if invalid_intent {
             txn.is_blind_append = true;
@@ -3981,11 +4294,15 @@ mod tests {
                 Arc::new(Int64Array::from(vec![-1]));
             let invalid =
                 RecordBatch::try_new(batch.schema(), columns).map_err(KernelError::from)?;
-            helper.add_files(&mut txn, Box::new(ArrowEngineData::new(invalid)), &state)?;
+            helper.stage_file_additions(
+                &mut txn,
+                Box::new(ArrowEngineData::new(invalid)),
+                &state,
+            )?;
         }
 
         // WHEN: Commit validates the transaction and its staged file actions.
-        let error = helper.commit(txn, &engine, &state).unwrap_err();
+        let error = helper.commit(txn, &engine, &committer, &state).unwrap_err();
 
         // THEN: Preparation fails before any submission or commit-file creation.
         assert!(error.to_string().contains(expected), "{error}");
@@ -4017,12 +4334,9 @@ mod tests {
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(
-                engine.as_ref(),
-                Box::new(FailingCommitter::io(with_backtrace)),
-            )?;
+            .build(engine.as_ref())?;
         add_dummy_file(&mut txn);
-        let result = txn.commit(engine.as_ref())?;
+        let result = txn.commit(engine.as_ref(), &FailingCommitter::io(with_backtrace))?;
         assert!(matches!(result, CommitResult::Retryable(_)));
         let failure = commit_failure_event(&reporter).expect("commit failure event");
         assert_eq!(failure.reason, CommitFailureReason::RetryableIo);
@@ -4037,9 +4351,12 @@ mod tests {
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(engine.as_ref(), Box::new(FailingCommitter::terminal()))?;
+            .build(engine.as_ref())?;
         add_dummy_file(&mut txn);
-        assert!(txn.commit(engine.as_ref()).is_err());
+        assert!(
+            txn.commit(engine.as_ref(), &FailingCommitter::terminal())
+                .is_err()
+        );
         let failure = commit_failure_event(&reporter).expect("commit failure event");
         assert_eq!(failure.reason, CommitFailureReason::Error);
         assert_eq!(failure.table_type, TableType::PathBased);

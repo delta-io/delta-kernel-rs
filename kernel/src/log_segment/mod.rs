@@ -184,11 +184,16 @@ pub(crate) struct LogSegment {
 }
 
 /// Validate the invariants shared by catalog-managed snapshot and commit-range log tails.
+///
+/// The start must not exceed the catalog bound. A requested version requires tail coverage through
+/// that target; without one, a nonempty tail must end exactly at the catalog bound.
 pub(crate) fn validate_catalog_managed_log_tail(
+    start_version: Option<Version>,
     requested_version: Option<Version>,
     max_catalog_version: Option<Version>,
     log_tail: &[ParsedLogPath],
 ) -> KernelResult<()> {
+    validate_catalog_version_bounds(start_version, max_catalog_version, None)?;
     if let Some(path) = log_tail.iter().find(|path| !path.is_commit()) {
         return Err(KernelError::invalid_log_path(format!(
             "Catalog log tail must contain only commits, found {:?}: {}",

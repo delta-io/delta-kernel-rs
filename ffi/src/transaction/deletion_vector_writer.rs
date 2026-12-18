@@ -989,7 +989,7 @@ mod tests {
         )?;
         let mut initial = snapshot
             .update_table(UpdateTableOperation::Write, "dv-test", true)
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         let mut original_files = Vec::new();
         let mut adds = Vec::new();
         for (path, ids) in [
@@ -1015,12 +1015,12 @@ mod tests {
             ));
             original_files.push((object_path, bytes));
         }
-        initial.add_files(test_utils::create_add_files_metadata(
+        initial.stage_file_additions(test_utils::create_add_files_metadata(
             initial.add_files_schema(),
             adds,
         )?);
         let snapshot = initial
-            .commit(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?
             .unwrap_post_commit_snapshot();
         let original_version = snapshot.version();
         let handle: Handle<SharedSnapshot> = snapshot.clone().into();

@@ -209,22 +209,33 @@ fn transition_file_stats(
         _ if !is_incremental_safe => FileStatsState::Indeterminate {
             unsupported_operation,
         },
-        FileStatsState::Complete(stats) => FileStatsState::Complete(FileStats {
+        FileStatsState::Complete(stats) => {
             // Counts and bytes have no non-negative check.
-            num_files: stats.num_files + delta.net_files(),
-            table_size_bytes: stats.table_size_bytes + delta.net_bytes(),
-            // Histogram: per-bin merge; drop on failure. See `merge_histogram`.
-            file_size_histogram: merge_histogram(
-                stats.file_size_histogram.as_ref(),
-                delta.net_histogram.as_ref(),
-            ),
-        }),
+            let (Some(num_files), Some(table_size_bytes)) = (
+                stats.num_files.checked_add(delta.net_files()),
+                stats.table_size_bytes.checked_add(delta.net_bytes()),
+            ) else {
+                warn!("File count or size overflows, file stats are indeterminate");
+                return FileStatsState::Indeterminate {
+                    unsupported_operation: None,
+                };
+            };
+            FileStatsState::Complete(FileStats {
+                num_files,
+                table_size_bytes,
+                // Histogram: per-bin merge; drop on failure. See `merge_histogram`.
+                file_size_histogram: merge_histogram(
+                    stats.file_size_histogram.as_ref(),
+                    delta.net_histogram.as_ref(),
+                ),
+            })
+        }
     }
 }
 
 /// Merge a base histogram with a delta histogram. Returns `Some(merged)` only when both are
 /// present and [`FileSizeHistogram::try_apply_delta`] succeeds; otherwise returns `None`.
-/// `try_apply_delta` fails on boundary mismatch or negative per-bin sums.
+/// `try_apply_delta` fails on boundary mismatch, per-bin overflow, or negative per-bin sums.
 fn merge_histogram(
     base: Option<&FileSizeHistogram>,
     delta: Option<&FileSizeHistogram>,
@@ -418,6 +429,19 @@ mod tests {
         };
         let crc = base_crc().apply(unsafe_change, 1);
         assert!(crc.file_stats_state.is_indeterminate());
+    }
+
+    #[rstest]
+    #[case::num_files_overflow(add_files_delta(i64::MAX as u64, 0))]
+    #[case::table_size_bytes_overflow(add_files_delta(0, i64::MAX as u64))]
+    fn test_apply_overflow_transitions_to_indeterminate(#[case] delta: CrcDelta) {
+        let crc = base_crc().apply(delta, 1);
+        assert_eq!(
+            crc.file_stats_state,
+            FileStatsState::Indeterminate {
+                unsupported_operation: None
+            }
+        );
     }
 
     #[rstest]
