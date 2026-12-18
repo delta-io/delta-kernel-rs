@@ -57,7 +57,7 @@ fn start_read(
     } else {
         log.join(file_name)?
     };
-    let file = FileMeta::new(path.clone(), /* last_modified */ 0, /* size */ 0);
+    let file = FileMeta::new(path.clone(), 0, 0);
     let schema = LOG_METADATA_SCHEMA.clone();
     match (read, api) {
         (Read::List, ReadApi::Default) => {

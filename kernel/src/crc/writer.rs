@@ -130,7 +130,7 @@ mod tests {
 
     #[test]
     fn test_serde_round_trip() {
-        let crc = test_crc(/* ict_supported */ true, /* ict_enabled */ true);
+        let crc = test_crc(true, true);
         let json_bytes = serde_json::to_vec(&crc).unwrap();
         let round_tripped = Crc::try_from_json_bytes(&json_bytes, crc.version).unwrap();
 
@@ -143,7 +143,9 @@ mod tests {
     #[case(1_000_000)]
     fn test_write_then_read_crc_file_round_trips_version_from_filename(#[case] version: u64) {
         let (engine, crc_path) = writer_test_env(version);
-        let mut crc = test_crc(/* ict_supported */ true, /* ict_enabled */ true);
+        let ict_supported = true;
+        let ict_enabled = true;
+        let mut crc = test_crc(ict_supported, ict_enabled);
         crc.version = version;
 
         try_write_crc_file(&engine, crc_path.location.as_url(), &crc).unwrap();
