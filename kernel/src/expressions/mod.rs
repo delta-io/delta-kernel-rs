@@ -513,6 +513,9 @@ pub struct ParseJsonExpression {
 }
 
 /// An expression that casts a child expression to a target type.
+///
+/// Casting a TIMESTAMP or TIMESTAMP_NTZ to LONG gives the count of microseconds since the Unix
+/// epoch, with no time zone applied.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CastExpression {
     /// The expression whose value is cast.
