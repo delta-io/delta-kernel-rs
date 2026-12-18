@@ -5,6 +5,7 @@ use std::iter;
 use super::action_projector::ActionProjector;
 use super::checkpoint_sidecar::read_sidecar_actions;
 use super::file_metadata::FileMetadataFieldIds;
+use super::partition_values::PartitionRead;
 use super::reader::{
     AmtStatsRequest, FileMetadataRead, ReadContext, StatsRead, read_add_actions_from_amt,
 };
@@ -17,7 +18,6 @@ use crate::expressions::Scalar;
 use crate::log_replay::ActionsBatch;
 use crate::path::LogRoot;
 use crate::schema::SchemaRef;
-use crate::utils::require;
 use crate::{Engine, KernelError, KernelResult, KernelResultIterator, Result};
 
 /// The action kinds a read schema may ask a checkpoint action for.
@@ -118,17 +118,8 @@ fn read_tree_adds(
     read_schema: SchemaRef,
     stats_request: Option<&AmtStatsRequest<'_>>,
 ) -> Result<Box<dyn KernelResultIterator<ActionsBatch>>> {
-    // TODO(#3320): the content tree does not yet carry partition values, so its adds would read
-    // with empty `partitionValues`.
-    let partition_columns = checkpoint.metadata().partition_columns();
-    require!(
-        partition_columns.is_empty(),
-        KernelError::unsupported(format!(
-            "reading adds from a partitioned adaptiveMetadata checkpoint action is not yet \
-             supported; partition columns: {partition_columns:?}"
-        ))
-        .into()
-    );
+    // Each entry's `partition` tuple becomes `Add.partitionValues` (see `PartitionRead`).
+    let partition = PartitionRead::try_new(checkpoint)?;
     let ctx = ReadContext {
         table_root: log_root.table_root().clone(),
         // TODO(#2866): inherit each file's commit timestamp instead of a non-zero constant.
@@ -139,6 +130,7 @@ fn read_tree_adds(
             .transpose()?,
         // TODO(#4049): pass the table's file metadata field IDs.
         file_metadata: FileMetadataRead::try_new(FileMetadataFieldIds::default())?,
+        partition,
     };
     let projector = ActionProjector::try_new(engine, ADD_NAME, ctx.add_schema(), read_schema)?;
     // The engine's handlers carry any cancellation token bound to this read.
@@ -217,13 +209,9 @@ mod tests {
     use crate::scan::{CHECKPOINT_READ_SCHEMA, COMMIT_READ_SCHEMA};
     use crate::schema::schema_ref;
     use crate::unit_test_utils::adaptive_metadata_fixtures::{
-        adaptive_metadata_pm, checkpoint_action_with_root, commit_files,
-        create_adaptive_metadata_table, write_sidecar,
+        checkpoint_action_with_root, commit_files, create_adaptive_metadata_table, write_sidecar,
     };
-    use crate::unit_test_utils::{
-        Action, TestCancellationToken, assert_result_error_with_message,
-        test_schema_flat_with_column_mapping,
-    };
+    use crate::unit_test_utils::{Action, TestCancellationToken, assert_result_error_with_message};
     use crate::{CancellationTokenRef, Error, Version};
 
     const TABLE_ROOT: &str = "memory:///";
@@ -577,27 +565,6 @@ mod tests {
             None,
         );
         assert!(matches!(result, Err(Error::Kernel(KernelError::Cancelled))));
-    }
-
-    #[test]
-    fn partitioned_checkpoint_action_rejects_add_reads() {
-        let engine = SyncEngine::in_memory();
-        let (_, metadata) = adaptive_metadata_pm(test_schema_flat_with_column_mapping(), &["id"]);
-        let checkpoint = CheckpointAction {
-            metadata,
-            ..checkpoint_action_with_root(ROOT_PATH, 1, 1).unwrap()
-        };
-        assert_result_error_with_message(
-            read_checkpoint_action(
-                &engine,
-                &checkpoint,
-                &log_root(),
-                CHECKPOINT_READ_SCHEMA.clone(),
-                None,
-            ),
-            "partitioned adaptiveMetadata checkpoint action is not yet supported; partition \
-             columns: [\"id\"]",
-        );
     }
 
     #[test]
