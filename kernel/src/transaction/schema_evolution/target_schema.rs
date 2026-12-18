@@ -14,10 +14,10 @@
 //! files can have nulls or keep the field under its old parent. Not all of the changes above are
 //! supported yet. See `with_schema`.
 //!
-//! Kernel matches the fields of the two schemas by column mapping ID, so the table must
-//! use column mapping. [`SchemaDiff`] finds the changes, [`validate_schema_diff`] checks
-//! them, and [`AnnotationReconciler`] keeps the Delta-managed annotations of fields that
-//! stay.
+//! The table must use column mapping: [`SchemaDiff`] pairs the fields of the two schemas by their
+//! column mapping IDs and physical paths (see [`SchemaDiff::try_new`]) and finds the changes,
+//! [`validate_schema_diff`] checks them against the rules that `with_schema` documents, and
+//! [`AnnotationReconciler`] keeps the Delta-managed annotations of fields that stay.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -26,7 +26,10 @@ use std::sync::Arc;
 use super::{build_evolved_table_config, missing_max_column_id};
 use crate::expressions::ColumnName;
 use crate::schema::collation_utils::rewrite_collation_field_prefix;
-use crate::schema::diff::{FieldChangeKind, SchemaDiff, UnmatchedField, UpdatedField};
+use crate::schema::diff::{
+    AddedField, FieldChangeKind, RemovedField, SchemaDiff, SchemaDiffError, SchemaSide,
+    UpdatedField,
+};
 use crate::schema::validation::validate_schema;
 use crate::schema::{
     ColumnMetadataKey, DataType, EXISTS_DEFAULT, SchemaRef, StructField, StructType,
@@ -237,8 +240,7 @@ fn evolve_schema(
         );
         Ok(())
     })?;
-    let diff = SchemaDiff::try_new(current_schema, target)
-        .map_err(|e| KernelError::schema(format!("Invalid target schema: {e}")))?;
+    let diff = SchemaDiff::try_new(current_schema, target).map_err(invalid_schema_error)?;
     validate_schema_diff(context, &diff)?;
 
     let mut reconciler = AnnotationReconciler::new(current_schema)?;
@@ -257,17 +259,31 @@ fn evolve_schema(
     ))
 }
 
+/// The error for a schema that [`SchemaDiff::try_new`] rejects, with the validator's message.
+fn invalid_schema_error(error: SchemaDiffError) -> KernelError {
+    let schema = match error.side {
+        SchemaSide::Before => "current",
+        SchemaSide::After => "target",
+    };
+    match error.source.without_backtrace() {
+        KernelError::Schema(message) => {
+            KernelError::schema(format!("Invalid {schema} schema: {message}"))
+        }
+        _ => error.source,
+    }
+}
+
 // === Validation ===
 
 /// Validates each change in `diff` and stops at the first error.
 fn validate_schema_diff(context: &EvolutionContext<'_>, diff: &SchemaDiff) -> Result<()> {
     // The diff lists have no fixed order. Sort them so that the same target gives the same error.
     let mut updated: Vec<_> = diff.updated_fields.iter().collect();
-    updated.sort_by(|a, b| a.path.cmp(&b.path));
+    updated.sort_by(|a, b| a.after_path.cmp(&b.after_path));
     let mut removed: Vec<_> = diff.removed_fields.iter().collect();
-    removed.sort_by(|a, b| a.path.cmp(&b.path));
+    removed.sort_by(|a, b| a.before_path.cmp(&b.before_path));
     let mut added: Vec<_> = diff.added_fields.iter().collect();
-    added.sort_by(|a, b| a.path.cmp(&b.path));
+    added.sort_by(|a, b| a.after_path.cmp(&b.after_path));
 
     for update in updated {
         validate_updated_field(context, update)?;
@@ -282,8 +298,8 @@ fn validate_schema_diff(context: &EvolutionContext<'_>, diff: &SchemaDiff) -> Re
 }
 
 /// Validates an added field and its subtree.
-fn validate_added_field(context: &EvolutionContext<'_>, added: &UnmatchedField) -> Result<()> {
-    let path = &added.path;
+fn validate_added_field(context: &EvolutionContext<'_>, added: &AddedField) -> Result<()> {
+    let path = &added.after_path;
     if !added.field.is_nullable() {
         let source = KernelError::schema(format!(
             "Cannot add non-nullable column '{path}'. Added columns must be nullable because \
@@ -346,9 +362,9 @@ fn validate_added_field_annotations(
 
 fn validate_removed_field(
     context: &EvolutionContext<'_>,
-    removed: &UnmatchedField,
+    removed: &RemovedField,
 ) -> KernelResult<()> {
-    let path = &removed.path;
+    let path = &removed.before_path;
     require!(
         !context.is_partition_column(path),
         KernelError::schema(format!("Cannot drop partition column '{path}'"))
@@ -373,12 +389,25 @@ fn validate_updated_field(
     context: &EvolutionContext<'_>,
     update: &UpdatedField,
 ) -> KernelResult<()> {
-    let path = &update.path;
+    let path = &update.after_path;
     for change in &update.changes {
         match change {
             FieldChangeKind::ParentChanged => {
                 return Err(KernelError::schema(format!(
                     "Cannot move column '{path}' to a different parent field"
+                )));
+            }
+            FieldChangeKind::PhysicalNameChanged => {
+                let mode = context.column_mapping_mode;
+                return Err(KernelError::schema(format!(
+                    "Column '{path}' has inconsistent physical names: '{}' -> '{}'",
+                    update.before.physical_name(mode),
+                    update.after.physical_name(mode)
+                )));
+            }
+            FieldChangeKind::IdChanged => {
+                return Err(KernelError::schema(format!(
+                    "Cannot change the column mapping ID of column '{path}'"
                 )));
             }
             FieldChangeKind::Renamed => validate_rename(context, update)?,
@@ -400,8 +429,9 @@ fn validate_updated_field(
             }
             // `AnnotationReconciler` examines the annotations of all fields that stay, including
             // changes that the diff does not show.
-            FieldChangeKind::MetadataChanged => validate_current_default(update)?,
-            FieldChangeKind::NullabilityLoosened
+            FieldChangeKind::MetadataChanged { .. } => validate_current_default(update)?,
+            FieldChangeKind::Renamed
+            | FieldChangeKind::NullabilityLoosened
             | FieldChangeKind::ContainerNullabilityLoosened { .. } => {}
         }
     }
@@ -418,7 +448,7 @@ fn validate_current_default(update: &UpdatedField) -> KernelResult<()> {
         KernelError::schema(format!(
             "Cannot set a default value on column '{}': the table does not support \
              allowColumnDefaults",
-            update.path
+            update.after_path
         ))
     );
     Ok(())
@@ -819,8 +849,10 @@ mod tests {
             before: with_default(before),
             after: with_default(after),
             before_path: column("c"),
-            path: column("c"),
-            changes: vec![FieldChangeKind::MetadataChanged],
+            after_path: column("c"),
+            changes: vec![FieldChangeKind::MetadataChanged {
+                keys: vec!["CURRENT_DEFAULT".into()],
+            }],
         };
         let result = validate_current_default(&update);
         if accepted {
@@ -1033,9 +1065,9 @@ mod tests {
     fn dropping_a_column_on_a_table_with_check_constraints_is_rejected() {
         // GIVEN: a table with CHECK constraints
         let context = evolution_context(&[], true);
-        let removed = UnmatchedField {
+        let removed = RemovedField {
             field: field_with_id(1, &[]),
-            path: column("c"),
+            before_path: column("c"),
         };
 
         // WHEN: a column is dropped
@@ -1064,7 +1096,7 @@ mod tests {
             before: field_with_id(1, annotations),
             after: field_with_id(1, annotations).with_name("d"),
             before_path: column("c"),
-            path: column("d"),
+            after_path: column("d"),
             changes: vec![FieldChangeKind::Renamed],
         };
 
@@ -1191,5 +1223,70 @@ mod tests {
                 assert_schema_error(&error, "__COLLATIONS");
             }
         }
+    }
+
+    /// A nullable field with the column mapping ID `id` and the physical name `physical`.
+    fn mapped(name: &str, data_type: impl Into<DataType>, id: i64, physical: &str) -> StructField {
+        StructField::nullable(name, data_type).add_metadata([
+            (
+                ColumnMetadataKey::ColumnMappingId.as_ref(),
+                MetadataValue::Number(id),
+            ),
+            (
+                ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                MetadataValue::String(physical.to_string()),
+            ),
+        ])
+    }
+
+    #[rstest]
+    #[case::current(SchemaSide::Before, "current")]
+    #[case::target(SchemaSide::After, "target")]
+    fn an_invalid_schema_error_names_the_schema_and_holds_the_message_once(
+        #[case] side: SchemaSide,
+        #[case] schema: &str,
+    ) {
+        // GIVEN: a field without a physical name on one side
+        let valid = StructType::try_new([mapped("a", DataType::INTEGER, 1, "col-1")]).unwrap();
+        let invalid = StructType::try_new([StructField::nullable("a", DataType::INTEGER)
+            .add_metadata([(
+                ColumnMetadataKey::ColumnMappingId.as_ref(),
+                MetadataValue::Number(1),
+            )])])
+        .unwrap();
+        let (current, target) = match side {
+            SchemaSide::Before => (&invalid, &valid),
+            SchemaSide::After => (&valid, &invalid),
+        };
+
+        // WHEN: the diff's error becomes the error of the schema change
+        let error = invalid_schema_error(SchemaDiff::try_new(current, target).unwrap_err());
+
+        // THEN: the message names the invalid schema and holds the validator's message once
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Schema error: Invalid {schema} schema: Column mapping is enabled but field 'a' \
+                 lacks the delta.columnMapping.physicalName annotation"
+            )
+        );
+    }
+
+    #[test]
+    fn an_invalid_schema_error_that_is_not_a_schema_error_passes_through() {
+        // GIVEN: a check that fails with an internal error
+        let error = SchemaDiffError {
+            side: SchemaSide::After,
+            source: KernelError::internal_error("broken"),
+        };
+
+        // WHEN: the diff's error becomes the error of the schema change
+        let error = invalid_schema_error(error);
+
+        // THEN: the internal error is unchanged
+        assert!(
+            matches!(error.without_backtrace(), KernelError::InternalError(m) if m == "broken"),
+            "{error}"
+        );
     }
 }
