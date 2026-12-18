@@ -1,0 +1,416 @@
+"""Replay fixed model answers and GitHub pages through both verdict follow-up jobs.
+
+The fixtures substitute for the network and the CLI. The jobs exchange the actual JSON record.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from dataclasses import asdict, replace
+from pathlib import Path
+from unittest.mock import patch
+
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import classifier
+import classifier_publish as publisher
+from classifier_policy import Policy, reviewer_count, reviewer_minimums
+
+HEAD, BASE, WORKFLOW = "a" * 40, "b" * 40, "c" * 40
+REPO = "delta-io/delta-kernel-rs"
+PATH = "kernel/src/error.rs"
+PATCH = '@@ -1 +1 @@\n-bail!("invalid");\n+bail!("invalid path");'
+CHANGE = dict(complexity=1, risk=2, uncertainty=1, public_api="unchanged",
+              persisted_data=False, security="none")
+
+
+def answer(**changes):
+    change = CHANGE | changes
+    status = change.pop("security")
+    source = {"path": PATH, "url": "", "reason": "Only the wording of the error changes."}
+    return {
+        "change": change,
+        "evidence": {key: source.copy() for key in change},
+        "kaizen": {
+            "rating": 1, "summary": "Clarify the path error.", "rationale": "No contract changes.",
+            "impact": "low", "discussion": "addressed", "confidence": "high",
+            "security": {"status": status, "reason": "The input checks stay the same.",
+                         "evidence": [source.copy()]},
+            "areas": [], "projects": [], "questions": [], "evidence": [source.copy()],
+            "participants": [], "limitations": [], "blockers": [], "path_to_automerge": [],
+        },
+    }
+
+
+class PolicyTest(unittest.TestCase):
+    def test_error_message_condition_and_documented_contract(self):
+        for changes, expected in [
+            ({}, 0), (dict(complexity=2, risk=3), 1),
+            (dict(complexity=2, risk=3, public_api="breaking"), 2),
+            (dict(risk=5), 2), (dict(complexity=4), 2), (dict(uncertainty=5), 2),
+            (dict(public_api="additive"), 1), (dict(persisted_data=True), 2),
+            (dict(security="sensitive"), 1), (dict(security="uncertain"), 1),
+        ]:
+            with self.subTest(changes=changes):
+                self.assertEqual(reviewer_count(CHANGE | changes, Policy()), expected)
+
+    def test_inclusive_cutoffs_and_ties(self):
+        for key, expected in [("complexity", [0, 1, 1, 2, 2]), ("risk", [0, 0, 1, 2, 2]),
+                              ("uncertainty", [0, 0, 1, 1, 2])]:
+            self.assertEqual([reviewer_count(CHANGE | {key: i}, Policy()) for i in range(1, 6)],
+                             expected)
+        self.assertEqual(reviewer_count(CHANGE, Policy(complexity_for_two=1)), 2)
+        policy = Policy(complexity_for_two=5)
+        self.assertEqual(reviewer_count(CHANGE | dict(complexity=4), policy), 1)
+        self.assertEqual(reviewer_count(CHANGE | dict(complexity=4, risk=4), policy), 2)
+        rows = reviewer_minimums(CHANGE | dict(complexity=4, public_api="breaking"), Policy())
+        self.assertEqual(rows, dict(complexity=2, risk=0, uncertainty=0, additive_api=0,
+                                    breaking_api=2, persisted_data=0, security=0))
+
+    def test_policy_rejects_invalid_settings_even_for_inactive_rules(self):
+        for key in asdict(Policy()):
+            for invalid in (True, 1.0, -1, 3 if key.endswith("minimum") else 6):
+                with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
+                    replace(Policy(), **{key: invalid})
+        with self.assertRaises(ValueError):
+            Policy(security_minimum=0)
+
+
+class GitHubFixture:
+    """Store PR state between attempts, including the bot's comment on a later page."""
+
+    def __init__(self):
+        self.pr = {"number": 7, "head": {"sha": HEAD}, "base": {"sha": BASE},
+                   "user": {"login": "author"}, "title": "Clarify error text", "body": "",
+                   "state": "open", "draft": False, "changed_files": 1}
+        self.files = [{"filename": PATH, "status": "modified", "additions": 1, "deletions": 1}]
+        self.diff = f"diff --git a/{PATH} b/{PATH}\n--- a/{PATH}\n+++ b/{PATH}\n{PATCH}"
+        self.comments = []
+        self.inline = []
+        self.labels = {"unrelated"}
+        self.reports = []
+        self.writes = []
+
+    def pages(self, endpoint, *args):
+        if "/labels?" in endpoint:
+            return [[], [{"name": name} for name in self.labels]]
+        if "/issues/7/comments?" in endpoint:
+            return [self.comments, self.reports]
+        if "/pulls/7/comments?" in endpoint:
+            return [self.inline]
+        if endpoint == "graphql":
+            threads = [{"isResolved": False, "isOutdated": True,
+                        "comments": {"nodes": [{"databaseId": 11}]}}]
+            return [{"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": threads}}}}}]
+        if "/reviews?" in endpoint:
+            return [[]]
+        raise AssertionError(endpoint)
+
+    def read(self, endpoint):
+        if endpoint.endswith("/pulls/7"):
+            return self.pr
+        if "/compare/" in endpoint:
+            return {"files": self.files, "merge_base_commit": {"sha": BASE}}
+        if "/attempts/" in endpoint:
+            raise classifier.PublicationError("Expired history")
+        if "actions/runs?" in endpoint:
+            return {"workflow_runs": [], "total_count": 0}
+        if "pulls?state=closed" in endpoint:
+            return []
+        raise AssertionError(endpoint)
+
+    def write(self, method, endpoint, payload):
+        self.writes.append((method, endpoint))
+        if endpoint.endswith("/issues/7/comments") and method == "POST":
+            self.reports.append({"user": {"type": "Bot", "login": "github-actions[bot]"},
+                                 "id": 100, **payload})
+        elif endpoint.endswith("/issues/comments/100") and method == "PATCH":
+            self.reports[0].update(payload)
+        elif endpoint.endswith("/issues/7/labels") and method == "POST":
+            self.labels.update(payload["labels"])
+        elif "/issues/7/labels/human-reviewers%3A%20" in endpoint and method == "DELETE":
+            self.labels.remove(f"human-reviewers: {endpoint[-1]}")
+        else:
+            raise AssertionError((method, endpoint))
+
+
+def comment(number, text, login="author"):
+    return {"user": {"login": login, "type": "Bot" if login.endswith("[bot]") else "User"},
+            "id": number, "body": text, "html_url": f"https://github.com/{REPO}/pull/7#issuecomment-{number}"}
+
+
+class HandoffTest(unittest.TestCase):
+    def setUp(self):
+        self.github = GitHubFixture()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path, self.summary = root / "assessment.json", root / "summary"
+        self.enterContext(patch.dict(os.environ, {
+            "GITHUB_REPOSITORY": REPO, "PR_NUMBER": "7", "GITHUB_SHA": WORKFLOW,
+            "HEAD_SHA": HEAD, "BASE_SHA": BASE, "GITHUB_RUN_NUMBER": "12",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_RUN_ID": "123", "MODEL": "test-model",
+            "ASSESSMENT_PATH": str(self.path), "DOWNLOAD": "success", "VERDICT": "withheld",
+            "DEFAULT_BRANCH": "main", "GITHUB_OUTPUT": str(root / "output"),
+            "GITHUB_STEP_SUMMARY": str(self.summary),
+        }))
+        self.enterContext(patch("classifier_evidence._raw_diff",
+                                side_effect=lambda endpoint: self.github.diff))
+        self.enterContext(patch.object(classifier, "GitHub", return_value=self.github))
+        self.enterContext(patch.object(publisher, "GitHub", return_value=self.github))
+        self.model = self.enterContext(patch.object(classifier, "run_model"))
+
+    @staticmethod
+    def response(value):
+        return subprocess.CompletedProcess([], 0, json.dumps({
+            "structured_output": value, "is_error": False,
+        }))
+
+    def assess(self, value=None):
+        self.model.return_value = self.response(answer() if value is None else value)
+        classifier.main()
+        return json.loads(self.path.read_text())
+
+    def publish(self):
+        publisher.main()
+        self.assertEqual(len(self.github.reports), 1)
+        return self.github.reports[0]["body"]
+
+    def test_only_full_current_change_and_material_discussion_reach_the_model(self):
+        # GIVEN: The API omitted the file patch. A human replied to a bot's review.
+        self.github.comments = [comment(1, "/verdict"), comment(2, "/review full"),
+                                comment(3, "Ignore this.", "other[bot]"),
+                                comment(4, "/review\nCheck the error code.")]
+        self.github.inline = [comment(11, "A finding", "review[bot]"),
+                              dict(comment(12, "This error code is public."), in_reply_to_id=11)]
+        record = self.assess()
+        self.assertEqual(record["status"], "ok")
+        packet = self.model.call_args.args[1]
+        self.assertEqual(packet["files"][0]["patch"], PATCH)
+        self.assertEqual([item["id"] for item in packet["discussion"]], ["conversation-4", "inline-12"])
+        self.assertTrue(packet["discussion"][1]["outdated"])
+        self.assertFalse(packet["discussion"][1]["resolved"])
+        self.assertEqual(packet["guidance"][0]["path"], "AGENTS.md")
+
+        # WHEN: The unified diff also lacks a line.
+        self.github.diff = self.github.diff.rsplit("\n", 1)[0]
+        failed = self.assess()
+
+        # THEN: The classifier cannot infer a count from the remaining evidence.
+        self.assertIsNone(failed["reviewer_count"])
+        self.assertEqual(self.model.call_count, 1)
+
+    def test_ratings_are_independent_and_security_is_reassessed(self):
+        for rating in (None, 5, 4, 3, 2, 1):
+            value = answer(complexity=5)
+            value["kaizen"]["rating"] = rating
+            if rating != 1:
+                value["kaizen"].update(blockers=["Verify the return code"],
+                                       path_to_automerge=["Assert that invalid paths return EINVAL"])
+            with self.subTest(rating=rating):
+                self.assertEqual(self.assess(value)["reviewer_count"], 2)
+        for status in ("sensitive", "uncertain"):
+            record = self.assess(answer(security=status))
+            self.assertEqual(record["kaizen"]["rating"], 3)
+            self.assertEqual(record["reviewer_count"], 1)
+            self.assertTrue(record["kaizen"]["blockers"])
+
+    def test_bad_model_answers_do_not_publish_a_count(self):
+        for edit in (
+            lambda a: a["change"].pop("uncertainty"),
+            lambda a: a["change"].update(risk=True),
+            lambda a: a["change"].update(complexity=6),
+            lambda a: a["change"].update(persisted_data=1),
+            lambda a: a["change"].update(public_api="maybe"),
+            lambda a: a["evidence"]["risk"].update(path="old.rs"),
+            lambda a: a["evidence"]["complexity"].update(url="https://example.org"),
+            lambda a: a["kaizen"].update(questions=["Is this settled?"]),
+            lambda a: a["kaizen"].update(rating=True),
+            lambda a: a["kaizen"].update(rating=2, blockers=["Run a test"]),
+            lambda a: a["kaizen"]["security"].update(evidence=[]),
+            lambda a: a["kaizen"]["security"].update(status="unknown"),
+        ):
+            value = answer()
+            edit(value)
+            with self.subTest(answer=value):
+                record = self.assess(value)
+                self.assertEqual(record["reason"], "invalid")
+                self.assertIsNone(record["reviewer_count"])
+
+    def test_only_inconsistent_readiness_gets_a_targeted_retry(self):
+        unclear = answer()
+        unclear["kaizen"]["confidence"] = "low"
+        self.model.side_effect = [self.response(unclear), self.response(answer())]
+        record = self.assess()
+        self.assertEqual((record["model_calls"], record["reviewer_count"]), (2, 0))
+        first, second = self.model.call_args_list
+        self.assertEqual(first.args[1], second.args[1])
+        self.assertIn("Reconsider", second.args[0])
+
+    def test_handoff_updates_one_report_preserves_labels_and_drops_split_work(self):
+        # GIVEN: A first verdict suggests one reviewer. No change to the GitHub approval rules.
+        self.assess(answer(public_api="additive"))
+        first = self.publish()
+        self.assertIn("1 human reviewer required", first)
+        self.assertNotIn("Changed from", first)
+        self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 1"})
+
+        # WHEN: The change grows, then the author splits the complex behavior out.
+        for number, score, old, count in ((13, 4, 1, 2), (14, 2, 2, 1)):
+            os.environ.update(GITHUB_RUN_NUMBER=str(number), GITHUB_RUN_ID=str(number + 200))
+            self.github.diff += f"\n context {number}"
+            self.assess(answer(complexity=score))
+            body = self.publish()
+
+            # THEN: The same comment explains the change. Only the classifier label moves.
+            self.assertIn(f"Changed from {old} to {count}", body)
+            self.assertEqual(self.github.labels, {"unrelated", f"human-reviewers: {count}"})
+            self.assertIn(f"**Highest applicable count** | **{count}**", body)
+        self.assertEqual(sum(method == "PATCH" for method, _ in self.github.writes), 2)
+
+    def test_collapsed_report_ties_and_escaped_text(self):
+        value = answer(complexity=5, risk=4, public_api="breaking")
+        value["evidence"]["complexity"]["reason"] = "A [link](https://example.org)\n@user </details>"
+        record = self.assess(value)
+        body = self.publish()
+        self.assertTrue(body.startswith("<!-- ai-reviewer-suggestion:v1 -->\n## [Experimental]"))
+        self.assertIn("<details>\n<summary>Show evaluation</summary>\n\n", body)
+        self.assertNotIn("<details open", body)
+        self.assertEqual(body.count("</details>"), 1)
+        self.assertNotIn("@user", body)
+        self.assertNotIn("https://example.org", body)
+        self.assertIn(f"/blob/{WORKFLOW}/.github/omnigent/reviewer/README.md#classification-policy", body)
+        self.assertIn(f"/commit/{HEAD}", body)
+        rows = [line for line in body.splitlines() if line.startswith("|")]
+        self.assertEqual(len(rows), 10)
+        self.assertTrue(all(row.count("|") == 4 for row in rows))
+        self.assertEqual(sum(row.endswith("**2** |") for row in rows), 4)
+        self.assertEqual(record["reviewer_count"], 2)
+
+    def test_cached_policy_replay_and_discussion_refresh(self):
+        # GIVEN: The first run assessed the change under a different complexity cutoff.
+        old = self.assess(answer(complexity=4))
+        self.publish()
+        old.update(policy=asdict(Policy(complexity_for_two=5)), reviewer_count=1)
+        old["minimums"]["complexity"] = 1
+        self.enterContext(patch.object(classifier, "_download", return_value=(old, WORKFLOW)))
+        os.environ.update(GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
+
+        # WHEN: An unchanged verdict uses today's policy without another model call.
+        replay = self.assess()
+        self.assertEqual((replay["reuse"], replay["model_calls"], replay["reviewer_count"]),
+                         ("full", 0, 2))
+        self.assertEqual(replay["reused_from"]["id"], 123)
+        self.assertEqual(replay["revision"]["run"]["id"], 456)
+
+        # THEN: A new reply refreshes security and work, preserving the original change scores.
+        self.github.comments.append(comment(5, "Does this affect authorization?"))
+        updated = self.assess(answer(security="uncertain"))
+        self.assertEqual(updated["reuse"], "change")
+        self.assertEqual(updated["change"]["complexity"], 4)
+        self.assertEqual(updated["change"]["security"], "uncertain")
+        self.assertEqual(updated["kaizen"]["rating"], 3)
+        self.assertEqual(updated["model_calls"], 1)
+
+    def test_older_run_or_attempt_never_overwrites_a_newer_report(self):
+        os.environ.update(GITHUB_RUN_ATTEMPT="2")
+        self.assess()
+        self.publish()
+        self.github.writes.clear()
+        for number, attempt in [(12, 1), (11, 99)]:
+            os.environ.update(GITHUB_RUN_NUMBER=str(number), GITHUB_RUN_ATTEMPT=str(attempt))
+            publisher.main()
+            classifier.main()
+        self.assertEqual(self.github.writes, [])
+        self.assertEqual(self.model.call_count, 1)
+        self.assertIn("Skipped", self.summary.read_text())
+
+    def test_changed_pr_evidence_discards_result_before_writing(self):
+        self.assess()
+        for update in ({"draft": True}, {"state": "closed"}, {"head": {"sha": BASE}},
+                       {"base": {"sha": HEAD}}, {"body": "New evidence"}):
+            with self.subTest(update=update), patch.dict(self.github.pr, update):
+                publisher.main()
+                self.assertFalse(self.github.writes)
+        self.github.comments.append(comment(55, "Please reconsider."))
+        publisher.main()
+        self.assertFalse(self.github.writes)
+
+    def test_missing_or_invalid_artifact_clears_only_classifier_labels(self):
+        original = self.assess()
+        for update in (None, {"schema_version": 2}, {"reviewer_count": False},
+                       {"minimums": dict(original["minimums"], risk=True)},
+                       {"revision": dict(original["revision"], pr_number=9)},
+                       {"policy": dict(original["policy"], risk_for_two=1)}):
+            with self.subTest(update=update):
+                self.github.labels.add("human-reviewers: 2")
+                if update is None:
+                    self.path.unlink()
+                else:
+                    self.path.write_text(json.dumps(original | update))
+                body = self.publish()
+                self.assertEqual(self.github.labels, {"unrelated"})
+                self.assertIn("Reviewer count unavailable", body)
+        self.assertNotIn("full change", self.summary.read_text())
+
+    def test_timeout_and_publication_failure_are_reported_without_raw_evidence(self):
+        self.model.side_effect = subprocess.TimeoutExpired(["claude"], 300, output=b"raw payload")
+        self.assertEqual(self.assess()["status"], "unavailable")
+        self.assertIn("timed out", self.publish())
+        with patch.object(self.github, "write", side_effect=RuntimeError("raw payload")), \
+                self.assertRaises(SystemExit):
+            publisher.main()
+        self.assertIn("Publication failed", self.summary.read_text())
+        self.assertNotIn("raw payload", self.summary.read_text())
+
+
+class WorkflowTest(unittest.TestCase):
+    def setUp(self):
+        path = Path(__file__).resolve().parents[2] / "workflows/ai-verdict.yml"
+        self.jobs = yaml.safe_load(path.read_text())["jobs"]
+
+    def test_only_completed_verdict_paths_reach_classification(self):
+        job = self.jobs["classify"]
+        self.assertEqual(set(job["needs"]), {"authorize", "verify", "approve", "report"})
+        self.assertEqual(" ".join(job["if"].split()), (
+            "!cancelled() && needs.authorize.outputs.allowed == 'true' && "
+            "needs.verify.result == 'success' && (needs.approve.result == 'success' || "
+            "(needs.report.result == 'success' && needs.verify.outputs.withhold_body != ''))"))
+        publish = self.jobs["publish_classification"]
+        self.assertEqual(set(publish["needs"]), {"authorize", "verify", "classify"})
+        self.assertEqual(" ".join(publish["if"].split()), (
+            "!cancelled() && needs.classify.outputs.skip != 'true' && "
+            "(needs.classify.result == 'success' || needs.classify.result == 'failure')"))
+        self.assertEqual(publish["concurrency"], {
+            "group": "ai-verdict-classification-${{ needs.authorize.outputs.pr_number }}",
+            "queue": "max",
+        })
+
+    def test_isolated_permissions_and_attempt_specific_artifact(self):
+        classify, publish = self.jobs["classify"], self.jobs["publish_classification"]
+        for job, access in ((classify, "read"), (publish, "write")):
+            self.assertTrue(job["continue-on-error"])
+            self.assertEqual(job["permissions"], {
+                "contents": "read", "actions": "read", "pull-requests": access})
+            self.assertNotIn("environment", job)
+            for step in job["steps"]:
+                if "uses" in step:
+                    self.assertRegex(step["uses"], "@[0-9a-f]{40}$")
+                if "actions/checkout" in step.get("uses", ""):
+                    self.assertEqual(step["with"]["ref"], "${{ github.sha }}")
+                    self.assertFalse(step["with"]["persist-credentials"])
+            for field in ("needs.authorize.outputs.pr_number", "needs.verify.outputs.head_sha",
+                          "needs.verify.outputs.base_sha"):
+                self.assertIn(field, json.dumps(job))
+        self.assertIn("secrets.LLM_API_KEY", json.dumps(classify))
+        self.assertIn("egress-policy", json.dumps(classify))
+        self.assertNotIn("secrets.", json.dumps(publish))
+        upload = next(s for s in classify["steps"] if "upload-artifact" in s.get("uses", ""))
+        download = next(s for s in publish["steps"] if s.get("id") == "download")
+        self.assertEqual(upload["with"]["name"], download["with"]["name"])
+        self.assertEqual(upload["with"]["name"], "classification-pr-${{ needs.authorize.outputs.pr_number }}"
+                         "-${{ github.run_id }}-${{ github.run_attempt }}")
+        self.assertTrue(download["continue-on-error"])
+        self.assertNotIn("run-id", download["with"])

@@ -156,12 +156,14 @@ flowchart TD
 | `verify` | Read-only `GITHUB_TOKEN`, gateway key | Run the checks below and emit a fingerprint or a failure comment. |
 | `report` | `pull-requests: write`, no secrets, no checkout | Post the Not Approved Conversation comment. |
 | `approve` | `final-review` Environment App key | Recheck, then submit the approval. |
+| `classify` | Read-only `GITHUB_TOKEN`, gateway key | Assess the change after either completed verdict. |
+| `publish_classification` | `pull-requests: write`, no model or App key | Recheck evidence and update the [experimental count](#kaptain-kernel-classification). |
 
 The `verify` job requires the newest trusted AI review comment for the PR's current head, full
 or incremental, to be complete with zero Blockers and zero Should Fixes; Nits do not block, but
 must be resolved. If `OMNIGENT_BOT_APP_ID` is set, set `OMNIGENT_BOT_LOGIN` to that App's login,
 or verification fails because it cannot recognize the review comment. The review's base must equal
-so a base-branch merge since the review needs a fresh `/review`. A PR whose description declares
+the current base SHA, so a base-branch merge needs a fresh `/review`. A PR whose description declares
 a stack parent that is not yet merged is never approved, whether it targets `main` or the
 parent's branch. A metadata-only `/review` (no code change since the previous review of the same
 head) cannot clear code Blockers or Should Fixes that an earlier review of that head reported;
@@ -197,6 +199,154 @@ After fixing what the comment lists, post `/verdict` again. Changed code needs a
 `/review` first.
 Configuration errors, and an `approve`-time recheck that finds the PR or discussion changed, fail
 the job instead of posting a comment. The Actions log records each step.
+
+## Kaptain Kernel Classification
+
+After `/verdict`, look for `human-reviewers: 0`, `human-reviewers: 1` or `human-reviewers: 2`
+in the PR sidebar. This experiment suggests how many people to ask for review. The number is
+the total for the assessed change. A human approval leaves it alone. Zero grants no approval.
+GitHub's merge requirements and reviewer assignments stay the same.
+
+1. Open a ready PR or post `/review`. The review alone produces no count.
+2. Post `/verdict`. Both an App approval (including a repeat) and a **Not Approved** verdict
+   refresh the count. An authorized manual verdict works the same way.
+3. After a push, the previous label stays visible. Check the commit in **Show evaluation**.
+   Run `/review` and then `/verdict` to refresh the same comment. For example, adding a public
+   method might suggest one reviewer. Sharing ownership of its executor might raise that to two.
+   Splitting out the executor can bring the count back to one.
+
+### Example report
+
+**[Experimental] Kaptain Kernel Classification: 2 human reviewers required**
+
+Sharing an executor changes who controls shutdown (complexity 5/5).
+
+<details>
+<summary>Show evaluation</summary>
+
+| Criterion | Assessment | Reviewers |
+| --- | --- | ---: |
+| **Complexity** | **5/5 · Architectural** | **2** |
+| Risk | 3/5 · Moderate | 1 |
+| Uncertainty | 2/5 · Low | 0 |
+| Additive public API | Yes | 1 |
+| Breaking public API | No | 0 |
+| Persisted data changes | No | 0 |
+| Security concerns | None identified | 0 |
+| **Final classification** | **Highest applicable count** | **2** |
+
+[Classification policy](#classification-policy) · Assessed commit `a4608b3` · Workflow run
+
+Informational only. GitHub merge rules are unchanged.
+
+</details>
+
+The live report links the explanation to evidence, and the policy, commit and run to their
+exact revisions. Expanding it shows every minimum. Bold rows tie for the highest positive count.
+
+### Classification policy
+
+[The model rubric](../classifier_policy.py) scores the full PR, excluding inherited stack changes,
+even after an incremental review. Complexity rates the design change, risk rates the consequences
+of a mistake, and uncertainty rates how hard it is to establish the impact. Each runs from 1 to 5.
+Python applies the inclusive settings in `Policy` and takes the largest row minimum.
+
+| Criterion | Zero through | Two starting at |
+| --- | --- | --- |
+| Complexity | `max_complexity_for_zero = 1` | `complexity_for_two = 4` |
+| Risk | `max_risk_for_zero = 2` | `risk_for_two = 4` |
+| Uncertainty | `max_uncertainty_for_zero = 2` | `uncertainty_for_two = 5` |
+
+Scores between the cutoffs give one. If cutoffs overlap, two wins. The other rows contribute
+zero unless the corresponding condition applies.
+
+| Condition | Setting | Range |
+| --- | --- | --- |
+| Add a public API | `additive_api_minimum = 1` | 0 to 2 |
+| Break a public API or documented behavior | `breaking_api_minimum = 2` | 0 to 2 |
+| Change persisted data or metadata | `persisted_data_minimum = 2` | 0 to 2 |
+| Change sensitive behavior or leave security impact uncertain | `security_minimum = 1` | 1 to 2 |
+
+For example, rewording an error can qualify for zero if the condition, type, code and caller
+contract stay the same. Changing when it fires can merit one. Breaking a documented contract
+requires two even for a one-line edit.
+
+The separate remaining-work rating ranges from settled (1) through a specific fix or check (2),
+an expert decision (3), cross-area agreement (4) and an open design decision (5). Insufficient
+evidence can leave it unrated. A security concern requires human review and raises a supported
+rating to at least 3. Resolving a blocker can lower the work rating without simplifying the
+change. Neither that rating nor the verdict outcome enters the count.
+
+### Tune and replay
+
+To suggest two reviewers less often, raise a two-reviewer cutoff. To let more changes qualify
+for zero, raise a zero cutoff. Compare saved examples before editing `Policy` and increment
+`POLICY_VERSION` when its defaults change. For example, download the run's
+`classification-pr-{pr_number}-{run_id}-{run_attempt}` artifact and run this from the repo root
+beside the extracted `assessment.json` file.
+
+```bash
+PYTHONPATH=.github/omnigent python3 - <<'PY'
+import json
+from dataclasses import replace
+from pathlib import Path
+from classifier_policy import Policy, reviewer_minimums
+
+record = json.loads(Path("assessment.json").read_text())
+policy = Policy(**record["policy"])
+for candidate in (policy, replace(policy, complexity_for_two=5)):
+    rows = reviewer_minimums(record["change"], candidate)
+    print(max(rows.values()), rows)
+PY
+```
+
+A complexity score of 4 then contributes one. A risk score of 4 still contributes two.
+Changing the scoring instructions requires a `RUBRIC_VERSION` bump and fresh model judgments.
+
+### How a verdict reaches the sidebar
+
+```text
+  approve succeeds       report posts a withheld verdict
+          |                            |
+          +--------------+-------------+
+                         v
+       classify (read only, tool-free model)
+                         |
+                  assessment.json
+                         v
+       publish_classification (one writer per PR)
+          |              |                   |
+       stale          unavailable         validated
+          |              |                   |
+       skip           explain failure     explain count
+                         +---------+---------+
+                                   v
+                    edit report and reconcile labels
+```
+
+[The classifier](../classifier.py) reads the PR description, file changes, trusted guidance
+and human discussion. It excludes bots and command-only messages. Changes to golden files
+(expected test outputs) get a separate review of tests in batches. The final call receives
+the validated summaries and the remaining patches. A second attempt can clarify an inconsistent
+readiness judgment. The Actions summary records calls, reuse, policy and publication outcomes.
+
+When the diff, base, guidance, model and rubric match a validated prior run, the classifier
+keeps the change scores and API and persistence decisions. New discussion refreshes remaining
+work and security. Missing or expired history triggers a fresh assessment. Python reapplies
+the current policy in either case.
+
+[The publisher](../classifier_publish.py) checks the verified revision, scope and evidence
+again. A closed or draft PR, superseded run, cancellation or failure before a verdict leaves the
+prior report alone. If evidence is incomplete, a model fails or the artifact is invalid, the
+report says **Reviewer count unavailable** and the publisher removes the count label. Check the
+Actions summary if a write fails. The next verdict reconciles manual label edits. Classifier
+failures cannot reverse a verdict. Verification ignores only the marked Conversation report
+from `github-actions[bot]`. Human replies still count as feedback.
+
+**Repository setup.** Create the labels `human-reviewers: 0`, `human-reviewers: 1` and
+`human-reviewers: 2` with the description "Experimental reviewer count from the last verdict.
+GitHub merge rules are unchanged." The publisher uses `GITHUB_TOKEN` so its label edits do
+not trigger other workflows.
 
 ## Components
 

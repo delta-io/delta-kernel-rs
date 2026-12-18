@@ -1,0 +1,185 @@
+"""Collect the full scoped change and human discussion at the verdict's verified revision."""
+
+import json
+from pathlib import Path
+import re
+import subprocess
+from urllib.parse import quote
+
+from finding_publication import PublicationError
+from review_guidance import discover_guidance, section_paths
+from review_scope import resolve_review_base
+from verdict import fingerprint, pr_problem, read_comments
+
+ROOT = Path(__file__).resolve().parents[2]
+THREADS = """query($owner:String!, $name:String!, $number:Int!, $endCursor:String) {
+  repository(owner:$owner, name:$name) { pullRequest(number:$number) {
+    reviewThreads(first:100, after:$endCursor) {
+      nodes { isResolved isOutdated comments(first:1) { nodes { databaseId } } }
+      pageInfo { hasNextPage endCursor }
+    }
+  } }
+}"""
+COMMAND = re.compile(r"/(?:review(?:\s+full)?|verdict|automerge|trigger|target-commit)", re.I)
+
+
+class Superseded(Exception):
+    """The verdict no longer describes an open, ready PR at this revision."""
+
+
+def current_pr(github, revision):
+    pr = github.read(f"repos/{revision['repository']}/pulls/{revision['pr_number']}")
+    if pr_problem(pr, revision["head"], revision["base"]):
+        raise Superseded()
+    return pr
+
+
+def collect(github, revision, pr):
+    """Return the material inputs and their fingerprints. Incomplete evidence cannot be scored."""
+    repo, number = revision["repository"], revision["pr_number"]
+    base = resolve_review_base(pr, repo, github.read)
+    files, guidance, gaps = _change(github, repo, base, pr)
+    discussion = _discussion(github, repo, number)
+    identity = {
+        "url": f"https://github.com/{repo}/pull/{number}", "author": pr["user"]["login"],
+        "title": pr["title"], "body": pr.get("body") or "", "state": pr["state"],
+        "draft": pr["draft"], "head": revision["head"], "base": revision["base"],
+        "scoped_base": base, "association": pr.get("author_association") or "unknown",
+        "team_membership": "unknown",
+    }
+    paths = {file["path"]: file["url"] for file in files}
+    paths.update({file["previous_filename"]: file["previous_url"]
+                  for file in files if file.get("previous_filename")})
+    urls = [identity["url"], *(c["url"] for c in discussion if c.get("url"))]
+    projects = sorted({name for path in paths if "/" in path
+                       and (name := path.split("/")[0]) not in ("", ".", "..")
+                       and (ROOT / name / "Cargo.toml").is_file()})
+    sources = {"files": paths, "discussion": urls, "projects": projects,
+               "areas": sorted({path.split("/")[0] for path in paths})}
+    # File links include the commit, which can change even when the full patch is identical.
+    diff = [{k: v for k, v in f.items() if k not in ("url", "previous_url")} for f in files]
+    digests = {"diff": fingerprint(diff), "guidance": fingerprint([guidance, gaps]),
+               "discussion": fingerprint([identity, discussion])}
+    return ({"pr": identity, "discussion": discussion, "files": files, "guidance": guidance,
+             "areas": sources["areas"], "projects": projects, "gaps": gaps}, sources, digests)
+
+
+def _discussion(github, repo, number):
+    comments = []
+    threads = {}
+    for item in read_comments(github, repo, number, set()):
+        author = (item["author"] or "").lower()
+        body = (item.get("body") or "").strip()
+        if (not author or item["author_type"] == "Bot" or author.endswith("[bot]")
+                or author in ("dependabot", "renovate")
+                or (body and all(COMMAND.fullmatch(line.strip())
+                                 for line in body.splitlines() if line.strip()))):
+            continue
+        comments.append(item)
+        if item["id"].startswith("inline-"):
+            root = item.get("in_reply_to_id") or int(item["id"].split("-")[1])
+            threads.setdefault(root, []).append(item)
+    if threads:
+        owner, name = repo.split("/")
+        for page in github.pages("graphql", "-f", f"query={THREADS}", "-f", f"owner={owner}",
+                                 "-f", f"name={name}", "-F", f"number={number}"):
+            for thread in page["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]:
+                root = thread["comments"]["nodes"][0]["databaseId"]
+                for item in threads.pop(root, []):
+                    item.update(resolved=thread["isResolved"], outdated=thread["isOutdated"])
+        if threads:
+            raise ValueError("Incomplete review threads")
+    return comments
+
+
+def _raw_diff(endpoint):
+    result = subprocess.run(["gh", "api", "-H", "Accept: application/vnd.github.diff", endpoint],
+                            capture_output=True, timeout=60, check=True)
+    return result.stdout.decode("utf-8")
+
+
+def _change(github, repo, base, pr):
+    head = pr["head"]["sha"]
+    endpoint = f"repos/{repo}/compare/{base}...{head}"
+    comparison = github.read(endpoint)
+    metadata = comparison["files"]
+    # GitHub caps comparison metadata at 300 files. A stack child's changed_files counts
+    # inherited files as well, so it cannot certify the scoped comparison.
+    if (not metadata or len(metadata) >= 300
+            or (base == pr["base"]["sha"] and len(metadata) != pr["changed_files"])):
+        raise ValueError("Incomplete file inventory")
+    merge_base = comparison["merge_base_commit"]["sha"]
+    if not re.fullmatch("[0-9a-f]{40}", merge_base):
+        raise ValueError("Invalid comparison base")
+
+    # Read the unified diff even when the per-file API omits patches. It also carries mode
+    # changes and rename headers that would otherwise disappear from the reuse decision.
+    sections = {}
+    for section in re.split(r"(?=^diff --git )", _raw_diff(endpoint), flags=re.M):
+        if not section:
+            continue
+        old, new = section_paths(section)
+        path = new or old
+        if not path or path in sections:
+            raise ValueError("Unrecognized diff section")
+        sections[path] = section
+
+    def link(sha, path):
+        return f"https://github.com/{repo}/blob/{sha}/{quote(path)}"
+
+    files = []
+    for entry in metadata:
+        path, status = entry["filename"], entry["status"]
+        section = sections.pop(path)
+        headers, separator, hunks = section.partition("\n@@")
+        patch = (separator + hunks).removeprefix("\n")
+        previous = entry.get("previous_filename")
+        rename = status == "renamed" and previous
+        if ((not patch and not rename) or (status == "renamed" and not previous)
+                or patch.count("\n+") != entry["additions"]
+                or patch.count("\n-") != entry["deletions"]
+                or "Binary files " in headers or "GIT binary patch" in headers):
+            raise ValueError("Incomplete patch")
+        file = {"path": path, "status": status, "patch": patch, "headers": headers,
+                "additions": entry["additions"], "deletions": entry["deletions"],
+                "url": link(merge_base if status == "removed" else head, path)}
+        if previous:
+            file.update(previous_filename=previous, previous_url=link(merge_base, previous))
+        files.append(file)
+    if sections:
+        raise ValueError("Incomplete comparison metadata")
+
+    selection = discover_guidance(ROOT, "", metadata)
+    guidance = [{"path": path, "directories": scopes, "text": (ROOT / path).read_text()}
+                for path, scopes in {"AGENTS.md": ["."], **selection.guides}.items()]
+    return files, guidance, selection.gaps
+
+
+def add_context(github, packet, repo):
+    """Bound supplementary context separately. Never shorten the patch or human feedback."""
+    gaps = packet["gaps"]
+    gaps.extend(["team membership unavailable", "no external correction history",
+                 "related stack diffs not loaded"])
+    try:
+        history = github.read(f"repos/{repo}/pulls?state=closed&sort=updated&per_page=10")
+        packet["recent_merges"] = [{"title": p["title"], "url": p["html_url"]}
+                                   for p in history if p.get("merged_at")]
+    except PublicationError:
+        gaps.append("history unavailable")
+    try:
+        head = packet["pr"]["head"]
+        runs = github.read(f"repos/{repo}/actions/runs?head_sha={head}&per_page=100")
+        packet["repository_checks"] = [
+            {key: run[key] for key in ("name", "status", "conclusion", "html_url")}
+            for run in runs["workflow_runs"]]
+        if runs["total_count"] > len(runs["workflow_runs"]):
+            gaps.append("additional workflow runs omitted")
+    except PublicationError:
+        gaps.append("repository checks unavailable")
+    for name, limit in (("guidance", 32_000), ("recent_merges", 22_000),
+                        ("repository_checks", 10_000)):
+        items = packet.get(name, [])
+        while len(json.dumps(items).encode()) > limit:
+            items.pop()
+            if f"{name} shortened" not in gaps:
+                gaps.append(f"{name} shortened")

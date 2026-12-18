@@ -10,7 +10,7 @@
 #   GATEWAY_BASE_URL  Workspace URL ending in /ai-gateway or /serving-endpoints.
 # Required repository variables:
 #   GATEWAY_HOST          Bare hostname of GATEWAY_BASE_URL, for the egress allowlist.
-#   MODEL                 Claude model for the verifier.
+#   MODEL                 Claude model for verification and classification.
 #   FINAL_REVIEW_APP_ID   Client ID of the App that submits the approval.
 # Environment "final-review" (restricted to the default branch):
 #   FINAL_REVIEW_APP_KEY  The App's private key. Only the approve job reads it.
@@ -194,7 +194,8 @@ jobs:
       verified_discussion: ${{ steps.final-review.outputs.fingerprint }}
       withhold_body: ${{ steps.final-review.outputs.withhold_body }}
     steps:
-      - name: Require GATEWAY_HOST for the egress allowlist
+      - &check-gateway
+        name: Require GATEWAY_HOST for the egress allowlist
         env:
           GATEWAY_HOST: ${{ vars.GATEWAY_HOST }}
         run: |
@@ -226,25 +227,29 @@ jobs:
             registry.npmjs.org:443
             ${{ vars.GATEWAY_HOST }}:443
 
-      - name: Check out trusted reviewer code
+      - &checkout-reviewer
+        name: Check out trusted reviewer code
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Set up Python
+      - &python
+        name: Set up Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
         with:
           python-version: "3.12"
 
-      - name: Set up Node.js
+      - &node
+        name: Set up Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38  # v6.0.0
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: .github/omnigent/package-lock.json
 
-      - name: Install AI reviewer CLIs
+      - &install-clis
+        name: Install AI reviewer CLIs
         working-directory: .github/omnigent
         run: |
           set -euo pipefail
@@ -413,3 +418,113 @@ jobs:
           BASE_SHA: ${{ needs.verify.outputs.base_sha }}
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         run: python3 .github/omnigent/verdict.py approve
+
+  # Approve and report are alternatives. A crash can also trigger report without a verdict.
+  classify:
+    name: Assess human review needs
+    needs: [authorize, verify, approve, report]
+    if: >-
+      !cancelled() &&
+      needs.authorize.outputs.allowed == 'true' &&
+      needs.verify.result == 'success' &&
+      (needs.approve.result == 'success' ||
+       (needs.report.result == 'success' && needs.verify.outputs.withhold_body != ''))
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    outputs:
+      skip: ${{ steps.assess.outputs.skip }}
+    steps:
+      - *check-gateway
+      - name: Restrict egress to reviewer and artifact services
+        uses: step-security/harden-runner@b09bb98e06d4d774595224525879c09bc6e98c40  # v2.20.1
+        with:
+          egress-policy: block
+          disable-sudo-and-containers: true
+          allowed-endpoints: >
+            api.github.com:443
+            codeload.github.com:443
+            github.com:443
+            raw.githubusercontent.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            nodejs.org:443
+            registry.npmjs.org:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+            ${{ vars.GATEWAY_HOST }}:443
+      - *checkout-reviewer
+      - *python
+      - *node
+      - *install-clis
+      - name: Assess the full scoped change
+        id: assess
+        timeout-minutes: 14
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.verify.outputs.head_sha }}
+          BASE_SHA: ${{ needs.verify.outputs.base_sha }}
+          VERDICT: ${{ needs.approve.result == 'success' && 'approved' || 'withheld' }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ASSESSMENT_PATH: ${{ runner.temp }}/assessment.json
+          MODEL: ${{ vars.MODEL }}
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.LLM_API_KEY }}
+          GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
+        run: |
+          export ANTHROPIC_BASE_URL="${GATEWAY_BASE_URL%/}/anthropic"
+          python3 .github/omnigent/classifier.py
+      - name: Save assessment for this attempt
+        if: steps.assess.outputs.skip != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: &classification-artifact classification-pr-${{ needs.authorize.outputs.pr_number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/assessment.json
+          if-no-files-found: error
+      - name: Report a failed classification job
+        if: failure()
+        run: echo 'Classification failed before the assessment could be saved.' >> "$GITHUB_STEP_SUMMARY"
+
+  publish_classification:
+    name: Update the experimental reviewer count
+    needs: [authorize, verify, classify]
+    if: >-
+      !cancelled() && needs.classify.outputs.skip != 'true' &&
+      (needs.classify.result == 'success' || needs.classify.result == 'failure')
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 10
+    concurrency:
+      group: ai-verdict-classification-${{ needs.authorize.outputs.pr_number }}
+      queue: max
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    steps:
+      - *checkout-reviewer
+      - *python
+      - name: Download only this attempt's assessment
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: *classification-artifact
+          path: ${{ runner.temp }}/classification
+      - name: Recheck the PR and publish the count or the failure
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.verify.outputs.head_sha }}
+          BASE_SHA: ${{ needs.verify.outputs.base_sha }}
+          MODEL: ${{ vars.MODEL }}
+          DOWNLOAD: ${{ steps.download.outcome }}
+          ASSESSMENT_PATH: ${{ runner.temp }}/classification/assessment.json
+        run: python3 .github/omnigent/classifier_publish.py
+      - name: Report a failed publication job
+        if: failure()
+        run: echo 'Reviewer count publication failed.' >> "$GITHUB_STEP_SUMMARY"
