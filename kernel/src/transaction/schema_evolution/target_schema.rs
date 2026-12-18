@@ -519,6 +519,9 @@ impl<'a> SchemaTransform<'a> for AnnotationReconciler<'_> {
         field: &'a StructField,
     ) -> KernelResult<Cow<'a, StructField>> {
         let reconciled = self.reconcile(field)?;
+        if let Some(current) = self.current_by_id.get(&field.required_column_mapping_id()?) {
+            validate_char_varchar_type_string(current, field)?;
+        }
         // `reconcile` changes only the metadata, so the nested fields come from `field`.
         let data_type = self.transform(field.data_type())?;
         Ok(match (reconciled, data_type) {
@@ -538,6 +541,48 @@ impl<'a> SchemaTransform<'a> for AnnotationReconciler<'_> {
     fn transform_file(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
         // The fields in a file type do not have column mapping annotations.
         Ok(Cow::Borrowed(stype))
+    }
+}
+
+/// Rejects a change to the nested field names or types of a field with
+/// `__CHAR_VARCHAR_TYPE_STRING`. The annotation holds the complete type of the field, with the
+/// names and types of its nested fields, so such a change makes the annotation incorrect.
+fn validate_char_varchar_type_string(
+    current: &StructField,
+    target: &StructField,
+) -> KernelResult<()> {
+    if !current.metadata().contains_key(CHAR_VARCHAR_TYPE_STRING) {
+        return Ok(());
+    }
+    require!(
+        same_names_and_types(current.data_type(), target.data_type()),
+        KernelError::unsupported(format!(
+            "Cannot change the nested fields of column '{}': its {CHAR_VARCHAR_TYPE_STRING} \
+             annotation contains their names and types",
+            target.name()
+        ))
+    );
+    Ok(())
+}
+
+/// Returns whether `a` and `b` have the same field names, field order, and types at all levels.
+/// Nullability and metadata are not compared.
+fn same_names_and_types(a: &DataType, b: &DataType) -> bool {
+    match (a, b) {
+        (DataType::Struct(a), DataType::Struct(b)) => {
+            a.num_fields() == b.num_fields()
+                && a.fields().zip(b.fields()).all(|(a, b)| {
+                    a.name() == b.name() && same_names_and_types(a.data_type(), b.data_type())
+                })
+        }
+        (DataType::Array(a), DataType::Array(b)) => {
+            same_names_and_types(a.element_type(), b.element_type())
+        }
+        (DataType::Map(a), DataType::Map(b)) => {
+            same_names_and_types(a.key_type(), b.key_type())
+                && same_names_and_types(a.value_type(), b.value_type())
+        }
+        _ => a == b,
     }
 }
 
@@ -693,6 +738,26 @@ mod tests {
     use super::*;
     use crate::schema::{ArrayType, DataType, MapType, MetadataValue};
 
+    fn assert_schema_error(error: &KernelError, expected: &str) {
+        assert!(
+            matches!(
+                error.without_backtrace(),
+                KernelError::Schema(message) if message.contains(expected)
+            ),
+            "{error}"
+        );
+    }
+
+    fn assert_unsupported_error(error: &KernelError, expected: &str) {
+        assert!(
+            matches!(
+                error.without_backtrace(),
+                KernelError::Unsupported(message) if message.contains(expected)
+            ),
+            "{error}"
+        );
+    }
+
     fn field_with_id(id: i64, annotations: &[(&str, &str)]) -> StructField {
         StructField::nullable("c", DataType::STRING)
             .add_metadata([
@@ -765,13 +830,7 @@ mod tests {
             result.unwrap();
         } else {
             let error = result.unwrap_err();
-            assert!(
-                matches!(
-                    error.without_backtrace(),
-                    KernelError::Schema(m) if m.contains("allowColumnDefaults")
-                ),
-                "{error}"
-            );
+            assert_schema_error(&error, "allowColumnDefaults");
         }
     }
 
@@ -788,13 +847,7 @@ mod tests {
         #[values(EXISTS_DEFAULT, CHAR_VARCHAR_TYPE_STRING, CHAR_VARCHAR_COLLATIONS)] key: &str,
     ) {
         let error = reconcile(&[(key, "a")], &[(key, "b")]).unwrap_err();
-        assert!(
-            matches!(
-                error.without_backtrace(),
-                KernelError::Schema(message) if message.contains(key)
-            ),
-            "{error}"
-        );
+        assert_schema_error(&error, key);
     }
 
     fn annotation_value(key: &ColumnMetadataKey, id: i64) -> MetadataValue {
@@ -831,13 +884,7 @@ mod tests {
         // THEN: an omitted or equal value is kept, and a different value is rejected
         if target == Some(6) {
             let error = result.unwrap_err();
-            assert!(
-                matches!(
-                    error.without_backtrace(),
-                    KernelError::Schema(m) if m.contains(key.as_ref())
-                ),
-                "{error}"
-            );
+            assert_schema_error(&error, key.as_ref());
         } else {
             let schema = result.unwrap();
             let field = schema.fields().next().unwrap();
@@ -848,8 +895,8 @@ mod tests {
         }
     }
 
-    fn wrapped(inner: StructField, container: &str) -> StructField {
-        let inner = StructType::try_new([inner]).unwrap();
+    fn wrapped(inner: impl IntoIterator<Item = StructField>, container: &str) -> StructField {
+        let inner = StructType::try_new(inner).unwrap();
         let data_type: DataType = match container {
             "struct" => inner.into(),
             "array" => ArrayType::new(inner, true).into(),
@@ -880,12 +927,12 @@ mod tests {
         #[values(None, Some("'b'"))] target_default: Option<&str>,
     ) {
         // GIVEN: a nested field with `EXISTS_DEFAULT`
-        let current = wrapped(field_with_id(2, &[(EXISTS_DEFAULT, "'a'")]), container);
+        let current = wrapped([field_with_id(2, &[(EXISTS_DEFAULT, "'a'")])], container);
         let annotations: Vec<_> = target_default
             .map(|v| (EXISTS_DEFAULT, v))
             .into_iter()
             .collect();
-        let target = wrapped(field_with_id(2, &annotations), container);
+        let target = wrapped([field_with_id(2, &annotations)], container);
 
         // WHEN: the target is reconciled
         let result = reconcile_fields(current, target);
@@ -898,14 +945,69 @@ mod tests {
             ),
             Some(_) => {
                 let error = result.unwrap_err();
-                assert!(
-                    matches!(
-                        error.without_backtrace(),
-                        KernelError::Schema(m) if m.contains(EXISTS_DEFAULT)
-                    ),
-                    "{error}"
-                );
+                assert_schema_error(&error, EXISTS_DEFAULT);
             }
+        }
+    }
+
+    fn add_comment(children: Vec<StructField>) -> Vec<StructField> {
+        children
+            .into_iter()
+            .map(|child| child.add_metadata([("comment", "new")]))
+            .collect()
+    }
+
+    fn rename_child(mut children: Vec<StructField>) -> Vec<StructField> {
+        children[0] = children[0].with_name("d");
+        children
+    }
+
+    fn add_child(mut children: Vec<StructField>) -> Vec<StructField> {
+        children.push(field_with_id(3, &[]).with_name("e"));
+        children
+    }
+
+    fn drop_child(mut children: Vec<StructField>) -> Vec<StructField> {
+        children.pop();
+        children
+    }
+
+    fn change_child_type(mut children: Vec<StructField>) -> Vec<StructField> {
+        children[0] = StructField {
+            data_type: DataType::INTEGER,
+            ..children[0].clone()
+        };
+        children
+    }
+
+    #[rstest]
+    #[case::comment_changes(add_comment, true)]
+    #[case::nested_field_renamed(rename_child, false)]
+    #[case::nested_field_added(add_child, false)]
+    #[case::nested_field_dropped(drop_child, false)]
+    #[case::nested_type_changed(change_child_type, false)]
+    fn nested_fields_of_a_char_varchar_column_cannot_change(
+        #[values("struct", "array", "map")] container: &str,
+        #[case] change: fn(Vec<StructField>) -> Vec<StructField>,
+        #[case] accepted: bool,
+    ) {
+        // GIVEN: a column with `__CHAR_VARCHAR_TYPE_STRING` and two nested fields
+        let children = vec![field_with_id(1, &[]), field_with_id(2, &[]).with_name("x")];
+        let with_type_string = |field: StructField| {
+            field.add_metadata([(CHAR_VARCHAR_TYPE_STRING, "struct<c:varchar(5),x:string>")])
+        };
+        let current = with_type_string(wrapped(children.clone(), container));
+        let target = with_type_string(wrapped(change(children), container));
+
+        // WHEN: the target is reconciled
+        let result = reconcile_fields(current, target);
+
+        // THEN: a metadata change is accepted, and a change to the nested names or types is
+        // rejected
+        if accepted {
+            result.unwrap();
+        } else {
+            assert_unsupported_error(&result.unwrap_err(), CHAR_VARCHAR_TYPE_STRING);
         }
     }
 
@@ -974,13 +1076,7 @@ mod tests {
 
         // THEN: the rename is rejected for the expected reason
         let error = result.unwrap_err();
-        assert!(
-            matches!(
-                error.without_backtrace(),
-                KernelError::Unsupported(m) if m.contains(reason)
-            ),
-            "{error}"
-        );
+        assert_unsupported_error(&error, reason);
     }
 
     /// A table with `c` (ID 1), `x` (ID 2), and a struct `s` (ID 3) with a field `a` (ID 4).
@@ -1095,13 +1191,7 @@ mod tests {
             }
             Err(error) => {
                 assert!(!accepted, "{error}");
-                assert!(
-                    matches!(
-                        error.without_backtrace(),
-                        KernelError::Schema(m) if m.contains("__COLLATIONS")
-                    ),
-                    "{error}"
-                );
+                assert_schema_error(&error, "__COLLATIONS");
             }
         }
     }

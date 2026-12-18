@@ -218,6 +218,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///   check the constraint expressions.
     /// - A column with `__CHAR_VARCHAR_COLLATIONS` cannot be renamed, because Delta does not define
     ///   the format of its paths.
+    /// - A column with `__CHAR_VARCHAR_TYPE_STRING` cannot change the names or types of its nested
+    ///   fields, because the annotation contains them.
     ///
     /// # Table feature limitations
     ///

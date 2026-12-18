@@ -513,6 +513,62 @@ async fn with_schema_renames_a_collated_column(
 }
 
 #[rstest]
+#[case::rename_the_column(Some("t"), None, None)]
+#[case::rename_a_nested_field(None, Some("b"), Some("__CHAR_VARCHAR_TYPE_STRING"))]
+#[tokio::test]
+async fn with_schema_keeps_the_nested_fields_of_a_char_varchar_column(
+    #[case] new_name: Option<&str>,
+    #[case] new_nested_name: Option<&str>,
+    #[case] error_contains: Option<&str>,
+) -> Result<()> {
+    // GIVEN: a struct column `s` whose `__CHAR_VARCHAR_TYPE_STRING` names its nested field `a`
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let type_string = ("__CHAR_VARCHAR_TYPE_STRING", "struct<a:varchar(5)>");
+    let inner = StructType::try_new([StructField::nullable("a", DataType::STRING)])?;
+    let schema = Arc::new(StructType::try_new([
+        StructField::nullable("id", DataType::INTEGER),
+        StructField::nullable("s", inner).add_metadata([type_string]),
+    ])?);
+    let v0 = create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        &[("delta.columnMapping.mode", "name")],
+    )?;
+
+    // WHEN: `s` is renamed, or its nested field `a` is renamed
+    let target = map_field(&v0.schema(), "s", |field| {
+        let DataType::Struct(inner) = field.data_type() else {
+            panic!("s is a struct")
+        };
+        let inner = match new_nested_name {
+            Some(name) => StructType::try_new(inner.fields().map(|f| f.with_name(name))).unwrap(),
+            None => inner.as_ref().clone(),
+        };
+        with_data_type(field, inner).with_name(new_name.unwrap_or("s"))
+    });
+    let result = build_alter(&v0, target, engine.as_ref());
+
+    // THEN: a rename of `s` keeps the annotation, and a rename of `a` is rejected
+    if let Some(message) = error_contains {
+        assert_result_error_with_message(result, message);
+        return Ok(());
+    }
+    result?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_committed();
+    let fresh: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(
+        fresh
+            .schema()
+            .field("t")
+            .and_then(|field| field.metadata().get(type_string.0)),
+        Some(&MetadataValue::from(type_string.1))
+    );
+    Ok(())
+}
+
+#[rstest]
 #[case::file(DataType::file_type())]
 #[case::variant(DataType::unshredded_variant())]
 #[tokio::test]
