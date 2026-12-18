@@ -286,6 +286,54 @@ fn scan_scope_on_name_mode_table_ignores_append_to_another_partition() {
 }
 
 #[test]
+fn rebased_transaction_that_declares_the_reads_of_its_first_scan_fails_detection() {
+    // GIVEN a T that deletes partition `a` and reads the scan of version 1, and a winner that
+    // appends to partition `b`, so T rebases without a conflict
+    let (url, _dir) = kernel_table();
+    let engine = test_engine();
+    let first_snapshot = snapshot_at(&url, 1);
+    let (loser, inputs) = delete_partition_a(&first_snapshot, &engine);
+    let first_scan = first_snapshot
+        .clone()
+        .scan_builder()
+        .with_predicate(Some(partition_a()))
+        .build()
+        .unwrap();
+    let first_reads = read_files_of(&first_scan, &engine).unwrap();
+    assert_eq!(
+        commit_adds(&url, "part", &[("part=b/winner.parquet", "b")]),
+        2
+    );
+    let view = commit_expecting_conflict(loser, &engine);
+    assert!(matches!(
+        detect_winners(&engine, &view, &inputs).unwrap(),
+        ConflictDetection::NoConflict(_)
+    ));
+
+    let (latest, committer) = view.into_next_attempt(&engine).unwrap();
+    assert_eq!(latest.version(), 2);
+    let mut second = latest
+        .clone()
+        .update_table(UpdateTableOperation::Delete, "Test/1.0", true)
+        .build(&engine, committer)
+        .unwrap();
+    // WHEN the second attempt declares the reads of the scan of version 1, which is not its read
+    // snapshot, and a second winner appends to partition `b` after that
+    let stale_inputs = TxnInputs::new(&latest, UpdateTableOperation::Delete)
+        .unwrap()
+        .with_reads(Reads::new(ReadScope::Files(first_reads)));
+    assert_eq!(
+        commit_adds(&url, "part", &[("part=b/second.parquet", "b")]),
+        3
+    );
+    second.ack_row_tracking_preservation();
+    let view = second.commit(&engine).unwrap().unwrap_conflicted();
+    // THEN detection rejects the stale reads.
+    let result = detect_winners(&engine, &view, &stale_inputs);
+    assert_error(result, ExpectedError::InvalidState);
+}
+
+#[test]
 fn non_conflicting_winner_is_rebased_and_loser_commits() {
     // GIVEN a T that deletes partition `a`, and a winner that appends to partition `b`
     let (url, _dir) = kernel_table();
@@ -434,6 +482,28 @@ fn two_partition_columns_must_both_match(
     // THEN T conflicts only when the winner's partition matches both columns of the read scope
     let detection = detect_winners(&engine, &view, &inputs).unwrap();
     assert_eq!(outcome(detection), expected);
+}
+
+/// A blind append of one file in partition `part=value`, staged on `snapshot`. Returns the
+/// transaction and the inputs of T, which declare that T reads nothing.
+fn blind_append(
+    snapshot: &SnapshotRef,
+    engine: &dyn Engine,
+    path: &str,
+    value: &str,
+) -> (Transaction, TxnInputs) {
+    let mut txn = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::Write, "Test/1.0", true)
+        .with_blind_append()
+        .build(engine, Box::new(FileSystemCommitter::new()))
+        .unwrap();
+    let inputs = TxnInputs::new(snapshot, UpdateTableOperation::Write)
+        .unwrap()
+        .with_blind_append(true)
+        .with_reads(Reads::new(ReadScope::Nothing));
+    let inputs = stage_add(&mut txn, inputs, "part", path, value);
+    (txn, inputs)
 }
 
 /// T adds a file under the path of an existing file, with no remove and no declared reads. A
@@ -840,6 +910,95 @@ fn read_delete_race_conflicts_with_the_winner_remove() {
     assert_eq!(detection, expected);
 }
 
+/// Two blind appends race. T doesn't conflict, so it rebases, appends again and commits.
+#[test]
+fn blind_append_race_rebases_and_commits() {
+    let (url, _dir) = kernel_table();
+    let engine = test_engine();
+    let snapshot = snapshot_at(&url, 1);
+    let (loser, inputs) = blind_append(&snapshot, &engine, "part=b/loser.parquet", "b");
+    let (winner, _) = blind_append(&snapshot, &engine, "part=a/winner.parquet", "a");
+    assert_eq!(
+        winner
+            .commit(&engine)
+            .unwrap()
+            .unwrap_committed()
+            .commit_version(),
+        2
+    );
+
+    let view = commit_expecting_conflict(loser, &engine);
+    let detection = detect_winners(&engine, &view, &inputs).unwrap();
+    assert_eq!(outcome(detection), None);
+
+    let (latest, committer) = view.into_next_attempt(&engine).unwrap();
+    assert_eq!(latest.version(), 2);
+    let mut rebased = latest
+        .clone()
+        .update_table(UpdateTableOperation::Write, "Test/1.0", true)
+        .with_blind_append()
+        .build(&engine, committer)
+        .unwrap();
+    let rebased_inputs = TxnInputs::new(&latest, UpdateTableOperation::Write)
+        .unwrap()
+        .with_blind_append(true)
+        .with_reads(Reads::new(ReadScope::Nothing));
+    let _ = stage_add(
+        &mut rebased,
+        rebased_inputs,
+        "part",
+        "part=b/loser-rebased.parquet",
+        "b",
+    );
+    let committed = rebased.commit(&engine).unwrap().unwrap_committed();
+    assert_eq!(committed.commit_version(), 3);
+}
+
+/// After a rebase, the engine declares its reads again. A second winner that appends to a read
+/// partition then conflicts with the rebased transaction.
+#[test]
+fn second_winner_conflicts_with_the_reads_declared_after_the_rebase() {
+    // GIVEN a T that removes partition `a`, and a first winner that appends to partition `b`, so
+    // T rebases
+    let (url, _dir) = kernel_table();
+    let engine = test_engine();
+    let (loser, inputs) = delete_partition_a(&snapshot_at(&url, 1), &engine);
+    commit_adds(&url, "part", &[("part=b/winner-1.parquet", "b")]);
+    let view = commit_expecting_conflict(loser, &engine);
+    assert_eq!(
+        outcome(detect_winners(&engine, &view, &inputs).unwrap()),
+        None
+    );
+
+    let (latest, committer) = view.into_next_attempt(&engine).unwrap();
+    let mut rebased = latest
+        .clone()
+        .update_table(UpdateTableOperation::Delete, "Test/1.0", true)
+        .build(&engine, committer)
+        .unwrap();
+    let rebased_inputs = stage_removals(
+        &mut rebased,
+        &latest,
+        &engine,
+        Some(partition_a()),
+        UpdateTableOperation::Delete,
+        true,
+    );
+    rebased.ack_row_tracking_preservation();
+    // WHEN a second winner appends to partition `a`, which the rebased T reads
+    commit_adds(&url, "part", &[("part=a/winner-2.parquet", "a")]);
+    let view = commit_expecting_conflict(rebased, &engine);
+
+    // THEN the second winner conflicts with the reads that the rebased T declared after the first
+    let detection = detect_winners(&engine, &view, &rebased_inputs).unwrap();
+    let expected = ConflictDetection::Conflict(Conflict {
+        version: 3,
+        operation: Some("WRITE".into()),
+        kind: ConflictKind::File(FileCheck::ReadAppend),
+    });
+    assert_eq!(detection, expected);
+}
+
 #[rstest]
 #[case::file_append_in_read_partition(Some("a"), Some(ConflictKind::File(FileCheck::ReadAppend)))]
 #[case::file_append_in_other_partition(Some("b"), None)]
@@ -923,6 +1082,72 @@ fn second_conflict_after_rebase_checks_the_reads_declared_for_the_next_attempt(
         None => ConflictDetection::NoConflict(NoConflict { version: 3 }),
     };
     assert_eq!(actual, expected);
+}
+
+/// The rebased commit takes row IDs above the winner's high-water mark, and an in-commit timestamp
+/// after the winner's.
+#[test]
+fn rebased_commit_takes_row_ids_and_timestamp_after_the_winner() {
+    // GIVEN a T that adds a file to partition `a`, and a winner that commits first with a file in
+    // partition `b`, so T rebases
+    let (url, _dir) = kernel_table();
+    let engine = test_engine();
+    let snapshot = snapshot_at(&url, 1);
+    let mut loser = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::Write, "Test/1.0", true)
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap();
+    let inputs = stage_add(
+        &mut loser,
+        TxnInputs::new(&snapshot, UpdateTableOperation::Write)
+            .unwrap()
+            .with_reads(Reads::new(ReadScope::Nothing)),
+        "part",
+        "part=a/loser.parquet",
+        "a",
+    );
+    commit_adds(&url, "part", &[("part=b/winner.parquet", "b")]);
+    let view = commit_expecting_conflict(loser, &engine);
+    assert_eq!(
+        outcome(detect_winners(&engine, &view, &inputs).unwrap()),
+        None
+    );
+
+    let (latest, committer) = view.into_next_attempt(&engine).unwrap();
+    let mut rebased = latest
+        .clone()
+        .update_table(UpdateTableOperation::Write, "Test/1.0", true)
+        .build(&engine, committer)
+        .unwrap();
+    let rebased_inputs = TxnInputs::new(&latest, UpdateTableOperation::Write)
+        .unwrap()
+        .with_reads(Reads::new(ReadScope::Nothing));
+    let _ = stage_add(
+        &mut rebased,
+        rebased_inputs,
+        "part",
+        "part=a/loser-rebased.parquet",
+        "a",
+    );
+    assert_eq!(
+        rebased
+            .commit(&engine)
+            .unwrap()
+            .unwrap_committed()
+            .commit_version(),
+        3
+    );
+
+    // THEN the rebased commit's row IDs and in-commit timestamp follow the winner's
+    let winner_high_water_mark = row_id_high_water_mark(&url, 2);
+    let base_row_id = base_row_id(&url, 3, "part=a/loser-rebased.parquet");
+    assert!(
+        base_row_id > winner_high_water_mark,
+        "base row ID {base_row_id} must follow the winner's high-water mark \
+         {winner_high_water_mark}"
+    );
+    assert!(in_commit_timestamp(&url, 3) > in_commit_timestamp(&url, 2));
 }
 
 /// A table partitioned by the TIMESTAMP column `ts`, with one file at `2026-10-01 08:00:00` and one
