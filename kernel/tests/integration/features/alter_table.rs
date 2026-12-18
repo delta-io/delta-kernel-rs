@@ -2359,3 +2359,75 @@ async fn type_widening_reads_partition_values_written_before_the_change() -> del
     assert_eq!(rows, [(1, 500), (2, 125)]);
     Ok(())
 }
+
+#[rstest]
+#[case::v2("icebergCompatV2", "delta.enableIcebergCompatV2")]
+#[case::v3("icebergCompatV3", "delta.enableIcebergCompatV3")]
+fn iceberg_compat_tables_change_column_types_only_to_iceberg_widenings(
+    #[case] iceberg_compat: &str,
+    #[case] enable_iceberg_compat: &str,
+) -> delta_kernel::Result<()> {
+    // GIVEN: a table with type widening and IcebergCompat enabled, with an integer `id` column
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let properties = [
+        (enable_iceberg_compat, "true"),
+        ("delta.enableTypeWidening", "true"),
+    ];
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &properties)?;
+    let change_id_to = |new_type| SchemaOperation::ChangeType {
+        column: column_name!("id"),
+        old_type: DataType::INTEGER,
+        new_type,
+    };
+    let alter = |operations: Vec<SchemaOperation>| {
+        snapshot
+            .clone()
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_schema_changes(operations)?
+            .build(engine.as_ref())
+    };
+
+    // WHEN: `id` changes to double, a widening only Delta allows
+    let result = alter(vec![change_id_to(DataType::DOUBLE)]);
+
+    // THEN: building fails with a schema error naming the IcebergCompat feature
+    let Err(Error::Kernel(error @ KernelError::Schema(_))) = result else {
+        panic!("expected a schema error, got {result:?}");
+    };
+    assert!(
+        error.to_string().contains(&format!(
+            "{iceberg_compat} does not support type change on field 'id': integer -> double"
+        )),
+        "unexpected error: {error}"
+    );
+
+    // WHEN: `id` changes to long, which Iceberg allows, together with an added column
+    let result = alter(vec![
+        change_id_to(DataType::LONG),
+        SchemaOperation::add_column(None, StructField::nullable("extra", DataType::STRING)),
+    ]);
+
+    // THEN: building fails, because IcebergCompat tables still take no other schema changes
+    assert_result_error_with_message(
+        result,
+        &format!("Schema changes are not yet supported on tables with {iceberg_compat} enabled"),
+    );
+
+    // WHEN: `id` changes to long on its own
+    let committed =
+        alter(vec![change_id_to(DataType::LONG)])?.commit(engine.as_ref(), &FileSystemCommitter)?;
+
+    // THEN: the commit succeeds, and a fresh snapshot has `id` as long, with the change recorded
+    assert!(committed.is_committed());
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let id = snapshot.schema().field("id").unwrap().clone();
+    assert_eq!(id.data_type(), &DataType::LONG);
+    assert_eq!(
+        id.metadata().get(ColumnMetadataKey::TypeChanges.as_ref()),
+        Some(&MetadataValue::Other(
+            json!([{"fromType": "integer", "toType": "long"}])
+        ))
+    );
+    Ok(())
+}

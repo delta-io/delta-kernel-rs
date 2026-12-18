@@ -351,38 +351,11 @@ fn type_change_follows_the_protocol_list(
 #[case::disabled(&[TableFeature::TypeWidening], &[("delta.enableTypeWidening", "false")])]
 #[case::preview_only(&[TableFeature::TypeWideningPreview], &[TYPE_WIDENING_ENABLED])]
 #[case::unsupported(&[], &[TYPE_WIDENING_ENABLED])]
-#[case::iceberg_compat_v2_not_enabled(
-    &[TableFeature::TypeWidening, TableFeature::ColumnMapping, TableFeature::IcebergCompatV2],
-    &[TYPE_WIDENING_ENABLED]
-)]
-#[case::iceberg_compat_v2_disabled(
-    &[TableFeature::TypeWidening, TableFeature::ColumnMapping, TableFeature::IcebergCompatV2],
-    &[TYPE_WIDENING_ENABLED, ("delta.enableIcebergCompatV2", "false")]
-)]
-#[case::iceberg_compat_v3(
-    &[
-        TableFeature::TypeWidening,
-        TableFeature::ColumnMapping,
-        TableFeature::RowTracking,
-        TableFeature::DomainMetadata,
-        TableFeature::IcebergCompatV3,
-    ],
-    &[TYPE_WIDENING_ENABLED, ("delta.enableRowTracking", "true")]
-)]
-#[case::iceberg_compat_v1(
-    &[TableFeature::TypeWidening, TableFeature::ColumnMapping, TableFeature::IcebergCompatV1],
-    &[TYPE_WIDENING_ENABLED, ("delta.enableIcebergCompatV1", "true")]
-)]
-#[case::iceberg_compat_v2(
-    &[TableFeature::TypeWidening, TableFeature::ColumnMapping, TableFeature::IcebergCompatV2],
-    &[TYPE_WIDENING_ENABLED, ("delta.enableIcebergCompatV2", "true")]
-)]
-fn type_change_requires_enabled_stable_type_widening_and_no_iceberg_compat(
+fn type_change_requires_enabled_stable_type_widening(
     #[case] features: &[TableFeature],
     #[case] properties: &[(&str, &str)],
 ) {
-    // GIVEN: a table without stable type widening enabled, or whose protocol supports
-    // IcebergCompat.
+    // GIVEN: a table without stable type widening enabled.
     let table = table_for_change(features, properties);
     // WHEN: the `integer -> long` widening of column `i` is checked.
     let change = SchemaOperation::ChangeType {
@@ -404,6 +377,38 @@ fn other_operations_are_left_to_the_transaction_build() {
     };
     // THEN: it is allowed, since only type changes are checked at analysis time.
     assert!(table.is_schema_operation_allowed(&change));
+}
+
+#[rstest]
+#[case::no_iceberg(&[], true)]
+#[case::iceberg_compat_v1(&[TableFeature::IcebergCompatV1], false)]
+#[case::iceberg_compat_v2(&[TableFeature::IcebergCompatV2], false)]
+#[case::iceberg_compat_v3(&[TableFeature::IcebergCompatV3], false)]
+#[case::iceberg_native_v4_preview(&[TableFeature::IcebergNativeV4Preview], false)]
+#[case::iceberg_native_v4(&[TableFeature::IcebergNativeV4], false)]
+#[case::iceberg_native_v4_dev(&[TableFeature::IcebergNativeV4Dev], false)]
+fn iceberg_tables_allow_only_iceberg_widenings(
+    #[case] iceberg: &[TableFeature],
+    #[case] delta_only_widening_allowed: bool,
+) {
+    // GIVEN: a table with stable type widening enabled whose protocol supports the `iceberg`
+    // features, without enabling them.
+    let features = [TableFeature::TypeWidening, TableFeature::ColumnMapping];
+    let features: Vec<_> = features.iter().chain(iceberg).cloned().collect();
+    let table = table_for_change(&features, &[TYPE_WIDENING_ENABLED]);
+    let allowed = |new_type| {
+        let change = SchemaOperation::ChangeType {
+            column: ColumnName::new(["i"]),
+            old_type: DataType::INTEGER,
+            new_type,
+        };
+        table.is_schema_operation_allowed(&change)
+    };
+    // WHEN: column `i` is checked for `integer -> long`, which Iceberg allows, and for
+    // `integer -> double`, which only Delta allows.
+    // THEN: `integer -> long` is allowed, and `integer -> double` only without Iceberg support.
+    assert!(allowed(DataType::LONG));
+    assert_eq!(allowed(DataType::DOUBLE), delta_only_widening_allowed);
 }
 
 fn type_widening_table(features: &[TableFeature]) -> TableConfiguration {
@@ -592,6 +597,56 @@ fn disallowed_type_change_fails(
         panic!("expected a Delta error, got {result:?}");
     };
     assert_eq!(error.name(), "DELTA_UNSUPPORTED_ALTER_TABLE_CHANGE_COL_OP");
+}
+
+#[rstest]
+fn iceberg_tables_reject_widenings_iceberg_does_not_allow(
+    #[values(
+        TableFeature::IcebergCompatV1,
+        TableFeature::IcebergCompatV2,
+        TableFeature::IcebergCompatV3,
+        TableFeature::IcebergNativeV4Preview,
+        TableFeature::IcebergNativeV4,
+        TableFeature::IcebergNativeV4Dev
+    )]
+    iceberg: TableFeature,
+) {
+    // GIVEN: a type widening table whose protocol supports an IcebergCompat or icebergNativeV4
+    // feature.
+    let table = type_widening_table(&[TableFeature::TypeWidening, iceberg.clone()]);
+
+    // WHEN: the `integer -> long` widening Iceberg allows is applied to column `i`.
+    let (evolved, staged) = evolve_table_config(
+        &table,
+        vec![change_type(&["i"], DataType::INTEGER, DataType::LONG)],
+    )
+    .unwrap();
+
+    // THEN: it is staged and recorded.
+    assert_eq!(staged.len(), 1);
+    assert_eq!(
+        type_changes(&evolved.logical_schema(), &["i"]),
+        Some(MetadataValue::Other(
+            json!([{"fromType": "integer", "toType": "long"}])
+        ))
+    );
+
+    // WHEN: the `integer -> double` widening only Delta allows is applied to column `i`.
+    let result = evolve_table_config(
+        &table,
+        vec![change_type(&["i"], DataType::INTEGER, DataType::DOUBLE)],
+    );
+
+    // THEN: it fails with a schema error naming the Iceberg feature, the column and both types.
+    let Err(Error::Kernel(error @ KernelError::Schema(_))) = result else {
+        panic!("expected a schema error, got {result:?}");
+    };
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Schema error: {iceberg} does not support type change on field 'i': integer -> double"
+        )
+    );
 }
 
 #[rstest]

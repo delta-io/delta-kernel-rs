@@ -22,7 +22,8 @@ pub(crate) use iceberg_compat::v3::V3_VALIDATOR;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 pub(crate) use iceberg_compat::v4::V4_VALIDATOR;
 pub(crate) use iceberg_compat::{
-    IcebergCompatValidationContext, validate_iceberg_compat_if_needed,
+    IcebergCompatValidationContext, is_iceberg_allowed_type_change,
+    validate_iceberg_compat_if_needed,
 };
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
@@ -31,7 +32,7 @@ pub(crate) use timestamp_ntz::{
     schema_contains_timestamp_ntz, validate_timestamp_ntz_feature_support,
 };
 pub(crate) use type_widening::{
-    StagedTypeChange, TypeChange, check_recorded_type_changes, check_staged_type_changes,
+    StagedTypeChange, check_recorded_type_changes, check_staged_type_changes,
     is_allowed_type_change, is_column_type_change_allowed, record_type_changes, stage_type_changes,
     validate_type_changes_readable,
 };

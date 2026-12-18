@@ -10,11 +10,10 @@ pub(crate) mod v3;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 pub(crate) mod v4;
 
-use crate::expressions::ColumnName;
 use crate::schema::PrimitiveType::{Byte, Decimal, Double, Float, Integer, Long, Short};
 use crate::schema::{ColumnMetadataKey, DataType, StructField};
 use crate::table_configuration::TableConfiguration;
-use crate::table_features::{TableFeature, TypeChange};
+use crate::table_features::{TableFeature, check_recorded_type_changes, is_allowed_type_change};
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::{KernelError, KernelResult};
 
@@ -226,7 +225,7 @@ impl<'a> SchemaTransform<'a> for LegacyNestedIdsVisitor {
 /// The widenings legal under Iceberg V2, and therefore under `icebergCompatV1`/`V2`.
 /// `icebergCompatV3` currently also permits exactly this set; if V3 ever allows additional
 /// widenings those must be added separately, not by expanding this list.
-fn is_iceberg_allowed_type_change(from: &DataType, to: &DataType) -> bool {
+pub(crate) fn is_iceberg_allowed_type_change(from: &DataType, to: &DataType) -> bool {
     match (from, to) {
         (DataType::Primitive(Byte), DataType::Primitive(Short | Integer | Long)) => true,
         (DataType::Primitive(Short), DataType::Primitive(Integer | Long)) => true,
@@ -240,18 +239,29 @@ fn is_iceberg_allowed_type_change(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-/// The error for a recorded type change that Iceberg schema evolution doesn't allow.
-fn iceberg_type_change_error(
+/// Fails with a schema error if the table records a type widening that Iceberg schema evolution
+/// doesn't allow. Like Delta Spark, skips recorded changes that aren't widenings: changes that keep
+/// the type, such as `char(n)` -> `string`, and changes the type widening protocol doesn't allow,
+/// which the type widening reader check rejects when the table loads.
+///
+/// Like Delta Spark, this runs only when the feature is enabled. New type changes are limited
+/// whenever the protocol supports the feature; see `is_column_type_change_allowed`.
+pub(super) fn check_iceberg_type_changes(
+    tc: &TableConfiguration,
     version: IcebergCompatVersion,
-    owning_path: &ColumnName,
-    change: &TypeChange,
-) -> KernelError {
-    KernelError::schema(format!(
-        "{} does not support type change on field '{owning_path}': {} -> {}",
+) -> KernelResult<()> {
+    let is_allowed = |from: &DataType, to: &DataType| {
+        from == to || !is_allowed_type_change(from, to) || is_iceberg_allowed_type_change(from, to)
+    };
+    let Some((path, change)) = check_recorded_type_changes(tc, is_allowed)? else {
+        return Ok(());
+    };
+    Err(KernelError::schema(format!(
+        "{} does not support type change on field '{path}': {} -> {}",
         version.as_table_feature(),
         change.from_type,
         change.to_type,
-    ))
+    )))
 }
 
 #[cfg(test)]

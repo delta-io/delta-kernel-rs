@@ -1,14 +1,13 @@
 //! IcebergCompatV2 checks.
 
 use super::{
-    IcebergCompatCheck, IcebergCompatValidator, IcebergCompatVersion, check_no_legacy_nested_ids,
-    check_only_supported_types, iceberg_type_change_error, is_iceberg_allowed_type_change,
+    IcebergCompatCheck, IcebergCompatValidator, IcebergCompatVersion, check_iceberg_type_changes,
+    check_no_legacy_nested_ids, check_only_supported_types,
 };
 use crate::KernelResult;
 use crate::schema::DataType;
 use crate::schema::PrimitiveType::*;
 use crate::table_configuration::TableConfiguration;
-use crate::table_features::check_recorded_type_changes;
 
 /// V2 invariants paired with the version constant. Fed to
 /// [`super::validate_iceberg_compat_if_needed`].
@@ -53,25 +52,14 @@ fn check_v2_supported_types(tc: &TableConfiguration) -> KernelResult<()> {
     )
 }
 
-/// Validates that historical type changes on an IcebergCompatV2 table are compatible with Iceberg
-/// schema evolution rules.
+/// Validates that the type widenings recorded on an IcebergCompatV2 table are ones Iceberg
+/// schema evolution allows. See [`super::check_iceberg_type_changes`].
 ///
-/// This is a write-side guard because unsupported type changes do not prevent Delta reads. They
-/// only violate the IcebergCompatV2 writer contract that the table remains convertible to Iceberg.
-///
-/// # Errors
-///
-/// Returns an error if `delta.typeChanges` metadata is malformed, or if any recorded type change
-/// is outside Iceberg V2's allowed widening list.
+/// This is a write-side guard: Delta can read a table with any widening the type widening protocol
+/// allows, but a widening Iceberg doesn't allow breaks the IcebergCompatV2 writer contract that
+/// the table remains convertible to Iceberg.
 fn iceberg_compat_v2_type_changes_validation(tc: &TableConfiguration) -> KernelResult<()> {
-    if let Some((path, change)) = check_recorded_type_changes(tc, is_iceberg_allowed_type_change)? {
-        return Err(iceberg_type_change_error(
-            IcebergCompatVersion::V2,
-            &path,
-            &change,
-        ));
-    }
-    Ok(())
+    check_iceberg_type_changes(tc, IcebergCompatVersion::V2)
 }
 
 #[cfg(test)]
@@ -173,6 +161,9 @@ mod tests {
     #[case::integer_long("integer", "long")]
     #[case::float_double("float", "double")]
     #[case::decimal_same_scale("decimal(10,2)", "decimal(20,2)")]
+    // Changes that keep the type aren't widenings, so the check skips them like Delta Spark does.
+    #[case::char_string("char(5)", "string")]
+    #[case::varchar_string("varchar(3)", "string")]
     fn v2_type_change_validation_allows_iceberg_promotions(
         #[case] from_type: &str,
         #[case] to_type: &str,

@@ -19,7 +19,7 @@ use crate::schema::{
     ColumnMetadataKey, DataType, DecimalType, MetadataValue, SchemaRef, StructField, StructType,
 };
 use crate::table_configuration::TableConfiguration;
-use crate::table_features::TableFeature;
+use crate::table_features::{TableFeature, is_iceberg_allowed_type_change};
 use crate::transaction::SchemaOperation;
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
@@ -66,24 +66,49 @@ pub(crate) fn is_allowed_type_change(from: &DataType, to: &DataType) -> bool {
 }
 
 /// Returns whether the table allows changing a column's type from `old_type` to `new_type`: stable
-/// type widening is enabled, the protocol doesn't support IcebergCompat, and
-/// [`is_allowed_type_change`] allows the change. It trusts the caller's `old_type`.
+/// type widening is enabled, [`is_allowed_type_change`] allows the change, and no Iceberg feature
+/// the protocol supports rejects it (see [`iceberg_feature_rejecting`]). It trusts the caller's
+/// `old_type`.
 pub(crate) fn is_column_type_change_allowed(
     table_config: &TableConfiguration,
     old_type: &DataType,
     new_type: &DataType,
 ) -> bool {
-    // TODO(#4627): allow type changes on IcebergCompat tables, limited to Iceberg's widening list.
-    let iceberg_compat = [
+    is_widening_allowed(table_config, old_type, new_type)
+        && iceberg_feature_rejecting(table_config, old_type, new_type).is_none()
+}
+
+/// [`is_column_type_change_allowed`] without the Iceberg limit.
+fn is_widening_allowed(
+    table_config: &TableConfiguration,
+    old_type: &DataType,
+    new_type: &DataType,
+) -> bool {
+    table_config.is_feature_enabled(&TableFeature::TypeWidening)
+        && is_allowed_type_change(old_type, new_type)
+}
+
+/// Returns the IcebergCompat or icebergNativeV4 feature that rejects changing a column from
+/// `old_type` to `new_type`, if the protocol supports one. Such tables allow only the widenings
+/// Iceberg schema evolution allows, as the type widening protocol requires.
+fn iceberg_feature_rejecting(
+    table_config: &TableConfiguration,
+    old_type: &DataType,
+    new_type: &DataType,
+) -> Option<TableFeature> {
+    if old_type == new_type || is_iceberg_allowed_type_change(old_type, new_type) {
+        return None;
+    }
+    [
         TableFeature::IcebergCompatV1,
         TableFeature::IcebergCompatV2,
         TableFeature::IcebergCompatV3,
+        TableFeature::IcebergNativeV4Preview,
+        TableFeature::IcebergNativeV4,
+        TableFeature::IcebergNativeV4Dev,
     ]
-    .iter()
-    .any(|feature| table_config.is_feature_supported(feature));
-    table_config.is_feature_enabled(&TableFeature::TypeWidening)
-        && !iceberg_compat
-        && is_allowed_type_change(old_type, new_type)
+    .into_iter()
+    .find(|feature| table_config.is_feature_supported(feature))
 }
 
 /// A change of an existing column's type that a transaction records and commits.
@@ -97,6 +122,9 @@ pub(crate) struct StagedTypeChange {
 /// Validates the [`SchemaOperation::ChangeType`] operations of existing columns, which must be
 /// primitive and pass [`TableConfiguration::is_schema_operation_allowed`], and returns the changes
 /// to record. Must run after the operations are applied, which checks each column's `old_type`.
+///
+/// A change that only a supported Iceberg feature rejects fails with a schema error naming the
+/// feature. Any other rejected change fails with `DELTA_UNSUPPORTED_ALTER_TABLE_CHANGE_COL_OP`.
 pub(crate) fn stage_type_changes(
     table_config: &TableConfiguration,
     operations: &[SchemaOperation],
@@ -130,7 +158,7 @@ pub(crate) fn stage_type_changes(
             continue;
         }
         let allowed = matches!(old_type, DataType::Primitive(_))
-            && is_column_type_change_allowed(table_config, old_type, new_type);
+            && is_widening_allowed(table_config, old_type, new_type);
         if !allowed {
             let field_path = column.to_string();
             return Err(DeltaError::unsupported_alter_table_change_col_op(
@@ -139,6 +167,13 @@ pub(crate) fn stage_type_changes(
                 new_type,
                 None,
             )
+            .into());
+        }
+        if let Some(feature) = iceberg_feature_rejecting(table_config, old_type, new_type) {
+            return Err(KernelError::schema(format!(
+                "{feature} does not support type change on field '{column}': {old_type} -> \
+                 {new_type}"
+            ))
             .into());
         }
         if old_type != new_type {

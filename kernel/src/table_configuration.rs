@@ -463,10 +463,11 @@ impl TableConfiguration {
     /// Returns whether `change` can be applied to this table's schema, so a connector can decide at
     /// analysis time, for example, whether a write widens a column or casts its values.
     ///
-    /// A [`SchemaOperation::ChangeType`] is allowed when stable type widening is enabled, the
-    /// protocol allows `old_type -> new_type`, and the protocol doesn't support IcebergCompat. It
-    /// trusts the caller's `old_type` and doesn't look the column up. Every other operation returns
-    /// `true`; building the transaction validates it.
+    /// A [`SchemaOperation::ChangeType`] is allowed when stable type widening is enabled and the
+    /// protocol allows `old_type -> new_type`. If the protocol supports IcebergCompatV1/V2/V3 or
+    /// icebergNativeV4, Iceberg schema evolution must also allow it. It trusts the caller's
+    /// `old_type` and doesn't look the column up. Every other operation returns `true`; building
+    /// the transaction validates it.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn is_schema_operation_allowed(&self, change: &SchemaOperation) -> bool {
