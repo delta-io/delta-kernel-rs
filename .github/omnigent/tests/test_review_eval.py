@@ -37,6 +37,7 @@ class ReviewEvalTest(unittest.TestCase):
         case["labels"] = "DO NOT LEAK THIS ANSWER"
         context, diff = case_context(case)
         self.assertNotIn("DO NOT LEAK", context)
+        self.assertIn("Review mode: full", context)
         self.assertIn("-    value.ok_or", diff)
         self.assertIn("+    Ok(value.unwrap())", diff)
         changed = dict(case, after={"x.rs": "other source"})
@@ -58,26 +59,55 @@ class ReviewEvalTest(unittest.TestCase):
 
     def test_bundle_preserves_prompts_and_isolates_context_and_model_resolution(self):
         import yaml
+        from child_task import append_child_task_body
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / "context").write_text("## PR data\n")
+            (root / "guidance").write_text("## Root AGENTS.md\n")
+            (root / "scope.json").write_text(json.dumps({"mode": "full"}))
+            (root / "diff.txt").write_text("diff --git a/a.rs b/a.rs\n")
             local_digest = prepare_bundle(
-                root / "bundle", root / "context", root / "guidance", root / "trace", MODELS
+                root / "bundle",
+                root / "context",
+                root / "guidance",
+                root / "scope.json",
+                root / "diff.txt",
+                root / "trace",
+                MODELS,
             )
             config = yaml.safe_load((root / "bundle/config.yaml").read_text())
             self.assertEqual(config["executor"]["model"], "test-model")
-            self.assertEqual(
-                config["guardrails"]["policies"]["append_child_task_body"]["function"]["arguments"][
-                    "pr_data_path"
-                ],
-                str(root / "context"),
+            policy_names = list(config["guardrails"]["policies"])
+            self.assertLess(
+                policy_names.index("evaluation_trace_results"),
+                policy_names.index("validate_reviewer_result"),
             )
-            self.assertEqual(
-                config["guardrails"]["policies"]["append_child_task_body"]["function"]["arguments"][
-                    "root_guidance_path"
-                ],
-                str(root / "guidance"),
+            self.assertGreater(
+                policy_names.index("evaluation_trace_calls"),
+                policy_names.index("append_child_task_body"),
             )
+            args = config["guardrails"]["policies"]["append_child_task_body"]["function"][
+                "arguments"
+            ]
+            self.assertEqual(args["pr_data_path"], str(root / "context"))
+            self.assertEqual(args["root_guidance_path"], str(root / "guidance"))
+            self.assertEqual(args["scope_path"], str(root / "scope.json"))
+            self.assertEqual(args["full_diff_path"], str(root / "diff.txt"))
+            hook = append_child_task_body(**args)
+            decision = hook(
+                {
+                    "type": "tool_call",
+                    "data": {
+                        "name": "sys_session_send",
+                        "arguments": {
+                            "agent": "maintainer-claude-reviewer",
+                            "args": {"input": "Review this change."},
+                        },
+                    },
+                }
+            )
+            self.assertEqual(decision["result"], "ALLOW")
             ci_source = root / "ci-reviewer"
             expand_bundle(ci_source)
             for path in ci_source.rglob("config.yaml"):
@@ -88,6 +118,8 @@ class ReviewEvalTest(unittest.TestCase):
                 root / "ci-bundle",
                 root / "context",
                 root / "guidance",
+                root / "scope.json",
+                root / "diff.txt",
                 root / "trace",
                 MODELS,
                 source=ci_source,
@@ -133,7 +165,23 @@ class ReviewEvalTest(unittest.TestCase):
 
     def test_gate_replay_records_raw_evidence_and_runtime_failure(self):
         for script, expected in [
-            ("print('**Verdict**: CONFIRMED\\n**Evidence**: unwrap(None) panics')", "complete"),
+            (
+                "print('**Verdict**: CONFIRMED\\n**Scope**: in scope\\n"
+                "**Evidence**: unwrap(None) panics')",
+                "complete",
+            ),
+            ("print('**Verdict**: CONFIRMED\\n**Evidence**: missing scope')", "failed"),
+            ("print('**Verdict**: CONFIRMED\\n**Scope**:\\n**Evidence**: empty scope')", "failed"),
+            (
+                "print('**Verdict**: CONFIRMED\\n**Scope**: banana\\n**Evidence**: bad scope')",
+                "failed",
+            ),
+            (
+                "print('**Verdict**: CONFIRMED\\n**Scope**: in scope-invalid\\n"
+                "**Evidence**: bad suffix')",
+                "failed",
+            ),
+            ("print('**Verdict**: CONFIRMED\\n**Scope**: in scope\\n**Evidence**:\\n')", "failed"),
             ("raise SystemExit(9)", "failed"),
         ]:
             with self.subTest(expected=expected), tempfile.TemporaryDirectory() as directory:
@@ -143,6 +191,18 @@ class ReviewEvalTest(unittest.TestCase):
                 self.assertEqual(json.loads((root / "output/run.json").read_text()), result)
                 self.assertIsNone(result["cost_usd"])
 
+    def test_replay_exposes_pr_patch_file_to_source_tools(self):
+        script = (
+            "import os, sys; sys.path.insert(0, os.environ['PYTHONPATH']); "
+            "from source_context import read_source_file; "
+            "text = read_source_file('patch', 'pr_diff.txt'); "
+            "assert 'value.unwrap()' in text, text; "
+            "print('**Verdict**: CONFIRMED\\n**Scope**: in_scope\\n**Evidence**: patch ok')"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_fake(Path(directory), script, mode="gate")
+            self.assertEqual(result["status"], "complete", result.get("error"))
+
     def test_pipeline_uses_publication_parser_and_requires_trace(self):
         finding = {
             "id": "Blocker1",
@@ -151,11 +211,14 @@ class ReviewEvalTest(unittest.TestCase):
             "line": 2,
             "side": "RIGHT",
         }
-        metadata = json.dumps({"findings": [finding]})
+        report = json.dumps({
+            "assessment": "Missing counts panic on unwrap.",
+            "findings": [finding],
+            "out_of_scope": [],
+        })
         raw = (
-            f"<!-- AI_REVIEW_START_{MARKER} -->\n## Blocking issues\n### Blocker 1\nMissing counts panic.\n"
-            f"<!-- AI_REVIEW_INLINE_START_{MARKER} -->\n{metadata}\n"
-            f"<!-- AI_REVIEW_INLINE_END_{MARKER} -->\n<!-- AI_REVIEW_END_{MARKER} -->"
+            f"<!-- AI_REVIEW_START_{MARKER} -->\n{report}\n"
+            f"<!-- AI_REVIEW_END_{MARKER} -->"
         )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -168,12 +231,35 @@ class ReviewEvalTest(unittest.TestCase):
             self.assertEqual(
                 publication["requests"][1]["payload"]["body"].count(finding["body"]), 1
             )
+        oversized = (
+            f"<!-- AI_REVIEW_START_{MARKER} -->\n"
+            + json.dumps({"assessment": "x" * 60_005, "findings": [], "out_of_scope": []})
+            + f"\n<!-- AI_REVIEW_END_{MARKER} -->"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_fake(Path(directory), f"print({oversized!r})", mode="pipeline")
+            self.assertEqual(result["status"], "failed")
+            self.assertIn("60000", result["error"])
+        ctrl = (
+            f"<!-- AI_REVIEW_START_{MARKER} -->\n"
+            + json.dumps({"assessment": "bad\x07char", "findings": [], "out_of_scope": []})
+            + f"\n<!-- AI_REVIEW_END_{MARKER} -->"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_fake(Path(directory), f"print({ctrl!r})", mode="pipeline")
+            self.assertEqual(result["status"], "failed")
+            self.assertIn("control", result["error"].lower())
 
     def test_trace_rejects_dispatches_without_returned_evidence(self):
+        clean_json = '{"findings":[],"coverage_gaps":[]}'
         events = []
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "events.jsonl"
-            for name in ("maintainer-codex-reviewer", "docs-reviewer", "disprove-reviewer"):
+            for name in (
+                "maintainer-codex-reviewer",
+                "error-validity-reviewer",
+                "disprove-reviewer",
+            ):
                 events.append(
                     {
                         "type": "tool_call",
@@ -184,8 +270,11 @@ class ReviewEvalTest(unittest.TestCase):
                     events.append(
                         {
                             "type": "tool_result",
-                            "data": {"result": "findings"},
-                            "request_data": {"name": "sys_session_send", "args": {"agent": name}},
+                            "data": {"result": clean_json},
+                            "request_data": {
+                                "name": "sys_session_send",
+                                "args": {"agent": name, "status": "completed"},
+                            },
                         }
                     )
             path.write_text("\n".join(json.dumps(event) for event in events))
@@ -197,11 +286,65 @@ class ReviewEvalTest(unittest.TestCase):
                     "data": {"result": "CONTESTED"},
                     "request_data": {
                         "name": "sys_session_send",
-                        "args": {"agent": "disprove-reviewer"},
+                        "args": {"agent": "disprove-reviewer", "status": "completed"},
                     },
                 }
             )
             path.write_text("\n".join(json.dumps(event) for event in events))
+            validate_trace(path)
+            # Failed, missing-status, or malformed-JSON replies must not satisfy quorum.
+            for bad_args, bad_result in (
+                ({"agent": "error-validity-reviewer", "status": "failed"}, clean_json),
+                ({"agent": "error-validity-reviewer"}, clean_json),
+                ({"agent": "error-validity-reviewer", "status": 1}, clean_json),
+                ({"agent": "error-validity-reviewer", "status": "completed"}, "not JSON"),
+            ):
+                bad_events = [
+                    {
+                        "type": "tool_call",
+                        "data": {"name": "sys_session_send", "arguments": {"agent": name}},
+                    }
+                    for name in ("maintainer-codex-reviewer", "error-validity-reviewer")
+                ] + [
+                    {
+                        "type": "tool_result",
+                        "data": {"result": clean_json},
+                        "request_data": {
+                            "name": "sys_session_send",
+                            "args": {
+                                "agent": "maintainer-codex-reviewer",
+                                "status": "completed",
+                            },
+                        },
+                    },
+                    {
+                        "type": "tool_result",
+                        "data": {"result": bad_result},
+                        "request_data": {"name": "sys_session_send", "args": bad_args},
+                    },
+                ]
+                path.write_text("\n".join(json.dumps(e) for e in bad_events))
+                with self.assertRaisesRegex(ValueError, "quorum"):
+                    validate_trace(path)
+            # Two completed maintainers satisfy production quorum.
+            two_maintainers = [
+                {
+                    "type": "tool_call",
+                    "data": {"name": "sys_session_send", "arguments": {"agent": name}},
+                }
+                for name in ("maintainer-claude-reviewer", "maintainer-codex-reviewer")
+            ] + [
+                {
+                    "type": "tool_result",
+                    "data": {"result": clean_json},
+                    "request_data": {
+                        "name": "sys_session_send",
+                        "args": {"agent": name, "status": "completed"},
+                    },
+                }
+                for name in ("maintainer-claude-reviewer", "maintainer-codex-reviewer")
+            ]
+            path.write_text("\n".join(json.dumps(e) for e in two_maintainers))
             validate_trace(path)
 
     def test_dispatch_evaluation_isolated_from_pr_publication(self):
@@ -221,12 +364,22 @@ class ReviewEvalTest(unittest.TestCase):
             "Collect PR data and build reviewer tasks",
             "Materialize PR source reference",
             "Run AI review",
+            "Publish non-blocking PR check",
+            "Summarize AI review inputs",
         ):
             self.assertIn("inputs.evaluation_mode != 'gate'", named[name]["if"])
             self.assertIn("inputs.evaluation_mode != 'pipeline'", named[name]["if"])
         script = named["Run behavioral replay pilot"]["run"]
         self.assertIn('command=["omnigent"]', script)
         self.assertIn('result["status"] == "complete"', script)
+        self.assertNotIn("OPENAI_BASE_URL", script)
+        self.assertIn("eval-", workflow["concurrency"]["group"])
+        self.assertIn("ai-review-job-eval-", workflow["jobs"]["review"]["concurrency"]["group"])
+        self.assertIn(
+            "Behavioral replay requires LLM_API_KEY",
+            named["Check LLM credentials available"]["run"],
+        )
+        self.assertFalse(workflow[True]["workflow_dispatch"]["inputs"]["pr"]["required"])
         for source in re.findall(r"python3[^\n]*<<'PYEOF'\n(.*?)\nPYEOF", script, re.S):
             ast.parse(source)
         self.assertIn("always()", named["Upload behavioral replay evidence"]["if"])
@@ -277,12 +430,20 @@ class ReviewEvalTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "quorum"):
                 validate_trace(path)
             for agent in agents:
+                result_text = (
+                    "CONTESTED"
+                    if agent == "disprove-reviewer"
+                    else '{"findings":[],"coverage_gaps":[]}'
+                )
                 events.append(
                     {
                         "type": "tool_result",
                         "target": "sys_session_send",
-                        "request_data": {"name": "sys_session_send", "args": {"agent": agent}},
-                        "data": {"result": "completed review evidence"},
+                        "request_data": {
+                            "name": "sys_session_send",
+                            "args": {"agent": agent, "status": "completed"},
+                        },
+                        "data": {"result": result_text},
                     }
                 )
             path.write_text("\n".join(json.dumps(e) for e in events))

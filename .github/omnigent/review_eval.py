@@ -22,10 +22,11 @@ import yaml
 
 from child_task import build_root_guidance
 from finding_publication import publish_findings
-from inline_review import extract_inline_findings, inline_prompt_instructions
+from inline_review import inline_prompt_instructions, validate_report
 from prepare_reviewer import prepare_bundle as expand_bundle
-from review_incremental import stamp_complete_review
+from review_events import CHECKER_ROLE, roles
 from review_publish import extract_marked_review
+from reviewer_result import validate_result
 
 ROOT = Path(__file__).resolve().parent
 MARKER = "e" * 32
@@ -64,7 +65,7 @@ def case_context(case: dict[str, Any]) -> tuple[str, str]:
             parts.append(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
     diff = "".join(parts)
     context = (
-        f"PR title: {case['title']}\nPR description: {case['description']}\n"
+        f"Review mode: full\nPR title: {case['title']}\nPR description: {case['description']}\n"
         f"Frozen source base digest: {digest(before)}\nHead digest: {digest(after)}\n"
         "This is an isolated synthetic review case. Source tools expose only the supplied "
         "current files and reference text. Do not infer missing repository context.\n"
@@ -77,6 +78,8 @@ def prepare_bundle(
     destination: Path,
     context_path: Path,
     guidance_path: Path,
+    scope_path: Path,
+    full_diff_path: Path,
     trace_path: Path,
     models: dict[str, str],
     *,
@@ -98,15 +101,34 @@ def prepare_bundle(
         policies = config.setdefault("guardrails", {}).setdefault("policies", {})
         if "append_child_task_body" in policies:
             arguments = policies["append_child_task_body"]["function"]["arguments"]
-            arguments.update(pr_data_path=str(context_path), root_guidance_path=str(guidance_path))
-        policies["evaluation_trace"] = {
-            "type": "function",
-            "on": ["tool_call", "tool_result"],
-            "function": {
-                "path": "review_eval_trace.record_events",
-                "arguments": {"path": str(trace_path)},
+            arguments.update(
+                pr_data_path=str(context_path),
+                root_guidance_path=str(guidance_path),
+                scope_path=str(scope_path),
+                full_diff_path=str(full_diff_path),
+            )
+        # Audit raw tool_result events before validate_reviewer_result can DENY them, and audit
+        # tool_call events after append_child_task_body so transformed dispatches are captured.
+        reordered = {
+            "evaluation_trace_results": {
+                "type": "function",
+                "on": ["tool_result"],
+                "function": {
+                    "path": "review_eval_trace.record_events",
+                    "arguments": {"path": str(trace_path)},
+                },
+            },
+            **policies,
+            "evaluation_trace_calls": {
+                "type": "function",
+                "on": ["tool_call"],
+                "function": {
+                    "path": "review_eval_trace.record_events",
+                    "arguments": {"path": str(trace_path)},
+                },
             },
         }
+        config["guardrails"]["policies"] = reordered
         config_path.write_text(yaml.safe_dump(config, sort_keys=False))
         bundle = config_path.parent
         (bundle / "lib").mkdir(exist_ok=True)
@@ -139,20 +161,35 @@ def validate_trace(path: Path) -> None:
                 calls.add(agent)
         if phase == "tool_result" and request.get("name") == "sys_session_send":
             # Deferred child results use args; launch acknowledgements use arguments.
-            agent = request.get("args", {}).get("agent")
-            if isinstance(agent, str) and data:
+            args = request.get("args") or {}
+            agent = args.get("agent")
+            status = args.get("status")
+            if status is None and isinstance(data, dict):
+                status = data.get("status")
+            if (
+                not isinstance(agent, str)
+                or status != "completed"
+                or not isinstance(data, dict)
+                or data.get("is_error")
+                or data.get("error")
+            ):
+                continue
+            text = data.get("result")
+            if agent == CHECKER_ROLE:
+                if isinstance(text, str) and text.strip():
+                    results.add(agent)
+            else:
+                try:
+                    validate_result(text)
+                except ValueError:
+                    continue
                 results.add(agent)
     maintainers = {"maintainer-claude-reviewer", "maintainer-codex-reviewer"}
-    primary = {
-        "delta-protocol-reviewer",
-        "architecture-reviewer",
-        "test-coverage-reviewer",
-        "docs-reviewer",
-    }
-    completed = calls & results
-    if not (completed & maintainers and completed & primary):
+    eligible = set(roles()) - {CHECKER_ROLE}
+    completed_primary = (calls & results) & eligible
+    if len(completed_primary) < 2 or not (completed_primary & maintainers):
         raise ValueError("dispatch trace lacks reviewer quorum results; cannot evaluate pipeline")
-    if "disprove-reviewer" in calls and "disprove-reviewer" not in results:
+    if CHECKER_ROLE in calls and CHECKER_ROLE not in results:
         raise ValueError("dispatch trace lacks the disprove result")
 
 
@@ -202,6 +239,10 @@ def run_case(
         (workspace / "delta").mkdir(exist_ok=True)
         context_path = workspace / "context.md"
         context_path.write_text(context)
+        scope_path = workspace / "review_scope.json"
+        scope_path.write_text(json.dumps({"mode": "full"}))
+        full_diff_path = workspace / "pr_diff.txt"
+        full_diff_path.write_text(diff)
         bundle = workspace / "reviewer"
         guidance = workspace / "guidance"
         guidance.mkdir()
@@ -211,7 +252,9 @@ def run_case(
         guidance_path.write_text(
             build_root_guidance(guidance_root=guidance, revision=guidance_digest)
         )
-        prompt_digest = prepare_bundle(bundle, context_path, guidance_path, trace, models)
+        prompt_digest = prepare_bundle(
+            bundle, context_path, guidance_path, scope_path, full_diff_path, trace, models
+        )
         if mode == "gate":
             target = bundle / "agents/disprove-reviewer"
             prompt = context + "\n## Candidate findings\n" + case["candidates"]
@@ -221,14 +264,13 @@ def run_case(
                 context
                 + "\nRun the checked-in review process. Never publish to GitHub.\n"
                 + inline_prompt_instructions(MARKER)
-                + f"\nEnclose the final review in <!-- AI_REVIEW_START_{MARKER} --> and "
-                f"<!-- AI_REVIEW_END_{MARKER} -->.\n"
             )
         (output / "prompt.txt").write_text(prompt)
         env = dict(os.environ)
         env.update(
             {
                 "PR_SOURCE_ROOT": str(workspace / "source"),
+                "PR_PATCH_FILE": str(full_diff_path),
                 "GUIDANCE_SOURCE_ROOT": str(guidance),
                 "OMNIGENT_FEATURES": "-peer_session_messaging",
                 "DELTA_SOURCE_ROOT": str(workspace / "delta"),
@@ -257,6 +299,9 @@ def run_case(
                         ROOT / "review_history.py",
                         ROOT / "markdown_utils.py",
                         ROOT / "review_incremental.py",
+                        ROOT / "review_events.py",
+                        ROOT / "review_metrics.py",
+                        ROOT / "reviewer_result.py",
                         ROOT / "review_eval_trace.py",
                         ROOT / "inline_review.py",
                         ROOT / "review_publish.py",
@@ -297,7 +342,7 @@ def run_case(
                 raise ValueError(f"review runtime exited {returncode}")
             raw = (output / "stdout.txt").read_text()
             if mode == "pipeline":
-                body, findings = extract_inline_findings(extract_marked_review(raw, MARKER), MARKER)
+                report = validate_report(extract_marked_review(raw, MARKER))
                 github = ReplayGitHub()
                 head = digest(case["after"])[:40]
                 publication = publish_findings(
@@ -306,10 +351,8 @@ def run_case(
                     pr_number=1,
                     head_sha=head,
                     run_url="https://github.com/delta-io/delta-kernel-rs/actions/runs/0",
-                    review=stamp_complete_review(
-                        body, digest(case["before"])[:40], head, truncated=False
-                    ),
-                    structured=findings,
+                    review_base_sha=digest(case["before"])[:40],
+                    report=report,
                     github_pr_patch=diff,
                     pr_change_patch=diff,
                     trusted_bot_logins=[],
@@ -318,16 +361,24 @@ def run_case(
                 (output / "publication.json").write_text(json.dumps(publication, indent=2) + "\n")
                 if not publication["complete"]:
                     raise ValueError(f"incomplete replay publication: {publication['errors']}")
-                # Missing hook evidence invalidates causal analysis, even if the model printed a review.
+                # Missing hook evidence invalidates causal analysis even with a printed review.
                 if not trace.exists() or not trace.read_text().strip():
                     raise ValueError(
                         "runtime supplied no dispatch trace; pipeline replay is incomplete"
                     )
                 validate_trace(trace)
-            elif not re.search(
-                r"\*\*Verdict\*\*:\s*(CONFIRMED|DISPROVED|NITPICK|CONTESTED)\b", raw
-            ) or not re.search(r"\*\*Evidence\*\*:\s*\S", raw):
-                raise ValueError("gate returned no verdict evidence")
+            elif (
+                not re.search(
+                    r"\*\*Verdict\*\*:[ \t]*(CONFIRMED|DISPROVED|NITPICK|CONTESTED)\b", raw
+                )
+                or not re.search(
+                    r"(?i)\*\*Scope\*\*:[ \t]*(?:in[ _]scope|out[ _]of[ _]scope|uncertain)"
+                    r"(?=$|[\s,;:.()])",
+                    raw,
+                )
+                or not re.search(r"\*\*Evidence\*\*:[ \t]*\S", raw)
+            ):
+                raise ValueError("gate returned incomplete verdict evidence")
             record["status"] = "complete"
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             record["error"] = str(error)

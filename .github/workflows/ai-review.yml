@@ -35,8 +35,9 @@ on:
   workflow_dispatch:
     inputs:
       pr:
-        description: PR number to review.
-        required: true
+        description: PR number to review (optional when evaluation_mode is gate or pipeline).
+        required: false
+        default: ""
         type: string
       full_review:
         description: Force a full review after a redesign or substantial rework.
@@ -57,9 +58,11 @@ permissions:
   contents: read
 
 concurrency:
-  # Keep comments isolated until the authorize job has parsed and approved a command.
+  # Keep comments and evaluation dispatches isolated from live PR reviews.
   group: >-
     ai-review-${{
+      (inputs.evaluation_mode == 'gate' || inputs.evaluation_mode == 'pipeline') &&
+        format('eval-{0}', github.run_id) ||
       github.event_name == 'issue_comment' && github.run_id ||
       github.event.pull_request.number ||
       github.event.issue.number ||
@@ -114,6 +117,7 @@ jobs:
         env:
           ACTOR: ${{ github.actor }}
           COMMENT_BODY: ${{ github.event.comment.body }}
+          DISPATCH_EVAL_MODE: ${{ inputs.evaluation_mode }}
           DISPATCH_FULL: ${{ inputs.full_review }}
           DISPATCH_PR: ${{ inputs.pr }}
           EVENT_NAME: ${{ github.event_name }}
@@ -125,6 +129,7 @@ jobs:
 
           full_review=false
           skip=false
+          eval_mode="review"
           auth_subject="$ACTOR"
           case "$EVENT_NAME" in
             issue_comment)
@@ -146,7 +151,8 @@ jobs:
               ;;
             workflow_dispatch)
               full_review="${DISPATCH_FULL:-false}"
-              n="$DISPATCH_PR"
+              eval_mode="${DISPATCH_EVAL_MODE:-review}"
+              n="${DISPATCH_PR:-}"
               ;;
             *)
               echo "::error::Unexpected event '$EVENT_NAME'."
@@ -154,9 +160,11 @@ jobs:
               ;;
           esac
 
-          if ! [[ "$n" =~ ^[0-9]+$ ]]; then
-            echo "::error::Resolved PR number '$n' is not numeric."
-            exit 1
+          if [[ "$eval_mode" != "gate" && "$eval_mode" != "pipeline" ]]; then
+            if ! [[ "$n" =~ ^[0-9]+$ ]]; then
+              echo "::error::Resolved PR number '$n' is not numeric."
+              exit 1
+            fi
           fi
 
           echo "full_review=$full_review" >> "$GITHUB_OUTPUT"
@@ -240,7 +248,10 @@ jobs:
       needs.authorize.outputs.skip != 'true' &&
       needs.authorize.outputs.allowed == 'true'
     concurrency:
-      group: ai-review-job-${{ needs.authorize.outputs.pr_number }}
+      group: >-
+        ${{ (inputs.evaluation_mode == 'gate' || inputs.evaluation_mode == 'pipeline') &&
+          format('ai-review-job-eval-{0}', github.run_id) ||
+          format('ai-review-job-{0}', needs.authorize.outputs.pr_number) }}
       cancel-in-progress: true
     permissions:
       checks: write
@@ -289,10 +300,15 @@ jobs:
       - name: Check LLM credentials available
         id: creds
         env:
+          EVALUATION_MODE: ${{ inputs.evaluation_mode }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
         run: |
           set -euo pipefail
           if [ -z "$LLM_API_KEY" ]; then
+            if [[ "$EVALUATION_MODE" == "gate" || "$EVALUATION_MODE" == "pipeline" ]]; then
+              echo "::error::Behavioral replay requires LLM_API_KEY."
+              exit 1
+            fi
             echo "::notice::Skipping AI review; no LLM credentials."
             echo "available=false" >> "$GITHUB_OUTPUT"
           else
@@ -914,7 +930,6 @@ jobs:
           export ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL"
           export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL"
           export OPENAI_API_KEY="$LLM_API_KEY"
-          export OPENAI_BASE_URL="${GATEWAY_BASE_URL%/}"
           python3 - <<'PYEOF'
           import importlib.metadata
           import json
@@ -1475,6 +1490,7 @@ jobs:
         if: >-
           always() &&
           steps.creds.outputs.available == 'true' &&
+          inputs.evaluation_mode != 'gate' && inputs.evaluation_mode != 'pipeline' &&
           steps.context.outputs.head_sha != ''
         env:
           BOT_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -1555,7 +1571,10 @@ jobs:
           fi
 
       - name: Summarize AI review inputs
-        if: always() && steps.creds.outputs.available == 'true'
+        if: >-
+          always() &&
+          steps.creds.outputs.available == 'true' &&
+          inputs.evaluation_mode != 'gate' && inputs.evaluation_mode != 'pipeline'
         continue-on-error: true
         env:
           REVIEW_METRICS: ${{ runner.temp }}/ai-review.jsonl
