@@ -647,6 +647,27 @@ fn add_timestamp_ntz_without_feature(schema: &StructType, max_id: i64) -> Struct
     )
 }
 
+#[cfg(feature = "nanosecond-timestamps")]
+fn add_timestamp_nanos_without_feature(schema: &StructType, max_id: i64) -> StructType {
+    with_field_appended(
+        schema,
+        new_field("ts_nanos", DataType::TIMESTAMP_NANOS, true, max_id + 1),
+    )
+}
+
+#[cfg(feature = "nanosecond-timestamps")]
+fn add_timestamp_nanos_ntz_without_feature(schema: &StructType, max_id: i64) -> StructType {
+    with_field_appended(
+        schema,
+        new_field(
+            "ts_nanos_ntz",
+            DataType::TIMESTAMP_NANOS_NTZ,
+            true,
+            max_id + 1,
+        ),
+    )
+}
+
 fn add_not_null(schema: &StructType, max_id: i64) -> StructType {
     with_field_appended(schema, new_field("c", DataType::STRING, false, max_id + 1))
 }
@@ -777,6 +798,20 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 #[rstest]
 #[case::add_metadata_column(add_metadata_column, "cannot have metadata columns")]
 #[case::add_timestamp_ntz_without_feature(add_timestamp_ntz_without_feature, "timestampNtz")]
+#[cfg_attr(
+    feature = "nanosecond-timestamps",
+    case::add_timestamp_nanos_without_feature(
+        add_timestamp_nanos_without_feature,
+        "timestampNanos"
+    )
+)]
+#[cfg_attr(
+    feature = "nanosecond-timestamps",
+    case::add_timestamp_nanos_ntz_without_feature(
+        add_timestamp_nanos_ntz_without_feature,
+        "timestampNanos"
+    )
+)]
 #[case::add_not_null(add_not_null, "non-nullable")]
 #[case::add_id_above_32_bits(add_id_above_32_bits, "32-bit")]
 #[case::add_child_id_not_above_max(add_child_id_not_above_max, "must be greater than")]
@@ -996,5 +1031,49 @@ async fn with_schema_cannot_be_combined_with_add_column() -> Result<()> {
         .add_column(StructField::nullable("c", DataType::STRING))
         .build(engine.as_ref());
     assert_result_error_with_message(result, "cannot be combined");
+    Ok(())
+}
+
+#[cfg(feature = "nanosecond-timestamps")]
+#[rstest]
+#[case::only_timestamp_ntz_feature(DataType::TIMESTAMP_NTZ, false)]
+#[case::with_timestamp_nanos_feature(DataType::TIMESTAMP_NANOS, true)]
+#[tokio::test]
+async fn with_schema_adding_timestamp_nanos_requires_feature(
+    #[case] initial_ts_type: DataType,
+    #[case] expect_ok: bool,
+    #[values(DataType::TIMESTAMP_NANOS, DataType::TIMESTAMP_NANOS_NTZ)] added_type: DataType,
+) -> Result<()> {
+    // GIVEN: a column-mapped table whose initial schema enables either only `timestampNtz` or
+    // both `timestampNanos` and `timestampNtz`
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let initial_schema = schema_ref! {
+        nullable "id": INTEGER,
+        nullable "existing_ts": (initial_ts_type),
+    };
+    let v0 = create_table_and_load_snapshot(
+        &table_path,
+        initial_schema,
+        engine.as_ref(),
+        &[("delta.columnMapping.mode", "name")],
+    )?;
+
+    // WHEN: `with_schema` adds a nanosecond timestamp column
+    let target = with_field_appended(
+        &v0.schema(),
+        new_field("added_ts", added_type.clone(), true, max_column_id(&v0) + 1),
+    );
+    let result = alter_to(&v0, target, engine.as_ref());
+
+    // THEN: the alter succeeds only when the table already supports `timestampNanos`
+    if expect_ok {
+        let v1 = result?;
+        assert_eq!(
+            v1.schema().field("added_ts").unwrap().data_type(),
+            &added_type
+        );
+    } else {
+        assert_result_error_with_message(result, "timestampNanos");
+    }
     Ok(())
 }
