@@ -186,9 +186,6 @@ pub(crate) struct LogSegment {
 #[cfg(feature = "adaptive-metadata-in-dev")]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AmtBase<'a> {
-    /// The checkpoint content root version. The segment's commits start at or after it.
-    #[allow(dead_code)]
-    pub(crate) version: Version,
     /// The checkpoint action embedded in the `_last_checkpoint` hint, if any.
     pub(crate) checkpoint_action: Option<&'a CheckpointAction>,
 }
@@ -495,7 +492,6 @@ impl LogSegment {
             return None;
         }
         Some(AmtBase {
-            version: hint.version,
             checkpoint_action: hint.amt_checkpoint_action(),
         })
     }
