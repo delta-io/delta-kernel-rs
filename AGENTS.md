@@ -308,8 +308,12 @@ A separate "Returns an `Option<ColumnName>`" section would add nothing to the si
 ### Code comments
 
 - Code comments state intent and explain "why": don't restate what the code self-documents.
-- Comments earn their place only for hidden invariants, real-bug workarounds, constraints the
-  reader can't see from the code itself, or
+- Label positional `None` arguments when the parameter or meaning of absence is unclear at the
+  call site, including in tests. Use `/* predicate */ None` to name the parameter or
+  `None, // no filtering` to explain its meaning. Omit the comment when a named field, binding,
+  or method already makes the meaning clear.
+- Comments earn their place only for hidden invariants, real-bug workarounds, call-site clarity,
+  constraints the reader can't see from the code itself, or
   [test phase descriptions](AGENTS/testing.md#test-readability).
 - Don't enumerate what grep can answer. Lists like `// Used by a, b, c` rot the
   moment `d` lands. Describe the shape; let the reader grep.

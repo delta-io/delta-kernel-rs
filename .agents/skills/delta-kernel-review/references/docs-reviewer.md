@@ -39,7 +39,10 @@ For code reviews, check documentation touched by or relevant to the selected cha
    - Check that examples (if present) still compile and are correct
    - Flag any doc comments that reference old names, removed parameters, or changed behavior
 
-3. **Review inline comments**: For comments within changed code:
+3. **Review call-site clarity and inline comments**: Within changed code:
+   - Inspect new or modified calls for unlabeled positional `None` arguments, including in tests.
+     Apply `AGENTS.md`'s call-site clarity rule even when no inline comment exists. Verify the
+     callee's parameter before suggesting a label, and report missing labels as non-blocking nits.
    - Verify comments still accurately describe what the code does
    - Flag comments that restate what the code self-documents (violates project style)
    - Ensure comments explain "why" not "what" where appropriate
