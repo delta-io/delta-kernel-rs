@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use delta_kernel_derive::internal_api;
-use tracing::{debug, error, info, instrument, trace, warn};
+use tracing::{debug, error, info, instrument, trace};
 use url::Url;
 
 #[cfg(feature = "declarative-plans")]
@@ -33,8 +33,8 @@ use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA
 #[cfg(feature = "declarative-plans")]
 use crate::checkpoint::CheckpointInfo;
 use crate::checkpoint::{
-    CheckpointSpec, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
-    SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
+    CheckpointSpec, CheckpointWriter, SelectedCheckpointType, V2CheckpointConfig,
+    WrittenCheckpointInfo, ensure_standalone_checkpoint_supported,
 };
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
 #[cfg(feature = "declarative-cdf-in-dev")]
@@ -68,7 +68,7 @@ use crate::path::ParsedLogPath;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::ir::nodes::WriteJson;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{PlanBuilder, PlanExecutorExt};
+use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorCapabilities, PlanExecutorExt};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
 use crate::scan::ScanBuilder;
 #[cfg(feature = "declarative-plans")]
@@ -113,6 +113,14 @@ pub use crate::log_segment::LogSegmentStats;
 
 /// A shared, thread-safe reference to a [`Snapshot`].
 pub type SnapshotRef = Arc<Snapshot>;
+
+/// How to replay log actions for metadata reads or a checkpoint write.
+#[derive(Clone)]
+pub(crate) enum ReplaySource<'a> {
+    Handlers(&'a dyn Engine),
+    #[cfg(feature = "declarative-plans")]
+    Plan(Arc<dyn PlanExecutor>),
+}
 
 /// Result of attempting to write a version checksum (CRC) file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1237,7 +1245,7 @@ impl Snapshot {
         correlation_id: Option<&str>,
     ) -> KernelResult<Option<Vec<ClusteringColumnInfo>>> {
         let Some(physical_columns) =
-            self.get_physical_clustering_columns(engine, correlation_id)?
+            self.read_physical_clustering_columns(ReplaySource::Handlers(engine), correlation_id)?
         else {
             return Ok(None);
         };
@@ -1270,27 +1278,11 @@ impl Snapshot {
     ///
     /// The columns are returned as physical column names, respecting the column mapping mode.
     /// Note that this method performs log replay (fetches and processes metadata from storage).
-    fn get_physical_clustering_columns(
+    pub(crate) fn read_physical_clustering_columns(
         &self,
-        engine: &dyn Engine,
+        source: ReplaySource<'_>,
         correlation_id: Option<&str>,
     ) -> KernelResult<Option<Vec<ColumnName>>> {
-        match self.get_clustering_domain_metadata(engine, correlation_id)? {
-            Some(config) => Ok(Some(parse_clustering_columns(&config)?)),
-            None => Ok(None),
-        }
-    }
-
-    /// Read the raw JSON configuration of the `delta.clustering` domain.
-    ///
-    /// Returns `Ok(None)` when the `ClusteredTable` feature is absent on the protocol, or when
-    /// the domain has no current entry. The JSON has the shape
-    /// `{"clusteringColumns":[["col1"],["addr","city"], ...]}` with physical column names.
-    fn get_clustering_domain_metadata(
-        &self,
-        engine: &dyn Engine,
-        correlation_id: Option<&str>,
-    ) -> KernelResult<Option<String>> {
         if !self
             .table_configuration
             .protocol()
@@ -1298,7 +1290,14 @@ impl Snapshot {
         {
             return Ok(None);
         }
-        self.get_domain_metadata_internal(CLUSTERING_DOMAIN_NAME, engine, correlation_id)
+        self.read_domain_metadatas(
+            source,
+            Some(&HashSet::from([CLUSTERING_DOMAIN_NAME])),
+            correlation_id,
+        )?
+        .get(CLUSTERING_DOMAIN_NAME)
+        .map(|metadata| parse_clustering_columns(metadata.configuration()))
+        .transpose()
     }
 
     /// Load domain metadata: if Complete in the CRC, answer from the cache; else if every
@@ -1314,9 +1313,9 @@ impl Snapshot {
         err,
         fields(report, operation_id = %MetricId::new(), correlation_id = correlation_id.unwrap_or(""), from_cache, num_domains_returned)
     )]
-    fn get_domain_metadatas_internal(
+    fn read_domain_metadatas(
         &self,
-        engine: &dyn Engine,
+        source: ReplaySource<'_>,
         domains: Option<&HashSet<&str>>,
         correlation_id: Option<&str>,
     ) -> KernelResult<DomainMetadataMap> {
@@ -1363,6 +1362,33 @@ impl Snapshot {
                 }
             }
         }
+        #[cfg(not(feature = "declarative-plans"))]
+        let ReplaySource::Handlers(engine) = source;
+        #[cfg(feature = "declarative-plans")]
+        let engine = match source {
+            ReplaySource::Handlers(engine) => engine,
+            ReplaySource::Plan(executor) => {
+                let actions = ActionSet {
+                    domain_metadata: true,
+                    ..Default::default()
+                };
+                let plan = MetadataPlanner::new(self.log_segment(), actions, false)
+                    .replay()?
+                    .build()?;
+                let batches = executor.execute_plan(plan)?.into_data()?;
+                let active = scan_domain_metadata_actions(
+                    batches.map(|batch| {
+                        batch.map(|actions| ActionsBatch {
+                            actions,
+                            is_log_batch: false,
+                        })
+                    }),
+                    domains,
+                )?;
+                record_metric(false, active.len());
+                return Ok(active);
+            }
+        };
         // A stale but authoritative (`Complete`) CRC roots a tail-only scan over the commits after
         // it, skipping the checkpoint. A stale `Partial` CRC (one whose file lacked the
         // `domainMetadata` field) has no authoritative active-domain set, so it cannot root the
@@ -1418,8 +1444,8 @@ impl Snapshot {
         engine: &dyn Engine,
         correlation_id: Option<&str>,
     ) -> KernelResult<Option<String>> {
-        let mut map = self.get_domain_metadatas_internal(
-            engine,
+        let mut map = self.read_domain_metadatas(
+            ReplaySource::Handlers(engine),
             Some(&HashSet::from([domain])),
             correlation_id,
         )?;
@@ -1435,7 +1461,8 @@ impl Snapshot {
         engine: &dyn Engine,
         correlation_id: Option<&str>,
     ) -> KernelResult<Vec<DomainMetadata>> {
-        let all_metadata = self.get_domain_metadatas_internal(engine, None, correlation_id)?;
+        let all_metadata =
+            self.read_domain_metadatas(ReplaySource::Handlers(engine), None, correlation_id)?;
         Ok(all_metadata
             .into_values()
             .filter(|domain| !domain.is_internal())
@@ -1706,7 +1733,8 @@ impl Snapshot {
         self: Arc<Self>,
         engine: &dyn Engine,
     ) -> Result<CheckpointWriter> {
-        CheckpointWriter::try_new(self, engine)
+        let replay = self.checkpoint_replay(engine);
+        CheckpointWriter::try_new(self, replay)
     }
 
     /// Creates a [`LogCompactionWriter`] for generating a log compaction file.
@@ -2018,7 +2046,8 @@ impl Snapshot {
     ///
     /// If a checkpoint already exists at this version, returns
     /// [`CheckpointWriteResult::AlreadyExists`] with the original snapshot unchanged.
-    /// Otherwise, writes a checkpoint parquet file and the `_last_checkpoint` file and returns
+    /// Otherwise, writes a checkpoint and publishes its `_last_checkpoint` hint unless this
+    /// snapshot records a newer checkpoint. Returns
     /// [`CheckpointWriteResult::Written`] with an updated [`SnapshotRef`] whose log segment
     /// reflects the new checkpoint. Commits and compaction files subsumed by the checkpoint are
     /// dropped from the returned snapshot.
@@ -2046,10 +2075,11 @@ impl Snapshot {
     /// Note:
     ///     - It is still possible that an existing checkpoint gets overwritten if that checkpoint
     ///       was written by a concurrent writer.
-    ///     - This function uses [`crate::ParquetHandler::write_parquet_file`] and
-    ///       [`crate::StorageHandler::head`], which may not be implemented by all engines. If you
-    ///       are using the default engine, make sure to build it with the multi-threaded executor
-    ///       if you want to use this method.
+    ///     - V1 uses a full plan executor when available, except for structured statistics on
+    ///       tables with collations. The handler path uses
+    ///       [`crate::ParquetHandler::write_parquet_file`] and [`crate::StorageHandler::head`],
+    ///       which may not be implemented by all engines. If you are using the default engine, make
+    ///       sure to build it with the multi-threaded executor if you want to use this method.
     ///
     /// [`CheckpointSpec`]: crate::checkpoint::CheckpointSpec
     ///
@@ -2130,61 +2160,48 @@ impl Snapshot {
         span.record("mode", mode.as_ref());
 
         let metrics = crate::checkpoint::metrics::CheckpointMetrics::new(&span);
-        let _metrics_report = metrics.report_on_drop(span.clone());
-        let writer = Arc::clone(self).create_checkpoint_writer(engine)?;
-
-        let write_result = match spec {
-            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-                file_actions_per_sidecar_hint,
-            })) => {
-                let hint =
-                    file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT);
-                writer.write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone())
+        let report = metrics.report_on_drop(span.clone(), start);
+        let replay = self.checkpoint_replay(engine);
+        let writer = CheckpointWriter::try_new(self.clone(), replay.clone())?;
+        let checkpoint_type = writer.checkpoint_type();
+        let written = match replay {
+            #[cfg(feature = "declarative-plans")]
+            ReplaySource::Plan(executor) => {
+                writer.write_with_plan(engine, Some((executor, &report)))
             }
-            _ => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
+            ReplaySource::Handlers(engine) => writer.write_with_handlers(engine, spec, &report),
+        }?;
+        let Some(info) = written else {
+            span.record("outcome", CheckpointWriteOutcome::AlreadyExists.as_ref());
+            return Ok((CheckpointWriteResult::AlreadyExists, Arc::clone(self)));
         };
+        self.with_written_checkpoint(info, checkpoint_type)
+    }
 
-        let info = match write_result {
-            Ok(info) => info,
-            Err(KernelError::FileAlreadyExists(_)) => {
-                // NOTE: Per write_parquet_file's documentation, it should silently overwrite
-                // existing files, so we log a warning but still return the correct result.
-                warn!(
-                    "ParquetHandler::write_parquet_file unexpectedly failed on \
-                    FileAlreadyExists for version {}",
-                    self.version()
-                );
-                span.record("outcome", CheckpointWriteOutcome::AlreadyExists.as_ref());
-                return Ok((CheckpointWriteResult::AlreadyExists, Arc::clone(self)));
-            }
-            Err(e) => return Err(Error::Kernel(e)),
-        };
+    fn checkpoint_replay<'a>(&self, engine: &'a dyn Engine) -> ReplaySource<'a> {
+        #[cfg(feature = "declarative-plans")]
+        if !self
+            .table_configuration()
+            .is_feature_supported(&TableFeature::V2Checkpoint)
+            && !(self.table_configuration().has_collations_feature()
+                && self.table_properties().should_write_stats_as_struct())
+            && let Some(executor) = engine.plan_executor()
+            && executor.capabilities() == PlanExecutorCapabilities::Full
+        {
+            return ReplaySource::Plan(executor);
+        }
+        ReplaySource::Handlers(engine)
+    }
 
-        // Freeze duration before hint publication. ReportGeneratorLayer waits for the final API
-        // result, so hint and snapshot errors retain the checkpoint data duration.
-        span.record(
-            "duration_ns",
-            u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
-        );
-        // TODO(#3828): Report separate outcome and duration metrics for `_last_checkpoint`
-        // publication.
-        writer.finalize(engine, &info.last_checkpoint_stats)?;
-
+    fn with_written_checkpoint(
+        &self,
+        info: WrittenCheckpointInfo,
+        checkpoint_type: SelectedCheckpointType,
+    ) -> Result<(CheckpointWriteResult, SnapshotRef)> {
+        let span = tracing::Span::current();
         let checkpoint_log_path = ParsedLogPath::new(info.file_meta).ok_or_else(|| {
             KernelError::internal_error("Checkpoint path could not be parsed as a log path")
         })?;
-        let checkpoint_type = match mode {
-            CheckpointWriteMode::NotAttempted => {
-                return Err(KernelError::internal_error(
-                    "a successful checkpoint write must select a checkpoint mode",
-                )
-                .into());
-            }
-            CheckpointWriteMode::V1 => SelectedCheckpointType::V1,
-            CheckpointWriteMode::V2WithoutSidecars | CheckpointWriteMode::V2WithSidecars => {
-                SelectedCheckpointType::V2
-            }
-        };
         let new_log_segment = self
             .log_segment
             .try_new_with_checkpoint(checkpoint_log_path)?;

@@ -130,7 +130,7 @@ use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::HasSelectionVector;
 use crate::path::{self, ParsedLogPath};
 use crate::schema::{SchemaRef, StructField, lazy_schema_ref};
-use crate::snapshot::SnapshotRef;
+use crate::snapshot::{ReplaySource, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::table_properties::TableProperties;
@@ -384,7 +384,7 @@ impl RetentionCalculator for CheckpointWriter {
 
 impl CheckpointWriter {
     /// Creates a new [`CheckpointWriter`] for the given snapshot.
-    pub(crate) fn try_new(snapshot: SnapshotRef, engine: &dyn Engine) -> Result<Self> {
+    pub(crate) fn try_new(snapshot: SnapshotRef, source: ReplaySource<'_>) -> Result<Self> {
         snapshot
             .table_configuration()
             .ensure_read_write_supported()?;
@@ -395,7 +395,7 @@ impl CheckpointWriter {
         // create gaps in the version history, thereby breaking old readers.
         snapshot.log_segment().validate_published()?;
 
-        let schema_context = Self::checkpoint_schema_context(&snapshot, engine)?;
+        let schema_context = Self::checkpoint_schema_context(&snapshot, source)?;
         let read_schema = build_checkpoint_read_schema(
             &schema_context.checkpoint_base_schema,
             &schema_context.stats_schema,
@@ -608,6 +608,44 @@ impl CheckpointWriter {
         Ok(())
     }
 
+    pub(crate) fn checkpoint_type(&self) -> SelectedCheckpointType {
+        if self.schema_context.is_v2 {
+            SelectedCheckpointType::V2
+        } else {
+            SelectedCheckpointType::V1
+        }
+    }
+
+    pub(crate) fn write_with_handlers(
+        self,
+        engine: &dyn Engine,
+        spec: Option<&CheckpointSpec>,
+        report: &metrics::CheckpointMetricsReport<'_>,
+    ) -> Result<Option<WrittenCheckpointInfo>> {
+        let metrics = report.metrics.clone();
+        let result = match spec {
+            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+                file_actions_per_sidecar_hint,
+            })) => self.write_v2_checkpoint_with_sidecars(
+                engine,
+                file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT),
+                metrics,
+            ),
+            _ => self.write_checkpoint_without_sidecars(engine, metrics),
+        };
+        let info = match result {
+            Err(error)
+                if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_)) =>
+            {
+                return Ok(None);
+            }
+            other => other?,
+        };
+        report.record_duration();
+        self.finalize(engine, &info.last_checkpoint_stats)?;
+        Ok(Some(info))
+    }
+
     pub(crate) fn write_v2_checkpoint_with_sidecars(
         &self,
         engine: &dyn Engine,
@@ -790,7 +828,7 @@ impl CheckpointWriter {
     /// Helper for computing the checkpoint schema context from the snapshot and engine.
     fn checkpoint_schema_context(
         snapshot: &SnapshotRef,
-        engine: &dyn Engine,
+        source: ReplaySource<'_>,
     ) -> KernelResult<CheckpointSchemaContext> {
         let tc = snapshot.table_configuration();
         let config = StatsTransformConfig::from_table_properties(snapshot.table_properties());
@@ -805,7 +843,7 @@ impl CheckpointWriter {
 
         // Get clustering columns so they are always included in stats per the Delta protocol.
         let physical_clustering_columns =
-            snapshot.reader().get_physical_clustering_columns(engine)?;
+            snapshot.read_physical_clustering_columns(source, None)?;
 
         // Get stats schema from table configuration.
         // This already excludes partition columns and applies column mapping.

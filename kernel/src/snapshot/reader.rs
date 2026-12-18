@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
 
-use super::Snapshot;
+use super::{ReplaySource, Snapshot};
 use crate::actions::DomainMetadata;
 #[cfg(feature = "declarative-plans")]
 use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
@@ -235,7 +235,10 @@ impl<'a> SnapshotReader<'a> {
         engine: &dyn Engine,
     ) -> KernelResult<Option<Vec<ColumnName>>> {
         self.read(engine, |snapshot, engine| {
-            snapshot.get_physical_clustering_columns(engine, self.correlation_id.as_deref())
+            snapshot.read_physical_clustering_columns(
+                ReplaySource::Handlers(engine),
+                self.correlation_id.as_deref(),
+            )
         })
     }
 
@@ -257,7 +260,11 @@ impl<'a> SnapshotReader<'a> {
         domains: Option<&HashSet<&str>>,
     ) -> KernelResult<DomainMetadataMap> {
         self.read(engine, |snapshot, engine| {
-            snapshot.get_domain_metadatas_internal(engine, domains, self.correlation_id.as_deref())
+            snapshot.read_domain_metadatas(
+                ReplaySource::Handlers(engine),
+                domains,
+                self.correlation_id.as_deref(),
+            )
         })
     }
 

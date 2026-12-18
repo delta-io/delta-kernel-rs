@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use rstest::rstest;
 use serde_json::{Value, json};
-use url::Url;
 
 use super::CheckpointResult;
+use super::write_tests::checkpoint_table;
 use crate::actions::Protocol;
 use crate::arrow::array::{AsArray as _, StringArray, StructArray};
 use crate::arrow::record_batch::RecordBatch;
@@ -18,13 +18,13 @@ use crate::{EngineData, KernelError, KernelResult, KernelResultIterator};
 fn result_rows() -> KernelResult<Vec<Value>> {
     let metadata = serde_json::to_value(crate::checkpoint::tests::create_metadata_action())?;
     Ok(vec![json!({
-        "statistics": {"numActions": 2, "numOfAddFiles": 0, "sizeInBytes": 17},
+        "numActions": 2, "numOfAddFiles": 0, "sizeInBytes": 17,
         "root": {
             "location": "memory:///_delta_log/00000000000000000000.checkpoint.parquet",
             "size": 17, "lastModified": 19,
         },
         "protocol": Protocol::try_new_modern(TableFeature::EMPTY_LIST, TableFeature::EMPTY_LIST)?,
-        "metaData": metadata["metaData"], "numProtocols": 1, "numMetadata": 1,
+        "metaData": metadata["metaData"], "numProtocols": 1, "numMetadata": 1, "numRemoves": 0,
     })])
 }
 
@@ -66,11 +66,11 @@ fn result_batches(
 #[case::invalid_protocol(|rows: &mut Vec<Value>| rows[0]["protocol"]["minReaderVersion"] = json!(0), "min_reader_version must be >=")]
 #[case::null_metadata_format(|rows: &mut Vec<Value>| rows[0]["metaData"]["format"] = Value::Null, "cannot be null")]
 #[case::null_metadata_configuration(|rows: &mut Vec<Value>| rows[0]["metaData"]["configuration"] = Value::Null, "cannot be null")]
-#[case::missing_statistics(|rows: &mut Vec<Value>| rows[0]["statistics"] = Value::Null, "cannot be null")]
 #[case::missing_root(|rows: &mut Vec<Value>| rows[0]["root"] = Value::Null, "cannot be null")]
-#[case::missing_action_count(|rows: &mut Vec<Value>| rows[0]["statistics"]["numActions"] = Value::Null, "cannot be null")]
-#[case::missing_add_count(|rows: &mut Vec<Value>| rows[0]["statistics"]["numOfAddFiles"] = Value::Null, "cannot be null")]
-#[case::missing_byte_count(|rows: &mut Vec<Value>| rows[0]["statistics"]["sizeInBytes"] = Value::Null, "cannot be null")]
+#[case::missing_action_count(|rows: &mut Vec<Value>| rows[0]["numActions"] = Value::Null, "cannot be null")]
+#[case::missing_add_count(|rows: &mut Vec<Value>| rows[0]["numOfAddFiles"] = Value::Null, "cannot be null")]
+#[case::missing_remove_count(|rows: &mut Vec<Value>| rows[0]["numRemoves"] = Value::Null, "cannot be null")]
+#[case::missing_byte_count(|rows: &mut Vec<Value>| rows[0]["sizeInBytes"] = Value::Null, "cannot be null")]
 #[case::missing_root_location(|rows: &mut Vec<Value>| rows[0]["root"]["location"] = Value::Null, "cannot be null")]
 #[case::missing_root_size(|rows: &mut Vec<Value>| rows[0]["root"]["size"] = Value::Null, "cannot be null")]
 #[case::missing_root_time(|rows: &mut Vec<Value>| rows[0]["root"]["lastModified"] = Value::Null, "cannot be null")]
@@ -110,9 +110,9 @@ fn checkpoint_result_requires_one_complete_row(
         ::test_utils::assert_result_error_with_message(result, message);
     } else {
         let result = result?;
-        assert_eq!(result.statistics.num_actions, 2);
-        assert_eq!(result.statistics.num_of_add_files, 0);
-        assert_eq!(result.statistics.size_in_bytes, 17);
+        assert_eq!(result.num_actions, 2);
+        assert_eq!(result.num_of_add_files, 0);
+        assert_eq!(result.size_in_bytes, 17);
         assert_eq!(
             result.root.location,
             rows[0]["root"]["location"].as_str().unwrap()
@@ -126,7 +126,6 @@ fn checkpoint_result_requires_one_complete_row(
 }
 
 #[rstest]
-#[case("statistics")]
 #[case("root")]
 #[case("protocol")]
 #[case("metaData")]
@@ -149,9 +148,10 @@ fn checkpoint_result_rejects_hidden_children_of_null_payload(
     // THEN: child values cannot hide the required parent's NULL.
     if matches!(field, "protocol" | "metaData") {
         let result = result?;
-        let expected_root = Url::parse(&result.root.location)?;
+        let (_table, snapshot, engine) = checkpoint_table("empty", None)?;
+        let writer = snapshot.create_checkpoint_writer(&engine)?;
         super::hint_tests::assert_checkpoint_integrity_error(
-            result.validate(0, &expected_root).unwrap_err(),
+            result.validate(&writer).unwrap_err(),
             0,
             "payload present=false",
         );

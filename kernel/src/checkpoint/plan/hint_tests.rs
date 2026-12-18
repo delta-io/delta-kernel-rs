@@ -37,11 +37,11 @@ pub(super) fn assert_checkpoint_integrity_error(error: Error, version: Version, 
 
 fn result_rows(writer: &CheckpointWriter) -> KernelResult<[Value; 1]> {
     Ok([json!({
-        "statistics": {"numActions": 2, "numOfAddFiles": 0, "sizeInBytes": 17},
+        "numActions": 2, "numOfAddFiles": 0, "sizeInBytes": 17,
         "root": {"location": writer.checkpoint_path()?, "size": 17, "lastModified": 19},
         "protocol": writer.snapshot.table_configuration().protocol(),
         "metaData": writer.snapshot.table_configuration().metadata(),
-        "numProtocols": 1, "numMetadata": 1,
+        "numProtocols": 1, "numMetadata": 1, "numRemoves": 0,
     })])
 }
 
@@ -88,11 +88,12 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
     let (_table, snapshot, engine) = checkpoint_table("empty", None)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let mut rows = result_rows(&writer)?;
-    rows[0]["statistics"] =
-        json!({"numActions": counts[0], "numOfAddFiles": counts[1], "sizeInBytes": counts[2]});
+    rows[0]["numActions"] = json!(counts[0]);
+    rows[0]["numOfAddFiles"] = json!(counts[1]);
+    rows[0]["sizeInBytes"] = json!(counts[2]);
     // WHEN: the writer validates the complete result.
     let result = checkpoint_result(rows)?;
-    let validation = result.validate(writer.snapshot.version(), &writer.checkpoint_path()?);
+    let validation = result.validate(&writer);
     // THEN: invalid inputs report integrity failures; valid statistics retain their values.
     if let Some(message) = expected_error {
         assert_checkpoint_integrity_error(
@@ -101,7 +102,7 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
             message,
         );
     } else {
-        let stats = validation?;
+        let stats = validation?.last_checkpoint_stats;
         assert_eq!(stats.num_actions, counts[0]);
         assert_eq!(stats.num_of_add_files, counts[1]);
         assert_eq!(stats.size_in_bytes, counts[2]);
@@ -143,9 +144,7 @@ fn checkpoint_statistics_decoder_rejects_invalid_root(
     rows[0]["root"]["location"] = json!(writer.snapshot.log_segment().log_root.join(path)?);
     rows[0]["root"]["size"] = json!(size);
     // WHEN: the writer validates the descriptor before returning a hint.
-    let error = checkpoint_result(rows)?
-        .validate(writer.snapshot.version(), &writer.checkpoint_path()?)
-        .unwrap_err();
+    let error = checkpoint_result(rows)?.validate(&writer).unwrap_err();
     // THEN: the failure identifies checkpoint integrity at this writer's version.
     assert_checkpoint_integrity_error(error, writer.snapshot.version(), expected_error);
     Ok(())
@@ -173,9 +172,7 @@ fn checkpoint_result_requires_one_protocol_and_metadata(
         rows[0][field] = Value::Null;
     }
     // WHEN: the typed result is decoded and validated.
-    let error = checkpoint_result(rows)?
-        .validate(writer.snapshot.version(), &writer.checkpoint_path()?)
-        .unwrap_err();
+    let error = checkpoint_result(rows)?.validate(&writer).unwrap_err();
     // THEN: each inconsistency reports checkpoint integrity with the actual counts.
     assert_checkpoint_integrity_error(
         error,
@@ -208,9 +205,10 @@ fn checkpoint_schema_respects_length_limit(
     let (_table, snapshot, engine) = checkpoint_table("empty", None)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     // WHEN: the result becomes a hint at this schema-size boundary.
-    let hint = checkpoint_result(result_rows(&writer)?)?
-        .validate(writer.snapshot.version(), &writer.checkpoint_path()?)?
-        .into_last_checkpoint_hint(writer.snapshot.version(), schema.clone())?;
+    let info = checkpoint_result(result_rows(&writer)?)?.validate(&writer)?;
+    let hint = info
+        .last_checkpoint_stats
+        .to_last_checkpoint_hint(writer.snapshot.version(), schema.clone())?;
     // THEN: schemas at the inclusive limit are retained, including non-ASCII field names.
     assert_eq!(hint.checkpoint_schema, included.then_some(schema));
     Ok(())

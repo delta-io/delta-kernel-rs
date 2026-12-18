@@ -33,10 +33,11 @@ impl CheckpointMetrics {
     /// Reports accumulated metrics on drop. Keep the guard alive until the checkpoint attempt ends
     /// so that it includes all completed processing work.
     #[must_use = "dropping this guard early records incomplete checkpoint metrics"]
-    pub(crate) fn report_on_drop(&self, span: Span) -> impl Drop + '_ {
+    pub(crate) fn report_on_drop(&self, span: Span, start: Instant) -> CheckpointMetricsReport<'_> {
         CheckpointMetricsReport {
             metrics: self,
             span,
+            start,
         }
     }
 
@@ -203,9 +204,32 @@ struct CheckpointCounters {
     num_sidecars_written: AtomicU64,
 }
 
-struct CheckpointMetricsReport<'a> {
-    metrics: &'a CheckpointMetrics,
+pub(crate) struct CheckpointMetricsReport<'a> {
+    pub(super) metrics: &'a CheckpointMetrics,
     span: Span,
+    start: Instant,
+}
+
+impl CheckpointMetricsReport<'_> {
+    #[cfg(feature = "declarative-plans")]
+    pub(super) fn record_plan_output(&self, bytes: i64, sidecars: i64) {
+        if let Some(counters) = &self.metrics.0 {
+            counters
+                .bytes_written
+                .store(bytes.max(0) as u64, Ordering::Relaxed);
+            counters
+                .num_sidecars_written
+                .store(sidecars.max(0) as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Freeze the data duration before hint publication, even when a later step fails.
+    pub(crate) fn record_duration(&self) {
+        self.span.record(
+            "duration_ns",
+            u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        );
+    }
 }
 
 impl Drop for CheckpointMetricsReport<'_> {

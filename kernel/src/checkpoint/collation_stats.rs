@@ -222,11 +222,10 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::action_reconciliation::file_metadata::build_checkpoint_read_schema;
     use crate::action_reconciliation::log_replay::ActionReconciliationProcessor;
     use crate::actions::{Metadata, Protocol};
     use crate::arrow::array::StringArray;
-    use crate::checkpoint::{CHECKPOINT_ACTIONS_SCHEMA_V1, CheckpointWriter};
+    use crate::checkpoint::CHECKPOINT_ACTIONS_SCHEMA_V1;
     use crate::engine::arrow_utils::to_json_bytes;
     use crate::engine::sync::SyncEngine;
     use crate::engine_data::FilteredEngineData;
@@ -235,7 +234,7 @@ mod tests {
     use crate::scan::StatsOptions;
     use crate::schema::{ColumnMetadataKey, MetadataValue, schema, schema_ref};
     use crate::snapshot::SnapshotRef;
-    use crate::{Engine, EngineData, Result, version_as_i64};
+    use crate::{Engine, EngineData, Result};
 
     #[rstest]
     #[case::missing(None, vec![])]
@@ -349,7 +348,7 @@ mod tests {
         #[case] write_json: bool,
     ) -> Result<()> {
         let (_, engine, snapshot) = checkpoint_table(write_json, false).await?;
-        let writer = checkpoint_writer(snapshot, &engine)?;
+        let writer = snapshot.create_checkpoint_writer(&engine)?;
         let (batches, output_schema) =
             writer.checkpoint_data_with_schema(&engine, Default::default())?;
         let bound_schema = schema! {
@@ -406,13 +405,14 @@ mod tests {
                 .await;
             }
             let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
-            let writer = checkpoint_writer(snapshot, &engine)?;
-            let written = if sidecars {
-                writer.write_v2_checkpoint_with_sidecars(&engine, 1, Default::default())?
+            if sidecars {
+                let writer = snapshot.create_checkpoint_writer(&engine)?;
+                let written =
+                    writer.write_v2_checkpoint_with_sidecars(&engine, 1, Default::default())?;
+                writer.finalize(&engine, &written.last_checkpoint_stats)?;
             } else {
-                writer.write_checkpoint_without_sidecars(&engine, Default::default())?
-            };
-            writer.finalize(&engine, &written.last_checkpoint_stats)?;
+                snapshot.checkpoint(&engine, None)?;
+            }
             let reloaded = Snapshot::builder_for("memory:///").build(&engine)?;
             assert_eq!(reloaded.log_segment().checkpoint_version, Some(version));
             let scan = reloaded.scan_builder().build()?;
@@ -760,9 +760,12 @@ mod tests {
             config,
         )?;
         let protocol = if sidecars {
-            Protocol::try_new_modern(["v2Checkpoint"], ["v2Checkpoint", "collations"])?
+            Protocol::try_new_modern(
+                ["v2Checkpoint"],
+                ["v2Checkpoint", "collations", "domainMetadata"],
+            )?
         } else {
-            Protocol::try_new_modern(Vec::<&str>::new(), ["collations"])?
+            Protocol::try_new_modern(Vec::<&str>::new(), ["collations", "domainMetadata"])?
         };
         let adds: Vec<_> = samples()
             .into_iter()
@@ -863,24 +866,6 @@ mod tests {
             Box::new(std::iter::once(Ok(data))),
         )?;
         Ok(())
-    }
-
-    fn checkpoint_writer(
-        snapshot: SnapshotRef,
-        engine: &dyn Engine,
-    ) -> KernelResult<CheckpointWriter> {
-        let schema_context = CheckpointWriter::checkpoint_schema_context(&snapshot, engine)?;
-        let read_schema = build_checkpoint_read_schema(
-            &schema_context.checkpoint_base_schema,
-            &schema_context.stats_schema,
-            schema_context.partition_schema.as_deref(),
-        )?;
-        Ok(CheckpointWriter {
-            version: version_as_i64(snapshot.version())?,
-            snapshot,
-            schema_context,
-            read_schema,
-        })
     }
 
     fn json_rows(

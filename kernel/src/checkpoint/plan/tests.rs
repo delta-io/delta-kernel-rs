@@ -86,7 +86,7 @@ async fn checkpoint_plan_prefers_source_json_for_structured_stats(
     // WHEN: checkpoint replay requests structured output, with or without JSON output.
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let actual = json_rows(
-        &execute(&engine, writer.declarative_checkpoint_data_plan(&engine)?)?,
+        &execute(&engine, writer.checkpoint_rows_plan(&engine)?)?,
         false,
     )?;
 
@@ -228,7 +228,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
     assert_eq!(snapshot.log_segment().checkpoint_version, Some(1));
     // WHEN: replay reconstructs all actions and applies the configured retention.
     let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
-    let plan = writer.declarative_checkpoint_data_plan(&engine)?;
+    let plan = writer.checkpoint_rows_plan(&engine)?;
     let actual = execute(&engine, plan)?;
     // THEN: current actions survive, while superseded and expired actions are omitted.
     #[rustfmt::skip]
