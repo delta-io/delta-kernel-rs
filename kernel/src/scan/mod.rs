@@ -89,7 +89,7 @@ use crate::transforms::{ExpressionTransform, SchemaTransform, transform_output_t
 use crate::utils::{FoldWithOption as _, IteratorExt, require};
 use crate::{
     DeltaError, Engine, EngineData, Error, FileMeta, KernelError, KernelResult,
-    KernelResultIterator, Result, ResultIterator, SnapshotRef, Version,
+    KernelResultIterator, ReferenceKind, Result, ResultIterator, SnapshotRef, Version,
 };
 
 pub(crate) mod data_skipping;
@@ -1793,6 +1793,11 @@ impl Scan {
             .map(move |scan_file| -> Result<_> {
                 let scan_file = scan_file?;
                 let file_path = table_root.join(&scan_file.path).map_err(KernelError::from)?;
+                engine.storage_handler().check_reference(
+                    ReferenceKind::DataFile,
+                    &scan_file.path,
+                    &file_path,
+                )?;
                 let mut selection_vector = scan_file
                     .dv_info
                     .get_selection_vector(engine.as_ref(), &table_root)?;
@@ -1911,8 +1916,8 @@ pub fn selection_vector(
     descriptor: &DeletionVectorDescriptor,
     table_root: &Url,
 ) -> Result<Vec<bool>> {
-    let storage = engine.storage_handler();
-    let dv_treemap = descriptor.read(storage, table_root)?;
+    descriptor.checked_absolute_path(engine, table_root)?;
+    let dv_treemap = descriptor.read(engine.storage_handler(), table_root)?;
     Ok(deletion_treemap_to_bools(dv_treemap))
 }
 

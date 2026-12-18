@@ -1894,7 +1894,7 @@ impl LogSegment {
         visitor
             .sidecars
             .iter()
-            .map(|sidecar| sidecar.to_filemeta(&self.log_root))
+            .map(|sidecar| sidecar.to_checked_filemeta(engine, &self.log_root))
             .try_collect()
     }
 
