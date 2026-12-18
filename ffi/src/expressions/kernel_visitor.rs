@@ -1033,7 +1033,7 @@ mod tests {
         };
 
         assert_extern_result_error_contains(result, expected_error, expected_message);
-        assert!(unwrap_kernel_expression(&mut state, 0).is_none());
+        assert!(state.inflight_ids.is_empty());
     }
 
     #[rstest]
