@@ -93,10 +93,6 @@ impl<'a> MetadataPlanner<'a> {
         }
     }
 
-    pub(crate) fn uses_compactions(&self) -> bool {
-        self.use_compactions
-    }
-
     pub(crate) fn with_checkpoint_info(
         mut self,
         checkpoint_info: impl Into<Option<Arc<CheckpointInfo>>>,

@@ -162,11 +162,10 @@ pub enum ScanMetadataReplayBase {
 
 #[cfg(feature = "declarative-plans")]
 pub(crate) fn scan_metadata_replay_base(snapshot: &crate::Snapshot) -> ScanMetadataReplayBase {
-    let use_compactions = scan_plan::scan_uses_compactions(snapshot);
-    if !use_compactions {
+    if snapshot.has_adaptive_metadata() {
         return ScanMetadataReplayBase::Unsupported;
     }
-    scan_plan::select_metadata_replay_base(snapshot, use_compactions).signal()
+    scan_plan::select_metadata_replay_base(snapshot).signal()
 }
 
 /// Configures structured-stats output and JSON synthesis in scan metadata.
@@ -1658,12 +1657,7 @@ impl Scan {
 
         let mut planner = scan_plan::MetadataPlanner::try_from_scan(self)?;
         report.metadata_planning = planner.report();
-        let base = scan_plan::ResolvedMetadataReplayBase::try_new(
-            &self.snapshot,
-            engine,
-            planner.uses_compactions(),
-            report,
-        )?;
+        let base = scan_plan::ResolvedMetadataReplayBase::try_new(&self.snapshot, engine, report)?;
         let replay_base = base.kind();
         let base_version = base.version();
         let result = self.build_metadata_scan_plan_with(base, &mut planner);

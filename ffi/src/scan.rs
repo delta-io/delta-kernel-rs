@@ -2484,18 +2484,24 @@ mod tests {
     use delta_kernel::actions::deletion_vector::{
         DeletionVectorDescriptor, DeletionVectorStorageType,
     };
+    #[cfg(feature = "declarative-plans")]
     use delta_kernel::engine::CountingEngine;
+    #[cfg(feature = "declarative-plans")]
     use delta_kernel::engine::sync::SyncEngine;
+    #[cfg(feature = "declarative-plans")]
     use delta_kernel::last_checkpoint_hint::LastCheckpointHint;
     use delta_kernel::object_store::local::LocalFileSystem;
     use delta_kernel::scan::state::DvInfo;
     use delta_kernel::schema::{MetadataKey, MetadataValue};
+    #[cfg(feature = "declarative-plans")]
     use delta_kernel::snapshot::{
         PublicationWatermark, Snapshot, SnapshotHint, SnapshotHintFreshness,
     };
+    #[cfg(feature = "declarative-plans")]
     use delta_kernel::{Engine, FileMeta, LogPath};
     use rstest::rstest;
     use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
+    #[cfg(feature = "declarative-plans")]
     use url::Url;
 
     #[cfg(feature = "declarative-plans")]
@@ -2509,9 +2515,11 @@ mod tests {
     use crate::ffi_test_utils::{
         TEST_ERROR_ALLOCATORS, assert_extern_result_error_contains, ok_or_panic,
     };
+    #[cfg(feature = "declarative-plans")]
+    use crate::free_snapshot;
     use crate::{
         KernelStringSlice, NullableCvoid, OptionalValue, TryFromStringSlice, engine_to_handle,
-        free_engine, free_snapshot, kernel_string_slice,
+        free_engine, kernel_string_slice,
     };
 
     struct CapturedDelta {
@@ -2628,8 +2636,8 @@ mod tests {
     }
 
     #[cfg(feature = "declarative-plans")]
-    #[tokio::test]
-    async fn replay_base_signal_reports_each_kind_over_ffi() {
+    #[test]
+    fn replay_base_signal_reports_each_kind_over_ffi() {
         let (snapshot, engine) = replay_base_snapshot_handles(false);
         assert_eq!(
             ok_or_panic(unsafe {

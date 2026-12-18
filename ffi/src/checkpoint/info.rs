@@ -5,12 +5,13 @@ use delta_kernel::checkpoint::{CheckpointInfo, CheckpointKind};
 
 use super::FfiSelectedCheckpointType;
 use crate::delta_types::{CheckpointBacking, FfiLastCheckpoint};
-use crate::error::{ExternResult, IntoExternResult};
-use crate::handle::Handle;
-use crate::panic::catch_panic;
+use crate::{KernelStringSlice, NullableCvoid, kernel_string_slice};
+#[cfg(feature = "declarative-plans")]
 use crate::{
-    KernelStringSlice, NullableCvoid, OptionalValue, SharedExternEngine, SharedSnapshot,
-    kernel_string_slice,
+    OptionalValue, SharedExternEngine, SharedSnapshot,
+    error::{ExternResult, IntoExternResult},
+    handle::Handle,
+    panic::catch_panic,
 };
 
 /// Complete borrowed checkpoint summary passed to [`CheckpointInfoVisitor`].

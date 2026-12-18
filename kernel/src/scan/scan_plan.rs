@@ -40,7 +40,7 @@ use crate::utils::FoldWithOption as _;
 mod metadata_replay_base;
 
 pub(super) use metadata_replay_base::ResolvedMetadataReplayBase;
-pub(crate) use metadata_replay_base::{scan_uses_compactions, select_metadata_replay_base};
+pub(crate) use metadata_replay_base::select_metadata_replay_base;
 // === Internal column names ===
 
 #[cfg(test)]
@@ -63,7 +63,7 @@ impl<'a> MetadataPlanner<'a> {
         Ok(Self::new(
             scan.snapshot.log_segment(),
             adds_actions,
-            scan_uses_compactions(&scan.snapshot),
+            !scan.snapshot.has_adaptive_metadata(),
         )
         .with_stats(scan.stats.clone())
         .with_stats_schemas(

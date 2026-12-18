@@ -52,16 +52,8 @@ impl MetadataReplayBaseSelection<'_> {
     }
 }
 
-/// Whether declarative metadata scan planning may use log compaction files for commit replay.
-pub(crate) fn scan_uses_compactions(snapshot: &Snapshot) -> bool {
-    !snapshot.has_adaptive_metadata()
-}
-
 /// Select the metadata replay base using only state already retained by the snapshot.
-pub(crate) fn select_metadata_replay_base(
-    snapshot: &Snapshot,
-    _use_compactions: bool,
-) -> MetadataReplayBaseSelection<'_> {
+pub(crate) fn select_metadata_replay_base(snapshot: &Snapshot) -> MetadataReplayBaseSelection<'_> {
     let checkpoint_version = snapshot.log_segment().checkpoint_version;
     // Keep replay eligibility independent of SnapshotCrc's validation.
     if let Some((version, files)) = snapshot
@@ -102,10 +94,9 @@ impl ResolvedMetadataReplayBase {
     pub(in crate::scan) fn try_new(
         snapshot: &Snapshot,
         engine: &dyn Engine,
-        use_compactions: bool,
         report: &mut ScanPlanReport,
     ) -> KernelResult<Self> {
-        let selection = select_metadata_replay_base(snapshot, use_compactions);
+        let selection = select_metadata_replay_base(snapshot);
         report.metadata_planning.replay_base = Some(selection.metrics_replay_base());
         report.metadata_planning.base_version = selection.base_version();
 
@@ -173,12 +164,9 @@ mod tests {
     };
     use crate::unit_test_utils::{assert_scan_plan_metrics, load_test_table};
 
-    type ReplayBaseFixture = (Arc<dyn Engine>, Arc<Snapshot>, Option<tempfile::TempDir>);
-
     fn assert_replay_base_signal_matches_report(
-        snapshot: &Snapshot,
+        snapshot: Arc<Snapshot>,
         engine: &dyn Engine,
-        use_compactions: bool,
     ) -> Result<ScanPlanReport> {
         let signal = snapshot.reader().get_scan_metadata_replay_base();
         let (expected_replay_base, expected_base_version) = match signal {
@@ -194,51 +182,44 @@ mod tests {
                 panic!("unsupported snapshots are tested separately")
             }
         };
-        let mut report = ScanPlanReport::new();
-        let base =
-            ResolvedMetadataReplayBase::try_new(snapshot, engine, use_compactions, &mut report)?;
-        assert_eq!(base.kind(), expected_replay_base);
-        assert_eq!(base.version(), expected_base_version);
+        let scan = snapshot.scan_builder().build()?;
+        let mut report = None;
+        let plan = assert_scan_plan_metrics(
+            || scan.declarative_metadata_scan_plan(engine),
+            |event| report = Some(event.clone()),
+        )?;
+        let report = report.expect("scan-plan report");
         assert_eq!(
             report.metadata_planning.replay_base,
             Some(expected_replay_base)
         );
         assert_eq!(report.metadata_planning.base_version, expected_base_version);
+        if matches!(signal, ScanMetadataReplayBase::CrcWithAllFiles { .. }) {
+            let plan = plan.expect("CRC metadata plan");
+            assert!(report.checkpoint.is_none());
+            assert!(
+                plan.nodes
+                    .iter()
+                    .any(|node| matches!(node.op, Operator::Values(_)))
+            );
+            assert!(
+                plan.nodes
+                    .iter()
+                    .all(|node| !matches!(node.op, Operator::ScanParquet(_)))
+            );
+            let checkpoint_json_paths: Vec<_> = plan
+                .nodes
+                .iter()
+                .flat_map(|node| match &node.op {
+                    Operator::ScanJson(scan) => scan.files.as_slice(),
+                    _ => &[],
+                })
+                .map(|file| file.meta.location.to_string())
+                .filter(|path| path.contains(".checkpoint."))
+                .collect();
+            assert_eq!(checkpoint_json_paths, Vec::<String>::new());
+        }
         Ok(report)
-    }
-
-    fn compacted_snapshot(crc_version: Version, keep_commit_5: bool) -> Result<ReplayBaseFixture> {
-        let (engine, latest, tempdir) =
-            load_test_table("v1-multi-part-partitioned-struct-stats-only")?;
-        let base = Snapshot::builder_for(latest.table_root())
-            .at_version(crc_version)
-            .build(engine.as_ref())?;
-        let crc = base.crc_at_version().expect("fixture CRC").clone();
-        assert!(crc.all_files().is_some());
-        let log_root = latest.log_segment().log_root.clone();
-        let commits: Vec<_> = (0..=5).map(|v| format!("{log_root}{v:020}.json")).collect();
-        let paths: Vec<_> = commits.iter().map(String::as_str).collect();
-        let compacted = format!("{log_root}{:020}.{:020}.compacted.json", 4, 5);
-        let mut segment = log_segment(log_root.clone(), &paths, None);
-        segment.listed.ascending_compaction_files =
-            vec![crate::unit_test_utils::create_log_path(&compacted)];
-        segment
-            .listed
-            .ascending_commit_files
-            .retain(|p| p.version < 4 || (keep_commit_5 && p.version == 5));
-        let segment =
-            crate::log_segment::LogSegment::try_new(segment.listed, log_root, Some(5), None)?;
-        let target = Snapshot::builder_for(latest.table_root())
-            .at_version(5)
-            .build(engine.as_ref())?;
-        let snapshot = Arc::new(Snapshot::new_with_crc(
-            segment,
-            target.table_configuration().clone(),
-            Some(crc),
-            false,
-            false,
-        )?);
-        Ok((engine, snapshot, tempdir))
     }
 
     #[rstest]
@@ -284,7 +265,7 @@ mod tests {
         );
         assert!(scan.snapshot.cached_checkpoint_info().is_none());
         let mut report = ScanPlanReport::new();
-        let base = ResolvedMetadataReplayBase::try_new(&scan.snapshot, &engine, true, &mut report)?;
+        let base = ResolvedMetadataReplayBase::try_new(&scan.snapshot, &engine, &mut report)?;
         let kind = if has_all_files {
             ReplayBase::Crc
         } else {
@@ -360,17 +341,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::exact_crc("exact_crc", true)]
-    #[case::stale_crc_with_tail("stale_crc_with_tail", true)]
-    #[case::crc_without_all_files("crc_without_all_files", true)]
-    #[case::checkpoint_only("checkpoint_only", true)]
-    #[case::log_only("log_only", true)]
-    #[case::tail_covered_only_by_compaction("tail_covered_only_by_compaction", false)]
-    #[case::compaction_spans_crc("compaction_spans_crc", false)]
-    fn replay_base_signal_matches_planner_report(
-        #[case] fixture: &str,
-        #[case] use_compactions: bool,
-    ) -> Result<()> {
+    #[case::exact_crc("exact_crc")]
+    #[case::stale_crc_with_tail("stale_crc_with_tail")]
+    #[case::crc_without_all_files("crc_without_all_files")]
+    #[case::checkpoint_only("checkpoint_only")]
+    #[case::log_only("log_only")]
+    fn replay_base_signal_matches_planner_report(#[case] fixture: &str) -> Result<()> {
         let (engine, snapshot, _tempdir) = match fixture {
             "exact_crc" => {
                 let (engine, latest, tempdir) =
@@ -446,18 +422,9 @@ mod tests {
                 )?);
                 (engine, snapshot, tempdir)
             }
-            "tail_covered_only_by_compaction" => compacted_snapshot(3, false)?,
-            "compaction_spans_crc" => compacted_snapshot(4, false)?,
             _ => unreachable!("unknown fixture"),
         };
-        let report =
-            assert_replay_base_signal_matches_report(&snapshot, engine.as_ref(), use_compactions)?;
-        if matches!(
-            snapshot.reader().get_scan_metadata_replay_base(),
-            ScanMetadataReplayBase::CrcWithAllFiles { .. }
-        ) {
-            assert!(report.checkpoint.is_none());
-        }
+        assert_replay_base_signal_matches_report(snapshot, engine.as_ref())?;
         Ok(())
     }
 
@@ -519,7 +486,6 @@ mod tests {
         let selected = ResolvedMetadataReplayBase::try_new(
             &snapshot,
             engine.as_ref(),
-            true,
             &mut ScanPlanReport::new(),
         )?;
         // Then the CRC is usable only when its tail does not split the compaction.

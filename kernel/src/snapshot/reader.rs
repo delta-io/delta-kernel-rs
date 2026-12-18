@@ -133,7 +133,7 @@ impl<'a> SnapshotReader<'a> {
     /// for that replay base.
     ///
     /// Scan planning still applies scan-specific support checks before using the base, such as
-    /// timestamp partition handling and adaptive-metadata checkpoint-action support.
+    /// timestamp partition handling.
     #[cfg(feature = "declarative-plans")]
     pub fn get_scan_metadata_replay_base(&self) -> ScanMetadataReplayBase {
         crate::scan::scan_metadata_replay_base(self.snapshot)
