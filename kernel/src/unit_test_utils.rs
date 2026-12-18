@@ -1006,7 +1006,7 @@ pub(crate) struct MockTableConfigurationBuilder {
 impl MockTableConfigurationBuilder {
     pub(crate) fn new() -> Self {
         Self {
-            schema: None,
+            schema: Option::None,
             partition_columns: vec![],
             props: HashMap::new(),
             protocol: MockProtocolBuilder::new().build(),

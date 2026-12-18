@@ -78,11 +78,9 @@ fn start_read(
                 .storage_handler()
                 .read_files_with_cancellation(vec![(path, /* byte_range */ None)], token),
         ),
-        (Read::Json, ReadApi::Default) => discard_read_values(
-            engine
-                .json_handler()
-                .read_json_files(&[file], schema, /* predicate */ None),
-        ),
+        (Read::Json, ReadApi::Default) => {
+            discard_read_values(engine.json_handler().read_json_files(&[file], schema, None))
+        }
         (Read::Json, ReadApi::WithCancellation) => {
             discard_read_values(engine.json_handler().read_json_files_with_cancellation(
                 &[file],
@@ -91,11 +89,13 @@ fn start_read(
                 token,
             ))
         }
-        (Read::Parquet, ReadApi::Default) => discard_read_values(
-            engine
-                .parquet_handler()
-                .read_parquet_files(&[file], schema, /* predicate */ None),
-        ),
+        (Read::Parquet, ReadApi::Default) => {
+            discard_read_values(engine.parquet_handler().read_parquet_files(
+                &[file],
+                schema,
+                /* predicate: no filtering */ None,
+            ))
+        }
         (Read::Parquet, ReadApi::WithCancellation) => discard_read_values(
             engine
                 .parquet_handler()

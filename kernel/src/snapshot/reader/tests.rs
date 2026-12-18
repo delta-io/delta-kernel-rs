@@ -52,7 +52,7 @@ fn reader_scopes_are_independent_and_release_their_tokens() {
             .unwrap(),
         Some(3)
     );
-    let unscoped = cancelled.with_cancellation_token(None);
+    let unscoped = cancelled.with_cancellation_token(Option::None);
     assert!(weak.upgrade().is_none());
     assert_eq!(
         unscoped.get_app_id_version("my-app", &engine).unwrap(),

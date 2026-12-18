@@ -141,7 +141,7 @@ impl LogSegment {
         engine: &dyn Engine,
         metric_context: &SnapshotLoadMetricContext,
     ) -> KernelResult<Option<Arc<Crc>>> {
-        self.pick_latest_base_crc(engine, /* in_memory_base */ None, metric_context)
+        self.pick_latest_base_crc(engine, None, metric_context)
     }
 
     /// Produce a fresh `Crc` at `self.end_version` by reverse-replaying the commits in

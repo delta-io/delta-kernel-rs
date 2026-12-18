@@ -1225,8 +1225,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
             .map(|cols| cols.into_iter().map(|c| c.into_inner().remove(0)).collect())
             .unwrap_or_default();
         let metadata = Metadata::try_new(
-            None, // name
-            None, // description
+            None,
+            None,
             effective_schema.clone(),
             partition_columns,
             current_time_ms()?,
