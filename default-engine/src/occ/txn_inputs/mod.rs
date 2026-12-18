@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use delta_kernel::engine_data::{
     FilteredEngineData, FilteredRowVisitor, GetData, RowIndexIterator, RowVisitor, TypedGetData,
 };
-use delta_kernel::expressions::ColumnName;
+use delta_kernel::expressions::{ColumnName, MapToStructOptions};
 use delta_kernel::schema::{ColumnNamesAndTypes, DataType, StructType};
 use delta_kernel::table_properties::IsolationLevel;
 use delta_kernel::transaction::{ConflictView, UpdateTableOperation};
@@ -32,6 +32,8 @@ pub struct TxnInputs {
     read_version: Version,
     /// The table root of the snapshot that T read.
     read_table_root: Url,
+    /// The partition columns of the snapshot that T read, in the order of its metadata.
+    read_partition_columns: Vec<String>,
     reads: Reads,
     isolation_level: IsolationLevel,
     operation: UpdateTableOperation,
@@ -64,6 +66,11 @@ impl TxnInputs {
         Ok(Self {
             read_version: read_snapshot.version(),
             read_table_root: read_snapshot.table_root().clone(),
+            read_partition_columns: read_snapshot
+                .table_configuration()
+                .metadata()
+                .partition_columns()
+                .to_vec(),
             reads: Reads::default(),
             isolation_level: isolation_level(read_snapshot)?,
             operation,
@@ -188,9 +195,23 @@ impl TxnInputs {
         self
     }
 
+    /// The partition columns of the snapshot that the transaction read.
+    pub(super) fn read_partition_columns(&self) -> &[String] {
+        &self.read_partition_columns
+    }
+
     /// The reads that the transaction declares.
     pub(super) fn reads(&self) -> &Reads {
         &self.reads
+    }
+
+    /// The options that parse the partition values of the winner files: those of the `Files`
+    /// scope, or the defaults.
+    pub(super) fn partition_parse_options(&self) -> MapToStructOptions {
+        match self.reads.scope() {
+            ReadScope::Files(files) => files.map_to_struct_options().clone(),
+            ReadScope::WholeTable | ReadScope::Nothing => MapToStructOptions::default(),
+        }
     }
 
     /// The isolation level of the snapshot that the transaction read.
@@ -272,7 +293,6 @@ pub(super) fn selected_paths(files: &FilteredEngineData) -> KernelResult<Vec<Str
 /// The checks cover the snapshot that T read, a blind append, a transaction that rewrites files,
 /// and the read files of a `Files` scope: the snapshot they come from, their partition columns and
 /// predicate, and the removed and updated files.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn check_reads(view: &ConflictView, txn: &TxnInputs) -> KernelResult<()> {
     check_read_snapshot(view, txn)?;
     let scope = txn.reads.scope();

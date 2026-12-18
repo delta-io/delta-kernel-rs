@@ -21,8 +21,9 @@ A catalog-managed write has four phases:
 
 3. HANDLE RESULT
    Committed: get post-commit snapshot, proceed to publish.
-   Conflict: check the winning commits. If none conflicts, start the next attempt after them and
-   retry. This needs `Committer::get_winning_commits`. Without it, `commit` returns
+   Conflict: check the winning commits, for example with `occ::detect_conflicts`. If none
+   conflicts, start the next attempt after them and retry. This needs
+   `Committer::get_winning_commits`. Without it, `commit` returns
    `KernelError::ConflictWinnersUnavailable`. For when the transaction is not committed, see the
    `Committer::commit` contract and [Implementing a catalog committer](committer.md).
    Retryable: transient I/O error, retry.
@@ -50,6 +51,11 @@ let snapshot = Snapshot::builder_for(path)
 ```
 
 ## Phase 2: Create a transaction and commit
+
+To check conflicts with [optimistic concurrency control (OCC)](https://docs.rs/delta_kernel_default_engine/latest/delta_kernel_default_engine/occ/),
+enable the `occ` feature of `delta_kernel_default_engine` and provide a `PlanExecutor`. Build
+`TxnInputs` from the same snapshot as the transaction. Record your reads and staged changes before
+`commit()`, and keep the read declaration and staging inputs for a retry.
 
 Build a transaction, stage the written files' metadata, and pass your catalog's
 `Committer` to `commit()`.
@@ -105,7 +111,19 @@ Your committer then:
 ## Phase 3: Handle the result
 
 On success, `CommittedTransaction` provides the commit version and a **post-commit
-snapshot** that reflects the newly committed state:
+snapshot** that reflects the newly committed state.
+
+For a conflict, check the winners first, for example with `occ::detect_conflicts`. After
+`NoConflict`, call `into_snapshot` on the same conflict view used for the check. Build the next
+transaction from the returned snapshot, stage the changes again, and commit it with your
+committer. Call `Reads::for_next_attempt` on the reads you checked, passing the returned
+snapshot. Use the result to rebuild `TxnInputs`.
+Alternatively, rescan and recompute the transaction and its reads.
+
+Check whether the first attempt landed before retrying, with the app ID check that `ConflictView`
+describes. If it landed, treat the write as committed. If
+`KernelError::ConflictWinnersUnavailable` prevents conflict checks, load a fresh catalog snapshot
+and recompute the write only after confirming the first attempt failed.
 
 ```rust,ignore
 use delta_kernel::transaction::CommitResult;
@@ -130,6 +148,7 @@ match commit_result {
         // winner (see `ConflictView`). Then check `conflicted.winners()`, with the `winner_*`
         // plans, before you rebase. Without your own checks, run the whole operation again on
         // a fresh snapshot.
+        // For example, `occ::detect_conflicts` returns `NoConflict` when no winner conflicts.
         check_winners(&conflicted)?; // Your conflict checks.
         // `into_snapshot` builds the snapshot at the last winner. The next transaction holds
         // none of this transaction's changes, so stage them again, including

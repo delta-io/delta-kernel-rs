@@ -20,7 +20,10 @@ use delta_kernel::transaction::{ConflictView, UpdateTableOperation};
 use delta_kernel::{Engine, KernelResult, Snapshot, SnapshotRef, Version};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use test_utils::{add_commit, copy_directory, load_test_data};
+use test_utils::{
+    AddFilePartitionKeyModify, add_commit, copy_directory, create_add_files_metadata,
+    into_record_batch, load_test_data, modify_add_file_partition_keys,
+};
 use url::Url;
 
 use super::winner_facts::{WinnerFacts, read_winner_facts};
@@ -111,6 +114,25 @@ pub(crate) fn path_rows(paths: &[Option<&str>]) -> ArrowEngineData {
     ArrowEngineData::new(RecordBatch::try_new(schema, vec![Arc::new(array)]).unwrap())
 }
 
+/// One add of `path` in the partition `key=value`.
+pub(crate) fn partitioned_add_batch(
+    add_files_schema: &SchemaRef,
+    key: &str,
+    path: &str,
+    value: &str,
+) -> ArrowEngineData {
+    let add_files =
+        create_add_files_metadata(add_files_schema, vec![(path, 1, 0, Some(1))]).unwrap();
+    let batch = modify_add_file_partition_keys(
+        into_record_batch(add_files),
+        &[AddFilePartitionKeyModify::Insert {
+            key,
+            value: Some(value),
+        }],
+    );
+    ArrowEngineData::new(batch)
+}
+
 /// Removes `paths` from T.
 pub(crate) fn with_removed(txn: TxnInputs, paths: &[&str]) -> TxnInputs {
     let files = FilteredEngineData::with_all_rows_selected(Box::new(path_rows(&some(paths))));
@@ -137,6 +159,7 @@ fn some<'a>(paths: &[&'a str]) -> Vec<Option<&'a str>> {
 /// The winners must start at version 1.
 pub(crate) struct WinnerTable {
     _dir: TempDir,
+    url: Url,
     read: SnapshotRef,
     view: ConflictView,
 }
@@ -186,9 +209,15 @@ impl WinnerTable {
             .unwrap_conflicted();
         Self {
             _dir: dir,
+            url,
             read,
             view,
         }
+    }
+
+    /// The table root.
+    pub(crate) fn url(&self) -> &Url {
+        &self.url
     }
 
     /// The snapshot that T read, at version 0.
