@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 #[cfg(feature = "declarative-plans")]
 use std::sync::Mutex;
-#[cfg(any(feature = "declarative-plans", feature = "adaptive-metadata-in-dev"))]
+#[cfg(any(feature = "adaptive-metadata-in-dev", feature = "declarative-plans"))]
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -48,8 +48,6 @@ use crate::expressions::ColumnName;
 #[cfg(feature = "declarative-plans")]
 use crate::expressions::lit;
 use crate::incremental_scan::IncrementalScanBuilder;
-#[cfg(test)]
-use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::ActionsBatch;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::log_segment::{CheckpointReadOptions, LastManifestCommitResolution};
@@ -396,52 +394,6 @@ impl Snapshot {
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit,
         }
-    }
-
-    /// Returns the retained hint, which may be newer than this snapshot's version.
-    #[cfg(test)]
-    pub(crate) fn last_checkpoint_hint(&self) -> Option<&LastCheckpointHint> {
-        self.log_segment.last_checkpoint_metadata.as_ref()
-    }
-
-    /// Returns a snapshot selecting the written checkpoint with its metadata cached.
-    #[cfg(feature = "declarative-plans")]
-    pub(crate) fn with_new_checkpoint_info(
-        self: &Arc<Self>,
-        root: FileMeta,
-        checkpoint_info: CheckpointInfo,
-    ) -> Result<SnapshotRef> {
-        let checkpoint = ParsedLogPath::new(root)
-            .ok_or_else(|| KernelError::invalid_checkpoint("Invalid written checkpoint path"))?;
-        if self
-            .log_segment
-            .checkpoint_version
-            .is_some_and(|version| version >= checkpoint.version)
-        {
-            return Ok(self.clone());
-        }
-        let mut log_segment = self.log_segment.try_new_with_checkpoint(checkpoint)?;
-        log_segment.last_checkpoint_metadata = Some(checkpoint_info.last_checkpoint().clone());
-        let crc = SnapshotCrc::try_new(
-            self.crc_at_version().cloned(),
-            self.version(),
-            log_segment.checkpoint_version,
-        )?;
-        Ok(Arc::new(Self {
-            span: self.span.clone(),
-            log_segment,
-            table_configuration: self.table_configuration.clone(),
-            crc,
-            built_as_latest: self.built_as_latest,
-            skipped_new_checkpoints: self.skipped_new_checkpoints,
-            retained_checkpoint_type: Some(checkpoint_info.checkpoint_type()),
-            checkpoint_info: OnceLock::from(Some(Arc::new(checkpoint_info))),
-            checkpoint_info_init: Default::default(),
-            #[cfg(feature = "adaptive-metadata-in-dev")]
-            checkpoint_action: self.checkpoint_action.clone(),
-            #[cfg(feature = "adaptive-metadata-in-dev")]
-            last_manifest_commit: self.last_manifest_commit.clone(),
-        }))
     }
 
     /// Returns only completed metadata, without waiting for or starting checkpoint discovery.
@@ -2217,13 +2169,30 @@ impl Snapshot {
             ReplaySource::Plan(executor) => {
                 writer.write_with_plan(engine, Some((executor, &report)))
             }
-            ReplaySource::Handlers(engine) => writer.write_with_handlers(engine, spec, &report),
+            ReplaySource::Handlers(engine) => writer
+                .write_with_handlers(engine, spec, &report)?
+                .map(|info| {
+                    let snapshot = self.with_written_checkpoint(&info, checkpoint_type, false)?;
+                    Ok::<_, Error>((info, Arc::new(snapshot)))
+                })
+                .transpose(),
         }?;
-        let Some(info) = written else {
+        let Some((info, new_snapshot)) = written else {
             span.record("outcome", CheckpointWriteOutcome::AlreadyExists.as_ref());
             return Ok((CheckpointWriteResult::AlreadyExists, Arc::clone(self)));
         };
-        self.with_written_checkpoint(info, checkpoint_type)
+        span.record(
+            "size_in_bytes",
+            info.last_checkpoint_stats.size_in_bytes as u64,
+        );
+        span.record(
+            "num_add_files",
+            info.last_checkpoint_stats.num_of_add_files as u64,
+        );
+        span.record("num_remove_files", info.num_remove_files);
+        span.record("num_actions", info.last_checkpoint_stats.num_actions as u64);
+        span.record("num_sidecars", info.num_sidecars);
+        Ok((CheckpointWriteResult::Written, new_snapshot))
     }
 
     fn checkpoint_replay<'a>(&self, engine: &'a dyn Engine) -> ReplaySource<'a> {
@@ -2241,13 +2210,20 @@ impl Snapshot {
         ReplaySource::Handlers(engine)
     }
 
-    fn with_written_checkpoint(
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn with_new_checkpoint_info(mut self, info: CheckpointInfo) -> SnapshotRef {
+        self.log_segment.last_checkpoint_metadata = Some(info.last_checkpoint().clone());
+        self.checkpoint_info = OnceLock::from(Some(Arc::new(info)));
+        Arc::new(self)
+    }
+
+    pub(crate) fn with_written_checkpoint(
         &self,
-        info: WrittenCheckpointInfo,
+        info: &WrittenCheckpointInfo,
         checkpoint_type: SelectedCheckpointType,
-    ) -> Result<(CheckpointWriteResult, SnapshotRef)> {
-        let span = tracing::Span::current();
-        let checkpoint_log_path = ParsedLogPath::new(info.file_meta).ok_or_else(|| {
+        skipped_new_checkpoints: bool,
+    ) -> Result<Self> {
+        let checkpoint_log_path = ParsedLogPath::new(info.file_meta.clone()).ok_or_else(|| {
             KernelError::internal_error("Checkpoint path could not be parsed as a log path")
         })?;
         let new_log_segment = self
@@ -2260,22 +2236,10 @@ impl Snapshot {
             self.table_configuration().clone(),
             self.crc_at_version().cloned(),
             self.built_as_latest,
-            false, /* skipped_new_checkpoints */
+            skipped_new_checkpoints,
         )?;
         new_snapshot.retained_checkpoint_type = Some(checkpoint_type);
-        let new_snapshot = Arc::new(new_snapshot);
-        span.record(
-            "size_in_bytes",
-            info.last_checkpoint_stats.size_in_bytes as u64,
-        );
-        span.record(
-            "num_add_files",
-            info.last_checkpoint_stats.num_of_add_files as u64,
-        );
-        span.record("num_remove_files", info.num_remove_files);
-        span.record("num_actions", info.last_checkpoint_stats.num_actions as u64);
-        span.record("num_sidecars", info.num_sidecars);
-        Ok((CheckpointWriteResult::Written, new_snapshot))
+        Ok(new_snapshot)
     }
 
     /// Publishes all catalog commits at this table version. Applicable only to catalog-managed
