@@ -30,6 +30,9 @@ def search_source_code(
 ) -> str:
     """Search source text for a fixed, case-sensitive string.
 
+    A file over the size limit returns an error. Directory searches report how many oversized
+    files they skipped. Treat those results as incomplete.
+
     Args:
         repository: PR checkout, Delta reference, trusted guidance or effective PR patch.
         query: Fixed text to find; regular expressions are not accepted.

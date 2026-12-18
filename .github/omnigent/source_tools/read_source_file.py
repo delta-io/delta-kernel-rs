@@ -28,10 +28,12 @@ def read_source_file(
     start_line: int = 1,
     line_count: int = 400,
 ) -> str:
-    """Read complete, numbered lines within the output limit.
+    """Read a numbered range of lines.
 
-    Continue from the returned "Next line" cursor until "End of file". A line too long to return
-    produces an error that names the line to continue from.
+    Search for the symbol or heading first and request the smallest useful range. "Next line"
+    means more lines are available. Follow the cursor if the evidence continues onto the next
+    page. Stop when you have the evidence. For required full reads, continue to "End of file"
+    and report missing lines. An oversized line error names the next line you can request.
 
     Args:
         repository: PR checkout, Delta reference, trusted guidance or effective PR patch.

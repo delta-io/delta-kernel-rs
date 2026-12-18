@@ -348,6 +348,19 @@ Reviewer or Checker subagent's completed report to the orchestrator.
 +---------------------+ +---------------------+ +---------------------+ +---------------------+
 ```
 
+Search for a symbol or heading, then request the smallest range that answers the question.
+Searching a source file over 2,000,000 bytes returns an error. Directory searches report
+the number of oversized files skipped, even if the remaining files had no matches.
+A `Next line` cursor means more lines are available. Continue if the evidence spans pages.
+Maintainers must still read each applicable guide through `End of file` and disclose gaps.
+
+The Actions summary counts calls and returned characters by tool and repository, separately
+from initial task sizes. A cursor after the requested lines is normal. Hitting a result,
+scan or output limit is recorded separately. Totals include errors and retries. The reader
+process lacks session identity, so two calls for the same range could be independent reviews.
+The measurements omit queries, source text and requested paths. Only trusted guide discovery
+supplies names in the guidance summary.
+
 To check a deleted line outside the update, search `repository="patch"` for the old text and
 read the hunk at `path="pr_diff.txt"`. Line numbers in this file refer to the effective PR patch.
 The lookup excludes inherited changes and the runner's other files. The tools stream the
@@ -997,17 +1010,15 @@ these ratings or learn from them. The footer is excluded from exact finding dedu
 
 ## Tools
 
-Omnigent registers its built-in tool groups on every agent unless the agent's config opts out.
-Each reviewer config sets `tool_groups.projects: false`, and the workflow sets
-`OMNIGENT_FEATURES: "-peer_session_messaging"`. Together they remove the tools that organize
-sessions into projects and the tool that sends a message to another session.
+Each [reviewer config](config.yaml) disables projects, scheduled tasks, agent discovery,
+comments and policy management. The workflow also disables peer session messaging.
+Reviewers can still use the bounded source tools. The orchestrator keeps its restricted
+dispatch roster, asynchronous inbox, history access and timers. The configured dispatch
+and result policies still run without the policy management tools.
 
-The reviewers read untrusted PR text and do not use these tools. Two of them let one agent act
-on another: `sys_session_message` puts a message into another agent's session, and
-`sys_session_update` can archive another agent's session, which stops it.
-
-A new reviewer config needs the same `tool_groups` block. The "Validate AI reviewer runtime"
-step in `ai-review.yml` owns the list of removed tools and fails when one is exposed.
+Use the same `tool_groups` settings for new roles. The workflow's "Validate AI reviewer runtime"
+step checks the registered tool names and dispatch schema, then calls the deployed source tools
+with synthetic inputs. Those calls use a separate measurements file.
 
 ## Dependencies
 
