@@ -53,6 +53,11 @@ impl WinningCommit {
     pub fn file_meta(&self) -> &FileMeta {
         self.path.file_meta()
     }
+
+    /// Borrows the validated log path of the commit.
+    pub(crate) fn log_path(&self) -> &LogPath {
+        &self.path
+    }
 }
 
 impl WinningCommits {

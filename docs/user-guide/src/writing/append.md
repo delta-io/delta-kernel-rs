@@ -241,9 +241,16 @@ match txn.commit(&engine, &FileSystemCommitter)? {
 ```
 
 > [!NOTE]
-> Only `CommitResult::Committed` confirms a new table version. If another writer committed
-> the same version first, `Conflicted` gives you the conflicting version. For a retryable I/O
-> error, `Retryable` gives you the transaction to try again.
+> `commit()` returns a `CommitResult`: `Committed` on success, `Conflicted` if another writer
+> committed first, and `Retryable` for transient IO errors. On `Conflicted`, check the winners
+> first, with the `winner_*` plans of the `ConflictView`. These plans need the `declarative-plans`
+> feature. Without it, run the whole append again on a fresh snapshot. `into_snapshot()` needs no
+> feature. It returns the snapshot at the last winning commit. Build the next attempt from that
+> snapshot with your committer. A blind append needs no check of the winners' contents, but it
+> still runs the landed check described on the `ConflictView`. A retried commit call (a second
+> `commit()` of the same transaction after `Retryable`) that conflicts returns
+> `KernelError::CommitOutcomeUnknown`. A blind append to a table with no concurrent writers always
+> succeeds.
 
 ## Blind appends
 

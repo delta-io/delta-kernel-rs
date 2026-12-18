@@ -204,6 +204,29 @@ impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for FfiUCCommit
         self.inner.commit(engine, actions, commit_metadata)
     }
 
+    fn get_winning_commits(
+        &self,
+        engine: &dyn delta_kernel::Engine,
+        table_root: &url::Url,
+        conflict_version: delta_kernel::Version,
+    ) -> delta_kernel::Result<delta_kernel::WinningCommits> {
+        // The UC listing calls `block_in_place`, which panics on a current-thread runtime. The
+        // background executor enters a current-thread runtime, so this method returns
+        // `Unsupported` there. On the multi-thread executor, the listing runs and
+        // `FfiUCCommitClient::load_table` returns its `UnsupportedOperation` error.
+        let _guard = engine
+            .any_ref()
+            .downcast_ref::<DefaultEngine<TokioMultiThreadExecutor>>()
+            .map(|e| e.enter())
+            .ok_or_else(|| {
+                delta_kernel::KernelError::unsupported(
+                    "FFI UC winning commit listing requires the multi-threaded executor",
+                )
+            })?;
+        self.inner
+            .get_winning_commits(engine, table_root, conflict_version)
+    }
+
     fn is_catalog_committer(&self) -> bool {
         self.inner.is_catalog_committer()
     }
@@ -285,6 +308,8 @@ pub(crate) mod tests {
     use std::ptr::NonNull;
     use std::sync::Arc;
 
+    use delta_kernel::KernelError;
+    use delta_kernel_default_engine::DefaultEngineBuilder;
     use unity_catalog_delta_client_api::{
         Commit as ClientCommit, DeltaTableRequirement as ApiRequirement,
         DeltaTableUpdate as ApiUpdate, Error as ApiError,
@@ -469,5 +494,74 @@ pub(crate) mod tests {
             free_uc_commit_client(client);
             free_uc_committer(committer);
         }
+    }
+
+    fn ffi_uc_committer() -> FfiUCCommitter<FfiUCCommitClient> {
+        FfiUCCommitter {
+            inner: UCCommitter::new(
+                Arc::new(FfiUCCommitClient {
+                    context: None,
+                    commit_callback: test_commit_callback,
+                }),
+                "test_table_id",
+                TableIdentifier::new("test_catalog", "test_schema", "test_table"),
+            ),
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "executes no unsafe; no FFI export is called")]
+    fn get_winning_commits_is_unsupported_on_background_executor() {
+        let engine = DefaultEngineBuilder::new(Arc::new(
+            delta_kernel::object_store::local::LocalFileSystem::new(),
+        ))
+        .with_task_executor(Arc::new(TokioBackgroundExecutor::new()))
+        .build();
+        let table_root = url::Url::from_directory_path(std::env::temp_dir()).unwrap();
+
+        let err = ffi_uc_committer()
+            .get_winning_commits(&engine, &table_root, 1)
+            .unwrap_err();
+
+        assert!(matches!(
+            &err,
+            delta_kernel::Error::Kernel(inner)
+                if matches!(inner.without_backtrace(), KernelError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "executes no unsafe; a multi-thread Tokio runtime is expensive under Miri"
+    )]
+    fn get_winning_commits_reaches_the_uc_listing_on_multi_thread_executor() {
+        // The test owns the runtime and never enters it. The executor enters it per call.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = DefaultEngineBuilder::new(Arc::new(
+            delta_kernel::object_store::local::LocalFileSystem::new(),
+        ))
+        .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(
+            runtime.handle().clone(),
+        )))
+        .build();
+        let table_root = url::Url::from_directory_path(std::env::temp_dir()).unwrap();
+
+        let err = ffi_uc_committer()
+            .get_winning_commits(&engine, &table_root, 1)
+            .unwrap_err();
+
+        assert!(matches!(
+            &err,
+            delta_kernel::Error::Kernel(inner)
+                if matches!(inner.without_backtrace(), KernelError::Unsupported(_))
+        ));
+        assert!(
+            err.to_string().contains("does not support table loading"),
+            "expected the UC listing to run, got: {err}"
+        );
     }
 }
