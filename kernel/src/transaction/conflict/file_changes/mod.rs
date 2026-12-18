@@ -183,16 +183,11 @@ pub(super) fn winner_file_changes(
 /// Returns the physical partition fields of `table` with their logical types. `None` when the
 /// table is unpartitioned.
 pub(crate) fn partition_schema(table: &TableConfiguration) -> KernelResult<Option<StructType>> {
-    let fields: Vec<StructField> = table
-        .physical_partition_fields()
-        .map(|(field, physical_name)| {
-            StructField::nullable(physical_name, field.data_type().clone())
-        })
-        .collect();
-    if fields.is_empty() {
+    let schema = table.physical_partition_schema()?;
+    if schema.num_fields() == 0 {
         return Ok(None);
     }
-    Ok(Some(StructType::try_new(fields)?))
+    Ok(Some(schema))
 }
 
 /// Returns one `KEY` row for each winner that changes the partition layout.
