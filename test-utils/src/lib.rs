@@ -1317,7 +1317,7 @@ pub async fn insert_data_with<E: TaskExecutor>(
     let add_files_metadata = engine
         .write_parquet(&ArrowEngineData::new(batch), &write_context)
         .await?;
-    txn.add_files(add_files_metadata);
+    txn.stage_file_additions(add_files_metadata);
 
     txn.commit(engine.as_ref(), committer.as_ref())
 }
@@ -1807,7 +1807,7 @@ pub async fn write_batch_to_table(
     let add_meta = engine
         .write_parquet(&ArrowEngineData::new(data), &write_context)
         .await?;
-    txn.add_files(add_meta);
+    txn.stage_file_additions(add_meta);
     match txn.commit(engine, &FileSystemCommitter)? {
         delta_kernel::transaction::CommitResult::Committed(c) => Ok(c
             .post_commit_snapshot()
@@ -2261,7 +2261,7 @@ pub fn remove_all_and_get_remove_actions(
         .update_table(UpdateTableOperation::Write, "DefaultEngine", true)
         .build(engine)?;
     for sm in all_scan_metadata {
-        txn.remove_files(sm.scan_files);
+        txn.stage_file_removals(sm.scan_files);
     }
     let committed = match txn.commit(engine, &FileSystemCommitter)? {
         CommitResult::Committed(c) => c,

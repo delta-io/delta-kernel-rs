@@ -588,7 +588,7 @@ async fn test_post_commit_crc_tracks_file_stats_across_inserts() -> delta_kernel
         |builder| builder,
     )?;
     for sm in scan.scan_metadata(engine.as_ref())? {
-        txn.remove_files(sm?.scan_files);
+        txn.stage_file_removals(sm?.scan_files);
     }
     let committed = txn
         .commit(engine.as_ref(), &FileSystemCommitter)?
@@ -951,7 +951,7 @@ async fn test_write_checksum_resolves_correct_crc_from_each_root(
         let adds = engine
             .write_parquet(&ArrowEngineData::new(batch), &write_context)
             .await?;
-        txn.add_files(adds);
+        txn.stage_file_additions(adds);
         snap = txn
             .commit(engine.as_ref(), &FileSystemCommitter)?
             .unwrap_post_commit_snapshot();
@@ -1151,7 +1151,7 @@ async fn setup_incremental_below_checkpoint_base<E: TaskExecutor>(
         let adds = engine
             .write_parquet(&ArrowEngineData::new(batch), &write_context)
             .await?;
-        txn.add_files(adds);
+        txn.stage_file_additions(adds);
         snap = txn
             .commit(engine.as_ref(), &FileSystemCommitter)?
             .unwrap_post_commit_snapshot();
@@ -2465,7 +2465,7 @@ async fn test_file_histogram_tracks_adds_and_removes_across_bins() -> delta_kern
         |builder| builder,
     )?;
     for sm in scan.scan_metadata(engine.as_ref())? {
-        txn.remove_files(sm?.scan_files);
+        txn.stage_file_removals(sm?.scan_files);
     }
     let committed = txn
         .commit(engine.as_ref(), &FileSystemCommitter)?
@@ -2697,7 +2697,7 @@ async fn commit_data<E: TaskExecutor>(
     let adds = engine
         .write_parquet(&ArrowEngineData::new(batch), &write_context)
         .await?;
-    txn.add_files(adds);
+    txn.stage_file_additions(adds);
     Ok(txn
         .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot())

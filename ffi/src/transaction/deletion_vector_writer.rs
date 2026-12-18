@@ -1015,7 +1015,7 @@ mod tests {
             ));
             original_files.push((object_path, bytes));
         }
-        initial.add_files(test_utils::create_add_files_metadata(
+        initial.stage_file_additions(test_utils::create_add_files_metadata(
             initial.add_files_schema(),
             adds,
         )?);

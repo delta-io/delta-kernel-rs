@@ -1824,11 +1824,11 @@ mod tests {
             ))
         };
         match action {
-            StagedFileAction::Add => transaction.add_files(data()),
+            StagedFileAction::Add => transaction.stage_file_additions(data()),
             StagedFileAction::Remove | StagedFileAction::DeletionVectorUpdate => {
                 let data = crate::FilteredEngineData::try_new(data(), selection_vector.to_vec())?;
                 match action {
-                    StagedFileAction::Remove => transaction.remove_files(data),
+                    StagedFileAction::Remove => transaction.stage_file_removals(data),
                     StagedFileAction::DeletionVectorUpdate => {
                         let data = data.into();
                         transaction.staged_data_changes.dv_matched_files.push(data);

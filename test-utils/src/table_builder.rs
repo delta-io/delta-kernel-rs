@@ -1560,7 +1560,7 @@ async fn write_data_commit<E: TaskExecutor>(
         let add_files = engine
             .write_parquet(&ArrowEngineData::new(batch), &write_context)
             .await?;
-        txn.add_files(add_files);
+        txn.stage_file_additions(add_files);
     }
 
     txn.commit(engine, &FileSystemCommitter)

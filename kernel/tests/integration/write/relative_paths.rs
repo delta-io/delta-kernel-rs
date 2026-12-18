@@ -36,7 +36,7 @@ async fn write_batch_to_table_simple(
     let add_meta = engine
         .write_parquet(&ArrowEngineData::new(data), &write_context)
         .await?;
-    txn.add_files(add_meta);
+    txn.stage_file_additions(add_meta);
     let committed = txn.commit(engine, &FileSystemCommitter)?.unwrap_committed();
     Ok(committed.post_commit_snapshot().unwrap().clone())
 }
@@ -97,7 +97,7 @@ async fn test_multiple_files_in_commit_all_use_relative_paths()
                 &write_context,
             )
             .await?;
-        txn.add_files(add_meta);
+        txn.stage_file_additions(add_meta);
     }
     let committed = txn
         .commit(engine.as_ref(), &FileSystemCommitter)?
@@ -159,7 +159,7 @@ async fn test_create_table_with_data_uses_relative_paths() -> Result<(), Box<dyn
             &write_context,
         )
         .await?;
-    txn.add_files(add_meta);
+    txn.stage_file_additions(add_meta);
     let committed = txn
         .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();

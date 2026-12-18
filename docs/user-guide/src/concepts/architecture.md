@@ -162,8 +162,8 @@ let mut txn = snapshot                              // Arc<Snapshot>
     )
     .build(&engine)?;
 
-// Write Parquet files, then register their metadata.
-txn.add_files(file_metadata);
+// After writing the Parquet files, stage their metadata.
+txn.stage_file_additions(file_metadata);
 
 // Commit atomically
 match txn.commit(&engine, &FileSystemCommitter)? {
@@ -227,8 +227,8 @@ the kernel never touches raw bytes. It works purely with metadata and delegates 
 
 2. WRITE DATA (engine / your code)
    Write Parquet files using the engine. Collect file metadata
-   (path, size, statistics) and register it with the transaction
-   via add_files().
+   (path, size, statistics) and stage it with the transaction
+   via stage_file_additions().
 
 3. COMMIT (kernel + committer)
    The kernel assembles the commit actions (CommitInfo, Add files,

@@ -69,15 +69,18 @@ for (partition_values, batch) in partitions {
     let data = ArrowEngineData::new(batch);
     let file_metadata = engine.write_parquet(&data, &wc).await?;
 
-    // 3. Register the written file
-    txn.add_files(file_metadata);
+    // 3. Stage this file for the commit
+    txn.stage_file_additions(file_metadata);
 }
 
 // Commit all partitions in a single transaction
-txn.commit(&engine, &FileSystemCommitter)?;
+let result = txn.commit(&engine, &FileSystemCommitter)?;
 # Ok(())
 # }
 ```
+
+Check that `result` is `CommitResult::Committed` before reporting success.
+See [Committing](./append.md#committing) for the conflict and retry outcomes.
 
 Each builder can take a `HashMap<String, Scalar>` mapping logical partition column names to typed
 values:
@@ -166,12 +169,10 @@ connector does not need to implement any of this:
 5. **Key translation**: logical column names translated to physical names when
    column mapping is enabled
 
-`write_dir()` on the resulting `BoundWriteContext` returns the directory where data files
-should be written. Without column mapping, this is a Hive-style path like
-`<table_root>/year=2024/month=3/`. With column mapping enabled, this is a
-random two-character prefix directory like `<table_root>/aB/` that avoids
-exposing physical column names and distributes files across object store
-prefixes to prevent S3 hotspots.
+If column mapping is enabled or `delta.randomizeFilePrefixes` is true,
+`BoundWriteContext::generate_write_dir()` generates a random prefix each time, for
+example `<table_root>/aB/`. Otherwise it returns a Hive-style directory for the partition,
+such as `<table_root>/year=2024/month=3/`.
 
 > [!NOTE]
 > Hive partition path segments are URI-encoded on top of Hive escaping, matching the
@@ -179,7 +180,7 @@ prefixes to prevent S3 hotspots.
 > value `2025-03-31T15:30:00Z` produces the path segment
 > `p=2025-03-31T15%253A30%253A00Z/` (the `:` is Hive-escaped to `%3A`, and the `%` is then
 > URI-encoded to `%25`). The same encoded path is recorded in the `add.path` field of the
-> commit. Callers writing through the filesystem must URI-decode `write_dir()` once before
+> commit. Callers writing through the filesystem must URI-decode `generate_write_dir()` once before
 > using it as an OS path.
 
 ## What's next

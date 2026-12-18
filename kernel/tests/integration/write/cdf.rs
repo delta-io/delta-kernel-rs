@@ -92,7 +92,7 @@ async fn add_files_to_transaction(
     let add_files_metadata = engine
         .write_parquet(&ArrowEngineData::new(data), &write_context)
         .await?;
-    txn.add_files(add_files_metadata);
+    txn.stage_file_additions(add_files_metadata);
     Ok(())
 }
 
@@ -140,7 +140,7 @@ async fn test_cdf_write_all_removes_succeeds() -> Result<(), Box<dyn std::error:
     let scan = snapshot.scan_builder().build()?;
     let scan_metadata = scan.scan_metadata(engine.as_ref())?.next().unwrap()?;
     let (data, selection_vector) = scan_metadata.scan_files.into_parts();
-    txn.remove_files(FilteredEngineData::try_new(data, selection_vector)?);
+    txn.stage_file_removals(FilteredEngineData::try_new(data, selection_vector)?);
 
     // This should succeed - remove-only transactions are allowed with CDF
     let result = txn.commit(engine.as_ref(), &FileSystemCommitter)?;
@@ -187,7 +187,7 @@ async fn test_cdf_write_mixed_no_data_change_succeeds() -> Result<(), Box<dyn st
     let scan = snapshot.scan_builder().build()?;
     let scan_metadata = scan.scan_metadata(engine.as_ref())?.next().unwrap()?;
     let (data, selection_vector) = scan_metadata.scan_files.into_parts();
-    txn.remove_files(FilteredEngineData::try_new(data, selection_vector)?);
+    txn.stage_file_removals(FilteredEngineData::try_new(data, selection_vector)?);
 
     // This should succeed - mixed operations are allowed when dataChange=false
     let result = txn.commit(engine.as_ref(), &FileSystemCommitter)?;
@@ -233,7 +233,7 @@ async fn test_cdf_write_mixed_with_data_change_fails() -> Result<(), Box<dyn std
     let scan = snapshot.scan_builder().build()?;
     let scan_metadata = scan.scan_metadata(engine.as_ref())?.next().unwrap()?;
     let (data, selection_vector) = scan_metadata.scan_files.into_parts();
-    txn.remove_files(FilteredEngineData::try_new(data, selection_vector)?);
+    txn.stage_file_removals(FilteredEngineData::try_new(data, selection_vector)?);
 
     assert_result_error_with_message(
         txn.commit(engine.as_ref(), &FileSystemCommitter),
@@ -281,7 +281,7 @@ async fn test_file_rewrite_validates_explicit_data_change(
             Some(3),
         )],
     )?;
-    setup_txn.add_files(existing_file);
+    setup_txn.stage_file_additions(existing_file);
     let before = setup_txn
         .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
@@ -319,7 +319,7 @@ async fn test_file_rewrite_validates_explicit_data_change(
             Some(if use_dv { 1 } else { 3 }),
         )],
     )?;
-    txn.add_files(new_file);
+    txn.stage_file_additions(new_file);
     let old_files = get_scan_files(before.clone(), engine.as_ref())?;
     if use_dv {
         let descriptor = DeletionVectorDescriptor::try_new(
@@ -329,13 +329,13 @@ async fn test_file_rewrite_validates_explicit_data_change(
             1,       /* size_in_bytes */
             1,       /* cardinality */
         )?;
-        txn.update_deletion_vectors(
+        txn.stage_deletion_vector_updates(
             HashMap::from([("existing.parquet".to_string(), descriptor)]),
             old_files.into_iter().map(Ok),
         )?;
     } else {
         for files in old_files {
-            txn.remove_files(files);
+            txn.stage_file_removals(files);
         }
     }
 

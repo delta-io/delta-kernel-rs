@@ -457,7 +457,7 @@ async fn test_add_file_tags_and_clustering_provider_written_to_add_actions(
         )?);
     }
     let add_files_metadata = ArrowEngineData::new(add_files_metadata);
-    txn.add_files(if fields.is_empty() {
+    txn.stage_file_additions(if fields.is_empty() {
         Box::new(add_files_metadata)
     } else {
         add_files_metadata.append_columns(Arc::new(StructType::try_new(fields)?), columns)?
@@ -540,7 +540,7 @@ async fn test_add_files_with_mixed_optional_columns(
                 [Scalar::from("liquid")],
             )?);
         }
-        txn.add_files(if fields.is_empty() {
+        txn.stage_file_additions(if fields.is_empty() {
             Box::new(metadata)
         } else {
             metadata.append_columns(Arc::new(StructType::try_new(fields)?), columns)?
@@ -624,7 +624,7 @@ fn test_add_file_clustering_provider_on_unclustered_table(
     }
 
     let result = if create_transaction {
-        create.add_files(metadata);
+        create.stage_file_additions(metadata);
         create
             .commit(engine.as_ref(), &FileSystemCommitter)
             .map(|result| result.unwrap_committed().commit_version())
@@ -635,7 +635,7 @@ fn test_add_file_clustering_provider_on_unclustered_table(
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "Test/1.0", true)
             .build(engine.as_ref())?;
-        txn.add_files(metadata);
+        txn.stage_file_additions(metadata);
         txn.commit(engine.as_ref(), &FileSystemCommitter)
             .map(|result| result.unwrap_committed().commit_version())
     };
@@ -681,7 +681,7 @@ async fn test_add_file_reversed_optional_columns_rejected_at_commit(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let metadata = ArrowEngineData::new(add_files_metadata).append_columns(schema, columns)?;
-    txn.add_files(metadata);
+    txn.stage_file_additions(metadata);
     assert_result_error_with_message(
         txn.commit(engine.as_ref(), &FileSystemCommitter),
         "Expected schema field 'clusteringProvider' is out of order",
@@ -723,7 +723,7 @@ async fn test_add_file_optional_column_wrong_type_rejected(
             [Scalar::Null(data_type)],
         )?],
     )?;
-    txn.add_files(metadata);
+    txn.stage_file_additions(metadata);
     assert!(
         txn.commit(engine.as_ref(), &FileSystemCommitter).is_err(),
         "accepted wrong type for {name}"

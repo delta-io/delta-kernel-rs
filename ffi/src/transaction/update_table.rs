@@ -750,9 +750,7 @@ pub unsafe extern "C" fn update_table_txn_stats_schema_with_collations(
     unsafe { result.into_extern_result(&engine) }
 }
 
-/// Add file metadata to the transaction for files that have been written. The metadata contains
-/// information about files written during the transaction that will be added to the Delta log
-/// during commit.
+/// Stages metadata for files already written. A successful commit adds them to the table.
 ///
 /// # Safety
 ///
@@ -764,10 +762,10 @@ pub unsafe extern "C" fn update_table_txn_add_files(
 ) {
     let txn = unsafe { txn.as_mut() };
     let write_metadata = unsafe { write_metadata.into_inner() };
-    txn.add_files(write_metadata);
+    txn.stage_file_additions(write_metadata);
 }
 
-/// Remove selected files from an existing-table transaction.
+/// Stages the selected files for removal from the table. The data files remain in storage.
 ///
 /// `data` must use the scan-row schema and be derived from scan metadata. The removal selection
 /// must select only rows active in the original scan selection vector.
@@ -800,7 +798,7 @@ pub unsafe extern "C" fn update_table_txn_remove_files(
             raw.iter().map(|&value| value != 0).collect()
         };
         let filtered = FilteredEngineData::try_new(data, selection_vector)?;
-        txn.remove_files(filtered);
+        txn.stage_file_removals(filtered);
         Ok(true)
     });
     unsafe { result.into_extern_result(&engine) }

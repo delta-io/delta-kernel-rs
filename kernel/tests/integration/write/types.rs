@@ -83,7 +83,7 @@ async fn test_append_timestamp_ntz() -> Result<(), Box<dyn std::error::Error>> {
         .write_parquet(&ArrowEngineData::new(data.clone()), &write_context)
         .await?;
 
-    txn.add_files(add_files_metadata);
+    txn.stage_file_additions(add_files_metadata);
 
     // Commit the transaction
     assert!(
@@ -171,7 +171,7 @@ async fn test_append_timestamp_stats_are_millisecond_truncated()
     let add_files_metadata = engine
         .write_parquet(&ArrowEngineData::new(data.clone()), &write_context)
         .await?;
-    txn.add_files(add_files_metadata);
+    txn.stage_file_additions(add_files_metadata);
     assert!(
         txn.commit(engine.as_ref(), &FileSystemCommitter)?
             .is_committed()
@@ -354,7 +354,7 @@ async fn test_append_variant(
         .write_parquet_file(Box::new(ArrowEngineData::new(data.clone())), &write_context)
         .await?;
 
-    txn.add_files(add_files_metadata);
+    txn.stage_file_additions(add_files_metadata);
 
     // Commit the transaction
     assert!(
@@ -518,7 +518,7 @@ async fn test_shredded_variant_read_rejection() -> Result<(), Box<dyn std::error
         .write_parquet_file(Box::new(ArrowEngineData::new(data.clone())), &write_context)
         .await?;
 
-    txn.add_files(add_files_metadata);
+    txn.stage_file_additions(add_files_metadata);
 
     // Commit the transaction
     assert!(
@@ -743,7 +743,7 @@ async fn try_write_with_void_schema(schema: SchemaRef) -> delta_kernel::Error {
     let metadata =
         create_add_files_metadata(&add_schema, vec![("file.parquet", 100, 1000, Some(1))])
             .expect("metadata creation should succeed");
-    txn.add_files(metadata);
+    txn.stage_file_additions(metadata);
     txn.commit(engine.as_ref(), &FileSystemCommitter)
         .expect_err("commit should fail for invalid void schema")
 }

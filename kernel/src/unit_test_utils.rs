@@ -845,7 +845,7 @@ pub(crate) mod adaptive_metadata_fixtures {
             .unwrap();
         let mut txn = write_transaction(engine, snapshot.clone());
         if let Some(adds) = adds {
-            txn.add_files(adds);
+            txn.stage_file_additions(adds);
         }
         if !removes.is_empty() {
             // The removed files are not rewritten, so there are no row IDs to preserve.
@@ -867,7 +867,7 @@ pub(crate) mod adaptive_metadata_fixtures {
                     })
                     .collect();
                 removed += selection.iter().filter(|selected| **selected).count();
-                txn.remove_files(FilteredEngineData::try_new(batch, selection).unwrap());
+                txn.stage_file_removals(FilteredEngineData::try_new(batch, selection).unwrap());
             }
             assert_eq!(
                 removed,

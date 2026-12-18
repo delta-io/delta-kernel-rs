@@ -175,9 +175,7 @@ pub unsafe extern "C" fn create_table_txn_stats_schema_with_collations(
     unsafe { result.into_extern_result(&engine) }
 }
 
-/// Add file metadata to a create-table transaction for files that have been written. The metadata
-/// contains information about files written during the transaction that will be added to the
-/// Delta log during commit.
+/// Stages metadata for files already written. A successful commit adds them to the new table.
 ///
 /// # Safety
 ///
@@ -189,7 +187,7 @@ pub unsafe extern "C" fn create_table_txn_add_files(
 ) {
     let txn = unsafe { txn.as_mut() };
     let write_metadata = unsafe { write_metadata.into_inner() };
-    txn.add_files(write_metadata);
+    txn.stage_file_additions(write_metadata);
 }
 
 /// Attempt to commit a create-table transaction. On success, returns a handle to the
