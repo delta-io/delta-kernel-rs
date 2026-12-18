@@ -710,8 +710,9 @@ impl Snapshot {
     /// Appends the newly committed file to this snapshot's log segment and bumps the version,
     /// producing a post-commit snapshot without a full log replay from storage.
     ///
-    /// `post_commit_config` supplies the committed protocol and metadata, including any schema
-    /// or property changes. Its version is advanced to the committed version.
+    /// `post_commit_config` must contain the exact protocol and metadata at the committed version,
+    /// retaining the read snapshot's values for actions the commit did not emit. Only its version
+    /// is advanced here.
     ///
     /// When `crc_delta` is provided and this snapshot has a CRC at its version, the delta advances
     /// that CRC to the committed version. Otherwise, any base CRC is carried forward unchanged
@@ -746,14 +747,7 @@ impl Snapshot {
             )))
         );
 
-        // Passing None for new_metadata and new_protocol carries forward the committed values
-        // from post_commit_config.
-        let new_table_configuration = TableConfiguration::new_post_commit(
-            post_commit_config,
-            new_version,
-            None, /* new_metadata */
-            None, /* new_protocol */
-        )?;
+        let new_table_configuration = post_commit_config.clone_at_version(new_version);
 
         let new_log_segment = self.log_segment.new_with_commit_appended(commit)?;
 

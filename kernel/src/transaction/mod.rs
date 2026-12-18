@@ -314,9 +314,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // The snapshot this transaction is based on. None for CREATE TABLE (no pre-existing table).
     // Use `read_snapshot()` to access; it returns an error if None.
     read_snapshot_opt: Option<SnapshotRef>,
-    // The table configuration that this commit will produce. For writes that don't change the
-    // config, this is cloned from the read snapshot; when the config changes (e.g. schema
-    // evolution), it is constructed separately with the new schema/protocol.
+    // The configuration this commit will produce. Protocol and metadata must exactly match the
+    // committed state, retaining the read snapshot's values when their actions are not emitted.
     effective_table_config: TableConfiguration,
     // Whether to emit a Protocol action. True for CREATE TABLE, false otherwise.
     should_emit_protocol: bool,
