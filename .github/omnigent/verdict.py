@@ -626,7 +626,7 @@ def verify(repo, number, head, base):
     feedback = [dict(c, body=strip_out_of_scope_sections(c["body"]))
                 if c["id"] in review_ids else c for c in comments]
     failure = assess({**discussion, "comments": feedback},
-                     Path("/tmp/github_pr_diff.txt").read_text())
+                     Path(os.environ.get("PR_DIFF_PATH", "/tmp/github_pr_diff.txt")).read_text())
     if failure:
         return withhold(head, *failure)
     result = fingerprint(discussion)
