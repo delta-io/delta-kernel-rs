@@ -12,10 +12,9 @@ use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::engine::{CountingEngine, DelegatingEngine};
 use crate::last_checkpoint_hint::LastCheckpointHint;
-use crate::log_segment_files::LogSegmentFiles;
 use crate::path::ParsedLogPath;
 use crate::schema::DataType;
-use crate::snapshot::{CheckpointWriteResult, IncrementalReplay};
+use crate::snapshot::CheckpointWriteResult;
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::load_test_table;
 use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
@@ -142,7 +141,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
             .build(&engine)?;
         predecessor.write_checksum(&engine)?;
         snapshot = Snapshot::builder_for(table.table_root())
-            .with_incremental_crc_replay(IncrementalReplay::Disabled)
+            .with_incremental_crc_replay(crate::snapshot::IncrementalReplay::Disabled)
             .build(&engine)?;
         assert_eq!(snapshot.base_crc().unwrap().version, 1);
         assert!(snapshot.crc_at_version().is_none());
@@ -202,7 +201,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     assert_eq!(segment.checkpoint_version, Some(snapshot.version()));
     assert_eq!(
         segment.listed,
-        LogSegmentFiles {
+        crate::log_segment_files::LogSegmentFiles {
             checkpoint_parts: vec![ParsedLogPath::new(stored.clone()).unwrap()],
             latest_commit_file: original.latest_commit_file,
             max_published_version: original.max_published_version,

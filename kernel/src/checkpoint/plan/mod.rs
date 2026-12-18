@@ -118,15 +118,17 @@ impl CheckpointWriter {
                 report,
             )?;
             let updated = match hint {
-                Some(hint) => snapshot.with_new_checkpoint_info(CheckpointInfo {
-                    checkpoint_type: self.checkpoint_type(),
-                    leaf_checkpoint_schema: checkpoint_schema,
-                    sidecars: [].into(),
-                    size_in_bytes: info.file_meta.size,
-                    last_checkpoint: Box::new(hint),
-                }),
+                Some(hint) if !self.schema_context.is_v2 => {
+                    snapshot.with_new_checkpoint_info(CheckpointInfo {
+                        checkpoint_type: self.checkpoint_type(),
+                        leaf_checkpoint_schema: checkpoint_schema,
+                        sidecars: [].into(),
+                        size_in_bytes: info.file_meta.size,
+                        last_checkpoint: Box::new(hint),
+                    })
+                }
                 None if snapshot_metrics.is_none() => self.snapshot.clone(),
-                None => Arc::new(snapshot),
+                Some(_) | None => Arc::new(snapshot),
             };
             Ok(Some((info, updated)))
         })
