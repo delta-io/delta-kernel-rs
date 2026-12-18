@@ -11,7 +11,8 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{
-    Array as _, AsArray as _, BooleanArray, Int32Array, RecordBatch, StringArray, StructArray,
+    Array as _, ArrayRef, AsArray as _, BooleanArray, Int32Array, RecordBatch, StringArray,
+    StructArray,
 };
 use delta_kernel::arrow::compute::cast;
 use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
@@ -593,7 +594,7 @@ type FileBounds = Option<(String, String)>;
 /// The sorted bounds of the one column that each row of `stats_parsed` holds under
 /// [`SYNTHETIC_ID`].
 fn collation_bounds(
-    stats_parsed: &[StructArray],
+    stats_parsed: &[ArrayRef],
 ) -> Result<Vec<FileBounds>, Box<dyn std::error::Error>> {
     let child = |parent: &StructArray, name: &str| {
         let child = parent.column_by_name(name).ok_or(format!("no {name}"))?;
@@ -601,7 +602,10 @@ fn collation_bounds(
     };
     let mut bounds = Vec::new();
     for stats in stats_parsed {
-        let collation = child(&child(stats, "statsWithCollation")?, SYNTHETIC_ID)?;
+        let collation = child(
+            &child(stats.as_struct(), "statsWithCollation")?,
+            SYNTHETIC_ID,
+        )?;
         let bound = |name: &str| -> Result<StringArray, Box<dyn std::error::Error>> {
             let values = cast(child(&collation, name)?.column(0), &ArrowDataType::Utf8)?;
             Ok(values.as_string::<i32>().clone())
@@ -615,43 +619,62 @@ fn collation_bounds(
     Ok(bounds)
 }
 
-/// The `stats_parsed` column of the files that `scan` keeps in scan metadata.
-fn scan_metadata_stats(
-    scan: &Scan,
-    engine: &dyn Engine,
-) -> Result<Vec<StructArray>, Box<dyn std::error::Error>> {
-    let mut stats = Vec::new();
-    for metadata in scan.scan_metadata(engine)? {
-        let batch = into_record_batch(metadata?.scan_files.apply_selection_vector()?);
-        let stats_parsed = batch
-            .column_by_name("stats_parsed")
-            .ok_or("no stats_parsed")?;
-        stats.push(stats_parsed.as_struct().clone());
+/// The sorted bounds of `name` that each file's JSON `stats` holds under [`SYNTHETIC_ID`].
+fn json_collation_bounds(
+    stats: &[ArrayRef],
+) -> Result<Vec<FileBounds>, Box<dyn std::error::Error>> {
+    let mut bounds = Vec::new();
+    for stats in stats {
+        for json in cast(stats, &ArrowDataType::Utf8)?.as_string::<i32>() {
+            let json: Value = serde_json::from_str(json.ok_or("no stats")?)?;
+            let bound = |name: &str| {
+                let value = json["statsWithCollation"][SYNTHETIC_ID][name]["name"].as_str();
+                value.map(str::to_string)
+            };
+            bounds.push(bound("minValues").zip(bound("maxValues")));
+        }
     }
-    Ok(stats)
+    bounds.sort();
+    Ok(bounds)
 }
 
-/// The `add.stats_parsed` column of the files that the declarative metadata plan of `scan` keeps.
+/// The `column` of the files that `scan` keeps in scan metadata.
+fn scan_metadata_column(
+    scan: &Scan,
+    engine: &dyn Engine,
+    column: &str,
+) -> Result<Vec<ArrayRef>, Box<dyn std::error::Error>> {
+    let mut columns = Vec::new();
+    for metadata in scan.scan_metadata(engine)? {
+        let batch = into_record_batch(metadata?.scan_files.apply_selection_vector()?);
+        let values = batch.column_by_name(column).ok_or(format!("no {column}"))?;
+        columns.push(values.clone());
+    }
+    Ok(columns)
+}
+
+/// The `add` field `column` of the files that the declarative metadata plan of `scan` keeps.
 #[cfg(feature = "declarative-plans")]
-fn declarative_metadata_stats(scan: &Scan) -> Result<Vec<StructArray>, Box<dyn std::error::Error>> {
+fn declarative_metadata_column(
+    scan: &Scan,
+    column: &str,
+) -> Result<Vec<ArrayRef>, Box<dyn std::error::Error>> {
     let engine = SyncEngine::new();
     let plan = scan
         .declarative_metadata_scan_plan(&engine)?
         .ok_or("no metadata plan")?;
     let executor = engine.plan_executor().ok_or("no plan executor")?;
-    let mut stats = Vec::new();
+    let mut columns = Vec::new();
     for batch in executor
         .execute_op(PlanOperation::QueryPlan(plan))?
         .into_data()?
     {
         let batch = into_record_batch(batch?);
         let add = batch.column_by_name("add").ok_or("no add")?.as_struct();
-        let stats_parsed = add
-            .column_by_name("stats_parsed")
-            .ok_or("no stats_parsed")?;
-        stats.push(stats_parsed.as_struct().clone());
+        let values = add.column_by_name(column).ok_or(format!("no {column}"))?;
+        columns.push(values.clone());
     }
-    Ok(stats)
+    Ok(columns)
 }
 
 /// A connector that skips files from scan metadata needs the bounds in `stats_parsed`.
@@ -729,12 +752,15 @@ async fn scan_metadata_returns_requested_collation_bounds_with_struct_stats(
     all.sort();
     let kept = if with_predicate { kept } else { all.clone() };
     let scan = builder.build()?;
-    let returned = scan_metadata_stats(&scan, engine.as_ref())?;
+    let returned = scan_metadata_column(&scan, engine.as_ref(), "stats_parsed")?;
     assert_eq!(collation_bounds(&returned)?, kept);
 
     // THEN: a declarative metadata plan returns the bounds too, without skipping files by them.
     #[cfg(feature = "declarative-plans")]
-    assert_eq!(collation_bounds(&declarative_metadata_stats(&scan)?)?, all);
+    assert_eq!(
+        collation_bounds(&declarative_metadata_column(&scan, "stats_parsed")?)?,
+        all
+    );
     Ok(())
 }
 
@@ -743,7 +769,7 @@ async fn scan_metadata_returns_requested_collation_bounds_with_struct_stats(
 #[case::checkpoint(Some(CheckpointSpec::V1), SYNTHETIC_ID)]
 #[case::checkpoint_bounds_under_another_version(Some(CheckpointSpec::V1), "test.ASCII_CI.2")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scan_metadata_returns_no_collation_bounds_in_struct_stats_with_json_stats(
+async fn scan_metadata_returns_collation_bounds_only_in_json_stats_with_json_and_struct_stats(
     #[case] checkpoint: Option<CheckpointSpec>,
     #[case] stats_id: &'static str,
     #[values(false, true)] with_predicate: bool,
@@ -775,15 +801,38 @@ async fn scan_metadata_returns_no_collation_bounds_in_struct_stats_with_json_sta
     let schemas = builder.stats_output_schemas()?.ok_or("no stats output")?;
     assert!(!schemas.physical.contains_col(["statsWithCollation"]));
     let scan = builder.build()?;
-    let no_bounds = |stats: &[StructArray]| {
-        stats
-            .iter()
-            .all(|stats| stats.column_by_name("statsWithCollation").is_none())
+    let no_bounds = |stats: &[ArrayRef]| {
+        stats.iter().all(|stats| {
+            stats
+                .as_struct()
+                .column_by_name("statsWithCollation")
+                .is_none()
+        })
     };
-    let returned = scan_metadata_stats(&scan, engine.as_ref())?;
+    let returned = scan_metadata_column(&scan, engine.as_ref(), "stats_parsed")?;
     assert!(no_bounds(&returned));
     #[cfg(feature = "declarative-plans")]
-    assert!(no_bounds(&declarative_metadata_stats(&scan)?));
+    assert!(no_bounds(&declarative_metadata_column(
+        &scan,
+        "stats_parsed"
+    )?));
+
+    // THEN: each file's JSON stats still hold the requested bounds it records, also when JSON is
+    // synthesized from a checkpoint with struct stats only.
+    let bounds = |name: &str| Some((name.to_string(), name.to_string()));
+    let mut expected: Vec<_> = if stats_id == SYNTHETIC_ID {
+        ["Alice", "Bob", "alice", "Zoe"].map(bounds).into()
+    } else {
+        vec![None; 4]
+    };
+    expected.sort();
+    let json = scan_metadata_column(&scan, engine.as_ref(), "stats")?;
+    assert_eq!(json_collation_bounds(&json)?, expected);
+    #[cfg(feature = "declarative-plans")]
+    assert_eq!(
+        json_collation_bounds(&declarative_metadata_column(&scan, "stats")?)?,
+        expected
+    );
     Ok(())
 }
 
