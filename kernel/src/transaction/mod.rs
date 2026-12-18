@@ -95,7 +95,10 @@ mod write_state;
 pub use bound_write_context::BoundWriteContext;
 pub use conflict::ConflictView;
 #[cfg(feature = "declarative-plans")]
-pub use conflict::{WinnerFacts, winner_facts_columns};
+pub use conflict::{
+    WinnerDomain, WinnerFacts, WinnerTxn, winner_domain_columns, winner_facts_columns,
+    winner_file_columns, winner_txn_columns,
+};
 #[cfg(feature = "declarative-plans")]
 pub use exec_mode::Declarative;
 pub use exec_mode::{ExecutionMode, Imperative};
@@ -1480,7 +1483,10 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         }
         tracing::Span::current().record("failure_reason", CommitFailureReason::Conflict.as_ref());
         let winners = self.list_conflict_winners(engine, committer, attempted_version)?;
-        Ok(CommitResult::Conflicted(ConflictView::new(winners)))
+        Ok(CommitResult::Conflicted(ConflictView::new(
+            winners,
+            self.read_snapshot_opt,
+        )))
     }
 
     /// Lists the winning commits of a conflict at `version`. Any error from the listing, and

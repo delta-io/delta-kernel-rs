@@ -128,8 +128,9 @@ match commit_result {
         // Another writer already committed at this version.
         // `conflicted.winners().start_version()` returns the version this transaction
         // attempted. `conflicted.winners()` lists the commits that won. Before you rebase,
-        // run the landed check on the first winner (see `ConflictView`). Then rebase onto
-        // the new table state and retry with the same committer.
+        // run the landed check on the first winner (see `ConflictView`). Then check the
+        // winners with the `winner_*` plans, rebase onto the new table state, and retry with
+        // the same committer.
     }
     CommitResult::Retryable(retryable) => {
         // Transient I/O error. `retryable.error` gives the underlying cause;
@@ -143,6 +144,9 @@ match commit_result {
     _ => return Err(KernelError::generic("unknown commit result").into()),
 }
 ```
+
+> [!NOTE]
+> The `winner_*` plans need the `declarative-plans` feature.
 
 ## Phase 4: Publish
 
