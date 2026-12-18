@@ -931,12 +931,7 @@ mod tests {
             StructField::nullable("typed_value", DataType::INTEGER),
         ])?;
         let shredded_variant_arrow = ArrowDataType::try_from_kernel(&shredded_variant);
-        assert!(
-            shredded_variant_arrow
-                .unwrap_err()
-                .to_string()
-                .contains("Incorrect Variant Schema")
-        );
+        assert_result_error_with_message(shredded_variant_arrow, "Incorrect Variant Schema");
         Ok(())
     }
 

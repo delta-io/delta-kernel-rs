@@ -65,6 +65,31 @@ class GitHub:
         """
         return self._call(method, path, payload)
 
+    def pages(self, path: str, *arguments: str, max_pages: int = 100) -> list[Any]:
+        """Read every page of a REST path or GraphQL query as a list of page documents.
+
+        Pass `gh api` field arguments (for example `-f query=...`) after `path`. Any failed
+        page raises, so a caller never certifies a partial result. Raises `PublicationError` if
+        the slurped response holds more than `max_pages` pages; the bound applies after the
+        pages are fetched, not during the download.
+        """
+        command = ["gh", "api", "--paginate", "--slurp", path, *arguments]
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=300, check=False)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise PublicationError("GitHub response was not observed") from error
+        if result.returncode:
+            tail = " ".join(result.stderr.split())[-200:]
+            raise PublicationError(f"GitHub request failed: {json.dumps(tail)}")
+        try:
+            documents = json.loads(result.stdout)
+        except ValueError as error:
+            raise PublicationError("GitHub returned an unreadable response") from error
+        if not isinstance(documents, list) or len(documents) > max_pages:
+            raise PublicationError("GitHub returned an unexpected number of pages")
+        return documents
+
     def _call(self, method: str, path: str, payload: Any = None) -> Any:
         command = ["gh", "api", "--method", method, path]
         if payload is not None:
@@ -195,6 +220,13 @@ def complete_review(review: str, findings: list[dict[str, Any]]) -> str:
     return "\n\n".join(parts).strip()
 
 
+def strip_out_of_scope_sections(body: str) -> str:
+    """Remove "Out of scope / existing issues" sections from a review or its summary comment."""
+    for start, end in reversed(_out_of_scope_sections(body)):
+        body = body[:start] + body[end:]
+    return body
+
+
 def _review_sections(review: str) -> list[tuple[int, str]]:
     return [
         (offset, line) for offset, line, fence in markdown_lines(review)
@@ -229,12 +261,13 @@ def _out_of_scope_sections(review: str) -> list[tuple[int, int]]:
 def publish_findings(
     *, github: Any, repository: str, pr_number: int, head_sha: str, run_url: str,
     review: str, structured: Any, github_pr_patch: str, pr_change_patch: str | None,
-    trusted_bot_logins: list[str],
+    trusted_bot_logins: list[str], metadata_only: bool = False,
 ) -> dict[str, Any]:
     """Post or reuse finding comments and update the main AI review comment for one commit.
 
     Return final findings with confirmed comment URLs and posting errors. An unobserved write
-    remains unconfirmed without an automatic retry.
+    remains unconfirmed without an automatic retry. `metadata_only` marks a review that saw no
+    code change since the previous review of this commit, so it cannot clear code findings.
     """
     if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
         raise ValueError("invalid head SHA")
@@ -277,6 +310,8 @@ def publish_findings(
         errors.append("Publication history could not be read; no new findings were posted.")
         return record
     source = {"head_sha": head_sha, "run_url": run_url}
+    if metadata_only:
+        source["metadata_only"] = True
     main = next((item for item in issues if _metadata(item, _MAIN_MARKER) == source), None)
     main_marker = f"<!-- ai-review-main {json.dumps(source, sort_keys=True)} -->"
     if main is None:
@@ -467,6 +502,7 @@ def main() -> None:
     for name in ("head-sha", "run-url", "repository"):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--pr-number", type=int, required=True)
+    parser.add_argument("--metadata-only", action="store_true")
     args = parser.parse_args()
     review = args.review.read_text()
     record = publish_findings(
@@ -479,6 +515,7 @@ def main() -> None:
             if args.pr_change_patch else None
         ),
         trusted_bot_logins=json.loads(args.trusted_bot_logins.read_text()),
+        metadata_only=args.metadata_only,
     )
     args.output.write_text(json.dumps(record, indent=2) + "\n")
     for error in record["errors"]:

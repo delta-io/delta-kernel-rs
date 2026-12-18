@@ -24,7 +24,7 @@ redundant_field_names = "allow"
 
 [dependencies]
 bytes = "1.10"
-derive_more = { version = "~2.1", default-features = false, features = ["constructor", "from"] }
+derive_more = { version = "~2.1", default-features = false, features = ["constructor", "deref", "deref_mut", "from"] }
 prost = { version = "0.13", optional = true }
 tracing = "0.1"
 tracing-core = { version = "0.1", optional = true }
@@ -36,7 +36,7 @@ delta_kernel = { path = "../kernel", default-features = false, features = [
   "internal-api",
 ] }
 delta_kernel_default_engine = { path = "../default-engine", default-features = false, optional = true }
-delta_kernel_ffi_macros = { path = "../ffi-proc-macros", version = "0.31.0" }
+delta_kernel_ffi_macros = { path = "../ffi-proc-macros", version = "0.32.0" }
 delta-kernel-unity-catalog = { path = "../delta-kernel-unity-catalog", optional = true }
 unity-catalog-delta-client-api = { path = "../unity-catalog-delta-client-api", optional = true }
 

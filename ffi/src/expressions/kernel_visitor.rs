@@ -1056,8 +1056,7 @@ mod tests {
     #[test]
     fn ffi_type_descriptor_non_primitive_cannot_be_reconstructed() {
         let result = FfiTypeDescriptor::NonPrimitive.to_data_type();
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Non-primitive"));
+        test_utils::assert_result_error_with_message(result, "Non-primitive");
     }
 
     #[test]

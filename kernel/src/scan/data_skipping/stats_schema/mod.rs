@@ -505,7 +505,7 @@ mod tests {
 
     #[test]
     fn test_stats_schema_simple() {
-        let properties: TableProperties = [("key", "value")].into();
+        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
         let file_schema = schema! { nullable "id": LONG };
 
         let stats_schema = expected_stats_schema(
@@ -522,7 +522,7 @@ mod tests {
 
     #[test]
     fn test_stats_schema_nested() {
-        let properties: TableProperties = [("key", "value")].into();
+        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
 
         let file_schema = schema! {
             not_null "id": LONG,
@@ -556,7 +556,7 @@ mod tests {
     #[cfg(feature = "nanosecond-timestamps")]
     #[test]
     fn test_stats_schema_includes_timestamp_nanos_min_max() {
-        let properties: TableProperties = [("key", "value")].into();
+        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
         let file_schema = schema! {
             nullable "ts": TIMESTAMP_NANOS,
             nullable "ts_ntz": TIMESTAMP_NANOS_NTZ,
@@ -579,7 +579,7 @@ mod tests {
 
     #[test]
     fn test_stats_schema_with_non_eligible_field() {
-        let properties: TableProperties = [("key", "value")].into();
+        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
 
         // Create a nested logical schema with:
         // - top-level field "id" (LONG) - eligible for data skipping
@@ -630,11 +630,11 @@ mod tests {
 
     #[test]
     fn test_stats_schema_col_names() {
-        let properties: TableProperties = [(
+        let properties = TableProperties::try_from_iter([(
             "delta.dataSkippingStatsColumns".to_string(),
             "`user.info`.name".to_string(),
-        )]
-        .into();
+        )])
+        .unwrap();
 
         let file_schema = schema! {
             nullable "id": LONG,
@@ -670,11 +670,11 @@ mod tests {
     fn test_stats_schema_stats_columns_with_complex_types() {
         // When dataSkippingStatsColumns explicitly names a complex type column, only that
         // column (plus any other named columns) should appear in the stats schema.
-        let properties: TableProperties = [(
+        let properties = TableProperties::try_from_iter([(
             "delta.dataSkippingStatsColumns".to_string(),
             "id,tags".to_string(),
-        )]
-        .into();
+        )])
+        .unwrap();
 
         let file_schema = schema! {
             nullable "id": LONG,
@@ -707,11 +707,11 @@ mod tests {
 
     #[test]
     fn test_stats_schema_n_cols() {
-        let properties: TableProperties = [(
+        let properties = TableProperties::try_from_iter([(
             "delta.dataSkippingNumIndexedCols".to_string(),
             "1".to_string(),
-        )]
-        .into();
+        )])
+        .unwrap();
 
         let logical_schema = schema! {
             nullable "name": STRING,
@@ -738,7 +738,7 @@ mod tests {
 
     #[test]
     fn test_stats_schema_different_fields_in_null_vs_minmax() {
-        let properties: TableProperties = [("key", "value")].into();
+        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
 
         // Create a schema with fields that have different eligibility for min/max vs null count
         // - "id" (LONG) - eligible for both null count and min/max
@@ -778,7 +778,7 @@ mod tests {
 
     #[test]
     fn test_stats_schema_nested_different_fields_in_null_vs_minmax() {
-        let properties: TableProperties = [("key", "value")].into();
+        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
 
         // Create a nested schema where some nested fields are eligible for min/max and others
         // aren't
@@ -829,7 +829,7 @@ mod tests {
 
     #[test]
     fn test_stats_schema_only_non_eligible_fields() {
-        let properties: TableProperties = [("key", "value")].into();
+        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
 
         // Create a schema with only fields that are NOT eligible for min/max skipping
         let file_schema = schema! {
@@ -873,7 +873,7 @@ mod tests {
         #[case] property_name: &str,
         #[case] property_value: &str,
     ) {
-        let properties: TableProperties = [(property_name, property_value)].into();
+        let properties = TableProperties::try_from_iter([(property_name, property_value)]).unwrap();
         let file_schema = schema! {
             nullable "iv": (interval),
             nullable "value": LONG,
@@ -904,11 +904,11 @@ mod tests {
         // With a limit of 3, if we have: array, map, variant, col1, col2
         // We should get nullCount for the 3 complex types (the first 3 leaf columns),
         // and col1/col2 are excluded by the limit.
-        let properties: TableProperties = [(
+        let properties = TableProperties::try_from_iter([(
             "delta.dataSkippingNumIndexedCols".to_string(),
             "3".to_string(),
-        )]
-        .into();
+        )])
+        .unwrap();
 
         let file_schema = schema! {
             nullable "tags": [ not_null STRING ],
@@ -948,7 +948,7 @@ mod tests {
     /// `nullCount` stays a scalar LONG whether or not variant min/max is enabled.
     #[test]
     fn test_stats_schema_variant_min_max_is_opt_in() {
-        let properties: TableProperties = [("key", "value")].into();
+        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "v": unshredded_variant(),
@@ -982,7 +982,7 @@ mod tests {
     }
 
     fn stats_schema_for(schema: &StructType, properties: &[(&str, &str)]) -> StructType {
-        let properties: TableProperties = properties.iter().copied().into();
+        let properties = TableProperties::try_from_iter(properties.iter().copied()).unwrap();
         expected_stats_schema(
             schema,
             &stats_config_from_table_properties(&properties),
@@ -1214,11 +1214,11 @@ mod tests {
         // Validates that a complex type consuming a slot causes a subsequent primitive to
         // be excluded. With limit=2: id (long), tags (array), name (string), only id and
         // tags get stats, name is excluded.
-        let properties: TableProperties = [(
+        let properties = TableProperties::try_from_iter([(
             "delta.dataSkippingNumIndexedCols".to_string(),
             "2".to_string(),
-        )]
-        .into();
+        )])
+        .unwrap();
 
         let file_schema = schema! {
             nullable "id": LONG,
@@ -1252,7 +1252,7 @@ mod tests {
 
     #[test]
     fn test_stats_column_names_default() {
-        let properties: TableProperties = [("key", "value")].into();
+        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
 
         let file_schema = schema! {
             nullable "id": LONG,
@@ -1278,11 +1278,11 @@ mod tests {
 
     #[test]
     fn test_stats_column_names_with_num_indexed_cols() {
-        let properties: TableProperties = [(
+        let properties = TableProperties::try_from_iter([(
             "delta.dataSkippingNumIndexedCols".to_string(),
             "2".to_string(),
-        )]
-        .into();
+        )])
+        .unwrap();
 
         let file_schema = schema! {
             nullable "a": LONG,
@@ -1300,11 +1300,11 @@ mod tests {
 
     #[test]
     fn test_stats_column_names_with_stats_columns() {
-        let properties: TableProperties = [(
+        let properties = TableProperties::try_from_iter([(
             "delta.dataSkippingStatsColumns".to_string(),
             "id,user.age".to_string(),
-        )]
-        .into();
+        )])
+        .unwrap();
 
         let file_schema = schema! {
             nullable "id": LONG,
@@ -1324,7 +1324,7 @@ mod tests {
 
     #[test]
     fn test_stats_column_names_includes_complex_types() {
-        let properties: TableProperties = [("key", "value")].into();
+        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
 
         let file_schema = schema! {
             nullable "id": LONG,
@@ -1355,11 +1355,11 @@ mod tests {
     #[test]
     fn test_stats_schema_with_clustering_past_limit() {
         // Test that clustering columns are included in stats schema even when past the limit
-        let properties: TableProperties = [(
+        let properties = TableProperties::try_from_iter([(
             "delta.dataSkippingNumIndexedCols".to_string(),
             "1".to_string(),
-        )]
-        .into();
+        )])
+        .unwrap();
 
         let file_schema = schema! {
             nullable "a": LONG,
@@ -1396,7 +1396,7 @@ mod tests {
 
     #[test]
     fn test_requested_filters_to_single_column() {
-        let properties: TableProperties = [("key", "value")].into();
+        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "name": STRING,
@@ -1422,7 +1422,7 @@ mod tests {
     #[test]
     fn test_none_requested_returns_full_schema() {
         // None for requested_columns means no output filtering — include all columns
-        let properties: TableProperties = [("key", "value")].into();
+        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "name": STRING,
@@ -1449,7 +1449,8 @@ mod tests {
     #[test]
     fn test_requested_column_outside_limit_excluded() {
         // requested_columns alone does NOT bypass the column limit — only required_columns does
-        let properties: TableProperties = [("delta.dataSkippingNumIndexedCols", "1")].into();
+        let properties =
+            TableProperties::try_from_iter([("delta.dataSkippingNumIndexedCols", "1")]).unwrap();
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "name": STRING,
@@ -1478,7 +1479,8 @@ mod tests {
     fn test_required_bypasses_limit_with_requested_filter() {
         // When a column is both required AND requested, it bypasses the limit and
         // appears in the output. This is the pattern used by the read path.
-        let properties: TableProperties = [("delta.dataSkippingNumIndexedCols", "1")].into();
+        let properties =
+            TableProperties::try_from_iter([("delta.dataSkippingNumIndexedCols", "1")]).unwrap();
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "name": STRING,
@@ -1506,7 +1508,8 @@ mod tests {
         // With num_indexed_cols=2, "id" and "name" are within the limit.
         // requested_columns=["name"] filters the output to just "name",
         // but "id" still counts toward the limit (so "value" stays excluded).
-        let properties: TableProperties = [("delta.dataSkippingNumIndexedCols", "2")].into();
+        let properties =
+            TableProperties::try_from_iter([("delta.dataSkippingNumIndexedCols", "2")]).unwrap();
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "name": STRING,
@@ -1533,7 +1536,7 @@ mod tests {
 
     #[test]
     fn test_multiple_requested_columns() {
-        let properties: TableProperties = [("key", "value")].into();
+        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "name": STRING,
@@ -1565,7 +1568,7 @@ mod tests {
 
     #[test]
     fn test_nested_requested_column() {
-        let properties: TableProperties = [("key", "value")].into();
+        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "user": {
@@ -1601,7 +1604,7 @@ mod tests {
 
     #[test]
     fn test_empty_requested_columns() {
-        let properties: TableProperties = [("key", "value")].into();
+        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "name": STRING,
@@ -1629,7 +1632,7 @@ mod tests {
 
     #[test]
     fn test_mixed_nested_and_top_requested() {
-        let properties: TableProperties = [("key", "value")].into();
+        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "user": {

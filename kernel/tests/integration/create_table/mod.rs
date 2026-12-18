@@ -17,7 +17,9 @@ mod timestamp_nanos;
 mod timestamp_ntz;
 mod variant;
 
+use std::error::Error as StdError;
 use std::sync::Arc;
+use std::time::Duration;
 
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::schema::{
@@ -27,13 +29,19 @@ use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::{
     TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
 };
-use delta_kernel::table_properties::{ParquetCompressionCodec, TableProperties};
+use delta_kernel::table_properties::{
+    ParquetCompressionCodec, ParseIntervalError, TableProperties,
+};
+use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::{CreateTableTransaction, create_table};
 use delta_kernel::transaction::data_layout::DataLayout;
-use delta_kernel::{KernelError, KernelResult};
+use delta_kernel::{Error, KernelError, KernelResult};
 use rstest::rstest;
 use serde_json::Value;
-use test_utils::{assert_result_error_with_message, test_table_setup, test_table_setup_mt};
+use test_utils::{
+    assert_result_error_with_message, create_table_and_load_snapshot, test_table_setup,
+    test_table_setup_mt,
+};
 
 /// Helper to create a simple two-column schema for tests.
 /// Shared with sub-modules.
@@ -69,8 +77,8 @@ async fn test_create_simple_table() -> delta_kernel::Result<()> {
 
     // Create table using new API
     let _ = create_table(&table_path, schema.clone(), "DeltaKernel-RS/0.17.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     // Verify table was created
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
@@ -140,13 +148,13 @@ async fn create_table_validates_cdf_column_names(
     }
     let result = create_table(&table_path, schema, "test", true)
         .with_table_properties(properties)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        .build(engine.as_ref());
 
     if let Some(expected_error) = expected_error {
         assert_result_error_with_message(result, expected_error);
     } else {
         let snapshot = result?
-            .commit(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?
             .unwrap_post_commit_snapshot();
         assert!(snapshot.schema().contains(column_name));
         assert_eq!(
@@ -185,13 +193,13 @@ async fn create_table_validates_cdf_reserved_physical_column_names(
     }
     let result = create_table(&table_path, schema, "test", true)
         .with_table_properties(properties)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        .build(engine.as_ref());
 
     if let Some(expected_error) = expected_error {
         assert_result_error_with_message(result, expected_error);
     } else {
         let snapshot = result?
-            .commit(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?
             .unwrap_post_commit_snapshot();
         let expected_physical_name =
             (cm_mode != "none").then(|| MetadataValue::String("_change_type".into()));
@@ -216,7 +224,7 @@ async fn test_create_table_with_user_domain_metadata() -> delta_kernel::Result<(
     // Create table with domainMetadata feature enabled
     let txn = create_table(&table_path, schema, "Test/1.0", true)
         .with_table_properties([("delta.feature.domainMetadata", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build(engine.as_ref())?;
 
     // Add user domain metadata during table creation
     let domain = "app.settings";
@@ -224,7 +232,7 @@ async fn test_create_table_with_user_domain_metadata() -> delta_kernel::Result<(
 
     let _ = txn
         .with_domain_metadata(domain.to_string(), config.to_string())
-        .commit(engine.as_ref())?;
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     // Load snapshot and verify domain metadata was persisted
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
@@ -283,8 +291,8 @@ async fn test_create_table_already_exists() -> delta_kernel::Result<()> {
         "UserManagementService/1.2.0",
         true,
     )
-    .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-    .commit(engine.as_ref())?;
+    .build(engine.as_ref())?
+    .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     // Try to create again - should fail at build time (table already exists)
     let result = create_table(
@@ -293,7 +301,7 @@ async fn test_create_table_already_exists() -> delta_kernel::Result<()> {
         "UserManagementService/1.2.0",
         true,
     )
-    .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+    .build(engine.as_ref());
 
     assert!(matches!(
         result,
@@ -316,8 +324,8 @@ async fn test_create_table_empty_schema_succeeds() -> delta_kernel::Result<()> {
     let schema = schema_ref! {};
 
     create_table(&table_path, schema, "EmptySchemaApp/0.1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
@@ -348,8 +356,8 @@ async fn test_create_table_empty_schema_checkpoint_round_trip(
         builder = builder.with_table_properties([("delta.columnMapping.mode", mode)]);
     }
     builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
@@ -383,7 +391,7 @@ async fn test_create_table_empty_schema_layout_errors(
     let schema = schema_ref! {};
     let result = create_table(&table_path, schema, "EmptySchemaApp/0.1.0", true)
         .with_data_layout(layout)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        .build(engine.as_ref());
 
     assert_result_error_with_message(result, expected_err);
 
@@ -417,8 +425,8 @@ fn test_create_table_with_non_null_columns_auto_enables_invariants(
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let protocol = snapshot.table_configuration().protocol();
@@ -453,8 +461,8 @@ async fn test_create_table_with_invariants_feature_signal_allowed() -> delta_ker
 
     let _ = create_table(&table_path, schema, "Test/1.0", true)
         .with_table_properties([("delta.feature.invariants", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let protocol = snapshot.table_configuration().protocol();
@@ -492,8 +500,7 @@ async fn test_create_table_rejects_delta_invariants_metadata() -> KernelResult<(
     );
     let schema = schema_ref! { (field) };
 
-    let result = create_table(&table_path, schema, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+    let result = create_table(&table_path, schema, "Test/1.0", true).build(engine.as_ref());
 
     assert_result_error_with_message(result, "delta.invariants");
 
@@ -524,11 +531,11 @@ async fn test_create_table_log_actions(
         } else {
             [("numFiles", Some("0"))]
         })
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build(engine.as_ref())?;
     if replace_metrics_after_build {
         txn = txn.with_operation_metrics([("numFiles", Some("0"))]);
     }
-    let _ = txn.commit(engine.as_ref())?;
+    let _ = txn.commit(engine.as_ref(), &FileSystemCommitter)?;
 
     // Read the actual Delta log file
     let log_file_path = format!("{table_path}/_delta_log/00000000000000000000.json");
@@ -650,8 +657,7 @@ fn create_test_create_table_txn() -> delta_kernel::Result<(
         nullable "id": INTEGER,
         nullable "name": STRING,
     };
-    let txn = create_table(&table_path, schema, "test_engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    let txn = create_table(&table_path, schema, "test_engine", true).build(engine.as_ref())?;
     Ok((engine, txn, tempdir))
 }
 
@@ -677,8 +683,8 @@ async fn test_create_table_txn_debug() -> delta_kernel::Result<()> {
 )]
 #[case("v2Checkpoint", TableFeature::V2Checkpoint, true, true, false)]
 #[case("variantType", TableFeature::VariantType, true, true, false)]
-#[case("variantShredding", TableFeature::VariantShredding, true, true, false)]
 // ReaderWriter features (EnabledIf -- feature signal alone does not enable)
+#[case("variantShredding", TableFeature::VariantShredding, true, false, false)]
 #[case("deletionVectors", TableFeature::DeletionVectors, true, false, false)]
 #[case("typeWidening", TableFeature::TypeWidening, true, false, false)]
 // WriterOnly features (EnabledIf -- feature signal alone does not enable)
@@ -707,8 +713,8 @@ fn test_create_table_with_feature_signal(
     let property_key = format!("delta.feature.{feature_name}");
     let _ = create_table(&table_path, simple_schema()?, "Test/1.0", true)
         .with_table_properties([(property_key.as_str(), "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let table_config = snapshot.table_configuration();
@@ -761,7 +767,7 @@ fn create_table_rejects_preview_feature_signals(
     let key = format!("delta.feature.{feature_name}");
     let result = create_table(&table_path, simple_schema()?, "Test/1.0", false)
         .with_table_properties([(key.as_str(), "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        .build(engine.as_ref());
     assert_result_error_with_message(
         result,
         &format!(
@@ -790,8 +796,8 @@ fn create_resolves_domain_metadata_after_all_feature_selection(
     let snapshot = create_table(&table_path, simple_schema()?, "test", true)
         .with_table_properties(properties.iter().copied())
         .with_data_layout(layout)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
     let features = snapshot
         .table_configuration()
@@ -817,8 +823,8 @@ fn test_create_table_with_variant_shredding_has_variant_feature() -> delta_kerne
 
     let _ = create_table(&table_path, schema, "Test/1.0", true)
         .with_table_properties([("delta.feature.variantShredding", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let protocol = snapshot.table_configuration().protocol();
@@ -848,8 +854,8 @@ fn test_create_table_checkpoint_policy_auto_enables_v2_checkpoint(
 
     let _ = create_table(&table_path, simple_schema()?, "Test/1.0", true)
         .with_table_properties([("delta.checkpointPolicy", policy)])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let table_config = snapshot.table_configuration();
@@ -876,6 +882,212 @@ fn test_create_table_checkpoint_policy_auto_enables_v2_checkpoint(
     Ok(())
 }
 
+#[test]
+fn test_compound_retention_round_trips_after_create_and_update() -> delta_kernel::Result<()> {
+    // GIVEN: a location for a new Delta table
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+
+    // WHEN: CREATE commits compound values for the log and deleted-file retention properties
+    create_table(&table_path, simple_schema()?, "Test/1.0", true)
+        .with_table_properties([
+            ("delta.logRetentionDuration", "interval 4 weeks 2 days"),
+            (
+                "delta.deletedFileRetentionDuration",
+                "interval 7 days 1 hour",
+            ),
+        ])
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_committed();
+
+    // THEN: the snapshot reads the sum of all components for each property
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let properties = snapshot.table_properties();
+    assert_eq!(
+        properties.log_retention_duration,
+        Some(Duration::from_secs(30 * 86_400))
+    );
+    assert_eq!(
+        properties.deleted_file_retention_duration,
+        Some(Duration::from_secs(169 * 3_600))
+    );
+
+    // WHEN: ALTER TABLE commits a signed compound duration and a fractional duration
+    snapshot
+        .update_table(UpdateTableOperation::AlterTable, "Test/1.0", false)
+        .with_table_properties_added([
+            ("delta.deletedFileRetentionDuration", "8 DAYS -1 HOUR"),
+            (
+                "delta.setTransactionRetentionDuration",
+                "1 minute 0.123456789 seconds",
+            ),
+        ])
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_committed();
+
+    // THEN: the snapshot reads the signed sum and the fractional seconds at microsecond precision
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let properties = snapshot.table_properties();
+    assert_eq!(
+        properties.deleted_file_retention_duration,
+        Some(Duration::from_secs(191 * 3_600))
+    );
+    assert_eq!(
+        properties.set_transaction_retention_duration,
+        Some(Duration::new(60, 123_456_000))
+    );
+    Ok(())
+}
+
+#[rstest]
+fn test_create_and_alter_reject_invalid_retention(
+    #[values(
+        "delta.logRetentionDuration",
+        "delta.deletedFileRetentionDuration",
+        "delta.setTransactionRetentionDuration"
+    )]
+    key: &str,
+) -> delta_kernel::Result<()> {
+    // GIVEN: a malformed value and a location for a new table
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let value = "interval 7 days foo";
+    let expected = ParseIntervalError::InvalidProperty {
+        key: key.into(),
+        value: value.into(),
+        source: Box::new(ParseIntervalError::ParseIntError("foo".into())),
+    };
+
+    // WHEN: CREATE tries to set the property
+    let create = create_table(&table_path, simple_schema()?, "Test/1.0", true)
+        .with_table_properties([(key, value)])
+        .build(engine.as_ref());
+
+    // THEN: the error retains the property, raw value, and typed parser reason
+    let error = create.expect_err("CREATE accepted an invalid retention interval");
+    let Error::Kernel(kernel_error) = &error else {
+        panic!("unexpected CREATE error: {error}");
+    };
+    let KernelError::ParseIntervalError(parse_error) = kernel_error.without_backtrace() else {
+        panic!("unexpected CREATE error: {error}");
+    };
+    assert_eq!(parse_error, &expected);
+    assert_eq!(
+        parse_error.to_string(),
+        format!(
+            "Invalid value '{value}' for table property '{key}': Unable to parse 'foo' as a number"
+        )
+    );
+    assert_eq!(
+        StdError::source(parse_error)
+            .expect("missing interval parser cause")
+            .to_string(),
+        "Unable to parse 'foo' as a number"
+    );
+
+    // WHEN: ALTER tries to set the property on a valid table
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema()?, engine.as_ref(), &[])?;
+    let alter = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "Test/1.0", false)
+        .with_table_properties_added([(key, value)])
+        .build(engine.as_ref());
+
+    // THEN: ALTER exposes the same typed diagnostic
+    let error = alter.expect_err("ALTER accepted an invalid retention interval");
+    let Error::Kernel(kernel_error) = &error else {
+        panic!("unexpected ALTER error: {error}");
+    };
+    let KernelError::ParseIntervalError(parse_error) = kernel_error.without_backtrace() else {
+        panic!("unexpected ALTER error: {error}");
+    };
+    assert_eq!(parse_error, &expected);
+    assert_eq!(
+        parse_error.to_string(),
+        format!(
+            "Invalid value '{value}' for table property '{key}': Unable to parse 'foo' as a number"
+        )
+    );
+    assert_eq!(
+        StdError::source(parse_error)
+            .expect("missing interval parser cause")
+            .to_string(),
+        "Unable to parse 'foo' as a number"
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::same_millisecond(1000, 1001, true)]
+#[case::different_milliseconds(999, 1000, false)]
+fn test_create_and_alter_retention_ordering_uses_whole_milliseconds(
+    #[case] log_micros: u64,
+    #[case] deleted_micros: u64,
+    #[case] accepted: bool,
+) -> delta_kernel::Result<()> {
+    // GIVEN: retention values that either share a millisecond or cross its boundary
+    let (_create_dir, create_path, create_engine) = test_table_setup()?;
+    let (_alter_dir, alter_path, alter_engine) = test_table_setup()?;
+    let log = format!("interval {log_micros} microseconds");
+    let deleted = format!("interval {deleted_micros} microseconds");
+    let properties = [
+        ("delta.logRetentionDuration", log.as_str()),
+        ("delta.deletedFileRetentionDuration", deleted.as_str()),
+    ];
+    let assert_precision = |snapshot: &Snapshot| {
+        assert_eq!(
+            snapshot.table_properties().log_retention_duration,
+            Some(Duration::from_micros(log_micros))
+        );
+        assert_eq!(
+            snapshot.table_properties().deleted_file_retention_duration,
+            Some(Duration::from_micros(deleted_micros))
+        );
+        assert_eq!(
+            snapshot.metadata_configuration()["delta.logRetentionDuration"],
+            log
+        );
+        assert_eq!(
+            snapshot.metadata_configuration()["delta.deletedFileRetentionDuration"],
+            deleted
+        );
+    };
+
+    // WHEN: CREATE validates the pair
+    let create = create_table(&create_path, simple_schema()?, "Test/1.0", true)
+        .with_table_properties(properties)
+        .build(create_engine.as_ref());
+
+    // THEN: ordering uses whole milliseconds while an accepted pair retains its full precision
+    if accepted {
+        let snapshot = create?
+            .commit(create_engine.as_ref(), &FileSystemCommitter)?
+            .unwrap_post_commit_snapshot();
+        assert_precision(snapshot.as_ref());
+    } else {
+        assert_result_error_with_message(create, "needs to be greater than or equal to");
+    }
+
+    // WHEN: ALTER applies the same pair to an independent table with default retention
+    let snapshot =
+        create_table_and_load_snapshot(&alter_path, simple_schema()?, alter_engine.as_ref(), &[])?;
+    let alter = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "Test/1.0", false)
+        .with_table_properties_added(properties)
+        .build(alter_engine.as_ref());
+
+    // THEN: ALTER enforces the same boundary without rounding the properties
+    if accepted {
+        let snapshot = alter?
+            .commit(alter_engine.as_ref(), &FileSystemCommitter)?
+            .unwrap_post_commit_snapshot();
+        assert_precision(snapshot.as_ref());
+    } else {
+        assert_result_error_with_message(alter, "needs to be greater than or equal to");
+    }
+    Ok(())
+}
+
 #[rstest]
 fn test_create_table_with_checkpoint_stats_properties(
     #[values(true, false)] write_stats_as_json: bool,
@@ -891,8 +1103,8 @@ fn test_create_table_with_checkpoint_stats_properties(
             ("delta.checkpoint.writeStatsAsJson", json_val.as_str()),
             ("delta.checkpoint.writeStatsAsStruct", struct_val.as_str()),
         ])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let tp = snapshot.table_properties();
@@ -926,8 +1138,8 @@ fn create_table_compression_codec_round_trips(
 
     create_table(&table_path, simple_schema()?, "test", true)
         .with_table_properties([(property, value.as_str())])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -957,7 +1169,7 @@ fn create_table_rejects_invalid_compression_codec(
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let result = create_table(&table_path, simple_schema()?, "test", true)
         .with_table_properties([("delta.parquet.compression.codec", codec)])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        .build(engine.as_ref());
 
     assert_result_error_with_message(
         result,
@@ -985,8 +1197,8 @@ fn test_create_table_with_enablement_property(
 
     let _ = create_table(&table_path, simple_schema()?, "Test/1.0", true)
         .with_table_properties([(property, value.as_str())])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let table_config = snapshot.table_configuration();
@@ -1039,11 +1251,11 @@ fn test_create_table_special_char_column_name(
     if cm_enabled {
         builder = builder.with_table_properties([("delta.columnMapping.mode", "name")]);
     }
-    let result = builder.build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+    let result = builder.build(engine.as_ref());
 
     if cm_enabled {
         let txn = result?;
-        let _ = txn.commit(engine.as_ref())?;
+        let _ = txn.commit(engine.as_ref(), &FileSystemCommitter)?;
 
         let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
         assert_eq!(snapshot.version(), 0);
@@ -1081,7 +1293,7 @@ fn invalid_feature_status_preserves_feature_validation_order(
     // WHEN: the public create-table builder validates its properties.
     let error = create_table(&table_path, simple_schema()?, "test", true)
         .with_table_properties([(key.as_str(), "invalid")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+        .build(engine.as_ref())
         .unwrap_err();
     // THEN: unknown features are rejected before status validation.
     if !known_feature {
