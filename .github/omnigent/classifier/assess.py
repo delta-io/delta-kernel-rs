@@ -31,7 +31,7 @@ from .record import (
     FAILURES, InvalidReport, cached_assessment, new_record, report, save_assessment, summary,
     unavailable,
 )
-from .rubric import ConflictingJudgments, judge
+from .rubric import ConflictingJudgments, judge, policy_inputs
 
 MAX_PACKET_BYTES = 1_750_000
 ASSESSMENT_SECONDS = 13 * 60
@@ -76,7 +76,7 @@ def classify(github, record, policy, deadline):
         record.update(reuse="full", reused_from=old["revision"]["run"])
         answer = {key: old[key] for key in ("change", "evidence", "kaizen")}
 
-    decision = recommendation(answer["change"], policy, author_write_access=access,
+    decision = recommendation(policy_inputs(answer), policy, author_write_access=access,
                               lines_changed=lines_changed(sources))
     record.update(answer, status="ok", author_write_access=access,
                   policy=asdict(policy), **decision)

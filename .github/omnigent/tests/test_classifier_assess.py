@@ -56,14 +56,14 @@ class AssessmentTest(AssessmentTestCase):
         self.assertEqual(len(self.github.permission_requests), 3)
         self.assertEqual(self.model.call_count, 1)
 
-    def test_input_limits_after_a_golden_batch_are_distinct_from_invalid_replies(self):
-        # GIVEN: The first ten fragments fill one batch and receive a valid summary.
+    def test_input_limits_and_invalid_replies_stop_at_the_expected_model_call(self):
+        # GIVEN: The first ten fragments fill one batch with a valid summary available.
         batch = [(f"tests/{i}.snap", 1, 1) for i in range(10)]
         findings = [dict(id=str(i), change="mechanical", summary="Updates expected output.",
                          test_cases=[], limitations=[], before_lines=None, after_lines=None)
                     for i in range(len(batch))]
         for tail, padding, reason, calls in (
-            ([("next.snap", 1, 1), ("long.snap", 1, 1)], 60_001, "evidence", 1),
+            ([("next.snap", 1, 1), ("long.snap", 1, 1)], 60_001, "evidence", 0),
             ([(PATH, 1, 1)], assess.MAX_PACKET_BYTES, "evidence", 1),
             ([("next.snap", 1, 1)], 0, "invalid", 2),
         ):
@@ -75,7 +75,7 @@ class AssessmentTest(AssessmentTestCase):
                 # WHEN: The next batch or final packet is oversized, or the next reply is empty.
                 record = self.assess()
 
-                # THEN: Only a valid input reaches the second call and can fail reply validation.
+                # THEN: Invalid fragments stop before any call. A large packet stops after one.
                 self.assertEqual(record["status"], "unavailable")
                 self.assertEqual(record["reason"], reason)
                 self.assertEqual(record["model_calls"], calls)
@@ -135,7 +135,9 @@ class AssessmentTest(AssessmentTestCase):
         # THEN: The changed discussion alone refreshes the API, security and work judgments.
         self.assertEqual(updated["sources"], old["sources"])
         self.assertEqual(updated["change"]["public_api"], "breaking")
-        self.assertEqual(updated["change"]["security"], "uncertain")
+        self.assertNotIn("security", updated["change"])
+        self.assertEqual(updated["kaizen"]["security"]["status"], "uncertain")
+        self.assertEqual(updated["minimums"]["security"], 1)
         self.assertEqual(updated["kaizen"]["rating"], 3)
         self.assertEqual(updated["reviewer_count"], 2)
 
