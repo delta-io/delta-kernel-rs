@@ -17,6 +17,7 @@ from zipfile import BadZipFile, ZipFile
 import zlib
 
 from finding_publication import PublicationError
+from reviewer_result import decode_json
 from verdict import fingerprint, is_classification_report
 
 from .evidence import Superseded, author_identity, lines_changed
@@ -76,7 +77,7 @@ def report(github, revision):
         marker, = (line for line in item["body"].splitlines() if line.startswith(RUN_MARKER))
         if not marker.endswith(" -->"):
             raise InvalidReport()
-        previous = json.loads(marker[len(RUN_MARKER):-4])
+        previous = decode_json(marker.removeprefix(RUN_MARKER).removesuffix(" -->"))
         old = previous["run"]
         if not _valid_run(old):
             raise InvalidReport()
@@ -117,7 +118,7 @@ def read_assessment(current):
         path = Path(os.environ["ASSESSMENT_PATH"])
         if os.environ["DOWNLOAD"] != "success" or path.stat().st_size > MAX_RECORD_BYTES:
             return current
-        record = json.loads(path.read_bytes())
+        record = decode_json(path.read_text(encoding="utf-8"))
         _validate_record(record, current["revision"], current["versions"], Policy())
         return record
     except (OSError, KeyError, TypeError, ValueError, AttributeError, RecursionError):
@@ -147,6 +148,7 @@ def _validate_record(record, revision, versions, policy):
             raise ValueError("Invalid failure record")
         return
     if (record["status"] != "ok" or Policy(**record["policy"]) != policy
+            or (record["prior_run"] is not None and not _valid_run(record["prior_run"]))
             or record["policy"] != asdict(policy)
             or not all(record["completeness"].values())):
         raise ValueError("Incomplete assessment")
@@ -191,7 +193,7 @@ def _download(github, repo, number, run):
         entry, = archive.infolist()
         if entry.filename != "assessment.json" or entry.file_size > MAX_RECORD_BYTES:
             raise ValueError("Invalid history")
-        return json.loads(archive.read(entry)), info["head_sha"]
+        return decode_json(archive.read(entry).decode()), info["head_sha"]
 
 
 def cached_assessment(github, current, previous):

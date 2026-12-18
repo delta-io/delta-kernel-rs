@@ -19,6 +19,7 @@ import subprocess
 from time import monotonic
 
 from finding_publication import GitHub
+from reviewer_result import decode_json
 from verdict import run_model
 
 from .evidence import (
@@ -96,7 +97,7 @@ def _assess(record, packet, deadline):
             result.check_returncode()
         except (subprocess.SubprocessError, OSError):
             raise AssessmentFailure("model") from None
-        output = json.loads(result.stdout)
+        output = decode_json(result.stdout)
         if output["is_error"] is not False:
             raise ValueError("Model error")
         return output["structured_output"]

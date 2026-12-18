@@ -119,7 +119,8 @@ class RecordTest(AssessmentTestCase):
     def test_missing_invalid_or_inconsistent_current_records_are_unavailable(self):
         self.assertEqual(read_assessment(new_record())["reason"], "artifact")
         record = self.assess()
-        for contents in ("{", "[]", json.dumps(dict(record, reviewer_count=2)),
+        ambiguous = '{"reviewer_count": 2, ' + json.dumps(record)[1:]
+        for contents in ("{", "[]", ambiguous, json.dumps(dict(record, reviewer_count=2)),
                          json.dumps(dict(record, schema_version=True)),
                          json.dumps(dict(record, versions=dict(record["versions"], rubric=1)))):
             self.path.write_text(contents)
@@ -149,6 +150,7 @@ class RecordTest(AssessmentTestCase):
         self.model.reset_mock()
         base, marker = self.github.reports[0]["body"].splitlines()
         for invalid in ("", marker + "\n" + marker, RUN_MARKER + "bad -->",
+                        marker.replace('"number": 12', '"number": 14, "number": 12'),
                         marker.replace('"attempt": 1', '"attempt": true'),
                         marker.replace('"number": 12', '"number": 0')):
             self.github.reports[0]["body"] = base + "\n" + invalid
