@@ -19,7 +19,7 @@ from zipfile import BadZipFile, ZipFile
 from finding_publication import PublicationError
 from verdict import fingerprint, is_classification_report
 
-from .evidence import Superseded
+from .evidence import Superseded, author_identity
 from .policy import POLICY_VERSION, RUBRIC_VERSION, Policy, recommendation, validate
 
 MAX_RECORD_BYTES = 2_000_000
@@ -102,14 +102,19 @@ def _validate_record(record, revision, versions, policy):
             or any(record["completeness"][k] is not True
                    for k in ("files", "patches", "discussion"))):
         raise ValueError("Incomplete assessment")
+    author = record["sources"]["author"]
+    if (author != author_identity(author)
+            or (author is None and record["author_write_access"] is not None)):
+        raise ValueError("Invalid author identity")
     change = record["change"].copy()
     if change.pop("security") != record["kaizen"]["security"]["status"]:
         raise ValueError("Inconsistent security assessment")
     checked = validate({"change": change, "evidence": record["evidence"],
                         "kaizen": deepcopy(record["kaizen"])}, record["sources"])
     decision = {key: record[key] for key in ("minimums", "reviewer_count")}
-    if (checked["kaizen"] != record["kaizen"]
-            or fingerprint(decision) != fingerprint(recommendation(record["change"], policy))):
+    expected = recommendation(record["change"], policy,
+                              author_write_access=record["author_write_access"])
+    if checked["kaizen"] != record["kaizen"] or fingerprint(decision) != fingerprint(expected):
         raise ValueError("Inconsistent classification")
 
 

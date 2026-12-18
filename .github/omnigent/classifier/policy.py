@@ -1,7 +1,7 @@
 """Validate the two independent judgments and calculate the suggested human review count.
 
-    code evidence --> scores and API/data flags ----+
-                                                   +--> row minimums --> max --> count
+    PR author's repository write access -----------+
+    code evidence --> scores and API/data flags ---+--> row minimums --> max --> count
     security --------------------------------------+
            |
            +--> floor for remaining work <-- discussion
@@ -11,7 +11,7 @@ The work rating can change after a reply without changing the scope of human rev
 
 from dataclasses import asdict, dataclass
 
-POLICY_VERSION = 1
+POLICY_VERSION = 2
 RUBRIC_VERSION = 1
 
 
@@ -29,6 +29,7 @@ class Policy:
     breaking_api_minimum: int = 2
     persisted_data_minimum: int = 2
     security_minimum: int = 1
+    author_without_write_access_minimum: int = 1
 
     def __post_init__(self):
         for name, value in asdict(self).items():
@@ -39,12 +40,20 @@ class Policy:
                 raise ValueError(f"Invalid policy setting {name}")
 
 
-def reviewer_minimums(change, policy):
+def reviewer_minimums(change, policy, *, author_write_access: bool | None):
     """Return every row, including ties, so the explanation uses the same rules as the label."""
     def minimum(score, zero_through, two_at):
         if score >= two_at:
             return 2
         return 0 if score <= zero_through else 1
+
+    if author_write_access is None:
+        # A failed lookup must never qualify an author for zero, even under a relaxed policy.
+        author_minimum = max(1, policy.author_without_write_access_minimum)
+    elif type(author_write_access) is bool:
+        author_minimum = 0 if author_write_access else policy.author_without_write_access_minimum
+    else:
+        raise ValueError("Invalid author write access")
 
     return {
         "complexity": minimum(change["complexity"], policy.max_complexity_for_zero,
@@ -56,18 +65,19 @@ def reviewer_minimums(change, policy):
         "breaking_api": policy.breaking_api_minimum if change["public_api"] == "breaking" else 0,
         "persisted_data": policy.persisted_data_minimum if change["persisted_data"] else 0,
         "security": policy.security_minimum if change["security"] != "none" else 0,
+        "author": author_minimum,
     }
 
 
-def recommendation(change, policy):
+def recommendation(change, policy, *, author_write_access: bool | None):
     """Return the count and the row minimums that explain it."""
-    rows = reviewer_minimums(change, policy)
+    rows = reviewer_minimums(change, policy, author_write_access=author_write_access)
     return {"minimums": rows, "reviewer_count": max(rows.values())}
 
 
-def reviewer_count(change, policy):
+def reviewer_count(change, policy, *, author_write_access: bool | None):
     """Return just the count for a policy replay."""
-    return recommendation(change, policy)["reviewer_count"]
+    return recommendation(change, policy, author_write_access=author_write_access)["reviewer_count"]
 
 
 RUBRIC = """Assess the whole supplied change and the engineering work that remains.

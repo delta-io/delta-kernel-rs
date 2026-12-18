@@ -34,6 +34,38 @@ def current_pr(github, revision):
     return pr
 
 
+def author_identity(user):
+    """Return the GitHub account to check, or None when the author cannot be identified."""
+    if not isinstance(user, dict):
+        return None
+    login, user_id = user.get("login"), user.get("id")
+    if not isinstance(login, str) or not login or type(user_id) is not int or user_id <= 0:
+        return None
+    return {"login": login, "id": user_id}
+
+
+def author_write_access(github, repo, author) -> bool | None:
+    """Check the PR author's access to the target repository. None means unverified."""
+    if author is None:
+        return None
+
+    # The command requester can be a maintainer reviewing someone else's fork. Bind the
+    # login lookup to the account on the PR, even if that login has since been reassigned.
+    try:
+        login = quote(author["login"], safe="")
+        permission = github.read(f"repos/{repo}/collaborators/{login}/permission")
+    except PublicationError:
+        return None
+    user = permission.get("user") if isinstance(permission, dict) else None
+    if not isinstance(user, dict) or type(user.get("id")) is not int or user["id"] != author["id"]:
+        return None
+    if permission.get("permission") in ("write", "maintain", "admin"):
+        return True
+    if permission.get("permission") in ("none", "read", "triage"):
+        return False
+    return None
+
+
 def collect(github, revision, pr, coverage=None, *, expected_scope=None):
     """Return the material inputs and their fingerprints. Incomplete evidence cannot be scored."""
     repo, number = revision["repository"], revision["pr_number"]
@@ -52,12 +84,13 @@ def collect(github, revision, pr, coverage=None, *, expected_scope=None):
     files, merge_base, guidance, gaps = _change(github, repo, base, pr, coverage)
     discussion = _discussion(github, repo, number)
     coverage["discussion"] = True
+    author = author_identity(pr.get("user"))
     identity = {
-        "url": f"https://github.com/{repo}/pull/{number}", "author": pr["user"]["login"],
+        "url": f"https://github.com/{repo}/pull/{number}",
+        "author": author["login"] if author else "unknown",
         "title": pr["title"], "body": pr.get("body") or "", "state": pr["state"],
         "draft": pr["draft"], "head": revision["head"], "base": revision["base"],
         "scoped_base": base, "merge_base": merge_base,
-        "association": pr.get("author_association") or "unknown",
         "team_membership": "unknown",
     }
     paths = {file["previous_filename"]: file["previous_url"]
@@ -67,13 +100,16 @@ def collect(github, revision, pr, coverage=None, *, expected_scope=None):
     projects = sorted({name for path in paths if "/" in path
                        and (name := path.split("/")[0]) not in ("", ".", "..")
                        and (ROOT / name / "Cargo.toml").is_file()})
-    sources = {"files": paths, "discussion": urls, "projects": projects,
+    sources = {"author": author, "files": paths, "discussion": urls, "projects": projects,
                "areas": sorted({path.split("/")[0] for path in paths})}
     # Amending a commit message changes file links but leaves the patch intact. Rebasing the
     # same patch onto a different merge base changes the code it applies to.
     diff = [{k: v for k, v in f.items() if k not in ("url", "previous_url")} for f in files]
     digests = {"diff": fingerprint([merge_base, diff]), "guidance": fingerprint([guidance, gaps]),
                "discussion": fingerprint([identity, discussion])}
+    # A role change alone should not cause a model call. Association is supplementary
+    # context and cannot establish the author's current repository permissions.
+    identity["association"] = pr.get("author_association") or "unknown"
     return ({"completeness": coverage, "pr": identity, "discussion": discussion,
              "files": files, "guidance": guidance,
              "areas": sources["areas"], "projects": projects, "gaps": gaps}, sources, digests)

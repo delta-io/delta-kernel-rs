@@ -22,6 +22,7 @@ CRITERIA = {
     "complexity": "Complexity", "risk": "Risk", "uncertainty": "Uncertainty",
     "additive_api": "Additive public API", "breaking_api": "Breaking public API",
     "persisted_data": "Persisted data changes", "security": "Security concerns",
+    "author": "Author write access",
 }
 SCORES = {
     "complexity": ["Mechanical", "Simple", "Within one component", "Interacting", "Architectural"],
@@ -30,7 +31,10 @@ SCORES = {
 }
 
 
-def _assessment(change, key):
+def _assessment(record, key):
+    if key == "author":
+        return {True: "Yes", False: "No", None: "Unverified"}[record["author_write_access"]]
+    change = record["change"]
     if key in SCORES:
         score = change[key]
         return f"{score}/5 · {SCORES[key][score - 1]}"
@@ -45,7 +49,8 @@ def _assessment(change, key):
 def _inputs(record):
     # The discussion digest includes the PR head, target and scoped base. A policy or model
     # change can legitimately produce a new count even when the PR itself did not change.
-    return fingerprint([record["digests"], record["versions"], record["policy"]])
+    return fingerprint([record["digests"], record["versions"], record["policy"],
+                        record["sources"]["author"], record["author_write_access"]])
 
 
 def _already_published(record, previous, labels):
@@ -59,7 +64,29 @@ def _already_published(record, previous, labels):
             and labels == {LABELS.get(previous.get("count"))})
 
 
-def _explanation(record, previous):
+def _author_explanation(record, old, policy_url):
+    """Explain a binding author minimum or its removal without asking the model about access."""
+    count = record["reviewer_count"]
+    access = record["author_write_access"]
+    change_count = max(n for key, n in record["minimums"].items() if key != "author")
+    change = ("The change alone qualifies for zero reviewers" if change_count == 0
+              else "The change alone calls for one reviewer")
+    policy = f"[the classification policy]({policy_url})"
+    if count == 0:
+        reason = ("the author has repository write access" if access
+                  else "the author minimum is zero")
+        text = f"{change} and {policy} allows zero because {reason}"
+    else:
+        reason = ("the author lacks repository write access" if access is False
+                  else "the author's repository write access could not be verified")
+        reviewers = "one human reviewer" if count == 1 else "two human reviewers"
+        text = f"{change}, but {policy} requires {reviewers} because {reason}"
+    if old is not None and old != count:
+        text += f" (changed from {old} to {count})"
+    return text + "."
+
+
+def _explanation(record, previous, policy_url):
     count = record["reviewer_count"]
     old = previous.get("count")
     key = next(key for key in CRITERIA if record["minimums"][key] == count)
@@ -67,6 +94,8 @@ def _explanation(record, previous):
     # explains which restriction disappeared.
     if old and count == 0:
         key = previous["decisive"]
+    if key == "author":
+        return _author_explanation(record, old, policy_url)
     if key == "security":
         citation = record["kaizen"]["security"]["evidence"][0]
     else:
@@ -108,13 +137,13 @@ def render(record, previous):
         rows = []
     else:
         heading += f"{count} human reviewer{'s' if count != 1 else ''} required"
-        explanation = _explanation(record, previous)
+        explanation = _explanation(record, previous, policy)
         rows = ["| Criterion | Assessment | Reviewers |", "| --- | --- | ---: |"]
         state["source"] = run
         state["inputs"] = _inputs(record)
         for key, label in CRITERIA.items():
             minimum = record["minimums"][key]
-            cells = [label, _assessment(record["change"], key), str(minimum)]
+            cells = [label, _assessment(record, key), str(minimum)]
             if minimum == count and count > 0:
                 state.setdefault("decisive", key)
                 cells = [f"**{cell}**" for cell in cells]

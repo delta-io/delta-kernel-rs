@@ -62,20 +62,38 @@ class PolicyTest(unittest.TestCase):
             (dict(security="sensitive"), 1), (dict(security="uncertain"), 1),
         ]:
             with self.subTest(changes=changes):
-                self.assertEqual(reviewer_count(CHANGE | changes, Policy()), expected)
+                count = reviewer_count(CHANGE | changes, Policy(), author_write_access=True)
+                self.assertEqual(count, expected)
+
+    def test_author_floor_cannot_lower_a_change_minimum(self):
+        for access, floor in [(True, 0), (False, 1), (None, 1)]:
+            for change, minimum in [({}, 0), ({"complexity": 2}, 1), ({"complexity": 5}, 2)]:
+                with self.subTest(access=access, change=change):
+                    count = reviewer_count(CHANGE | change, Policy(), author_write_access=access)
+                    self.assertEqual(count, max(minimum, floor))
+
+    def test_tunable_author_floor_requires_verified_access_for_zero(self):
+        for n in (0, 1, 2):
+            policy = Policy(author_without_write_access_minimum=n)
+            self.assertEqual(reviewer_count(CHANGE, policy, author_write_access=True), 0)
+            self.assertEqual(reviewer_count(CHANGE, policy, author_write_access=False), n)
+            self.assertEqual(reviewer_count(CHANGE, policy, author_write_access=None), max(1, n))
 
     def test_inclusive_cutoffs_and_ties(self):
+        def count(change, policy=Policy()):
+            return reviewer_count(change, policy, author_write_access=True)
+
         for key, expected in [("complexity", [0, 1, 1, 2, 2]), ("risk", [0, 0, 1, 2, 2]),
                               ("uncertainty", [0, 0, 1, 1, 2])]:
-            self.assertEqual([reviewer_count(CHANGE | {key: i}, Policy()) for i in range(1, 6)],
-                             expected)
-        self.assertEqual(reviewer_count(CHANGE, Policy(complexity_for_two=1)), 2)
+            self.assertEqual([count(CHANGE | {key: i}) for i in range(1, 6)], expected)
+        self.assertEqual(count(CHANGE, Policy(complexity_for_two=1)), 2)
         policy = Policy(complexity_for_two=5)
-        self.assertEqual(reviewer_count(CHANGE | dict(complexity=4), policy), 1)
-        self.assertEqual(reviewer_count(CHANGE | dict(complexity=4, risk=4), policy), 2)
-        rows = reviewer_minimums(CHANGE | dict(complexity=4, public_api="breaking"), Policy())
+        self.assertEqual(count(CHANGE | dict(complexity=4), policy), 1)
+        self.assertEqual(count(CHANGE | dict(complexity=4, risk=4), policy), 2)
+        rows = reviewer_minimums(CHANGE | dict(complexity=4, public_api="breaking"), Policy(),
+                                 author_write_access=True)
         self.assertEqual(rows, dict(complexity=2, risk=0, uncertainty=0, additive_api=0,
-                                    breaking_api=2, persisted_data=0, security=0))
+                                    breaking_api=2, persisted_data=0, security=0, author=0))
 
     def test_policy_rejects_invalid_settings_even_for_inactive_rules(self):
         for key in asdict(Policy()):
@@ -91,8 +109,10 @@ class GitHubFixture:
 
     def __init__(self):
         self.pr = {"number": 7, "head": {"sha": HEAD}, "base": {"sha": BASE},
-                   "user": {"login": "author"}, "title": "Clarify error text", "body": "",
+                   "user": {"login": "author", "id": 42}, "title": "Clarify error text", "body": "",
                    "state": "open", "draft": False, "changed_files": 1}
+        self.permission = {"permission": "write", "user": self.pr["user"].copy()}
+        self.permission_requests = []
         self.files = [{"filename": PATH, "status": "modified", "additions": 1, "deletions": 1}]
         self.merge_base = BASE
         self.diff = f"diff --git a/{PATH} b/{PATH}\n--- a/{PATH}\n+++ b/{PATH}\n{PATCH}"
@@ -119,6 +139,11 @@ class GitHubFixture:
         raise AssertionError(endpoint)
 
     def read(self, endpoint):
+        if "/collaborators/" in endpoint:
+            self.permission_requests.append(endpoint)
+            if isinstance(self.permission, Exception):
+                raise self.permission
+            return self.permission
         if endpoint.endswith("/pulls/7"):
             return self.pr
         if "/compare/" in endpoint:
@@ -187,6 +212,96 @@ class HandoffTest(unittest.TestCase):
         publisher.main()
         self.assertEqual(len(self.github.reports), 1)
         return self.github.reports[0]["body"]
+
+    def test_maintainer_verdict_on_a_fork_checks_the_author_in_the_target_repo(self):
+        self.github.pr["head"]["repo"] = {"full_name": "author/delta-kernel-rs"}
+        self.github.pr["author_association"] = "MEMBER"
+        self.github.permission["permission"] = "read"
+        os.environ.update(GITHUB_ACTOR="maintainer", AUTH_SUBJECT="maintainer")
+        for allowlist in ('["author"]', "[]"):
+            with self.subTest(allowlist=allowlist):
+                self.github.permission_requests.clear()
+                os.environ["AI_REVIEW_ALLOWLIST"] = allowlist
+                record = self.assess()
+                body = self.publish()
+                self.assertEqual(self.github.permission_requests,
+                                 [f"repos/{REPO}/collaborators/author/permission"])
+                self.assertEqual(record["model_calls"], 1)
+                self.assertNotIn("author_write_access", json.dumps(self.model.call_args.args))
+                self.assertEqual(record["minimums"]["author"], 1)
+                self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 1"})
+                self.assertIn("1 human reviewer required", body)
+                self.assertIn("change alone qualifies for zero reviewers", body)
+                self.assertIn("author lacks repository write access", body)
+                self.assertIn("| **Author write access** | **No** | **1** |", body)
+
+    def test_only_write_maintain_and_admin_qualify_for_zero(self):
+        for role in ("admin", "maintain", "write", "triage", "read", "none"):
+            with self.subTest(role=role):
+                self.github.permission["permission"] = role
+                self.assertEqual(self.assess()["reviewer_count"],
+                                 0 if role in ("admin", "maintain", "write") else 1)
+
+    def test_unverified_permission_keeps_a_count_and_explains_the_uncertainty(self):
+        for response in [PublicationError("permission unavailable"), None, {},
+                         {"permission": "write", "user": {"id": 99}},
+                         {"permission": "unknown", "user": {"id": 42}}]:
+            with self.subTest(response=response):
+                self.github.permission = response
+                record = self.assess()
+                self.assertIsNone(record["author_write_access"])
+                self.assertEqual(record["reviewer_count"], 1)
+                body = self.publish()
+                self.assertIn("could not be verified", body)
+                self.assertIn("| **Author write access** | **Unverified** | **1** |", body)
+        self.github.pr["user"] = None
+        self.github.permission_requests.clear()
+        self.assertEqual(self.assess()["reviewer_count"], 1)
+        self.assertFalse(self.github.permission_requests)
+        self.assertIn("could not be verified", self.publish())
+
+    def test_cached_change_rechecks_access_on_loss_and_restoration_without_model_calls(self):
+        old = self.assess()
+        self.publish()
+        for number, role, count in [(13, "read", 1), (14, "maintain", 0)]:
+            os.environ.update(GITHUB_RUN_NUMBER=str(number), GITHUB_RUN_ID=str(number + 200))
+            self.github.permission["permission"] = role
+            self.github.pr["author_association"] = "CONTRIBUTOR" if count else "COLLABORATOR"
+            with patch("classifier.record._download", return_value=(old, WORKFLOW)):
+                current = self.assess()
+            self.assertEqual((current["reuse"], current["model_calls"]), ("full", 0))
+            self.assertEqual(current["reviewer_count"], count)
+            body = self.publish()
+            self.assertIn(f"changed from {old['reviewer_count']} to {count}", body)
+            old = current
+        self.assertIn("author has repository write access", body)
+        self.assertEqual(len(self.github.permission_requests), 3)
+        self.assertEqual(self.model.call_count, 1)
+
+    def overlapping_assessment(self, permission):
+        """Finish the first publication after the second run has already assessed the PR."""
+        first = self.assess()
+        later = {"GITHUB_RUN_NUMBER": "13", "GITHUB_RUN_ID": "456"}
+        with patch.dict(os.environ, later):
+            self.github.permission = permission
+            second = self.assess()
+        self.path.write_text(json.dumps(first))
+        self.publish()
+        os.environ.update(later)
+        return second
+
+    def test_overlapping_verdicts_with_different_author_access_are_distinct(self):
+        second = self.overlapping_assessment(PublicationError("No response"))
+        self.path.write_text(json.dumps(second))
+        self.assertIn("changed from 0 to 1", self.publish())
+        self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 1"})
+
+    def test_missing_author_in_overlapping_artifact_clears_the_count(self):
+        second = self.overlapping_assessment(self.github.permission)
+        del second["sources"]["author"]
+        self.path.write_text(json.dumps(second))
+        self.assertIn("Reviewer count unavailable", self.publish())
+        self.assertEqual(self.github.labels, {"unrelated"})
 
     def test_only_full_current_change_and_material_discussion_reach_the_model(self):
         # GIVEN: The API omitted the file patch. A human replied to a bot's review.
@@ -350,7 +465,8 @@ class HandoffTest(unittest.TestCase):
         self.assertIn(policy, body)
         self.assertIn(f"/commit/{HEAD}", body)
         rows = [line for line in body.splitlines() if line.startswith("|")]
-        self.assertEqual(len(rows), 10)
+        self.assertEqual(len(rows), 11)
+        self.assertIn("| Author write access | Yes | 0 |", rows)
         self.assertTrue(all(row.count("|") == 4 for row in rows))
         self.assertEqual(sum(row.endswith("**2** |") for row in rows), 4)
         self.assertEqual(record["reviewer_count"], 2)
@@ -477,6 +593,7 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(self.publish(), first)
         self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 1"})
         self.assertEqual(self.model.call_count, 1)
+        self.assertEqual(len(self.github.permission_requests), 1)
 
     def test_changed_pr_evidence_discards_result_before_writing(self):
         self.assess()
@@ -574,6 +691,9 @@ class HandoffTest(unittest.TestCase):
     def test_missing_or_invalid_artifact_clears_only_classifier_labels(self):
         original = self.assess()
         for update in (None, {"schema_version": 2}, {"reviewer_count": False},
+                       {"author_write_access": 1}, {"author_write_access": False},
+                       {"minimums": dict(original["minimums"], author=1)},
+                       {"sources": dict(original["sources"], author={"id": 99, "login": "other"})},
                        {"revision": dict(original["revision"], scoped_base=None)},
                        {"digests": dict(original["digests"], discussion="invalid")},
                        {"minimums": dict(original["minimums"], risk=True)},

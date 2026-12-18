@@ -101,6 +101,7 @@ classifier.assess                         classifier.publish
        |                                         |
        +-- evidence.py   full scoped PR ---------+ recheck live inputs
        +-- golden.py     test summaries          |
+       +-- GitHub        author write access     |
        +-- policy.py     scores and rules -------+ recompute all minimums
        |                                         |
        +-- record.py --> assessment.json --------+ validate attempt and order
@@ -109,13 +110,16 @@ classifier.assess                         classifier.publish
 ```
 
 The classifier always considers the full scoped change, even after an incremental review.
-It can reuse validated scores when only the discussion changes. See the
-[example report](reviewer/README.md#example-report), [policy](reviewer/README.md#classification-policy)
-and [replay instructions](reviewer/README.md#tune-and-replay).
+It can reuse validated scores when only the discussion changes. Each assessment checks the
+PR author's write access to the target repository independently of who requested the verdict.
+See the [example report](reviewer/README.md#example-report),
+[policy](reviewer/README.md#classification-policy) and
+[replay instructions](reviewer/README.md#tune-and-replay).
 
 ### What happens when pushes overlap a verdict?
 
-The count describes the last published assessment. Suppose a PR starts at commit A.
+The count describes the last published assessment. Suppose an author with write access
+starts at commit A and simplifies the change by commit D.
 
 ```text
 Author                                  Published report

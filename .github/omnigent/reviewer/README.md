@@ -208,6 +208,11 @@ in the PR sidebar. This experiment suggests how many people to ask for review. T
 the total for the assessed change. A human approval leaves it alone. Zero grants no approval.
 GitHub's merge requirements and reviewer assignments stay the same.
 
+Under the default policy, only authors with write access to the target repository can receive
+zero. A maintainer can request a verdict on a contributor's PR. The count still depends on
+the contributor's permissions. The AI review allowlist grants access to review commands and
+has no effect on this minimum.
+
 1. Open a ready PR or post `/review`. The review alone produces no count.
 2. Post `/verdict`. Both an App approval (including a repeat) and a **Not Approved** verdict
    refresh the count. An authorized manual verdict works the same way.
@@ -234,6 +239,7 @@ Sharing an executor changes who controls shutdown (complexity 5/5).
 | Breaking public API | No | 0 |
 | Persisted data changes | No | 0 |
 | Security concerns | None identified | 0 |
+| Author write access | Yes | 0 |
 | **Final classification** | **Highest applicable count** | **2** |
 
 [Classification policy](#classification-policy) · Assessed commit `a4608b3` · Workflow run
@@ -267,10 +273,28 @@ zero unless the corresponding condition applies.
 | Break a public API or documented behavior | `breaking_api_minimum = 2` | 0 to 2 |
 | Change persisted data or metadata | `persisted_data_minimum = 2` | 0 to 2 |
 | Change sensitive behavior or leave security impact uncertain | `security_minimum = 1` | 1 to 2 |
+| Author lacks repository write access | `author_without_write_access_minimum = 1` | 0 to 2 |
 
-For example, rewording an error can qualify for zero if the condition, type, code and caller
-contract stay the same. Changing when it fires can merit one. Breaking a documented contract
-requires two even for a one-line edit.
+The classifier looks up the PR author's effective permission in the target repository once
+per assessment, including when it reuses every model judgment. GitHub's `write`, `maintain`
+and `admin` permissions satisfy the write requirement. If the lookup fails or the account
+cannot be verified, the report says **Unverified** and applies the larger of one and the
+configured minimum. Retrying publication uses the saved permission result.
+
+| Example under the defaults | Write access | Allowlist only | Other contributor |
+| --- | ---: | ---: | ---: |
+| Reword an error without changing its condition, type, code or contract | 0 | 1 | 1 |
+| Add a public method following an existing pattern | 1 | 1 | 1 |
+| Redesign transaction handling | 2 | 2 | 2 |
+
+An author without write access who only rewords an error might see this explanation.
+
+> The change alone qualifies for zero reviewers, but the classification policy requires one
+> human reviewer because the author lacks repository write access.
+
+**Enforcement boundary.** This classification records a recommendation at assessment time.
+Any future merge check must independently verify the PR author's current repository permissions
+before allowing zero human approvals. A label, comment or saved assessment cannot authorize a merge.
 
 The separate remaining-work rating ranges from settled (1) through a specific fix or check (2),
 an expert decision (3), cross-area agreement (4) and an open design decision (5). Insufficient
@@ -296,7 +320,8 @@ from classifier.policy import Policy, reviewer_minimums
 record = json.loads(Path("assessment.json").read_text())
 policy = Policy(**record["policy"])
 for candidate in (policy, replace(policy, complexity_for_two=5)):
-    rows = reviewer_minimums(record["change"], candidate)
+    rows = reviewer_minimums(record["change"], candidate,
+                             author_write_access=record["author_write_access"])
     print(max(rows.values()), rows)
 PY
 ```
