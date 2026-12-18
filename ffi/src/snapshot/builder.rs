@@ -8,7 +8,7 @@ use delta_kernel_ffi_macros::handle_descriptor;
 use url::Url;
 
 use super::hint;
-use crate::error::{ExternResult, IntoExternResult};
+use crate::error::{ExternResult, FfiAllocator, IntoExternResult};
 use crate::handle::Handle;
 use crate::panic::catch_panic;
 use crate::{
@@ -277,10 +277,10 @@ pub unsafe extern "C" fn snapshot_builder_build(
 ) -> ExternResult<Handle<SharedSnapshot>> {
     // Clone the engine Arc before consuming the handle so we can still use it for error reporting
     let engine_arc = unsafe { builder.as_mut() }.engine.clone();
-    let engine_ref = engine_arc.as_ref();
+    let allocator = unsafe { FfiAllocator::new(engine_arc) };
     let builder_box = unsafe { builder.into_inner() };
     let result = catch_panic(|| snapshot_builder_build_impl(*builder_box));
-    unsafe { result.into_extern_result(&engine_ref) }
+    unsafe { result.into_extern_result(&allocator) }
 }
 
 /// Free a snapshot builder without building a snapshot (e.g. on an error path).
