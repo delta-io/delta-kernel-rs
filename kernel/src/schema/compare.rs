@@ -575,7 +575,6 @@ mod tests {
     // Widening (superset of can_widen_to)
     #[case::byte_to_long(PrimitiveType::Byte, PrimitiveType::Long, true)]
     #[case::short_to_integer(PrimitiveType::Short, PrimitiveType::Integer, true)]
-    #[case::float_to_double(PrimitiveType::Float, PrimitiveType::Double, true)]
     #[case::timestamp_to_ntz(PrimitiveType::Timestamp, PrimitiveType::TimestampNtz, true)]
     fn stats_type_compatibility(
         #[case] source: PrimitiveType,
@@ -588,6 +587,21 @@ mod tests {
             source.is_stats_type_compatible_with(&target, kind),
             expected,
             "{source:?} -> {target:?} should be {expected}"
+        );
+    }
+
+    /// A parsed float statistic widens to double, but a parsed float partition value can't back a
+    /// double column, which reads its value as the string cast to double.
+    #[rstest]
+    #[case::stats(CheckpointFieldKind::Stats, true)]
+    #[case::partition_values(CheckpointFieldKind::PartitionValues, false)]
+    fn float_to_double_stats_type_compatibility(
+        #[case] kind: CheckpointFieldKind,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            PrimitiveType::Float.is_stats_type_compatible_with(&PrimitiveType::Double, kind),
+            expected
         );
     }
 

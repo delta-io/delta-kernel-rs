@@ -323,8 +323,7 @@ fn data_type_of_s() -> DataType {
 #[case::narrowing(&["i"], DataType::INTEGER, DataType::SHORT, false)]
 #[case::not_a_widening(&["i"], DataType::INTEGER, DataType::STRING, false)]
 #[case::non_primitive(&["s"], data_type_of_s(), DataType::LONG, false)]
-#[case::partition_column(&["p"], DataType::SHORT, DataType::INTEGER, false)]
-#[case::partition_column_any_case(&["P"], DataType::SHORT, DataType::INTEGER, false)]
+#[case::partition_column(&["p"], DataType::SHORT, DataType::INTEGER, true)]
 #[case::caller_old_type_decides(&["i"], DataType::SHORT, DataType::LONG, true)]
 #[case::column_not_looked_up(&["missing"], DataType::INTEGER, DataType::LONG, true)]
 fn type_change_follows_the_protocol_list(
@@ -342,7 +341,7 @@ fn type_change_follows_the_protocol_list(
         old_type,
         new_type,
     };
-    // THEN: it is allowed when the protocol allows `old_type -> new_type` and `column` isn't a
+    // THEN: it is allowed when the protocol allows `old_type -> new_type`, including on the
     // partition column, whatever the table's schema says about `column`.
     assert_eq!(table.is_schema_operation_allowed(&change), allowed);
 }
@@ -466,6 +465,9 @@ fn type_changes(schema: &StructType, field: &[&str]) -> Option<MetadataValue> {
 #[case::map_value(&["m", "value"], DataType::FLOAT, DataType::DOUBLE, &["m"], json!([
     {"fromType": "float", "toType": "double", "fieldPath": "value"},
 ]))]
+#[case::partition_column(&["p"], DataType::SHORT, DataType::INTEGER, &["p"], json!([
+    {"fromType": "short", "toType": "integer"},
+]))]
 #[case::appends_to_history(&["h"], DataType::SHORT, DataType::INTEGER, &["h"], json!([
     {"fromType": "byte", "toType": "short"},
     {"fromType": "short", "toType": "integer"},
@@ -564,7 +566,6 @@ fn type_change_without_older_values_is_not_recorded(
 #[rstest]
 #[case::narrowing(&[TableFeature::TypeWidening], &["i"], DataType::INTEGER, DataType::SHORT)]
 #[case::not_a_widening(&[TableFeature::TypeWidening], &["i"], DataType::INTEGER, DataType::STRING)]
-#[case::partition_column(&[TableFeature::TypeWidening], &["p"], DataType::SHORT, DataType::INTEGER)]
 #[case::struct_column(
     &[TableFeature::TypeWidening],
     &["s"],
@@ -582,7 +583,7 @@ fn disallowed_type_change_fails(
     // GIVEN: a table with stable type widening, preview type widening only, or no type widening
     let table = type_widening_table(features);
 
-    // WHEN: a ChangeType is not a widening, targets a partition or struct column, or the table
+    // WHEN: a ChangeType is not a widening, targets a struct column, or the table
     // doesn't enable stable type widening
     let result = evolve_table_config(&table, vec![change_type(column, old_type, new_type)]);
 

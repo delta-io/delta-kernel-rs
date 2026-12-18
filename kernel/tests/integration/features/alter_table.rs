@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{
-    Array, ArrayRef, Int32Array, Int64Array, StringArray, new_null_array,
+    Array, ArrayRef, Decimal128Array, Int32Array, Int64Array, StringArray, new_null_array,
 };
 use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
 use delta_kernel::arrow::record_batch::RecordBatch;
@@ -2289,5 +2289,73 @@ async fn type_widening_reads_values_written_before_and_after_the_change(
     rows.sort();
     let expected = [(1, "old"), (2, "old"), (i64::MAX, "new")];
     assert_eq!(rows, expected.map(|(id, name)| (id, name.to_owned())));
+    Ok(())
+}
+
+/// Widening a partition column keeps the partition values of older files, which read at the new
+/// type.
+#[tokio::test]
+async fn type_widening_reads_partition_values_written_before_the_change() -> delta_kernel::Result<()>
+{
+    // GIVEN: a type widening table partitioned by the integer column `p`, with a file written
+    // with `p` = 5.
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let schema = schema_ref! { nullable "id": INTEGER, nullable "p": INTEGER };
+    create_table(&table_path, schema, "Test/1.0", true)
+        .with_data_layout(DataLayout::partitioned(["p"]))
+        .with_table_properties([("delta.enableTypeWidening", "true")])
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_committed();
+    let id_batch = |id: i32| {
+        let ids: ArrayRef = Arc::new(Int32Array::from(vec![id]));
+        RecordBatch::try_from_iter_with_nullable([("id", ids, true)]).map_err(KernelError::from)
+    };
+    let before = Arc::new(Snapshot::builder_for(&table_path).build(engine.as_ref())?);
+    let partition = |p: Scalar| HashMap::from([("p".to_string(), p)]);
+    let before = write_batch_to_table(
+        &before,
+        engine.as_ref(),
+        id_batch(1)?,
+        partition(Scalar::Integer(5)),
+    )
+    .await?;
+
+    // WHEN: `with_schema_changes` widens `p` to `decimal(12,2)` and a file is written with
+    // `p` = 1.25.
+    let new_type = DataType::decimal(12, 2)?;
+    let widened = before
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_schema_changes([SchemaOperation::ChangeType {
+            column: column_name!("p"),
+            old_type: DataType::INTEGER,
+            new_type: new_type.clone(),
+        }])?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+    let new_value = Scalar::decimal(125, 12, 2)?;
+    write_batch_to_table(
+        &widened,
+        engine.as_ref(),
+        id_batch(2)?,
+        partition(new_value),
+    )
+    .await?;
+
+    // THEN: `p` has the new type, and a scan reads the older file's `p` as 5.00 and the newer
+    // file's as 1.25.
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(snapshot.schema().field("p").unwrap().data_type(), &new_type);
+    let scan = snapshot.scan_builder().build()?;
+    let mut rows = Vec::new();
+    for batch in test_utils::read_scan(&scan, engine.clone())? {
+        let ids = test_utils::get_column!(batch, "id", Int32Array);
+        let p = test_utils::get_column!(batch, "p", Decimal128Array);
+        assert_eq!(p.data_type(), &ArrowDataType::Decimal128(12, 2));
+        rows.extend((0..batch.num_rows()).map(|row| (ids.value(row), p.value(row))));
+    }
+    rows.sort();
+    assert_eq!(rows, [(1, 500), (2, 125)]);
     Ok(())
 }

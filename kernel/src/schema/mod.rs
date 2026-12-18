@@ -2216,11 +2216,13 @@ impl PrimitiveType {
     /// Returns `true` if this primitive type is compatible with `target` for reading
     /// `stats_parsed` or `partitionValues_parsed` columns from checkpoint parquet files.
     ///
-    /// This is a superset of [`can_widen_to`] plus physical Parquet encoding accommodations for
-    /// checkpoint interop (see [`is_checkpoint_cast_compatible`]). Statistics also accept every
-    /// type change the type widening table feature allows, such as `integer` -> `double`: a
-    /// checkpoint written before a column was widened keeps its statistics at the old type, which
-    /// the engine's Parquet reader casts to the new one.
+    /// It includes [`can_widen_to`] plus physical Parquet encoding accommodations for checkpoint
+    /// interop (see [`is_checkpoint_cast_compatible`]). Statistics also accept every type change
+    /// the type widening table feature allows, such as `integer` -> `double`: a checkpoint written
+    /// before a column was widened keeps its statistics at the old type, which the engine's
+    /// Parquet reader casts to the new one. Partition values don't accept `float` -> `double`: a
+    /// partition value reads as its string cast to the column's type, so the string `0.1` reads
+    /// as the double 0.1, not as the float 0.1 widened to 0.10000000149011612.
     ///
     /// [`can_widen_to`]: PrimitiveType::can_widen_to
     /// [`is_checkpoint_cast_compatible`]: PrimitiveType::is_checkpoint_cast_compatible
@@ -2229,8 +2231,10 @@ impl PrimitiveType {
         target: &Self,
         kind: CheckpointFieldKind,
     ) -> bool {
+        let is_float_partition_value_widening = kind == CheckpointFieldKind::PartitionValues
+            && (self, target) == (&Self::Float, &Self::Double);
         self == target
-            || self.can_widen_to(target)
+            || (self.can_widen_to(target) && !is_float_partition_value_widening)
             || self.is_checkpoint_cast_compatible(target, kind)
             || (kind == CheckpointFieldKind::Stats
                 && is_allowed_type_change(

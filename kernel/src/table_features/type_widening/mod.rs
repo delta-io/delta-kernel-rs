@@ -65,13 +65,11 @@ pub(crate) fn is_allowed_type_change(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-/// Returns whether the table allows changing the type of `column` from `old_type` to `new_type`:
-/// stable type widening is enabled, the protocol doesn't support IcebergCompat, `column` isn't a
-/// partition column, and [`is_allowed_type_change`] allows the change. It trusts the caller's
-/// `old_type` and doesn't look the column up.
+/// Returns whether the table allows changing a column's type from `old_type` to `new_type`: stable
+/// type widening is enabled, the protocol doesn't support IcebergCompat, and
+/// [`is_allowed_type_change`] allows the change. It trusts the caller's `old_type`.
 pub(crate) fn is_column_type_change_allowed(
     table_config: &TableConfiguration,
-    column: &ColumnName,
     old_type: &DataType,
     new_type: &DataType,
 ) -> bool {
@@ -83,15 +81,8 @@ pub(crate) fn is_column_type_change_allowed(
     ]
     .iter()
     .any(|feature| table_config.is_feature_supported(feature));
-    // TODO(#4626): allow partition columns once scans parse partition values written before a
-    // widening at the column's new type.
-    let partition_column = column.path().first().is_some_and(|name| {
-        let name = name.to_lowercase();
-        (table_config.metadata().partition_columns().iter()).any(|p| p.to_lowercase() == name)
-    });
     table_config.is_feature_enabled(&TableFeature::TypeWidening)
         && !iceberg_compat
-        && !partition_column
         && is_allowed_type_change(old_type, new_type)
 }
 
@@ -139,7 +130,7 @@ pub(crate) fn stage_type_changes(
             continue;
         }
         let allowed = matches!(old_type, DataType::Primitive(_))
-            && is_column_type_change_allowed(table_config, column, old_type, new_type);
+            && is_column_type_change_allowed(table_config, old_type, new_type);
         if !allowed {
             let field_path = column.to_string();
             return Err(DeltaError::unsupported_alter_table_change_col_op(

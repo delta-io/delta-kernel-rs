@@ -8,7 +8,7 @@ use rstest::rstest;
 use serde_json::Value;
 
 use super::*;
-use crate::arrow::array::{Array, ArrayRef, BooleanArray, StringArray, StructArray};
+use crate::arrow::array::{Array, ArrayRef, BooleanArray, Float64Array, StringArray, StructArray};
 use crate::arrow::compute::filter_record_batch;
 use crate::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use crate::arrow::json::WriterBuilder;
@@ -1234,6 +1234,95 @@ fn declarative_metadata_partition_is_null_keeps_null_partition() -> Result<()> {
             .is_null(0),
         "{formatted}"
     );
+    Ok(())
+}
+
+/// A checkpoint written before a `float -> double` widening holds parsed partition values as
+/// floats, which a cast to double would change: the float 0.1 becomes 0.10000000149011612.
+#[test]
+fn declarative_metadata_parses_float_partition_values_widened_to_double() -> Result<()> {
+    // GIVEN: a table partitioned by the float column `p`, holding one file with `p` = "0.1", and
+    // a checkpoint that stores that value as a float in `add.partitionValues_parsed`. Then `p`
+    // widens to double.
+    let table = tempfile::tempdir().unwrap();
+    let log = table.path().join("_delta_log");
+    std::fs::create_dir_all(&log).unwrap();
+    let metadata = |p_type: &str, p_metadata: Value| {
+        let schema = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {"name": "v", "type": "long", "nullable": true, "metadata": {}},
+                {"name": "p", "type": p_type, "nullable": true, "metadata": p_metadata},
+            ],
+        });
+        serde_json::json!({"metaData": {
+            "id": "float-partition",
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": schema.to_string(),
+            "partitionColumns": ["p"],
+            "configuration": {
+                "delta.enableTypeWidening": "true",
+                "delta.checkpoint.writeStatsAsStruct": "true",
+            },
+        }})
+    };
+    let commit = |version: u64, actions: &[Value]| {
+        let actions: Vec<String> = actions.iter().map(Value::to_string).collect();
+        std::fs::write(log.join(format!("{version:020}.json")), actions.join("\n")).unwrap();
+    };
+    let protocol = serde_json::json!({"protocol": {
+        "minReaderVersion": 3,
+        "minWriterVersion": 7,
+        "readerFeatures": ["typeWidening"],
+        "writerFeatures": ["typeWidening"],
+    }});
+    let add = serde_json::json!({"add": {
+        "path": "p=0.1/file.parquet",
+        "partitionValues": {"p": "0.1"},
+        "size": 1,
+        "modificationTime": 1,
+        "dataChange": true,
+    }});
+    commit(
+        0,
+        &[protocol, metadata("float", serde_json::json!({})), add],
+    );
+    let url = url::Url::from_directory_path(table.path()).unwrap();
+    let engine = SyncEngine::new();
+    Snapshot::builder_for(url.clone())
+        .build(&engine)?
+        .checkpoint(&engine, None)?;
+    let type_changes = serde_json::json!({
+        "delta.typeChanges": [{"fromType": "float", "toType": "double"}],
+    });
+    commit(1, &[metadata("double", type_changes)]);
+
+    // WHEN: a declarative metadata scan filters on `p = 0.1` and emits parsed partition values.
+    let scan = Snapshot::builder_for(url)
+        .build(&engine)?
+        .scan_builder()
+        .with_predicate(Arc::new(Pred::from_expr(expr!(col("p") == 0.1f64))))
+        .with_stats(StatsOptions::none())
+        .with_partition_values(PartitionValuesOptions::with_struct())
+        .build()?;
+    let actual = declarative_metadata(&scan, &engine)?;
+
+    // THEN: the plan parses the partition string, so it keeps the file and reads `p` as the
+    // double 0.1.
+    assert_eq!(metadata_row_count(&actual), 1);
+    let partitions = actual[0]
+        .column_by_name(PARTITION_VALUES_PARSED)
+        .expect("add.partitionValues_parsed")
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("add.partitionValues_parsed struct");
+    let p = partitions
+        .column_by_name("p")
+        .expect("add.partitionValues_parsed.p")
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("double partition value");
+    assert_eq!(p.value(0), 0.1);
     Ok(())
 }
 
