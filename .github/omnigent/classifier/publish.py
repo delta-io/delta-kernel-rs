@@ -1,8 +1,11 @@
 """Publish one current recommendation, serialized per PR by the verdict workflow.
 
-    stale revision, scope or discussion -> leave the previous report and labels alone
-    missing or invalid assessment      -> explain why and clear the count
-    valid assessment                   -> update the report and reconcile the label
+    stale revision, scope or discussion  -> leave the report and labels alone
+    missing or invalid assessment        -> explain why and clear the count
+    missing or mismatched live evidence  -> explain why and clear the count
+    retry of the visible assessment      -> keep the explanation and reconcile the label
+    overlapping runs on identical inputs -> keep the first complete result and advance its marker
+    other verified assessment            -> update the report and reconcile the label
 """
 
 import re
@@ -170,22 +173,22 @@ def publish(github, current):
     item, previous = report(github, revision)
     record = read_assessment(current)
     retained = retained_report(item, previous, record)
-    retry = retained is not None and previous["source"] == revision["run"]
-    if retained and not retry and _count_labels(github, issue) != {LABELS[previous["count"]]}:
+    if (retained and not retained.is_source_retry
+            and _count_labels(github, issue) != {LABELS[retained.count]}):
         retained = None
     record = _recheck(github, current, record)
     if item is None:
         github.write("POST", f"{issue}/comments", {"body": render(record, previous)})
-    elif retry and record["status"] == "ok":
+    elif retained and retained.is_source_retry and record["status"] == "ok":
         # Rendering against our own comment would lose the original change in reviewer count.
         _reconcile_labels(github, issue, record["reviewer_count"])
         return record
     else:
         endpoint = f"repos/{repo}/issues/comments/{item['id']}"
         if retained and record["status"] == "ok":
-            if retained != item["body"]:
-                github.write("PATCH", endpoint, {"body": retained})
-            if _count_labels(github, issue) == {LABELS[previous["count"]]}:
+            if retained.body != item["body"]:
+                github.write("PATCH", endpoint, {"body": retained.body})
+            if _count_labels(github, issue) == {LABELS[retained.count]}:
                 return None
             # A manual edit interrupted publication. Only our validated artifact can repair it.
         github.write("PATCH", endpoint, {"body": render(record, previous)})

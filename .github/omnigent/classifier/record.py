@@ -6,7 +6,7 @@
 Only history can be absent without invalidating the current assessment.
 """
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from io import BytesIO
 import json
 import os
@@ -105,7 +105,16 @@ def mark_report(visible, record, previous, decisive):
     return visible + _marker(dict(state, report_digest=fingerprint(visible)))
 
 
-def retained_report(item, previous, record):
+@dataclass(frozen=True)
+class RetainedReport:
+    """An intact comment and the count its visible assessment supports."""
+
+    body: str
+    count: int
+    is_source_retry: bool
+
+
+def retained_report(item, previous, record) -> RetainedReport | None:
     """Keep an intact report for a retry or overlapping assessment of the same inputs."""
     if (not item or record["status"] != "ok" or not previous.get("source")
             or previous.get("inputs") != _inputs(record)):
@@ -115,15 +124,20 @@ def retained_report(item, previous, record):
             or type(previous.get("count")) is not int or previous["count"] not in (0, 1, 2)):
         return None
     run = record["revision"]["run"]
+    # A retry of an overlap can match the ordering marker while the visible count still
+    # belongs to another attempt. Only the source can repair its label from this record.
+    is_source_retry = previous["source"] == run
     if previous["run"] == run:
-        if previous["source"] == run and previous["count"] != record["reviewer_count"]:
+        if is_source_retry and previous["count"] != record["reviewer_count"]:
             return None
-        return item["body"]
-    if previous["run"] == record["prior_run"]:
+        body = item["body"]
+    elif previous["run"] == record["prior_run"]:
         # An ordinary repeat already saw this report at assessment time.
         return None
-    # Keep the first complete answer but stop any intervening run from replacing it.
-    return visible + _marker(dict(previous, run=run))
+    else:
+        # Keep the first complete answer but stop any intervening run from replacing it.
+        body = visible + _marker(dict(previous, run=run))
+    return RetainedReport(body, previous["count"], is_source_retry)
 
 
 def _inputs(record):

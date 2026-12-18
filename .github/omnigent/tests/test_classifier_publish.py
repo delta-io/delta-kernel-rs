@@ -210,6 +210,16 @@ class PublicationTest(AssessmentTestCase):
         self.assertEqual(sum(row.endswith("**2** |") for row in rows), 4)
         self.assertEqual(record["reviewer_count"], 2)
 
+    def test_punctuation_only_first_sentence_uses_the_criterion_as_link_text(self):
+        # The complete reason passes validation, but the first sentence has no letters or digits.
+        value = answer(complexity=5)
+        value["evidence"]["complexity"]["reason"] = "... This spans components."
+        record = self.assess(value)
+        body = self.publish()
+        url = record["sources"]["files"][PATH]
+        self.assertIn(f"[Complexity](<{url}>) (complexity 5/5).", body)
+        self.assertNotIn("[](<", body)
+
     def test_unchanged_verdict_reapplies_current_policy_without_a_model_call(self):
         # GIVEN: The first run assessed the change under a different complexity cutoff.
         old = self.assess(answer(complexity=4))
