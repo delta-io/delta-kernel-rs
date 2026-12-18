@@ -99,7 +99,8 @@ def _fragments(file):
     patch = file.get("patch")
     rename = (file.get("status") == "renamed" and file.get("previous_filename")
               and file.get("additions") == file.get("deletions") == 0)
-    if not isinstance(patch, str) or (not patch.strip() and not rename):
+    mode_change = file.get("mode_only") and file.get("additions") == file.get("deletions") == 0
+    if not isinstance(patch, str) or (not patch.strip() and not rename and not mode_change):
         raise ValueError("Missing test patch")
     metadata = {key: value for key, value in file.items() if key != "patch"}
     metadata["patch_sha256"] = hashlib.sha256(patch.encode()).hexdigest()

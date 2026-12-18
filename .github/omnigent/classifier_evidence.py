@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 THREADS = """query($owner:String!, $name:String!, $number:Int!, $endCursor:String) {
   repository(owner:$owner, name:$name) { pullRequest(number:$number) {
     reviewThreads(first:100, after:$endCursor) {
-      nodes { isResolved isOutdated comments(first:1) { nodes { databaseId } } }
+      nodes { isResolved isOutdated comments(first:1) { nodes { fullDatabaseId } } }
       pageInfo { hasNextPage endCursor }
     }
   } }
@@ -34,12 +34,15 @@ def current_pr(github, revision):
     return pr
 
 
-def collect(github, revision, pr):
+def collect(github, revision, pr, coverage=None):
     """Return the material inputs and their fingerprints. Incomplete evidence cannot be scored."""
     repo, number = revision["repository"], revision["pr_number"]
     base = resolve_review_base(pr, repo, github.read)
-    files, guidance, gaps = _change(github, repo, base, pr)
+    if coverage is None:
+        coverage = {}
+    files, guidance, gaps = _change(github, repo, base, pr, coverage)
     discussion = _discussion(github, repo, number)
+    coverage["discussion"] = True
     identity = {
         "url": f"https://github.com/{repo}/pull/{number}", "author": pr["user"]["login"],
         "title": pr["title"], "body": pr.get("body") or "", "state": pr["state"],
@@ -47,9 +50,9 @@ def collect(github, revision, pr):
         "scoped_base": base, "association": pr.get("author_association") or "unknown",
         "team_membership": "unknown",
     }
-    paths = {file["path"]: file["url"] for file in files}
-    paths.update({file["previous_filename"]: file["previous_url"]
-                  for file in files if file.get("previous_filename")})
+    paths = {file["previous_filename"]: file["previous_url"]
+             for file in files if file.get("previous_filename")}
+    paths.update({file["path"]: file["url"] for file in files})
     urls = [identity["url"], *(c["url"] for c in discussion if c.get("url"))]
     projects = sorted({name for path in paths if "/" in path
                        and (name := path.split("/")[0]) not in ("", ".", "..")
@@ -60,7 +63,8 @@ def collect(github, revision, pr):
     diff = [{k: v for k, v in f.items() if k not in ("url", "previous_url")} for f in files]
     digests = {"diff": fingerprint(diff), "guidance": fingerprint([guidance, gaps]),
                "discussion": fingerprint([identity, discussion])}
-    return ({"pr": identity, "discussion": discussion, "files": files, "guidance": guidance,
+    return ({"completeness": coverage, "pr": identity, "discussion": discussion,
+             "files": files, "guidance": guidance,
              "areas": sources["areas"], "projects": projects, "gaps": gaps}, sources, digests)
 
 
@@ -84,7 +88,8 @@ def _discussion(github, repo, number):
         for page in github.pages("graphql", "-f", f"query={THREADS}", "-f", f"owner={owner}",
                                  "-f", f"name={name}", "-F", f"number={number}"):
             for thread in page["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]:
-                root = thread["comments"]["nodes"][0]["databaseId"]
+                # REST reply IDs can exceed GraphQL's signed 32-bit databaseId.
+                root = int(thread["comments"]["nodes"][0]["fullDatabaseId"])
                 for item in threads.pop(root, []):
                     item.update(resolved=thread["isResolved"], outdated=thread["isOutdated"])
         if threads:
@@ -98,7 +103,7 @@ def _raw_diff(endpoint):
     return result.stdout.decode("utf-8")
 
 
-def _change(github, repo, base, pr):
+def _change(github, repo, base, pr, coverage):
     head = pr["head"]["sha"]
     endpoint = f"repos/{repo}/compare/{base}...{head}"
     comparison = github.read(endpoint)
@@ -108,6 +113,7 @@ def _change(github, repo, base, pr):
     if (not metadata or len(metadata) >= 300
             or (base == pr["base"]["sha"] and len(metadata) != pr["changed_files"])):
         raise ValueError("Incomplete file inventory")
+    coverage["files"] = True
     merge_base = comparison["merge_base_commit"]["sha"]
     if not re.fullmatch("[0-9a-f]{40}", merge_base):
         raise ValueError("Invalid comparison base")
@@ -134,8 +140,9 @@ def _change(github, repo, base, pr):
         headers, separator, hunks = section.partition("\n@@")
         patch = (separator + hunks).removeprefix("\n")
         previous = entry.get("previous_filename")
-        rename = status == "renamed" and previous
-        if ((not patch and not rename) or (status == "renamed" and not previous)
+        mode_change = re.search(r"^old mode [0-7]+\nnew mode [0-7]+$", headers, re.M)
+        if ((not patch and status != "renamed" and not mode_change)
+                or (status == "renamed" and not previous)
                 or patch.count("\n+") != entry["additions"]
                 or patch.count("\n-") != entry["deletions"]
                 or "Binary files " in headers or "GIT binary patch" in headers):
@@ -143,12 +150,15 @@ def _change(github, repo, base, pr):
         file = {"path": path, "status": status, "patch": patch, "headers": headers,
                 "additions": entry["additions"], "deletions": entry["deletions"],
                 "url": link(merge_base if status == "removed" else head, path)}
+        if mode_change and not patch:
+            file["mode_only"] = True
         if previous:
             file.update(previous_filename=previous, previous_url=link(merge_base, previous))
         files.append(file)
     if sections:
         raise ValueError("Incomplete comparison metadata")
 
+    coverage["patches"] = True
     selection = discover_guidance(ROOT, "", metadata)
     guidance = [{"path": path, "directories": scopes, "text": (ROOT / path).read_text()}
                 for path, scopes in {"AGENTS.md": ["."], **selection.guides}.items()]
@@ -176,8 +186,18 @@ def add_context(github, packet, repo):
             gaps.append("additional workflow runs omitted")
     except PublicationError:
         gaps.append("repository checks unavailable")
-    for name, limit in (("guidance", 32_000), ("recent_merges", 22_000),
-                        ("repository_checks", 10_000)):
+    # Share the budget across selected guides so the root guide cannot crowd out local rules.
+    guides = packet["guidance"]
+    allowance = (32_000 - len(json.dumps([dict(g, text="") for g in guides]))) // len(guides)
+    for guide in guides:
+        text = guide["text"]
+        if len(json.dumps(text)) > allowance:
+            gaps.append(f"Shortened guidance: {guide['path']}")
+            end = max(0, allowance)
+            while end and len(json.dumps(text[:end])) > allowance:
+                end = end * 9 // 10
+            guide["text"] = text[:end]
+    for name, limit in (("recent_merges", 22_000), ("repository_checks", 10_000)):
         items = packet.get(name, [])
         while len(json.dumps(items).encode()) > limit:
             items.pop()

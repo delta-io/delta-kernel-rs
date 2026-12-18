@@ -19,6 +19,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from zipfile import BadZipFile, ZipFile
 
@@ -54,6 +55,7 @@ def new_record():
     versions = {"model": os.environ["MODEL"], "rubric": RUBRIC_VERSION, "policy": POLICY_VERSION}
     return {"schema_version": 1, "status": "unavailable", "revision": revision,
             "versions": versions, "reviewer_count": None, "model_calls": 0,
+            "completeness": {"files": False, "patches": False, "discussion": False},
             "reuse": "none", "reason": "artifact"}
 
 
@@ -74,19 +76,23 @@ def report(github, revision):
     return item["id"], previous
 
 
-def validate_record(record, revision, versions, sources, digests, policy):
+def validate_record(record, revision, versions, policy):
     """Verify the artifact independently of its filename, including every displayed minimum."""
+    expected = dict(revision, scoped_base=record["revision"]["scoped_base"])
     if (type(record["schema_version"]) is not int or record["schema_version"] != 1
-            or record["status"] != "ok" or fingerprint(record["revision"]) != fingerprint(revision)
+            or record["status"] != "ok" or fingerprint(record["revision"]) != fingerprint(expected)
+            or not re.fullmatch("[0-9a-f]{40}", expected["scoped_base"])
             or fingerprint(record["versions"]) != fingerprint(versions)
-            or record["digests"] != digests or record["sources"] != sources
+            or any(record["completeness"][k] is not True for k in ("files", "patches", "discussion"))
+            or record["digests"].keys() != {"diff", "discussion", "guidance"}
+            or not all(re.fullmatch("[0-9a-f]{64}", d) for d in record["digests"].values())
             or record["policy"] != asdict(policy) or Policy(**record["policy"]) != policy):
         raise ValueError("Mismatched assessment")
     change = record["change"].copy()
     if change.pop("security") != record["kaizen"]["security"]["status"]:
         raise ValueError("Inconsistent security assessment")
     checked = validate({"change": change, "evidence": record["evidence"],
-                        "kaizen": deepcopy(record["kaizen"])}, sources)
+                        "kaizen": deepcopy(record["kaizen"])}, record["sources"])
     if (checked["kaizen"] != record["kaizen"]
             or fingerprint(record["minimums"]) != fingerprint(
                 reviewer_minimums(record["change"], policy))
@@ -133,8 +139,10 @@ def cached_assessment(github, current, previous):
         expected = dict(revision, run=run, workflow_sha=sha, head=old["revision"]["head"])
         versions = dict(current["versions"], policy=old["versions"]["policy"])
         digests = dict(current["digests"], discussion=old["digests"]["discussion"])
-        validate_record(old, expected, versions, old["sources"], digests, Policy(**old["policy"]))
-        if old["sources"]["files"].keys() != current["sources"]["files"].keys():
+        validate_record(old, expected, versions, Policy(**old["policy"]))
+        if (old["revision"]["scoped_base"] != revision["scoped_base"]
+                or old["digests"] != digests
+                or old["sources"]["files"].keys() != current["sources"]["files"].keys()):
             return None
         return old
     except (PublicationError, subprocess.SubprocessError, BadZipFile, OSError, ValueError,
@@ -191,7 +199,7 @@ def classify(github, record, policy):
     record["reason"] = "evidence"
     pr = current_pr(github, revision)
     _, previous = report(github, revision)
-    packet, sources, digests = collect(github, revision, pr)
+    packet, sources, digests = collect(github, revision, pr, record["completeness"])
     revision["scoped_base"] = packet["pr"]["scoped_base"]
     record.update(sources=sources, digests=digests)
     old = cached_assessment(github, record, previous)
@@ -230,8 +238,12 @@ def main():
         return
     except Exception:
         # Model responses, patches and API errors can include arbitrary PR text.
-        record = dict(new_record(), reason=record.get("reason", "invalid"),
-                      model_calls=record["model_calls"], reuse=record["reuse"])
+        failure = dict(new_record(), reason=record.get("reason", "invalid"),
+                       model_calls=record["model_calls"], reuse=record["reuse"])
+        failure["completeness"] = record["completeness"]
+        if "digests" in record:
+            failure.update(revision=record["revision"], digests=record["digests"])
+        record = failure
     Path(os.environ["ASSESSMENT_PATH"]).write_text(json.dumps(record))
     summary(record, "Assessment saved." if record["status"] == "ok" else FAILURES[record["reason"]])
 

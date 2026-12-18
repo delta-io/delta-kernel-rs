@@ -193,7 +193,7 @@ def validate(answer, sources):
             raise ValueError("Change scores need code evidence")
     for item in [*answer["evidence"].values(), *security["evidence"], *work["evidence"]]:
         path, url = item["path"], item["url"]
-        if (not item["reason"].strip() or not (path or url)
+        if (not any(c.isalnum() for c in item["reason"][:220]) or not (path or url)
                 or (path and (path not in files or (url and url != files[path])))
                 or (url and url not in code_urls and url not in sources["discussion"])):
             raise ValueError("Unsupported citation")

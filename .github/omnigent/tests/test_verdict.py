@@ -213,7 +213,8 @@ class FinalReviewTest(unittest.TestCase):
         other_kinds = [page[0].copy()]
 
         def snapshot():
-            with patch.object(gate.GitHub, "pages", side_effect=[[page], [other_kinds], [other_kinds]]):
+            pages = [[page], [other_kinds], [other_kinds]]
+            with patch.object(gate.GitHub, "pages", side_effect=pages):
                 return {"comments": gate.read_comments(gate.GitHub(), "o/r", "7", set())}
 
         # WHEN: Only the conversation report is refreshed.

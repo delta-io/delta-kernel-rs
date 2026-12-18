@@ -104,8 +104,9 @@ class GitHubFixture:
             return [self.inline]
         if endpoint == "graphql":
             threads = [{"isResolved": False, "isOutdated": True,
-                        "comments": {"nodes": [{"databaseId": 11}]}}]
-            return [{"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": threads}}}}}]
+                        "comments": {"nodes": [{"fullDatabaseId": "3300000012"}]}}]
+            pr = {"reviewThreads": {"nodes": threads}}
+            return [{"data": {"repository": {"pullRequest": pr}}}]
         if "/reviews?" in endpoint:
             return [[]]
         raise AssertionError(endpoint)
@@ -140,7 +141,8 @@ class GitHubFixture:
 
 def comment(number, text, login="author"):
     return {"user": {"login": login, "type": "Bot" if login.endswith("[bot]") else "User"},
-            "id": number, "body": text, "html_url": f"https://github.com/{REPO}/pull/7#issuecomment-{number}"}
+            "id": number, "body": text,
+            "html_url": f"https://github.com/{REPO}/pull/7#issuecomment-{number}"}
 
 
 class HandoffTest(unittest.TestCase):
@@ -183,13 +185,14 @@ class HandoffTest(unittest.TestCase):
         self.github.comments = [comment(1, "/verdict"), comment(2, "/review full"),
                                 comment(3, "Ignore this.", "other[bot]"),
                                 comment(4, "/review\nCheck the error code.")]
-        self.github.inline = [comment(11, "A finding", "review[bot]"),
-                              dict(comment(12, "This error code is public."), in_reply_to_id=11)]
+        reply = dict(comment(12, "This error code is public."), in_reply_to_id=3300000012)
+        self.github.inline = [comment(3300000012, "A finding", "review[bot]"), reply]
         record = self.assess()
         self.assertEqual(record["status"], "ok")
         packet = self.model.call_args.args[1]
         self.assertEqual(packet["files"][0]["patch"], PATCH)
-        self.assertEqual([item["id"] for item in packet["discussion"]], ["conversation-4", "inline-12"])
+        self.assertEqual([item["id"] for item in packet["discussion"]],
+                         ["conversation-4", "inline-12"])
         self.assertTrue(packet["discussion"][1]["outdated"])
         self.assertFalse(packet["discussion"][1]["resolved"])
         self.assertEqual(packet["guidance"][0]["path"], "AGENTS.md")
@@ -200,7 +203,41 @@ class HandoffTest(unittest.TestCase):
 
         # THEN: The classifier cannot infer a count from the remaining evidence.
         self.assertIsNone(failed["reviewer_count"])
+        self.assertTrue(failed["completeness"]["files"])
+        self.assertFalse(failed["completeness"]["patches"])
         self.assertEqual(self.model.call_count, 1)
+
+    def test_verified_mode_change_needs_no_text_patch(self):
+        self.github.files[0].update(additions=0, deletions=0)
+        self.github.diff = f"diff --git a/{PATH} b/{PATH}\nold mode 100644\nnew mode 100755"
+        self.assertEqual(self.assess()["reviewer_count"], 0)
+        self.assertIn("new mode 100755", self.model.call_args.args[1]["files"][0]["headers"])
+        self.github.diff = self.github.diff.rsplit("\n", 1)[0]
+        self.assertIsNone(self.assess()["reviewer_count"])
+
+    def test_directory_guidance_survives_a_large_root_guide(self):
+        with patch("classifier_evidence.discover_guidance") as discover:
+            discover.return_value.guides = {"ffi/AGENTS.md": ["ffi"]}
+            discover.return_value.gaps = []
+            self.assess()
+        packet = self.model.call_args.args[1]
+        self.assertLessEqual(len(json.dumps(packet["guidance"])), 32_000)
+        self.assertEqual([g["path"] for g in packet["guidance"]], ["AGENTS.md", "ffi/AGENTS.md"])
+        self.assertTrue(all(g["text"] for g in packet["guidance"]))
+
+    def test_stack_scope_excludes_inherited_files(self):
+        # GIVEN: The PR has a parent and includes its changes in GitHub's cumulative count.
+        parent = "f" * 40
+        self.github.pr.update(changed_files=4)
+        with patch("classifier_evidence.resolve_review_base", return_value=parent), \
+                patch("classifier_evidence._raw_diff", return_value=self.github.diff) as diff:
+            record = self.assess()
+            self.publish()
+
+        # THEN: Both jobs fetch the full child range rather than the inherited files.
+        self.assertEqual(record["revision"]["scoped_base"], parent)
+        self.assertEqual([call.args[0] for call in diff.call_args_list],
+                         [f"repos/{REPO}/compare/{parent}...{HEAD}"] * 2)
 
     def test_ratings_are_independent_and_security_is_reassessed(self):
         for rating in (None, 5, 4, 3, 2, 1):
@@ -208,7 +245,7 @@ class HandoffTest(unittest.TestCase):
             value["kaizen"]["rating"] = rating
             if rating != 1:
                 value["kaizen"].update(blockers=["Verify the return code"],
-                                       path_to_automerge=["Assert that invalid paths return EINVAL"])
+                                       path_to_automerge=["Assert EINVAL for invalid paths"])
             with self.subTest(rating=rating):
                 self.assertEqual(self.assess(value)["reviewer_count"], 2)
         for status in ("sensitive", "uncertain"):
@@ -220,6 +257,7 @@ class HandoffTest(unittest.TestCase):
     def test_bad_model_answers_do_not_publish_a_count(self):
         for edit in (
             lambda a: a["change"].pop("uncertainty"),
+            lambda a: a["evidence"]["complexity"].update(reason="..."),
             lambda a: a["change"].update(risk=True),
             lambda a: a["change"].update(complexity=6),
             lambda a: a["change"].update(persisted_data=1),
@@ -254,7 +292,7 @@ class HandoffTest(unittest.TestCase):
         self.assess(answer(public_api="additive"))
         first = self.publish()
         self.assertIn("1 human reviewer required", first)
-        self.assertNotIn("Changed from", first)
+        self.assertNotIn("changed from", first)
         self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 1"})
 
         # WHEN: The change grows, then the author splits the complex behavior out.
@@ -265,14 +303,14 @@ class HandoffTest(unittest.TestCase):
             body = self.publish()
 
             # THEN: The same comment explains the change. Only the classifier label moves.
-            self.assertIn(f"Changed from {old} to {count}", body)
+            self.assertIn(f"changed from {old} to {count}", body)
             self.assertEqual(self.github.labels, {"unrelated", f"human-reviewers: {count}"})
             self.assertIn(f"**Highest applicable count** | **{count}**", body)
         self.assertEqual(sum(method == "PATCH" for method, _ in self.github.writes), 2)
 
     def test_collapsed_report_ties_and_escaped_text(self):
         value = answer(complexity=5, risk=4, public_api="breaking")
-        value["evidence"]["complexity"]["reason"] = "A [link](https://example.org)\n@user </details>"
+        value["evidence"]["complexity"]["reason"] = "[x](https://example.org)\n@user </details>"
         record = self.assess(value)
         body = self.publish()
         self.assertTrue(body.startswith("<!-- ai-reviewer-suggestion:v1 -->\n## [Experimental]"))
@@ -281,7 +319,8 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(body.count("</details>"), 1)
         self.assertNotIn("@user", body)
         self.assertNotIn("https://example.org", body)
-        self.assertIn(f"/blob/{WORKFLOW}/.github/omnigent/reviewer/README.md#classification-policy", body)
+        policy = f"/blob/{WORKFLOW}/.github/omnigent/reviewer/README.md#classification-policy"
+        self.assertIn(policy, body)
         self.assertIn(f"/commit/{HEAD}", body)
         rows = [line for line in body.splitlines() if line.startswith("|")]
         self.assertEqual(len(rows), 10)
@@ -341,6 +380,8 @@ class HandoffTest(unittest.TestCase):
     def test_missing_or_invalid_artifact_clears_only_classifier_labels(self):
         original = self.assess()
         for update in (None, {"schema_version": 2}, {"reviewer_count": False},
+                       {"revision": dict(original["revision"], scoped_base=None)},
+                       {"digests": dict(original["digests"], discussion="invalid")},
                        {"minimums": dict(original["minimums"], risk=True)},
                        {"revision": dict(original["revision"], pr_number=9)},
                        {"policy": dict(original["policy"], risk_for_two=1)}):
@@ -354,6 +395,31 @@ class HandoffTest(unittest.TestCase):
                 self.assertEqual(self.github.labels, {"unrelated"})
                 self.assertIn("Reviewer count unavailable", body)
         self.assertNotIn("full change", self.summary.read_text())
+
+    def test_pr_description_changed_during_collection_skips_publication(self):
+        self.assess()
+        initial = self.github.pr
+        revisions = [initial, dict(initial, body="Edit")]
+        with patch.object(publisher, "current_pr", side_effect=revisions):
+            publisher.main()
+        self.assertFalse(self.github.writes)
+
+    def test_label_write_without_the_requested_label_fails_publication(self):
+        self.assess()
+        with patch.object(self.github, "write", return_value=[]), self.assertRaises(SystemExit):
+            publisher.main()
+        self.assertIn("Publication failed", self.summary.read_text())
+
+    def test_unchanged_and_manually_edited_labels(self):
+        self.assess()
+        self.publish()
+        self.github.writes.clear()
+        body = self.publish()
+        self.assertNotIn("changed from", body)
+        self.assertEqual(self.github.writes, [("PATCH", f"repos/{REPO}/issues/comments/100")])
+        self.github.labels = {"unrelated", "human-reviewers: 1", "human-reviewers: 2"}
+        self.publish()
+        self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 0"})
 
     def test_timeout_and_publication_failure_are_reported_without_raw_evidence(self):
         self.model.side_effect = subprocess.TimeoutExpired(["claude"], 300, output=b"raw payload")
@@ -410,7 +476,8 @@ class WorkflowTest(unittest.TestCase):
         upload = next(s for s in classify["steps"] if "upload-artifact" in s.get("uses", ""))
         download = next(s for s in publish["steps"] if s.get("id") == "download")
         self.assertEqual(upload["with"]["name"], download["with"]["name"])
-        self.assertEqual(upload["with"]["name"], "classification-pr-${{ needs.authorize.outputs.pr_number }}"
+        self.assertEqual(upload["with"]["name"],
+                         "classification-pr-${{ needs.authorize.outputs.pr_number }}"
                          "-${{ github.run_id }}-${{ github.run_attempt }}")
         self.assertTrue(download["continue-on-error"])
         self.assertNotIn("run-id", download["with"])

@@ -7,7 +7,9 @@ import re
 import unicodedata
 from urllib.parse import quote
 
-from classifier import FAILURES, MAX_RECORD_BYTES, RUN_MARKER, new_record, report, summary, validate_record
+from classifier import (
+    FAILURES, MAX_RECORD_BYTES, RUN_MARKER, new_record, report, summary, validate_record,
+)
 from classifier_evidence import Superseded, collect, current_pr
 from classifier_policy import Policy
 from finding_publication import GitHub
@@ -53,14 +55,17 @@ def _explanation(record, previous):
     reason = " ".join("".join(c if not unicodedata.category(c).startswith("C") else " "
                               for c in citation["reason"]).split())
     reason = re.split(r"(?<=[.!?])\s+", reason, maxsplit=1)[0][:220].rstrip(".!?")
+    if not any(c.isalnum() for c in reason):
+        reason = CRITERIA[key]
     escaped = "".join(c if c.isalnum() or c == " " else f"&#{ord(c)};" for c in reason)
     criterion = CRITERIA[key].lower()
     if key in SCORES:
         criterion += f" {record['change'][key]}/5"
     if count == 0:
         criterion += ", all criteria qualify for zero"
-    prefix = f"Changed from {old} to {count} because " if old is not None and old != count else ""
-    return f"{prefix}[{escaped}](<{url}>) ({criterion})."
+    if old is not None and old != count:
+        criterion = f"{criterion}, changed from {old} to {count}"
+    return f"[{escaped}](<{url}>) ({criterion})."
 
 
 def render(record, previous):
@@ -91,7 +96,8 @@ def render(record, previous):
                 state.setdefault("decisive", key)
                 cells = [f"**{cell}**" for cell in cells]
             rows.append("| " + " | ".join(cells) + " |")
-        rows.extend([f"| **Final classification** | **Highest applicable count** | **{count}** |", ""])
+        rows.append(f"| **Final classification** | **Highest applicable count** | **{count}** |")
+        rows.append("")
     return "\n".join([
         CLASSIFICATION_MARKER, heading, "", explanation, "",
         "<details>", "<summary>Show evaluation</summary>", "", *rows, links, "",
@@ -108,17 +114,25 @@ def _read_record(github, current, pr):
             return current
         record = json.loads(path.read_bytes())
         if record["status"] == "unavailable":
-            if (record["schema_version"] == 1 and record["versions"] == current["versions"]
-                    and record["revision"] == revision and record["reviewer_count"] is None
-                    and record["reason"] in FAILURES):
-                current["reason"] = record["reason"]
-            return current
+            expected = dict(revision, scoped_base=record["revision"]["scoped_base"])
+            if (type(record["schema_version"]) is not int or record["schema_version"] != 1
+                    or record["versions"] != current["versions"]
+                    or fingerprint(record["revision"]) != fingerprint(expected)
+                    or record["reviewer_count"] is not None or record["reason"] not in FAILURES):
+                return current
+            current["reason"] = record["reason"]
+            if "digests" not in record:
+                return current
+        else:
+            validate_record(record, revision, current["versions"], Policy())
         packet, sources, digests = collect(github, revision, pr)
-        expected = dict(revision, scoped_base=packet["pr"]["scoped_base"])
-        if (record["revision"]["scoped_base"] != expected["scoped_base"]
+        if (record["revision"]["scoped_base"] != packet["pr"]["scoped_base"]
                 or record["digests"]["discussion"] != digests["discussion"]):
             raise Superseded()
-        validate_record(record, expected, current["versions"], sources, digests, Policy())
+        if record["status"] != "ok":
+            return current
+        if record["digests"] != digests or record["sources"] != sources:
+            return current
         return record
     except (OSError, KeyError, TypeError, ValueError, AttributeError, RecursionError):
         return current
@@ -128,12 +142,19 @@ def publish(github, current):
     revision = current["revision"]
     repo, number = revision["repository"], revision["pr_number"]
     issue = f"repos/{repo}/issues/{number}"
+
+    def count_labels():
+        return {label["name"] for page in github.pages(f"{issue}/labels?per_page=100")
+                for label in page if label["name"] in LABELS.values()}
+
     comment_id, previous = report(github, revision)
-    record = _read_record(github, current, current_pr(github, revision))
-    labels = {label["name"] for page in github.pages(f"{issue}/labels?per_page=100")
-              for label in page}
+    pr = current_pr(github, revision)
+    record = _read_record(github, current, pr)
+    labels = count_labels()
     body = render(record, previous)
-    current_pr(github, revision)
+    live = current_pr(github, revision)
+    if (live["title"], live.get("body")) != (pr["title"], pr.get("body")):
+        raise Superseded()
     # Write the ordering information first. Even if a label request fails, an older workflow
     # must never restore its own count on a later retry.
     if comment_id is None:
@@ -143,9 +164,11 @@ def publish(github, current):
     desired = LABELS.get(record["reviewer_count"])
     if desired and desired not in labels:
         github.write("POST", f"{issue}/labels", {"labels": [desired]})
-    for label in LABELS.values():
-        if label in labels and label != desired:
-            github.write("DELETE", f"{issue}/labels/{quote(label, safe='')}", {})
+    for label in labels - {desired}:
+        github.write("DELETE", f"{issue}/labels/{quote(label, safe='')}", {})
+    expected = {desired} if desired else set()
+    if labels != expected and count_labels() != expected:
+        raise RuntimeError("Count label update was not confirmed")
     return record
 
 
@@ -159,8 +182,9 @@ def main():
         summary(current, "Publication failed. Check the report and labels before retrying.")
         raise SystemExit("Classification publication failed.") from None
     else:
-        message = ("Published the report and reconciled the count label." if record["status"] == "ok"
-                   else "Cleared the count. " + FAILURES[record["reason"]])
+        message = "Published the report and reconciled the count label."
+        if record["status"] != "ok":
+            message = "Cleared the count. " + FAILURES[record["reason"]]
         summary(record, message)
 
 
