@@ -101,7 +101,8 @@ Return `Committed` with the `FileMeta` of the staged commit file on success. Ret
 `Conflict` with the attempted version if another writer already committed that version.
 
 A committer that resends a write internally must not return `Conflict` for its own repeated
-request. Return an IO error instead, so Kernel reports a retryable result. A resent write can
+request. Return an IO error instead, so Kernel reports a retryable result. Kernel returns
+`KernelError::CommitOutcomeUnknown` when any retried commit call conflicts. A resent write can
 still make the transaction's own commit the first winner. See the
 [`ConflictView`
 rustdoc](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.ConflictView.html).

@@ -140,6 +140,113 @@ impl Committer for ConflictingCommitter {
     }
 }
 
+/// Fails the first commit call with an IO error before anything is written. Later calls, and the
+/// winner listing, go to `later`.
+struct FailFirstCommitter {
+    calls: AtomicUsize,
+    later: Box<dyn Committer>,
+}
+
+impl FailFirstCommitter {
+    fn new(later: Box<dyn Committer>) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            later,
+        }
+    }
+
+    /// Records a commit call. Returns `true` for the first commit call.
+    fn is_first_call(&self) -> bool {
+        self.calls.fetch_add(1, Ordering::SeqCst) == 0
+    }
+
+    fn simulated_io_error() -> KernelError {
+        KernelError::IOError(io::Error::other("simulated commit error"))
+    }
+}
+
+impl Committer for FailFirstCommitter {
+    fn commit(
+        &self,
+        engine: &dyn Engine,
+        actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        if self.is_first_call() {
+            return Err(Self::simulated_io_error());
+        }
+        self.later.commit(engine, actions, commit_metadata)
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn commit_declarative(
+        &self,
+        engine: &dyn Engine,
+        actions: Box<dyn Iterator<Item = RelationRef> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        if self.is_first_call() {
+            return Err(Self::simulated_io_error());
+        }
+        self.later
+            .commit_declarative(engine, actions, commit_metadata)
+    }
+
+    fn get_winning_commits(
+        &self,
+        engine: &dyn Engine,
+        table_root: &Url,
+        conflict_version: Version,
+    ) -> Result<WinningCommits> {
+        self.later
+            .get_winning_commits(engine, table_root, conflict_version)
+    }
+
+    fn is_catalog_committer(&self) -> bool {
+        self.later.is_catalog_committer()
+    }
+
+    fn publish(&self, engine: &dyn Engine, publish_metadata: PublishMetadata) -> KernelResult<()> {
+        self.later.publish(engine, publish_metadata)
+    }
+}
+
+/// Writes each commit through `FileSystemCommitter`. The first call returns an IO error after the
+/// write, as when the response to the write is lost.
+struct WriteThenFailCommitter {
+    calls: AtomicUsize,
+}
+
+impl Committer for WriteThenFailCommitter {
+    fn is_catalog_committer(&self) -> bool {
+        false
+    }
+
+    fn publish(
+        &self,
+        _engine: &dyn Engine,
+        _publish_metadata: PublishMetadata,
+    ) -> KernelResult<()> {
+        Ok(())
+    }
+
+    fn commit(
+        &self,
+        engine: &dyn Engine,
+        actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        let first_call = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+        let response = FileSystemCommitter::new().commit(engine, actions, commit_metadata)?;
+        if first_call {
+            return Err(KernelError::IOError(io::Error::other(
+                "simulated lost response",
+            )));
+        }
+        Ok(response)
+    }
+}
+
 /// Sets up the small table of [`copy_small_table`] with a sync engine.
 fn setup_table() -> Result<(Arc<dyn Engine>, Url, TempDir)> {
     let (url, tempdir) = copy_small_table()?;
@@ -362,6 +469,18 @@ fn is_winners_unavailable_with_invalid_log_segment(error: &Error, message: &str)
     )
 }
 
+/// Whether `error` is a `CommitOutcomeUnknown` at `version`.
+fn is_outcome_unknown(error: &Error, version: Version) -> bool {
+    matches!(
+        error,
+        Error::Kernel(outer)
+            if matches!(
+                outer.without_backtrace(),
+                KernelError::CommitOutcomeUnknown { version: v } if *v == version
+            )
+    )
+}
+
 #[test]
 fn conflict_at_another_version_than_attempted_is_an_error() -> Result<()> {
     // GIVEN: A transaction on version 0 whose committer reports a conflict at version 5. The
@@ -385,6 +504,85 @@ fn conflict_at_another_version_than_attempted_is_an_error() -> Result<()> {
         "Committer reported a conflict at version 5, but the commit attempted version 1",
     );
     assert_eq!(listing_calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+// === Retried commit call ===
+
+#[apply(test_all_txn_modes)]
+#[case::reports_attempted_version(None)]
+#[case::reports_other_version(Some(5))]
+fn retried_commit_call_that_conflicts_gives_outcome_unknown_without_listing(
+    helper: impl TransactionTestHelper,
+    #[case] reported_version: Option<Version>,
+) -> Result<()> {
+    // GIVEN: A transaction whose first commit call fails with an IO error, and whose committer
+    // reports a conflict on the retried commit call. The winner listing counts its calls.
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let listing_calls = Arc::new(AtomicUsize::new(0));
+    let counted = listing_calls.clone();
+    let listing: Listing = Box::new(move |engine, table_root, version| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        FileSystemCommitter::new().get_winning_commits(engine, table_root, version)
+    });
+    let committer = FailFirstCommitter::new(Box::new(ConflictingCommitter {
+        listing,
+        reported_version,
+    }));
+    let state = helper.new_state(None);
+    let txn = helper.build_txn(
+        latest_snapshot(engine, &url)?.update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true,
+        ),
+        engine,
+    )?;
+    let retryable = helper
+        .commit(txn, engine, &committer, &state)?
+        .unwrap_retryable();
+
+    // WHEN: The retried commit call conflicts.
+    let error = helper
+        .commit(retryable.transaction, engine, &committer, &state)
+        .unwrap_err();
+
+    // THEN: The commit returns CommitOutcomeUnknown for the attempted version, and the winners
+    // are not listed.
+    assert!(is_outcome_unknown(&error, 1), "unexpected error: {error}");
+    assert_eq!(listing_calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+fn lost_write_response_then_retry_reports_outcome_unknown_and_the_app_id_shows_the_landed_commit()
+-> Result<()> {
+    // GIVEN: A transaction that sets app ID "app" to version 7. Its first commit call writes the
+    // commit and then fails with an IO error.
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let committer = WriteThenFailCommitter {
+        calls: AtomicUsize::new(0),
+    };
+    let txn = write_txn(engine, &latest_snapshot(engine, &url)?)?
+        .with_transaction_id("app".to_string(), 7);
+    let retryable = txn.commit(engine, &committer)?.unwrap_retryable();
+
+    // WHEN: The retried commit call finds the file that the first call wrote.
+    let error = retryable
+        .transaction
+        .commit(engine, &committer)
+        .unwrap_err();
+
+    // THEN: The commit returns CommitOutcomeUnknown at version 1. The recovery check reads the
+    // app ID version from the latest snapshot and finds the landed commit.
+    assert!(is_outcome_unknown(&error, 1), "unexpected error: {error}");
+    let snapshot = latest_snapshot(engine, &url)?;
+    assert_eq!(
+        snapshot.reader().get_app_id_version("app", engine)?,
+        Some(7)
+    );
     Ok(())
 }
 
@@ -466,5 +664,26 @@ fn create_table_conflict_lists_the_version_zero_winner() -> Result<()> {
     // THEN: The view lists the version 0 winner.
     let winners = conflicted.winners();
     assert_eq!((winners.start_version(), winners.end_version()), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn retried_commit_call_that_commits_gives_committed() -> Result<()> {
+    // GIVEN: A transaction whose first commit call fails with an IO error, and whose committer
+    // writes the commit on the retried commit call.
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let committer = FailFirstCommitter::new(Box::new(FileSystemCommitter::new()));
+    let txn = write_txn(engine, &latest_snapshot(engine, &url)?)?;
+    let retryable = txn.commit(engine, &committer)?.unwrap_retryable();
+
+    // WHEN: The retried commit call commits.
+    let committed = retryable
+        .transaction
+        .commit(engine, &committer)?
+        .unwrap_committed();
+
+    // THEN: The transaction commits at the version that it attempted.
+    assert_eq!(committed.commit_version(), 1);
     Ok(())
 }

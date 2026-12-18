@@ -137,9 +137,11 @@ match txn.commit(&engine, &committer)? {
     CommitResult::Conflicted(conflicted) => {
         // Another writer committed first. The view lists the winning commits.
     }
-    CommitResult::Retryable(_retryable) => {
+    CommitResult::Retryable(retryable) => {
         // Transient I/O or server error after the UC HTTP client's own retry
-        // budget was exhausted. Retry the commit from scratch.
+        // budget was exhausted. Retry `retryable.transaction`. If the retried commit call
+        // conflicts, `commit` returns `CommitOutcomeUnknown`. Check the table before you
+        // write again.
     }
     _ => return Err(KernelError::generic("unknown commit result").into()),
 }

@@ -57,14 +57,10 @@ struct CommitBatches {
 // Imperative commit APIs
 // =============================================================================
 impl<STATE: 'static> Transaction<STATE, Imperative> {
-    /// Consume the transaction and commit it to the table. The result is a result of
-    /// [`CommitResult`] with the following semantics:
-    /// - Ok(CommitResult) for success, a conflict, or a retryable IO error. A conflict gives a
-    ///   [`ConflictView`](crate::transaction::ConflictView) with the winning commits. A retryable
-    ///   error gives the transaction.
-    /// - Err(Error) indicates a non-retryable error (e.g. logic/validation error). It also covers a
-    ///   failure to list the winning commits of a conflict. For when the transaction is not
-    ///   committed, see [`Committer::commit`].
+    /// Consume the transaction and commit it to the table. The `Ok` case is a [`CommitResult`],
+    /// which covers success, a conflict, and a retryable IO error. The `Err` case covers a
+    /// non-retryable error (e.g. logic/validation error) and a failure to list the winning commits
+    /// of a conflict. For when the transaction is not committed, see [`Committer::commit`].
     ///
     /// `committer` performs the atomic commit. Catalog-managed tables require a catalog committer
     /// and path-based tables a non-catalog one, such as [`FileSystemCommitter`]. A retry of a
