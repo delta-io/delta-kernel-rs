@@ -1,18 +1,86 @@
 //! Reads and checks the type changes a table records in `delta.typeChanges` column metadata.
+//! A table that records a change that isn't a type widening the protocol allows fails to load.
 
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
+
+use crate::error::DeltaError;
 use crate::expressions::ColumnName;
-use crate::schema::{ColumnMetadataKey, DataType, MetadataValue, StructField, StructType};
+use crate::schema::PrimitiveType::{
+    Byte, Date, Decimal, Double, Float, Integer, Long, Short, TimestampNtz,
+};
+use crate::schema::{
+    ColumnMetadataKey, DataType, DecimalType, MetadataValue, StructField, StructType,
+};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::transforms::{SchemaTransform, transform_output_type};
-use crate::{KernelError, KernelResult};
+use crate::{KernelError, KernelResult, Result};
+
+#[cfg(test)]
+mod tests;
 
 /// One recorded type change of a struct field, parsed from `delta.typeChanges`.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TypeChange {
+    #[serde(deserialize_with = "deserialize_type_name")]
     pub from_type: DataType,
+    #[serde(deserialize_with = "deserialize_type_name")]
     pub to_type: DataType,
+    /// Path to the changed array element or map key or value inside the field, such as `element`.
+    pub field_path: Option<String>,
+}
+
+/// Returns whether the type widening protocol allows changing a column from `from` to `to`.
+pub(crate) fn is_allowed_type_change(from: &DataType, to: &DataType) -> bool {
+    if from == to {
+        return true;
+    }
+    let (DataType::Primitive(from), DataType::Primitive(to)) = (from, to) else {
+        return false;
+    };
+    // The protocol allows `decimal(p, s)` -> `decimal(p + k1, s + k2)` where `k1 >= k2 >= 0`.
+    let widens = |to: &DecimalType, precision: u8, scale: u8| {
+        let k1 = i16::from(to.precision()) - i16::from(precision);
+        let k2 = i16::from(to.scale()) - i16::from(scale);
+        k1 >= k2 && k2 >= 0
+    };
+    match (from, to) {
+        (Byte, Short | Integer | Long) | (Short, Integer | Long) | (Integer, Long) => true,
+        (Float, Double) | (Date, TimestampNtz) | (Byte | Short | Integer, Double) => true,
+        (Decimal(from), Decimal(to)) => widens(to, from.precision(), from.scale()),
+        (Byte | Short | Integer, Decimal(to)) => widens(to, 10, 0),
+        (Long, Decimal(to)) => widens(to, 20, 0),
+        _ => false,
+    }
+}
+
+/// Fails with `DELTA_UNSUPPORTED_TYPE_CHANGE_IN_SCHEMA` if the table records a change that isn't a
+/// type widening the protocol allows.
+pub(crate) fn validate_type_changes_readable(table_config: &TableConfiguration) -> Result<()> {
+    let Some((owning_path, change)) =
+        check_recorded_type_changes(table_config, is_allowed_type_change)?
+    else {
+        return Ok(());
+    };
+    let field_path = match &change.field_path {
+        Some(path) => owning_path.join(&ColumnName::from_naive_str_split(path)),
+        None => owning_path,
+    };
+    let field_name = field_path.to_string();
+    let source = KernelError::UnsupportedTypeChange {
+        field_path,
+        from_type: Box::new(change.from_type.clone()),
+        to_type: Box::new(change.to_type.clone()),
+    };
+    Err(DeltaError::unsupported_type_change_in_schema(
+        &field_name,
+        &change.from_type,
+        &change.to_type,
+        Some(Box::new(source)),
+    )
+    .into())
 }
 
 /// Checks the recorded type changes against `is_allowed`. Returns a change it rejects, with the
@@ -37,6 +105,51 @@ pub(crate) fn check_recorded_type_changes(
 fn supports_type_widening(tc: &TableConfiguration) -> bool {
     tc.is_feature_supported(&TableFeature::TypeWidening)
         || tc.is_feature_supported(&TableFeature::TypeWideningPreview)
+}
+
+fn deserialize_type_name<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<DataType, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    parse_type_name(&name)
+        .ok_or_else(|| D::Error::custom(format!("'{name}' is not a primitive type name")))
+}
+
+/// Parses a recorded type name as Spark SQL parses a primitive type: names ignore case and may use
+/// Spark's aliases, `decimal` takes zero, one or two arguments, and `char(n)` and `varchar(n)` read
+/// as `string`.
+fn parse_type_name(name: &str) -> Option<DataType> {
+    let name = name.trim().to_lowercase();
+    let (name, args) = match name.split_once('(') {
+        Some((name, args)) => {
+            let args = (args.strip_suffix(')')?.split(','))
+                .map(|arg| arg.trim().parse::<u32>().ok())
+                .collect::<Option<Vec<_>>>()?;
+            (name.trim_end(), args)
+        }
+        None => (name.as_str(), Vec::new()),
+    };
+    let data_type = match (name, args.as_slice()) {
+        ("tinyint" | "byte", []) => DataType::BYTE,
+        ("smallint" | "short", []) => DataType::SHORT,
+        ("int" | "integer", []) => DataType::INTEGER,
+        ("bigint" | "long", []) => DataType::LONG,
+        ("float" | "real", []) => DataType::FLOAT,
+        ("double", []) => DataType::DOUBLE,
+        ("boolean", []) => DataType::BOOLEAN,
+        ("string", []) | ("char" | "character" | "varchar", [_]) => DataType::STRING,
+        ("binary", []) => DataType::BINARY,
+        ("date", []) => DataType::DATE,
+        ("timestamp" | "timestamp_ltz", []) => DataType::TIMESTAMP,
+        ("timestamp_ntz", []) => DataType::TIMESTAMP_NTZ,
+        ("decimal" | "dec" | "numeric", [] | [_] | [_, _]) => {
+            let precision = u8::try_from(args.first().copied().unwrap_or(10)).ok()?;
+            let scale = u8::try_from(args.get(1).copied().unwrap_or(0)).ok()?;
+            DataType::decimal(precision, scale).ok()?
+        }
+        _ => return None,
+    };
+    Some(data_type)
 }
 
 struct TypeChangeWalker<F> {

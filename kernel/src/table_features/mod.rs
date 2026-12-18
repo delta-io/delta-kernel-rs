@@ -30,7 +30,9 @@ use strum::{AsRefStr, Display as StrumDisplay, EnumCount, EnumIter, EnumString};
 pub(crate) use timestamp_ntz::{
     schema_contains_timestamp_ntz, validate_timestamp_ntz_feature_support,
 };
-pub(crate) use type_widening::{TypeChange, check_recorded_type_changes};
+pub(crate) use type_widening::{
+    TypeChange, check_recorded_type_changes, validate_type_changes_readable,
+};
 
 use crate::actions::Protocol;
 use crate::expressions::Scalar;

@@ -62,6 +62,8 @@ pub enum DeltaErrorCondition {
     DeltaUnsupportedFeatureStatus,
     /// `DELTA_UNSUPPORTED_NESTED_FIELD_IN_OPERATION` (SQLSTATE `0AKDC`).
     DeltaUnsupportedNestedFieldInOperation,
+    /// `DELTA_UNSUPPORTED_TYPE_CHANGE_IN_SCHEMA` (SQLSTATE `0AKDC`).
+    DeltaUnsupportedTypeChangeInSchema,
     /// `DELTA_VERSIONS_NOT_CONTIGUOUS` (SQLSTATE `KD00C`).
     DeltaVersionsNotContiguous,
     /// `DELTA_VERSION_INVALID` (SQLSTATE `42815`).
@@ -220,6 +222,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("0AKDC"),
                 parameter_names: &["operation", "fieldName"],
                 message_template: "Nested field is not supported in the <operation> (field = <fieldName>).",
+            },
+            Self::DeltaUnsupportedTypeChangeInSchema => ConditionMetadata {
+                name: "DELTA_UNSUPPORTED_TYPE_CHANGE_IN_SCHEMA",
+                sql_state: Some("0AKDC"),
+                parameter_names: &["fieldName", "fromType", "toType"],
+                message_template: "Unable to operate on this table because an unsupported type change was applied. Field <fieldName> was changed from <fromType> to <toType>.",
             },
             Self::DeltaVersionsNotContiguous => ConditionMetadata {
                 name: "DELTA_VERSIONS_NOT_CONTIGUOUS",

@@ -189,7 +189,6 @@ mod tests {
     #[case::integer_decimal("integer", "decimal(11,1)")]
     #[case::decimal_scale_change("decimal(10,2)", "decimal(20,5)")]
     #[case::date_timestamp_ntz("date", "timestamp_ntz")]
-    #[case::long_double("long", "double")]
     fn v2_type_change_validation_rejects_non_iceberg_promotions(
         #[case] from_type: &str,
         #[case] to_type: &str,
@@ -248,17 +247,25 @@ mod tests {
         MetadataValue::Other(json!([{"fromType": "integer"}])),
         "invalid",
     )]
-    fn v2_type_change_validation_rejects_malformed_metadata(
+    fn v2_table_with_malformed_type_changes_fails_to_load(
         #[case] metadata: MetadataValue,
         #[case] expected_error: &str,
     ) {
+        // GIVEN: field `a` has a malformed `delta.typeChanges` annotation.
         let field = StructField::nullable("a", DataType::LONG)
             .add_metadata([(ColumnMetadataKey::TypeChanges.as_ref(), metadata)]);
-        let table_configuration = table_config_with_schema(schema! { (field) });
-
-        let err = iceberg_compat_v2_type_changes_validation(&table_configuration)
+        // WHEN: an IcebergCompatV2 table that supports type widening is loaded.
+        let err = MockTableConfigurationBuilder::new()
+            .with_schema(schema! { (field) })
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([TableFeature::IcebergCompatV2, TableFeature::TypeWidening])
+                    .build(),
+            )
+            .try_build()
             .unwrap_err()
             .to_string();
+        // THEN: the type widening reader check fails the load with a schema error.
         assert!(
             err.contains(expected_error) && err.contains("delta.typeChanges"),
             "unexpected error: {err}",

@@ -434,7 +434,6 @@ mod type_change_tests {
     #[case::integer_decimal("integer", "decimal(11,1)")]
     #[case::decimal_scale_change("decimal(10,2)", "decimal(20,5)")]
     #[case::date_timestamp_ntz("date", "timestamp_ntz")]
-    #[case::long_double("long", "double")]
     fn v3_type_change_validation_rejects_non_iceberg_promotions(
         #[case] from_type: &str,
         #[case] to_type: &str,
@@ -493,17 +492,25 @@ mod type_change_tests {
     }
 
     #[test]
-    fn v3_type_change_validation_rejects_malformed_type_change_metadata() {
-        let table_configuration = table_config_with_schema(schema! {
-            (StructField::nullable("a", DataType::STRING).add_metadata([(
-                ColumnMetadataKey::TypeChanges.as_ref(),
-                MetadataValue::String("not an array".to_string()),
-            )])),
-        });
-
-        let err = iceberg_compat_v3_type_changes_validation(&table_configuration)
+    fn v3_table_with_malformed_type_changes_fails_to_load() {
+        // GIVEN: field `a` has a non-array `delta.typeChanges` annotation.
+        // WHEN: an IcebergCompatV3 table that supports type widening is loaded.
+        let err = MockTableConfigurationBuilder::new()
+            .with_schema(schema! {
+                (StructField::nullable("a", DataType::STRING).add_metadata([(
+                    ColumnMetadataKey::TypeChanges.as_ref(),
+                    MetadataValue::String("not an array".to_string()),
+                )])),
+            })
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([TableFeature::IcebergCompatV3, TableFeature::TypeWidening])
+                    .build(),
+            )
+            .try_build()
             .unwrap_err()
             .to_string();
+        // THEN: the type widening reader check fails the load with a schema error.
         assert!(
             err.contains("non-array") && err.contains(ColumnMetadataKey::TypeChanges.as_ref()),
             "unexpected error: {err}"
