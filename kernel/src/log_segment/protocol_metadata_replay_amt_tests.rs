@@ -2373,7 +2373,7 @@ async fn latest_checkpoint_action_uses_hint_action_named_by_pointer(
             .await
             .unwrap();
     }
-    put_amt_last_checkpoint_hint(&store, 2, 3, true, one_column_schema(), true).await;
+    put_amt_last_checkpoint_hint(&store, 2, 3, true, None, one_column_schema(), true).await;
     put_crc_with_pointer(&store, 4, Some(crc_pointer)).await;
     let engine = non_plan_engine(store.clone());
     let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
