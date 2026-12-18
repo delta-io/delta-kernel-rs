@@ -21,7 +21,7 @@ is the Rust/C equivalent of [Java Delta Kernel][java-kernel].
 
 Delta-kernel-rs is split into a few different crates:
 
-- kernel: The actual core kernel crate
+- kernel: The core Delta Kernel crate
 - default-engine: The default Arrow/Tokio-based `Engine` implementation, published as
   `delta_kernel_default_engine`
 - acceptance: Acceptance tests that validate correctness  via the [Delta Acceptance Tests][dat]
