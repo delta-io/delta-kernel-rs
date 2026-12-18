@@ -598,7 +598,7 @@ pub(crate) static SIZE_NAME: &str = "size";
 #[cfg(feature = "adaptive-metadata-in-dev")]
 pub(crate) static MODIFICATION_TIME_NAME: &str = "modificationTime";
 pub(crate) static DATA_CHANGE_NAME: &str = "dataChange";
-#[cfg(feature = "adaptive-metadata-in-dev")]
+#[cfg(any(feature = "adaptive-metadata-in-dev", feature = "declarative-plans"))]
 pub(crate) static DELETION_VECTOR_NAME: &str = "deletionVector";
 pub const TAGS_NAME: &str = "tags";
 pub(crate) static STATS_NAME: &str = "stats";

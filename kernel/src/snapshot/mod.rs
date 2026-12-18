@@ -66,6 +66,8 @@ use crate::metrics::{
 };
 use crate::path::ParsedLogPath;
 #[cfg(feature = "declarative-plans")]
+use crate::plans::ir::nodes::WriteJson;
+#[cfg(feature = "declarative-plans")]
 use crate::plans::{PlanBuilder, PlanExecutorExt};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
 use crate::scan::ScanBuilder;
@@ -1782,7 +1784,7 @@ impl Snapshot {
             })?;
         let path =
             ParsedLogPath::new_log_compaction(self.table_root(), start_version, end_version)?;
-        let plan = PlanBuilder::write_json([actions], path.location, false, false)?
+        let plan = PlanBuilder::write_json([actions], WriteJson::new(path.location))?
             .project_file_meta()?
             .build()?;
         match executor.execute_plan_into::<FileMeta>(plan) {
@@ -3867,8 +3869,8 @@ mod tests {
         }
 
         let _ = create_table_builder
-            .build(&engine, Box::new(FileSystemCommitter::new()))?
-            .commit(&engine)?;
+            .build(&engine)?
+            .commit(&engine, &FileSystemCommitter)?;
 
         let snapshot = Snapshot::builder_for(&table_path).build(&engine)?;
         let ts = snapshot.get_timestamp(&engine)?;
@@ -4211,12 +4213,9 @@ mod tests {
             .fold_with(column_mapping_mode, |builder, mode| {
                 builder.with_table_properties([("delta.columnMapping.mode", mode)])
             })
-            .build(
-                &engine,
-                Box::new(crate::committer::FileSystemCommitter::new()),
-            )
+            .build(&engine)
             .unwrap()
-            .commit(&engine)
+            .commit(&engine, &FileSystemCommitter)
             .unwrap();
         let snapshot = Snapshot::builder_for("memory:///").build(&engine).unwrap();
         let result = snapshot.get_clustering_column_infos(&engine, None).unwrap();
@@ -4331,9 +4330,9 @@ mod tests {
             let store = Arc::new(InMemory::new());
             let engine = SyncEngine::new_with_store(store);
             create_table("memory:///", schema, "test", true)
-                .build(&engine, Box::new(FileSystemCommitter::new()))
+                .build(&engine)
                 .unwrap()
-                .commit(&engine)
+                .commit(&engine, &FileSystemCommitter)
                 .unwrap()
                 .unwrap_committed();
             Snapshot::builder_for("memory:///").build(&engine).unwrap()

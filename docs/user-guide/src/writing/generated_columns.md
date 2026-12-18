@@ -47,7 +47,7 @@ txn.generated_columns()      discover the generated columns and compile them in 
 txn.ack_generated_columns()  acknowledge that your connector enforces them
 txn.write_state()            fails on a table with generated columns without the acknowledgement
   compute, verify, write,    for each batch
-  add_files
+  stage_file_additions
 txn.commit(..)               fails on a table with generated columns without the acknowledgement
 ```
 
@@ -129,7 +129,7 @@ async fn append_with_generated_columns(
     // 1. Start the transaction.
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "my-app/1.0", /* data_change */ true)
-        .build(engine, Box::new(FileSystemCommitter::new()))?;
+        .build(engine)?;
 
     // 2. Discover the generated columns and compile each one before writing anything.
     let mut generations = Vec::new();
@@ -170,11 +170,11 @@ async fn append_with_generated_columns(
         }
         let data = ArrowEngineData::new(batch);
         let file_metadata = engine.write_parquet(&data, &write_context).await?;
-        txn.add_files(file_metadata);
+        txn.stage_file_additions(file_metadata);
     }
 
     // 5. Commit every file.
-    txn.commit(engine)
+    txn.commit(engine, &FileSystemCommitter)
 }
 ```
 

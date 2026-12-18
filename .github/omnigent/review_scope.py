@@ -60,12 +60,7 @@ def resolve_review_base(
         _LOG.info("Review scope: %s; GitHub base %s", reason, github_base)
         return github_base
 
-    parent_link = re.search(
-        rf"\]\(https://github\.com/{re.escape(repository)}/pull/([0-9]+)\)", entry[1]
-    )
-    if parent_link is None:
-        raise ValueError("stack parent has no PR link; refresh the stack description")
-    parent_number = parent_link[1]
+    parent_number = _parent_number(entry[1], repository)
     parent = get_json(f"repos/{repository}/pulls/{parent_number}")
     parent_head = _validate_sha(parent["head"]["sha"], "stack parent")
     if parent_head == github_base:
@@ -149,6 +144,26 @@ def strip_stack_navigation(body: str) -> str:
         elif not re.fullmatch(r"[ \t]*[-*] stack/[^\s]+", line):
             return body
     return body
+
+
+def declared_parent_number(body: str, repository: str, pr_number: int) -> int | None:
+    """Return the parent PR number the description's git-stack list declares, if any.
+
+    Raise ValueError for a malformed or ambiguous stack description.
+    """
+    entry = _stack_entry(body, repository, pr_number)
+    if entry is None or entry[1] is None:
+        return None
+    return int(_parent_number(entry[1], repository))
+
+
+def _parent_number(parent_entry: str, repository: str) -> str:
+    link = re.search(
+        rf"\]\(https://github\.com/{re.escape(repository)}/pull/([0-9]+)\)", parent_entry
+    )
+    if link is None:
+        raise ValueError("stack parent has no PR link; refresh the stack description")
+    return link[1]
 
 
 def _stack_entry(body: str, repository: str, number: int) -> tuple[str, str | None] | None:

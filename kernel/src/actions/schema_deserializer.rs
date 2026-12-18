@@ -254,12 +254,7 @@ mod tests {
             assert_eq!(result.unwrap(), expected);
             assert!(!exceeded.get());
         } else {
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("recursion limit exceeded")
-            );
+            test_utils::assert_result_error_with_message(result, "recursion limit exceeded");
             assert!(exceeded.get());
         }
     }

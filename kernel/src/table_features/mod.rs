@@ -776,7 +776,7 @@ static DELETION_VECTORS_INFO: FeatureInfo = FeatureInfo {
     min_legacy_version: None,
     feature_requirements: &[],
     // The kernel can read DV-bearing tables and install connector-authored DV descriptors via
-    // `Transaction::update_deletion_vectors`, including through the FFI
+    // `Transaction::stage_deletion_vector_updates`, including through the FFI
     // `transaction_update_deletion_vectors` path.
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
@@ -849,17 +849,24 @@ static VARIANT_TYPE_PREVIEW_INFO: FeatureInfo = FeatureInfo {
 static VARIANT_SHREDDING_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    feature_requirements: &[],
+    feature_requirements: &[FeatureRequirement::Supported(TableFeature::VariantType)],
     kernel_support: KernelSupport::Supported,
-    enablement_check: EnablementCheck::AlwaysIfSupported,
+    enablement_check: EnablementCheck::EnabledIf(|props| {
+        props.enable_variant_shredding == Some(true)
+    }),
 };
 
+// Shredded variant data needs the variant type, so GA `variantShredding` requires GA `variantType`.
+// Preview shredding has no such requirement, so tables that list only the preview features still
+// load.
 static VARIANT_SHREDDING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
-    enablement_check: EnablementCheck::AlwaysIfSupported,
+    enablement_check: EnablementCheck::EnabledIf(|props| {
+        props.enable_variant_shredding == Some(true)
+    }),
 };
 
 static FILE_TYPE_INFO: FeatureInfo = FeatureInfo {
