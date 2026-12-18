@@ -8,8 +8,8 @@ use crate::expressions::{
     Expression, ExpressionRef, Predicate, UnaryExpressionOp, col, lit, null_lit,
 };
 use crate::scan::log_replay::{
-    BASE_ROW_ID_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME, FILE_CONSTANT_VALUES_NAME,
-    PARTITION_VALUES_NAME, SIZE_NAME, STATS_PARSED_NAME, TAGS_NAME,
+    BASE_ROW_ID_NAME, CLUSTERING_PROVIDER_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME,
+    FILE_CONSTANT_VALUES_NAME, PARTITION_VALUES_NAME, SIZE_NAME, STATS_PARSED_NAME, TAGS_NAME,
 };
 use crate::schema::{DataType, SchemaRef, StructField, StructType};
 use crate::struct_patch::ProjectionStructPatchBuilder;
@@ -51,11 +51,13 @@ pub(super) fn build_dv_add_projection(
                 "deletionVector" => deletion_vector.clone(),
                 "stats" => stats.clone(),
                 "dataChange" => lit(data_change),
-                name @ ("partitionValues"
-                | "tags"
-                | "baseRowId"
-                | "defaultRowCommitVersion"
-                | "clusteringProvider") => Expression::column(["fileConstantValues", name]),
+                name @ (PARTITION_VALUES_NAME
+                | TAGS_NAME
+                | BASE_ROW_ID_NAME
+                | DEFAULT_ROW_COMMIT_VERSION_NAME
+                | CLUSTERING_PROVIDER_NAME) => {
+                    Expression::column([FILE_CONSTANT_VALUES_NAME, name])
+                }
                 "backReference" => null_lit(field.data_type().clone()),
                 name => Expression::column([name]),
             }),
@@ -71,9 +73,6 @@ pub(super) fn build_dv_add_projection(
 ///   as on V2 checkpoints with `writeStatsAsJson=false`.
 /// - `partitionValues_parsed`: omitted. Remove actions take `partitionValues` from
 ///   `fileConstantValues.partitionValues`, which scans populate from `add.partitionValues`.
-///
-/// When `adaptive_metadata_enabled` is true, `deletionTimestamp` is null because cleanup uses
-/// tree reachability instead of timestamp expiry.
 pub(super) fn build_remove_action_projection(
     commit_timestamp: i64,
     data_change: bool,
@@ -98,6 +97,10 @@ pub(super) fn build_remove_action_projection(
 }
 
 /// Constructs a Remove with the supplied statistics and deletion vector for the original file.
+///
+/// Reads `path` and `size` from the scan row and partition values, tags, and row-tracking fields
+/// from `fileConstantValues`. When adaptive metadata is enabled, `deletionTimestamp` is null
+/// because cleanup uses tree reachability.
 pub(super) fn build_remove_projection(
     commit_timestamp: i64,
     data_change: bool,
@@ -138,4 +141,20 @@ pub(super) fn build_remove_projection(
                 name => Expression::column([name]),
             }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::scan_row_schema;
+
+    #[test]
+    fn dv_add_projection_reads_existing_scan_columns() -> KernelResult<()> {
+        let schema = scan_row_schema();
+        let add = build_dv_add_projection(true, col!("deletionVector"), col!("stats"));
+        for column in add.references() {
+            schema.field_at(column)?;
+        }
+        Ok(())
+    }
 }

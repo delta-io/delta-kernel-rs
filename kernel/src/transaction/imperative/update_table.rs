@@ -350,6 +350,8 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             col!(NEW_DELETION_VECTOR_NAME),
             col!(NEW_STATS_NAME),
         );
+        // TODO(#3263): Supply the full schema of `file_metadata_batch` to the evaluator.
+        // The batch may also contain `stats_parsed` and `partitionValues_parsed`.
         let evaluator = engine.evaluation_handler().new_expression_evaluator(
             intermediate_dv_schema().clone(),
             Arc::new(Expression::struct_from([add])),

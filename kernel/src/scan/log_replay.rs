@@ -591,10 +591,10 @@ impl RowVisitor for AddRemoveDedupVisitor<'_, '_> {
 
 pub(crate) static FILE_CONSTANT_VALUES_NAME: &str = "fileConstantValues";
 pub(crate) static PATH_NAME: &str = "path";
-pub(crate) static BASE_ROW_ID_NAME: &str = "baseRowId";
-pub(crate) static DEFAULT_ROW_COMMIT_VERSION_NAME: &str = "defaultRowCommitVersion";
+pub(crate) const BASE_ROW_ID_NAME: &str = "baseRowId";
+pub(crate) const DEFAULT_ROW_COMMIT_VERSION_NAME: &str = "defaultRowCommitVersion";
 pub const CLUSTERING_PROVIDER_NAME: &str = "clusteringProvider";
-pub(crate) static PARTITION_VALUES_NAME: &str = "partitionValues";
+pub(crate) const PARTITION_VALUES_NAME: &str = "partitionValues";
 pub(crate) static SIZE_NAME: &str = "size";
 #[cfg(feature = "adaptive-metadata-in-dev")]
 pub(crate) static MODIFICATION_TIME_NAME: &str = "modificationTime";
@@ -629,9 +629,11 @@ pub(crate) static SCAN_ROW_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 
 /// Builds the scan-row schema with the requested JSON stats and parsed columns.
 ///
-/// These typed columns are appended at the top level (siblings of `fileConstantValues`) rather than
-/// nested inside it. This mirrors `stats_parsed`, keeps `fileConstantValues` a fixed shape
-/// regardless of the engine's options, and keeps data-skipping paths uniform:
+/// Setting `include_json_stats` to false omits the top-level JSON `stats` field.
+///
+/// Parsed columns are appended at the top level alongside `fileConstantValues`. This keeps
+/// `fileConstantValues` a fixed shape regardless of the engine's options and keeps data-skipping
+/// paths uniform:
 /// `partitionValues_parsed.<col>` parallels `stats_parsed.minValues.<col>`. The checkpoint source
 /// is also `add.partitionValues_parsed`, a sibling of `add.stats_parsed`.
 pub(crate) fn scan_row_schema_with_parsed_columns(
@@ -789,9 +791,6 @@ fn get_add_transform_expr(
     Arc::new(Expression::struct_from(fields))
 }
 
-// TODO: Move this to transaction/mod.rs once `scan_metadata_from` is pub, as this is used for
-// deletion vector update transformations.
-#[allow(unused)]
 pub(crate) fn get_scan_metadata_transform_expr() -> ExpressionRef {
     static EXPR: LazyLock<ExpressionRef> = LazyLock::new(|| {
         Arc::new(Expression::struct_from([Arc::new(
@@ -982,8 +981,9 @@ mod tests {
     use rstest::rstest;
 
     use super::{
+        PARTITION_VALUES_PARSED_NAME, SCAN_ROW_SCHEMA, STATS_NAME, STATS_PARSED_NAME,
         ScanLogReplayProcessor, ScanPartitionValuesOptions, ScanStatsOptions,
-        get_add_transform_expr, scan_action_iter,
+        get_add_transform_expr, scan_action_iter, scan_row_schema_with_parsed_columns,
     };
     use crate::arrow::array::StringArray;
     use crate::engine::sync::SyncEngine;
@@ -1005,7 +1005,7 @@ mod tests {
         add_batch_with_remove, add_batch_with_remove_and_partition, run_with_validate_callback,
     };
     use crate::scan::{COMMIT_READ_SCHEMA, PhysicalPredicate};
-    use crate::schema::{DataType, MetadataColumnSpec, SchemaRef, schema_ref};
+    use crate::schema::{DataType, MetadataColumnSpec, SchemaRef, StructField, schema_ref};
     use crate::table_features::ColumnMappingMode;
     use crate::unit_test_utils::{assert_result_error_with_message, string_array_to_engine_data};
     use crate::{
@@ -1037,6 +1037,44 @@ mod tests {
 
     fn test_checkpoint_info() -> CheckpointReadInfo {
         CheckpointReadInfo::without_stats_parsed()
+    }
+
+    #[rstest]
+    fn scan_row_schema_with_optional_stats_and_partitions(
+        #[values(false, true)] include_json_stats: bool,
+        #[values(false, true)] include_parsed_stats: bool,
+        #[values(false, true)] include_parsed_partitions: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: scan options can request each representation independently.
+        let stats = include_parsed_stats.then(|| schema_ref! { nullable "numRecords": LONG });
+        let partitions =
+            include_parsed_partitions.then(|| schema_ref! { nullable "year": INTEGER });
+
+        // WHEN: building the scan-row schema for these options.
+        let schema = scan_row_schema_with_parsed_columns(
+            include_json_stats,
+            stats.clone(),
+            partitions.clone(),
+        )?;
+
+        // THEN: the base fields retain their order and any parsed structs follow them.
+        assert_eq!(schema.contains(STATS_NAME), include_json_stats);
+        let mut expected: Vec<_> = SCAN_ROW_SCHEMA
+            .fields()
+            .filter(|f| include_json_stats || f.name() != STATS_NAME)
+            .cloned()
+            .collect();
+        if let Some(stats) = stats {
+            expected.push(StructField::nullable(STATS_PARSED_NAME, stats));
+        }
+        if let Some(partitions) = partitions {
+            expected.push(StructField::nullable(
+                PARTITION_VALUES_PARSED_NAME,
+                partitions,
+            ));
+        }
+        assert_eq!(schema.fields().cloned().collect::<Vec<_>>(), expected);
+        Ok(())
     }
 
     // dv-info is more complex to validate, we validate that works in the test for visit_scan_files
