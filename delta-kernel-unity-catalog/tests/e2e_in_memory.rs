@@ -776,7 +776,7 @@ fn conflict_test_setup() -> Result<
 
 // multi_thread required: UCCommitter uses block_on which panics on single-threaded runtime
 #[tokio::test(flavor = "multi_thread")]
-async fn test_conflict_returns_view_with_catalog_winners() -> Result<(), TestError> {
+async fn test_conflict_view_winners_feed_the_next_attempt() -> Result<(), TestError> {
     // GIVEN: A catalog-managed table at version 0, and a transaction that read version 0.
     let (_tmp, engine, table_uri, client) = conflict_test_setup()?;
     let schema = schema_ref! {
@@ -809,6 +809,15 @@ async fn test_conflict_returns_view_with_catalog_winners() -> Result<(), TestErr
     // THEN: The conflict view holds the winning commit at version 1.
     assert_eq!(view.winners().start_version(), 1);
     assert_eq!(view.winners().end_version(), 1);
+
+    // The next attempt starts at the last winner, commits version 2 through the catalog, and
+    // publishes it.
+    let snap_v1_winner = view.into_snapshot(engine.as_ref())?;
+    assert_eq!(snap_v1_winner.version(), 1);
+    let snap_v2 = commit(&snap_v1_winner, &client, &engine)?;
+    assert_eq!(snap_v2.version(), 2);
+    let published = snap_v2.publish(engine.as_ref(), &uc_committer(&client))?;
+    assert_eq!(published.version(), 2);
     Ok(())
 }
 

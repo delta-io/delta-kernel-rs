@@ -21,9 +21,10 @@ A catalog-managed write has four phases:
 
 3. HANDLE RESULT
    Committed: get post-commit snapshot, proceed to publish.
-   Conflict: rebase and retry. If the committer cannot list the winning commits, `commit` returns
-   `KernelError::ConflictWinnersUnavailable` instead. See
-   [Implementing a catalog committer](committer.md).
+   Conflict: check the winning commits. If none conflicts, start the next attempt after them and
+   retry. This needs `Committer::get_winning_commits`. Without it, `commit` returns
+   `KernelError::ConflictWinnersUnavailable`. For when the transaction is not committed, see the
+   `Committer::commit` contract and [Implementing a catalog committer](committer.md).
    Retryable: transient I/O error, retry.
 
 4. PUBLISH
@@ -125,12 +126,28 @@ match commit_result {
         let published_snapshot = post_commit.publish(&engine, &committer)?;
     }
     CommitResult::Conflicted(conflicted) => {
-        // Another writer already committed at this version.
-        // `conflicted.winners().start_version()` returns the version this transaction
-        // attempted. `conflicted.winners()` lists the commits that won. Before you rebase,
-        // run the landed check on the first winner (see `ConflictView`). Then check the
-        // winners with the `winner_*` plans, rebase onto the new table state, and retry with
-        // the same committer.
+        // Another writer already committed at this version. Run the landed check on the first
+        // winner (see `ConflictView`). Then check `conflicted.winners()`, with the `winner_*`
+        // plans, before you rebase. Without your own checks, run the whole operation again on
+        // a fresh snapshot.
+        check_winners(&conflicted)?; // Your conflict checks.
+        // `into_snapshot` builds the snapshot at the last winner. The next transaction holds
+        // none of this transaction's changes, so stage them again, including
+        // `with_transaction_id` if the first attempt set one.
+        let snapshot = conflicted.into_snapshot(&engine)?;
+        let committer = MyCatalogCommitter::new(catalog_client, table_id);
+        let mut next_txn = snapshot
+            .update_table(
+                UpdateTableOperation::Custom("INSERT".to_string()),
+                "my-app/1.0",
+                /* data_change */ true,
+            )
+            .build(&engine)?;
+        // Write the data again as in Phase 2, add the new files, and commit `next_txn`.
+        // Handle its result as in this match.
+        let new_add_metadata = /* write the data again, as in Phase 2 */;
+        next_txn.stage_file_additions(new_add_metadata);
+        let next_result = next_txn.commit(&engine, &committer)?;
     }
     CommitResult::Retryable(retryable) => {
         // Transient I/O error. `retryable.error` gives the underlying cause;

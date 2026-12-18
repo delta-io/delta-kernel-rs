@@ -86,6 +86,11 @@ impl LogPath {
         Ok(log_path)
     }
 
+    /// Returns `true` for a staged commit: a commit file in `_staged_commits` with a UUID name.
+    pub(crate) fn is_staged_commit(&self) -> bool {
+        self.0.is_staged_commit()
+    }
+
     /// Create a new staged commit log path given the table root, filename, and metadata.
     ///
     /// Use [`Self::from_commit_filename`] for catalog responses, which may contain published

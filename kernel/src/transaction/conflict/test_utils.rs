@@ -1,21 +1,18 @@
 //! Helpers shared by the conflict tests.
 
-#[cfg(feature = "declarative-plans")]
 use std::path::Path;
 
-#[cfg(feature = "declarative-plans")]
 use serde_json::Value;
 use tempfile::TempDir;
 use url::Url;
 
 use crate::transaction::{Transaction, UpdateTableOperation};
 use crate::unit_test_utils::copy_test_table;
-use crate::{Engine, Result, Snapshot, SnapshotRef};
-#[cfg(feature = "declarative-plans")]
-use crate::{FileMeta, KernelError, KernelResult, LogPath, Version};
+use crate::{
+    Engine, FileMeta, KernelError, KernelResult, LogPath, Result, Snapshot, SnapshotRef, Version,
+};
 
 /// Writes one commit file at `version`, with one JSON action per line.
-#[cfg(feature = "declarative-plans")]
 pub(super) fn write_commit(log: &Path, version: Version, actions: &[Value]) -> Result<()> {
     let lines: Vec<String> = actions.iter().map(Value::to_string).collect();
     std::fs::write(log.join(format!("{version:020}.json")), lines.join("\n"))
@@ -57,7 +54,6 @@ pub(super) fn copy_small_table() -> Result<(Url, TempDir)> {
 
 /// Writes a staged commit at `version` in the table's `_staged_commits` folder and returns its
 /// log path. The commit file holds `{}`: the tests read only its version.
-#[cfg(feature = "declarative-plans")]
 pub(super) fn write_staged_winner(url: &Url, version: Version) -> KernelResult<LogPath> {
     let staged_dir = url
         .to_file_path()

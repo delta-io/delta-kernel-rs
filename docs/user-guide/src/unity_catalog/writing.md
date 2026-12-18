@@ -135,7 +135,9 @@ match txn.commit(&engine, &committer)? {
         // Proceed to publish (next step)
     }
     CommitResult::Conflicted(conflicted) => {
-        // Another writer committed first. The view lists the winning commits.
+        // Another writer committed this version first. Check the winners
+        // (`conflicted.winners()`) before you write again. `conflicted.into_snapshot(&engine)`
+        // builds the snapshot at the last winner.
     }
     CommitResult::Retryable(retryable) => {
         // Transient I/O or server error after the UC HTTP client's own retry
