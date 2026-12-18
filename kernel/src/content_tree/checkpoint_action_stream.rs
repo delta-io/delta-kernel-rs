@@ -217,7 +217,7 @@ mod tests {
     use crate::scan::{CHECKPOINT_READ_SCHEMA, COMMIT_READ_SCHEMA};
     use crate::schema::schema_ref;
     use crate::unit_test_utils::adaptive_metadata_fixtures::{
-        adaptive_metadata_pm, checkpoint_action_with_root, commit_files,
+        ROOT_COMMIT_TIMESTAMP, adaptive_metadata_pm, checkpoint_action_with_root, commit_files,
         create_adaptive_metadata_table, write_sidecar,
     };
     use crate::unit_test_utils::{
@@ -516,7 +516,12 @@ mod tests {
         let engine = two_adds_then_add_and_remove(&store);
         let checkpoint = CheckpointAction {
             version,
-            content_root: ContentRoot::new(ROOT_PATH.to_string(), 1, content_root_version),
+            content_root: ContentRoot::new(
+                ROOT_PATH.to_string(),
+                1,
+                content_root_version,
+                ROOT_COMMIT_TIMESTAMP,
+            ),
             ..checkpoint_action_with_root(ROOT_PATH, 1, 0).unwrap()
         };
 
