@@ -10,12 +10,13 @@ use crate::arrow::array::{AsArray as _, StringArray};
 use crate::arrow::compute::{filter, is_not_null};
 use crate::arrow::record_batch::RecordBatch;
 use crate::checkpoint::CheckpointSpec;
+use crate::checkpoint::tests::checkpoint_batches;
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::engine::sync::SyncEngine;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::path::Path;
 use crate::schema::schema_ref;
-use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
+use crate::unit_test_utils::plans::json_rows;
 use crate::{KernelResult, Snapshot};
 
 pub(super) fn add(path: &str, dv_offset: Option<i32>) -> Value {
@@ -85,10 +86,7 @@ async fn checkpoint_plan_prefers_source_json_for_structured_stats(
 
     // WHEN: checkpoint replay requests structured output, with or without JSON output.
     let writer = snapshot.create_checkpoint_writer(&engine)?;
-    let actual = json_rows(
-        &execute(&engine, writer.declarative_checkpoint_data_plan(&engine)?)?,
-        false,
-    )?;
+    let actual = json_rows(&checkpoint_batches(&writer, &engine, true)?, false)?;
 
     // THEN: the JSON column wins even when NULL; native-only sources still retain their stats.
     let add = &actual.iter().find(|row| row.get("add").is_some()).unwrap()["add"];
@@ -228,8 +226,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
     assert_eq!(snapshot.log_segment().checkpoint_version, Some(1));
     // WHEN: replay reconstructs all actions and applies the configured retention.
     let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
-    let plan = writer.declarative_checkpoint_data_plan(&engine)?;
-    let actual = execute(&engine, plan)?;
+    let actual = checkpoint_batches(&writer, &engine, true)?;
     // THEN: current actions survive, while superseded and expired actions are omitted.
     #[rustfmt::skip]
     let domain_contents: &[&str] = if clustered { &[

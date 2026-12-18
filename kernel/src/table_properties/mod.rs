@@ -23,6 +23,8 @@ use crate::{KernelError, Version};
 mod config;
 mod deserialize;
 mod interval;
+#[cfg(feature = "declarative-plans")]
+pub(crate) use config::parse_parquet_format_version;
 pub(crate) use config::{
     canonicalize_property_batch_for_create, canonicalize_property_batch_for_update,
     is_delta_property_key, is_table_feature_signal_key, strip_table_feature_signal_prefix,

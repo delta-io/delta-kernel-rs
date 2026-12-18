@@ -310,7 +310,7 @@ mod tests {
     async fn checkpoint_sampling_stops_after_first_add_batch(
         #[case] has_collations: bool,
     ) -> Result<()> {
-        let (_, engine, snapshot) = checkpoint_table(false, false).await?;
+        let (_, engine, snapshot) = checkpoint_table(false, true, false).await?;
         let stats = if has_collations {
             json!({ COLLATION_STATS: { "ICU.en_US.72": {} } })
         } else {
@@ -348,7 +348,7 @@ mod tests {
     async fn checkpoint_omits_unsampled_identifiers_without_relabeling_bounds(
         #[case] write_json: bool,
     ) -> Result<()> {
-        let (_, engine, snapshot) = checkpoint_table(write_json, false).await?;
+        let (_, engine, snapshot) = checkpoint_table(write_json, true, false).await?;
         let writer = checkpoint_writer(snapshot, &engine)?;
         let (batches, output_schema) =
             writer.checkpoint_data_with_schema(&engine, Default::default())?;
@@ -395,7 +395,7 @@ mod tests {
     #[case::v2_sidecar_smoke(true)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn checkpoint_collation_bounds_round_trip(#[case] sidecars: bool) -> Result<()> {
-        let (store, engine, _) = checkpoint_table(false, sidecars).await?;
+        let (store, engine, _) = checkpoint_table(false, true, sidecars).await?;
         for version in 1..=if sidecars { 1 } else { 2 } {
             if version == 2 {
                 commit(
@@ -406,13 +406,14 @@ mod tests {
                 .await;
             }
             let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
-            let writer = checkpoint_writer(snapshot, &engine)?;
-            let written = if sidecars {
-                writer.write_v2_checkpoint_with_sidecars(&engine, 1, Default::default())?
+            if sidecars {
+                let writer = checkpoint_writer(snapshot, &engine)?;
+                let written =
+                    writer.write_v2_checkpoint_with_sidecars(&engine, 1, Default::default())?;
+                writer.finalize(&engine, &written.last_checkpoint_stats)?;
             } else {
-                writer.write_checkpoint_without_sidecars(&engine, Default::default())?
-            };
-            writer.finalize(&engine, &written.last_checkpoint_stats)?;
+                snapshot.checkpoint(&engine, None)?;
+            }
             let reloaded = Snapshot::builder_for("memory:///").build(&engine)?;
             assert_eq!(reloaded.log_segment().checkpoint_version, Some(version));
             let scan = reloaded.scan_builder().build()?;
@@ -427,6 +428,45 @@ mod tests {
                     .map_err(KernelError::from)?;
                 assert_sampled_bounds(&stats, &bounds);
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[case::structured_stats_rejected(true)]
+    #[case::json_only_stats_written(false)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_collations_reject_struct_stats(#[case] write_struct: bool) -> Result<()> {
+        fn log_files(
+            engine: &dyn Engine,
+            snapshot: &Snapshot,
+        ) -> KernelResult<Vec<crate::FileMeta>> {
+            engine
+                .storage_handler()
+                .list_from(&snapshot.log_segment().log_root, None)?
+                .collect()
+        }
+
+        // GIVEN: a collated V2 table with JSON stats and optionally structured stats.
+        let (_, engine, snapshot) = checkpoint_table(true, write_struct, true).await?;
+        let before = log_files(&engine, &snapshot)?;
+        // WHEN: the snapshot writes its default V2 checkpoint through the plan executor.
+        let result = snapshot.checkpoint(&engine, None);
+        // THEN: structured stats are rejected without writing any files; JSON-only succeeds.
+        if write_struct {
+            test_utils::assert_result_error_with_message(
+                result,
+                "Structured V2 checkpoint statistics are not supported for tables with collations",
+            );
+            assert_eq!(log_files(&engine, &snapshot)?, before);
+        } else {
+            result?;
+            let reloaded = Snapshot::builder_for("memory:///").build(&engine)?;
+            assert_eq!(
+                reloaded.log_segment().checkpoint_version,
+                Some(snapshot.version())
+            );
         }
         Ok(())
     }
@@ -735,7 +775,8 @@ mod tests {
 
     async fn checkpoint_table(
         write_json: bool,
-        sidecars: bool,
+        write_struct: bool,
+        v2_enabled: bool,
     ) -> Result<(Arc<DynObjectStore>, SyncEngine, SnapshotRef)> {
         let store: Arc<DynObjectStore> = Arc::new(InMemory::new());
         let engine = SyncEngine::new_with_store(store.clone());
@@ -749,7 +790,10 @@ mod tests {
                 "delta.checkpoint.writeStatsAsJson".into(),
                 write_json.to_string(),
             ),
-            ("delta.checkpoint.writeStatsAsStruct".into(), "true".into()),
+            (
+                "delta.checkpoint.writeStatsAsStruct".into(),
+                write_struct.to_string(),
+            ),
         ]);
         let metadata = Metadata::try_new(
             None,
@@ -759,10 +803,13 @@ mod tests {
             0,
             config,
         )?;
-        let protocol = if sidecars {
-            Protocol::try_new_modern(["v2Checkpoint"], ["v2Checkpoint", "collations"])?
+        let protocol = if v2_enabled {
+            Protocol::try_new_modern(
+                ["v2Checkpoint"],
+                ["v2Checkpoint", "collations", "domainMetadata"],
+            )?
         } else {
-            Protocol::try_new_modern(Vec::<&str>::new(), ["collations"])?
+            Protocol::try_new_modern(Vec::<&str>::new(), ["collations", "domainMetadata"])?
         };
         let adds: Vec<_> = samples()
             .into_iter()
@@ -869,7 +916,12 @@ mod tests {
         snapshot: SnapshotRef,
         engine: &dyn Engine,
     ) -> KernelResult<CheckpointWriter> {
-        let schema_context = CheckpointWriter::checkpoint_schema_context(&snapshot, engine)?;
+        let schema_context = CheckpointWriter::checkpoint_schema_context(
+            &snapshot,
+            engine,
+            #[cfg(feature = "declarative-plans")]
+            None,
+        )?;
         let read_schema = build_checkpoint_read_schema(
             &schema_context.checkpoint_base_schema,
             &schema_context.stats_schema,
@@ -880,6 +932,15 @@ mod tests {
             snapshot,
             schema_context,
             read_schema,
+            file_actions_per_sidecar_hint: None,
+            #[cfg(feature = "declarative-plans")]
+            executor: None,
+            #[cfg(feature = "declarative-plans")]
+            write_report: None,
+            #[cfg(feature = "declarative-plans")]
+            checkpoint_schema: None,
+            #[cfg(feature = "declarative-plans")]
+            with_sidecars: false,
         })
     }
 

@@ -110,6 +110,18 @@ impl CheckpointMetrics {
         result
     }
 
+    #[cfg(feature = "declarative-plans")]
+    pub(super) fn record_plan_output(&self, bytes: i64, sidecars: i64) {
+        if let Some(counters) = &self.0 {
+            counters
+                .bytes_written
+                .store(bytes.max(0) as u64, Ordering::Relaxed);
+            counters
+                .num_sidecars_written
+                .store(sidecars.max(0) as u64, Ordering::Relaxed);
+        }
+    }
+
     fn record_input(&self, batch: &ActionsBatch) {
         let Some(counters) = &self.0 else { return };
         let rows = if batch.is_log_batch {
