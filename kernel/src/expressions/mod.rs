@@ -209,6 +209,30 @@ pub enum UnaryExpressionOp {
     /// `MAP_LEN(map)`: the number of entries in a map, as an INTEGER. A NULL map yields NULL. An
     /// empty map yields `0`. A non-map input is an error.
     MapLen,
+    /// Resolve a file path against its table root.
+    ///
+    /// The input is a struct containing `table_root: STRING` and `path: STRING`. The result is a
+    /// struct with `absolute_path: STRING` and `relative_path: STRING`, nullable when the absolute
+    /// path is outside `table_root`. A path beginning with a hierarchical scheme (`scheme:/...`) is
+    /// parsed as an absolute URL. Other paths, including names like `a:b.parquet`, are decoded,
+    /// re-encoded and appended to the root.
+    ///
+    /// As specified by [RFC 3986 section 4.2], a literal `scheme:/...` cannot be distinguished from
+    /// an absolute URI. Writers must encode the colon as `%3A` or prefix the relative path with
+    /// `./`. Relative action paths must be URI-encoded: `%XX` is interpreted as an escape. Valid
+    /// UTF-8 paths in absolute URLs are canonicalized to Kernel URI path encoding so they match
+    /// [`UriEncodeFileLocation`](Self::UriEncodeFileLocation)-encoded listing paths. Host names are
+    /// compared case-insensitively. A different scheme with the same authority and table-root path
+    /// is rejected because it may name the same location.
+    ///
+    /// [RFC 3986 section 4.2]: https://datatracker.ietf.org/doc/html/rfc3986#section-4.2
+    ResolveFilePath,
+    /// Resolve a deletion-vector descriptor against its table root.
+    ///
+    /// The input is a struct containing `table_root: STRING` and
+    /// `deletionVector: DeletionVectorDescriptor`. The result is the same path-info struct as
+    /// [`Self::ResolveFilePath`]. Inline or null descriptors produce null path fields.
+    DeletionVectorPath,
 }
 
 impl UnaryExpressionOp {
@@ -1468,6 +1492,8 @@ impl Display for UnaryExpressionOp {
             ToJson { .. } => write!(f, "TO_JSON"),
             UriEncodeFileLocation => write!(f, "URI_ENCODE_FILE_LOCATION"),
             MapLen => write!(f, "MAP_LEN"),
+            ResolveFilePath => write!(f, "RESOLVE_FILE_PATH"),
+            DeletionVectorPath => write!(f, "DELETION_VECTOR_PATH"),
         }
     }
 }
