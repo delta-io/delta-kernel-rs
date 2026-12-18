@@ -320,7 +320,8 @@ pub enum V2CheckpointConfig {
         /// `EngineData` batch contains 100 file actions, all 100 will be written to one sidecar.
         ///
         /// When `None`, kernel uses [`DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT`] (50,000) as the
-        /// default.
+        /// default on the handler-based path. Without a size hint, a full plan executor chooses
+        /// the file boundaries.
         file_actions_per_sidecar_hint: Option<usize>,
     },
 }
@@ -391,6 +392,8 @@ pub struct CheckpointWriter {
     write_report: Option<DeclarativeCheckpointWriteReport>,
     #[cfg(feature = "declarative-plans")]
     checkpoint_schema: Option<SchemaRef>,
+    #[cfg(feature = "declarative-plans")]
+    with_sidecars: bool,
 }
 
 impl std::fmt::Debug for CheckpointWriter {
@@ -458,6 +461,8 @@ impl CheckpointWriter {
         Ok(Self {
             version: version_as_i64(snapshot.version())?,
             snapshot,
+            #[cfg(feature = "declarative-plans")]
+            with_sidecars: schema_context.is_v2,
             schema_context,
             read_schema,
             file_actions_per_sidecar_hint,
@@ -714,6 +719,13 @@ impl CheckpointWriter {
             .table_configuration()
             .is_feature_supported(&TableFeature::V2Checkpoint);
 
+        #[cfg(feature = "declarative-plans")]
+        let executor = match spec {
+            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+                file_actions_per_sidecar_hint: Some(_),
+            })) => None,
+            _ => Self::checkpoint_executor(&snapshot, engine),
+        };
         let (mode, hint) = match spec {
             Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
                 file_actions_per_sidecar_hint,
@@ -723,6 +735,10 @@ impl CheckpointWriter {
                     file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT),
                 ),
             ),
+            #[cfg(feature = "declarative-plans")]
+            None if v2_supported && executor.is_some() => {
+                (CheckpointWriteMode::V2WithSidecars, None)
+            }
             _ if v2_supported => (CheckpointWriteMode::V2WithoutSidecars, None),
             _ => (CheckpointWriteMode::V1, None),
         };
@@ -731,8 +747,6 @@ impl CheckpointWriter {
         snapshot
             .table_configuration()
             .ensure_read_write_supported()?;
-        #[cfg(feature = "declarative-plans")]
-        let executor = Self::checkpoint_executor(&snapshot, engine);
         let writer = Self::build(
             snapshot,
             engine,
@@ -741,7 +755,11 @@ impl CheckpointWriter {
             executor.as_deref(),
         )?;
         #[cfg(feature = "declarative-plans")]
-        let writer = Self { executor, ..writer };
+        let writer = Self {
+            executor,
+            with_sidecars: mode == CheckpointWriteMode::V2WithSidecars,
+            ..writer
+        };
         Ok(writer)
     }
 
@@ -751,9 +769,9 @@ impl CheckpointWriter {
         engine: &dyn Engine,
     ) -> Option<Arc<dyn PlanExecutor>> {
         let config = snapshot.table_configuration();
-        if config.is_feature_supported(&TableFeature::V2Checkpoint)
-            || (config.has_collations_feature()
-                && snapshot.table_properties().should_write_stats_as_struct())
+        if !config.is_feature_supported(&TableFeature::V2Checkpoint)
+            && config.has_collations_feature()
+            && snapshot.table_properties().should_write_stats_as_struct()
         {
             return None;
         }

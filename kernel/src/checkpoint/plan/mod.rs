@@ -1,4 +1,4 @@
-//! Single-part checkpoint reconstruction using shared metadata planning and action replay.
+//! Declarative checkpoint reconstruction and writing using shared metadata planning and replay.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -10,8 +10,8 @@ use super::{CheckpointInfo, CheckpointWriter, LastCheckpointHintStats, WrittenCh
 use crate::action_reconciliation::RetentionCalculator as _;
 use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
-use crate::actions::{Metadata, Protocol};
-use crate::expressions::{Expression as Expr, Predicate, col, column_name, lit};
+use crate::actions::{CHECKPOINT_METADATA_FIELD, CheckpointMetadata, Metadata, Protocol};
+use crate::expressions::{Expression as Expr, Predicate, col, column_name, lit, null_lit};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::metrics::{
     CheckpointHintWriteMetrics, CheckpointWriteMetrics, DeclarativeCheckpointHintWriteOutcome,
@@ -21,8 +21,11 @@ use crate::metrics::{
 use crate::plans::ir::nodes::{Agg, StatsAgg, WriteParquet};
 use crate::plans::{IoOperation, Operation, Plan, PlanBuilder, PlanExecutor, PlanExecutorExt};
 use crate::scan::{PartitionValuesOptions, StatsOptions};
-use crate::schema::{SchemaRef, ToSchema};
+use crate::schema::{DataType, SchemaRef, ToSchema, schema_ref};
 use crate::struct_patch::ProjectionStructPatchBuilder;
+use crate::table_properties::{
+    ParquetCompressionCodec, ParquetDataPageFormat, parse_parquet_format_version,
+};
 use crate::{
     DeltaError, Engine, Error, FileMeta, FileMetaRaw, KernelError, KernelResult, Result,
     SnapshotRef, Version,
@@ -36,17 +39,24 @@ const NUM_ADDS: &str = "numOfAddFiles";
 const NUM_PROTOCOLS: &str = "numProtocols";
 const NUM_METADATA: &str = "numMetadata";
 const NUM_REMOVES: &str = "numRemoves";
+const NUM_SIDECARS: &str = "numSidecars";
+const SIDECAR_BYTES: &str = "sidecarBytes";
+
+mod sidecars;
 
 impl CheckpointWriter {
-    /// Writes and validates a V1 checkpoint, then atomically publishes its `_last_checkpoint` hint
+    /// Writes and validates a checkpoint, then atomically publishes its `_last_checkpoint` hint
     /// unless this writer's snapshot records a newer checkpoint.
     ///
     /// Uses the table's checkpoint statistics settings and partition schema.
-    /// Fails if this version is checkpointed or the target file exists.
-    /// The executor must write hints atomically. If the hint write fails, the checkpoint remains.
+    /// Writes a classic-named Parquet root, with Parquet sidecars for V2 tables. The executor
+    /// chooses the sidecar file boundaries. Files are not overwritten.
+    /// V2 defaults to Snappy compression and structured statistics. For tables with collations,
+    /// explicitly disable structured checkpoint statistics to use this writer.
+    /// A failure can leave completed files. If hint publication fails, the checkpoint remains.
     ///
-    /// Returns a new snapshot with the written checkpoint and its metadata cached. If a newer
-    /// hint prevents publication, returns the original snapshot.
+    /// The returned snapshot retains the published hint. Inline checkpoints also cache their
+    /// full schema. If a newer hint prevents publication, returns the original snapshot.
     ///
     /// Emits exactly one [`crate::metrics::MetricEvent::DeclarativeCheckpointWriteCompleted`] for
     /// every outcome, with stage timings, validated output and hint outcome, including partial
@@ -119,10 +129,8 @@ impl CheckpointWriter {
                 emit_declarative_checkpoint_write_completed(&report);
                 if report.outcome == DeclarativeCheckpointWriteOutcome::FileAlreadyExists
                     && let Error::Kernel(source) = &error
-                    && matches!(
-                        source.without_backtrace(),
-                        KernelError::FileAlreadyExists(_)
-                    )
+                    && let KernelError::FileAlreadyExists(path) = source.without_backtrace()
+                    && (!self.with_sidecars || path == self.checkpoint_path()?.as_str())
                 {
                     return Ok(None);
                 }
@@ -177,6 +185,9 @@ impl CheckpointWriter {
                 Arc::new(snapshot)
             });
         };
+        if self.with_sidecars {
+            return Ok(snapshot.with_new_checkpoint_hint(hint));
+        }
         Ok(snapshot.with_new_checkpoint_info(CheckpointInfo {
             checkpoint_type: self.checkpoint_type(),
             leaf_checkpoint_schema: schema,
@@ -193,8 +204,7 @@ impl CheckpointWriter {
         metrics: &CheckpointMetrics,
         report: &mut DeclarativeCheckpointWriteReport,
     ) -> Result<(WrittenCheckpointInfo, SchemaRef)> {
-        if !self.schema_context.is_v2
-            && let Some(checkpoint) = self.snapshot.log_segment().listed.checkpoint_parts.first()
+        if let Some(checkpoint) = self.snapshot.log_segment().listed.checkpoint_parts.first()
             && checkpoint.version == self.snapshot.version()
         {
             report.outcome = DeclarativeCheckpointWriteOutcome::FileAlreadyExists;
@@ -208,11 +218,11 @@ impl CheckpointWriter {
         let (plan, schema) = planned?;
         let result = Self::execute_checkpoint_plan(executor, plan, report)?;
         report.outcome = DeclarativeCheckpointWriteOutcome::ValidationError;
-        metrics.record_plan_output(result.statistics.size_in_bytes, 0);
-        Ok((
-            result.validate(self.snapshot.version(), &self.checkpoint_path()?)?,
-            schema,
-        ))
+        metrics.record_plan_output(
+            result.statistics.size_in_bytes,
+            result.num_sidecars.unwrap_or_default(),
+        );
+        Ok((result.validate(self)?, schema))
     }
 
     fn build_checkpoint_plan(
@@ -220,9 +230,22 @@ impl CheckpointWriter {
         engine: &dyn Engine,
         executor: &dyn PlanExecutor,
         report: &mut DeclarativeCheckpointWriteReport,
-    ) -> KernelResult<(Plan, SchemaRef)> {
+    ) -> Result<(Plan, SchemaRef)> {
+        if self.schema_context.is_v2
+            && self.write_struct_stats()
+            && self.snapshot.table_configuration().has_collations_feature()
+        {
+            return Err(KernelError::unsupported(
+                "Structured V2 checkpoint statistics are not supported for tables with collations",
+            )
+            .into());
+        }
         let predecessor = self.get_or_load_checkpoint_info(engine, Some(executor), report)?;
-        let (result, schema) = self.single_part_checkpoint_plan(predecessor, report)?;
+        let (result, schema) = if self.with_sidecars {
+            self.sidecar_checkpoint_plan(predecessor, report)?
+        } else {
+            self.single_part_checkpoint_plan(predecessor, report)?
+        };
         let plan = result.build()?;
         report.planning.num_plan_nodes = plan.nodes.len() as u64;
         Ok((plan, schema))
@@ -234,31 +257,29 @@ impl CheckpointWriter {
         report: &mut DeclarativeCheckpointWriteReport,
     ) -> KernelResult<(PlanBuilder, SchemaRef)> {
         let actions = self.log_replay_plan_for(ActionSet::ALL, predecessor, report)?;
-        let checkpoint_schema = actions.schema().clone();
-        let write = WriteParquet::new(checkpoint_schema.clone(), self.checkpoint_path()?)
-            .with_stats_agg([
-                StatsAgg::new(NUM_ACTIONS, Agg::count_star()),
-                StatsAgg::new(NUM_ADDS, Agg::count(column_name!("add"))),
-                StatsAgg::new(NUM_REMOVES, Agg::count(column_name!("remove"))),
-                StatsAgg::new("protocol", Agg::first_non_null(column_name!("protocol"))),
-                StatsAgg::new("metaData", Agg::first_non_null(column_name!("metaData"))),
-                StatsAgg::new(NUM_PROTOCOLS, Agg::count(column_name!("protocol"))),
-                StatsAgg::new(NUM_METADATA, Agg::count(column_name!("metaData"))),
-            ]);
-        let written = PlanBuilder::write_parquet([actions], write)?;
-        let result = written.project(
-            Expr::struct_from([
-                Expr::struct_from([col!(NUM_ACTIONS), col!("size"), col!(NUM_ADDS)]),
-                Expr::struct_from([col!("location"), col!("size"), col!("last_modified")]),
-                col!("protocol"),
-                col!("metaData"),
-                col!(NUM_PROTOCOLS),
-                col!(NUM_METADATA),
-                col!(NUM_REMOVES),
-            ]),
-            CheckpointResult::schema_ref().clone(),
+        let actions = if self.schema_context.is_v2 {
+            self.with_checkpoint_metadata(actions)?
+        } else {
+            actions
+        };
+        let schema = actions.schema().clone();
+        let stats = root_aggregates().into_iter().chain(file_aggregates());
+        let mut write =
+            WriteParquet::new(schema.clone(), self.checkpoint_path()?).with_stats_agg(stats);
+        if self.schema_context.is_v2 {
+            let (codec, page) = self.parquet_options()?;
+            write = write
+                .with_compression_codec(codec)
+                .with_data_page_format(page);
+        }
+        let root = PlanBuilder::write_parquet([actions], write)?;
+        let result = checkpoint_result(
+            root,
+            col!(NUM_ACTIONS),
+            col!("size"),
+            null_lit(DataType::LONG),
         )?;
-        Ok((result, checkpoint_schema))
+        Ok((result, schema))
     }
 
     fn execute_checkpoint_plan(
@@ -337,11 +358,6 @@ impl CheckpointWriter {
         executor: Option<&dyn PlanExecutor>,
         report: &mut DeclarativeCheckpointWriteReport,
     ) -> KernelResult<Option<Arc<CheckpointInfo>>> {
-        if self.schema_context.is_v2 {
-            return Err(KernelError::unsupported(
-                "This plan requires a V1 checkpoint writer",
-            ));
-        }
         self.snapshot
             .checkpoint_info_for_plan(engine, executor)
             .map(|resolved| {
@@ -361,19 +377,24 @@ impl CheckpointWriter {
             .metadata_planner(actions)?
             .with_checkpoint_info(predecessor);
         let result = planner.replay();
-        let metrics = planner.report();
-        report.planning.total_json_bytes = metrics.total_json_bytes;
-        report.planning.total_parquet_bytes = metrics.total_parquet_bytes;
-        report.planning.commit_start_version = metrics.commit_start_version;
-        report.planning.commit_end_version = metrics.commit_end_version;
-        result?
-            // Retention follows replay so expired removes and deleted domains still
-            // suppress older state.
-            .filter(Predicate::and(
+        report.planning.record_replay(planner.report());
+        // Retention follows replay so expired tombstones still suppress older state.
+        let plan = result?;
+        let retention = if actions.contains_non_content_actions() {
+            non_content_retention_predicate(self.get_transaction_expiration_timestamp()?)
+        } else {
+            Predicate::TRUE
+        };
+        if actions.contains_content_actions() {
+            plan.filter(Predicate::and(
                 file_retention_predicate(self.deleted_file_retention_timestamp()?),
-                non_content_retention_predicate(self.get_transaction_expiration_timestamp()?),
+                retention,
             ))?
             .project_patch(checkpoint_file_projection)
+        } else {
+            plan.filter(retention)?
+                .project_patch(|patch| patch.drop(VERSION))
+        }
     }
 
     /// Configures metadata replay using this writer's output representations and schemas.
@@ -381,7 +402,10 @@ impl CheckpointWriter {
         let context = &self.schema_context;
         let config = self.snapshot.table_configuration();
         let segment = self.snapshot.log_segment();
-        let write_struct_stats = context.stats_config.write_stats_as_struct;
+        if !actions.contains_content_actions() {
+            return Ok(MetadataPlanner::new(segment, actions, false));
+        }
+        let write_struct_stats = self.write_struct_stats();
         // TODO(#4276): Support Z85-encoded VARIANT bounds in synthesized JSON stats.
         let stats = StatsOptions {
             synthesize_json: context.stats_config.write_stats_as_json,
@@ -415,6 +439,41 @@ impl CheckpointWriter {
                 ),
         )
     }
+
+    fn write_struct_stats(&self) -> bool {
+        self.table_properties()
+            .checkpoint_write_stats_as_struct
+            .unwrap_or(self.schema_context.is_v2)
+    }
+
+    fn parquet_options(&self) -> KernelResult<(ParquetCompressionCodec, ParquetDataPageFormat)> {
+        let props = self.snapshot.table_properties();
+        let page_format = match props.parquet_format_version.as_deref() {
+            None => ParquetDataPageFormat::DataPageV1,
+            Some(version) => parse_parquet_format_version(version).ok_or_else(|| {
+                KernelError::unsupported(format!("Unsupported Parquet format version {version}"))
+            })?,
+        };
+        let codec = props
+            .parquet_compression_codec
+            .unwrap_or(ParquetCompressionCodec::Snappy);
+        Ok((codec, page_format))
+    }
+
+    fn with_checkpoint_metadata(&self, actions: PlanBuilder) -> KernelResult<PlanBuilder> {
+        let schema = actions
+            .schema()
+            .add([CHECKPOINT_METADATA_FIELD.clone()])?
+            .into();
+        let metadata = PlanBuilder::values(
+            schema_ref! { (&CHECKPOINT_METADATA_FIELD) },
+            vec![vec![CheckpointMetadata::new(self.version, None).into()]],
+        )?;
+        PlanBuilder::union_all([
+            align_schema(actions, &schema)?,
+            align_schema(metadata, &schema)?,
+        ])
+    }
 }
 
 #[derive(Debug, delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
@@ -433,10 +492,13 @@ struct CheckpointResult {
     num_protocols: i64,
     num_metadata: i64,
     num_removes: i64,
+    num_sidecars: Option<i64>,
 }
 
 impl CheckpointResult {
-    fn validate(self, version: Version, expected_root: &Url) -> Result<WrittenCheckpointInfo> {
+    fn validate(self, writer: &CheckpointWriter) -> Result<WrittenCheckpointInfo> {
+        let version = writer.snapshot.version();
+        let expected_root = writer.checkpoint_path()?;
         if self.num_protocols != 1
             || self.num_metadata != 1
             || self.protocol.is_none()
@@ -507,20 +569,47 @@ impl CheckpointResult {
                 .try_into()
                 .map_err(|_| DeltaError::log_failed_integrity(version, "Negative root size"))?,
         );
-        if root.location != *expected_root {
+        if root.location != expected_root {
             return Err(DeltaError::log_failed_integrity(
                 version,
                 "Checkpoint root does not match this writer",
             )
             .into());
         }
-        if statistics.size_in_bytes != self.root.size {
+        let num_sidecars = self.num_sidecars.unwrap_or_default();
+        if self.num_sidecars.is_some() {
+            let files = self.num_removes + statistics.num_of_add_files;
+            let available = non_add_actions - self.num_removes - 2;
+            if !(i64::from(files > 0)..=files.min(available)).contains(&num_sidecars) {
+                return Err(DeltaError::log_failed_integrity(
+                    version,
+                    "Invalid checkpoint sidecar count",
+                )
+                .into());
+            }
+        }
+        if (num_sidecars == 0 && statistics.size_in_bytes != self.root.size)
+            || (num_sidecars > 0 && statistics.size_in_bytes <= self.root.size)
+        {
             return Err(DeltaError::log_failed_integrity(
                 version,
                 &format!(
                     "Checkpoint byte count does not match root file: statistics={}, root={}",
                     statistics.size_in_bytes, self.root.size,
                 ),
+            )
+            .into());
+        }
+        if writer.schema_context.is_v2
+            && let Some(stats) = writer
+                .snapshot
+                .crc_at_version()
+                .and_then(|crc| crc.file_stats())
+            && stats.num_files() != statistics.num_of_add_files
+        {
+            return Err(DeltaError::log_failed_integrity(
+                version,
+                "Checkpoint Add count does not match the CRC",
             )
             .into());
         }
@@ -532,7 +621,7 @@ impl CheckpointResult {
                 num_of_add_files: statistics.num_of_add_files,
             },
             num_remove_files: self.num_removes as u64,
-            num_sidecars: 0,
+            num_sidecars: num_sidecars as u64,
         })
     }
 }
@@ -543,9 +632,8 @@ impl LastCheckpointHintStats {
         version: Version,
         checkpoint_schema: SchemaRef,
     ) -> KernelResult<LastCheckpointHint> {
-        let schema_json = serde_json::to_string(&checkpoint_schema)?;
-        let checkpoint_schema = (schema_json.encode_utf16().count() <= CHECKPOINT_SCHEMA_THRESHOLD)
-            .then_some(checkpoint_schema);
+        let checkpoint_schema =
+            checkpoint_schema_json(&checkpoint_schema)?.map(|_| checkpoint_schema);
         Ok(LastCheckpointHint {
             version,
             size: self.num_actions,
@@ -561,6 +649,60 @@ impl LastCheckpointHintStats {
             amt_checkpoint: None,
         })
     }
+}
+
+fn checkpoint_schema_json(schema: &SchemaRef) -> KernelResult<Option<String>> {
+    let json = serde_json::to_string(schema)?;
+    Ok((json.encode_utf16().count() <= CHECKPOINT_SCHEMA_THRESHOLD).then_some(json))
+}
+
+fn align_schema(input: PlanBuilder, schema: &SchemaRef) -> KernelResult<PlanBuilder> {
+    let expr = Expr::struct_from(schema.fields().map(|field| {
+        if input.schema().contains(field.name()) {
+            Expr::column([field.name()])
+        } else {
+            null_lit(field.data_type().clone())
+        }
+    }));
+    input.project(expr, schema.clone())
+}
+
+fn checkpoint_result(
+    written: PlanBuilder,
+    num_actions: Expr,
+    size_in_bytes: Expr,
+    num_sidecars: Expr,
+) -> KernelResult<PlanBuilder> {
+    written.project(
+        Expr::struct_from([
+            Expr::struct_from([num_actions, size_in_bytes, col!(NUM_ADDS)]),
+            Expr::struct_from([col!("location"), col!("size"), col!("last_modified")]),
+            col!("protocol"),
+            col!("metaData"),
+            col!(NUM_PROTOCOLS),
+            col!(NUM_METADATA),
+            col!(NUM_REMOVES),
+            num_sidecars,
+        ]),
+        CheckpointResult::schema_ref().clone(),
+    )
+}
+
+fn root_aggregates() -> [StatsAgg; 5] {
+    [
+        StatsAgg::new(NUM_ACTIONS, Agg::count_star()),
+        StatsAgg::new("protocol", Agg::first_non_null(column_name!("protocol"))),
+        StatsAgg::new("metaData", Agg::first_non_null(column_name!("metaData"))),
+        StatsAgg::new(NUM_PROTOCOLS, Agg::count(column_name!("protocol"))),
+        StatsAgg::new(NUM_METADATA, Agg::count(column_name!("metaData"))),
+    ]
+}
+
+fn file_aggregates() -> [StatsAgg; 2] {
+    [
+        StatsAgg::new(NUM_ADDS, Agg::count(column_name!("add"))),
+        StatsAgg::new(NUM_REMOVES, Agg::count(column_name!("remove"))),
+    ]
 }
 
 fn elapsed_ns(start: Instant) -> u64 {

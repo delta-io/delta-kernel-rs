@@ -47,6 +47,8 @@ use crate::expressions::ColumnName;
 #[cfg(feature = "declarative-plans")]
 use crate::expressions::lit;
 use crate::incremental_scan::IncrementalScanBuilder;
+#[cfg(feature = "declarative-plans")]
+use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::ActionsBatch;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::log_segment::{CheckpointReadOptions, LastManifestCommitResolution};
@@ -2086,9 +2088,11 @@ impl Snapshot {
     ///
     /// # Parameters
     /// - `engine`: Engine for data processing and I/O
-    /// - `spec`: Checkpoint format specification. `None` uses the default checkpoint settings
-    ///   (auto-detecting V1/V2 from table features). For V2 checkpoints, the default is to not
-    ///   write sidecar files.
+    /// - `spec`: Checkpoint format override. Without an override, the table's `v2Checkpoint`
+    ///   feature selects V2; otherwise the writer defaults to V1. With a full plan executor,
+    ///   default V2 writes use Parquet sidecars. Without one, default V2 writes are inline. V2
+    ///   writes use classic-named Parquet roots, and an explicit sidecar sizing hint uses the
+    ///   handler-based path.
     ///
     /// # Errors
     /// - If Kernel does not support reading or writing the table.
@@ -2098,10 +2102,10 @@ impl Snapshot {
     /// - If `CheckpointSpec::V1` is used but the table supports `v2Checkpoint` feature. Note: the
     ///   Delta protocol permits writing V1 checkpoints to such tables; this is a kernel limitation.
     /// - If `file_actions_per_sidecar_hint` is `Some(0)`.
-    /// - If the checkpoint write fails (e.g. I/O, parquet write). A `FileAlreadyExists` error is
-    ///   not propagated; it returns [`CheckpointWriteResult::AlreadyExists`] instead. Note: this
-    ///   also fires on the (unlikely) case of a sidecar UUID filename collision, where
-    ///   it should ideally surface as an error. Tracked in
+    /// - If the checkpoint write fails. A root file collision returns
+    ///   [`CheckpointWriteResult::AlreadyExists`]. The handler-based writer also returns
+    ///   this result on a sidecar UUID collision, while the plan executor reports an error.
+    ///   See
     ///   <https://github.com/delta-io/delta-kernel-rs/issues/2503>.
     ///
     /// Note:
@@ -2182,8 +2186,14 @@ impl Snapshot {
 
     #[cfg(feature = "declarative-plans")]
     pub(crate) fn with_new_checkpoint_info(mut self, info: CheckpointInfo) -> SnapshotRef {
-        self.log_segment.last_checkpoint_metadata = Some(info.last_checkpoint().clone());
+        let hint = info.last_checkpoint().clone();
         self.checkpoint_info = OnceLock::from(Some(Arc::new(info)));
+        self.with_new_checkpoint_hint(hint)
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn with_new_checkpoint_hint(mut self, hint: LastCheckpointHint) -> SnapshotRef {
+        self.log_segment.last_checkpoint_metadata = Some(hint);
         Arc::new(self)
     }
 

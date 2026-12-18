@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use rstest::rstest;
 use serde_json::{Value, json};
-use url::Url;
 
 use super::CheckpointResult;
+use super::write_tests::checkpoint_table;
 use crate::actions::Protocol;
 use crate::arrow::array::{AsArray as _, StringArray, StructArray};
 use crate::arrow::record_batch::RecordBatch;
@@ -150,14 +150,36 @@ fn checkpoint_result_rejects_hidden_children_of_null_payload(
     // THEN: child values cannot hide the required parent's NULL.
     if matches!(field, "protocol" | "metaData") {
         let result = result?;
-        let expected_root = Url::parse(&result.root.location)?;
+        let (_table, snapshot, engine) = checkpoint_table("empty", None)?;
+        let writer = snapshot.create_checkpoint_writer(&engine)?;
         super::hint_tests::assert_checkpoint_integrity_error(
-            result.validate(0, &expected_root).unwrap_err(),
+            result.validate(&writer).unwrap_err(),
             0,
             "payload present=false",
         );
     } else {
         ::test_utils::assert_result_error_with_message(result, "cannot be null");
     }
+    Ok(())
+}
+
+#[test]
+fn checkpoint_result_rejects_crc_add_count_mismatch() -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: an empty V2 table with a current CRC.
+    let (_table, snapshot, engine) = checkpoint_table("v2_empty", None)?;
+    let (_, snapshot) = snapshot.write_checksum(&engine)?;
+    let writer = snapshot.create_checkpoint_writer(&engine)?;
+    // WHEN: the result reports one Add.
+    let mut rows = result_rows()?;
+    rows[0]["root"]["location"] = json!(writer.checkpoint_path()?);
+    rows[0]["statistics"]["numActions"] = json!(4);
+    rows[0]["statistics"]["numOfAddFiles"] = json!(1);
+    let result = CheckpointResult::collect_batches(result_batches(result_batch(&rows)?, 1))?;
+    // THEN: validation rejects the mismatch with the snapshot's CRC.
+    super::hint_tests::assert_checkpoint_integrity_error(
+        result.validate(&writer).unwrap_err(),
+        0,
+        "Checkpoint Add count does not match the CRC",
+    );
     Ok(())
 }

@@ -20,7 +20,7 @@ use super::{
     IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, ISOLATION_LEVEL, LOG_RETENTION_DURATION,
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME, OPTIMIZE_WRITE,
     PARQUET_COMPRESSION_CODEC, PARQUET_FORMAT_VERSION, ParquetCompressionCodec,
-    RANDOM_PREFIX_LENGTH, RANDOMIZE_FILE_PREFIXES, ROW_TRACKING_SUSPENDED,
+    ParquetDataPageFormat, RANDOM_PREFIX_LENGTH, RANDOMIZE_FILE_PREFIXES, ROW_TRACKING_SUSPENDED,
     SET_TRANSACTION_RETENTION_DURATION, TARGET_FILE_SIZE, TUNE_FILE_SIZES_FOR_REWRITES,
     strip_check_constraint_prefix,
 };
@@ -523,8 +523,14 @@ fn validate_compression_codec(value: &str) -> Result<(), InvalidPropertyError> {
 
 /// Accepts protocol values `"1.0.0"` and `"2.MINOR.PATCH"` with numeric MINOR/PATCH.
 fn validate_parquet_format_version(value: &str) -> Result<(), InvalidPropertyError> {
+    parse_parquet_format_version(value)
+        .map(drop)
+        .ok_or(InvalidPropertyError::InvalidValue)
+}
+
+pub(crate) fn parse_parquet_format_version(value: &str) -> Option<ParquetDataPageFormat> {
     if value == "1.0.0" {
-        return Ok(());
+        return Some(ParquetDataPageFormat::DataPageV1);
     }
     let mut parts = value.split('.');
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
@@ -534,9 +540,9 @@ fn validate_parquet_format_version(value: &str) -> Result<(), InvalidPropertyErr
                 && minor.chars().all(|c| c.is_ascii_digit())
                 && patch.chars().all(|c| c.is_ascii_digit()) =>
         {
-            Ok(())
+            Some(ParquetDataPageFormat::DataPageV2)
         }
-        _ => Err(InvalidPropertyError::InvalidValue),
+        _ => None,
     }
 }
 

@@ -1,39 +1,57 @@
 use std::sync::Arc;
 
-use ::test_utils::table_builder::{FeatureSet, LogState, TableConfig, TestTable, TestTableBuilder};
+use ::test_utils::table_builder::{
+    FeatureSet, LogState, TableConfig, TestTable, TestTableBuilder, clustered,
+};
 use bytes::Bytes;
 use rstest::rstest;
 use url::Url;
 
 use super::CHECKPOINT_SCHEMA_THRESHOLD;
+use crate::actions::CHECKPOINT_METADATA_FIELD;
 use crate::checkpoint::tests::checkpoint_batches;
-use crate::checkpoint::{CheckpointSpec, SelectedCheckpointType};
+use crate::checkpoint::{CheckpointSpec, SelectedCheckpointType, V2CheckpointConfig};
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::engine::{CountingEngine, DelegatingEngine};
 use crate::last_checkpoint_hint::LastCheckpointHint;
+use crate::parquet::basic::Compression;
+use crate::parquet::file::reader::{FileReader as _, SerializedFileReader};
 use crate::path::ParsedLogPath;
-use crate::schema::DataType;
+use crate::plans::PlanBuilder;
+use crate::schema::{DataType, schema_ref};
 use crate::snapshot::CheckpointWriteResult;
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::load_test_table;
-use crate::unit_test_utils::plans::json_rows;
+use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
 use crate::{Engine, Error, KernelError, KernelResult, Snapshot, SnapshotRef};
 
 pub(super) fn checkpoint_table(
     state: &str,
     structured_stats: Option<bool>,
 ) -> Result<(TestTable, SnapshotRef, SyncEngine), Box<dyn std::error::Error>> {
-    let empty = matches!(state, "empty" | "oversized_schema");
+    let v2 = state.starts_with("v2_");
+    let empty = matches!(state, "empty" | "oversized_schema" | "v2_empty");
+    let predecessor = match state {
+        "predecessor" => Some(1),
+        "v2_predecessor" => Some(2),
+        _ => None,
+    };
     let log_state = if empty {
         LogState::with_latest_version(0)
     } else {
         LogState::with_latest_version(2)
-            .maybe_with_checkpoint_at((state == "predecessor").then_some(1))
+            .maybe_with_checkpoint_at(predecessor)
+            .with_sidecars_if_enabled(Some(1))
     };
+    let features = FeatureSet::new().domain_metadata().deletion_vectors();
     let builder = TestTableBuilder::new()
-        .with_features(FeatureSet::new().domain_metadata().deletion_vectors())
+        .with_features(if v2 {
+            features.v2_checkpoint()
+        } else {
+            features
+        })
         .with_log_state(log_state)
         .with_data(1, 1);
     let builder = if state == "oversized_schema" {
@@ -43,6 +61,8 @@ pub(super) fn checkpoint_table(
         builder
             .with_schema(schema.add([field])?.project(&["value", name.as_str()])?)
             .with_partition_columns([name])
+    } else if state == "v2_clustered" {
+        builder.with_data_layout(clustered())
     } else if state == "partitioned" {
         builder.with_partition_columns(["long_col"])
     } else {
@@ -360,58 +380,113 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
 }
 
 #[rstest]
-#[case::without_checkpoint(false)]
-#[case::with_checkpoint(true)]
-fn checkpoint_rejects_v2_output_without_io(
-    #[case] checkpoint_exists: bool,
+#[case::empty("v2_empty", None)]
+#[case::with_sidecars("v2_mixed", None)]
+#[case::clustered("v2_clustered", None)]
+#[case::inline("v2_mixed", Some(V2CheckpointConfig::NoSidecar))]
+#[case::predecessor("v2_predecessor", Some(V2CheckpointConfig::WithSidecar {
+    file_actions_per_sidecar_hint: None,
+}))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_writes_v2_with_only_a_plan_executor(
+    #[case] state: &str,
+    #[case] layout: Option<V2CheckpointConfig>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // GIVEN: a V2 writer and the files stored before checkpointing.
-    let table = TestTableBuilder::new()
-        .with_features(FeatureSet::new().v2_checkpoint())
-        .with_log_state(
-            LogState::with_latest_version(0)
-                .maybe_with_checkpoint_at(checkpoint_exists.then_some(0)),
-        )
-        .build()?;
-    let engine = SyncEngine::new_with_store(table.store().clone());
-    let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
-    assert_eq!(
-        snapshot.log_segment().checkpoint_version,
-        checkpoint_exists.then_some(0)
-    );
-    let log = snapshot.log_segment().log_root.clone();
-    let before = engine
-        .storage_handler()
-        .list_from(&log, None)?
-        .collect::<KernelResult<Vec<_>>>()?;
-    let writer = snapshot.create_checkpoint_writer(&engine)?;
+    // GIVEN: a V2 snapshot and an engine that only allows declarative I/O.
+    let (table, snapshot, engine) = checkpoint_table(state, None)?;
+    let version = snapshot.version();
+    let inline = matches!(layout, Some(V2CheckpointConfig::NoSidecar));
+    let spec = layout.map(CheckpointSpec::V2);
     let no_io = Arc::new(CountingEngine::new_no_io(Arc::new(SyncEngine::new())));
-    let no_executor = DelegatingEngine::new(no_io.clone()).without_plan_executor();
-    // WHEN: data planning rejects V2 without I/O.
-    ::test_utils::assert_result_error_with_message(
-        checkpoint_batches(&writer, &no_executor, true),
-        "This plan requires a V1 checkpoint writer",
-    );
-    // WHEN: execution needs an executor before format validation.
-    ::test_utils::assert_result_error_with_message(
-        writer.write_declarative_checkpoint(&no_executor),
-        "does not provide a PlanExecutor",
-    );
-    // WHEN: an executor permits format validation without other handlers.
     let plan_only =
-        DelegatingEngine::new(no_io).with_plan_executor(engine.require_plan_executor()?);
-    ::test_utils::assert_result_error_with_message(
-        writer.write_declarative_checkpoint(&plan_only),
-        "This plan requires a V1 checkpoint writer",
-    );
-    // THEN: none of these failures creates or changes files.
+        DelegatingEngine::new(no_io.clone()).with_plan_executor(engine.require_plan_executor()?);
+
+    if state == "v2_clustered" {
+        snapshot.clone().create_checkpoint_writer(&plan_only)?;
+    }
+    // WHEN: checkpointing publishes the root, its sidecars (if requested), and the hint.
+    let (result, updated) = snapshot.checkpoint(&plan_only, spec.as_ref())?;
+
+    // THEN: the hint covers the whole checkpoint; the tags count only sidecar actions and bytes.
+    no_io.assert_no_io();
+    assert_eq!(result, CheckpointWriteResult::Written);
+    let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
+    let expected = json_rows(&checkpoint_batches(&writer, &engine, true)?, false)?;
+    let segment = updated.log_segment();
+    assert_eq!(segment.checkpoint_version, Some(version));
+    let root = &segment.listed.checkpoint_parts[0];
+    let log = &segment.log_root;
     assert_eq!(
-        engine
-            .storage_handler()
-            .list_from(&log, None)?
-            .collect::<KernelResult<Vec<_>>>()?,
-        before
+        root.location.location,
+        log.join(&format!("{version:020}.checkpoint.parquet"))?
     );
+    let hint_path = log.join("_last_checkpoint")?;
+    let hint: LastCheckpointHint = serde_json::from_slice(&file_bytes(&engine, &hint_path)?)?;
+    assert!(hint.applies_to(std::slice::from_ref(root)));
+    assert_eq!(segment.checkpoint_hint(), Some(&hint));
+    assert_eq!(updated.cached_checkpoint_info().is_some(), inline);
+    let storage = engine.storage_handler();
+    let info = updated.checkpoint_info(&engine)?.unwrap();
+    let sidecars = &info.sidecars;
+    let sidecar_bytes: u64 = sidecars.iter().map(|file| file.size).sum();
+    let actions = expected.len() + 1 + sidecars.len();
+    assert_eq!(sidecars.is_empty(), version == 0 || inline);
+    if !inline {
+        let schema = schema_ref! { (&CHECKPOINT_METADATA_FIELD) };
+        let plan = PlanBuilder::scan_parquet([root.location.clone()], &[], schema)?.build()?;
+        let manifest = json_rows(&execute(&engine, plan)?, false)?;
+        let metadata = manifest
+            .iter()
+            .find_map(|row| row.get("checkpointMetadata"))
+            .unwrap();
+        let file_actions = expected
+            .iter()
+            .filter(|row| row.get("add").is_some() || row.get("remove").is_some())
+            .count();
+        let tags = &metadata["tags"];
+        assert_eq!(tags["sidecarNumActions"], file_actions.to_string());
+        assert_eq!(tags["sidecarSizeInBytes"], sidecar_bytes.to_string());
+    }
+    assert_eq!(hint.num_of_add_files, Some(i64::from(version != 0)));
+    if version != 0 {
+        let file = sidecars.first().unwrap_or(&root.location);
+        let reader = SerializedFileReader::new(file_bytes(&engine, &file.location)?)?;
+        let group = reader.metadata().row_group(0);
+        assert_eq!(group.column(0).compression(), Compression::SNAPPY);
+        assert!(
+            group
+                .columns()
+                .iter()
+                .any(|c| c.column_path().string().starts_with("add.stats_parsed."))
+        );
+    }
+    assert_eq!(hint.size, actions as i64);
+    assert_eq!(
+        hint.size_in_bytes,
+        Some((root.location.size + sidecar_bytes) as i64)
+    );
+    assert!(hint.v2_checkpoint().is_none());
+
+    // WHEN: the caller retries with the original snapshot.
+    let (result, unchanged) = snapshot.checkpoint(&plan_only, spec.as_ref())?;
+    // THEN: the existing root wins.
+    assert_eq!(result, CheckpointWriteResult::AlreadyExists);
+    assert!(Arc::ptr_eq(&snapshot, &unchanged));
+
+    // WHEN: older commits and the hint are gone.
+    for file in storage.list_from(log, None)? {
+        let file = file?;
+        if ParsedLogPath::new(file.clone()).is_some_and(|path| path.version < version) {
+            storage.delete(&file.location)?;
+        }
+    }
+    storage.delete(&hint_path)?;
+    let reloaded = Snapshot::builder_for(table.table_root()).build(&engine)?;
+    // THEN: reloading uses the written checkpoint for file and non-file state.
+    assert_eq!(reloaded.log_segment().checkpoint_version, Some(version));
+    let reloaded_writer = reloaded.create_checkpoint_writer(&engine)?;
+    let reloaded_rows = json_rows(&checkpoint_batches(&reloaded_writer, &engine, true)?, false)?;
+    assert_eq!(reloaded_rows, expected);
     Ok(())
 }
 

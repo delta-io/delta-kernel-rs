@@ -1393,7 +1393,7 @@ pub enum FfiCheckpointSpec {
     V2NoSidecar,
     /// See [`V2CheckpointConfig::WithSidecar`].
     V2WithSidecar {
-        /// See [`V2CheckpointConfig::WithSidecar`]. `None` selects the kernel default hint.
+        /// See [`V2CheckpointConfig::WithSidecar`] for engine-dependent sizing defaults.
         file_actions_per_sidecar_hint: OptionalValue<usize>,
     },
 }
@@ -1436,9 +1436,8 @@ pub unsafe extern "C" fn free_snapshot(snapshot: Handle<SharedSnapshot>) {
 /// Perform a checkpoint write on the given snapshot. Mirrors the kernel's
 /// [`delta_kernel::snapshot::Snapshot::checkpoint`] API across the C ABI.
 ///
-/// Pass `Option<&FfiCheckpointSpec>::None` to let the kernel auto-pick V1 or V2 based on the
-/// table's protocol features and emit an inline checkpoint with no sidecars. Pass `Some(&spec)`
-/// to force a specific shape; see [`FfiCheckpointSpec`] for the available options.
+/// With no spec, the table features select V1 or V2. V2 uses Parquet sidecars when a full
+/// plan executor is available. Pass [`FfiCheckpointSpec::V2NoSidecar`] to force inline V2.
 ///
 /// Returns [`FfiCheckpointWriteResult::Written`] with the post-checkpoint snapshot (whose log
 /// segment records the new checkpoint), or [`FfiCheckpointWriteResult::AlreadyExists`] with the
