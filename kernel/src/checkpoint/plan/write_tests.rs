@@ -7,6 +7,7 @@ use url::Url;
 
 use super::CHECKPOINT_SCHEMA_THRESHOLD;
 use crate::checkpoint::tests::checkpoint_batches;
+use crate::checkpoint::{CheckpointSpec, SelectedCheckpointType};
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
@@ -14,6 +15,7 @@ use crate::engine::{CountingEngine, DelegatingEngine};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::path::ParsedLogPath;
 use crate::schema::DataType;
+use crate::snapshot::CheckpointWriteResult;
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::plans::json_rows;
 use crate::{Engine, Error, KernelError, KernelResult, Snapshot, SnapshotRef};
@@ -79,6 +81,30 @@ pub(super) fn file_bytes(engine: &dyn Engine, path: &Url) -> KernelResult<Bytes>
         .read_files(vec![(path.clone(), None)])?
         .next()
         .expect("expected one file read")
+}
+
+#[rstest]
+#[case::default(None)]
+#[case::explicit(Some(CheckpointSpec::V1))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_writes_v1_with_only_a_plan_executor(
+    #[case] spec: Option<CheckpointSpec>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (_, snapshot, engine) = checkpoint_table("mixed", None)?;
+    let no_io = Arc::new(CountingEngine::new_no_io(Arc::new(SyncEngine::new())));
+    let plan_only =
+        DelegatingEngine::new(no_io).with_plan_executor(engine.require_plan_executor()?);
+    let (result, updated) = snapshot.checkpoint(&plan_only, spec.as_ref())?;
+    assert_eq!(result, CheckpointWriteResult::Written);
+    assert_eq!(
+        updated.reader().get_checkpoint_type(&plan_only)?,
+        Some(SelectedCheckpointType::V1)
+    );
+    assert_eq!(
+        snapshot.checkpoint(&plan_only, None)?.0,
+        CheckpointWriteResult::AlreadyExists
+    );
+    Ok(())
 }
 
 #[rstest]

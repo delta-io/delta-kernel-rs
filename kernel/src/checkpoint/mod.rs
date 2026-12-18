@@ -104,10 +104,13 @@
 //! [`LastCheckpointHint`]: crate::last_checkpoint_hint::LastCheckpointHint
 //! [`Snapshot::checkpoint`]: crate::Snapshot::checkpoint
 //! [`Snapshot::create_checkpoint_writer`]: crate::Snapshot::create_checkpoint_writer
+#[cfg(feature = "declarative-plans")]
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
 
 use itertools::Itertools;
-use tracing::info;
+use tracing::{info, warn};
 use url::Url;
 
 use crate::action_reconciliation::file_metadata::{
@@ -124,12 +127,18 @@ use crate::actions::{
     DOMAIN_METADATA_FIELD, METADATA_FIELD, PROTOCOL_FIELD, REMOVE_FIELD, SET_TRANSACTION_FIELD,
     SIDECAR_FIELD,
 };
+#[cfg(feature = "declarative-plans")]
+use crate::clustering::{CLUSTERING_DOMAIN_NAME, parse_clustering_columns};
 use crate::engine_data::FilteredEngineData;
 use crate::expressions::Scalar;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::HasSelectionVector;
 use crate::metrics::CheckpointWriteMode;
+#[cfg(feature = "declarative-plans")]
+use crate::metrics::DeclarativeCheckpointWriteReport;
 use crate::path::{self, ParsedLogPath};
+#[cfg(feature = "declarative-plans")]
+use crate::plans::{PlanExecutor, PlanExecutorCapabilities};
 use crate::schema::{SchemaRef, StructField, lazy_schema_ref};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
@@ -376,6 +385,12 @@ pub struct CheckpointWriter {
     schema_context: CheckpointSchemaContext,
     read_schema: SchemaRef,
     file_actions_per_sidecar_hint: Option<usize>,
+    #[cfg(feature = "declarative-plans")]
+    executor: Option<Arc<dyn PlanExecutor>>,
+    #[cfg(feature = "declarative-plans")]
+    write_report: Option<DeclarativeCheckpointWriteReport>,
+    #[cfg(feature = "declarative-plans")]
+    checkpoint_schema: Option<SchemaRef>,
 }
 
 impl std::fmt::Debug for CheckpointWriter {
@@ -386,7 +401,11 @@ impl std::fmt::Debug for CheckpointWriter {
             .field("version", &self.version)
             .field("schema_context", &self.schema_context)
             .field("read_schema", &self.read_schema)
-            .finish()
+            .field(
+                "file_actions_per_sidecar_hint",
+                &self.file_actions_per_sidecar_hint,
+            )
+            .finish_non_exhaustive()
     }
 }
 
@@ -404,19 +423,33 @@ impl CheckpointWriter {
             .ensure_read_write_supported()?;
 
         ensure_standalone_checkpoint_supported(snapshot.table_configuration())?;
-        Self::build(snapshot, engine, None)
+        #[cfg(feature = "declarative-plans")]
+        let executor = Self::checkpoint_executor(&snapshot, engine);
+        Self::build(
+            snapshot,
+            engine,
+            None,
+            #[cfg(feature = "declarative-plans")]
+            executor.as_deref(),
+        )
     }
 
     fn build(
         snapshot: SnapshotRef,
         engine: &dyn Engine,
         file_actions_per_sidecar_hint: Option<usize>,
+        #[cfg(feature = "declarative-plans")] executor: Option<&dyn PlanExecutor>,
     ) -> Result<Self> {
         // We disallow checkpointing if the Snapshot is not published. If we didn't, this could
         // create gaps in the version history, thereby breaking old readers.
         snapshot.log_segment().validate_published()?;
 
-        let schema_context = Self::checkpoint_schema_context(&snapshot, engine)?;
+        let schema_context = Self::checkpoint_schema_context(
+            &snapshot,
+            engine,
+            #[cfg(feature = "declarative-plans")]
+            executor,
+        )?;
         let read_schema = build_checkpoint_read_schema(
             &schema_context.checkpoint_base_schema,
             &schema_context.stats_schema,
@@ -428,6 +461,12 @@ impl CheckpointWriter {
             schema_context,
             read_schema,
             file_actions_per_sidecar_hint,
+            #[cfg(feature = "declarative-plans")]
+            executor: None,
+            #[cfg(feature = "declarative-plans")]
+            write_report: None,
+            #[cfg(feature = "declarative-plans")]
+            checkpoint_schema: None,
         })
     }
 
@@ -692,18 +731,82 @@ impl CheckpointWriter {
         snapshot
             .table_configuration()
             .ensure_read_write_supported()?;
-        Self::build(snapshot, engine, hint)
+        #[cfg(feature = "declarative-plans")]
+        let executor = Self::checkpoint_executor(&snapshot, engine);
+        let writer = Self::build(
+            snapshot,
+            engine,
+            hint,
+            #[cfg(feature = "declarative-plans")]
+            executor.as_deref(),
+        )?;
+        #[cfg(feature = "declarative-plans")]
+        let writer = Self { executor, ..writer };
+        Ok(writer)
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn checkpoint_executor(
+        snapshot: &SnapshotRef,
+        engine: &dyn Engine,
+    ) -> Option<Arc<dyn PlanExecutor>> {
+        let config = snapshot.table_configuration();
+        if config.is_feature_supported(&TableFeature::V2Checkpoint)
+            || (config.has_collations_feature()
+                && snapshot.table_properties().should_write_stats_as_struct())
+        {
+            return None;
+        }
+        engine
+            .plan_executor()
+            .filter(|executor| executor.capabilities() == PlanExecutorCapabilities::Full)
     }
 
     pub(crate) fn write(
-        &self,
+        &mut self,
         engine: &dyn Engine,
         metrics: &CheckpointMetrics,
-    ) -> KernelResult<WrittenCheckpointInfo> {
-        match self.file_actions_per_sidecar_hint {
+    ) -> Result<Option<WrittenCheckpointInfo>> {
+        #[cfg(feature = "declarative-plans")]
+        if let Some(executor) = self.executor.clone() {
+            return self.write_plan_for_snapshot(engine, executor.as_ref(), metrics);
+        }
+        let result = match self.file_actions_per_sidecar_hint {
             Some(hint) => self.write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone()),
             None => self.write_checkpoint_without_sidecars(engine, metrics.clone()),
+        };
+        match result {
+            Ok(info) => Ok(Some(info)),
+            Err(error)
+                if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_)) =>
+            {
+                // NOTE: Per write_parquet_file's documentation, it should silently overwrite
+                // existing files, so we log a warning but still return the correct result.
+                warn!(
+                    target: "delta_kernel::snapshot",
+                    "ParquetHandler::write_parquet_file unexpectedly failed on \
+                    FileAlreadyExists for version {}",
+                    self.snapshot.version()
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
         }
+    }
+
+    pub(crate) fn finish(
+        self,
+        engine: &dyn Engine,
+        info: &WrittenCheckpointInfo,
+        #[cfg_attr(not(feature = "declarative-plans"), allow(unused_variables))]
+        write_start: Instant,
+    ) -> Result<()> {
+        #[cfg(feature = "declarative-plans")]
+        if let Some(executor) = self.executor.clone() {
+            return self.finish_with_plan(executor.as_ref(), info, write_start);
+        }
+        self.finalize(engine, &info.last_checkpoint_stats)?;
+        Ok(())
     }
 
     pub(crate) fn checkpoint_type(&self) -> SelectedCheckpointType {
@@ -897,6 +1000,7 @@ impl CheckpointWriter {
     fn checkpoint_schema_context(
         snapshot: &SnapshotRef,
         engine: &dyn Engine,
+        #[cfg(feature = "declarative-plans")] executor: Option<&dyn PlanExecutor>,
     ) -> KernelResult<CheckpointSchemaContext> {
         let tc = snapshot.table_configuration();
         let config = StatsTransformConfig::from_table_properties(snapshot.table_properties());
@@ -910,6 +1014,26 @@ impl CheckpointWriter {
         };
 
         // Get clustering columns so they are always included in stats per the Delta protocol.
+        #[cfg(feature = "declarative-plans")]
+        let physical_clustering_columns = if let Some(executor) = executor
+            && tc
+                .protocol()
+                .has_table_feature(&TableFeature::ClusteredTable)
+        {
+            snapshot
+                .read_domain_metadatas(
+                    engine,
+                    Some(executor),
+                    Some(&HashSet::from([CLUSTERING_DOMAIN_NAME])),
+                    None,
+                )?
+                .get(CLUSTERING_DOMAIN_NAME)
+                .map(|metadata| parse_clustering_columns(metadata.configuration()))
+                .transpose()?
+        } else {
+            snapshot.reader().get_physical_clustering_columns(engine)?
+        };
+        #[cfg(not(feature = "declarative-plans"))]
         let physical_clustering_columns =
             snapshot.reader().get_physical_clustering_columns(engine)?;
 
