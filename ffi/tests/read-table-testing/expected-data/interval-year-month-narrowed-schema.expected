@@ -12,4 +12,3 @@ Scan schema:
 ├─ year_period: interval year
 ├─ month_period: interval month
 └─ year_to_month_period: interval year to month
-
