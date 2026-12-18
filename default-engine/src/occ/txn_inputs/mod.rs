@@ -177,9 +177,45 @@ impl TxnInputs {
             .extend(app_ids.into_iter().map(Into::into));
         self
     }
+
+    /// The reads that the transaction declares.
+    pub(super) fn reads(&self) -> &Reads {
+        &self.reads
+    }
+
+    /// The isolation level of the snapshot that the transaction read.
+    pub(super) fn isolation_level(&self) -> IsolationLevel {
+        self.isolation_level
+    }
+
+    /// Whether the transaction writes a manifest commit.
+    pub(super) fn writes_manifest_commit(&self) -> bool {
+        self.writes_manifest_commit
+    }
+
     /// Whether the transaction removes a file or updates a deletion vector.
     pub(super) fn rewrites_files(&self) -> bool {
         !self.removed_paths.is_empty() || !self.updated_paths.is_empty()
+    }
+
+    /// The paths of the files that the transaction adds.
+    pub(super) fn added_paths(&self) -> &[String] {
+        &self.added_paths
+    }
+
+    /// Whether the transaction changes the table metadata.
+    pub(super) fn changes_metadata(&self) -> bool {
+        self.changes_metadata
+    }
+
+    /// The domains that the transaction writes.
+    pub(super) fn written_domains(&self) -> &[String] {
+        &self.written_domains
+    }
+
+    /// The app IDs whose `txn` version the transaction writes.
+    pub(super) fn written_app_ids(&self) -> &[String] {
+        &self.written_app_ids
     }
 }
 

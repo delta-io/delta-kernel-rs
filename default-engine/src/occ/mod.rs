@@ -7,10 +7,14 @@
 //! The connector stages the same changes in [`TxnInputs`] and checks them against the conflict
 //! view that a commit returns.
 
+mod checks;
 mod reads;
+mod relations;
 #[cfg(test)]
 mod test_support;
 mod txn_inputs;
+mod winner_rules;
 
 pub use self::reads::{ReadFiles, ReadScope, Reads};
 pub use self::txn_inputs::TxnInputs;
+pub use self::winner_rules::WinnerRule;
