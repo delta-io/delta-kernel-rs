@@ -130,6 +130,11 @@ pub(crate) static CHECKPOINT_READ_SCHEMA_NO_JSON_STATS: LazyLock<SchemaRef> = La
         },
     }
 });
+#[cfg(feature = "adaptive-metadata-in-dev")]
+static RECORD_COUNT_STATS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    nullable NUM_RECORDS: LONG,
+};
+
 /// Configures structured-stats output and JSON synthesis in scan metadata.
 /// Imperative scans pass existing JSON through for commits and checkpoints without compatible
 /// structured stats unless stats are disabled. JSON synthesized from an adaptive metadata tree
@@ -1164,6 +1169,16 @@ impl Scan {
         (checkpoint_schema, options)
     }
 
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn amt_stats_schema<'a>(&self, stats_schema: Option<&'a StructType>) -> Option<&'a StructType> {
+        // JSON stats need the tree's record count even without a structured stats read schema.
+        stats_schema.or_else(|| {
+            self.stats
+                .synthesize_json
+                .then_some(RECORD_COUNT_STATS_SCHEMA.as_ref())
+        })
+    }
+
     /// Build the read-options bundle passed to [`log_replay::ScanLogReplayProcessor`].
     fn stats_options(&self) -> log_replay::ScanStatsOptions {
         log_replay::ScanStatsOptions {
@@ -1657,20 +1672,15 @@ impl Scan {
                 PhysicalPredicate::Some(predicate, _) => Some(predicate.clone()),
                 PhysicalPredicate::StaticSkipAll | PhysicalPredicate::None => None,
             };
-            // JSON stats still need the tree's record count when no structured stats are read.
-            let record_count_schema = schema_ref! { nullable NUM_RECORDS: LONG };
-            let stats_schema = checkpoint_options.stats_schema.or_else(|| {
-                self.stats
-                    .synthesize_json
-                    .then_some(record_count_schema.as_ref())
-            });
-            let amt_stats_request = stats_schema.map(|schema| {
-                AmtStatsRequest::new(
-                    schema,
-                    predicate,
-                    &self.state_info.eligible_physical_stats_columns,
-                )
-            });
+            let amt_stats_request =
+                self.amt_stats_schema(checkpoint_options.stats_schema)
+                    .map(|schema| {
+                        AmtStatsRequest::new(
+                            schema,
+                            predicate,
+                            &self.state_info.eligible_physical_stats_columns,
+                        )
+                    });
             return self
                 .snapshot
                 .log_segment()

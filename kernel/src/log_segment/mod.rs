@@ -1113,9 +1113,10 @@ impl LogSegment {
     /// not read.
     ///
     /// `table_root` resolves the action's manifest locations. `options.stats_schema` is the
-    /// physical stats schema the caller replays with. `amt_stats_request` reads it from the
-    /// content tree's `content_stats` as `add.stats_parsed` (see
-    /// [`AmtStatsRequest::for_checkpoint`]); without it, the tree's adds carry no stats.
+    /// physical stats schema the caller replays with. `amt_stats_request` sets the shape of the
+    /// tree's `add.stats_parsed` (see [`AmtStatsRequest::new`]); its schema may differ from
+    /// `options.stats_schema`, such as a schema containing only `numRecords` for JSON synthesis.
+    /// Without a request, the tree's adds carry no stats.
     /// `options.meta_predicate`, `options.partition_schema`, and `options.trace_stats_projection`
     /// are not used.
     #[cfg(feature = "adaptive-metadata-in-dev")]

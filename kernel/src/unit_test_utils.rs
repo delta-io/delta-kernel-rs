@@ -483,7 +483,18 @@ pub(crate) mod adaptive_metadata_fixtures {
         schema: SchemaRef,
         partition_columns: &[&str],
     ) -> String {
-        let (protocol, metadata) = adaptive_metadata_pm(schema, partition_columns);
+        protocol_and_metadata_lines_with_properties(schema, partition_columns, &[])
+    }
+
+    fn protocol_and_metadata_lines_with_properties(
+        schema: SchemaRef,
+        partition_columns: &[&str],
+        properties: &[(&str, &str)],
+    ) -> String {
+        let (protocol, mut metadata) = adaptive_metadata_pm(schema, partition_columns);
+        for &(key, value) in properties {
+            metadata = metadata.with_configuration_entry(key, value);
+        }
         format!(
             "{}\n{}",
             serde_json::json!({ "protocol": protocol }),
@@ -809,9 +820,21 @@ pub(crate) mod adaptive_metadata_fixtures {
     /// Creates an in-memory adaptiveMetadata table at version 0 and returns its engine and
     /// table-root URL.
     pub(crate) fn setup_adaptive_metadata_table() -> (SyncEngine, Url) {
+        setup_adaptive_metadata_table_with_properties(&[])
+    }
+
+    /// Like [`setup_adaptive_metadata_table`], with additional table properties.
+    pub(crate) fn setup_adaptive_metadata_table_with_properties(
+        properties: &[(&str, &str)],
+    ) -> (SyncEngine, Url) {
         let engine = SyncEngine::in_memory();
         let table_root = Url::parse("memory:///").unwrap();
-        create_adaptive_metadata_table(&engine, &table_root, &[]);
+        let actions = protocol_and_metadata_lines_with_properties(
+            test_schema_flat_with_column_mapping(),
+            &[],
+            properties,
+        );
+        write_ict_commit(&engine, &table_root, 0, None, &actions);
         (engine, table_root)
     }
 
