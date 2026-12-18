@@ -134,12 +134,13 @@ async fn test_ict_commit_e2e() -> Result<(), Box<dyn std::error::Error>> {
         CommitResult::Conflicted(conflicted) => {
             panic!(
                 "First commit should not conflict, got conflict at version {}",
-                conflicted.conflict_version()
+                conflicted.winners().start_version()
             );
         }
         CommitResult::Retryable(_) => {
             panic!("First commit should not be retryable error");
         }
+        _ => panic!("Unexpected commit result"),
     }
 
     // VERIFY: Check that the commit log contains inCommitTimestamp
@@ -185,12 +186,13 @@ async fn test_ict_commit_e2e() -> Result<(), Box<dyn std::error::Error>> {
         CommitResult::Conflicted(conflicted) => {
             panic!(
                 "Second commit should not conflict, got conflict at version {}",
-                conflicted.conflict_version()
+                conflicted.winners().start_version()
             );
         }
         CommitResult::Retryable(_) => {
             panic!("Second commit should not be retryable error");
         }
+        _ => panic!("Unexpected commit result"),
     }
 
     // VERIFY: Check that second commit has proper monotonic ICT

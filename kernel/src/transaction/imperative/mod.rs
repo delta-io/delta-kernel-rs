@@ -57,11 +57,10 @@ struct CommitBatches {
 // Imperative commit APIs
 // =============================================================================
 impl<STATE: 'static> Transaction<STATE, Imperative> {
-    /// Consume the transaction and commit it to the table. The result is a result of
-    /// [CommitResult] with the following semantics:
-    /// - Ok(CommitResult) for either success or a recoverable error (includes the failed
-    ///   transaction in case of a conflict so the user can retry, etc.)
-    /// - Err(KernelError) indicates a non-retryable error (e.g. logic/validation error).
+    /// Consume the transaction and commit it to the table. The `Ok` case is a [`CommitResult`],
+    /// which covers success, a conflict, and a retryable IO error. The `Err` case covers a
+    /// non-retryable error (e.g. logic/validation error) and a failure to list the winning commits
+    /// of a conflict. For when the transaction is not committed, see [`Committer::commit`].
     ///
     /// `committer` performs the atomic commit. Catalog-managed tables require a catalog committer
     /// and path-based tables a non-catalog one, such as [`FileSystemCommitter`]. A retry of a
@@ -152,6 +151,8 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             checkpoint_action,
         };
         self.translate_commit_result(
+            engine,
+            committer,
             commit_response,
             post_commit_inputs,
             prepare_duration,
