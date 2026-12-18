@@ -135,15 +135,63 @@ class RecordTest(AssessmentTestCase):
                 with self.subTest(field=field), patch.dict(os.environ, {field: "42"}):
                     self.assertEqual(read_assessment(new_record())["reason"], "artifact")
 
-    def test_newer_report_skips_model_and_artifact(self):
+    def _assert_assessment_skipped(self):
+        output = Path(os.environ["GITHUB_OUTPUT"])
+        output.unlink(missing_ok=True)
+        assess.main()
+        self.assertEqual(output.read_text(), "skip=true\n")
+        self.model.assert_not_called()
+        self.assertFalse(self.path.exists())
+
+    def test_closed_draft_or_moved_pr_skips_model_and_artifact(self):
+        for edits in ({"state": "closed"}, {"draft": True},
+                      {"head": {"sha": "e" * 40}}, {"base": {"sha": "d" * 40}}):
+            with self.subTest(edits=edits), patch.dict(self.github.pr, edits):
+                self._assert_assessment_skipped()
+
+    def test_newer_report_or_conflicting_run_id_skips_model_and_artifact(self):
+        # GIVEN: The report was written by run 12, id 123, attempt 2.
+        os.environ["ASSESSMENT_ATTEMPT"] = "2"
         self.remember(self.assess())
         self.path.unlink()
         self.model.reset_mock()
-        os.environ.update(GITHUB_RUN_NUMBER="11", GITHUB_RUN_ID="1", ASSESSMENT_ATTEMPT="99")
-        assess.main()
-        self.assertEqual(Path(os.environ["GITHUB_OUTPUT"]).read_text(), "skip=true\n")
-        self.model.assert_not_called()
-        self.assertFalse(self.path.exists())
+        for number, run_id, attempt in ((11, 1, 99), (12, 999, 2), (12, 123, 1)):
+            with self.subTest(number=number, run_id=run_id, attempt=attempt):
+                # WHEN: The report is newer or identifies a different run with the same number.
+                os.environ.update(GITHUB_RUN_NUMBER=str(number), GITHUB_RUN_ID=str(run_id),
+                                  ASSESSMENT_ATTEMPT=str(attempt))
+                # THEN: The assessment stops before spending a model call or writing a record.
+                self._assert_assessment_skipped()
+
+    def test_same_run_allows_the_same_attempt_and_a_later_retry(self):
+        old = self.assess()
+        self.remember(old)
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                os.environ["ASSESSMENT_ATTEMPT"] = str(attempt)
+                self.path.unlink()
+                current = self.assess()
+                self.assertEqual(current["status"], "ok")
+                self.assertEqual(current["prior_run"], old["revision"]["run"])
+                self.assertEqual(current["revision"]["run"]["attempt"], attempt)
+
+    def test_copied_report_markers_cannot_supersede_a_run(self):
+        # GIVEN: A genuine report with this run number would supersede the assessment.
+        self.remember(self.assess())
+        os.environ.update(GITHUB_RUN_NUMBER="11", GITHUB_RUN_ID="1")
+        report = self.github.reports[0]
+        for edits in ({"user": {"login": "author", "type": "User"}},
+                      {"user": {"login": "other[bot]", "type": "Bot"}},
+                      {"body": "Quoted report\n" + report["body"]}):
+            with self.subTest(edits=edits), patch.dict(report, edits):
+                # WHEN: Another author copies the report or the App quotes it below the first line.
+                self.path.unlink()
+                self.model.reset_mock()
+                current = self.assess()
+                # THEN: No copied marker controls the run order or supplies history.
+                self.assertIsNone(current["prior_run"])
+                self.assertEqual(current["status"], "ok")
+                self.model.assert_called_once()
 
     def test_ambiguous_ordering_stops_before_assessment(self):
         self.remember(self.assess())
@@ -185,13 +233,16 @@ class RecordTest(AssessmentTestCase):
         old = self.assess()
         self.remember(old)
         os.environ.update(GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
-        for field, edits in (
-            ("versions", {"model": "other"}), ("versions", {"rubric": 2}),
-            ("revision", {"head": "e" * 40}), ("revision", {"workflow_sha": "d" * 40}),
-            ("digests", {"diff": "b" * 64}), ("digests", {"guidance": "f" * 64}),
-            ("minimums", {"author": 2}), ("sources", {"author": None}),
+        for target, edits in (
+            (old["versions"], {"model": "other"}), (old["versions"], {"rubric": 2}),
+            (old["revision"], {"head": "e" * 40}), (old["revision"], {"workflow_sha": "d" * 40}),
+            (old["revision"], {"scoped_base": "f" * 40}),
+            (old["digests"], {"diff": "b" * 64}), (old["digests"], {"guidance": "f" * 64}),
+            (old["minimums"], {"author": 2}), (old["sources"], {"author": None}),
+            (old, {"status": "unavailable", "reason": "model", "reviewer_count": None}),
         ):
-            with self.subTest(edits=edits), patch.dict(old[field], edits), \
+            with self.subTest(edits=edits), patch.dict(target, edits), \
                     patch("classifier.record._download", return_value=(old, WORKFLOW)):
                 fresh = self.assess(answer(persisted_data=True))
-                self.assertEqual((fresh["model_calls"], fresh["reviewer_count"]), (1, 2))
+                self.assertEqual((fresh["reuse"], fresh["model_calls"], fresh["reviewer_count"]),
+                                 ("none", 1, 2))
