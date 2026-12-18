@@ -78,19 +78,6 @@ class InlineReviewTest(unittest.TestCase):
         self.inline_review = _load_module("inline_review")
         self.review_publish = _load_module("review_publish")
 
-    def test_extract_inline_findings_removes_machine_block(self) -> None:
-        marker = "a" * 32
-        review, findings = self.inline_review.extract_inline_findings(
-            "Summary\n"
-            f"<!-- AI_REVIEW_INLINE_START_{marker} -->\n"
-            '{"findings":[{"id":"Nit1"}]}\n'
-            f"<!-- AI_REVIEW_INLINE_END_{marker} -->",
-            marker,
-        )
-
-        self.assertEqual(review, "Summary")
-        self.assertEqual(findings, [{"id": "Nit1"}])
-
     def test_extract_marked_review_returns_final_complete_revision(self) -> None:
         marker = "a" * 32
         start = f"<!-- AI_REVIEW_START_{marker} -->"
@@ -163,52 +150,31 @@ class InlineReviewTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "final marked review is empty"):
             self.review_publish.extract_marked_review(f"{start}\n{end}", marker)
 
-    def test_inline_prompt_uses_parser_contract(self) -> None:
+    def test_success_prompt_round_trips_through_the_publisher(self) -> None:
+        # GIVEN: The machine format appears once, in the task.
         marker = "a" * 32
         prompt = self.inline_review.inline_prompt_instructions(marker)
+        self.assertEqual(prompt.count(f"AI_REVIEW_START_{marker}"), 1)
+        self.assertEqual(prompt.count(f"AI_REVIEW_END_{marker}"), 1)
+        self.assertNotIn("AI_REVIEW_INLINE_", prompt)
+        self.assertIn("LEFT", prompt)
+        self.assertIn("RIGHT", prompt)
 
-        self.assertIn(f"AI_REVIEW_INLINE_START_{marker}", prompt)
-        self.assertIn("Include every final retained Blocker, Should Fix and Nit", prompt)
-        citation = self.inline_review.RULE_CITATION_EXAMPLE
-        self.assertIn(f"`{citation}`", prompt)
-        self.assertIsNotNone(self.inline_review.RULE_CITATION_RE.fullmatch(citation))
-        canonical = _load_module("review_history").canonical_finding_body
-        self.assertEqual(canonical(f"Claim.\n\n{citation}"), canonical("Claim."))
-        for field in self.inline_review.INLINE_FINDING_FIELDS:
-            self.assertIn(f'"{field}"', prompt)
-        for heading in ("### Blocker 1", "### Should Fix 1", "### Nit 1"):
-            self.assertIn(heading, prompt)
-        for section in ("Blocking issues", "Non-blocking notes", "Out of scope / existing issues"):
-            self.assertIn(f"## {section}", prompt)
-        self.assertIn("### OutOfScope 1", prompt)
-        self.assertIn("They must not appear\nin this JSON block", prompt)
-        for finding_id in ("Blocker1", "ShouldFix1", "Nit1"):
-            self.assertIn(finding_id, prompt)
-        for side in self.inline_review.INLINE_FINDING_SIDES:
-            self.assertIn(side, prompt)
-        normalized_prompt = " ".join(prompt.split())
-        self.assertIn(
-            "For a completed review, use this complete response layout",
-            normalized_prompt,
-        )
-        self.assertIn(
-            "For a completed review, the outer review end marker must be the final "
-            "line of your response.",
-            normalized_prompt,
-        )
+        # WHEN: Interpret the example as a successful response, including its outer markers.
+        text = self.review_publish.extract_marked_review(prompt, marker)
+        report = self.inline_review.validate_report(text)
+        publisher = _load_module("finding_publication")
+        discussions = publisher.collect_findings(report)
+        check = publisher.complete_review(report)
 
-    def test_inline_prompt_template_round_trips_through_publication_parsers(self) -> None:
-        marker = "a" * 32
-        prompt = self.inline_review.inline_prompt_instructions(marker)
-
-        body = self.review_publish.extract_marked_review(prompt, marker)
-        review, findings = self.inline_review.extract_inline_findings(body, marker)
-
-        self.assertIn("human-readable review", review)
-        self.assertEqual(len(findings), 1)
-        self.assertEqual(findings[0]["id"], "Nit1")
-        self.assertEqual(set(findings[0]), {"id", "path", "line", "side", "body"})
-        self.assertNotIn("AI_REVIEW_INLINE_", review)
+        # THEN: Both records reach the Check and only the in-scope one gets a discussion.
+        self.assertEqual([item["id"] for item in discussions], ["ShouldFix1"])
+        self.assertEqual([item["id"] for item in report["out_of_scope"]], ["OutOfScope1"])
+        self.assertIn(report["assessment"], check)
+        for finding in report["findings"] + report["out_of_scope"]:
+            self.assertIn("Raised by:", finding["body"])
+            self.assertEqual(check.count(finding["body"]), 1)
+        self.assertNotIn("AI_REVIEW_", check)
 
     def test_first_pass_examples_match_the_result_validator(self):
         validate = _load_module("reviewer_result").validate_result
@@ -243,57 +209,34 @@ class InlineReviewTest(unittest.TestCase):
         finding = {key: candidate[key] for key in ("path", "line", "side")}
         finding.update(id="Blocker1", body=body)
         marker = "b" * 32
+        data = {
+            "assessment": "One replay defect.",
+            "findings": [finding],
+            "out_of_scope": [{
+                "id": "OutOfScope1", "severity": "Should Fix",
+                "body": "The unchanged helper drops a read error on the base.",
+            }],
+        }
         raw = (
-            f"<!-- AI_REVIEW_START_{marker} -->\n"
-            f"## Blocking issues\n### Blocker 1\n{body}\n"
-            "## Out of scope / existing issues\n### OutOfScope 1\n"
-            "Should Fix. The unchanged helper drops a read error on the base.\n"
-            "## Summary\nOne replay defect.\n"
-            f"<!-- AI_REVIEW_INLINE_START_{marker} -->\n"
-            + json.dumps({"findings": [finding]})
-            + f"\n<!-- AI_REVIEW_INLINE_END_{marker} -->\n<!-- AI_REVIEW_END_{marker} -->"
+            f"<!-- AI_REVIEW_START_{marker} -->\n{json.dumps(data)}\n"
+            f"<!-- AI_REVIEW_END_{marker} -->"
         )
         response = self.review_publish.extract_marked_review(raw, marker)
-        review, structured = self.inline_review.extract_inline_findings(response, marker)
+        report = self.inline_review.validate_report(response)
         publisher = _load_module("finding_publication")
-        findings, errors = publisher.collect_findings(review, structured)
 
         # THEN: Only the merged replay defect gets a discussion. The Check keeps both issues.
-        self.assertEqual(errors, [])
+        findings = publisher.collect_findings(report)
         self.assertEqual([f["body"] for f in findings], [body])
-        check = publisher.complete_review(review, findings)
+        check = publisher.complete_review(report)
         self.assertEqual(check.count(body), 1)
         self.assertIn("unchanged helper", check)
-
-    def test_inline_publication_requires_findings_inside_review_markers(self) -> None:
-        marker = "a" * 32
-        start = f"<!-- AI_REVIEW_START_{marker} -->"
-        end = f"<!-- AI_REVIEW_END_{marker} -->"
-        inline_block = (
-            f"<!-- AI_REVIEW_INLINE_START_{marker} -->\n"
-            '{"findings":[]}\n'
-            f"<!-- AI_REVIEW_INLINE_END_{marker} -->"
-        )
-        outputs = (
-            ("inside", f"{start}\nReview\n{inline_block}\n{end}"),
-            ("before", f"{inline_block}\n{start}\nReview\n{end}"),
-            ("after", f"{start}\nReview\n{end}\n{inline_block}"),
-        )
-
-        for position, raw in outputs:
-            with self.subTest(position=position):
-                body = self.review_publish.extract_marked_review(raw, marker)
-                if position == "inside":
-                    review, findings = self.inline_review.extract_inline_findings(body, marker)
-                    self.assertEqual(review, "Review")
-                    self.assertEqual(findings, [])
-                else:
-                    with self.assertRaisesRegex(ValueError, "one location block"):
-                        self.inline_review.extract_inline_findings(body, marker)
+        canonical = _load_module("review_history").canonical_finding_body
+        self.assertEqual(canonical(body), canonical(body.removesuffix("Rule: rule_01")))
 
     def test_reviewer_contract_matches_configured_prompt(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
-        contract = (reviewer_dir / "REVIEW.md").read_text()
+        contract = _configured_prompt(reviewer_dir / "config.yaml")
         for config_path in reviewer_dir.rglob("config.yaml"):
             with self.subTest(config=config_path.parent.name):
                 config = yaml.safe_load(config_path.read_text())
@@ -301,11 +244,10 @@ class InlineReviewTest(unittest.TestCase):
                 self.assertNotIn("prompt", config)
                 self.assertTrue(_configured_prompt(config_path))
 
-        for heading in ("### Blocker 1", "### Should Fix 1", "### Nit 1"):
-            self.assertIn(heading, contract)
-        for section in ("Blocking issues", "Non-blocking notes", "Out of scope / existing issues",
-                        "Summary"):
-            self.assertIn(section, contract)
+        for policy in ("assessment", "at most three", "Raised by:", "Rule: rule_"):
+            self.assertIn(policy, contract)
+        for redundant in ("### Blocker 1", "AI_REVIEW_START_", "AI_REVIEW_INLINE_", '"findings":'):
+            self.assertNotIn(redundant, contract)
 
     def test_error_reviewer_is_registered_with_capacity_for_the_primary_roster(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
@@ -425,6 +367,14 @@ class InlineReviewTest(unittest.TestCase):
                 self.assertIn("disproportionate migration", " ".join(guidance.split()))
                 self.assertNotIn("cannot be satisfied", guidance)
                 self.assertNotIn("`Result<T>` cannot satisfy", guidance)
+
+    def test_all_reviewer_roles_disable_unused_tool_groups(self):
+        reviewer = Path(__file__).parents[1] / "reviewer"
+        for path in reviewer.rglob("config.yaml"):
+            config = yaml.safe_load(path.read_text())
+            for group in ("projects", "scheduled_tasks", "agent_discovery", "comments", "policies"):
+                with self.subTest(role=path.parent.name, group=group):
+                    self.assertIs(config["tool_groups"].get(group), False)
 
     def test_every_reviewer_config_sets_reasoning_effort_valid_for_its_harness(
         self,
@@ -686,34 +636,125 @@ class InlineReviewTest(unittest.TestCase):
         self.assertTrue(stripped.startswith("<details>"))
         self.assertIn("Review content without a closing details tag.", stripped)
 
-    def test_extract_inline_findings_rejects_invalid_envelopes(self) -> None:
-        marker = "e" * 32
-        start = f"<!-- AI_REVIEW_INLINE_START_{marker} -->"
-        end = f"<!-- AI_REVIEW_INLINE_END_{marker} -->"
-        invalid_reviews = (
-            "Review",
-            f"Review\n{start}\nnot-json\n{end}",
-            f'Review\n{start}\n{{"findings":[],"extra":true}}\n{end}',
-            f'Review\n{start}\n{{"findings":{{}}}}\n{end}',
-            f"{start}\n{{\"findings\":[]}}\n{end}",
-        )
+    def test_clean_review_and_many_findings_with_independent_sequences(self) -> None:
+        validate = self.inline_review.validate_report
+        clean = {"assessment": "No issues.", "findings": [], "out_of_scope": []}
+        self.assertEqual(validate(json.dumps(clean)), clean)
+        findings = [
+            {
+                "id": f"{severity}{index}", "path": None, "line": None, "side": None,
+                "body": 'A "quoted" claim.\n\n```markdown\n### Blocker 9\n```\n非 ASCII',
+            }
+            for index in range(1, 16)
+            for severity in ("Blocker", "ShouldFix", "Nit")
+        ]
+        notes = [
+            {"id": f"OutOfScope{index}", "severity": severity, "body": "Separate issue."}
+            for index, severity in enumerate(("Blocker", "Should Fix", "Nit"), 1)
+        ]
+        report = dict(clean, findings=findings, out_of_scope=notes)
+        self.assertEqual(validate(json.dumps(report, ensure_ascii=False)), report)
 
-        for review in invalid_reviews:
-            with self.subTest(review=review), self.assertRaises(ValueError):
-                self.inline_review.extract_inline_findings(review, marker)
+    def test_character_limits_include_json_and_apply_to_decoded_bodies(self) -> None:
+        # GIVEN: A body at its own limit, with enough assessment text to fill the report.
+        validate = self.inline_review.validate_report
+        note = {"id": "OutOfScope1", "severity": "Nit", "body": "界" * 10_000}
+        report = {"assessment": "", "findings": [], "out_of_scope": [note]}
+        report["assessment"] = "a" * (60_000 - len(json.dumps(report, ensure_ascii=False)))
 
-    def test_extract_inline_findings_preserves_more_than_twelve_entries(self) -> None:
-        marker = "e" * 32
-        document = {"findings": [{"id": f"N{index}"} for index in range(1, 14)]}
-        review = (
-            "Review\n"
-            f"<!-- AI_REVIEW_INLINE_START_{marker} -->\n"
-            f"{json.dumps(document)}\n"
-            f"<!-- AI_REVIEW_INLINE_END_{marker} -->"
-        )
+        # WHEN: Grow the encoded report or the decoded body independently.
+        exact = json.dumps(report, ensure_ascii=False)
+        self.assertEqual(validate(exact), report)
+        report["assessment"] = "a"
+        note["body"] += "b"
+        oversized_body = json.dumps(report, ensure_ascii=False)
 
-        _, findings = self.inline_review.extract_inline_findings(review, marker)
-        self.assertEqual(findings, document["findings"])
+        # THEN: Exceeding either limit alone rejects the whole report.
+        for payload, expected in (
+            (exact.replace("{", "{ ", 1), "report exceeds 60000 characters"),
+            (oversized_body, "out_of_scope[0].body exceeds 10000 characters"),
+        ):
+            with self.subTest(expected=expected):
+                with self.assertRaises(ValueError) as failure:
+                    validate(payload)
+                self.assertEqual(str(failure.exception), expected)
+
+    def test_assessment_must_be_nonempty_text(self) -> None:
+        for value in ("   ", {"private": "data"}):
+            report = {"assessment": value, "findings": [], "out_of_scope": []}
+            with self.subTest(value=value), self.assertRaisesRegex(
+                ValueError, "^assessment must be nonempty text$"
+            ):
+                self.inline_review.validate_report(json.dumps(report))
+
+    def test_report_rejects_invalid_or_ambiguous_json_without_echoing_it(self) -> None:
+        clean = '{"assessment":"private data","findings":[],"out_of_scope":[]}'
+        for text in (
+            None, "null", clean[:-1], clean + clean, "Summary\n" + clean, f"```json\n{clean}\n```",
+            clean.replace('"findings":[]', '"findings":[],"findings":[]'),
+            clean.replace('"findings":[]', '"findings":[{"id":"Nit1","id":"Nit1","path":null,'
+                          '"line":null,"side":null,"body":"private data"}]'),
+            clean.replace("private data", "private data\x01"),
+        ):
+            with self.subTest(text=text), self.assertRaises(ValueError) as failure:
+                self.inline_review.validate_report(text)
+            self.assertNotIn("private data", str(failure.exception))
+
+    def test_report_rejects_untrusted_markers_and_decoded_controls(self) -> None:
+        for token in (
+            "x\x01", "x\r", "x\ud800", "<!-- AI_REVIEW_INCOMPLETE -->",
+            "<!-- ai-review-revision base=x head=y -->", "<!--AI-Review-main {} -->",
+            "```html\n<!-- ai-review-out-of-scope-end -->\n```",
+        ):
+            # GIVEN: A valid report with each free-text field populated.
+            finding = dict(id="Nit1", path="src/file.rs", line=1, side="RIGHT", body="A claim.")
+            note = dict(id="OutOfScope1", severity="Should Fix", body="Separate issue.")
+            report = dict(assessment="Reviewed.", findings=[finding], out_of_scope=[note])
+            for record, field, label in (
+                (report, "assessment", "assessment"), (finding, "body", "findings[0].body"),
+                (finding, "path", "findings[0].path"), (note, "body", "out_of_scope[0].body"),
+            ):
+                # WHEN: Encode one token in one field so only decoded validation can see it.
+                original = record[field]
+                record[field] = token
+                payload = json.dumps(report).replace("<", r"\u003c")
+                record[field] = original
+
+                # THEN: The rejection identifies the field without quoting its contents.
+                with self.subTest(field=label, token=token):
+                    with self.assertRaises(ValueError) as failure:
+                        self.inline_review.validate_report(payload)
+                    self.assertEqual(
+                        str(failure.exception),
+                        f"{label} contains a control character or reserved review marker",
+                    )
+
+    def test_malformed_record_rejects_the_entire_report(self) -> None:
+        finding = dict(id="Nit1", path="src/file.rs", line=1, side="RIGHT", body="A claim.")
+        note = dict(id="OutOfScope1", severity="Should Fix", body="Separate issue.")
+        report = dict(assessment="Reviewed.", findings=[finding], out_of_scope=[note])
+        bad_finding = [
+            None, dict(finding, severity="Nit"), dict(finding, path="../unsafe"),
+            dict(finding, line=True), dict(finding, line=None), dict(finding, side="BASE"),
+            dict(finding, body="x" * 10_001), dict(finding, body=False),
+            *[dict(finding, id=value) for value in (
+                None, "OutOfScope1", "Blocker0", "Nit01", "Nit2", "Should Fix1", "N1", "Nit١",
+            )],
+        ]
+        bad_note = [
+            {}, dict(note, body=" "), dict(note, id="Nit1"), dict(note, path="x"),
+            dict(note, id="OutOfScope2"), dict(note, severity="ShouldFix"),
+        ]
+        for malformed in (
+            {"assessment": "Only summary."}, dict(report, head_sha="model supplied"),
+            dict(report, assessment=" "), dict(report, assessment=[]),
+            dict(report, findings={}), dict(report, out_of_scope=None),
+            dict(report, findings=[finding, finding]), dict(report, out_of_scope=[note, note]),
+            *[dict(report, findings=[bad]) for bad in bad_finding],
+            *[dict(report, out_of_scope=[bad]) for bad in bad_note],
+        ):
+            with self.subTest(record=malformed), self.assertRaises(ValueError):
+                self.inline_review.validate_report(json.dumps(malformed))
 
 
 if __name__ == "__main__":
