@@ -40,9 +40,11 @@ For code reviews, check documentation touched by or relevant to the selected cha
    - Flag any doc comments that reference old names, removed parameters, or changed behavior
 
 3. **Review call-site clarity and inline comments**: Within changed code:
-   - Inspect new or modified calls for unlabeled positional `None` arguments, including in tests.
-     Apply `AGENTS.md`'s call-site clarity rule even when no inline comment exists. Verify the
-     callee's parameter before suggesting a label, and report missing labels as non-blocking nits.
+   - In new or modified calls, including tests, flag an unlabeled positional `None` only when its
+     parameter or the meaning of absence is unclear at the call site. Follow `AGENTS.md`'s Code
+     comments guidance: a named field, binding, or method can already make the meaning clear.
+     Check even when no inline comment exists. Verify the callee's parameter before suggesting
+     a label, and report missing labels as non-blocking nits.
    - Verify comments still accurately describe what the code does
    - Flag comments that restate what the code self-documents (violates project style)
    - Ensure comments explain "why" not "what" where appropriate
@@ -83,6 +85,7 @@ For code reviews, check documentation touched by or relevant to the selected cha
 - Style violations (emoji, temporal references, restating code)
 
 ### Nit
+- Missing or redundant labels on positional `None` arguments (see `AGENTS.md`, Code comments)
 - Opportunities to improve clarity
 - Missing examples for complex public APIs
 - Redundant documentation that could be consolidated
