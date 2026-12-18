@@ -19,10 +19,11 @@ static DATA_CHANGE_COLUMN: LazyLock<StructField> =
 
 /// Builds the projection for converting add file metadata into commit-ready Add actions.
 ///
-/// Serializes `stats` as JSON and sets `dataChange`.
+/// Serializes `stats` with `stats_json_op` and sets `dataChange`.
 pub(super) fn build_add_action_projection(
     input_schema: &StructType,
     data_change: bool,
+    stats_json_op: UnaryExpressionOp,
 ) -> KernelResult<(SchemaRef, ExpressionRef)> {
     ProjectionStructPatchBuilder::new(input_schema)
         .insert_after(
@@ -33,7 +34,7 @@ pub(super) fn build_add_action_projection(
         .replace(
             "stats",
             StructField::nullable("stats", DataType::STRING),
-            Expression::unary(UnaryExpressionOp::TO_JSON, col!("stats")),
+            Expression::unary(stats_json_op, col!("stats")),
         )
         .build()
 }
@@ -43,8 +44,8 @@ pub(super) fn build_add_action_projection(
 /// Handles two parsed columns that predicate-based scans add to scan metadata:
 ///
 /// - `stats_parsed`: when `has_parsed_stats` is true, emits `COALESCE(stats,
-///   TO_JSON(stats_parsed))`. This reconstructs JSON from parsed stats when `stats` is null, such
-///   as on V2 checkpoints with `writeStatsAsJson=false`.
+///   stats_json_op(stats_parsed))`. This reconstructs JSON from parsed stats when `stats` is null,
+///   such as on V2 checkpoints with `writeStatsAsJson=false`.
 /// - `partitionValues_parsed`: omitted. Remove actions take `partitionValues` from
 ///   `fileConstantValues.partitionValues`, which scans populate from `add.partitionValues`.
 ///
@@ -54,6 +55,7 @@ pub(super) fn build_remove_action_projection(
     commit_timestamp: i64,
     data_change: bool,
     has_parsed_stats: bool,
+    stats_json_op: UnaryExpressionOp,
     adaptive_metadata_enabled: bool,
 ) -> Expression {
     let deletion_timestamp = if adaptive_metadata_enabled {
@@ -70,7 +72,7 @@ pub(super) fn build_remove_action_projection(
     let stats = if has_parsed_stats {
         Expression::coalesce([
             col!("stats"),
-            Expression::unary(UnaryExpressionOp::TO_JSON, col!(STATS_PARSED_NAME)),
+            Expression::unary(stats_json_op, col!(STATS_PARSED_NAME)),
         ])
     } else {
         col!("stats")
