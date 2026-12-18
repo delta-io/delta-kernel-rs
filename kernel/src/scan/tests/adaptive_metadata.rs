@@ -139,6 +139,75 @@ fn scan_reads_leaf_manifests() {
     );
 }
 
+#[rstest]
+#[case::default_json(None, false, true, true)]
+#[case::json_with_predicate(None, true, true, true)]
+#[case::json_and_struct(Some(StatsOptions::all()), false, true, true)]
+#[case::struct_only(Some(StatsOptions::all_struct()), false, false, true)]
+#[case::no_stats(Some(StatsOptions::none()), false, false, false)]
+#[case::no_stats_with_predicate(Some(StatsOptions::none()), true, false, false)]
+fn scan_returns_record_counts_from_tree_and_commits(
+    #[case] stats: Option<StatsOptions>,
+    #[case] with_predicate: bool,
+    #[case] tree_has_json: bool,
+    #[case] commit_has_json: bool,
+) {
+    // GIVEN: files in the root, a leaf, and a commit after the checkpoint action.
+    let (engine, _) = setup_adaptive_metadata_table();
+    let leaf_path = "metadata/leaf.parquet";
+    let leaf = write_manifest(
+        &engine,
+        table_root().join(leaf_path).unwrap(),
+        &[added_data_entry("leaf.parquet", 1, 7, 5, 0)],
+    );
+    let mut leaf_entry = data_manifest_entry(leaf_path, leaf.size as i64, TrackingStatus::Added);
+    leaf_entry.record_count = 1;
+    leaf_entry.manifest_info.as_mut().unwrap().added_rows_count = 7;
+    leaf_entry.tracking.first_row_id = Some(5);
+    commit_root_manifest(
+        &engine,
+        &table_root(),
+        "metadata/root.parquet",
+        &[
+            added_data_entry("root.parquet", 1, 5, 0, 0),
+            added_data_entry("empty.parquet", 1, 0, 12, 0),
+            leaf_entry,
+        ],
+    );
+    let version = commit_files(&engine, &table_root(), &["commit.parquet"], &[]);
+
+    // WHEN: scanning with the requested stats options and predicate.
+    let predicate = with_predicate.then(|| Arc::new(Pred::gt(col!("id"), lit(-1i64))));
+    let snapshot = snapshot_at(&engine, version);
+    let builder = snapshot.scan_builder().with_predicate(predicate);
+    let builder = match stats {
+        Some(stats) => builder.with_stats(stats),
+        None => builder,
+    };
+    let scan = builder.build().unwrap();
+    let mut files = Vec::new();
+    for metadata in scan.scan_metadata(&engine).unwrap() {
+        files = metadata
+            .unwrap()
+            .visit_scan_files(files, |files: &mut Vec<_>, file| {
+                files.push((file.path, file.stats.map(|stats| stats.num_records)));
+            })
+            .unwrap();
+    }
+
+    // THEN: JSON stats carry each source's physical record count when enabled.
+    files.sort();
+    assert_eq!(
+        files,
+        vec![
+            ("commit.parquet".to_string(), commit_has_json.then_some(1)),
+            ("empty.parquet".to_string(), tree_has_json.then_some(0)),
+            ("leaf.parquet".to_string(), tree_has_json.then_some(7)),
+            ("root.parquet".to_string(), tree_has_json.then_some(5)),
+        ]
+    );
+}
+
 #[test]
 fn scan_of_partitioned_table_with_checkpoint_action_is_unsupported() {
     let engine = SyncEngine::in_memory();
