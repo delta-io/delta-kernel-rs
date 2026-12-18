@@ -138,6 +138,7 @@ pub(crate) static CHECKPOINT_READ_SCHEMA_NO_JSON_STATS: LazyLock<SchemaRef> = La
 /// retained CRC `allFiles` state and does not open any checkpoint file for that replay base. It may
 /// still read JSON tail commits when `tail_commit_count` is nonzero.
 #[cfg(feature = "declarative-plans")]
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanMetadataReplayBase {
     /// Replay starts from a retained CRC whose `allFiles` field is authoritative for `version`.
@@ -151,12 +152,23 @@ pub enum ScanMetadataReplayBase {
     Checkpoint,
     /// No checkpoint is selected, so replay starts from commit log actions only.
     LogOnly,
+    /// The scan planner has table-feature gates that this zero-I/O signal cannot resolve.
+    ///
+    /// Adaptive metadata snapshots can require checking checkpoint-action state through the engine,
+    /// and the signal deliberately stays side-effect-free. Callers should fall back to scan
+    /// planning or a conservative path when this is returned.
+    Unsupported,
 }
 
 #[cfg(feature = "declarative-plans")]
 pub(crate) fn scan_metadata_replay_base(snapshot: &crate::Snapshot) -> ScanMetadataReplayBase {
-    scan_plan::select_metadata_replay_base(snapshot, !snapshot.has_adaptive_metadata()).signal()
+    let use_compactions = scan_plan::scan_uses_compactions(snapshot);
+    if !use_compactions {
+        return ScanMetadataReplayBase::Unsupported;
+    }
+    scan_plan::select_metadata_replay_base(snapshot, use_compactions).signal()
 }
+
 /// Configures structured-stats output and JSON synthesis in scan metadata.
 /// Imperative scans pass existing JSON through for commits and checkpoints without compatible
 /// structured stats unless stats are disabled.

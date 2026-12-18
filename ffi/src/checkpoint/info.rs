@@ -2,18 +2,15 @@
 
 use delta_kernel::KernelResult;
 use delta_kernel::checkpoint::{CheckpointInfo, CheckpointKind};
-#[cfg(feature = "declarative-plans")]
-use delta_kernel::scan::ScanMetadataReplayBase;
 
 use super::FfiSelectedCheckpointType;
 use crate::delta_types::{CheckpointBacking, FfiLastCheckpoint};
-use crate::{KernelStringSlice, NullableCvoid, kernel_string_slice};
-#[cfg(feature = "declarative-plans")]
+use crate::error::{ExternResult, IntoExternResult};
+use crate::handle::Handle;
+use crate::panic::catch_panic;
 use crate::{
-    OptionalValue, SharedExternEngine, SharedSnapshot,
-    error::{ExternResult, IntoExternResult},
-    handle::Handle,
-    panic::catch_panic,
+    KernelStringSlice, NullableCvoid, OptionalValue, SharedExternEngine, SharedSnapshot,
+    kernel_string_slice,
 };
 
 /// Complete borrowed checkpoint summary passed to [`CheckpointInfoVisitor`].
@@ -48,33 +45,6 @@ pub enum FfiCheckpointKind {
     Manifest = 1,
 }
 
-/// Metadata replay base selected by declarative metadata scan planning.
-///
-/// cbindgen:prefix-with-name=true
-#[cfg(feature = "declarative-plans")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(C)]
-pub enum FfiScanMetadataReplayBaseKind {
-    /// Replay starts from retained CRC `allFiles`.
-    CrcWithAllFiles = 0,
-    /// Replay starts from the selected checkpoint.
-    Checkpoint = 1,
-    /// Replay starts from commit log actions only.
-    LogOnly = 2,
-}
-
-/// Zero-I/O metadata replay-base signal for a snapshot.
-#[cfg(feature = "declarative-plans")]
-#[derive(Debug, PartialEq)]
-#[repr(C)]
-pub struct FfiScanMetadataReplayBase {
-    pub kind: FfiScanMetadataReplayBaseKind,
-    /// Set only when `kind` is `CrcWithAllFiles`.
-    pub crc_version: OptionalValue<u64>,
-    /// Set only when `kind` is `CrcWithAllFiles`.
-    pub tail_commit_count: OptionalValue<u64>,
-}
-
 /// Receives one summary, or null if the snapshot has no selected checkpoint.
 /// Copy every retained value before returning.
 pub type CheckpointInfoVisitor =
@@ -87,57 +57,6 @@ impl From<CheckpointKind> for FfiCheckpointKind {
             CheckpointKind::Manifest => Self::Manifest,
         }
     }
-}
-
-#[cfg(feature = "declarative-plans")]
-impl From<ScanMetadataReplayBase> for FfiScanMetadataReplayBase {
-    fn from(base: ScanMetadataReplayBase) -> Self {
-        match base {
-            ScanMetadataReplayBase::CrcWithAllFiles {
-                version,
-                tail_commit_count,
-            } => Self {
-                kind: FfiScanMetadataReplayBaseKind::CrcWithAllFiles,
-                crc_version: OptionalValue::Some(version),
-                tail_commit_count: OptionalValue::Some(tail_commit_count),
-            },
-            ScanMetadataReplayBase::Checkpoint => Self {
-                kind: FfiScanMetadataReplayBaseKind::Checkpoint,
-                crc_version: OptionalValue::None,
-                tail_commit_count: OptionalValue::None,
-            },
-            ScanMetadataReplayBase::LogOnly => Self {
-                kind: FfiScanMetadataReplayBaseKind::LogOnly,
-                crc_version: OptionalValue::None,
-                tail_commit_count: OptionalValue::None,
-            },
-        }
-    }
-}
-
-/// Returns the replay base that declarative metadata scan planning selects for this snapshot.
-///
-/// This is a cheap, side-effect-free signal. It uses only state already retained by the snapshot
-/// and never reads checkpoint metadata, checkpoint Parquet footers, checkpoint files, or CRC files.
-/// When it returns `CrcWithAllFiles`, building the declarative metadata scan plan for the same
-/// snapshot starts from CRC `allFiles` and does not open any checkpoint file for the replay base.
-/// The engine handle is used only to allocate errors.
-///
-/// # Safety
-/// The snapshot and engine handles are borrowed and must remain valid for this call.
-#[cfg(feature = "declarative-plans")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn snapshot_scan_metadata_replay_base(
-    snapshot: Handle<SharedSnapshot>,
-    engine: Handle<SharedExternEngine>,
-) -> ExternResult<FfiScanMetadataReplayBase> {
-    let result: KernelResult<FfiScanMetadataReplayBase> = catch_panic(|| {
-        let snapshot = unsafe { snapshot.as_ref() };
-        Ok(FfiScanMetadataReplayBase::from(
-            snapshot.reader().get_scan_metadata_replay_base(),
-        ))
-    });
-    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
 /// Returns the selected checkpoint's V1 or V2 specification, or absent if none was selected.
@@ -239,7 +158,6 @@ pub(super) mod tests {
     use delta_kernel::engine::sync::SyncEngine;
     use delta_kernel::last_checkpoint_hint::LastCheckpointHint;
     use delta_kernel::object_store::ObjectStoreExt as _;
-    use delta_kernel::object_store::local::LocalFileSystem;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::object_store::path::Path;
     use delta_kernel::parquet::arrow::ArrowWriter;
@@ -248,7 +166,6 @@ pub(super) mod tests {
         PublicationWatermark, Snapshot, SnapshotHint, SnapshotHintFreshness,
     };
     use delta_kernel::{Engine, FileMeta, LogPath};
-    use delta_kernel_default_engine::DefaultEngineBuilder;
     use rstest::rstest;
     use url::Url;
 
@@ -257,7 +174,7 @@ pub(super) mod tests {
     use crate::ffi_test_utils::{
         TEST_ERROR_ALLOCATORS, assert_extern_result_error_contains, ok_or_panic,
     };
-    use crate::{OptionalValue, TryFromStringSlice, engine_to_handle, free_engine, free_snapshot};
+    use crate::{TryFromStringSlice, engine_to_handle, free_engine, free_snapshot};
 
     #[derive(Default)]
     struct Captured {
@@ -504,66 +421,6 @@ pub(super) mod tests {
         unsafe {
             free_snapshot(state.snapshot);
             free_engine(state.engine);
-        }
-    }
-
-    #[tokio::test]
-    async fn replay_base_signal_reports_each_kind_over_ffi() {
-        let (snapshot, engine, _) = checkpoint_handles(None, false, false).await;
-        assert_eq!(
-            ok_or_panic(unsafe {
-                snapshot_scan_metadata_replay_base(snapshot.shallow_copy(), engine.shallow_copy())
-            }),
-            FfiScanMetadataReplayBase {
-                kind: FfiScanMetadataReplayBaseKind::LogOnly,
-                crc_version: OptionalValue::None,
-                tail_commit_count: OptionalValue::None,
-            }
-        );
-        unsafe {
-            free_snapshot(snapshot);
-            free_engine(engine);
-        }
-
-        let (snapshot, engine, _) =
-            checkpoint_handles(Some(FfiSelectedCheckpointType::V2), false, false).await;
-        assert_eq!(
-            ok_or_panic(unsafe {
-                snapshot_scan_metadata_replay_base(snapshot.shallow_copy(), engine.shallow_copy())
-            }),
-            FfiScanMetadataReplayBase {
-                kind: FfiScanMetadataReplayBaseKind::Checkpoint,
-                crc_version: OptionalValue::None,
-                tail_commit_count: OptionalValue::None,
-            }
-        );
-        unsafe {
-            free_snapshot(snapshot);
-            free_engine(engine);
-        }
-
-        let table_path = std::fs::canonicalize("../kernel/tests/data/crc-full/").unwrap();
-        let table_root = Url::from_directory_path(&table_path).unwrap();
-        let engine: Arc<dyn Engine> =
-            Arc::new(DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build());
-        let snapshot = Snapshot::builder_for(table_root)
-            .build(engine.as_ref())
-            .unwrap();
-        let snapshot: Handle<SharedSnapshot> = snapshot.into();
-        let engine = engine_to_handle(engine, TEST_ERROR_ALLOCATORS);
-        assert_eq!(
-            ok_or_panic(unsafe {
-                snapshot_scan_metadata_replay_base(snapshot.shallow_copy(), engine.shallow_copy())
-            }),
-            FfiScanMetadataReplayBase {
-                kind: FfiScanMetadataReplayBaseKind::CrcWithAllFiles,
-                crc_version: OptionalValue::Some(0),
-                tail_commit_count: OptionalValue::Some(0),
-            }
-        );
-        unsafe {
-            free_snapshot(snapshot);
-            free_engine(engine);
         }
     }
 

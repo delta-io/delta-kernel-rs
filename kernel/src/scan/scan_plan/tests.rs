@@ -962,9 +962,15 @@ fn replay_base_signal_crc_matches_values_plan_without_checkpoint_scan() -> Resul
     );
 
     let scan = snapshot.scan_builder().build()?;
-    let plan = scan
-        .declarative_metadata_scan_plan(engine.as_ref())?
-        .expect("CRC metadata plan");
+    let plan = assert_scan_plan_metrics(
+        || scan.declarative_metadata_scan_plan(engine.as_ref()),
+        |event| {
+            assert_eq!(event.metadata_planning.replay_base, Some(ReplayBase::Crc));
+            assert_eq!(event.metadata_planning.base_version, Some(5));
+            assert!(event.checkpoint.is_none());
+        },
+    )?
+    .expect("CRC metadata plan");
     assert!(
         plan.nodes
             .iter()
@@ -974,6 +980,11 @@ fn replay_base_signal_crc_matches_values_plan_without_checkpoint_scan() -> Resul
         plan.nodes
             .iter()
             .all(|node| !matches!(node.op, Operator::ScanParquet(_)))
+    );
+    assert!(
+        plan.nodes
+            .iter()
+            .all(|node| !matches!(node.op, Operator::ScanJson(_)))
     );
     assert!(scan.snapshot.cached_checkpoint_info().is_none());
     Ok(())
