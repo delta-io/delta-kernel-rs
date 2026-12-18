@@ -522,6 +522,8 @@ pub unsafe extern "C" fn visit_field_timestamp_ntz(
 
 /// Visit a year-month interval field with its exact qualifier.
 ///
+/// `qualifier` is an [`FfiIntervalYearToMonthType`] discriminant; unknown values return an error.
+///
 /// # Safety
 ///
 /// `error_allocators` must be non-null, aligned, and point to an initialized [`ErrorAllocators`]
@@ -530,8 +532,6 @@ pub unsafe extern "C" fn visit_field_timestamp_ntz(
 ///
 /// `state` must be valid, and `name` must reference valid UTF-8 data for the call. Non-null
 /// `metadata` must point to a valid descriptor and callback.
-/// `qualifier` must be a known [`FfiIntervalYearToMonthType`] discriminant; unknown values return
-/// an error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn visit_field_interval_year_month(
     state: &mut KernelSchemaVisitorState,

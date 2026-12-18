@@ -1,0 +1,15 @@
+Reading table at ../../../../ffi/tests/read-table-testing/interval-year-month-narrowed/
+version: 0
+
+Schema:
+├─ id: integer
+├─ year_period: interval year
+├─ month_period: interval month
+└─ year_to_month_period: interval year to month
+
+Scan schema:
+├─ id: integer
+├─ year_period: interval year
+├─ month_period: interval month
+└─ year_to_month_period: interval year to month
+

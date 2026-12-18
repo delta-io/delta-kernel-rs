@@ -58,7 +58,7 @@ impl TryFrom<u8> for FfiIntervalYearToMonthType {
 mod tests {
     use rstest::rstest;
 
-    use super::FfiIntervalYearToMonthType;
+    use super::{FfiIntervalYearToMonthType, KernelError};
 
     #[rstest]
     #[case::year(FfiIntervalYearToMonthType::IntervalYear, 0)]
@@ -75,8 +75,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rejects_unknown_qualifier_discriminant() {
-        assert!(FfiIntervalYearToMonthType::try_from(3).is_err());
+    #[rstest]
+    #[case::first_invalid(3)]
+    #[case::maximum(u8::MAX)]
+    fn rejects_unknown_qualifier_discriminant(#[case] value: u8) {
+        let error = FfiIntervalYearToMonthType::try_from(value).unwrap_err();
+        assert!(matches!(
+            error,
+            KernelError::Schema(message)
+                if message == format!("invalid interval year-month qualifier: {value}")
+        ));
     }
 }

@@ -769,6 +769,9 @@ fn visit_predicate_opaque_with_eval_impl(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+    use std::os::raw::c_void;
+    use std::ptr::NonNull;
+
     use delta_kernel::expressions::{MapToStructOptions, Scalar, col, lit};
     use delta_kernel::schema::{
         ArrayType, DataType, IntervalDayToSecondType, IntervalYearToMonthType, MapType,
@@ -777,7 +780,13 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::error::FFIKernelError;
     use crate::expressions::FfiMapToStructOptions;
+    use crate::ffi_test_utils::{
+        TEST_ERROR_ALLOCATORS, assert_extern_result_error_contains,
+        assert_extern_result_error_with_message, ok_or_panic,
+    };
+    use crate::kernel_string_slice;
 
     #[rstest]
     #[case::default(None)]
@@ -1110,9 +1119,6 @@ mod tests {
     // `EngineIterator` from a plain Vec without going through the C FFI.
     // ============================================================================
 
-    use std::os::raw::c_void;
-    use std::ptr::NonNull;
-
     /// Backing buffer for a test `EngineIterator`: yields each id as a pointer (consumer casts back
     /// via `c as usize`). An id of 0 reads as end-of-iteration, fine since 0 is kernel's "invalid
     /// id".
@@ -1188,13 +1194,6 @@ mod tests {
     // an engine-supplied `error_allocators` and the handle alloc/dealloc dance) so
     // miri can validate the unsafe boundary, not just the `_impl` helpers above.
     // ============================================================================
-
-    use crate::error::FFIKernelError;
-    use crate::ffi_test_utils::{
-        TEST_ERROR_ALLOCATORS, assert_extern_result_error_contains,
-        assert_extern_result_error_with_message, ok_or_panic,
-    };
-    use crate::kernel_string_slice;
 
     #[test]
     fn visit_predicate_opaque_ffi_builds_null_literal_placeholder() {

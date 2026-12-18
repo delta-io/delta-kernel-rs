@@ -66,6 +66,9 @@ add_test(NAME read_projected_column_mapping COMMAND ${TestRunner} ${DatPath}/col
 add_test(NAME read_interval_year_month_schema COMMAND ${TestRunner}
   ../../../../acceptance/workloads/interval_types_intv_001_interval_ym_basic/delta/
   ${ExpectedPath}/interval-year-month-schema-data.expected "-cid,period -s")
+add_test(NAME read_interval_year_month_narrowed_schema COMMAND ${TestRunner}
+  ../../../../ffi/tests/read-table-testing/interval-year-month-narrowed/
+  ${ExpectedPath}/interval-year-month-narrowed-schema.expected "-s")
 add_test(NAME snapshot_visit_metadata COMMAND ${TestRunner} ${KernelTestPath}/partition_cm/none/ ${ExpectedPath}/snapshot-metadata.expected -m)
 add_test(NAME commit_range_commit_files_basic_partitioned
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/read-table-testing/run_commit_range_commit_files_test.sh"
