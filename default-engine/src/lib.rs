@@ -21,8 +21,10 @@ use delta_kernel::{
     CancellationTokenRef, Engine, EngineData, EvaluationHandler, JsonHandler, KernelError,
     KernelResult, KernelResultIterator, ParquetHandler, StorageHandler,
 };
+use futures::SinkExt as _;
+use futures::channel::mpsc;
 use futures::future::{self, Either};
-use futures::stream::{BoxStream, StreamExt as _};
+use futures::stream::{self, BoxStream, StreamExt as _};
 use url::Url;
 
 use self::executor::TaskExecutor;
@@ -64,22 +66,103 @@ pub(crate) fn stream_future_to_cancellable_iter<U: Send + 'static, E: executor::
     + 'static,
     cancellation_token: Option<CancellationTokenRef>,
 ) -> KernelResult<Box<dyn KernelResultIterator<U>>> {
+    let stream = block_on_stream_future(&task_executor, stream_future, &cancellation_token)?;
+    Ok(stream_to_iter(task_executor, stream, cancellation_token))
+}
+
+/// Like [`stream_future_to_cancellable_iter`], but from the first `next` on, drives the stream in
+/// a task spawned on `task_executor` that stays up to two items ahead of the consumer (see
+/// [`read_ahead`]). The executor then produces the next item while the caller processes the
+/// current one, instead of only while the caller blocks in `next`. Nothing is read for an
+/// iterator that is dropped before its first `next`.
+pub(crate) fn stream_future_to_read_ahead_iter<U: Send + 'static, E: executor::TaskExecutor>(
+    task_executor: Arc<E>,
+    stream_future: impl Future<Output = KernelResult<BoxStream<'static, KernelResult<U>>>>
+    + Send
+    + 'static,
+    cancellation_token: Option<CancellationTokenRef>,
+) -> KernelResult<Box<dyn KernelResultIterator<U>>> {
+    let stream = block_on_stream_future(&task_executor, stream_future, &cancellation_token)?;
+    Ok(Box::new(ReadAheadIterator {
+        task_executor,
+        pending: Some((stream, cancellation_token)),
+        items: None,
+    }))
+}
+
+/// Blocks on the stream-producing future, racing it against cancellation when a token is given.
+fn block_on_stream_future<U: Send + 'static, E: executor::TaskExecutor>(
+    task_executor: &Arc<E>,
+    stream_future: impl Future<Output = KernelResult<BoxStream<'static, KernelResult<U>>>>
+    + Send
+    + 'static,
+    cancellation_token: &Option<CancellationTokenRef>,
+) -> KernelResult<BoxStream<'static, KernelResult<U>>> {
     let Some(token) = cancellation_token else {
-        return Ok(Box::new(BlockingStreamIterator {
-            stream: Some(task_executor.block_on(stream_future)?),
-            task_executor,
-        }));
+        return task_executor.block_on(stream_future);
     };
     // Race even the initial stream-producing future against cancellation.
-    let stream = match block_on_or_cancelled(&task_executor, token.clone(), stream_future) {
-        Some(result) => result?,
-        None => return Err(KernelError::Cancelled),
-    };
-    Ok(Box::new(CancellableStreamIterator {
-        stream: Some(stream),
-        task_executor,
-        token,
-    }))
+    match block_on_or_cancelled(task_executor, token.clone(), stream_future) {
+        Some(result) => result,
+        None => Err(KernelError::Cancelled),
+    }
+}
+
+/// Wraps `stream` in a blocking iterator, cancellable when a token is given.
+fn stream_to_iter<U: Send + 'static, E: executor::TaskExecutor>(
+    task_executor: Arc<E>,
+    stream: BoxStream<'static, KernelResult<U>>,
+    cancellation_token: Option<CancellationTokenRef>,
+) -> Box<dyn KernelResultIterator<U>> {
+    match cancellation_token {
+        None => Box::new(BlockingStreamIterator {
+            stream: Some(stream),
+            task_executor,
+        }),
+        Some(token) => Box::new(CancellableStreamIterator {
+            stream: Some(stream),
+            task_executor,
+            token,
+        }),
+    }
+}
+
+/// Polls `stream` to completion in a task spawned on `task_executor`, handing its items to the
+/// returned stream in order. The task runs at most two items ahead: one waiting in the channel
+/// and one waiting to be sent.
+///
+/// Dropping the returned stream stops the task once its in-progress item is produced. If the task
+/// ends before `stream` does (for example, it panicked), the returned stream yields an error
+/// rather than ending, so a failed read cannot look like a complete one.
+fn read_ahead<U: Send + 'static, E: executor::TaskExecutor>(
+    task_executor: &E,
+    mut stream: BoxStream<'static, KernelResult<U>>,
+) -> BoxStream<'static, KernelResult<U>> {
+    // `None` marks the end of `stream`, telling it apart from a task that stopped early.
+    let (mut sender, receiver) = mpsc::channel::<Option<KernelResult<U>>>(0);
+    task_executor.spawn(async move {
+        while let Some(item) = stream.next().await {
+            if sender.send(Some(item)).await.is_err() {
+                // The consumer dropped the returned stream.
+                return;
+            }
+        }
+        sender.send(None).await.ok();
+    });
+    stream::unfold(Some(receiver), |receiver| async move {
+        let mut receiver = receiver?;
+        match receiver.next().await {
+            Some(Some(item)) => Some((item, Some(receiver))),
+            Some(None) => None,
+            None => Some((
+                Err(KernelError::generic(
+                    "read-ahead task stopped before the end of its stream",
+                )),
+                None,
+            )),
+        }
+    })
+    .boxed()
 }
 
 /// Blocks on `future`, racing it against `token`'s cancellation. Returns `Some(output)` if the
@@ -103,6 +186,30 @@ where
             Either::Right(((), _)) => None,
         }
     })
+}
+
+/// The iterator of [`stream_future_to_read_ahead_iter`]: starts the [`read_ahead`] task on its
+/// first `next`, called on the consumer's thread, then yields the task's items.
+struct ReadAheadIterator<U: Send + 'static, E: executor::TaskExecutor> {
+    task_executor: Arc<E>,
+    /// The stream to read and the token to cancel it with, until the first `next`.
+    pending: Option<(
+        BoxStream<'static, KernelResult<U>>,
+        Option<CancellationTokenRef>,
+    )>,
+    items: Option<Box<dyn KernelResultIterator<U>>>,
+}
+
+impl<U: Send + 'static, E: executor::TaskExecutor> Iterator for ReadAheadIterator<U, E> {
+    type Item = KernelResult<U>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some((stream, token)) = self.pending.take() {
+            let stream = read_ahead(self.task_executor.as_ref(), stream);
+            self.items = Some(stream_to_iter(self.task_executor.clone(), stream, token));
+        }
+        self.items.as_mut()?.next()
+    }
 }
 
 struct BlockingStreamIterator<T: Send + 'static, E: executor::TaskExecutor> {
@@ -457,7 +564,12 @@ impl UrlExt for Url {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use delta_kernel::object_store::local::LocalFileSystem;
+    use futures::stream;
+    use rstest::rstest;
+    use test_utils::assert_result_error_with_message;
     use test_utils::engine_contract::test_arrow_engine;
 
     use super::*;
@@ -578,6 +690,84 @@ mod tests {
 
         let out: Option<i32> = block_on_or_cancelled(&executor, ct, std::future::pending::<i32>());
         assert!(out.is_none(), "cancel must win the select and yield None");
+    }
+
+    #[rstest]
+    fn read_ahead_iter_yields_every_item_in_order(#[values(false, true)] with_token: bool) {
+        let executor = Arc::new(executor::tokio::TokioBackgroundExecutor::new());
+        let token = with_token.then(|| -> CancellationTokenRef {
+            Arc::new(test_utils::TestCancellationToken::default())
+        });
+        let make_stream = async { Ok(stream::iter((0..100).map(Ok)).boxed()) };
+        let iter = stream_future_to_read_ahead_iter(executor, make_stream, token).unwrap();
+        let items: Vec<i32> = iter.collect::<KernelResult<_>>().unwrap();
+        assert_eq!(items, (0..100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn read_ahead_iter_reports_a_stream_that_panics_as_an_error() {
+        // GIVEN: a stream that yields one item and then panics while producing the next one.
+        let executor = Arc::new(executor::tokio::TokioBackgroundExecutor::new());
+        let make_stream = async {
+            let head = stream::iter([Ok(0i32)]);
+            let tail = stream::poll_fn(|_| -> std::task::Poll<Option<KernelResult<i32>>> {
+                panic!("decode failed")
+            });
+            Ok(head.chain(tail).boxed())
+        };
+        // WHEN: the stream is read through the read-ahead task.
+        let mut iter = stream_future_to_read_ahead_iter(executor, make_stream, None).unwrap();
+        // THEN: the item before the panic arrives, then an error instead of a silent end.
+        assert!(matches!(iter.next(), Some(Ok(0))));
+        assert_result_error_with_message(
+            iter.next().unwrap(),
+            "read-ahead task stopped before the end of its stream",
+        );
+        assert!(iter.next().is_none());
+    }
+
+    #[test]
+    fn read_ahead_iter_reads_nothing_until_the_first_next() {
+        // GIVEN: a stream that counts how many items it has produced.
+        let executor = Arc::new(executor::tokio::TokioBackgroundExecutor::new());
+        let produced = Arc::new(AtomicUsize::new(0));
+        let counter = produced.clone();
+        let make_stream = async move {
+            Ok(stream::iter(0..100)
+                .map(move |i| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(i)
+                })
+                .boxed())
+        };
+        // WHEN: the iterator is created but never advanced.
+        let iter = stream_future_to_read_ahead_iter(executor, make_stream, None).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // THEN: no item has been produced.
+        assert_eq!(produced.load(Ordering::SeqCst), 0);
+        drop(iter);
+    }
+
+    #[test]
+    fn read_ahead_iter_stays_at_most_two_items_ahead() {
+        // GIVEN: a stream that counts how many items it has produced.
+        let executor = Arc::new(executor::tokio::TokioBackgroundExecutor::new());
+        let produced = Arc::new(AtomicUsize::new(0));
+        let counter = produced.clone();
+        let make_stream = async move {
+            Ok(stream::iter(0..100)
+                .map(move |i| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(i)
+                })
+                .boxed())
+        };
+        // WHEN: the consumer takes one item and then stops pulling.
+        let mut iter = stream_future_to_read_ahead_iter(executor, make_stream, None).unwrap();
+        assert!(matches!(iter.next(), Some(Ok(0))));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // THEN: the task has produced the consumed item plus at most two more.
+        assert!(produced.load(Ordering::SeqCst) <= 3);
     }
 
     // A stream that yields two items then blocks forever is cancelled mid-stream: the iterator

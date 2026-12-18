@@ -174,6 +174,8 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
     /// 1. Buffer size governs the number of concurrent file opens and loaded Parquet footers
     ///    (file-level I/O readahead depth). Files may be emitted in any order as opens complete.
     /// 2. Batch size governs the size of RecordBatches yielded by the single active file stream.
+    ///    The read decodes up to two batches ahead of the caller, so it overlaps decoding with the
+    ///    caller's processing.
     pub fn with_buffer_size(mut self, buffer_size: NonZero<usize>) -> Self {
         self.buffer_size = buffer_size;
         self
@@ -345,7 +347,7 @@ impl<E: TaskExecutor> ParquetHandler for DefaultParquetHandler<E> {
             self.buffer_size.get(),
             self.batch_size.get(),
         );
-        super::stream_future_to_cancellable_iter(
+        super::stream_future_to_read_ahead_iter(
             self.task_executor.clone(),
             future,
             cancellation_token,
