@@ -210,11 +210,17 @@ a finding per test fragment. Python checks coverage and extracts quotes from the
 lines. The main assessment receives the findings and the remaining patches. Moves between
 tests and production keep the raw patch.
 
-The rubric retries once when the model rates the change settled with low or medium confidence.
-For a rating of 2, it also recognizes a few generic phrases such as "Low confidence in readiness"
-paired with "Check readiness". Other wording can pass this check. The retry must cite the
-supplied evidence and agree on every change score, public API classification, persisted-data flag
-and security status. Conflicting answers yield no recommendation.
+Complexity measures how many behaviors the reviewer must reason about together. Risk measures
+the consequences of a plausible failure in the changed behavior. Both scores use Kernel examples
+in the rubric. A severe bug in the original code does not automatically make its fix high risk.
+
+The model selects numbered sources from the evidence packet. Python resolves each ID to the
+supplied file or discussion link before saving the answer. Every change score or flag needs a
+file citation. An unknown ID, an empty reason or a discussion-only code citation can trigger
+one correction. The same retry covers low-confidence settled ratings and generic requests
+to check readiness. The retry names the failing field and rule. It must preserve all scores,
+API and persistence flags and security status. A second failure or conflicting answers yield
+no recommendation.
 
 Every security assessment must cite a changed file, even when the model identifies no concern.
 A security concern requires human review and raises a numeric remaining-work rating to at least

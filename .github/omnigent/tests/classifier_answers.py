@@ -5,10 +5,10 @@ CHANGE = dict(complexity=1, risk=2, uncertainty=1, public_api="unchanged",
               persisted_data=False, security="none")
 
 
-def answer(path=PATH, **changes):
+def answer(source=1, **changes):
     change = CHANGE | changes
     status = change.pop("security")
-    source = {"path": path, "url": "", "reason": "Only the wording of the error changes."}
+    source = {"source": source, "reason": "Only the wording of the error changes."}
     return {
         "change": change,
         "evidence": {key: source.copy() for key in change},

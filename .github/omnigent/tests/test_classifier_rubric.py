@@ -104,23 +104,22 @@ class RubricTest(unittest.TestCase):
                     validate(answer(), sources)
 
     def test_code_url_without_a_path_is_valid_for_every_citation(self):
-        reply = answer()
+        reply = judge(PACKET, SOURCES, Mock(return_value=answer()))
         work = reply["kaizen"]
         for citation in [*reply["evidence"].values(), *work["evidence"],
                          *work["security"]["evidence"]]:
             citation.update(path="", url=SOURCES["files"][PATH])
-        self.assertEqual(judge(PACKET, SOURCES, Mock(return_value=reply)), reply)
+        self.assertEqual(validate(reply, SOURCES), reply)
 
     def test_invalid_nested_field_identifies_the_path_and_type_without_echoing_output(self):
         reply = answer()
-        reply["kaizen"]["security"]["evidence"][0]["url"] = ["untrusted"]
+        reply["kaizen"]["security"]["evidence"][0]["source"] = ["untrusted"]
         with self.assertRaises(InvalidJudgment) as error:
             judge(PACKET, SOURCES, Mock(return_value=reply))
         self.assertEqual(str(error.exception),
-                         "Invalid field at $.kaizen.security.evidence[0].url: expected string")
+                         "Invalid field at $.kaizen.security.evidence[0].source: expected integer")
 
-    def test_invalid_fields_and_citations_fail_without_retry(self):
-        discussion = dict(path="", url=SOURCES["discussion"][0], reason="The author explains.")
+    def test_invalid_fields_fail_without_retry(self):
         for message, edit in (
             ("Invalid field at", lambda a: a["change"].pop("uncertainty")),
             ("Invalid field at", lambda a: a["change"].update(risk=True)),
@@ -129,14 +128,6 @@ class RubricTest(unittest.TestCase):
             ("Invalid field at", lambda a: a["change"].update(public_api="maybe")),
             ("Invalid field at", lambda a: a["kaizen"].update(rating=True)),
             ("Invalid field at", lambda a: a["kaizen"]["security"].update(status="bad")),
-            ("Unsupported citation", lambda a: a["evidence"]["risk"].update(reason="...")),
-            ("Unsupported citation", lambda a: a["evidence"]["risk"].update(path="old.rs")),
-            ("Unsupported citation", lambda a: a["evidence"]["risk"].update(url="bad")),
-            ("Unsupported citation",
-             lambda a: a["evidence"]["risk"].update(url=discussion["url"])),
-            ("Change scores need code evidence", lambda a: a["evidence"].update(risk=discussion)),
-            ("Security status needs code evidence",
-             lambda a: a["kaizen"]["security"].update(evidence=[discussion])),
             ("Unresolved engineering work", lambda a: a["kaizen"].update(questions=["Ready?"])),
             ("Unresolved engineering work", lambda a: a["kaizen"].update(discussion="needed")),
             ("Missing action or verification",
@@ -166,12 +157,75 @@ class RubricTest(unittest.TestCase):
                 judge(PACKET, SOURCES, call)
             call.assert_called_once()
 
-    def test_discussion_can_support_remaining_work_and_supplement_security_evidence(self):
+    def test_resolve_numbered_file_and_discussion_sources_before_saving(self):
+        # GIVEN: The same file supports every score and a discussion supplements security.
         reply = answer()
-        discussion = dict(path="", url=SOURCES["discussion"][0], reason="The author explains.")
+        discussion = dict(source=2, reason="The author explains.")
         reply["kaizen"]["evidence"] = [discussion]
-        reply["kaizen"]["security"]["evidence"].append(discussion)
-        self.assertEqual(judge(PACKET, SOURCES, Mock(return_value=reply)), reply)
+        reply["kaizen"]["security"]["evidence"].append(discussion.copy())
+        call = Mock(return_value=reply)
+
+        # WHEN: The caller saves the resolved citations.
+        result = judge(PACKET, SOURCES, call)
+
+        # THEN: IDs are local to the prompt. Saved citations carry verified links.
+        self.assertEqual(call.call_args.args[1]["citation_sources"], [
+            dict(id=1, path=PATH, url=SOURCES["files"][PATH]),
+            dict(id=2, path="", url=SOURCES["discussion"][0]),
+        ])
+        self.assertNotIn("citation_sources", PACKET)
+        self.assertEqual(result["evidence"]["risk"], dict(
+            reason=reply["evidence"]["risk"]["reason"], path=PATH, url=SOURCES["files"][PATH]))
+        self.assertEqual(result["kaizen"]["evidence"], [
+            dict(path="", url=SOURCES["discussion"][0], reason=discussion["reason"])])
+        self.assertEqual(validate(result, SOURCES), result)
+        self.assertEqual(discussion["source"], 2)
+
+    def test_retry_names_the_bad_citation_and_preserves_policy_inputs(self):
+        for source, reason, problem in ((0, "risk", "unknown source"), (-1, "risk", "unknown source"),
+                                        (3, "risk", "unknown source"), (2, "risk", "changed file"),
+                                        (1, "...", "reason")):
+            with self.subTest(source=source, reason=reason):
+                # GIVEN: The response has one invalid citation.
+                first = answer(risk=4)
+                first["evidence"]["risk"].update(source=source, reason=reason)
+                call = Mock(side_effect=[first, answer(risk=4)])
+
+                # WHEN: The model fixes its evidence.
+                result = judge(PACKET, SOURCES, call)
+
+                # THEN: Only a verified correction can supply the recommendation.
+                self.assertEqual(count(result), 2)
+                self.assertEqual(call.call_count, 2)
+                retry = call.call_args.args[1]
+                self.assertIn("evidence.risk", retry["validation_error"])
+                self.assertIn(problem, retry["validation_error"])
+                self.assertEqual(retry["previous_judgment"]["change"], policy_inputs(first))
+                self.assertEqual(retry["citation_sources"],
+                                 call.call_args_list[0].args[1]["citation_sources"])
+
+    def test_citation_and_readiness_share_one_retry(self):
+        first = answer()
+        first["kaizen"]["security"]["evidence"][0]["source"] = 2
+        unclear = answer()
+        unclear["kaizen"]["confidence"] = "low"
+        for second, error, message in (
+            (first, InvalidJudgment, "kaizen.security.evidence"),
+            (unclear, UnclearReadiness, "Settled rating"),
+            (answer(risk=4), ConflictingJudgments, "Retry changed risk"),
+        ):
+            call = Mock(side_effect=[first, second])
+            with self.subTest(message=message), self.assertRaisesRegex(error, message):
+                judge(PACKET, SOURCES, call)
+            self.assertEqual(call.call_count, 2)
+
+    def test_saved_citations_still_require_verified_paths_and_urls(self):
+        for edit in (dict(path="other.rs"), dict(url="bad"), dict(reason="..."),
+                     dict(url=SOURCES["discussion"][0]), dict(path="", url="")):
+            saved = judge(PACKET, SOURCES, Mock(return_value=answer()))
+            saved["evidence"]["risk"].update(edit)
+            with self.subTest(edit=edit), self.assertRaises(InvalidJudgment):
+                validate(saved, SOURCES)
 
     def test_retry_cannot_change_any_reviewer_input(self):
         # GIVEN: The model calls the work settled with low confidence on a persisted change.
@@ -205,7 +259,9 @@ class RubricTest(unittest.TestCase):
 
                 # THEN: The complete second answer is usable without altering the original packet.
                 self.assertEqual(count(result), 2)
-                self.assertEqual(result, second)
+                self.assertEqual(result["evidence"]["persisted_data"]["reason"],
+                                 "Writes a new field.")
+                self.assertEqual(result["kaizen"]["rating"], 1)
                 initial, retry = call.call_args_list
                 self.assertNotIn("previous_judgment", initial.args[1])
                 self.assertEqual(retry.args[1]["previous_judgment"],
@@ -239,13 +295,13 @@ class RubricTest(unittest.TestCase):
         first["kaizen"].update(rating=2, blockers=["Low confidence in readiness"],
                                path_to_automerge=["Check readiness"])
         invalid = answer()
-        invalid["kaizen"]["evidence"][0]["path"] = "another.rs"
+        invalid["kaizen"]["evidence"][0]["source"] = 99
         settled = answer()
         settled["kaizen"]["confidence"] = "low"
         for retry, error, message in (
             (first, UnclearReadiness, "Generic readiness request"),
             (settled, UnclearReadiness, "Settled rating without high confidence"),
-            (invalid, InvalidJudgment, "Unsupported citation"),
+            (invalid, InvalidJudgment, "unknown source"),
         ):
             call = Mock(side_effect=[first, retry])
             with self.subTest(retry=retry), self.assertRaisesRegex(error, message):
