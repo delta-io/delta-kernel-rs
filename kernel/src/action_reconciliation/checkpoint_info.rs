@@ -1221,44 +1221,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::complete("3", Some(2), Some(1))]
-    #[case::disagreeing_hint("3", Some(1), None)]
-    #[case::too_few_actions("1", None, None)]
-    #[case::malformed("bad", None, None)]
-    #[case::negative("-1", None, None)]
-    fn manifest_summary_requires_consistent_counts(
-        #[case] total: &str,
-        #[case] hint_adds: Option<i64>,
-        #[case] expected_removes: Option<u64>,
-    ) {
-        let mut segment = segment_with_manifest_hint("json", true);
-        let hint = segment.last_checkpoint_metadata.as_mut().unwrap();
-        hint.num_of_add_files = hint_adds;
-        hint.size = 15;
-        let v2 = hint.v2_checkpoint.as_mut().unwrap();
-        let actions = v2.non_file_actions.as_mut().unwrap();
-        let HintAction::CheckpointMetadata(metadata) = &mut actions[0] else {
-            panic!("fixture metadata action");
-        };
-        let tags = metadata.tags.as_mut().unwrap();
-        tags.insert(CHECKPOINT_NUM_ADD_FILES_TAG.into(), "2".into());
-        tags.insert(crate::actions::SIDECAR_NUM_ACTIONS_TAG.into(), total.into());
-        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
-        let root = CheckpointRoot::resolve(&engine, &segment)
-            .unwrap()
-            .result
-            .unwrap();
-        let info = root
-            .complete(&engine, &mut CheckpointMetrics::default())
-            .unwrap();
-        assert_eq!(info.num_remove_files(), expected_removes);
-        assert_eq!(
-            info.average_file_actions_per_sidecar(),
-            expected_removes.map(|_| 3.0)
-        );
-    }
-
-    #[rstest]
     #[case::hint_wins(Some(7), Some("123"), Some(7))]
     #[case::negative_hint_uses_tag(Some(-1), Some("123"), Some(123))]
     #[case::negative_counts(Some(-1), Some("-2"), None)]

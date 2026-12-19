@@ -349,3 +349,48 @@ fn reader_preserves_metadata_metrics_and_errors(#[values(false, true)] cancelled
     }
     assert_eq!(metadata_events, 2);
 }
+
+#[rstest]
+#[case::complete(Some(2), "3", Some(2), Some(1))]
+#[case::disagreeing_hint(Some(1), "3", Some(1), None)]
+#[case::negative_hint(Some(-1), "3", Some(2), Some(1))]
+#[case::too_few(None, "1", Some(2), None)]
+#[case::malformed(None, "bad", Some(2), None)]
+#[case::negative(None, "-1", Some(2), None)]
+fn summary_counts_work_without_optional_features(
+    #[case] hint_adds: Option<i64>,
+    #[case] total: &str,
+    #[case] expected_adds: Option<u64>,
+    #[case] expected_removes: Option<u64>,
+) -> crate::Result<()> {
+    let (_, original, _tempdir) =
+        crate::unit_test_utils::load_test_table("v2-checkpoints-json-with-sidecars")?;
+    let mut segment = original.log_segment().clone();
+    let hint = segment.last_checkpoint_metadata.as_mut().unwrap();
+    hint.num_of_add_files = hint_adds;
+    let version = crate::version_as_i64(hint.version)?;
+    let v2 = hint.v2_checkpoint.as_mut().unwrap();
+    v2.non_file_actions = Some(vec![
+        crate::last_checkpoint_hint::HintAction::CheckpointMetadata(
+            crate::actions::CheckpointMetadata {
+                version,
+                tags: Some(std::collections::HashMap::from([
+                    ("numOfAddFiles".into(), "2".into()),
+                    ("sidecarNumActions".into(), total.into()),
+                ])),
+            },
+        ),
+    ]);
+    let snapshot = Snapshot::new(segment, original.table_configuration().clone())?;
+    let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
+    let summary = snapshot.reader().get_checkpoint_summary(&no_io)?.unwrap();
+    assert_eq!(summary.num_add_files(), expected_adds);
+    assert_eq!(summary.num_remove_files(), expected_removes);
+    assert_eq!(
+        summary.average_file_actions_per_sidecar(),
+        expected_removes.map(|removes| {
+            (expected_adds.unwrap() + removes) as f64 / summary.num_sidecars() as f64
+        }),
+    );
+    Ok(())
+}

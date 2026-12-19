@@ -87,8 +87,10 @@ impl<'a> SnapshotReader<'a> {
         if let Some(checkpoint_type) = self.snapshot.known_checkpoint_type() {
             return Ok(Some(checkpoint_type));
         }
-        self.get_checkpoint_summary(engine)
-            .map(|summary| summary.map(|s| s.checkpoint_type()))
+        self.read(engine, |snapshot, engine| {
+            snapshot.checkpoint_summary(engine)
+        })
+        .map(|summary| summary.map(|s| s.checkpoint_type()))
     }
 
     /// Returns statistics for the selected checkpoint, or `None` if there is no checkpoint.
@@ -110,11 +112,11 @@ impl<'a> SnapshotReader<'a> {
     pub fn get_checkpoint_summary(
         &self,
         engine: &dyn Engine,
-    ) -> KernelResult<Option<Arc<CheckpointSummary>>> {
+    ) -> crate::Result<Option<Arc<CheckpointSummary>>> {
         self.ensure_checkpoint_info_supported()?;
-        self.read(engine, |snapshot, engine| {
+        Ok(self.read(engine, |snapshot, engine| {
             snapshot.checkpoint_summary(engine)
-        })
+        })?)
     }
 
     /// Returns metadata for the selected checkpoint, or `None` when no checkpoint was selected.

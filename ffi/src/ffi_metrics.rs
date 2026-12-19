@@ -121,8 +121,6 @@ pub enum CheckpointWriteMode {
     V2WithoutSidecars,
     /// V2 sidecar-writing path, which can produce zero sidecars if there are no file actions.
     V2WithSidecars,
-    /// V2 checkpoint attempted all-or-nothing reuse of eligible inherited sidecars.
-    V2ReusingEligibleSidecars,
 }
 
 impl From<kernel::CheckpointWriteMode> for CheckpointWriteMode {
@@ -132,9 +130,8 @@ impl From<kernel::CheckpointWriteMode> for CheckpointWriteMode {
             kernel::CheckpointWriteMode::V1 => Self::V1,
             kernel::CheckpointWriteMode::V2WithoutSidecars => Self::V2WithoutSidecars,
             kernel::CheckpointWriteMode::V2WithSidecars => Self::V2WithSidecars,
-            kernel::CheckpointWriteMode::V2ReusingEligibleSidecars => {
-                Self::V2ReusingEligibleSidecars
-            }
+            // The C API has no incremental entry point or reuse-specific metrics fields.
+            kernel::CheckpointWriteMode::V2ReusingEligibleSidecars => Self::V2WithSidecars,
         }
     }
 }
@@ -540,8 +537,6 @@ pub struct CheckpointWriteStats {
     pub num_actions: u64,
     /// Total sidecars referenced by the completed checkpoint.
     pub num_sidecars: u64,
-    /// Inherited sidecar files referenced without being rewritten. Zero on full fallback.
-    pub num_reused_sidecars: u64,
 }
 
 impl From<kernel::CheckpointWriteStats> for CheckpointWriteStats {
@@ -552,7 +547,6 @@ impl From<kernel::CheckpointWriteStats> for CheckpointWriteStats {
             num_remove_files: stats.num_remove_files,
             num_actions: stats.num_actions,
             num_sidecars: stats.num_sidecars,
-            num_reused_sidecars: stats.num_reused_sidecars,
         }
     }
 }
@@ -1572,7 +1566,7 @@ mod tests {
     )]
     #[case::v2_reusing_eligible(
         kernel::CheckpointWriteMode::V2ReusingEligibleSidecars,
-        CheckpointWriteMode::V2ReusingEligibleSidecars
+        CheckpointWriteMode::V2WithSidecars
     )]
     fn from_kernel_checkpoint_written_preserves_stats(
         #[case] mode: kernel::CheckpointWriteMode,
@@ -1648,7 +1642,6 @@ mod tests {
                         num_remove_files: removes,
                         num_actions: actions,
                         num_sidecars: sidecars,
-                        num_reused_sidecars: reused_sidecars,
                     },
                 }
             );
@@ -1666,7 +1659,7 @@ mod tests {
     )]
     #[case::v2_reusing_eligible(
         kernel::CheckpointWriteMode::V2ReusingEligibleSidecars,
-        CheckpointWriteMode::V2ReusingEligibleSidecars
+        CheckpointWriteMode::V2WithSidecars
     )]
     fn from_kernel_checkpoint_nonwritten_preserves_mode_and_duration(
         #[case] mode: kernel::CheckpointWriteMode,

@@ -321,8 +321,6 @@ fn cleanup_retention_allows_reuse(configuration: &HashMap<String, String>) -> bo
         configuration
             .get(key)
             .map_or(Some(default), |value| {
-                // The shared parser accepts a prefix of compound intervals. Reuse requires a
-                // complete supported value so it cannot overestimate a cleaner's retention.
                 if value.split_whitespace().count() == 3 {
                     parse_interval(value, true).ok()
                 } else {

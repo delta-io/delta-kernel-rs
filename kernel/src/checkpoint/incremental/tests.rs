@@ -10,7 +10,7 @@ use url::Url;
 
 use super::SIDECAR_REUSE_WINDOW_MS;
 use super::eligibility::SidecarReuseTailValidator;
-use crate::actions::{Add, CommitInfo, Protocol, Remove, SetTransaction, Sidecar};
+use crate::actions::{Add, CommitInfo, DomainMetadata, Protocol, Remove, SetTransaction, Sidecar};
 use crate::arrow::array::{Array, MapArray, StringArray, StructArray};
 use crate::checkpoint::tests::{
     create_metadata_action_with_config, new_in_memory_store, parquet_rows,
@@ -1584,14 +1584,32 @@ async fn late_tail_fallback_keeps_already_written_add_sidecar(
     let (store, _) = new_in_memory_store();
     let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
     write_base_checkpoint(&store, engine.as_ref(), &["A"]).await?;
-    write_commit_to_store(&store, vec![create_add_action("B")], 1).await?;
+    write_commit_to_store(
+        &store,
+        vec![
+            create_add_action("B"),
+            txn(0),
+            Action::DomainMetadata(DomainMetadata::new("app.test".into(), "old".into())),
+        ],
+        1,
+    )
+    .await?;
     Snapshot::builder_for("memory:///")
         .build(engine.as_ref())?
         .checkpoint(engine.as_ref(), Some(&full_spec()))?;
     let (base_root, base_leaves) = checkpoint_rows(&store, 1).await;
     let inherited = sidecars(&base_root);
     assert_eq!(inherited.len(), 2);
-    write_commit_to_store(&store, vec![older_action], 2).await?;
+    write_commit_to_store(
+        &store,
+        vec![
+            older_action,
+            txn(1),
+            Action::DomainMetadata(DomainMetadata::remove("app.test".into(), "old".into())),
+        ],
+        2,
+    )
+    .await?;
     write_commit_to_store(&store, vec![create_add_action("D")], 3).await?;
     let state = Arc::new(Mutex::new(TailReadAndSidecarWrites {
         partial_tail: hint > 1,
@@ -1675,6 +1693,31 @@ async fn late_tail_fallback_keeps_already_written_add_sidecar(
         .find(|row| row["add"]["path"] == "A")
         .and_then(|row| row["add"]["stats"].as_str());
     assert_eq!(actual_a_stats, expected_a_stats);
+    let fresh = Snapshot::builder_for("memory:///").build(engine.as_ref())?;
+    for view in [&result.snapshot, &fresh] {
+        assert_eq!(view.log_segment().checkpoint_version, Some(3));
+        assert!(view.log_segment().listed.ascending_commit_files.is_empty());
+        assert_eq!(
+            view.reader()
+                .get_app_id_version("checkpoint-test", engine.as_ref())?,
+            Some(1)
+        );
+        assert_eq!(
+            view.reader()
+                .get_domain_metadata("app.test", engine.as_ref())?,
+            None
+        );
+    }
+    let txns: Vec<_> = root
+        .iter()
+        .filter(|row| row["txn"]["appId"] == "checkpoint-test")
+        .collect();
+    assert_eq!(txns.len(), 1);
+    assert_eq!(txns[0]["txn"]["version"], 1);
+    assert!(
+        root.iter()
+            .all(|row| row["domainMetadata"]["domain"] != "app.test")
+    );
     assert_hint_counts(&store, 3).await;
     Ok(())
 }
@@ -2744,6 +2787,105 @@ async fn inherited_remove_and_live_add_with_different_dvs_keep_both_identities(
     assert_eq!(adds[0]["deletionVector"]["pathOrInlineDv"], "new-dv");
     assert_eq!(removes[0]["deletionVector"]["pathOrInlineDv"], "old-dv");
     assert_eq!(removes[0]["deletionTimestamp"], i64::MAX);
+    assert_hint_counts(&store, 1).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_schema_change_falls_back_and_updates_both_snapshot_views() -> crate::Result<()> {
+    let (store, _) = new_in_memory_store();
+    let engine = SyncEngine::new_with_store(store.clone());
+    let add_with_stats = |path: &str, value: i32| {
+        Action::Add(Add {
+            path: path.into(),
+            data_change: true,
+            stats: Some(
+                json!({
+                    "numRecords": 1,
+                    "minValues": { "value": value },
+                    "maxValues": { "value": value },
+                    "nullCount": { "value": 0 },
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+    };
+    write_commit_to_store(
+        &store,
+        vec![
+            create_metadata_action(),
+            create_v2_checkpoint_protocol_action(),
+            add_with_stats("A", 7),
+        ],
+        0,
+    )
+    .await?;
+    Snapshot::builder_for("memory:///")
+        .build(&engine)?
+        .checkpoint(&engine, Some(&full_spec()))?;
+    let (base_root, _) = checkpoint_rows(&store, 0).await;
+    let inherited = sidecars(&base_root);
+    let base = Snapshot::builder_for("memory:///").build(&engine)?;
+    let metadata = base
+        .table_configuration()
+        .metadata()
+        .clone()
+        .with_configuration_entry("delta.checkpoint.writeStatsAsStruct", "true");
+    write_commit_to_store(
+        &store,
+        vec![Action::Metadata(metadata), add_with_stats("B", 11)],
+        1,
+    )
+    .await?;
+    let target = Snapshot::builder_for("memory:///").build(&engine)?;
+    let expected = output_schema(&target.clone().create_checkpoint_writer(&engine)?)?
+        .project(&["add", "remove"])?;
+    let state = Arc::new(Mutex::new(TailReadAndSidecarWrites::default()));
+    let tracked = DelegatingEngine::new(Arc::new(SyncEngine::new_with_store(store.clone())))
+        .with_parquet_handler(Arc::new(TrackSidecarWrites {
+            inner: engine.parquet_handler(),
+            state: state.clone(),
+        }));
+    let result = target.checkpoint_incremental(&tracked, incremental_options())?;
+    assert_eq!(
+        result.report.fallback,
+        Some(CheckpointIneligibility::SchemaMismatch)
+    );
+    assert_eq!(result.report.completed.unwrap().num_reused_sidecars, 0);
+    let (root, leaves) = checkpoint_rows(&store, 1).await;
+    assert!(inherited.is_disjoint(&sidecars(&root)));
+    let mut paths: Vec<_> = leaves
+        .iter()
+        .filter_map(|row| row["add"]["path"].as_str())
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["A", "B"]);
+    for (path, value) in [("A", 7), ("B", 11)] {
+        let add = &leaves
+            .iter()
+            .find(|row| row["add"]["path"] == path)
+            .unwrap()["add"];
+        assert_eq!(add["stats_parsed"]["numRecords"], 1);
+        assert_eq!(add["stats_parsed"]["minValues"]["value"], value);
+        assert_eq!(add["stats_parsed"]["maxValues"]["value"], value);
+        assert_eq!(add["stats_parsed"]["nullCount"]["value"], 0);
+    }
+    let observed = state.lock().unwrap().clone();
+    let references = sidecars(&root);
+    assert_eq!(observed.written_sidecars.len(), 2);
+    for location in observed.written_sidecars {
+        let location = Url::parse(&location).unwrap();
+        assert!(references.contains(location.path().rsplit('/').next().unwrap()));
+    }
+    let fresh = Snapshot::builder_for("memory:///").build(&engine)?;
+    for view in [&result.snapshot, &fresh] {
+        assert_eq!(view.log_segment().checkpoint_version, Some(1));
+        assert!(view.log_segment().listed.ascending_commit_files.is_empty());
+        let info = view.reader().get_checkpoint_info(&engine)?.unwrap();
+        assert_eq!(info.leaf_schema(), &expected);
+        assert_eq!(info.num_add_files(), Some(2));
+    }
     assert_hint_counts(&store, 1).await;
     Ok(())
 }
