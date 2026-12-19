@@ -78,7 +78,9 @@ use crate::table_configuration::{InCommitTimestampEnablement, TableConfiguration
 use crate::table_features::{Operation, TableFeature, physical_to_logical_column_name_and_type};
 #[cfg(feature = "check-constraints-in-dev")]
 use crate::table_properties::CheckConstraint;
-use crate::table_properties::TableProperties;
+#[cfg(feature = "declarative-plans")]
+use crate::table_properties::{CHECKPOINT_RETENTION_DURATION, LOG_RETENTION_DURATION};
+use crate::table_properties::{MIN_READER_VERSION, MIN_WRITER_VERSION, TableProperties};
 use crate::transaction::{UpdateTableOperation, UpdateTableTransactionBuilder};
 use crate::utils::require;
 use crate::{
@@ -1032,11 +1034,11 @@ impl Snapshot {
 
         let mut properties = HashMap::from([
             (
-                "delta.minReaderVersion".into(),
+                MIN_READER_VERSION.into(),
                 protocol.min_reader_version().to_string(),
             ),
             (
-                "delta.minWriterVersion".into(),
+                MIN_WRITER_VERSION.into(),
                 protocol.min_writer_version().to_string(),
             ),
         ]);
@@ -1787,9 +1789,9 @@ impl Snapshot {
                     Err(Error::Delta(DeltaError::truncated_transaction_log(
                         path.clone(),
                         end_version,
-                        config.get("delta.logRetentionDuration").map(String::as_str),
+                        config.get(LOG_RETENTION_DURATION).map(String::as_str),
                         config
-                            .get("delta.checkpointRetentionDuration")
+                            .get(CHECKPOINT_RETENTION_DURATION)
                             .map(String::as_str),
                         Some(Box::new(error)),
                     )))

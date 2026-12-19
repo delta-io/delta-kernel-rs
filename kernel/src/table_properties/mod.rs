@@ -30,7 +30,7 @@ pub(crate) use config::{
     validate_log_and_deleted_file_retention, validate_property_values_for_create,
     validate_property_values_for_update, validate_retention_for_property_adds,
 };
-pub use definition::{CHECKPOINT_STATS_AS_JSON, InvalidBoolean, LOG_RETENTION, TableProperty};
+pub use definition::*;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 pub(crate) use deserialize::parse_bool;
 pub use interval::ParseIntervalError;
@@ -39,51 +39,61 @@ pub use interval::ParseIntervalError;
 pub const DELTA_PROPERTY_PREFIX: &str = "delta.";
 
 // Table property key constants
-pub(crate) const APPEND_ONLY: &str = "delta.appendOnly";
-pub(crate) const AUTO_COMPACT: &str = "delta.autoOptimize.autoCompact";
-pub(crate) const OPTIMIZE_WRITE: &str = "delta.autoOptimize.optimizeWrite";
-pub(crate) const CHECKPOINT_INTERVAL: &str = "delta.checkpointInterval";
-pub(crate) const CHECKPOINT_WRITE_STATS_AS_JSON: &str = "delta.checkpoint.writeStatsAsJson";
-pub(crate) const CHECKPOINT_WRITE_STATS_AS_STRUCT: &str = "delta.checkpoint.writeStatsAsStruct";
-pub(crate) const COLUMN_MAPPING_MODE: &str = "delta.columnMapping.mode";
-pub(crate) const COLUMN_MAPPING_MAX_COLUMN_ID: &str = "delta.columnMapping.maxColumnId";
-pub(crate) const DATA_SKIPPING_NUM_INDEXED_COLS: &str = "delta.dataSkippingNumIndexedCols";
-pub(crate) const DATA_SKIPPING_STATS_COLUMNS: &str = "delta.dataSkippingStatsColumns";
-pub(crate) const DELETED_FILE_RETENTION_DURATION: &str = "delta.deletedFileRetentionDuration";
-pub(crate) const ENABLE_CHANGE_DATA_FEED: &str = "delta.enableChangeDataFeed";
-pub(crate) const ENABLE_DELETION_VECTORS: &str = "delta.enableDeletionVectors";
-pub(crate) const ENABLE_TYPE_WIDENING: &str = "delta.enableTypeWidening";
-pub(crate) const ENABLE_ICEBERG_COMPAT_V1: &str = "delta.enableIcebergCompatV1";
-pub(crate) const ENABLE_ICEBERG_COMPAT_V2: &str = "delta.enableIcebergCompatV2";
-pub(crate) const ENABLE_ICEBERG_COMPAT_V3: &str = "delta.enableIcebergCompatV3";
-pub(crate) const ENABLE_ICEBERG_NATIVE_V4: &str = "delta.enableIcebergNativeV4";
-pub(crate) const ENABLE_ICEBERG_WRITER_COMPAT_V1: &str = "delta.enableIcebergWriterCompatV1";
-pub(crate) const ENABLE_ICEBERG_WRITER_COMPAT_V3: &str = "delta.enableIcebergWriterCompatV3";
-pub(crate) const ENABLE_VARIANT_SHREDDING: &str = "delta.enableVariantShredding";
-pub(crate) const ISOLATION_LEVEL: &str = "delta.isolationLevel";
-pub(crate) const LOG_RETENTION_DURATION: &str = "delta.logRetentionDuration";
-pub(crate) const ENABLE_EXPIRED_LOG_CLEANUP: &str = "delta.enableExpiredLogCleanup";
-pub(crate) const RANDOMIZE_FILE_PREFIXES: &str = "delta.randomizeFilePrefixes";
-pub(crate) const RANDOM_PREFIX_LENGTH: &str = "delta.randomPrefixLength";
-pub(crate) const SET_TRANSACTION_RETENTION_DURATION: &str = "delta.setTransactionRetentionDuration";
-pub(crate) const TARGET_FILE_SIZE: &str = "delta.targetFileSize";
-pub(crate) const TUNE_FILE_SIZES_FOR_REWRITES: &str = "delta.tuneFileSizesForRewrites";
-pub(crate) const CHECKPOINT_POLICY: &str = "delta.checkpointPolicy";
-pub(crate) const ENABLE_ROW_TRACKING: &str = "delta.enableRowTracking";
+pub(crate) const APPEND_ONLY: &str = APPEND_ONLY_PROPERTY.key();
+pub(crate) const AUTO_COMPACT: &str = AUTO_COMPACT_PROPERTY.key();
+pub(crate) const OPTIMIZE_WRITE: &str = OPTIMIZE_WRITE_PROPERTY.key();
+pub(crate) const CHECKPOINT_INTERVAL: &str = CHECKPOINT_INTERVAL_PROPERTY.key();
+pub(crate) const CHECKPOINT_WRITE_STATS_AS_JSON: &str = CHECKPOINT_STATS_AS_JSON.key();
+pub(crate) const CHECKPOINT_WRITE_STATS_AS_STRUCT: &str =
+    CHECKPOINT_WRITE_STATS_AS_STRUCT_PROPERTY.key();
+pub(crate) const COLUMN_MAPPING_MODE: &str = COLUMN_MAPPING_MODE_PROPERTY.key();
+pub(crate) const COLUMN_MAPPING_MAX_COLUMN_ID: &str = COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY.key();
+pub(crate) const DATA_SKIPPING_NUM_INDEXED_COLS: &str =
+    DATA_SKIPPING_NUM_INDEXED_COLS_PROPERTY.key();
+pub(crate) const DATA_SKIPPING_STATS_COLUMNS: &str = DATA_SKIPPING_STATS_COLUMNS_PROPERTY.key();
+pub(crate) const DELETED_FILE_RETENTION_DURATION: &str =
+    DELETED_FILE_RETENTION_DURATION_PROPERTY.key();
+pub(crate) const ENABLE_CHANGE_DATA_FEED: &str = ENABLE_CHANGE_DATA_FEED_PROPERTY.key();
+pub(crate) const ENABLE_DELETION_VECTORS: &str = ENABLE_DELETION_VECTORS_PROPERTY.key();
+pub(crate) const ENABLE_TYPE_WIDENING: &str = ENABLE_TYPE_WIDENING_PROPERTY.key();
+pub(crate) const ENABLE_ICEBERG_COMPAT_V1: &str = ENABLE_ICEBERG_COMPAT_V1_PROPERTY.key();
+pub(crate) const ENABLE_ICEBERG_COMPAT_V2: &str = ENABLE_ICEBERG_COMPAT_V2_PROPERTY.key();
+pub(crate) const ENABLE_ICEBERG_COMPAT_V3: &str = ENABLE_ICEBERG_COMPAT_V3_PROPERTY.key();
+pub(crate) const ENABLE_ICEBERG_NATIVE_V4: &str = ENABLE_ICEBERG_NATIVE_V4_PROPERTY.key();
+pub(crate) const ENABLE_ICEBERG_WRITER_COMPAT_V1: &str =
+    ENABLE_ICEBERG_WRITER_COMPAT_V1_PROPERTY.key();
+pub(crate) const ENABLE_ICEBERG_WRITER_COMPAT_V3: &str =
+    ENABLE_ICEBERG_WRITER_COMPAT_V3_PROPERTY.key();
+pub(crate) const ENABLE_VARIANT_SHREDDING: &str = ENABLE_VARIANT_SHREDDING_PROPERTY.key();
+pub(crate) const ISOLATION_LEVEL: &str = ISOLATION_LEVEL_PROPERTY.key();
+pub(crate) const LOG_RETENTION_DURATION: &str = LOG_RETENTION.key();
+pub(crate) const MIN_READER_VERSION: &str = MIN_READER_VERSION_PROPERTY.key();
+pub(crate) const MIN_WRITER_VERSION: &str = MIN_WRITER_VERSION_PROPERTY.key();
+#[cfg(feature = "declarative-plans")]
+pub(crate) const CHECKPOINT_RETENTION_DURATION: &str = CHECKPOINT_RETENTION_PROPERTY.key();
+pub(crate) const ENABLE_EXPIRED_LOG_CLEANUP: &str = ENABLE_EXPIRED_LOG_CLEANUP_PROPERTY.key();
+pub(crate) const RANDOMIZE_FILE_PREFIXES: &str = RANDOMIZE_FILE_PREFIXES_PROPERTY.key();
+pub(crate) const RANDOM_PREFIX_LENGTH: &str = RANDOM_PREFIX_LENGTH_PROPERTY.key();
+pub(crate) const SET_TRANSACTION_RETENTION_DURATION: &str =
+    SET_TRANSACTION_RETENTION_DURATION_PROPERTY.key();
+pub(crate) const TARGET_FILE_SIZE: &str = TARGET_FILE_SIZE_PROPERTY.key();
+pub(crate) const TUNE_FILE_SIZES_FOR_REWRITES: &str = TUNE_FILE_SIZES_FOR_REWRITES_PROPERTY.key();
+pub(crate) const CHECKPOINT_POLICY: &str = CHECKPOINT_POLICY_PROPERTY.key();
+pub(crate) const ENABLE_ROW_TRACKING: &str = ENABLE_ROW_TRACKING_PROPERTY.key();
 pub(crate) const MATERIALIZED_ROW_ID_COLUMN_NAME: &str =
-    "delta.rowTracking.materializedRowIdColumnName";
+    MATERIALIZED_ROW_ID_COLUMN_NAME_PROPERTY.key();
 pub(crate) const MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME: &str =
-    "delta.rowTracking.materializedRowCommitVersionColumnName";
-pub(crate) const ROW_TRACKING_SUSPENDED: &str = "delta.rowTrackingSuspended";
-pub(crate) const PARQUET_FORMAT_VERSION: &str = "delta.parquet.format.version";
-pub(crate) const PARQUET_COMPRESSION_CODEC: &str = "delta.parquet.compression.codec";
-pub(crate) const ENABLE_IN_COMMIT_TIMESTAMPS: &str = "delta.enableInCommitTimestamps";
+    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PROPERTY.key();
+pub(crate) const ROW_TRACKING_SUSPENDED: &str = ROW_TRACKING_SUSPENDED_PROPERTY.key();
+pub(crate) const PARQUET_FORMAT_VERSION: &str = PARQUET_FORMAT_VERSION_PROPERTY.key();
+pub(crate) const PARQUET_COMPRESSION_CODEC: &str = PARQUET_COMPRESSION_CODEC_PROPERTY.key();
+pub(crate) const ENABLE_IN_COMMIT_TIMESTAMPS: &str = ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY.key();
 pub(crate) const IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION: &str =
-    "delta.inCommitTimestampEnablementVersion";
+    IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION_PROPERTY.key();
 pub(crate) const IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP: &str =
-    "delta.inCommitTimestampEnablementTimestamp";
+    IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP_PROPERTY.key();
 pub(crate) const CHECK_CONSTRAINT_PREFIX: &str = "delta.constraints.";
-pub(crate) const FILE_TYPE_WRITE_LOCATION: &str = "delta.fileType.writeLocation";
+pub(crate) const FILE_TYPE_WRITE_LOCATION: &str = FILE_TYPE_WRITE_LOCATION_PROPERTY.key();
 
 /// Delta table properties. These are parsed from the 'configuration' map in the most recent
 /// 'Metadata' action of a table.
