@@ -950,6 +950,9 @@ fn assert_metadata_output_options(
     partitions: PartitionValuesOptions,
     (checkpoint_version, files, checkpoint_io): ExpectedScanPlanMetrics<'_>,
 ) -> Result<()> {
+    // Kernel-written V2 roots carry their sidecar schema when reuse is enabled.
+    #[cfg(feature = "incremental-checkpoints-in-dev")]
+    let checkpoint_io = (checkpoint_io.0, 0, checkpoint_io.2);
     let json_requested = stats.synthesize_json;
     let parsed_partitions_requested = partitions.parsed_struct;
     let table = TestTableBuilder::new()

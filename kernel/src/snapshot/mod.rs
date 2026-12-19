@@ -495,7 +495,11 @@ impl Snapshot {
                 root.complete(engine, &mut metrics)
                     .map(|info| Some(Arc::new(info)))
             })
-            .map(|info| info.as_ref().expect("completed checkpoint info").clone())
+            .and_then(|info| {
+                info.as_ref()
+                    .cloned()
+                    .ok_or_else(|| KernelError::internal_error("Missing completed checkpoint info"))
+            })
         });
         Some(CheckpointResolveResult { result, metrics })
     }
@@ -2098,8 +2102,7 @@ impl Snapshot {
             log_tail_input_duration_ns, checkpoint_input_duration_ns, reconciliation_duration_ns,
             stats_transform_duration_ns, output_preparation_duration_ns,
             num_actions_from_log_tail, num_actions_from_checkpoint,
-            parquet_write_duration_ns, verification_duration_ns, bytes_written,
-            num_sidecars_written),
+            parquet_write_duration_ns, verification_duration_ns, bytes_written, num_sidecars_written),
         err
     )]
     pub fn checkpoint(
@@ -2129,56 +2132,54 @@ impl Snapshot {
         let v2_supported = self
             .table_configuration()
             .is_feature_supported(&TableFeature::V2Checkpoint);
-        let (format, sidecar_hint) = match spec {
-            Some(CheckpointSpec::V2(_)) if !v2_supported => {
-                return Err(KernelError::checkpoint_write(
-                    "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
-                )
-                .into());
+        match spec {
+            Some(CheckpointSpec::V2(cfg)) => {
+                if !v2_supported {
+                    return Err(Error::Kernel(KernelError::checkpoint_write(
+                        "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
+                    )));
+                }
+                if let V2CheckpointConfig::WithSidecar {
+                    file_actions_per_sidecar_hint: Some(0),
+                } = cfg
+                {
+                    return Err(Error::Kernel(KernelError::checkpoint_write(
+                        "file_actions_per_sidecar_hint must be greater than 0",
+                    )));
+                }
             }
             Some(CheckpointSpec::V1) if v2_supported => {
-                // Preserve the legacy explicit V1 restriction (issue #2454).
-                return Err(KernelError::unsupported(
-                    "Kernel does not support writing V1 checkpoints when the table supports \
-                     v2Checkpoint",
-                )
-                .into());
+                // TODO: remove this once we support writing V1 checkpoints even if table supports
+                // v2Checkpoint See <https://github.com/delta-io/delta-kernel-rs/issues/2454>.
+                return Err(Error::Kernel(KernelError::unsupported(
+                    "Kernel does not support writing V1 checkpoints when the table supports v2Checkpoint",
+                )));
             }
-            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-                file_actions_per_sidecar_hint,
-            })) => {
-                let hint =
-                    file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT);
-                if hint == 0 {
-                    return Err(KernelError::checkpoint_write(
-                        "file_actions_per_sidecar_hint must be greater than 0",
-                    )
-                    .into());
-                }
-                (SelectedCheckpointType::V2, Some(hint))
+            _ => {}
+        }
+
+        let mode = match spec {
+            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar { .. })) => {
+                CheckpointWriteMode::V2WithSidecars
             }
-            Some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar)) => {
-                (SelectedCheckpointType::V2, None)
-            }
-            None if v2_supported => (SelectedCheckpointType::V2, None),
-            Some(CheckpointSpec::V1) | None => (SelectedCheckpointType::V1, None),
-        };
-        let is_v2 = format == SelectedCheckpointType::V2;
-        let mode = if sidecar_hint.is_some() {
-            CheckpointWriteMode::V2WithSidecars
-        } else if is_v2 {
-            CheckpointWriteMode::V2WithoutSidecars
-        } else {
-            CheckpointWriteMode::V1
+            _ if v2_supported => CheckpointWriteMode::V2WithoutSidecars,
+            _ => CheckpointWriteMode::V1,
         };
         span.record("mode", mode.as_ref());
 
         let metrics = crate::checkpoint::metrics::CheckpointMetrics::new(&span);
         let _metrics_report = metrics.report_on_drop(span.clone());
         let writer = Arc::clone(self).create_checkpoint_writer(engine)?;
-        let write_result = match sidecar_hint {
-            Some(hint) => writer.write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone()),
-            None => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
+
+        let write_result = match spec {
+            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+                file_actions_per_sidecar_hint,
+            })) => {
+                let hint =
+                    file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT);
+                writer.write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone())
+            }
+            _ => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
         };
 
         let info = match write_result {
@@ -2205,7 +2206,20 @@ impl Snapshot {
         );
         // TODO(#3828): Report separate outcome and duration metrics for `_last_checkpoint`
         // publication.
-        let new_snapshot = self.complete_checkpoint(engine, writer, &info, format, &span)?;
+        let checkpoint_type = match mode {
+            CheckpointWriteMode::NotAttempted => {
+                return Err(KernelError::internal_error(
+                    "a successful checkpoint write must select a checkpoint mode",
+                )
+                .into());
+            }
+            CheckpointWriteMode::V1 => SelectedCheckpointType::V1,
+            CheckpointWriteMode::V2WithoutSidecars
+            | CheckpointWriteMode::V2WithSidecars
+            | CheckpointWriteMode::V2ReusingEligibleSidecars => SelectedCheckpointType::V2,
+        };
+        let new_snapshot =
+            self.complete_checkpoint(engine, writer, &info, checkpoint_type, &span)?;
         Ok((CheckpointWriteResult::Written, new_snapshot))
     }
 
