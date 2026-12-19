@@ -253,6 +253,7 @@ class AssessmentTest(AssessmentTestCase):
         self.model.side_effect = [self.response(first), self.response(answer())]
         record = self.assess()
         self.assertEqual((record["reason"], record["model_calls"]), ("conflict", 2))
+        self.assertIn("retry disagreed on a reviewer-count input", self.summary.read_text())
         self.assertIsNone(record["reviewer_count"])
         self.assertEqual(read_assessment(new_record()), record)
 

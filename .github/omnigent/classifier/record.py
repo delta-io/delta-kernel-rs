@@ -30,7 +30,7 @@ FAILURES = {
     "evidence": "The full change or human discussion could not be verified.",
     "model": "The assessment model failed or timed out.",
     "deadline": "The assessment ran out of time.",
-    "conflict": "The readiness retry disagreed with the assessment of the change.",
+    "conflict": "The retry disagreed on a reviewer-count input.",
     "record_size": "The assessment exceeded the saved record size limit.",
     "invalid": "The assessment failed validation.",
     "artifact": "The assessment artifact was missing or invalid.",
