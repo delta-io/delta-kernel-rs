@@ -592,6 +592,22 @@ mod tests {
     }
 
     #[rstest]
+    #[case::integer_to_double(PrimitiveType::Integer, PrimitiveType::Double)]
+    #[case::decimal_scale_increase(
+        PrimitiveType::decimal(5, 2).unwrap(),
+        PrimitiveType::decimal(7, 3).unwrap()
+    )]
+    #[case::long_to_decimal(PrimitiveType::Long, PrimitiveType::decimal(20, 0).unwrap())]
+    #[case::date_to_timestamp_ntz(PrimitiveType::Date, PrimitiveType::TimestampNtz)]
+    fn stats_accept_type_widening(#[case] source: PrimitiveType, #[case] target: PrimitiveType) {
+        assert!(source.is_stats_type_compatible_with(&target, CheckpointFieldKind::Stats));
+        assert!(
+            !source.is_stats_type_compatible_with(&target, CheckpointFieldKind::PartitionValues)
+        );
+        assert!(!target.is_stats_type_compatible_with(&source, CheckpointFieldKind::Stats));
+    }
+
+    #[rstest]
     fn type_widening_in_struct(
         #[values(ComparisonMode::AllowTypeWidening, ComparisonMode::ForbidTypeWidening)]
         mode: ComparisonMode,
