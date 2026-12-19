@@ -8,6 +8,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.StringJoiner;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -74,6 +76,40 @@ public final class SnapshotTestUtils {
                 + "\"allFiles\":[{" + add0Fields + "},{" + add1Fields + "}]}",
             StandardCharsets.UTF_8);
         return tempDir.resolve("table").toUri().toString();
+    }
+
+    /**
+     * Creates commits 0 (protocol, metadata, add), 1 ({@code bulkAdds} adds and a remove), and
+     * 2 (add). Commit 1 lists its adds before the remove so batch boundaries fall inside it.
+     */
+    public static String createThreeVersionTable(Path table, int bulkAdds) throws IOException {
+        Path log = Files.createDirectories(table.resolve("_delta_log"));
+        String schema = "{\"type\":\"struct\",\"fields\":[{\"name\":\"id\","
+            + "\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}";
+        String protocol = "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}";
+        String metadata = "{\"metaData\":{\"id\":" + jsonString(table.getFileName().toString())
+            + ",\"format\":{\"provider\":\"parquet\",\"options\":{}},\"schemaString\":"
+            + jsonString(schema) + ",\"partitionColumns\":[],\"configuration\":{}}}";
+        List<String> commit1 = new ArrayList<>();
+        for (int i = 0; i < bulkAdds; i++) {
+            commit1.add(addAction(String.format("v1-%05d.parquet", i)));
+        }
+        commit1.add("{\"remove\":{\"path\":\"v0.parquet\",\"deletionTimestamp\":2,"
+            + "\"dataChange\":true}}");
+        Files.writeString(log.resolve("00000000000000000000.json"),
+            String.join("\n", protocol, metadata, addAction("v0.parquet")) + "\n",
+            StandardCharsets.UTF_8);
+        Files.writeString(log.resolve("00000000000000000001.json"),
+            String.join("\n", commit1) + "\n", StandardCharsets.UTF_8);
+        Files.writeString(log.resolve("00000000000000000002.json"),
+            addAction("v2.parquet") + "\n", StandardCharsets.UTF_8);
+        return table.toUri().toString();
+    }
+
+    /** Returns a newline-free JSON add action for {@code path}. */
+    public static String addAction(String path) {
+        return "{\"add\":{\"path\":" + jsonString(path) + ",\"partitionValues\":{},\"size\":1,"
+            + "\"modificationTime\":1,\"dataChange\":true}}";
     }
 
     /** Creates a table with one JSON commit and one file carrying the supplied statistics. */
