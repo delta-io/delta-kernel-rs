@@ -141,21 +141,30 @@ class RubricTest(unittest.TestCase):
             call.assert_called_once()
 
     def test_incomplete_assessments_fail_without_retry(self):
-        for fields in (dict(areas=["other"]), dict(projects=["other"]), dict(questions=["?"] * 5),
-                       dict(participants=[" "]), dict(summary=" "), dict(rationale=""),
-                       dict(evidence=[]), dict(rating=None), dict(rating=None, evidence=[]),
-                       dict(security={"reason": ""}),
-                       dict(security={"evidence": []})):
+        for field, fields in (
+            ("areas", dict(areas=["untrusted"])),
+            ("projects", dict(projects=["untrusted"])),
+            ("questions", dict(questions=["?"] * 5)),
+            ("participants", dict(participants=[" "])),
+            ("summary", dict(summary=" ")),
+            ("rationale", dict(rationale="")),
+            ("evidence", dict(evidence=[])),
+            ("limitations", dict(rating=None)),
+            ("limitations", dict(rating=None, evidence=[])),
+            ("security.reason", dict(security={"reason": ""})),
+            ("security.evidence", dict(security={"evidence": []})),
+        ):
             value = answer()
             if "security" in fields:
                 value["kaizen"]["security"].update(fields["security"])
             else:
                 value["kaizen"].update(fields)
             call = Mock(return_value=value)
-            with self.subTest(fields=fields), self.assertRaisesRegex(
-                    InvalidJudgment, "Incomplete assessment"):
+            with self.subTest(fields=fields), self.assertRaises(InvalidJudgment) as error:
                 judge(PACKET, SOURCES, call)
             call.assert_called_once()
+            self.assertIn(f"kaizen.{field}:", str(error.exception))
+            self.assertNotIn("untrusted", str(error.exception))
 
     def test_resolve_numbered_file_and_discussion_sources_before_saving(self):
         # GIVEN: The same file supports every score and a discussion supplements security.
@@ -182,9 +191,10 @@ class RubricTest(unittest.TestCase):
         self.assertEqual(discussion["source"], 2)
 
     def test_retry_names_the_bad_citation_and_preserves_policy_inputs(self):
-        for source, reason, problem in ((0, "risk", "unknown source"), (-1, "risk", "unknown source"),
-                                        (3, "risk", "unknown source"), (2, "risk", "changed file"),
-                                        (1, "...", "reason")):
+        for source, reason, problem in (
+            (0, "risk", "unknown source"), (-1, "risk", "unknown source"),
+            (3, "risk", "unknown source"), (2, "risk", "changed file"), (1, "...", "reason"),
+        ):
             with self.subTest(source=source, reason=reason):
                 # GIVEN: The response has one invalid citation.
                 first = answer(risk=4)

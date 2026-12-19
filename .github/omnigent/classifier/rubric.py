@@ -197,6 +197,29 @@ def _check_sources(sources):
             raise EvidenceError(f"Expected {key} to be a list of non-blank strings")
 
 
+def _check_work(work, sources):
+    # Diagnostics can reach the job log. Name only schema fields and the violated constraint.
+    for field in ("summary", "rationale"):
+        if not work[field].strip():
+            raise InvalidJudgment(f"kaizen.{field}: expected nonblank text")
+    if not work["security"]["reason"].strip():
+        raise InvalidJudgment("kaizen.security.reason: expected nonblank text")
+    if not work["security"]["evidence"]:
+        raise InvalidJudgment("kaizen.security.evidence: expected a citation")
+    if work["rating"] is not None and not work["evidence"]:
+        raise InvalidJudgment("kaizen.evidence: a rating requires a citation")
+    if work["rating"] is None and not work["limitations"]:
+        raise InvalidJudgment("kaizen.limitations: explain why there is no rating")
+    if len(work["questions"]) > 4:
+        raise InvalidJudgment("kaizen.questions: expected at most four questions")
+    for field in ("areas", "projects"):
+        if not set(work[field]) <= set(sources[field]):
+            raise InvalidJudgment(f"kaizen.{field}: use only supplied names")
+    for field, values in work.items():
+        if isinstance(values, list) and any(isinstance(v, str) and not v.strip() for v in values):
+            raise InvalidJudgment(f"kaizen.{field}: expected nonblank entries")
+
+
 def _citations(answer):
     for field, citation in answer["evidence"].items():
         yield f"evidence.{field}", citation
@@ -213,15 +236,7 @@ def _validate(answer, sources, references=None):
     answer = deepcopy(answer)
     work = answer["kaizen"]
     security = work["security"]
-    if (not work["summary"].strip() or not work["rationale"].strip()
-            or not security["reason"].strip() or not security["evidence"]
-            or (work["rating"] is not None and not work["evidence"])
-            or (work["rating"] is None and not work["limitations"])
-            or len(work["questions"]) > 4 or not set(work["areas"]) <= set(sources["areas"])
-            or not set(work["projects"]) <= set(sources["projects"])
-            or any(not item.strip() for items in work.values()
-                   if isinstance(items, list) for item in items if isinstance(item, str))):
-        raise InvalidJudgment("Incomplete assessment")
+    _check_work(work, sources)
 
     files = sources["files"]
     code_urls = set(files.values())
