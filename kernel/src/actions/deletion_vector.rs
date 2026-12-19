@@ -15,7 +15,7 @@ use url::Url;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::amt_path_util::{resolve_table_relative, validate_table_relative};
 use crate::expressions::StructData;
-use crate::path_encoding::uri_decode_path;
+use crate::path_encoding::{uri_decode_path, uri_encode_path, with_trailing_slash};
 use crate::schema::DataType;
 use crate::snapshot::Snapshot;
 use crate::utils::require;
@@ -138,11 +138,12 @@ impl DeletionVectorPath {
     }
 
     /// Returns the absolute path to the deletion vector file.
+    ///
+    /// The table path is treated as a directory even without a trailing `/`; query and fragment
+    /// components are ignored.
     pub fn absolute_path(&self) -> KernelResult<Url> {
         let dv_suffix = Self::relative_path(&self.prefix, &self.uuid);
-        self.table_path
-            .join(&dv_suffix)
-            .map_err(|_| KernelError::DeletionVector(format!("invalid path: {dv_suffix}")))
+        absolute_dv_path(&self.table_path, &dv_suffix)
     }
 
     /// Returns the compressed encoded path for use in descriptor (prefix + z85 encoded UUID).
@@ -514,14 +515,15 @@ impl DeletionVectorDescriptor {
         Ok(DeletionVectorPath::relative_path(prefix, &uuid))
     }
 
+    /// Returns the deletion vector URL, or `None` for an inline vector.
+    ///
+    /// A persisted-relative vector treats `parent` as a directory even without a trailing `/`,
+    /// ignoring its query and fragment.
     pub fn absolute_path(&self, parent: &Url) -> KernelResult<Option<Url>> {
         match self.storage_type {
             DeletionVectorStorageType::PersistedRelative => {
                 let dv_suffix = self.relative_path()?;
-                let dv_path = parent.join(&dv_suffix).map_err(|_| {
-                    KernelError::DeletionVector(format!("invalid path: {dv_suffix}"))
-                })?;
-                Ok(Some(dv_path))
+                absolute_dv_path(parent, &dv_suffix).map(Some)
             }
             DeletionVectorStorageType::PersistedAbsolute => {
                 Ok(Some(Url::parse(&self.path_or_inline_dv).map_err(|_| {
@@ -857,6 +859,28 @@ fn normalized_absolute_marker_and_path(
     }
 }
 
+fn absolute_dv_path(parent: &Url, suffix: &str) -> KernelResult<Url> {
+    let invalid_path = || KernelError::DeletionVector(format!("invalid path: {suffix}"));
+    if parent.cannot_be_a_base() {
+        return Err(invalid_path());
+    }
+    // Relative DV paths must stay under their parent; file action paths may resolve externally.
+    if suffix
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return Err(KernelError::deletion_vector(format!(
+            "invalid relative path: {suffix}"
+        )));
+    }
+    let mut directory = parent.clone();
+    directory.set_query(None);
+    directory.set_fragment(None);
+    let encoded = uri_encode_path(suffix);
+    // Appending retains scheme-like prefixes as path text.
+    Url::parse(&format!("{}{encoded}", with_trailing_slash(&directory))).map_err(|_| invalid_path())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1069,6 +1093,103 @@ mod tests {
             .unwrap();
         let example = dv_example();
         assert_eq!(dv_url, example.absolute_path(&parent).unwrap().unwrap());
+    }
+
+    #[rstest::rstest]
+    #[case::space("p=a b", "p=a%20b")]
+    #[case::percent("p=a%b", "p=a%25b")]
+    #[case::hash("p=a#b", "p=a%23b")]
+    #[case::question("p=a?b", "p=a%3Fb")]
+    #[case::scheme_like("s3:foo", "s3:foo")]
+    #[case::url_like("s3://other", "s3://other")]
+    fn persisted_relative_prefix_is_uri_encoded(
+        #[case] prefix: &str,
+        #[case] encoded_prefix: &str,
+    ) {
+        let parent = Url::parse("s3://mytable/").unwrap();
+        let mut path_or_inline_dv = prefix.to_owned();
+        path_or_inline_dv.push_str("^-aqEH.-t@S}K{vb[*k^");
+        let descriptor = DeletionVectorDescriptor::try_new(
+            DeletionVectorStorageType::PersistedRelative,
+            path_or_inline_dv,
+            Some(0),
+            4,
+            1,
+        )
+        .unwrap();
+        let expected = Url::parse(&format!(
+            "s3://mytable/{encoded_prefix}/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin"
+        ))
+        .unwrap();
+        assert_eq!(
+            expected,
+            descriptor.absolute_path(&parent).unwrap().unwrap()
+        );
+        let uuid = uuid::Uuid::parse_str("d2c639aa-8816-431a-aaf6-d3fe2512ff61").unwrap();
+        let writer_path = DeletionVectorPath::new_with_uuid(parent, prefix.to_string(), uuid);
+        assert_eq!(expected, writer_path.absolute_path().unwrap());
+    }
+
+    #[rstest::rstest]
+    #[case::without_slash("s3://mytable/table")]
+    #[case::query("s3://mytable/table?version=1")]
+    #[case::fragment("s3://mytable/table#fragment")]
+    #[case::query_and_fragment("s3://mytable/table/?version=1#fragment")]
+    fn persisted_relative_prefix_is_uri_encoded_under_parent_directory(#[case] parent: &str) {
+        let parent = Url::parse(parent).unwrap();
+        let descriptor = dv_with_path(
+            DeletionVectorStorageType::PersistedRelative,
+            "s3:foo^-aqEH.-t@S}K{vb[*k^",
+        );
+        let expected = Url::parse(
+            "s3://mytable/table/s3:foo/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin",
+        )
+        .unwrap();
+        assert_eq!(
+            descriptor.absolute_path(&parent).unwrap(),
+            Some(expected.clone())
+        );
+        let uuid = uuid::Uuid::parse_str("d2c639aa-8816-431a-aaf6-d3fe2512ff61").unwrap();
+        let writer_path = DeletionVectorPath::new_with_uuid(parent, "s3:foo".to_owned(), uuid);
+        assert_eq!(writer_path.absolute_path().unwrap(), expected);
+    }
+
+    #[rstest::rstest]
+    #[case::parent("..")]
+    #[case::nested_parent("a/..")]
+    #[case::current(".")]
+    #[case::multiple_parents("a/../..")]
+    fn persisted_relative_rejects_dot_segments_only_at_resolution(#[case] prefix: &str) {
+        let descriptor = DeletionVectorDescriptor::try_new(
+            DeletionVectorStorageType::PersistedRelative,
+            format!("{prefix}{}", "^-aqEH.-t@S}K{vb[*k^"),
+            Some(0),
+            4,
+            1,
+        )
+        .unwrap();
+        let parent = Url::parse("s3://mytable/table/").unwrap();
+        let error = descriptor.absolute_path(&parent).unwrap_err();
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::DeletionVector(_)
+        ));
+    }
+
+    #[test]
+    fn persisted_relative_encodes_literal_dot_escapes() {
+        let descriptor = dv_with_path(
+            DeletionVectorStorageType::PersistedRelative,
+            "%2E%2E^-aqEH.-t@S}K{vb[*k^",
+        );
+        let parent = Url::parse("s3://mytable/table/").unwrap();
+        assert_eq!(
+            descriptor.absolute_path(&parent).unwrap().unwrap().as_str(),
+            concat!(
+                "s3://mytable/table/%252E%252E/",
+                "deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin"
+            )
+        );
     }
 
     // An unencoded-relative path is percent-encoded (preserving `/`) when resolved, so reserved
@@ -1903,6 +2024,22 @@ mod tests {
         let expected =
             "file:///tmp/test_table/dv/deletion_vector_abcdef01-2345-6789-abcd-ef0123456789.bin";
         assert_eq!(abs_path.as_str(), expected);
+    }
+
+    #[test]
+    fn test_deletion_vector_path_absolute_path_encodes_reserved_prefix() {
+        let table_path = Url::parse("s3://mytable/").unwrap();
+        let prefix = "p=a#b%20 c?".to_owned();
+        let known_uuid = uuid::Uuid::parse_str("abcdef01-2345-6789-abcd-ef0123456789").unwrap();
+        let dv_path = DeletionVectorPath::new_with_uuid(table_path, prefix, known_uuid);
+
+        assert_eq!(
+            dv_path.absolute_path().unwrap().as_str(),
+            concat!(
+                "s3://mytable/p=a%23b%2520%20c%3F/",
+                "deletion_vector_abcdef01-2345-6789-abcd-ef0123456789.bin"
+            )
+        );
     }
 
     #[test]
