@@ -13,6 +13,7 @@ class SafeDivideTest(unittest.TestCase):
         self.assertEqual(safe_divide(6.0, 2.0), 3.0)
         self.assertEqual(safe_divide(0.0, 5.0), 0.0)
         self.assertEqual(safe_divide(-6.0, 2.0), -3.0)
+        self.assertEqual(safe_divide(6.0, -2.0), -3.0)
 
     def test_zero_denominator_and_non_finite_return_none(self) -> None:
         for num, den in ((1.0, 0.0), (1.0, -0.0), (math.nan, 1.0),
