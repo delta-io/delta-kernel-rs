@@ -137,6 +137,7 @@ mod tests {
     use crate::EngineData;
     use crate::arrow::array::{Array, Int64Array, RecordBatch, StringArray};
     use crate::engine::arrow_conversion::TryIntoKernel as _;
+    use crate::engine::arrow_data::EngineDataArrowExt as _;
     use crate::parquet::arrow::arrow_writer::ArrowWriter;
 
     fn test_data_iter() -> Box<dyn KernelResultIterator<Box<dyn EngineData>>> {
@@ -193,8 +194,7 @@ mod tests {
             .unwrap();
 
         let engine_data = result.next().unwrap().unwrap();
-        let batch = ArrowEngineData::try_from_engine_data(engine_data).unwrap();
-        let record_batch = batch.record_batch();
+        let record_batch = engine_data.try_into_record_batch().unwrap();
 
         assert_eq!(record_batch.num_rows(), 3);
         assert_eq!(record_batch.num_columns(), 2);
@@ -248,9 +248,7 @@ mod tests {
             .read_parquet_files(&[file_meta], schema, None)?
             .next()
             .unwrap()?;
-        Ok(ArrowEngineData::try_from_engine_data(engine_data)?
-            .record_batch()
-            .clone())
+        engine_data.try_into_record_batch()
     }
 
     #[test]
@@ -386,8 +384,7 @@ mod tests {
             .unwrap();
 
         let engine_data = result.next().unwrap().unwrap();
-        let batch = ArrowEngineData::try_from_engine_data(engine_data).unwrap();
-        let record_batch = batch.record_batch();
+        let record_batch = engine_data.try_into_record_batch().unwrap();
 
         assert_eq!(record_batch.num_rows(), 9);
         let value_col = record_batch

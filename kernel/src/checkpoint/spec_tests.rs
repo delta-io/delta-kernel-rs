@@ -12,7 +12,7 @@ use crate::actions::{LOG_ADD_SCHEMA, MAX_VALUES};
 use crate::arrow::array::StringArray;
 use crate::checkpoint::SelectedCheckpointType::{self, V1, V2};
 use crate::engine::CountingEngine;
-use crate::engine::arrow_data::ArrowEngineData;
+use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::json::SyncJsonHandler;
 use crate::log_segment::CheckpointReadOptions;
@@ -83,11 +83,10 @@ fn write_parquet(store: &InMemory, path: &str, lines: &[String], fields: &[&str]
             schema,
         )
         .unwrap();
-    let batch = ArrowEngineData::try_from_engine_data(data).unwrap();
+    let batch = data.try_into_record_batch().unwrap();
     let mut buffer = vec![];
-    let mut writer =
-        ArrowWriter::try_new(&mut buffer, batch.record_batch().schema(), None).unwrap();
-    writer.write(batch.record_batch()).unwrap();
+    let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
     writer.close().unwrap();
     let size = buffer.len() as u64;
     put(store, path, buffer);

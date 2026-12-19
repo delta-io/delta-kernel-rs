@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use delta_kernel::arrow::array::{AsArray, Int32Array};
+use delta_kernel::arrow::array::{AsArray, Int32Array, Int64Array, StructArray};
 use delta_kernel::arrow::compute::concat_batches;
-use delta_kernel::arrow::datatypes::{Int32Type, Int64Type};
+use delta_kernel::arrow::datatypes::Int64Type;
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
@@ -716,10 +716,7 @@ mod row_tracking_preservation {
         checkpoint: &RecordBatch,
         action_name: &str,
     ) -> Vec<(i64, i64)> {
-        let actions = checkpoint
-            .column_by_name(action_name)
-            .unwrap_or_else(|| panic!("{action_name} column not found"))
-            .as_struct();
+        let actions = test_utils::get_column!(checkpoint, action_name, StructArray);
         let base_row_ids = actions
             .column_by_name("baseRowId")
             .unwrap_or_else(|| panic!("{action_name}.baseRowId column not found"))
@@ -921,18 +918,9 @@ fn collect_rows(
 ) -> Vec<(i32, i64, i64)> {
     let mut rows = Vec::new();
     for batch in batches {
-        let numbers = batch
-            .column_by_name(number_name)
-            .unwrap()
-            .as_primitive::<Int32Type>();
-        let row_ids = batch
-            .column_by_name(row_id_name)
-            .unwrap()
-            .as_primitive::<Int64Type>();
-        let row_commit_versions = batch
-            .column_by_name(version_name)
-            .unwrap()
-            .as_primitive::<Int64Type>();
+        let numbers = test_utils::get_column!(batch, number_name, Int32Array);
+        let row_ids = test_utils::get_column!(batch, row_id_name, Int64Array);
+        let row_commit_versions = test_utils::get_column!(batch, version_name, Int64Array);
         rows.extend((0..batch.num_rows()).map(|row| {
             (
                 numbers.value(row),

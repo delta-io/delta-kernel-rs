@@ -19,7 +19,7 @@ use crate::actions::{
     SIDECAR_NAME, Sidecar, get_all_actions_schema, get_commit_schema,
 };
 use crate::arrow::array::{StringArray, StructArray};
-use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
+use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::arrow_expression::evaluate_expression::extract_column_ref;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::json::SyncJsonHandler;
@@ -221,18 +221,17 @@ async fn write_multi_row_group_parquet_to_store(
 ) -> KernelResult<()> {
     let batches = row_groups
         .into_iter()
-        .map(ArrowEngineData::try_from_engine_data)
+        .map(EngineDataArrowExt::try_into_record_batch)
         .collect::<KernelResult<Vec<_>>>()?;
     let schema = batches
         .first()
         .ok_or_else(|| KernelError::internal_error("at least one row group is required"))?
-        .record_batch()
         .schema();
 
     let mut buffer = vec![];
     let mut writer = ArrowWriter::try_new(&mut buffer, schema, None)?;
     for batch in &batches {
-        writer.write(batch.record_batch())?;
+        writer.write(batch)?;
         writer.flush()?;
     }
     writer.close()?;
@@ -6392,13 +6391,12 @@ async fn read_actions_with_null_map_values(
     for batch_result in action_batches {
         let actions_batch = batch_result.expect("Iterating action batches should succeed");
 
-        let data_any = actions_batch.actions.into_any();
-        let arrow_data = data_any
-            .downcast_ref::<ArrowEngineData>()
+        let record_batch = actions_batch
+            .actions
+            .try_into_record_batch()
             .expect("ArrowEngineData");
-        let rb = arrow_data.record_batch();
 
-        let Some(action_col) = rb.column_by_name(action_name) else {
+        let Some(action_col) = record_batch.column_by_name(action_name) else {
             continue;
         };
         let map_path = map_field.split('.').collect_vec();

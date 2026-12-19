@@ -222,7 +222,7 @@ mod tests {
     };
     use crate::arrow::record_batch::RecordBatch;
     use crate::engine::arrow_conversion::TryIntoKernel;
-    use crate::engine::arrow_data::ArrowEngineData;
+    use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::schema::{Schema, SchemaRef, ToSchema, schema_ref};
     use crate::transaction::Transaction;
     use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
@@ -259,8 +259,7 @@ mod tests {
 
     /// Helper: extract the inner "commitInfo" StructArray from a top-level RecordBatch.
     /// Both branches of `build_commit_info` produce `{ "commitInfo": { ... } }`.
-    fn commit_info_struct(result: &ArrowEngineData) -> &StructArray {
-        let batch = result.record_batch();
+    fn commit_info_struct(batch: &RecordBatch) -> &StructArray {
         assert_eq!(
             batch.num_columns(),
             1,
@@ -276,43 +275,23 @@ mod tests {
 
     /// Helper: pull a non-null string value from a named column in a StructArray.
     fn get_str<'a>(s: &'a StructArray, col: &str) -> &'a str {
-        s.column_by_name(col)
-            .unwrap_or_else(|| panic!("field '{col}' not found"))
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap_or_else(|| panic!("field '{col}' is not a StringArray"))
-            .value(0)
+        test_utils::get_column!(s, col, StringArray).value(0)
     }
 
     /// Helper: pull a non-null i64 value from a named column in a StructArray.
     fn get_i64(s: &StructArray, col: &str) -> i64 {
-        s.column_by_name(col)
-            .unwrap_or_else(|| panic!("field '{col}' not found"))
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap_or_else(|| panic!("field '{col}' is not an Int64Array"))
-            .value(0)
+        test_utils::get_column!(s, col, Int64Array).value(0)
     }
 
     /// Helper: pull the map value at row 0 from a named MapArray column in a StructArray.
     /// Returns the key-value pairs as a StructArray.
     fn get_map(s: &StructArray, col: &str) -> StructArray {
-        s.column_by_name(col)
-            .unwrap_or_else(|| panic!("field '{col}' not found"))
-            .as_any()
-            .downcast_ref::<MapArray>()
-            .unwrap_or_else(|| panic!("field '{col}' is not a MapArray"))
-            .value(0)
+        test_utils::get_column!(s, col, MapArray).value(0)
     }
 
     /// Helper: pull a non-null boolean value from a named column in a StructArray.
     fn get_bool(s: &StructArray, col: &str) -> bool {
-        s.column_by_name(col)
-            .unwrap_or_else(|| panic!("field '{col}' not found"))
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap_or_else(|| panic!("field '{col}' is not an Int64Array"))
-            .value(0)
+        test_utils::get_column!(s, col, BooleanArray).value(0)
     }
 
     /// Create a transaction with the given engine_commit_info, using the shared test table.
@@ -351,9 +330,9 @@ mod tests {
     #[test]
     fn test_build_commit_info_none_branch() -> Result<()> {
         let (engine, txn) = make_txn(None)?;
-        let result = ArrowEngineData::try_from_engine_data(
-            txn.generate_commit_info(engine.as_ref(), make_kernel_commit_info())?,
-        )?;
+        let result = txn
+            .generate_commit_info(engine.as_ref(), make_kernel_commit_info())
+            .try_into_record_batch()?;
         let ci = commit_info_struct(&result);
 
         let kernel_schema = CommitInfo::to_schema();
@@ -380,9 +359,9 @@ mod tests {
         );
         let (engine, txn) = make_txn(Some((data, schema)))?;
 
-        let result = ArrowEngineData::try_from_engine_data(
-            txn.generate_commit_info(engine.as_ref(), make_kernel_commit_info())?,
-        )?;
+        let result = txn
+            .generate_commit_info(engine.as_ref(), make_kernel_commit_info())
+            .try_into_record_batch()?;
         let commit_info = commit_info_struct(&result);
 
         // All CommitInfo fields are appended after the two engine-only fields.
@@ -477,9 +456,9 @@ mod tests {
                 .collect(),
         );
 
-        let result = ArrowEngineData::try_from_engine_data(
-            txn.generate_commit_info(engine.as_ref(), kernel_commit_info)?,
-        )?;
+        let result = txn
+            .generate_commit_info(engine.as_ref(), kernel_commit_info)
+            .try_into_record_batch()?;
         let commit_info = commit_info_struct(&result);
 
         // All CommitInfo fields are present in the engine schema -- no fields appended.
@@ -531,9 +510,9 @@ mod tests {
         );
         let (engine, txn) = make_txn(Some((data, schema)))?;
 
-        let result = ArrowEngineData::try_from_engine_data(
-            txn.generate_commit_info(engine.as_ref(), make_kernel_commit_info())?,
-        )?;
+        let result = txn
+            .generate_commit_info(engine.as_ref(), make_kernel_commit_info())
+            .try_into_record_batch()?;
         let ci = commit_info_struct(&result);
 
         // Engine-only field passes through unchanged.
@@ -578,9 +557,9 @@ mod tests {
         );
         let (engine, txn) = make_txn(Some((data, schema)))?;
 
-        let result = ArrowEngineData::try_from_engine_data(
-            txn.generate_commit_info(engine.as_ref(), make_kernel_commit_info())?,
-        )?;
+        let result = txn
+            .generate_commit_info(engine.as_ref(), make_kernel_commit_info())
+            .try_into_record_batch()?;
         let ci = commit_info_struct(&result);
 
         // Each kernel-owned field has the kernel's type, not the engine's.
@@ -632,7 +611,7 @@ mod tests {
             return Ok(());
         }
 
-        let result = ArrowEngineData::try_from_engine_data(result?)?;
+        let result = result.try_into_record_batch()?;
         let ci = commit_info_struct(&result);
 
         let kernel_schema = CommitInfo::to_schema();
@@ -665,9 +644,9 @@ mod tests {
             commit_info.set_data_change(data_change);
         }
 
-        let result = ArrowEngineData::try_from_engine_data(
-            txn.generate_commit_info(engine.as_ref(), commit_info)?,
-        )?;
+        let result = txn
+            .generate_commit_info(engine.as_ref(), commit_info)
+            .try_into_record_batch()?;
         let ci = commit_info_struct(&result);
         let column = ci
             .column_by_name("dataChange")
@@ -698,11 +677,10 @@ mod tests {
             },
         ));
 
-        let result = ArrowEngineData::try_from_engine_data(
-            txn.generate_commit_info(engine.as_ref(), commit_info)
-                .unwrap(),
-        )
-        .unwrap();
+        let result = txn
+            .generate_commit_info(engine.as_ref(), commit_info)
+            .try_into_record_batch()
+            .unwrap();
         let ci = commit_info_struct(&result);
         let column = ci
             .column_by_name("lastManifestCommit")

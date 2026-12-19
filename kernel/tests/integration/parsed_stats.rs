@@ -6,12 +6,11 @@ use delta_kernel::Snapshot;
 use delta_kernel::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS, STATS_PARSED};
 use delta_kernel::arrow::array::{
     Array, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int8Array, Int16Array,
-    Int32Array, Int64Array, RecordBatch, StringArray, StructArray,
+    Int32Array, Int64Array, StringArray, StructArray,
 };
 use delta_kernel::arrow::compute::filter_record_batch;
 use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
 use delta_kernel::arrow::util::display::{ArrayFormatter, FormatOptions};
-use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{Predicate as Pred, column_name, expr};
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::scan::StatsOptions;
@@ -24,8 +23,8 @@ use test_utils::table_builder::{
     FeatureSet, LogState, TableConfig, no_checkpoint_stats, unpartitioned, version_latest,
 };
 use test_utils::{
-    LoggingTest, add_commit, create_table_and_load_snapshot, get_column, test_context,
-    test_table_setup_mt,
+    LoggingTest, add_commit, create_table_and_load_snapshot, get_column, into_record_batch,
+    test_context, test_table_setup_mt,
 };
 use url::Url;
 
@@ -181,9 +180,7 @@ fn scan_metadata_with_stats_columns_kernel_written(
 
     for scan_metadata in scan_metadata_results {
         let (underlying_data, selection_vector) = scan_metadata.scan_files.into_parts();
-        let batch: RecordBatch = ArrowEngineData::try_from_engine_data(underlying_data)
-            .unwrap()
-            .into();
+        let batch = into_record_batch(underlying_data);
         let filtered_batch =
             filter_record_batch(&batch, &BooleanArray::from(selection_vector)).unwrap();
 
@@ -571,9 +568,7 @@ fn json_stats_truncate_timestamps_to_milliseconds() {
     let mut checked = 0;
     for scan_metadata in scan.scan_metadata(&engine).unwrap() {
         let (underlying_data, selection_vector) = scan_metadata.unwrap().scan_files.into_parts();
-        let batch: RecordBatch = ArrowEngineData::try_from_engine_data(underlying_data)
-            .unwrap()
-            .into();
+        let batch = into_record_batch(underlying_data);
         let filtered_batch =
             filter_record_batch(&batch, &BooleanArray::from(selection_vector)).unwrap();
         let stats_json = get_column!(filtered_batch, "stats", StringArray);

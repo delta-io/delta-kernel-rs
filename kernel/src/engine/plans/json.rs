@@ -89,7 +89,7 @@ mod tests {
 
     use super::PlanBasedJsonHandler;
     use crate::arrow::array::{Array, Int32Array, RecordBatch, StringArray};
-    use crate::engine::arrow_data::ArrowEngineData;
+    use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::engine::plans::parquet::PlanBasedParquetHandler;
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::SyncPlanExecutor;
@@ -165,8 +165,7 @@ mod tests {
             .unwrap();
 
         let batch = iter.next().expect("expected at least one batch").unwrap();
-        let record_batch: RecordBatch =
-            ArrowEngineData::try_from_engine_data(batch).unwrap().into();
+        let record_batch = batch.try_into_record_batch().unwrap();
         assert_eq!(record_batch.num_rows(), 3);
         assert_eq!(record_batch.num_columns(), 1);
         assert_eq!(
@@ -207,9 +206,7 @@ mod tests {
         let output_schema = schema_ref! { not_null "x": INTEGER };
 
         let parsed = make_handler().parse_json(input, output_schema).unwrap();
-        let record_batch: RecordBatch = ArrowEngineData::try_from_engine_data(parsed)
-            .unwrap()
-            .into();
+        let record_batch = parsed.try_into_record_batch().unwrap();
         assert_eq!(record_batch.num_rows(), 3);
         assert_eq!(record_batch.num_columns(), 1);
         assert_eq!(

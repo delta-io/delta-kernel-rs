@@ -6,7 +6,7 @@ use std::sync::Arc;
 use url::Url;
 
 use crate::actions::MAX_VALUES;
-use crate::arrow::array::{AsArray as _, RecordBatch};
+use crate::arrow::array::{AsArray as _, RecordBatch, StringArray};
 use crate::content_tree::file_metadata::CLUSTERING_PROVIDER_TYPE;
 use crate::content_tree::stats::{
     field_with_id, file_metadata_stats_field, projected_stats_schema, stats_schema,
@@ -430,10 +430,6 @@ pub(crate) fn action_paths(batch: &RecordBatch, action: &str) -> Vec<String> {
     let Some(column) = batch.column_by_name(action) else {
         return vec![];
     };
-    let paths = column
-        .as_struct()
-        .column_by_name("path")
-        .unwrap()
-        .as_string::<i32>();
+    let paths = test_utils::get_column!(column.as_struct(), "path", StringArray);
     paths.iter().flatten().map(str::to_string).collect()
 }

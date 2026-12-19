@@ -287,7 +287,9 @@ mod tests {
     use std::task::Waker;
 
     use delta_kernel::actions::get_commit_schema;
-    use delta_kernel::arrow::array::{Array, AsArray, Int32Array, RecordBatch, StringArray};
+    use delta_kernel::arrow::array::{
+        Array, AsArray, Int32Array, MapArray, RecordBatch, StringArray, StructArray,
+    };
     use delta_kernel::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use delta_kernel::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use delta_kernel::object_store::local::LocalFileSystem;
@@ -542,10 +544,7 @@ mod tests {
 
         // Verify the operationParameters were parsed correctly with primitives coerced to strings
         let commit_info = batch.column_by_name("commitInfo").unwrap().as_struct();
-        let op_params = commit_info
-            .column_by_name("operationParameters")
-            .unwrap()
-            .as_map();
+        let op_params = test_utils::get_column!(commit_info, "operationParameters", MapArray);
 
         // The map should have 3 entries: mode, statsOnLoad, numRetries
         let map_entries = op_params.value(0);
@@ -582,10 +581,7 @@ mod tests {
             .unwrap();
         assert_eq!(batch.column(0).len(), 1);
         let add_array = batch.column_by_name("add").unwrap().as_struct();
-        let dv_col = add_array
-            .column_by_name("deletionVector")
-            .unwrap()
-            .as_struct();
+        let dv_col = test_utils::get_column!(add_array, "deletionVector", StructArray);
         assert!(dv_col.column_by_name("storageType").is_some());
         assert!(dv_col.column_by_name("maxRowId").is_none());
     }
