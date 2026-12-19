@@ -68,6 +68,63 @@ impl ResolveColumnAsScalar for IsAddResolver {
 }
 
 #[rstest::rstest]
+#[case::matching(Scalar::Integer(1), vec![Some(1), Some(2)], false, Some(true))]
+#[case::missing(Scalar::Integer(3), vec![Some(1), Some(2)], false, Some(false))]
+#[case::left_null(Scalar::Null(DataType::INTEGER), vec![Some(1)], false, None)]
+#[case::null_and_match(Scalar::Integer(1), vec![None, Some(1)], false, Some(true))]
+#[case::null_and_miss(Scalar::Integer(2), vec![None, Some(1)], false, None)]
+#[case::empty(Scalar::Integer(1), vec![], false, Some(false))]
+#[case::null_and_empty(Scalar::Null(DataType::INTEGER), vec![], false, Some(false))]
+#[case::not_matching(Scalar::Integer(1), vec![Some(1), Some(2)], true, Some(false))]
+#[case::not_missing(Scalar::Integer(3), vec![Some(1), Some(2)], true, Some(true))]
+#[case::not_null_list(Scalar::Integer(2), vec![None, Some(1)], true, None)]
+#[case::not_empty(Scalar::Null(DataType::INTEGER), vec![], true, Some(true))]
+#[case::mismatched_type(Scalar::Long(1), vec![Some(1)], false, None)]
+#[case::empty_mismatched_type(Scalar::Long(1), vec![], false, None)]
+fn direct_column_in_list(
+    #[case] value: Scalar,
+    #[case] elements: Vec<Option<i32>>,
+    #[case] inverted: bool,
+    #[case] expected: Option<bool>,
+) {
+    let elements = elements
+        .into_iter()
+        .map(|v| v.map_or(Scalar::Null(DataType::INTEGER), Scalar::Integer));
+    let array = ArrayData::try_new(ArrayType::new(DataType::INTEGER, true), elements).unwrap();
+    let pred = Pred::binary(
+        BinaryPredicateOp::In,
+        col!("value"),
+        lit(Scalar::Array(array)),
+    );
+    let pred = if inverted { Pred::not(pred) } else { pred };
+    let evaluator = DefaultKernelPredicateEvaluator::from(value);
+    assert_eq!(evaluator.eval(&pred), expected);
+}
+
+#[test]
+fn in_literal_left_and_non_array_right_remain_unsupported() {
+    let evaluator = DefaultKernelPredicateEvaluator::from(Scalar::Integer(1));
+    let left_literal = Pred::binary(BinaryPredicateOp::In, lit(1), col!("list"));
+    let right_scalar = Pred::binary(BinaryPredicateOp::In, col!("value"), lit(1));
+    assert_eq!(evaluator.eval(&left_literal), None);
+    assert_eq!(evaluator.eval(&right_scalar), None);
+}
+
+#[test]
+fn in_sql_where_null_and_empty_list() {
+    let evaluator = DefaultKernelPredicateEvaluator::from(Scalar::Null(DataType::INTEGER));
+    let array = |values| {
+        Scalar::Array(ArrayData::try_new(ArrayType::new(DataType::INTEGER, false), values).unwrap())
+    };
+    let nonempty = Pred::binary(BinaryPredicateOp::In, col!("value"), lit(array(vec![1])));
+    let empty = Pred::binary(BinaryPredicateOp::In, col!("value"), lit(array(vec![])));
+    assert_eq!(evaluator.eval_sql_where(&nonempty), Some(false));
+    assert_eq!(evaluator.eval_sql_where(&Pred::not(nonempty)), Some(false));
+    assert_eq!(evaluator.eval_sql_where(&empty), Some(false));
+    assert_eq!(evaluator.eval_sql_where(&Pred::not(empty)), Some(true));
+}
+
+#[rstest::rstest]
 #[case::string_to_integer_succeeds(
     Scalar::String("42".to_string()),
     DataType::INTEGER,
