@@ -49,9 +49,11 @@ appropriate error types, preserve diagnostics, and check whether changed error v
  `KernelError` when a caller uses context the helper lacks to convert it to the appropriate
  `DeltaError`. Verify that conversion on the affected call paths rather than requiring the
  helper itself to return `DeltaError`.
-5. **Check catchall errors.** Flag `Generic`, `Other`, arbitrary strings, or renamed equivalents
- used instead of a specific failure type. A blocking finding must identify a concrete
- correctness, diagnostic-loss, or compatibility problem. Keep error-type preferences non-blocking.
+5. **Check catchall errors across workspace crates.** Flag `Generic`, `Other`, arbitrary strings,
+ or renamed equivalents used instead of a specific failure type, including in workspace crates
+ outside `kernel/` (such as the Unity Catalog crates and `default-engine`).
+ A blocking finding must identify a concrete correctness, diagnostic-loss, or compatibility problem.
+ Keep error-type preferences non-blocking.
 6. **Prefer `Result<T>` for new public fallible APIs.** New public Kernel functions and methods
  should default to Kernel's `Result<T>` alias rather than `KernelResult<T>`. Concrete API
  contract or caller requirements can justify retaining `KernelResult<T>`. Explain the requirement
@@ -67,6 +69,19 @@ appropriate error types, preserve diagnostics, and check whether changed error v
  allow a specific `KernelError` and retain `KernelResult<T>`.
  Treat adoption as a non-blocking follow-up rather than a required PR change.
  Identify the affected signatures and callers rather than assuming that migration is broad.
+9. **Check FFI error mapping, error-selection determinism, and silent swallowing.**
+ - Whenever a PR adds a `KernelError` variant, or changes which variant a constructor or conversion
+   produces, inspect the `From<&KernelError> for FFIKernelError` match in `ffi/src/error.rs` to
+   verify it maps to an appropriate `FFIKernelError` rather than falling through to
+   `_ => FFIKernelError::UnknownError`.
+ - When validation or error selection iterates over an unordered collection (such as a `HashMap` or
+   `HashSet`) and mixes multiple error classes or conditions, flag non-deterministic error selection
+   unless error selection is deterministic (for example, through sorted iteration or a stable
+   selection rule). A finding must show one input, two iteration orders, and a caller-visible
+   consequence (such as a caller branching differently on `Error::Kernel` vs. `Error::Delta`). Do
+   not flag when the contract allows reporting any invalid item and caller recovery is identical.
+ - Flag validation or parsing paths that silently ignore or swallow extra conflicting entries (for
+   example, taking only `first()` or `next()` when more than one matching record is invalid).
 
 ## Evidence for error findings
 

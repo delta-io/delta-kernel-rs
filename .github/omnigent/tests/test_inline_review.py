@@ -249,6 +249,23 @@ class InlineReviewTest(unittest.TestCase):
         for redundant in ("### Blocker 1", "AI_REVIEW_START_", "AI_REVIEW_INLINE_", '"findings":'):
             self.assertNotIn(redundant, contract)
 
+    def test_error_reviewer_checks_ffi_mapping_determinism_and_workspace_crates(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        instructions = " ".join(
+            _configured_prompt(reviewer_dir / "agents/error-validity-reviewer/config.yaml").split()
+        )
+        for requirement in (
+            "workspace crates outside `kernel/`",
+            "ffi/src/error.rs",
+            "`_ => FFIKernelError::UnknownError`",
+            "non-deterministic error selection",
+            "one input, two iteration orders, and a caller-visible consequence",
+            "contract allows reporting any invalid item and caller recovery is identical",
+            "silently ignore or swallow extra conflicting entries",
+        ):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, instructions)
+
     def test_error_reviewer_is_registered_with_capacity_for_the_primary_roster(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
         config = yaml.safe_load((reviewer_dir / "config.yaml").read_text())
