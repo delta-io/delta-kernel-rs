@@ -34,22 +34,21 @@ use crate::table_configuration::TableConfiguration;
 #[cfg(feature = "geo-type-in-dev")]
 use crate::table_features::schema_contains_geospatial;
 use crate::table_features::{
-    ColumnMappingMode, IcebergCompatValidationContext, SET_TABLE_FEATURE_SUPPORTED_VALUE,
-    TableFeature, V2_VALIDATOR, add_feature_to_lists, assign_column_mapping_metadata,
-    auto_enable_property_driven_features, ensure_domain_metadata_dependency,
-    find_max_column_id_in_schema, get_any_level_column_physical_name,
-    get_column_mapping_mode_from_properties, schema_contains_timestamp_ntz,
-    strip_stray_column_mapping_metadata, validate_iceberg_compat_if_needed,
+    ColumnMappingMode, SET_TABLE_FEATURE_SUPPORTED_VALUE, TableFeature, add_feature_to_lists,
+    assign_column_mapping_metadata, auto_enable_property_driven_features,
+    ensure_domain_metadata_dependency, find_max_column_id_in_schema,
+    get_any_level_column_physical_name, get_column_mapping_mode_from_properties,
+    schema_contains_timestamp_ntz, strip_stray_column_mapping_metadata,
 };
 use crate::table_properties::{
     CHECKPOINT_POLICY, COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MODE, CheckpointPolicy,
     ENABLE_CHANGE_DATA_FEED, ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1,
     ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4,
-    ENABLE_IN_COMMIT_TIMESTAMPS, ENABLE_ROW_TRACKING, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
-    MATERIALIZED_ROW_ID_COLUMN_NAME, ROW_TRACKING_SUSPENDED, TableProperties,
-    canonicalize_property_batch_for_create, is_table_feature_signal_key,
-    strip_table_feature_signal_prefix, validate_log_and_deleted_file_retention,
-    validate_property_values_for_create,
+    ENABLE_IN_COMMIT_TIMESTAMPS, ENABLE_ROW_TRACKING, FEATURE_SIGNAL_PROPERTY,
+    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME,
+    ROW_TRACKING_SUSPENDED, TableProperties, canonicalize_property_batch_for_create,
+    is_table_feature_signal_key, strip_table_feature_signal_prefix,
+    validate_log_and_deleted_file_retention, validate_property_values_for_create,
 };
 use crate::transaction::create_table::CreateTableTransaction;
 use crate::transaction::data_layout::DataLayout;
@@ -492,13 +491,13 @@ fn maybe_enable_invariants(schema: &SchemaRef, validated: &mut ValidatedTablePro
 fn maybe_auto_enable_property_driven_features(
     validated: &mut ValidatedTableProperties,
 ) -> Result<()> {
-    let table_properties = TableProperties::try_from_iter(validated.properties.iter())?;
+    let table_properties = TableProperties::new(validated.properties.clone());
     auto_enable_property_driven_features(
         ALLOWED_DELTA_FEATURES,
         &table_properties,
         &mut validated.reader_features,
         &mut validated.writer_features,
-    );
+    )?;
     Ok(())
 }
 
@@ -860,7 +859,7 @@ fn validate_extract_table_features_and_properties(
     }
 
     for (feature, (key, value)) in feature_signals {
-        if value != SET_TABLE_FEATURE_SUPPORTED_VALUE {
+        if FEATURE_SIGNAL_PROPERTY.parse(&value).is_err() {
             // TODO(#3421): Remove the generic error following the migration.
             let source = KernelError::generic(format!(
                 "Invalid value '{value}' for '{key}'. Only '{SET_TABLE_FEATURE_SUPPORTED_VALUE}' is allowed."
@@ -1262,12 +1261,6 @@ fn try_new_create_table<MODE: ExecutionMode>(
     clustering_columns: Option<Vec<ColumnName>>,
     common_state: TransactionBuilderState,
 ) -> Result<Transaction<CreateTable, MODE>> {
-    validate_iceberg_compat_if_needed(
-        &effective_table_config,
-        &V2_VALIDATOR,
-        IcebergCompatValidationContext::Write,
-    )?;
-
     // Run the same checks as the write path so the created table is writable.
     effective_table_config.ensure_write_supported()?;
 
@@ -3261,7 +3254,11 @@ mod tests {
             Some(expected.to_string().as_str()),
         );
         if expected != ColumnMappingMode::None {
-            assert!(config.is_feature_enabled(&TableFeature::ColumnMapping));
+            assert!(
+                config
+                    .is_feature_enabled(&TableFeature::ColumnMapping)
+                    .unwrap()
+            );
         }
     }
 
@@ -3304,6 +3301,23 @@ mod tests {
         assert!(
             err.contains("IcebergNativeV4") && err.contains(key),
             "expected error mentioning 'IcebergNativeV4' and '{key}', got: {err}",
+        );
+    }
+
+    #[rstest]
+    #[case::v2(ENABLE_ICEBERG_COMPAT_V2, "icebergCompatV2")]
+    #[case::v3(ENABLE_ICEBERG_COMPAT_V3, "icebergCompatV3")]
+    fn create_rejects_unsupported_iceberg_schema(#[case] property: &str, #[case] feature: &str) {
+        // GIVEN: the schema is valid for Delta but cannot be represented by Iceberg.
+        let schema = schema_ref! { nullable "maybe": VOID };
+
+        // WHEN: CREATE enables Iceberg compatibility.
+        let result = build_create_table_txn(schema, &[(property, "true")]);
+
+        // THEN: authoring validation rejects the schema before a commit can be created.
+        assert_result_error_with_message(
+            result,
+            &format!("{feature} does not support type at column: maybe (void)"),
         );
     }
 
@@ -3358,9 +3372,17 @@ mod tests {
         )
         .unwrap();
         let config = &txn.effective_table_config;
-        assert!(config.is_feature_enabled(&TableFeature::IcebergNativeV4Preview));
+        assert!(
+            config
+                .is_feature_enabled(&TableFeature::IcebergNativeV4Preview)
+                .unwrap()
+        );
         assert!(config.is_feature_supported(&TableFeature::Invariants));
-        assert!(!config.is_feature_enabled(&TableFeature::Invariants));
+        assert!(
+            !config
+                .is_feature_enabled(&TableFeature::Invariants)
+                .unwrap()
+        );
     }
 
     #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -3379,7 +3401,11 @@ mod tests {
         )
         .unwrap();
         let config = &txn.effective_table_config;
-        assert!(config.is_feature_enabled(&TableFeature::IcebergNativeV4Preview));
+        assert!(
+            config
+                .is_feature_enabled(&TableFeature::IcebergNativeV4Preview)
+                .unwrap()
+        );
         assert!(config.is_feature_supported(&feature));
     }
 

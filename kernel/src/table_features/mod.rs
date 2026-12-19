@@ -7,10 +7,11 @@ pub(crate) use column_mapping::get_any_level_column_physical_name;
 #[deprecated = "Enable internal-api and use TableConfiguration instead"]
 pub use column_mapping::validate_schema_column_mapping;
 pub(crate) use column_mapping::{
-    StaleAnnotationPolicy, column_mapping_mode, get_column_mapping_mode_from_properties,
-    physical_to_logical_column_name_and_type, schema_has_column_mapping_metadata,
-    strip_stray_column_mapping_metadata, try_assign_flat_column_mapping_info,
-    validate_and_extract_column_mapping_annotations, validate_column_mapping_id,
+    StaleAnnotationPolicy, column_mapping_mode, column_mapping_read_supported,
+    get_column_mapping_mode_from_properties, physical_to_logical_column_name_and_type,
+    schema_has_column_mapping_metadata, strip_stray_column_mapping_metadata,
+    try_assign_flat_column_mapping_info, validate_and_extract_column_mapping_annotations,
+    validate_column_mapping_id,
 };
 #[internal_api]
 pub(crate) use column_mapping::{assign_column_mapping_metadata, find_max_column_id_in_schema};
@@ -35,7 +36,7 @@ use crate::actions::Protocol;
 use crate::expressions::Scalar;
 use crate::schema::derive_macro_utils::ToDataType;
 use crate::schema::{DataType, Schema, schema_has_invariants};
-use crate::table_properties::TableProperties;
+use crate::table_properties::*;
 use crate::utils::require;
 use crate::{DeltaError, KernelError, KernelResult, Result};
 
@@ -265,7 +266,7 @@ pub(crate) enum EnablementCheck {
     AlwaysIfSupported,
     /// Feature is enabled if supported AND the provided function returns true when checking table
     /// properties
-    EnabledIf(fn(&TableProperties) -> bool),
+    EnabledIf(fn(&TableProperties) -> KernelResult<bool>),
     /// Feature is enabled if supported AND the provided function returns true when checking the
     /// logical table schema
     EnabledIfSchema(fn(&Schema) -> bool),
@@ -357,7 +358,9 @@ static APPEND_ONLY_INFO: FeatureInfo = FeatureInfo {
     min_legacy_version: Some(MinReaderWriterVersion::new(1, 2)),
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
-    enablement_check: EnablementCheck::EnabledIf(|props| props.append_only == Some(true)),
+    enablement_check: EnablementCheck::EnabledIf(|props| {
+        Ok(props.get(&APPEND_ONLY_PROPERTY)? == Some(true))
+    }),
 };
 
 // Although kernel marks invariants as "Supported", invariants must NOT actually be present in the
@@ -418,7 +421,7 @@ static CHANGE_DATA_FEED_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
-        props.enable_change_data_feed == Some(true)
+        Ok(props.get(&ENABLE_CHANGE_DATA_FEED_PROPERTY)? == Some(true))
     }),
 };
 
@@ -446,7 +449,7 @@ static IN_COMMIT_TIMESTAMP_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
-        props.enable_in_commit_timestamps == Some(true)
+        Ok(props.get(&ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY)? == Some(true))
     }),
 };
 
@@ -463,7 +466,16 @@ static ROW_TRACKING_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[FeatureRequirement::Supported(TableFeature::DomainMetadata)],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
-        props.enable_row_tracking == Some(true) && props.row_tracking_suspended != Some(true)
+        if props.get(&ENABLE_ROW_TRACKING_PROPERTY)? != Some(true) {
+            return Ok(false);
+        }
+        require!(
+            props.get(&ROW_TRACKING_SUSPENDED_PROPERTY)? != Some(true),
+            KernelError::invalid_protocol(
+                "Row tracking cannot be enabled and suspended at the same time"
+            )
+        );
+        Ok(true)
     }),
 };
 
@@ -493,7 +505,7 @@ static ICEBERG_COMPAT_V1_INFO: FeatureInfo = FeatureInfo {
     ],
     kernel_support: KernelSupport::NotSupported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
-        props.enable_iceberg_compat_v1 == Some(true)
+        Ok(props.get(&ENABLE_ICEBERG_COMPAT_V1_PROPERTY)? == Some(true))
     }),
 };
 
@@ -525,7 +537,7 @@ static ICEBERG_COMPAT_V2_INFO: FeatureInfo = FeatureInfo {
     ],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
-        props.enable_iceberg_compat_v2 == Some(true)
+        Ok(props.get(&ENABLE_ICEBERG_COMPAT_V2_PROPERTY)? == Some(true))
     }),
 };
 
@@ -564,7 +576,7 @@ static ICEBERG_COMPAT_V3_INFO: FeatureInfo = FeatureInfo {
     ],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
-        props.enable_iceberg_compat_v3 == Some(true)
+        Ok(props.get(&ENABLE_ICEBERG_COMPAT_V3_PROPERTY)? == Some(true))
     }),
 };
 
@@ -600,7 +612,7 @@ const fn iceberg_native_v4_info(
         feature_requirements,
         kernel_support,
         enablement_check: EnablementCheck::EnabledIf(|props| {
-            props.enable_iceberg_native_v4 == Some(true)
+            Ok(props.get(&ENABLE_ICEBERG_NATIVE_V4_PROPERTY)? == Some(true))
         }),
     }
 }
@@ -766,8 +778,9 @@ static COLUMN_MAPPING_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
-        props.column_mapping_mode.is_some()
-            && props.column_mapping_mode != Some(ColumnMappingMode::None)
+        Ok(
+            matches!(props.get(&COLUMN_MAPPING_MODE_PROPERTY)?, Some(mode) if mode != ColumnMappingMode::None),
+        )
     }),
 };
 
@@ -780,7 +793,7 @@ static DELETION_VECTORS_INFO: FeatureInfo = FeatureInfo {
     // `transaction_update_deletion_vectors` path.
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
-        props.enable_deletion_vectors == Some(true)
+        Ok(props.get(&ENABLE_DELETION_VECTORS_PROPERTY)? == Some(true))
     }),
 };
 
@@ -800,7 +813,9 @@ static TYPE_WIDENING_INFO: FeatureInfo = FeatureInfo {
     // on IcebergCompatV3 tables to the subset permitted by Iceberg V3 schema-evolution rules.
     // Ref: <https://iceberg.apache.org/spec/#schema-evolution>
     kernel_support: KernelSupport::Supported,
-    enablement_check: EnablementCheck::EnabledIf(|props| props.enable_type_widening == Some(true)),
+    enablement_check: EnablementCheck::EnabledIf(|props| {
+        Ok(props.get(&ENABLE_TYPE_WIDENING_PROPERTY)? == Some(true))
+    }),
 };
 
 static TYPE_WIDENING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
@@ -811,7 +826,9 @@ static TYPE_WIDENING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     // on IcebergCompatV3 tables to the subset permitted by Iceberg V3 schema-evolution rules.
     // Ref: <https://iceberg.apache.org/spec/#schema-evolution>
     kernel_support: KernelSupport::Supported,
-    enablement_check: EnablementCheck::EnabledIf(|props| props.enable_type_widening == Some(true)),
+    enablement_check: EnablementCheck::EnabledIf(|props| {
+        Ok(props.get(&ENABLE_TYPE_WIDENING_PROPERTY)? == Some(true))
+    }),
 };
 
 static V2_CHECKPOINT_INFO: FeatureInfo = FeatureInfo {
@@ -852,7 +869,7 @@ static VARIANT_SHREDDING_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[FeatureRequirement::Supported(TableFeature::VariantType)],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
-        props.enable_variant_shredding == Some(true)
+        Ok(props.get(&ENABLE_VARIANT_SHREDDING_PROPERTY)? == Some(true))
     }),
 };
 
@@ -865,7 +882,7 @@ static VARIANT_SHREDDING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
-        props.enable_variant_shredding == Some(true)
+        Ok(props.get(&ENABLE_VARIANT_SHREDDING_PROPERTY)? == Some(true))
     }),
 };
 
@@ -922,10 +939,8 @@ const fn adaptive_metadata_info(
 
 static ADAPTIVE_METADATA_PREVIEW_REQUIREMENTS: [FeatureRequirement; 7] =
     adaptive_metadata_requirements(|feature, _protocol, properties| {
-        if let Some(mode) = properties
-            .column_mapping_mode
-            .filter(|mode| *mode != ColumnMappingMode::Id)
-        {
+        let column_mapping_mode = properties.get(&COLUMN_MAPPING_MODE_PROPERTY)?;
+        if let Some(mode) = column_mapping_mode.filter(|mode| *mode != ColumnMappingMode::Id) {
             return Err(DeltaError::adaptive_metadata_mapping_mode(
                 mode,
                 Some(Box::new(KernelError::invalid_protocol(format!(
@@ -935,7 +950,7 @@ static ADAPTIVE_METADATA_PREVIEW_REQUIREMENTS: [FeatureRequirement; 7] =
             .into());
         }
         require!(
-            properties.column_mapping_mode == Some(ColumnMappingMode::Id),
+            column_mapping_mode == Some(ColumnMappingMode::Id),
             KernelError::invalid_protocol(format!(
                 "Feature '{feature}' requires column mapping in 'id' mode"
             ))
@@ -1202,14 +1217,15 @@ pub(crate) fn auto_enable_property_driven_features(
     table_properties: &TableProperties,
     reader_features: &mut Vec<TableFeature>,
     writer_features: &mut Vec<TableFeature>,
-) {
+) -> Result<()> {
     for table_feature in allowed_table_features {
         if let EnablementCheck::EnabledIf(check) = table_feature.info().enablement_check
-            && check(table_properties)
+            && check(table_properties)?
         {
             add_feature_to_lists(table_feature.clone(), reader_features, writer_features);
         }
     }
+    Ok(())
 }
 
 /// Adds `domainMetadata` when a selected feature requires `Supported(DomainMetadata)`.

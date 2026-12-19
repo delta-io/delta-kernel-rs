@@ -51,7 +51,7 @@ use crate::schema::{
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::table_features::TableFeature;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::table_properties::{ENABLE_IN_COMMIT_TIMESTAMPS, parse_bool};
+use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY;
 use crate::{Engine, EngineData, KernelError, KernelResult, KernelResultIterator, version_as_i64};
 
 impl LogSegment {
@@ -150,7 +150,7 @@ impl LogSegment {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     fn replay_read_newest_commit_info(&self, candidate: &PmCandidate) -> KernelResult<bool> {
         Ok(self.newest_commit_after_checkpoint().is_some()
-            && (candidate.enables_in_commit_timestamps()
+            && (candidate.enables_in_commit_timestamps()?
                 || !candidate.is_final_at(version_as_i64(self.end_version)?)))
     }
 
@@ -784,16 +784,17 @@ impl PmCandidate {
 
     /// Whether the Protocol and Metadata found enable In-Commit Timestamps.
     #[cfg(feature = "adaptive-metadata-in-dev")]
-    fn enables_in_commit_timestamps(&self) -> bool {
+    fn enables_in_commit_timestamps(&self) -> KernelResult<bool> {
         let (Some((_, protocol)), Some((_, metadata))) = (&self.protocol, &self.metadata) else {
-            return false;
+            return Ok(false);
         };
-        protocol.has_table_feature(&TableFeature::InCommitTimestamp)
-            && metadata
-                .configuration()
-                .get(ENABLE_IN_COMMIT_TIMESTAMPS)
-                .and_then(|value| parse_bool(value))
-                == Some(true)
+        if !protocol.has_table_feature(&TableFeature::InCommitTimestamp) {
+            return Ok(false);
+        }
+        Ok(metadata
+            .table_properties()
+            .get(&ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY)?
+            == Some(true))
     }
 
     /// Whether both Protocol and Metadata are found at or above `version`.
@@ -1545,16 +1546,16 @@ mod tests {
 
         #[cfg(feature = "adaptive-metadata-in-dev")]
         #[rstest]
-        #[case::enabled(true, Some("true"), true)]
-        #[case::disabled(true, Some("false"), false)]
-        #[case::missing_property(true, None, false)]
-        #[case::uppercase(true, Some("TRUE"), false)]
-        #[case::whitespace(true, Some(" true "), false)]
-        #[case::missing_feature(false, Some("true"), false)]
+        #[case::enabled(true, Some("true"), Some(true))]
+        #[case::disabled(true, Some("false"), Some(false))]
+        #[case::missing_property(true, None, Some(false))]
+        #[case::uppercase(true, Some("TRUE"), None)]
+        #[case::whitespace(true, Some(" true "), None)]
+        #[case::missing_feature(false, Some("true"), Some(false))]
         fn ict_detection_ignores_unrelated_retention_errors(
             #[case] with_feature: bool,
             #[case] value: Option<&str>,
-            #[case] expected: bool,
+            #[case] expected: Option<bool>,
         ) {
             // GIVEN: replay metadata has malformed retention alongside an optional ICT setting.
             let mut candidate = candidate(2, Some(0), Some(0));
@@ -1575,7 +1576,15 @@ mod tests {
             let enabled = candidate.enables_in_commit_timestamps();
 
             // THEN: only the protocol feature and the shared boolean rules determine ICT.
-            assert_eq!(enabled, expected);
+            match expected {
+                Some(expected) => assert_eq!(enabled.unwrap(), expected),
+                None => assert!(
+                    enabled
+                        .unwrap_err()
+                        .to_string()
+                        .contains("delta.enableInCommitTimestamps")
+                ),
+            }
         }
 
         #[test]

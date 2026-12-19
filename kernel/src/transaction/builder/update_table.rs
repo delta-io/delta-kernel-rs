@@ -12,13 +12,11 @@ use crate::schema::compare::schemas_identical;
 use crate::schema::{SchemaRef, StructField};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
-use crate::table_features::{
-    IcebergCompatValidationContext, Operation, TableFeature, V2_VALIDATOR, V3_VALIDATOR,
-    validate_iceberg_compat_if_needed,
-};
+use crate::table_features::{Operation, TableFeature};
 use crate::table_properties::{
-    DELTA_PROPERTY_PREFIX, canonicalize_property_batch_for_update, is_delta_property_key,
-    validate_property_values_for_update, validate_retention_for_property_adds,
+    DELTA_PROPERTY_PREFIX, canonicalize_property_batch_for_update,
+    canonicalize_property_key_for_update, is_delta_property_key,
+    validate_property_values_for_update, validate_retention_for_property_changes,
 };
 use crate::transaction::domain_metadata::validate_unique_domains;
 use crate::transaction::schema_evolution::{
@@ -267,12 +265,12 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
 
     /// Removes table properties from the metadata configuration.
     ///
-    /// Only non-`delta.*` application properties may be removed. Removing a key that is not present
-    /// is not an error. Repeated calls accumulate keys. Adding and removing the same key in one
-    /// transaction is rejected during [`build`](Self::build). Removals are applied during
-    /// [`build`](Self::build). For `ALTER TABLE`, requested removals always emit Metadata,
-    /// including when every key is already absent. Data operations drop absent keys so Metadata is
-    /// emitted only when at least one removed key actually exists.
+    /// Editable `delta.*` properties and application properties may be removed. Removing a key
+    /// that is not present is not an error. Repeated calls accumulate keys. Adding and removing the
+    /// same key in one transaction is rejected during [`build`](Self::build). Removals are applied
+    /// during [`build`](Self::build). For `ALTER TABLE`, requested removals always emit
+    /// Metadata, including when every key is already absent. Data operations drop absent keys
+    /// so Metadata is emitted only when at least one removed key actually exists.
     pub fn with_table_properties_removed<I, K>(mut self, keys: I) -> Self
     where
         I: IntoIterator<Item = K>,
@@ -394,7 +392,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Schema changes are rejected when `icebergCompatV2`, `icebergCompatV3`, or
     /// `allowColumnDefaults` is enabled, or when the table has generated columns. This applies to
     /// standalone ALTER TABLE transactions and schema evolution during data-changing writes.
-    pub fn build(self, engine: &dyn Engine) -> Result<Transaction<UpdateTable, MODE>> {
+    pub fn build(mut self, engine: &dyn Engine) -> Result<Transaction<UpdateTable, MODE>> {
         let properties_added = self.validate()?;
         let transaction = try_new_update_table(self, engine, properties_added)?;
         transaction.validate_domain_metadata_operations()?;
@@ -403,7 +401,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
 
     /// Validates the builder and returns the canonicalized property additions that the retention
     /// check ran against.
-    fn validate(&self) -> KernelResult<HashMap<String, String>> {
+    fn validate(&mut self) -> KernelResult<HashMap<String, String>> {
         let operation = &self.local_state.operation;
         operation
             .validate()
@@ -445,7 +443,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
                 "blind append cannot include property changes",
             ));
         }
-        validate_properties_removed_keys(&self.local_state.properties_removed)?;
+        self.local_state.properties_removed =
+            canonicalize_properties_removed(&self.local_state.properties_removed)?;
         // Overlap check needs canonical add keys (`DELTA.checkpointInterval` vs remove of
         // `delta.checkpointInterval`).
         let properties_added = if self.local_state.properties_added.is_empty() {
@@ -479,15 +478,15 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
         }
         // Duplicate additions are validated by the shared builder state.
         self.common_state.validate()?;
-        // Retention checks do not need the engine; reject before I/O. Retention is checked only
-        // when a retention key is being set (Spark parity).
-        validate_retention_for_property_adds(
+        // Check the resulting pair before I/O when either retention key changes.
+        validate_retention_for_property_changes(
             self.local_state
                 .snapshot
                 .table_configuration()
                 .metadata()
                 .configuration(),
             &properties_added,
+            &self.local_state.properties_removed,
         )?;
         Ok(properties_added)
     }
@@ -514,10 +513,19 @@ fn try_new_update_table<MODE: ExecutionMode>(
         is_blind_append,
     } = local_state;
 
-    // important! before writing to the table we must check it is supported
-    read_snapshot
-        .table_configuration()
-        .ensure_operation_supported(Operation::Write)?;
+    let property_only_alter = operation == UpdateTableOperation::AlterTable
+        && schema_changes.is_none()
+        && target_schema.is_none()
+        && domain_metadata_removals.is_empty();
+    if property_only_alter {
+        read_snapshot
+            .table_configuration()
+            .ensure_property_update_supported()?;
+    } else {
+        read_snapshot
+            .table_configuration()
+            .ensure_operation_supported(Operation::Write)?;
+    }
 
     // TODO(#3223): Strip generation expressions on metadata updates when the pre-update protocol
     // did not support generated columns, so a protocol upgrade cannot activate previously ignored
@@ -541,18 +549,6 @@ fn try_new_update_table<MODE: ExecutionMode>(
     );
 
     let effective_table_config = read_snapshot.table_configuration().clone();
-
-    validate_iceberg_compat_if_needed(
-        &effective_table_config,
-        &V2_VALIDATOR,
-        IcebergCompatValidationContext::Write,
-    )?;
-
-    validate_iceberg_compat_if_needed(
-        &effective_table_config,
-        &V3_VALIDATOR,
-        IcebergCompatValidationContext::Write,
-    )?;
 
     let is_alter = operation == UpdateTableOperation::AlterTable;
     let has_incremental_schema_changes = schema_changes.is_some();
@@ -618,6 +614,10 @@ fn try_new_update_table<MODE: ExecutionMode>(
         effective_table_config
     };
 
+    if has_schema_changes {
+        effective_table_config.ensure_write_supported()?;
+    }
+
     Ok(Transaction {
         read_snapshot_opt: Some(read_snapshot),
         should_emit_metadata,
@@ -643,15 +643,19 @@ fn apply_schema_changes(
 }
 
 fn validate_schema_change_supported(table_config: &TableConfiguration) -> Result<()> {
-    let unsupported_iceberg_compat = [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
-        .into_iter()
-        .find(|feature| table_config.is_feature_enabled(feature));
+    let mut unsupported_iceberg_compat = None;
+    for feature in [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3] {
+        if table_config.is_feature_enabled(&feature)? {
+            unsupported_iceberg_compat = Some(feature);
+            break;
+        }
+    }
     if let Some(feature) = unsupported_iceberg_compat {
         return Err(Error::Kernel(KernelError::unsupported(format!(
             "Schema changes are not yet supported on tables with {feature} enabled"
         ))));
     }
-    if table_config.is_feature_enabled(&TableFeature::AllowColumnDefaults) {
+    if table_config.is_feature_enabled(&TableFeature::AllowColumnDefaults)? {
         return Err(Error::Kernel(KernelError::unsupported(
             "Schema changes are not yet supported on tables with allowColumnDefaults enabled",
         )));
@@ -730,17 +734,23 @@ fn validate_and_canonicalize_properties_added(
     Ok(validated)
 }
 
-fn validate_properties_removed_keys(properties_removed: &HashSet<String>) -> KernelResult<()> {
-    if let Some(key) = properties_removed
+fn canonicalize_properties_removed(
+    properties_removed: &HashSet<String>,
+) -> KernelResult<HashSet<String>> {
+    properties_removed
         .iter()
-        .find(|key| is_delta_property_key(key))
-    {
-        return Err(KernelError::unsupported(format!(
-            "Unsetting '{DELTA_PROPERTY_PREFIX}' table properties is currently unsupported \
-             (requested '{key}')"
-        )));
-    }
-    Ok(())
+        .map(|key| {
+            if !is_delta_property_key(key) {
+                return Ok(key.clone());
+            }
+            canonicalize_property_key_for_update(key.clone()).map_err(|_| {
+                KernelError::unsupported(format!(
+                    "Unsetting '{DELTA_PROPERTY_PREFIX}' table properties is currently unsupported \
+                     (requested '{key}')"
+                ))
+            })
+        })
+        .collect()
 }
 
 fn validate_properties_added_removed_no_overlap(
@@ -787,13 +797,19 @@ mod tests {
     use crate::snapshot::Snapshot;
     use crate::table_features::TableFeature;
     use crate::table_properties::{
-        DELETED_FILE_RETENTION_DURATION, ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3,
-        LOG_RETENTION_DURATION,
+        CHECKPOINT_INTERVAL_PROPERTY, CHECKPOINT_STATS_AS_JSON,
+        COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY, DELETED_FILE_RETENTION_DURATION,
+        DELETED_FILE_RETENTION_DURATION_PROPERTY, ENABLE_ICEBERG_COMPAT_V2,
+        ENABLE_ICEBERG_COMPAT_V3, ENABLE_ROW_TRACKING_PROPERTY, LOG_RETENTION,
+        LOG_RETENTION_DURATION, PARQUET_COMPRESSION_CODEC_PROPERTY,
+        PARQUET_FORMAT_VERSION_PROPERTY, SET_TRANSACTION_RETENTION_DURATION_PROPERTY,
     };
     use crate::transaction::create_table::create_table;
     use crate::transaction::test_utils::{TransactionTestHelper, test_all_txn_modes};
     use crate::transaction::{SchemaOperation, UpdateTableOperation};
-    use crate::unit_test_utils::{copy_test_table, load_test_table, test_schema_flat};
+    use crate::unit_test_utils::{
+        copy_test_table, create_valid_add_file_batch, load_test_table, test_schema_flat,
+    };
     use crate::{Engine, Error, KernelError, Result, SnapshotRef};
 
     #[rstest]
@@ -1100,7 +1116,8 @@ mod tests {
                 snapshot.table_configuration().metadata()
             );
             assert_eq!(
-                post.table_properties().column_mapping_max_column_id,
+                post.table_properties()
+                    .get(&COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY)?,
                 Some(2)
             );
         } else {
@@ -1552,6 +1569,199 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::log_retention(LOG_RETENTION.key(), "broken interval", "interval 30 days")]
+    #[case::deleted_retention(
+        DELETED_FILE_RETENTION_DURATION_PROPERTY.key(), "broken interval", "interval 2 weeks"
+    )]
+    #[case::transaction_retention(
+        SET_TRANSACTION_RETENTION_DURATION_PROPERTY.key(), "broken interval", "interval 2 days"
+    )]
+    #[case::checkpoint_stats_json(CHECKPOINT_STATS_AS_JSON.key(), "not-a-bool", "false")]
+    #[case::checkpoint_interval(CHECKPOINT_INTERVAL_PROPERTY.key(), "0", "7")]
+    #[case::parquet_codec(PARQUET_COMPRESSION_CODEC_PROPERTY.key(), "unknown", "snappy")]
+    #[case::parquet_version(PARQUET_FORMAT_VERSION_PROPERTY.key(), "2.invalid", "2.6.0")]
+    #[tokio::test]
+    async fn alter_repairs_invalid_stored_property_without_reading_unrelated_values(
+        #[case] property_key: &str,
+        #[case] invalid_value: &str,
+        #[case] replacement: &str,
+        #[values(false, true)] row_tracking_supported: bool,
+    ) -> Result<()> {
+        // GIVEN: an optional property and an unrelated enablement flag are malformed.
+        let store = Arc::new(InMemory::new());
+        let engine = SyncEngine::new_with_store(store.clone());
+        let configuration = serde_json::json!({
+            property_key: invalid_value,
+            "delta.enableRowTracking": "broken",
+            "custom.key": "raw",
+        });
+        let metadata = test_utils::METADATA.replace(
+            r#""configuration":{}"#,
+            &format!(r#""configuration":{configuration}"#),
+        );
+        let mut add = serde_json::json!({"add": {
+            "path": "existing.parquet", "partitionValues": {}, "size": 1,
+            "modificationTime": 0, "dataChange": true, "stats": "{\"numRecords\":1}"
+        }});
+        let metadata = if row_tracking_supported {
+            let metadata = metadata.replace(
+                r#""protocol":{"minReaderVersion":1,"minWriterVersion":2}"#,
+                r#""protocol":{"minReaderVersion":1,"minWriterVersion":7,"writerFeatures":["domainMetadata","rowTracking"]}"#,
+            );
+            add["add"]["baseRowId"] = 1.into();
+            add["add"]["defaultRowCommitVersion"] = 0.into();
+            let domain = serde_json::json!({"domainMetadata": {
+                "domain": "delta.rowTracking", "configuration": "{\"rowIdHighWaterMark\":1}",
+                "removed": false
+            }});
+            format!("{metadata}\n{add}\n{domain}")
+        } else {
+            format!("{metadata}\n{add}")
+        };
+        test_utils::add_commit("memory:///", store.as_ref(), 0, metadata)
+            .await
+            .map_err(KernelError::generic_err)?;
+        let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
+        let first_view = snapshot.table_properties();
+        let second_view = snapshot.table_properties();
+        assert!(std::ptr::eq(
+            first_view.unknown_properties(),
+            second_view.unknown_properties()
+        ));
+        assert_eq!(
+            first_view.as_map().get(property_key).map(String::as_str),
+            Some(invalid_value)
+        );
+        assert!(first_view.get(&ENABLE_ROW_TRACKING_PROPERTY).is_err());
+        if row_tracking_supported {
+            assert_eq!(
+                snapshot
+                    .reader()
+                    .get_row_tracking_high_water_mark(&engine)?,
+                Some(1)
+            );
+        }
+
+        // WHEN: an invalid replacement is rejected before a valid repair commits.
+        let error = snapshot
+            .clone()
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_table_properties_added([(property_key, invalid_value)])
+            .build(&engine)
+            .unwrap_err();
+        assert!(error.to_string().contains(property_key), "{error}");
+        let repaired = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_table_properties_added([(property_key, replacement)])
+            .build(&engine)?
+            .commit(&engine, &FileSystemCommitter)?
+            .unwrap_post_commit_snapshot();
+
+        // THEN: the repaired and unrelated raw values survive, as do the existing files.
+        let properties = repaired.table_properties();
+        assert_eq!(
+            properties.as_map().get(property_key).map(String::as_str),
+            Some(replacement)
+        );
+        assert!(properties.get(&ENABLE_ROW_TRACKING_PROPERTY).is_err());
+        assert_eq!(
+            properties
+                .unknown_properties()
+                .get("custom.key")
+                .map(String::as_str),
+            Some("raw")
+        );
+        let scan = repaired.clone().scan_builder().build()?;
+        let mut paths = Vec::new();
+        for batch in scan.scan_metadata(&engine)? {
+            paths = batch?.visit_scan_files(paths, |paths, file| paths.push(file.path))?;
+        }
+        assert_eq!(paths, ["existing.parquet"]);
+        if row_tracking_supported {
+            assert_eq!(
+                repaired
+                    .reader()
+                    .get_row_tracking_high_water_mark(&engine)?,
+                Some(1)
+            );
+            // File input still requires the unrelated row-tracking property to be valid.
+            let mut write = repaired
+                .clone()
+                .update_table(UpdateTableOperation::Write, "test-engine", true)
+                .build(&engine)?;
+            write.stage_file_additions(Box::new(ArrowEngineData::new(
+                create_valid_add_file_batch(false),
+            )));
+            let error = write.commit(&engine, &FileSystemCommitter).unwrap_err();
+            assert!(
+                error.to_string().contains("delta.enableRowTracking"),
+                "{error}"
+            );
+        }
+        let historical = Snapshot::builder_for("memory:///")
+            .at_version(0)
+            .build(&engine)?;
+        assert_eq!(
+            historical
+                .table_properties()
+                .as_map()
+                .get(property_key)
+                .map(String::as_str),
+            Some(invalid_value)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn removing_log_retention_checks_the_resulting_default() -> Result<()> {
+        let engine = Arc::new(SyncEngine::in_memory());
+        let snapshot = create_table("memory:///", test_schema_flat(), "test-engine", true)
+            .with_table_properties([
+                (LOG_RETENTION_DURATION, "interval 90 days"),
+                (DELETED_FILE_RETENTION_DURATION, "interval 60 days"),
+            ])
+            .build(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?
+            .unwrap_post_commit_snapshot();
+
+        let error = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_table_properties_removed(["DELTA.logRetentionDuration"])
+            .build(engine.as_ref())
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("needs to be less than or equal to"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn removing_editable_delta_property_uses_canonical_key() -> Result<()> {
+        let engine = Arc::new(SyncEngine::in_memory());
+        let snapshot = create_table("memory:///", test_schema_flat(), "test-engine", true)
+            .with_table_properties([(LOG_RETENTION_DURATION, "interval 60 days")])
+            .build(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?
+            .unwrap_post_commit_snapshot();
+        let updated = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_table_properties_removed(["DELTA.logRetentionDuration"])
+            .build(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?
+            .unwrap_post_commit_snapshot();
+        assert!(
+            updated
+                .table_properties()
+                .get(&crate::table_properties::LOG_RETENTION)?
+                .is_none()
+        );
+        Ok(())
+    }
+
     #[test]
     fn blind_append_rejects_property_changes() -> Result<()> {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
@@ -1716,7 +1926,12 @@ mod tests {
                     .table_configuration()
                     .is_feature_supported(&feature)
             );
-            assert!(snapshot.table_configuration().is_feature_enabled(&feature));
+            assert!(
+                snapshot
+                    .table_configuration()
+                    .is_feature_enabled(&feature)
+                    .unwrap()
+            );
             let error = result.unwrap_err();
             let expected =
                 format!("Schema changes are not yet supported on tables with {feature} enabled");
@@ -2239,7 +2454,10 @@ mod tests {
         if let Some(feature) = feature {
             assert!(snapshot.table_configuration().is_feature_supported(feature));
             assert_eq!(
-                snapshot.table_configuration().is_feature_enabled(feature),
+                snapshot
+                    .table_configuration()
+                    .is_feature_enabled(feature)
+                    .unwrap(),
                 feature_enabled
             );
         }

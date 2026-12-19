@@ -371,8 +371,8 @@ pub struct Metadata {
     partition_columns: Vec<String>,
     /// The time when this metadata action is created, in milliseconds since the Unix epoch
     created_time: Option<i64>,
-    /// Configuration options for the metadata action. These are parsed into [`TableProperties`].
-    configuration: HashMap<String, String>,
+    /// Configuration options for the metadata action.
+    configuration: Arc<TableProperties>,
 }
 
 impl Metadata {
@@ -405,7 +405,7 @@ impl Metadata {
             schema_string: Arc::new(schema_string),
             partition_columns,
             created_time,
-            configuration,
+            configuration: Arc::new(TableProperties::new(configuration)),
         }
     }
 
@@ -445,7 +445,7 @@ impl Metadata {
             schema_string: Arc::new(serde_json::to_string(&schema)?),
             partition_columns,
             created_time: Some(created_time),
-            configuration,
+            configuration: Arc::new(TableProperties::new(configuration)),
         })
     }
 
@@ -483,6 +483,10 @@ impl Metadata {
 
     #[internal_api]
     pub(crate) fn configuration(&self) -> &HashMap<String, String> {
+        self.configuration.as_map()
+    }
+
+    pub(crate) fn table_properties(&self) -> &TableProperties {
         &self.configuration
     }
 
@@ -526,12 +530,6 @@ impl Metadata {
         &self.partition_columns
     }
 
-    /// Parses the metadata configuration, including validation of stored retention values.
-    #[internal_api]
-    pub(crate) fn parse_table_properties(&self) -> Result<TableProperties> {
-        TableProperties::try_from_iter(self.configuration.iter())
-    }
-
     /// Returns a new Metadata with the schema replaced, preserving all other fields.
     ///
     /// # Errors
@@ -553,7 +551,9 @@ impl Metadata {
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> Self {
-        self.configuration.insert(key.into(), value.into());
+        Arc::make_mut(&mut self.configuration)
+            .as_map_mut()
+            .insert(key.into(), value.into());
         self
     }
 
@@ -566,8 +566,9 @@ impl Metadata {
         mut self,
         keys: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Self {
+        let configuration = Arc::make_mut(&mut self.configuration).as_map_mut();
         for key in keys {
-            self.configuration.remove(key.as_ref());
+            configuration.remove(key.as_ref());
         }
         self
     }
@@ -592,7 +593,7 @@ impl Metadata {
             schema_string: Arc::new(schema_string.into()),
             partition_columns,
             created_time,
-            configuration,
+            configuration: Arc::new(TableProperties::new(configuration)),
         }
     }
 }
@@ -3284,7 +3285,7 @@ mod tests {
             serde_json::to_string(&schema).unwrap()
         );
         assert_eq!(metadata.created_time, Some(1234567890));
-        assert_eq!(metadata.configuration, config);
+        assert_eq!(metadata.configuration(), &config);
     }
 
     #[test]

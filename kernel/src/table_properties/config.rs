@@ -4,10 +4,10 @@
 //! case-insensitive key matching and value checks. Feature signals (`delta.feature.*`) are handled
 //! by create-table separately and are rejected on update.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::definition::*;
-use super::interval::{ParseIntervalError, parse_interval};
+use super::interval::ParseIntervalError;
 use super::{
     DELETED_FILE_RETENTION_DURATION, DELTA_PROPERTY_PREFIX, LOG_RETENTION_DURATION,
     strip_check_constraint_prefix,
@@ -40,7 +40,7 @@ impl From<ParseIntervalError> for InvalidPropertyError {
     }
 }
 
-// The legacy registry erases values after parsing; each callback still uses the property's parser.
+// Write validation discards the parsed value while sharing the typed definition's parser.
 macro_rules! editable_property {
     ($property:ident) => {
         editable($property.key(), |value| {
@@ -204,6 +204,11 @@ pub(crate) fn canonicalize_property_batch_for_update(
     canonicalize_property_batch(batch, PropertySetOperation::Update)
 }
 
+/// Resolves an editable UPDATE key without parsing a value.
+pub(crate) fn canonicalize_property_key_for_update(key: String) -> KernelResult<String> {
+    canonicalize_property_key(key, PropertySetOperation::Update)
+}
+
 /// Validates the values of merged, canonicalized CREATE properties.
 pub(crate) fn validate_property_values_for_create(
     properties: &HashMap<String, String>,
@@ -231,26 +236,36 @@ pub(crate) fn validate_log_and_deleted_file_retention(
 }
 
 /// UPDATE variant of [`validate_log_and_deleted_file_retention`] that checks the retention pair
-/// resulting from applying `validated_adds` on top of `existing`.
+/// resulting from applying additions and removals to `existing`.
 ///
-/// Runs when the update sets either log or deleted-file retention. Unchanged values in the pair
-/// may use syntax supported for stored intervals.
-pub(crate) fn validate_retention_for_property_adds(
+/// Runs when the update changes either log or deleted-file retention. Unchanged values in the pair
+/// must satisfy the same parser as newly supplied values.
+pub(crate) fn validate_retention_for_property_changes(
     existing: &HashMap<String, String>,
     validated_adds: &HashMap<String, String>,
+    removals: &HashSet<String>,
 ) -> KernelResult<()> {
-    let sets_log = validated_adds.contains_key(LOG_RETENTION_DURATION);
-    let sets_deleted = validated_adds.contains_key(DELETED_FILE_RETENTION_DURATION);
+    let sets_log = validated_adds.contains_key(LOG_RETENTION_DURATION)
+        || removals.contains(LOG_RETENTION_DURATION);
+    let sets_deleted = validated_adds.contains_key(DELETED_FILE_RETENTION_DURATION)
+        || removals.contains(DELETED_FILE_RETENTION_DURATION);
     if !sets_log && !sets_deleted {
         return Ok(());
     }
 
-    let mut resulting = existing.clone();
-    resulting.extend(
-        validated_adds
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone())),
-    );
+    let resulting = [LOG_RETENTION_DURATION, DELETED_FILE_RETENTION_DURATION]
+        .into_iter()
+        .filter_map(|key| {
+            validated_adds
+                .get(key)
+                .or_else(|| {
+                    (!removals.contains(key))
+                        .then(|| existing.get(key))
+                        .flatten()
+                })
+                .map(|value| (key.to_owned(), value.clone()))
+        })
+        .collect();
     check_log_and_deleted_file_retention(&resulting, PropertySetOperation::Update)
 }
 
@@ -452,15 +467,11 @@ fn check_log_and_deleted_file_retention(
     let log_default = LOG_RETENTION
         .raw_default()
         .ok_or_else(|| KernelError::internal_error("log retention has no default"))?;
-    let (log_raw, log) = retention_or_default(
-        table_properties,
-        LOG_RETENTION.key(),
-        log_default,
-        operation,
-    )?;
+    let (log_raw, log) =
+        retention_or_default(table_properties, &LOG_RETENTION, log_default, operation)?;
     let (deleted_raw, deleted) = retention_or_default(
         table_properties,
-        DELETED_FILE_RETENTION_DURATION,
+        &DELETED_FILE_RETENTION_DURATION_PROPERTY,
         DELETED_FILE_RETENTION_DURATION_PROPERTY
             .raw_default()
             .ok_or_else(|| KernelError::internal_error("deleted-file retention has no default"))?,
@@ -487,24 +498,22 @@ fn check_log_and_deleted_file_retention(
 
 fn retention_or_default(
     table_properties: &HashMap<String, String>,
-    key: &str,
+    property: &TableProperty<std::time::Duration, ParseIntervalError>,
     default: &str,
     operation: PropertySetOperation,
 ) -> KernelResult<(String, std::time::Duration)> {
-    let Some(raw) = table_properties.get(key) else {
-        let duration = parse_interval(default, false).map_err(|error| {
-            KernelError::internal_error(format!(
-                "invalid built-in retention default '{default}': {error}"
-            ))
-        })?;
-        return Ok((default.to_string(), duration));
-    };
-    // Newly supplied values were validated without nanos. An unchanged stored partner may
-    // contain nanosecond components, so allow those when comparing the resulting pair.
-    let duration = parse_interval(raw, true).map_err(|error| {
-        operation.invalid_value(key, raw, InvalidPropertyError::InvalidInterval(error))
+    let raw = table_properties
+        .get(property.key())
+        .map(String::as_str)
+        .unwrap_or(default);
+    let duration = property.parse(raw).map_err(|error| {
+        operation.invalid_value(
+            property.key(),
+            raw,
+            InvalidPropertyError::InvalidInterval(error),
+        )
     })?;
-    Ok((raw.clone(), duration))
+    Ok((raw.to_owned(), duration))
 }
 
 #[cfg(test)]
@@ -858,7 +867,8 @@ mod tests {
             accepted
         );
         assert_eq!(
-            validate_retention_for_property_adds(&HashMap::new(), &properties).is_ok(),
+            validate_retention_for_property_changes(&HashMap::new(), &properties, &HashSet::new())
+                .is_ok(),
             accepted
         );
     }
@@ -888,7 +898,51 @@ mod tests {
             ),
         ]);
         let adds = HashMap::from([("app.owner".to_string(), "kernel".to_string())]);
-        validate_retention_for_property_adds(&existing, &adds).unwrap();
+        validate_retention_for_property_changes(&existing, &adds, &HashSet::new()).unwrap();
+    }
+
+    #[rstest]
+    #[case::remove_malformed_log("invalid", "interval 7 days", LOG_RETENTION_DURATION, true)]
+    #[case::removing_log_exposes_invalid_partner(
+        "invalid",
+        "invalid",
+        LOG_RETENTION_DURATION,
+        false
+    )]
+    #[case::removing_log_violates_pair(
+        "interval 90 days",
+        "interval 60 days",
+        LOG_RETENTION_DURATION,
+        false
+    )]
+    #[case::remove_malformed_deleted(
+        "interval 30 days",
+        "invalid",
+        DELETED_FILE_RETENTION_DURATION,
+        true
+    )]
+    fn retention_check_uses_values_after_removal(
+        #[case] log: &str,
+        #[case] deleted: &str,
+        #[case] removed: &str,
+        #[case] accepted: bool,
+    ) {
+        let existing = HashMap::from([
+            (LOG_RETENTION_DURATION.to_owned(), log.to_owned()),
+            (
+                DELETED_FILE_RETENTION_DURATION.to_owned(),
+                deleted.to_owned(),
+            ),
+        ]);
+        assert_eq!(
+            validate_retention_for_property_changes(
+                &existing,
+                &HashMap::new(),
+                &HashSet::from([removed.to_owned()]),
+            )
+            .is_ok(),
+            accepted
+        );
     }
 
     #[rstest]
@@ -923,7 +977,8 @@ mod tests {
         };
         let existing = HashMap::from([(existing_key.to_string(), existing_value.to_string())]);
         let adds = HashMap::from([(key_being_set.to_string(), new_value.to_string())]);
-        let error = validate_retention_for_property_adds(&existing, &adds).unwrap_err();
+        let error =
+            validate_retention_for_property_changes(&existing, &adds, &HashSet::new()).unwrap_err();
         assert!(
             matches!(
                 error.without_backtrace(),
@@ -970,7 +1025,8 @@ mod tests {
             DELETED_FILE_RETENTION_DURATION.to_string(),
             "interval 7 days".to_string(),
         )]);
-        let error = validate_retention_for_property_adds(&existing, &adds).unwrap_err();
+        let error =
+            validate_retention_for_property_changes(&existing, &adds, &HashSet::new()).unwrap_err();
         assert!(
             matches!(
                 error.without_backtrace(),
@@ -995,10 +1051,10 @@ mod tests {
         true
     )]
     #[case::same_millisecond_as_stored_nanoseconds(
-        &[(DELETED_FILE_RETENTION_DURATION, "interval 5 nanoseconds")], "0 seconds", true
+        &[(DELETED_FILE_RETENTION_DURATION, "interval 5 nanoseconds")], "0 seconds", false
     )]
     #[case::longer_than_stored_nanoseconds(
-        &[(DELETED_FILE_RETENTION_DURATION, "interval 5 nanoseconds")], "1 microsecond", true
+        &[(DELETED_FILE_RETENTION_DURATION, "interval 5 nanoseconds")], "1 microsecond", false
     )]
     #[case::replaces_prefixless_stored_log(
         &[(LOG_RETENTION_DURATION, "2 weeks")],
@@ -1023,7 +1079,7 @@ mod tests {
             LOG_RETENTION_DURATION.to_string(),
             new_log_value.to_string(),
         )]);
-        let result = validate_retention_for_property_adds(&existing, &adds);
+        let result = validate_retention_for_property_changes(&existing, &adds, &HashSet::new());
         if expect_ok {
             result.unwrap();
         } else {
@@ -1036,15 +1092,19 @@ mod tests {
                         .raw_default()
                         .unwrap()
                 });
-            assert!(
-                matches!(
-                    error.without_backtrace(),
-                    KernelError::InvalidTransactionState(message)
-                    if message.contains("needs to be greater than or equal to")
-                        && message.contains(expected_deleted)
-                ),
-                "error={error}"
-            );
+            if expected_deleted.contains("nanoseconds") {
+                assert!(error.to_string().contains("nanoseconds"), "error={error}");
+            } else {
+                assert!(
+                    matches!(
+                        error.without_backtrace(),
+                        KernelError::InvalidTransactionState(message)
+                        if message.contains("needs to be greater than or equal to")
+                            && message.contains(expected_deleted)
+                    ),
+                    "error={error}"
+                );
+            }
         }
     }
 

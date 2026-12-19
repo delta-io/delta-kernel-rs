@@ -116,7 +116,7 @@ impl<S> Transaction<S, Declarative> {
     ) -> KernelResult<Option<RowTrackingInfo>> {
         if !self
             .effective_table_config
-            .should_assign_fresh_row_tracking_metadata()
+            .should_assign_fresh_row_tracking_metadata()?
         {
             return Ok(None);
         }

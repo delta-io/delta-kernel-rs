@@ -106,7 +106,9 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         // === Pre-commit validation ===
         self.validate_operation_compatibility()?;
         self.validate_commit()?;
-        self.validate_file_actions()?;
+        if self.has_data_file_actions() {
+            self.validate_file_actions()?;
+        }
 
         // === Action generation ===
         let NonfileCommitActions {
@@ -238,7 +240,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         if !self.data_change
             || !self
                 .effective_table_config
-                .is_feature_enabled(&TableFeature::AppendOnly)
+                .is_feature_enabled(&TableFeature::AppendOnly)?
         {
             return Ok(());
         }
@@ -289,7 +291,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
 
         let row_tracking_enablement = if self
             .effective_table_config
-            .is_feature_enabled(&TableFeature::RowTracking)
+            .is_feature_enabled(&TableFeature::RowTracking)?
         {
             RowTrackingEnablement::Enabled
         } else {
@@ -411,7 +413,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         if add_files.is_empty() {
             return Ok(());
         }
-        if self.effective_table_config.requires_stats_num_records() {
+        if self.effective_table_config.requires_stats_num_records()? {
             // TODO: Likely it's better to merge this with the clustering column validation below,
             // benchmark it and see if it's faster. If so, refactor this to do both validations in
             // one pass.
@@ -449,21 +451,23 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         engine: &dyn Engine,
         commit_version: u64,
     ) -> KernelResult<(EngineDataResultIterator, Option<RowTrackingDomainMetadata>)> {
-        // Note: this does not require delta.enableRowTracking=true. "supported" is sufficient
-        // for writers to assign row IDs.
-        let assign_fresh_row_tracking_metadata = self
-            .effective_table_config
-            .should_assign_fresh_row_tracking_metadata();
-
         if self.staged_data_changes.add_files_metadata.is_empty() {
-            // No files to add. For an empty CREATE TABLE with row tracking, emit the initial
-            // high water mark domain metadata (rowIdHighWaterMark = -1) so subsequent writes
-            // have a valid starting point. For all other empty commits (metadata-only, etc.),
-            // nothing row-tracking-related needs to be written.
-            let row_tracking_dm = (assign_fresh_row_tracking_metadata && self.is_create_table())
-                .then(RowTrackingDomainMetadata::initial);
+            let row_tracking_dm = if self.is_create_table()
+                && self
+                    .effective_table_config
+                    .should_assign_fresh_row_tracking_metadata()?
+            {
+                Some(RowTrackingDomainMetadata::initial())
+            } else {
+                None
+            };
             return Ok((Box::new(iter::empty()), row_tracking_dm));
         }
+
+        // Supporting row tracking is sufficient to assign row IDs.
+        let assign_fresh_row_tracking_metadata = self
+            .effective_table_config
+            .should_assign_fresh_row_tracking_metadata()?;
 
         let commit_version = version_as_i64(commit_version)?;
 

@@ -416,10 +416,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// connector must do before writing to a table with constraints.
     #[cfg(feature = "check-constraints-in-dev")]
     pub fn check_constraints(&self) -> &[CheckConstraint] {
-        &self
-            .effective_table_config
-            .table_properties()
-            .check_constraints
+        self.effective_table_config.check_constraints()
     }
 
     /// Acknowledges that the connector enforces this table's CHECK constraints.
@@ -635,7 +632,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         if collation_identifiers.is_empty() {
             return self.stats_schema();
         }
-        let columns = self.stats_columns();
+        let columns = self.stats_columns()?;
         let collations: BTreeMap<_, _> = collation_identifiers
             .iter()
             .map(|identifier| (identifier.clone(), columns.clone()))
@@ -659,7 +656,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// Per the Delta protocol, clustering columns are always included in statistics,
     /// regardless of `dataSkippingStatsColumns` or `dataSkippingNumIndexedCols` settings.
     #[allow(unused)]
-    pub fn stats_columns(&self) -> Vec<ColumnName> {
+    pub fn stats_columns(&self) -> KernelResult<Vec<ColumnName>> {
         self.effective_table_config
             .physical_stats_column_names(self.physical_clustering_columns.as_deref())
     }
@@ -695,7 +692,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     pub fn top_level_column_defaults(&self) -> KernelResult<HashMap<String, ColumnDefault<'_>>> {
         if !self
             .effective_table_config
-            .is_feature_enabled(&TableFeature::AllowColumnDefaults)
+            .is_feature_enabled(&TableFeature::AllowColumnDefaults)?
         {
             tracing::info!(
                 "allowColumnDefaults is not enabled; the schema may contain orphaned column-default metadata"
@@ -755,8 +752,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         // revisit caching if transaction construction becomes immutable.
         Ok(Arc::new(WriteState::new(
             &self.effective_table_config,
-            self.stats_columns(),
-        )))
+            self.stats_columns()?,
+        )?))
     }
 }
 
@@ -984,7 +981,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     fn validate_iceberg_native_v4_semantics(&self) -> KernelResult<()> {
         if !self
             .effective_table_config
-            .is_feature_enabled(&TableFeature::IcebergNativeV4Preview)
+            .is_feature_enabled(&TableFeature::IcebergNativeV4Preview)?
         {
             return Ok(());
         }
@@ -1021,7 +1018,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     fn is_adaptive_metadata_enabled(&self) -> bool {
         self.effective_table_config
-            .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+            .is_feature_supported(&TableFeature::AdaptiveMetadataPreview)
     }
 
     /// Sets the adaptiveMetadata `dataChange` and `lastManifestCommit` fields on `commit_info` when
@@ -1103,7 +1100,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             self.column_defaults_acknowledged
                 || !self
                     .effective_table_config
-                    .is_feature_enabled(&TableFeature::AllowColumnDefaults)
+                    .is_feature_enabled(&TableFeature::AllowColumnDefaults)?
                 || !self.effective_table_config.has_column_with_default(),
             KernelError::invalid_transaction_state(
                 "Writing data to a table with column defaults requires calling \
@@ -1145,7 +1142,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     fn ensure_row_tracking_preservation_acknowledged(&self) -> KernelResult<()> {
         if !self
             .effective_table_config
-            .is_feature_enabled(&TableFeature::RowTracking)
+            .is_feature_enabled(&TableFeature::RowTracking)?
         {
             return Ok(());
         }
@@ -1233,7 +1230,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     fn get_in_commit_timestamp(&self, engine: &dyn Engine) -> KernelResult<Option<i64>> {
         let has_ict = self
             .effective_table_config
-            .is_feature_enabled(&TableFeature::InCommitTimestamp);
+            .is_feature_enabled(&TableFeature::InCommitTimestamp)?;
 
         if !has_ict {
             return Ok(None);
@@ -1325,7 +1322,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         {
             let cdf_enabled = self
                 .effective_table_config
-                .is_feature_enabled(&TableFeature::ChangeDataFeed);
+                .is_feature_enabled(&TableFeature::ChangeDataFeed)?;
             require!(
                 !cdf_enabled,
                 KernelError::generic(
@@ -1365,7 +1362,13 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         if !self.is_create_table()
             && self
                 .effective_table_config
-                .is_feature_enabled(&TableFeature::RowTracking)
+                .is_feature_supported(&TableFeature::RowTracking)
+            && ((!self.staged_data_changes.has_adds()
+                && !self.staged_data_changes.has_removes()
+                && !self.staged_data_changes.has_dv_updates())
+                || self
+                    .effective_table_config
+                    .is_feature_enabled(&TableFeature::RowTracking)?)
         {
             kernel_commit_info.set_row_tracking_preserved();
         }
@@ -2341,7 +2344,8 @@ mod tests {
 
         // WHEN: either entry point builds collation bounds at each indexed-column boundary.
         let actual = if use_shared_builder {
-            let collations = BTreeMap::from([("ICU.en_US.72".to_owned(), txn.stats_columns())]);
+            let collations =
+                BTreeMap::from([("ICU.en_US.72".to_owned(), txn.stats_columns().unwrap())]);
             txn.effective_table_config
                 .stats_schema_builder()
                 .with_collation_stats(Some(&collations))

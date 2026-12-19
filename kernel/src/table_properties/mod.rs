@@ -11,14 +11,10 @@
 //! table.
 
 use std::collections::HashMap;
-use std::num::NonZero;
-use std::time::Duration;
 
 use strum::{Display, EnumString, IntoStaticStr};
 
-use crate::expressions::ColumnName;
-use crate::table_features::ColumnMappingMode;
-use crate::{KernelError, Version};
+use crate::KernelError;
 
 mod config;
 mod definition;
@@ -26,28 +22,34 @@ mod deserialize;
 mod interval;
 pub(crate) use config::{
     canonicalize_property_batch_for_create, canonicalize_property_batch_for_update,
-    is_delta_property_key, is_table_feature_signal_key, strip_table_feature_signal_prefix,
-    validate_log_and_deleted_file_retention, validate_property_values_for_create,
-    validate_property_values_for_update, validate_retention_for_property_adds,
+    canonicalize_property_key_for_update, is_delta_property_key, is_table_feature_signal_key,
+    strip_table_feature_signal_prefix, validate_log_and_deleted_file_retention,
+    validate_property_values_for_create, validate_property_values_for_update,
+    validate_retention_for_property_changes,
 };
 pub use definition::*;
-#[cfg(feature = "adaptive-metadata-in-dev")]
-pub(crate) use deserialize::parse_bool;
 pub use interval::ParseIntervalError;
 
 /// Prefix for delta table properties (e.g., `delta.enableChangeDataFeed`, `delta.appendOnly`).
 pub const DELTA_PROPERTY_PREFIX: &str = "delta.";
 
 // Table property key constants
+#[cfg(test)]
 pub(crate) const APPEND_ONLY: &str = APPEND_ONLY_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const AUTO_COMPACT: &str = AUTO_COMPACT_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const OPTIMIZE_WRITE: &str = OPTIMIZE_WRITE_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const CHECKPOINT_INTERVAL: &str = CHECKPOINT_INTERVAL_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const CHECKPOINT_WRITE_STATS_AS_JSON: &str = CHECKPOINT_STATS_AS_JSON.key();
+#[cfg(test)]
 pub(crate) const CHECKPOINT_WRITE_STATS_AS_STRUCT: &str =
     CHECKPOINT_WRITE_STATS_AS_STRUCT_PROPERTY.key();
 pub(crate) const COLUMN_MAPPING_MODE: &str = COLUMN_MAPPING_MODE_PROPERTY.key();
 pub(crate) const COLUMN_MAPPING_MAX_COLUMN_ID: &str = COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const DATA_SKIPPING_NUM_INDEXED_COLS: &str =
     DATA_SKIPPING_NUM_INDEXED_COLS_PROPERTY.key();
 pub(crate) const DATA_SKIPPING_STATS_COLUMNS: &str = DATA_SKIPPING_STATS_COLUMNS_PROPERTY.key();
@@ -55,28 +57,39 @@ pub(crate) const DELETED_FILE_RETENTION_DURATION: &str =
     DELETED_FILE_RETENTION_DURATION_PROPERTY.key();
 pub(crate) const ENABLE_CHANGE_DATA_FEED: &str = ENABLE_CHANGE_DATA_FEED_PROPERTY.key();
 pub(crate) const ENABLE_DELETION_VECTORS: &str = ENABLE_DELETION_VECTORS_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const ENABLE_TYPE_WIDENING: &str = ENABLE_TYPE_WIDENING_PROPERTY.key();
 pub(crate) const ENABLE_ICEBERG_COMPAT_V1: &str = ENABLE_ICEBERG_COMPAT_V1_PROPERTY.key();
 pub(crate) const ENABLE_ICEBERG_COMPAT_V2: &str = ENABLE_ICEBERG_COMPAT_V2_PROPERTY.key();
 pub(crate) const ENABLE_ICEBERG_COMPAT_V3: &str = ENABLE_ICEBERG_COMPAT_V3_PROPERTY.key();
 pub(crate) const ENABLE_ICEBERG_NATIVE_V4: &str = ENABLE_ICEBERG_NATIVE_V4_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const ENABLE_ICEBERG_WRITER_COMPAT_V1: &str =
     ENABLE_ICEBERG_WRITER_COMPAT_V1_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const ENABLE_ICEBERG_WRITER_COMPAT_V3: &str =
     ENABLE_ICEBERG_WRITER_COMPAT_V3_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const ENABLE_VARIANT_SHREDDING: &str = ENABLE_VARIANT_SHREDDING_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const ISOLATION_LEVEL: &str = ISOLATION_LEVEL_PROPERTY.key();
 pub(crate) const LOG_RETENTION_DURATION: &str = LOG_RETENTION.key();
 pub(crate) const MIN_READER_VERSION: &str = MIN_READER_VERSION_PROPERTY.key();
 pub(crate) const MIN_WRITER_VERSION: &str = MIN_WRITER_VERSION_PROPERTY.key();
 #[cfg(feature = "declarative-plans")]
 pub(crate) const CHECKPOINT_RETENTION_DURATION: &str = CHECKPOINT_RETENTION_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const ENABLE_EXPIRED_LOG_CLEANUP: &str = ENABLE_EXPIRED_LOG_CLEANUP_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const RANDOMIZE_FILE_PREFIXES: &str = RANDOMIZE_FILE_PREFIXES_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const RANDOM_PREFIX_LENGTH: &str = RANDOM_PREFIX_LENGTH_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const SET_TRANSACTION_RETENTION_DURATION: &str =
     SET_TRANSACTION_RETENTION_DURATION_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const TARGET_FILE_SIZE: &str = TARGET_FILE_SIZE_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const TUNE_FILE_SIZES_FOR_REWRITES: &str = TUNE_FILE_SIZES_FOR_REWRITES_PROPERTY.key();
 pub(crate) const CHECKPOINT_POLICY: &str = CHECKPOINT_POLICY_PROPERTY.key();
 pub(crate) const ENABLE_ROW_TRACKING: &str = ENABLE_ROW_TRACKING_PROPERTY.key();
@@ -85,319 +98,19 @@ pub(crate) const MATERIALIZED_ROW_ID_COLUMN_NAME: &str =
 pub(crate) const MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME: &str =
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PROPERTY.key();
 pub(crate) const ROW_TRACKING_SUSPENDED: &str = ROW_TRACKING_SUSPENDED_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const PARQUET_FORMAT_VERSION: &str = PARQUET_FORMAT_VERSION_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const PARQUET_COMPRESSION_CODEC: &str = PARQUET_COMPRESSION_CODEC_PROPERTY.key();
 pub(crate) const ENABLE_IN_COMMIT_TIMESTAMPS: &str = ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION: &str =
     IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION_PROPERTY.key();
+#[cfg(test)]
 pub(crate) const IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP: &str =
     IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP_PROPERTY.key();
 pub(crate) const CHECK_CONSTRAINT_PREFIX: &str = "delta.constraints.";
 pub(crate) const FILE_TYPE_WRITE_LOCATION: &str = FILE_TYPE_WRITE_LOCATION_PROPERTY.key();
-
-/// Delta table properties. These are parsed from the 'configuration' map in the most recent
-/// 'Metadata' action of a table.
-///
-/// # Retention durations
-///
-/// CREATE and ALTER parse newly supplied retention values without allowing nanosecond units.
-/// Stored values use the same complete parser with nanosecond units enabled, including compound
-/// values such as `interval 1 day 1 nanosecond`. ALTER may retain these values unchanged when
-/// updating another property.
-///
-/// Retention durations accept one or more number/unit pairs such as `interval 7 days 1 hour`.
-/// Units are case-insensitive and the `interval ` prefix is optional. The fixed-length units
-/// are weeks, days, hours, minutes, seconds, milliseconds, and microseconds, plus nanoseconds
-/// when reading stored values. Fractional seconds accept up to nine decimal places and truncate
-/// to microseconds per component in both modes.
-///
-/// Calendar months and years have no fixed duration, so their net month count must be zero:
-/// `interval 1 month` is rejected, while `interval 1 year -12 months 1 day` is one day. Both modes
-/// use Spark's whitespace rules and separate month, day, and time accumulator bounds. Their
-/// combined fixed duration must be nonnegative. Stored nanosecond components retain their
-/// precision.
-///
-/// A malformed or unsupported stored interval, such as `interval 7 days foo`, returns
-/// [`KernelError::ParseIntervalError`] when constructing a snapshot or interpreting historical
-/// metadata. An absent property has a `None` field.
-///
-/// Retention fields expose the parsed [`Duration`], including sub-millisecond precision.
-/// CREATE and ALTER compare log retention and deleted-file retention in whole milliseconds,
-/// matching expiration calculations.
-///
-/// Reference: <https://github.com/delta-io/delta/blob/master/spark/src/main/scala/org/apache/spark/sql/delta/DeltaConfig.scala>
-#[derive(Debug, Clone, Eq, PartialEq, Default)]
-#[non_exhaustive]
-pub struct TableProperties {
-    /// true for this Delta table to be append-only. If append-only, existing records cannot be
-    /// deleted, and existing values cannot be updated. See [append-only tables] in the protocol.
-    ///
-    /// [append-only tables]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#append-only-tables
-    pub append_only: Option<bool>,
-
-    /// true for Delta Lake to automatically optimize the layout of the files for this Delta table.
-    pub auto_compact: Option<bool>,
-
-    /// true for Delta Lake to automatically optimize the layout of the files for this Delta table
-    /// during writes.
-    pub optimize_write: Option<bool>,
-
-    /// Interval (expressed as number of commits) after which a new checkpoint should be created.
-    /// E.g. if checkpoint interval = 10, then a checkpoint should be written every 10 commits.
-    pub checkpoint_interval: Option<NonZero<u64>>,
-
-    /// true for Delta Lake to write file statistics in checkpoints in JSON format for the stats
-    /// column.
-    pub checkpoint_write_stats_as_json: Option<bool>,
-
-    /// true for Delta Lake to write file statistics to checkpoints in struct format for the
-    /// stats_parsed column and to write partition values as a struct for partitionValues_parsed.
-    pub checkpoint_write_stats_as_struct: Option<bool>,
-
-    /// Whether column mapping is enabled for Delta table columns and the corresponding
-    /// Parquet columns that use different names.
-    pub column_mapping_mode: Option<ColumnMappingMode>,
-
-    /// The largest column-mapping ID assigned in the table schema. ALTER TABLE operations
-    /// that add new column-mapped columns must allocate IDs strictly greater than this value
-    /// and bump the property accordingly.
-    pub column_mapping_max_column_id: Option<i64>,
-
-    /// The number of columns for Delta Lake to collect statistics about for data skipping.
-    /// A value of -1 means to collect statistics for all columns. Updating this property does
-    /// not automatically collect statistics again; instead, it redefines the statistics schema
-    /// of the Delta table. Specifically, it changes the behavior of future statistics collection
-    /// (such as during appends and optimizations) as well as data skipping (such as ignoring
-    /// column statistics beyond this number, even when such statistics exist).
-    pub data_skipping_num_indexed_cols: Option<DataSkippingNumIndexedCols>,
-
-    /// A comma-separated list of column names on which Delta Lake collects statistics to enhance
-    /// data skipping functionality. This property takes precedence over
-    /// `delta.dataSkippingNumIndexedCols`.
-    pub data_skipping_stats_columns: Option<Vec<ColumnName>>,
-
-    /// The shortest duration for Delta Lake to keep logically deleted data files before deleting
-    /// them physically. This is to prevent failures in stale readers after compactions or
-    /// partition overwrites.
-    ///
-    /// This value should be large enough to ensure that:
-    ///
-    /// * It is larger than the longest possible duration of a job if you run VACUUM when there are
-    ///   concurrent readers or writers accessing the Delta table.
-    /// * If you run a streaming query that reads from the table, that query does not stop for
-    ///   longer than this value. Otherwise, the query may not be able to restart, as it must still
-    ///   read old files.
-    ///
-    /// See [retention durations](Self#retention-durations) for syntax and validation.
-    pub deleted_file_retention_duration: Option<Duration>,
-
-    /// true to enable change data feed.
-    pub enable_change_data_feed: Option<bool>,
-
-    /// true to enable deletion vectors and predictive I/O for updates.
-    pub enable_deletion_vectors: Option<bool>,
-
-    /// Whether widening the type of an existing column or field is allowed, either manually using
-    /// ALTER TABLE CHANGE COLUMN or automatically if automatic schema evolution is enabled.
-    pub enable_type_widening: Option<bool>,
-
-    /// Whether Iceberg compatibility V1 is enabled for this table. When enabled, Delta Lake
-    /// ensures compatibility with Apache Iceberg V1 table format.
-    pub enable_iceberg_compat_v1: Option<bool>,
-
-    /// Whether Iceberg compatibility V2 is enabled for this table. When enabled, Delta Lake
-    /// ensures compatibility with Apache Iceberg V2 table format.
-    pub enable_iceberg_compat_v2: Option<bool>,
-
-    /// Whether Iceberg compatibility V3 is enabled for this table. When enabled, Delta Lake
-    /// ensures compatibility with Apache Iceberg V3 table format.
-    pub enable_iceberg_compat_v3: Option<bool>,
-
-    /// When enabled, table content metadata is kept in the Adaptive Metadata Tree (AMT).
-    pub enable_iceberg_native_v4: Option<bool>,
-
-    /// Whether Iceberg writer compatibility V1 is enabled for this table. When `true` and the
-    /// protocol lists `icebergWriterCompatV1`, writers must keep the table safe to read and write
-    /// as an Apache Iceberg table: column mapping in `id` mode with physical names `col-<id>`, on
-    /// top of IcebergCompatV2. Kernel parses this flag but does not enforce these rules. See the
-    /// [IcebergWriterCompatV1 RFC].
-    ///
-    /// [IcebergWriterCompatV1 RFC]: https://github.com/delta-io/delta/blob/master/protocol_rfcs/iceberg-writer-compat-v1.md
-    pub enable_iceberg_writer_compat_v1: Option<bool>,
-
-    /// Whether Iceberg writer compatibility V3 is enabled for this table. Kernel parses this flag
-    /// but does not implement the feature.
-    pub enable_iceberg_writer_compat_v3: Option<bool>,
-
-    /// Whether variant shredding is enabled for this table. When `true` and the protocol lists
-    /// `variantShredding` or `variantShredding-preview`, writers may write variant columns in
-    /// shredded form; otherwise they must write them unshredded. See [variant shredding] in the
-    /// protocol.
-    ///
-    /// [variant shredding]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#variant-shredding
-    pub enable_variant_shredding: Option<bool>,
-
-    /// The degree to which a transaction must be isolated from modifications made by concurrent
-    /// transactions.
-    ///
-    /// Valid values are `Serializable` and `WriteSerializable`.
-    pub isolation_level: Option<IsolationLevel>,
-
-    /// How long the history for a Delta table is kept.
-    ///
-    /// Each time a checkpoint is written, Delta Lake automatically cleans up log entries older
-    /// than the retention interval. If you set this property to a large enough value, many log
-    /// entries are retained. This should not impact performance as operations against the log are
-    /// constant time. Operations on history are parallel but will become more expensive as the log
-    /// size increases.
-    ///
-    /// See [retention durations](Self#retention-durations) for syntax and validation.
-    pub log_retention_duration: Option<Duration>,
-
-    /// Whether to clean up expired checkpoints/commits in the delta log.
-    pub enable_expired_log_cleanup: Option<bool>,
-
-    /// true for Delta to generate a random prefix for a file path instead of partition
-    /// information.
-    ///
-    /// For example, this may improve Amazon S3 performance when Delta Lake needs to send very high
-    /// volumes of Amazon S3 calls to better partition across S3 servers.
-    pub randomize_file_prefixes: Option<bool>,
-
-    /// The number of characters to use for random file path prefixes. Used when
-    /// `delta.randomizeFilePrefixes` is true or when column mapping is enabled.
-    pub random_prefix_length: Option<NonZero<u64>>,
-
-    /// The shortest duration within which new snapshots will retain transaction identifiers (for
-    /// example, SetTransactions). When a new snapshot sees a transaction identifier older than or
-    /// equal to the duration specified by this property, the snapshot considers it expired and
-    /// ignores it. The SetTransaction identifier is used when making the writes idempotent.
-    ///
-    /// See [retention durations](Self#retention-durations) for syntax and validation.
-    pub set_transaction_retention_duration: Option<Duration>,
-
-    /// The target file size in bytes or higher units for file tuning. For example, 104857600
-    /// (bytes) or 100mb.
-    pub target_file_size: Option<NonZero<u64>>,
-
-    /// The target file size in bytes or higher units for file tuning. For example, 104857600
-    /// (bytes) or 100mb.
-    pub tune_file_sizes_for_rewrites: Option<bool>,
-
-    /// 'classic' for classic Delta Lake checkpoints. 'v2' for v2 checkpoints.
-    pub checkpoint_policy: Option<CheckpointPolicy>,
-
-    /// Whether to enable row tracking for the table.
-    ///
-    /// When row tracking is enabled, all rows are guaranteed to have a row ID and commit version.
-    pub enable_row_tracking: Option<bool>,
-
-    /// Whether to explicitly suspend generating row tracking metadata during writes even if
-    /// row tracking is supported.
-    pub row_tracking_suspended: Option<bool>,
-
-    /// The name of the internal column that contains the materialized row ID.
-    pub materialized_row_id_column_name: Option<String>,
-
-    /// The name of the internal column that contains the materialized row commit version.
-    pub materialized_row_commit_version_column_name: Option<String>,
-
-    /// The Parquet format version used when writing data files. Valid values are `"1.0.0"`
-    /// (DataPageV1) and any `"2.x.x"` such as `"2.12.0"` (DataPageV2). Writers SHOULD default
-    /// to `"1.0.0"` when absent. Connectors read this to configure their Parquet writers.
-    pub parquet_format_version: Option<String>,
-
-    /// Compression codec to use when writing new Parquet data and checkpoint files. Connectors
-    /// SHOULD honor this property when configuring their Parquet writer. Use
-    /// [`TableProperties::compression_codec_or_default`] to apply the protocol-recommended
-    /// fallback ([`ParquetCompressionCodec::Zstd`]) when this field is `None`.
-    pub parquet_compression_codec: Option<ParquetCompressionCodec>,
-
-    /// Whether to enable [In-Commit Timestamps]. The in-commit timestamps writer feature strongly
-    /// associates a monotonically increasing timestamp with each commit by storing it in the
-    /// commit's metadata.
-    ///
-    /// [In-Commit Timestamps]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#in-commit-timestamps
-    pub enable_in_commit_timestamps: Option<bool>,
-
-    /// The version of the table at which in-commit timestamps were enabled.
-    pub in_commit_timestamp_enablement_version: Option<Version>,
-
-    /// The timestamp of the table at which in-commit timestamps were enabled. This must be the
-    /// same as the inCommitTimestamp of the commit when this feature was enabled.
-    pub in_commit_timestamp_enablement_timestamp: Option<i64>,
-
-    /// Where writers write the files of new `file` references: a table-root-relative path under
-    /// `_files`, or an absolute URI outside the table root. When absent, the write location is
-    /// `_files`. An internal property that users cannot set, change or remove; only the system
-    /// that allocates the write location, such as a catalog, sets it. Kernel never consults it to
-    /// resolve a `uri`. Use [`BoundWriteContext::new_referenced_file_path`] to get a location
-    /// under it, which also validates the value.
-    ///
-    /// [`BoundWriteContext::new_referenced_file_path`]:
-    ///     crate::transaction::BoundWriteContext::new_referenced_file_path
-    pub file_type_write_location: Option<String>,
-
-    /// The table's [CHECK constraints], one per `delta.constraints.<name>` property, sorted by
-    /// name and then SQL.
-    ///
-    /// Kernel follows the protocol's key format strictly and recognizes only the lowercase
-    /// `delta.constraints.` prefix. Delta Spark is more lenient: it also treats keys whose prefix
-    /// differs only in case, such as `DELTA.CONSTRAINTS.<name>`, as constraints and enforces them.
-    /// Kernel doesn't support such keys and leaves them in
-    /// [`unknown_properties`](Self::unknown_properties).
-    ///
-    /// [CHECK constraints]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#check-constraints
-    pub check_constraints: Vec<CheckConstraint>,
-
-    /// Unrecognized keys and unparsed non-retention values retained as raw key/value pairs.
-    ///
-    /// Invalid `delta.dataSkippingNumIndexedCols`, `delta.isolationLevel`, and
-    /// `delta.checkpointPolicy` values leave their typed fields unset and are excluded here.
-    /// Invalid retention values make [`Self::try_from_iter`] return an error.
-    pub unknown_properties: HashMap<String, String>,
-}
-
-impl TableProperties {
-    /// Returns whether to write file statistics as JSON in checkpoints.
-    /// Default: `true` per the Delta protocol.
-    pub fn should_write_stats_as_json(&self) -> bool {
-        self.checkpoint_write_stats_as_json.unwrap_or(true)
-    }
-
-    /// Returns whether to write file statistics as parsed structs in checkpoints.
-    /// Default: `false` per the Delta protocol.
-    pub fn should_write_stats_as_struct(&self) -> bool {
-        self.checkpoint_write_stats_as_struct.unwrap_or(false)
-    }
-
-    /// Returns whether to emit a random alphanumeric prefix in file paths regardless of column
-    /// mapping mode. Default: `false`.
-    pub fn should_randomize_file_prefixes(&self) -> bool {
-        self.randomize_file_prefixes.unwrap_or(false)
-    }
-
-    /// Returns the number of characters to use for random file path prefixes.
-    /// Default: `2`.
-    pub fn random_prefix_length(&self) -> NonZero<usize> {
-        const DEFAULT: NonZero<usize> = NonZero::<usize>::new(2).unwrap();
-        self.random_prefix_length
-            .and_then(|n| usize::try_from(n.get()).ok())
-            .and_then(NonZero::new)
-            .unwrap_or(DEFAULT)
-    }
-
-    /// Returns the Parquet compression codec for new data and checkpoint files, applying the
-    /// Delta protocol's recommended fallback ([`ParquetCompressionCodec::Zstd`]) when the
-    /// table property is absent.
-    ///
-    /// Use the returned value's `Display` impl (`codec.to_string()`) or `Into<&'static str>`
-    /// (`codec.into()`) to get the canonical Delta-protocol string for a Parquet writer.
-    pub fn compression_codec_or_default(&self) -> ParquetCompressionCodec {
-        self.parquet_compression_codec
-            .unwrap_or(ParquetCompressionCodec::Zstd)
-    }
-}
 
 /// Default number of leaf columns to collect statistics on when `dataSkippingNumIndexedCols`
 /// is not specified.
@@ -531,6 +244,20 @@ impl CheckConstraint {
     }
 }
 
+pub(crate) fn check_constraints(configuration: &HashMap<String, String>) -> Vec<CheckConstraint> {
+    let mut constraints: Vec<_> = configuration
+        .iter()
+        .filter_map(|(key, value)| {
+            strip_check_constraint_prefix(key).map(|name| CheckConstraint {
+                name: name.to_owned(),
+                raw_sql: value.clone(),
+            })
+        })
+        .collect();
+    constraints.sort_by(|a, b| (&a.name, &a.raw_sql).cmp(&(&b.name, &b.raw_sql)));
+    constraints
+}
+
 /// Returns the CHECK constraint name for a `delta.constraints.<name>` configuration key, or `None`
 /// for any other key.
 ///
@@ -544,16 +271,17 @@ pub(crate) fn strip_check_constraint_prefix(key: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::num::NonZero;
+    use std::time::Duration;
 
     use rstest::rstest;
 
     use super::*;
     use crate::expressions::column_name;
+    use crate::table_features::ColumnMappingMode;
 
     #[test]
     fn test_property_key_constants() {
-        // Verify all property key constants have the correct string values.
-        // This also ensures coverage tools recognize these lines as exercised.
         assert_eq!(APPEND_ONLY, "delta.appendOnly");
         assert_eq!(
             ENABLE_ICEBERG_WRITER_COMPAT_V1,
@@ -637,92 +365,54 @@ mod tests {
         assert_eq!(FILE_TYPE_WRITE_LOCATION, "delta.fileType.writeLocation");
     }
 
-    #[test]
-    fn test_parse_type_widening() {
-        let properties = HashMap::from([(ENABLE_TYPE_WIDENING.to_string(), "true".to_string())]);
-        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
-        assert_eq!(table_properties.enable_type_widening, Some(true));
-
-        let properties = HashMap::from([(ENABLE_TYPE_WIDENING.to_string(), "false".to_string())]);
-        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
-        assert_eq!(table_properties.enable_type_widening, Some(false));
-    }
-
-    #[test]
-    fn test_parse_iceberg_compat_v1() {
-        let properties =
-            HashMap::from([(ENABLE_ICEBERG_COMPAT_V1.to_string(), "true".to_string())]);
-        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
-        assert_eq!(table_properties.enable_iceberg_compat_v1, Some(true));
-
-        let properties =
-            HashMap::from([(ENABLE_ICEBERG_COMPAT_V1.to_string(), "false".to_string())]);
-        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
-        assert_eq!(table_properties.enable_iceberg_compat_v1, Some(false));
-    }
-
-    #[test]
-    fn test_parse_iceberg_compat_v2() {
-        let properties =
-            HashMap::from([(ENABLE_ICEBERG_COMPAT_V2.to_string(), "true".to_string())]);
-        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
-        assert_eq!(table_properties.enable_iceberg_compat_v2, Some(true));
-
-        let properties =
-            HashMap::from([(ENABLE_ICEBERG_COMPAT_V2.to_string(), "false".to_string())]);
-        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
-        assert_eq!(table_properties.enable_iceberg_compat_v2, Some(false));
-    }
-
-    #[test]
-    fn test_parse_iceberg_compat_v3() {
-        let properties =
-            HashMap::from([(ENABLE_ICEBERG_COMPAT_V3.to_string(), "true".to_string())]);
-        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
-        assert_eq!(table_properties.enable_iceberg_compat_v3, Some(true));
-
-        let properties =
-            HashMap::from([(ENABLE_ICEBERG_COMPAT_V3.to_string(), "false".to_string())]);
-        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
-        assert_eq!(table_properties.enable_iceberg_compat_v3, Some(false));
+    #[rstest]
+    #[case::type_widening(&ENABLE_TYPE_WIDENING_PROPERTY)]
+    #[case::iceberg_compat_v1(&ENABLE_ICEBERG_COMPAT_V1_PROPERTY)]
+    #[case::iceberg_compat_v2(&ENABLE_ICEBERG_COMPAT_V2_PROPERTY)]
+    #[case::iceberg_compat_v3(&ENABLE_ICEBERG_COMPAT_V3_PROPERTY)]
+    fn boolean_properties_parse_true_and_false(
+        #[case] property: &'static TableProperty<bool, InvalidBoolean>,
+        #[values(true, false)] value: bool,
+    ) {
+        let configuration: HashMap<String, String> =
+            HashMap::from([(property.key().to_owned(), value.to_string())]);
+        let properties = TableProperties::new(configuration.clone());
+        assert_eq!(properties.get(property).unwrap(), Some(value));
     }
 
     #[rstest]
-    #[case::append_only(APPEND_ONLY)]
-    #[case::iceberg_writer_compat_v1(ENABLE_ICEBERG_WRITER_COMPAT_V1)]
-    #[case::iceberg_writer_compat_v3(ENABLE_ICEBERG_WRITER_COMPAT_V3)]
-    #[case::variant_shredding(ENABLE_VARIANT_SHREDDING)]
-    fn known_key_unknown_val(#[case] key: &str) {
-        let properties = HashMap::from([(key.to_string(), "wack".to_string())]);
-        let table_properties = TableProperties::try_from_iter(properties.iter()).unwrap();
-        let unknown_properties = HashMap::from([(key.to_string(), "wack".to_string())]);
-        let expected = TableProperties {
-            unknown_properties,
-            ..Default::default()
-        };
-        assert_eq!(table_properties, expected);
+    #[case::append_only(&APPEND_ONLY_PROPERTY)]
+    #[case::iceberg_writer_compat_v1(&ENABLE_ICEBERG_WRITER_COMPAT_V1_PROPERTY)]
+    #[case::iceberg_writer_compat_v3(&ENABLE_ICEBERG_WRITER_COMPAT_V3_PROPERTY)]
+    #[case::variant_shredding(&ENABLE_VARIANT_SHREDDING_PROPERTY)]
+    fn invalid_known_boolean_is_preserved_and_errors_on_access(
+        #[case] property: &'static TableProperty<bool, InvalidBoolean>,
+    ) {
+        let configuration: HashMap<String, String> =
+            HashMap::from([(property.key().to_owned(), "wack".to_owned())]);
+        let properties = TableProperties::new(configuration.clone());
+        let error = properties.get(property).unwrap_err();
+        assert_eq!(error.key, property.key());
+        assert_eq!(error.value, "wack");
+        assert_eq!(error.source, InvalidBoolean);
+        assert_eq!(properties.as_map(), &configuration);
+        assert!(properties.unknown_properties().is_empty());
     }
 
-    #[test]
-    fn column_mapping_max_column_id_invalid_falls_through_to_unknown() {
-        // Non-integer and negative values are invalid; following the established pattern,
-        // they fall through to `unknown_properties` rather than failing the whole parse.
-        for invalid in ["not_a_number", "-5", "1.5"] {
-            let properties = HashMap::from([(
-                COLUMN_MAPPING_MAX_COLUMN_ID.to_string(),
-                invalid.to_string(),
-            )]);
-            let parsed = TableProperties::try_from_iter(properties.iter()).unwrap();
-            assert_eq!(
-                parsed.column_mapping_max_column_id, None,
-                "input: {invalid}"
-            );
-            assert!(
-                parsed
-                    .unknown_properties
-                    .contains_key(COLUMN_MAPPING_MAX_COLUMN_ID)
-            );
-        }
+    #[rstest]
+    fn invalid_column_mapping_max_column_id_is_preserved_and_errors_on_access(
+        #[values("not_a_number", "-5", "1.5")] invalid: &str,
+    ) {
+        let configuration: HashMap<String, String> =
+            HashMap::from([(COLUMN_MAPPING_MAX_COLUMN_ID.to_owned(), invalid.to_owned())]);
+        let properties = TableProperties::new(configuration.clone());
+        let error = properties
+            .get(&COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY)
+            .unwrap_err();
+        assert_eq!(error.key, COLUMN_MAPPING_MAX_COLUMN_ID);
+        assert_eq!(error.value, invalid);
+        assert_eq!(properties.as_map(), &configuration);
+        assert!(properties.unknown_properties().is_empty());
     }
 
     #[rstest]
@@ -735,49 +425,64 @@ mod tests {
         #[case] value: &str,
         #[case] expected: ColumnMappingMode,
     ) {
-        let properties = HashMap::from([(COLUMN_MAPPING_MODE.to_string(), value.to_string())]);
-        let parsed = TableProperties::try_from_iter(properties.iter()).unwrap();
-        assert_eq!(parsed.column_mapping_mode, Some(expected));
-        assert!(parsed.unknown_properties.is_empty());
+        let configuration: HashMap<String, String> =
+            HashMap::from([(COLUMN_MAPPING_MODE.to_owned(), value.to_owned())]);
+        let properties = TableProperties::new(configuration.clone());
+        assert_eq!(
+            properties.get(&COLUMN_MAPPING_MODE_PROPERTY).unwrap(),
+            Some(expected)
+        );
+        assert!(properties.unknown_properties().is_empty());
     }
 
     #[test]
-    fn column_mapping_mode_invalid_falls_through_to_unknown() {
-        let properties = HashMap::from([(COLUMN_MAPPING_MODE.to_string(), "custom".to_string())]);
-        let parsed = TableProperties::try_from_iter(properties.iter()).unwrap();
-        assert_eq!(parsed.column_mapping_mode, None);
-        assert_eq!(parsed.unknown_properties, properties);
+    fn invalid_column_mapping_mode_is_preserved_and_errors_on_access() {
+        let configuration: HashMap<String, String> =
+            HashMap::from([(COLUMN_MAPPING_MODE.to_owned(), "custom".to_owned())]);
+        let properties = TableProperties::new(configuration.clone());
+        let error = properties.get(&COLUMN_MAPPING_MODE_PROPERTY).unwrap_err();
+        assert_eq!(error.key, COLUMN_MAPPING_MODE);
+        assert_eq!(error.value, "custom");
+        assert_eq!(properties.as_map(), &configuration);
+        assert!(properties.unknown_properties().is_empty());
     }
 
     #[test]
     fn column_mapping_max_column_id_zero_is_valid() {
-        let properties =
-            HashMap::from([(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), "0".to_string())]);
-        let parsed = TableProperties::try_from_iter(properties.iter()).unwrap();
-        assert_eq!(parsed.column_mapping_max_column_id, Some(0));
+        let configuration: HashMap<String, String> =
+            HashMap::from([(COLUMN_MAPPING_MAX_COLUMN_ID.to_owned(), "0".to_owned())]);
+        let properties = TableProperties::new(configuration.clone());
+        assert_eq!(
+            properties
+                .get(&COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY)
+                .unwrap(),
+            Some(0)
+        );
     }
 
     #[test]
     fn allow_unknown_keys() {
-        let properties = [("unknown_properties".to_string(), "two words".to_string())];
-        let actual = TableProperties::try_from_iter(properties.clone()).unwrap();
-        let expected = TableProperties {
-            unknown_properties: HashMap::from(properties),
-            ..Default::default()
-        };
-        assert_eq!(actual, expected);
+        let configuration: HashMap<String, String> =
+            HashMap::from([("unknown_properties".to_owned(), "two words".to_owned())]);
+        let properties = TableProperties::new(configuration.clone());
+        assert_eq!(properties.unknown_properties(), &configuration);
+        assert_eq!(properties.as_map(), &configuration);
+        properties.validate_known().unwrap();
     }
 
     #[test]
-    fn test_empty_table_properties() {
-        let map: HashMap<String, String> = HashMap::new();
-        let actual = TableProperties::try_from_iter(map.iter()).unwrap();
-        let default_table_properties = TableProperties::default();
-        assert_eq!(actual, default_table_properties);
+    fn empty_table_properties_have_no_stored_values() {
+        let configuration: HashMap<String, String> = HashMap::new();
+        let properties = TableProperties::new(configuration.clone());
+        assert!(properties.as_map().is_empty());
+        assert!(properties.unknown_properties().is_empty());
+        assert_eq!(properties.get(&APPEND_ONLY_PROPERTY).unwrap(), None);
+        properties.validate_known().unwrap();
     }
 
     #[test]
-    fn test_parse_table_properties() {
+    fn typed_access_parses_each_property_from_complete_configuration() {
+        // GIVEN: stored properties covering the supported value types.
         let properties = [
             (APPEND_ONLY, "true"),
             (OPTIMIZE_WRITE, "true"),
@@ -823,54 +528,185 @@ mod tests {
             (PARQUET_COMPRESSION_CODEC, "zstd"),
             (FILE_TYPE_WRITE_LOCATION, "_files/p1"),
         ];
-        let actual = TableProperties::try_from_iter(properties).unwrap();
-        let expected = TableProperties {
-            append_only: Some(true),
-            optimize_write: Some(true),
-            auto_compact: Some(true),
-            checkpoint_interval: Some(NonZero::new(101).unwrap()),
-            checkpoint_write_stats_as_json: Some(true),
-            checkpoint_write_stats_as_struct: Some(true),
-            column_mapping_mode: Some(ColumnMappingMode::Id),
-            column_mapping_max_column_id: Some(42),
-            data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::AllColumns),
-            data_skipping_stats_columns: Some(vec![column_name!("col1"), column_name!("col2")]),
-            deleted_file_retention_duration: Some(Duration::new(1, 0)),
-            enable_change_data_feed: Some(true),
-            enable_deletion_vectors: Some(true),
-            enable_type_widening: Some(true),
-            enable_iceberg_compat_v1: Some(true),
-            enable_iceberg_compat_v2: Some(true),
-            enable_iceberg_compat_v3: Some(true),
-            enable_iceberg_native_v4: Some(true),
-            enable_iceberg_writer_compat_v1: Some(true),
-            enable_iceberg_writer_compat_v3: Some(false),
-            enable_variant_shredding: Some(true),
-            isolation_level: Some(IsolationLevel::SnapshotIsolation),
-            log_retention_duration: Some(Duration::new(2, 0)),
-            enable_expired_log_cleanup: Some(true),
-            randomize_file_prefixes: Some(true),
-            random_prefix_length: Some(NonZero::new(1001).unwrap()),
-            set_transaction_retention_duration: Some(Duration::new(60, 0)),
-            target_file_size: Some(NonZero::new(1_000_000_000).unwrap()),
-            tune_file_sizes_for_rewrites: Some(true),
-            checkpoint_policy: Some(CheckpointPolicy::V2),
-            enable_row_tracking: Some(true),
-            materialized_row_id_column_name: Some("_row-id-col-some_uuid".to_string()),
-            materialized_row_commit_version_column_name: Some(
-                "_row-commit-version-col-some_uuid".to_string(),
-            ),
-            row_tracking_suspended: Some(false),
-            enable_in_commit_timestamps: Some(true),
-            in_commit_timestamp_enablement_version: Some(15),
-            parquet_format_version: Some("2.12.0".to_string()),
-            parquet_compression_codec: Some(ParquetCompressionCodec::Zstd),
-            in_commit_timestamp_enablement_timestamp: Some(1_612_345_678),
-            file_type_write_location: Some("_files/p1".to_string()),
-            check_constraints: vec![],
-            unknown_properties: HashMap::new(),
-        };
-        assert_eq!(actual, expected);
+        let configuration: HashMap<String, String> = properties
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+        // WHEN: the configuration is audited with the typed definitions.
+        let actual = TableProperties::new(configuration.clone());
+        actual.validate_known().unwrap();
+
+        // THEN: each getter returns its typed value from the complete configuration.
+        assert_eq!(actual.get(&APPEND_ONLY_PROPERTY).unwrap(), Some(true));
+        assert_eq!(actual.get(&OPTIMIZE_WRITE_PROPERTY).unwrap(), Some(true));
+        assert_eq!(actual.get(&AUTO_COMPACT_PROPERTY).unwrap(), Some(true));
+        assert_eq!(
+            actual.get(&CHECKPOINT_INTERVAL_PROPERTY).unwrap(),
+            Some(NonZero::new(101).unwrap())
+        );
+        assert_eq!(actual.get(&CHECKPOINT_STATS_AS_JSON).unwrap(), Some(true));
+        assert_eq!(
+            actual
+                .get(&CHECKPOINT_WRITE_STATS_AS_STRUCT_PROPERTY)
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            actual.get(&COLUMN_MAPPING_MODE_PROPERTY).unwrap(),
+            Some(ColumnMappingMode::Id)
+        );
+        assert_eq!(
+            actual.get(&COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY).unwrap(),
+            Some(42)
+        );
+        assert_eq!(
+            actual
+                .get(&DATA_SKIPPING_NUM_INDEXED_COLS_PROPERTY)
+                .unwrap(),
+            Some(DataSkippingNumIndexedCols::AllColumns)
+        );
+        assert_eq!(
+            actual.get(&DATA_SKIPPING_STATS_COLUMNS_PROPERTY).unwrap(),
+            Some(vec![column_name!("col1"), column_name!("col2")])
+        );
+        assert_eq!(
+            actual
+                .get(&DELETED_FILE_RETENTION_DURATION_PROPERTY)
+                .unwrap(),
+            Some(Duration::new(1, 0))
+        );
+        assert_eq!(
+            actual.get(&ENABLE_CHANGE_DATA_FEED_PROPERTY).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            actual.get(&ENABLE_DELETION_VECTORS_PROPERTY).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            actual.get(&ENABLE_TYPE_WIDENING_PROPERTY).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            actual.get(&ENABLE_ICEBERG_COMPAT_V1_PROPERTY).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            actual.get(&ENABLE_ICEBERG_COMPAT_V2_PROPERTY).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            actual.get(&ENABLE_ICEBERG_COMPAT_V3_PROPERTY).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            actual.get(&ENABLE_ICEBERG_NATIVE_V4_PROPERTY).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            actual
+                .get(&ENABLE_ICEBERG_WRITER_COMPAT_V1_PROPERTY)
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            actual
+                .get(&ENABLE_ICEBERG_WRITER_COMPAT_V3_PROPERTY)
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            actual.get(&ENABLE_VARIANT_SHREDDING_PROPERTY).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            actual.get(&ISOLATION_LEVEL_PROPERTY).unwrap(),
+            Some(IsolationLevel::SnapshotIsolation)
+        );
+        assert_eq!(
+            actual.get(&LOG_RETENTION).unwrap(),
+            Some(Duration::new(2, 0))
+        );
+        assert_eq!(
+            actual.get(&ENABLE_EXPIRED_LOG_CLEANUP_PROPERTY).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            actual.get(&RANDOMIZE_FILE_PREFIXES_PROPERTY).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            actual.get(&RANDOM_PREFIX_LENGTH_PROPERTY).unwrap(),
+            Some(NonZero::new(1001).unwrap())
+        );
+        assert_eq!(
+            actual
+                .get(&SET_TRANSACTION_RETENTION_DURATION_PROPERTY)
+                .unwrap(),
+            Some(Duration::new(60, 0))
+        );
+        assert_eq!(
+            actual.get(&TARGET_FILE_SIZE_PROPERTY).unwrap(),
+            Some(NonZero::new(1_000_000_000).unwrap())
+        );
+        assert_eq!(
+            actual.get(&TUNE_FILE_SIZES_FOR_REWRITES_PROPERTY).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            actual.get(&CHECKPOINT_POLICY_PROPERTY).unwrap(),
+            Some(CheckpointPolicy::V2)
+        );
+        assert_eq!(
+            actual.get(&ENABLE_ROW_TRACKING_PROPERTY).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            actual
+                .get(&MATERIALIZED_ROW_ID_COLUMN_NAME_PROPERTY)
+                .unwrap(),
+            Some("_row-id-col-some_uuid".to_string())
+        );
+        assert_eq!(
+            actual
+                .get(&MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PROPERTY)
+                .unwrap(),
+            Some("_row-commit-version-col-some_uuid".to_string(),)
+        );
+        assert_eq!(
+            actual.get(&ROW_TRACKING_SUSPENDED_PROPERTY).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            actual.get(&ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            actual
+                .get(&IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION_PROPERTY)
+                .unwrap(),
+            Some(15)
+        );
+        assert_eq!(
+            actual.get(&PARQUET_FORMAT_VERSION_PROPERTY).unwrap(),
+            Some("2.12.0".to_string())
+        );
+        assert_eq!(
+            actual.get(&PARQUET_COMPRESSION_CODEC_PROPERTY).unwrap(),
+            Some(ParquetCompressionCodec::Zstd)
+        );
+        assert_eq!(
+            actual
+                .get(&IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP_PROPERTY)
+                .unwrap(),
+            Some(1_612_345_678)
+        );
+        assert_eq!(
+            actual.get(&FILE_TYPE_WRITE_LOCATION_PROPERTY).unwrap(),
+            Some("_files/p1".to_string())
+        );
+        assert!(check_constraints(&configuration).is_empty());
+        assert!(actual.unknown_properties().is_empty());
     }
 
     #[test]
@@ -886,10 +722,13 @@ mod tests {
             ("DELTA.CONSTRAINTS.positive", "amount > 2"),
         ];
 
-        let props = TableProperties::try_from_iter(config).unwrap();
-
-        let constraints: Vec<_> = props
-            .check_constraints
+        let configuration: HashMap<String, String> = config
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+        let props = TableProperties::new(configuration.clone());
+        let parsed_constraints = check_constraints(&configuration);
+        let constraints: Vec<_> = parsed_constraints
             .iter()
             .map(|constraint| (constraint.name(), constraint.raw_sql()))
             .collect();
@@ -906,7 +745,7 @@ mod tests {
                 "amount > 2".to_string(),
             ),
         ]);
-        assert_eq!(props.unknown_properties, expected_unknown);
+        assert_eq!(props.unknown_properties(), &expected_unknown);
     }
 
     #[rstest]

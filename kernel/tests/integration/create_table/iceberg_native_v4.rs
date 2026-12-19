@@ -8,6 +8,12 @@ use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::schema::schema_ref;
 use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::{ColumnMappingMode, TableFeature};
+use delta_kernel::table_properties::{
+    COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY, COLUMN_MAPPING_MODE_PROPERTY,
+    ENABLE_DELETION_VECTORS_PROPERTY, ENABLE_ICEBERG_NATIVE_V4_PROPERTY,
+    ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY, ENABLE_ROW_TRACKING_PROPERTY,
+    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PROPERTY, MATERIALIZED_ROW_ID_COLUMN_NAME_PROPERTY,
+};
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use test_utils::{read_actions_from_commit, test_table_setup};
@@ -32,7 +38,11 @@ fn test_create_table_iceberg_native_v4_then_commit_root_manifest_only()
     assert_eq!(snapshot.version(), 0);
 
     let table_configuration = snapshot.table_configuration();
-    assert!(table_configuration.is_feature_enabled(&TableFeature::IcebergNativeV4Preview));
+    assert!(
+        table_configuration
+            .is_feature_enabled(&TableFeature::IcebergNativeV4Preview)
+            .unwrap()
+    );
 
     let protocol = table_configuration.protocol();
     let reader_features: HashSet<_> = protocol.reader_features().unwrap().iter().collect();
@@ -59,16 +69,44 @@ fn test_create_table_iceberg_native_v4_then_commit_root_manifest_only()
     );
 
     let properties = snapshot.table_properties();
-    assert_eq!(properties.enable_iceberg_native_v4, Some(true));
-    assert_eq!(properties.column_mapping_mode, Some(ColumnMappingMode::Id));
-    assert_eq!(properties.column_mapping_max_column_id, Some(2));
-    assert_eq!(properties.enable_row_tracking, Some(true));
-    assert_eq!(properties.enable_deletion_vectors, Some(true));
-    assert_eq!(properties.enable_in_commit_timestamps, Some(true));
-    assert!(properties.materialized_row_id_column_name.is_some());
+    assert_eq!(
+        properties.get(&ENABLE_ICEBERG_NATIVE_V4_PROPERTY).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        properties.get(&COLUMN_MAPPING_MODE_PROPERTY).unwrap(),
+        Some(ColumnMappingMode::Id)
+    );
+    assert_eq!(
+        properties
+            .get(&COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY)
+            .unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        properties.get(&ENABLE_ROW_TRACKING_PROPERTY).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        properties.get(&ENABLE_DELETION_VECTORS_PROPERTY).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        properties
+            .get(&ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY)
+            .unwrap(),
+        Some(true)
+    );
     assert!(
         properties
-            .materialized_row_commit_version_column_name
+            .get(&MATERIALIZED_ROW_ID_COLUMN_NAME_PROPERTY)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        properties
+            .get(&MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PROPERTY)
+            .unwrap()
             .is_some()
     );
 

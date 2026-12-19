@@ -16,6 +16,7 @@ use delta_kernel::object_store::ObjectStoreExt as _;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::schema::{schema, schema_ref};
 use delta_kernel::table_features::ColumnMappingMode;
+use delta_kernel::table_properties::COLUMN_MAPPING_MODE_PROPERTY;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{UpdateTableOperation, WriteState};
@@ -577,7 +578,8 @@ async fn commit_rejects_add_with_invalid_partition_keys(
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let mode = snapshot
         .table_properties()
-        .column_mapping_mode
+        .get(&COLUMN_MAPPING_MODE_PROPERTY)
+        .unwrap()
         .unwrap_or(ColumnMappingMode::None);
     let logical_schema = snapshot.schema();
     // Translate the `modifications` to the physical partition column names.

@@ -99,7 +99,7 @@ where
     // deletion vector pairs before filtering, so unlike the scan path it operates on raw
     // batches with stats parsed from `add.stats` JSON.
     let filter = physical_predicate
-        .and_then(|(predicate, _ref_schema)| {
+        .map(|(predicate, _ref_schema)| {
             DataSkippingFilter::for_raw_action_batch(
                 engine.as_ref(),
                 predicate,
@@ -108,6 +108,8 @@ where
                 MapToStructOptions::default(),
             )
         })
+        .transpose()?
+        .flatten()
         .map(Arc::new);
 
     let mut current_configuration = start_table_configuration.clone();
@@ -161,7 +163,7 @@ where
 /// in order to detect errors and fail early.
 ///
 /// Note: The reader feature [`ReaderFeatures::DeletionVectors`] controls whether the table is
-/// allowed to contain deletion vectors. [`TableProperties`].enable_deletion_vectors only
+/// allowed to contain deletion vectors. The deletion-vector property only
 /// determines whether writers are allowed to create _new_ deletion vectors. Hence, we do not need
 /// to check the table property for deletion vector enablement.
 ///
@@ -278,7 +280,7 @@ impl LogReplayScanner {
             }
 
             let was_row_tracking_enabled =
-                table_configuration.is_feature_enabled(&TableFeature::RowTracking);
+                table_configuration.is_feature_enabled(&TableFeature::RowTracking)?;
 
             // Update table configuration with any new Protocol or Metadata from this commit
             if has_metadata_update || has_protocol_update {
@@ -309,7 +311,7 @@ impl LogReplayScanner {
 
             if has_metadata_update {
                 require!(
-                    table_configuration.is_feature_enabled(&mode.required_feature()),
+                    table_configuration.is_feature_enabled(&mode.required_feature())?,
                     if mode == CdfMode::RowTracking && was_row_tracking_enabled {
                         Error::Delta(DeltaError::row_tracking_disabled_in_range(
                             commit_file.version,
@@ -345,18 +347,18 @@ impl LogReplayScanner {
 
         // If ICT is enabled, then set the timestamp to be the ICT; otherwise, default to the
         // last_modified timestamp value
-        let timestamp = if table_configuration.is_feature_enabled(&TableFeature::InCommitTimestamp)
-        {
-            let Some(in_commit_timestamp) = in_commit_timestamp_opt else {
-                return Err(Error::Kernel(KernelError::generic(format!(
-                    "In-commit timestamp is enabled but not found in commit at version {}",
-                    commit_file.version
-                ))));
+        let timestamp =
+            if table_configuration.is_feature_enabled(&TableFeature::InCommitTimestamp)? {
+                let Some(in_commit_timestamp) = in_commit_timestamp_opt else {
+                    return Err(Error::Kernel(KernelError::generic(format!(
+                        "In-commit timestamp is enabled but not found in commit at version {}",
+                        commit_file.version
+                    ))));
+                };
+                in_commit_timestamp
+            } else {
+                commit_file.location.last_modified
             };
-            in_commit_timestamp
-        } else {
-            commit_file.location.last_modified
-        };
 
         info!(
             version = commit_file.version,

@@ -212,7 +212,7 @@ pub struct WriteParquet {
     /// The engine chooses the compression level.
     ///
     /// To apply `delta.parquet.compression.codec`, set this field from
-    /// `TableProperties::compression_codec_or_default()`. Executors do not read table properties.
+    /// the table property definition. Executors do not read table properties.
     pub compression_codec: Option<ParquetCompressionCodec>,
     /// Data-page format, or `None` to let the engine choose.
     pub data_page_format: Option<ParquetDataPageFormat>,

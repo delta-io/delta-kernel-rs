@@ -20,8 +20,7 @@
 //! `latest_protocol` / `latest_metadata` from it and the snapshot's version must match the
 //! range's `start_version` (in ascending order) or `end_version` (in descending order). When
 //! the snapshot is `None`, validation is purely commit-driven. See [`CommitRange::commits`]
-//! for protocol-validation details. Reading commits or summaries rejects malformed retention
-//! properties in any metadata encountered, even if a later commit repairs them.
+//! for protocol-validation details. Properties are validated when an operation reads them.
 //!
 //! # Commit summaries
 //!
@@ -1188,7 +1187,7 @@ mod tests {
     #[case::descending(CommitOrdering::DescendingOrder, 0, false)]
     #[case::seeded_descending(CommitOrdering::DescendingOrder, 0, true)]
     #[tokio::test]
-    async fn test_commits_validate_retention_without_protocol(
+    async fn test_commits_defer_retention_validation_without_protocol(
         #[case] ordering: CommitOrdering,
         #[case] start_version: Version,
         #[case] with_snapshot: bool,
@@ -1203,7 +1202,7 @@ mod tests {
         // GIVEN: v1 changes only metadata, with the protocol outside the range or later in
         // iteration.
         let value = if valid {
-            "interval 1 day 1 nanosecond"
+            "interval 1 day"
         } else {
             "interval 30 days foo"
         };
@@ -1226,27 +1225,29 @@ mod tests {
             .unwrap();
 
         // WHEN: iteration encounters v1 without a protocol to build a full table configuration.
-        let result = drain_commits(&range, engine, snapshot, &[DeltaAction::Metadata]);
+        let result = drain_commits(&range, engine.clone(), snapshot, &[DeltaAction::Metadata]);
 
-        // THEN: every retention key retains its typed diagnostic, and stored nanos remain valid.
+        // THEN: iteration succeeds; the version's property reports its own parse result.
+        result.unwrap();
+        let historical = Snapshot::builder_for(table_root)
+            .at_version(1)
+            .build(engine.as_ref())
+            .unwrap();
+        let property = match key {
+            "delta.logRetentionDuration" => &crate::table_properties::LOG_RETENTION,
+            "delta.deletedFileRetentionDuration" => {
+                &crate::table_properties::DELETED_FILE_RETENTION_DURATION_PROPERTY
+            }
+            _ => &crate::table_properties::SET_TRANSACTION_RETENTION_DURATION_PROPERTY,
+        };
+        let parsed = historical.table_properties().get(property);
         if valid {
-            result.unwrap();
-        } else {
-            let error = result.unwrap_err();
-            let Error::Kernel(error) = &error else {
-                panic!("unexpected commit error: {error}");
-            };
-            let KernelError::ParseIntervalError(actual) = error.without_backtrace() else {
-                panic!("unexpected commit error: {error}");
-            };
             assert_eq!(
-                actual,
-                &ParseIntervalError::InvalidProperty {
-                    key: key.into(),
-                    value: value.into(),
-                    source: Box::new(ParseIntervalError::ParseIntError("foo".into())),
-                }
+                parsed.unwrap(),
+                Some(std::time::Duration::from_secs(86_400))
             );
+        } else {
+            assert_eq!(parsed.unwrap_err().value, value);
         }
     }
 

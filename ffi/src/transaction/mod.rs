@@ -189,6 +189,7 @@ mod tests {
         ColumnMetadataKey, DataType, MetadataValue, SchemaRef, StructField, StructType, schema_ref,
     };
     use delta_kernel::table_features::TableFeature;
+    use delta_kernel::table_properties::{APPEND_ONLY_PROPERTY, CHECKPOINT_INTERVAL_PROPERTY};
     use delta_kernel::transaction::create_table::create_table;
     use delta_kernel::{KernelError, KernelResult, Snapshot};
     use delta_kernel_ffi::delta_types::{
@@ -3647,12 +3648,18 @@ mod tests {
         let props = unsafe { reloaded.as_ref() }.table_properties();
         assert_eq!(
             props
-                .unknown_properties
+                .unknown_properties()
                 .get("app.owner")
                 .map(String::as_str),
             Some("kernel")
         );
-        assert_eq!(props.checkpoint_interval.map(|v| v.get()), Some(7));
+        assert_eq!(
+            props
+                .get(&CHECKPOINT_INTERVAL_PROPERTY)
+                .unwrap()
+                .map(|v| v.get()),
+            Some(7)
+        );
         unsafe {
             free_snapshot(reloaded);
             free_snapshot(snapshot);
@@ -3765,7 +3772,7 @@ mod tests {
         let reloaded =
             unsafe { build_snapshot(ffi_str(table_url.as_str()), engine.shallow_copy()) };
         let props = unsafe { reloaded.as_ref() }.table_properties();
-        assert!(!props.unknown_properties.contains_key("app.owner"));
+        assert!(!props.unknown_properties().contains_key("app.owner"));
         unsafe {
             free_snapshot(reloaded);
             free_snapshot(snapshot);
@@ -4559,10 +4566,10 @@ mod tests {
 
         // Verify parsed table properties
         let props = snap_ref.table_properties();
-        assert_eq!(props.append_only, Some(true));
+        assert_eq!(props.get(&APPEND_ONLY_PROPERTY).unwrap(), Some(true));
         assert_eq!(
             props
-                .unknown_properties
+                .unknown_properties()
                 .get("custom.key")
                 .map(|s| s.as_str()),
             Some("custom_value")
@@ -4570,7 +4577,11 @@ mod tests {
 
         // Verify feature is enabled in protocol (property set + protocol supports it)
         let config = snap_ref.table_configuration();
-        assert!(config.is_feature_enabled(&TableFeature::AppendOnly));
+        assert!(
+            config
+                .is_feature_enabled(&TableFeature::AppendOnly)
+                .unwrap()
+        );
 
         unsafe { free_snapshot(snap) };
         unsafe { free_engine(engine) };

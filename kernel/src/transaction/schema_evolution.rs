@@ -264,7 +264,9 @@ pub(crate) fn evolve_table_config(
 ) -> Result<TableConfiguration> {
     let schema = Arc::unwrap_or_clone(table_config.logical_schema());
     let column_mapping_mode = table_config.column_mapping_mode();
-    let current_max_column_id = table_config.table_properties().column_mapping_max_column_id;
+    let current_max_column_id = table_config
+        .table_properties()
+        .get(&crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY)?;
     // Whether the pre-alter schema already carried column-mapping metadata -- the only fact the
     // strip below needs from it. Captured as a bool (not a clone) before
     // `apply_schema_operations` consumes `schema` by value. Short-circuits outside
@@ -279,7 +281,7 @@ pub(crate) fn evolve_table_config(
         operations,
         column_mapping_mode,
         current_max_column_id,
-        table_config.is_feature_enabled(&TableFeature::ChangeDataFeed),
+        table_config.is_feature_enabled(&TableFeature::ChangeDataFeed)?,
     )?;
 
     // Only in `None` mode: if this evolution introduced column-mapping annotations into a table

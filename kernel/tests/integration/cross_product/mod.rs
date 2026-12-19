@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use delta_kernel::schema::MetadataColumnSpec;
 use delta_kernel::snapshot::ChecksumWriteResult;
+use delta_kernel::table_properties::ENABLE_ROW_TRACKING_PROPERTY;
 use delta_kernel::{Engine, Result, Snapshot};
 use rstest::rstest;
 use rstest_reuse::apply;
@@ -66,7 +67,12 @@ fn test_cross_product_read_write(
     let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(rows, expected_version as usize * ROWS_PER_COMMIT);
 
-    if snap.table_properties().enable_row_tracking == Some(true) {
+    if snap
+        .table_properties()
+        .get(&ENABLE_ROW_TRACKING_PROPERTY)
+        .unwrap()
+        == Some(true)
+    {
         let scan_schema = Arc::new(
             snap.schema()
                 .add_metadata_column("row_id", MetadataColumnSpec::RowId)?,
