@@ -159,6 +159,17 @@ impl ActionReconciliationIterator {
         Arc::clone(&self.state)
     }
 
+    /// Continues the same counts after the previous phase was exhausted.
+    #[cfg(feature = "incremental-checkpoints-in-dev")]
+    pub(crate) fn with_shared_state(
+        mut self,
+        state: Arc<ActionReconciliationIteratorState>,
+    ) -> Self {
+        state.is_exhausted.store(false, Ordering::Release);
+        self.state = state;
+        self
+    }
+
     /// Helper to transform a batch: update metrics and extract filtered data
     fn transform_batch(
         &mut self,
@@ -278,7 +289,8 @@ impl ActionReconciliationProcessor {
 ///   deletionTimestamp > minimumFileRetentionTimestamp Omitted Actions:
 /// - Any file action (add/remove) with the same (path, dvId) as a previously processed action
 /// - All remove actions with deletionTimestamp ≤ minimumFileRetentionTimestamp
-/// - All remove actions with missing deletionTimestamp (defaults to 0)
+///
+/// Missing deletionTimestamp values use 0 when applying the retention cutoff.
 ///
 /// The resulting filtered file actions represents files present in the table (add actions) and
 /// unexpired tombstones required for vacuum operations (remove actions).
@@ -421,31 +433,6 @@ impl ActionReconciliationVisitor<'_> {
         }
     }
 
-    /// Determines if a remove action tombstone has expired and should be excluded.
-    ///
-    /// A remove action includes a deletion_timestamp indicating when the deletion occurred.
-    /// Physical files are deleted lazily after a user-defined expiration time. Remove actions
-    /// are kept to allow concurrent readers to read snapshots at older versions.
-    ///
-    /// Tombstone expiration rules:
-    /// - If deletion_timestamp <= minimum_file_retention_timestamp: Expired (exclude)
-    /// - If deletion_timestamp > minimum_file_retention_timestamp: Valid (include)
-    /// - If deletion_timestamp is missing: Defaults to 0, treated as expired (exclude)
-    fn is_expired_tombstone<'a>(
-        &self,
-        i: usize,
-        getter: &'a dyn GetData<'a>,
-    ) -> KernelResult<bool> {
-        // Ideally this should never be zero, but we are following the same behavior as Delta
-        // Spark and the Java Kernel.
-        // Note: When remove.deletion_timestamp is not present (defaulting to 0), the remove action
-        // will be excluded as it will be treated as expired.
-        let deletion_timestamp = getter.get_opt(i, Self::REMOVE_DELETION_TIMESTAMP.name)?;
-        let deletion_timestamp = deletion_timestamp.unwrap_or(0i64);
-
-        Ok(deletion_timestamp <= self.minimum_file_retention_timestamp)
-    }
-
     /// Processes a potential file action to determine if it should be included.
     ///
     /// Returns `Ok(Some(true))` if the row contains a valid file action to be included.
@@ -477,9 +464,13 @@ impl ActionReconciliationVisitor<'_> {
         } else if is_add {
             self.add_actions_count += 1;
             true
-        } else if self.is_expired_tombstone(i, getters[Self::REMOVE_DELETION_TIMESTAMP.index])? {
-            false
         } else {
+            let deletion_timestamp: i64 = getters[Self::REMOVE_DELETION_TIMESTAMP.index]
+                .get_opt(i, Self::REMOVE_DELETION_TIMESTAMP.name)?
+                .unwrap_or(0);
+            if deletion_timestamp <= self.minimum_file_retention_timestamp {
+                return Ok(Some(false));
+            }
             self.remove_actions_count += 1;
             true
         };

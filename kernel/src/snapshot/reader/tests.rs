@@ -6,13 +6,115 @@ use rstest::rstest;
 
 use super::super::snapshot_crc::SnapshotCrc;
 use crate::crc::{DomainMetadataState, SetTransactionState};
-use crate::engine::CancellableEngine;
 use crate::engine::sync::SyncEngine;
+use crate::engine::{CancellableEngine, CountingEngine};
 use crate::metrics::MetricEvent;
+use crate::unit_test_utils::recording_reads::{Read, RecordingReads};
 use crate::unit_test_utils::{
     CapturingReporter, TestCancellationToken, install_thread_local_metrics_reporter,
 };
 use crate::{CancellationTokenRef, KernelError, Snapshot};
+
+#[rstest]
+#[case::json("v2-checkpoints-json-with-sidecars", vec![Read::Json])]
+#[case::parquet("v2-checkpoints-parquet-with-sidecars", vec![Read::Footer, Read::Parquet])]
+fn checkpoint_summary_shares_root_with_info(
+    #[case] table: &str,
+    #[case] mut expected: Vec<Read>,
+    #[values(false, true)] summary_first: bool,
+) -> crate::Result<()> {
+    let (_, original, _tempdir) = crate::unit_test_utils::load_test_table(table)?;
+    let mut segment = original.log_segment().clone();
+    segment.last_checkpoint_metadata = None;
+    let snapshot = Snapshot::new(segment, original.table_configuration().clone())?;
+    let reads = RecordingReads::new(None);
+    let engine = reads.engine();
+    let reader = snapshot
+        .reader()
+        .with_cancellation_token(reads.token.clone() as CancellationTokenRef);
+    if summary_first {
+        let summary = reader.get_checkpoint_summary(&engine)?.unwrap();
+        assert!(summary.num_sidecars() > 0);
+        assert_eq!(*reads.events.lock().unwrap(), expected);
+        assert!(snapshot.cached_checkpoint_info().is_none());
+        assert!(Arc::ptr_eq(
+            &summary,
+            &snapshot
+                .reader()
+                .get_checkpoint_summary(&CountingEngine::new_no_io(Arc::new(SyncEngine::new())))?
+                .unwrap()
+        ));
+    }
+
+    // Neither fixture supplies a schema tag. Only complete discovery needs the sidecar footer.
+    let info = reader.get_checkpoint_info(&engine)?.unwrap();
+    expected.push(Read::Footer);
+    assert_eq!(*reads.events.lock().unwrap(), expected);
+    let summary = snapshot
+        .reader()
+        .get_checkpoint_summary(&CountingEngine::new_no_io(Arc::new(SyncEngine::new())))?
+        .unwrap();
+    assert!(Arc::ptr_eq(info.summary(), &summary));
+    assert!(Arc::ptr_eq(
+        &info,
+        &snapshot
+            .reader()
+            .get_checkpoint_info(&CountingEngine::new_no_io(Arc::new(SyncEngine::new())))?
+            .unwrap()
+    ));
+    Ok(())
+}
+
+#[test]
+fn checkpoint_summary_without_a_base_skips_io() -> crate::Result<()> {
+    let snapshot =
+        Snapshot::builder_for("tests/data/app-txn-no-checkpoint").build(&SyncEngine::new())?;
+    assert!(
+        snapshot
+            .reader()
+            .get_checkpoint_summary(&CountingEngine::new_no_io(Arc::new(SyncEngine::new())))?
+            .is_none()
+    );
+    assert!(
+        snapshot
+            .reader()
+            .get_checkpoint_info(&CountingEngine::new_no_io(Arc::new(SyncEngine::new())))?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn checkpoint_info_retries_a_cancelled_handler_footer_and_caches_success() -> crate::Result<()> {
+    // The matching hint supplies the sidecars but lacks the sidecar schema.
+    let (_, snapshot, _tempdir) =
+        crate::unit_test_utils::load_test_table("v2-checkpoints-parquet-with-sidecars")?;
+    let summary = snapshot
+        .reader()
+        .get_checkpoint_summary(&CountingEngine::new_no_io(Arc::new(SyncEngine::new())))?
+        .unwrap();
+    let cancelled = RecordingReads::new(Some(Read::Footer));
+    let result = snapshot
+        .reader()
+        .with_cancellation_token(cancelled.token.clone() as CancellationTokenRef)
+        .get_checkpoint_info(&cancelled.engine());
+    assert!(matches!(result, Err(KernelError::Cancelled)));
+    assert_eq!(*cancelled.events.lock().unwrap(), [Read::Footer]);
+    assert!(snapshot.cached_checkpoint_info().is_none());
+
+    let reads = RecordingReads::new(None);
+    let engine = reads.engine();
+    let reader = snapshot
+        .reader()
+        .with_cancellation_token(reads.token.clone() as CancellationTokenRef);
+    let info = reader.get_checkpoint_info(&engine)?.unwrap();
+    assert!(Arc::ptr_eq(info.summary(), &summary));
+    assert!(info.num_sidecars() > 0);
+    let again = snapshot.reader().get_checkpoint_info(&engine)?.unwrap();
+    assert!(Arc::ptr_eq(&info, &again));
+    assert_eq!(*reads.events.lock().unwrap(), [Read::Footer]);
+    Ok(())
+}
 
 /// Independent readers neither inherit a completed build token nor alter another reader's scope.
 #[test]

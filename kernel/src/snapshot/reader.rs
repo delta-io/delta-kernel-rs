@@ -7,8 +7,7 @@ use delta_kernel_derive::internal_api;
 
 use super::Snapshot;
 use crate::actions::DomainMetadata;
-#[cfg(feature = "declarative-plans")]
-use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
+use crate::checkpoint::{CheckpointInfo, CheckpointSummary, SelectedCheckpointType};
 use crate::clustering::ClusteringColumnInfo;
 use crate::engine::CancellableEngine;
 use crate::expressions::ColumnName;
@@ -72,7 +71,7 @@ impl<'a> SnapshotReader<'a> {
     /// classic-named checkpoint on a table without the v2Checkpoint feature the V1 spec. These
     /// return without I/O, as does a type already read by discovery or supplied by a snapshot hint
     /// or the checkpoint writer. Otherwise the type is resolved through
-    /// [`Self::get_checkpoint_info`], sharing that getter's I/O, caching, and cancellation
+    /// [`Self::get_checkpoint_summary`], sharing that getter's I/O, caching, and cancellation
     /// behavior: a classic-named checkpoint follows the V2 spec when it has a `checkpointMetadata`
     /// action.
     ///
@@ -80,7 +79,6 @@ impl<'a> SnapshotReader<'a> {
     /// the table dropped the v2Checkpoint feature reports V1 until discovery reads it. A type from
     /// a snapshot hint or the writer is not checked against the checkpoint until it is read.
     /// Adaptive-metadata tables are unsupported.
-    #[cfg(feature = "declarative-plans")]
     pub fn get_checkpoint_type(
         &self,
         engine: &dyn Engine,
@@ -89,8 +87,34 @@ impl<'a> SnapshotReader<'a> {
         if let Some(checkpoint_type) = self.snapshot.known_checkpoint_type() {
             return Ok(Some(checkpoint_type));
         }
-        self.get_checkpoint_info(engine)
-            .map(|info| info.map(|info| info.checkpoint_type()))
+        self.get_checkpoint_summary(engine)
+            .map(|summary| summary.map(|s| s.checkpoint_type()))
+    }
+
+    /// Returns statistics for the selected checkpoint, or `None` if there is no checkpoint.
+    ///
+    /// On a loaded snapshot, this reads at most one checkpoint root file (the first part for
+    /// multipart V1). It may issue multiple requests against that file. It never reads sidecars,
+    /// tail commits or table data. A matching hint may suffice. Missing counts and averages
+    /// that depend on them return `None`. A known zero count returns `Some(0)`.
+    ///
+    /// The snapshot caches the summary and resolved references. [`Self::get_checkpoint_info`]
+    /// shares that work and can additionally read the first sidecar's footer. Neither getter
+    /// proves that the writer can reuse the base. The writer validates the root independently.
+    /// Both getters share the same cancellation behavior and exclude adaptive-metadata tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if discovery fails or checkpoint metadata is invalid. Failed discovery
+    /// can be retried.
+    pub fn get_checkpoint_summary(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<Option<Arc<CheckpointSummary>>> {
+        self.ensure_checkpoint_info_supported()?;
+        self.read(engine, |snapshot, engine| {
+            snapshot.checkpoint_summary(engine)
+        })
     }
 
     /// Returns metadata for the selected checkpoint, or `None` when no checkpoint was selected.
@@ -102,17 +126,19 @@ impl<'a> SnapshotReader<'a> {
     /// references sidecars. The portable hint contains no resolved layout and does not
     /// establish complete metadata when deserialized.
     ///
-    /// The first getter or scan that needs checkpoint metadata resolves the complete leaf schema
-    /// and sidecar list through the engine's plan executor. Successful results are shared by all
-    /// readers and scan planning; failures are retried on the next call. Construction and hint
-    /// export do not trigger this read. Reloads and updates that replace the log segment resolve
-    /// independently. Concurrent callers wait for in-progress initialization. Neither that wait
-    /// nor executor reads observe this reader's cancellation token; reads use the executor's own
-    /// cancellation behavior. During initialization, the plan executor must not request checkpoint
-    /// metadata recursively on the same snapshot, including through scan planning: the recursive
-    /// call would wait for the initialization already in progress.
+    /// Discovery shares the root read with [`Self::get_checkpoint_summary`]. If the sidecar
+    /// schema is missing or malformed, it also reads the first sidecar's Parquet footer. It
+    /// never replays tail commits or scans sidecar rows. Optional counts may be unavailable.
+    /// These statistics describe the selected checkpoint and cannot establish reuse eligibility.
+    ///
+    /// Readers and scan planning share successful results on this snapshot. Failures are
+    /// retryable. Concurrent callers wait for initialization. Reloads and updates that replace
+    /// the log segment resolve independently. Discovery uses the engine's plan executor when
+    /// available, otherwise its JSON and Parquet handlers. The reader's cancellation token
+    /// applies to handler reads. Executor reads follow the executor's cancellation behavior.
+    /// Waiting for initialization cannot be cancelled. During initialization, engine callbacks
+    /// must avoid requesting checkpoint metadata recursively on this snapshot to prevent deadlock.
     /// Adaptive-metadata tables are unsupported.
-    #[cfg(feature = "declarative-plans")]
     pub fn get_checkpoint_info(
         &self,
         engine: &dyn Engine,
@@ -310,7 +336,6 @@ impl<'a> SnapshotReader<'a> {
         }
     }
 
-    #[cfg(feature = "declarative-plans")]
     fn ensure_checkpoint_info_supported(&self) -> KernelResult<()> {
         #[cfg(feature = "adaptive-metadata-in-dev")]
         if self.snapshot.has_adaptive_metadata() {

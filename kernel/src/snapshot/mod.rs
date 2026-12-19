@@ -2,11 +2,7 @@
 //! has schema etc.)
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-#[cfg(feature = "declarative-plans")]
-use std::sync::Mutex;
-#[cfg(any(feature = "adaptive-metadata-in-dev", feature = "declarative-plans"))]
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use delta_kernel_derive::internal_api;
@@ -16,8 +12,7 @@ use url::Url;
 #[cfg(feature = "declarative-plans")]
 use crate::FileMeta;
 use crate::action_reconciliation::calculate_transaction_expiration_timestamp;
-#[cfg(feature = "declarative-plans")]
-use crate::action_reconciliation::checkpoint_info::CheckpointResolveResult;
+use crate::action_reconciliation::checkpoint_info::{CheckpointResolveResult, CheckpointRoot};
 #[cfg(feature = "declarative-plans")]
 use crate::action_reconciliation::plan::action_set::ActionSet;
 #[cfg(feature = "declarative-plans")]
@@ -30,11 +25,14 @@ use crate::actions::{ADD_NAME, REMOVE_NAME};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::{CheckpointAction, LastManifestCommit};
 use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA_SCHEMA};
-#[cfg(feature = "declarative-plans")]
-use crate::checkpoint::CheckpointInfo;
+#[cfg(feature = "incremental-checkpoints-in-dev")]
 use crate::checkpoint::{
-    CheckpointSpec, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
-    SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
+    CheckpointIneligibility, CheckpointReport, CheckpointResult, SidecarOptions,
+};
+use crate::checkpoint::{
+    CheckpointInfo, CheckpointSpec, CheckpointSummary, CheckpointWriter,
+    DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT, SelectedCheckpointType, V2CheckpointConfig,
+    ensure_standalone_checkpoint_supported,
 };
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
 #[cfg(feature = "declarative-cdf-in-dev")]
@@ -57,12 +55,11 @@ use crate::log_segment::{
 use crate::metrics::events::{
     CHECKSUM_WRITE_SPAN, DOMAIN_METADATA_LOADED_SPAN, SET_TRANSACTION_LOADED_SPAN,
 };
-#[cfg(feature = "declarative-plans")]
-use crate::metrics::{CheckpointMetrics, CheckpointSource};
 use crate::metrics::{
-    CheckpointWriteMode, CheckpointWriteOutcome, ChecksumWriteOutcome, ChecksumWriteResolutionMode,
-    MetricId, PublishOutcome, PublishPhaseOutcome, SnapshotLoadMetricContext,
-    emit_protocol_metadata_load, emit_protocol_metadata_load_failure,
+    CheckpointMetrics, CheckpointSource, CheckpointWriteMode, CheckpointWriteOutcome,
+    ChecksumWriteOutcome, ChecksumWriteResolutionMode, MetricId, PublishOutcome,
+    PublishPhaseOutcome, SnapshotLoadMetricContext, emit_protocol_metadata_load,
+    emit_protocol_metadata_load_failure,
 };
 use crate::path::ParsedLogPath;
 #[cfg(feature = "declarative-plans")]
@@ -158,10 +155,10 @@ pub struct Snapshot {
     /// an incremental update advanced. Used only when naming and protocol do not decide it, and
     /// replaced by discovery once the checkpoint is read.
     retained_checkpoint_type: Option<SelectedCheckpointType>,
-    /// Complete state for the frozen segment. Shared with scan plans; failed reads are not cached.
-    #[cfg(feature = "declarative-plans")]
+    /// Root discovery completes independently of any subsequent sidecar footer read.
+    checkpoint_root: OnceLock<Option<Arc<CheckpointRoot>>>,
+    /// Complete state for the frozen segment. Shared with scan plans.
     checkpoint_info: OnceLock<Option<Arc<CheckpointInfo>>>,
-    #[cfg(feature = "declarative-plans")]
     checkpoint_info_init: Mutex<()>,
     /// This snapshot's latest AMT `checkpoint` action (see
     /// [`Snapshot::latest_checkpoint_action`]), filled at build time when P&M replay or the
@@ -374,9 +371,8 @@ impl Snapshot {
             built_as_latest,
             skipped_new_checkpoints,
             retained_checkpoint_type: None,
-            #[cfg(feature = "declarative-plans")]
+            checkpoint_root: OnceLock::new(),
             checkpoint_info: OnceLock::new(),
-            #[cfg(feature = "declarative-plans")]
             checkpoint_info_init: Mutex::new(()),
             #[cfg(feature = "adaptive-metadata-in-dev")]
             checkpoint_action: match captured_checkpoint_action {
@@ -389,13 +385,71 @@ impl Snapshot {
     }
 
     /// Returns only completed metadata, without waiting for or starting checkpoint discovery.
-    #[cfg(feature = "declarative-plans")]
     pub(crate) fn cached_checkpoint_info(&self) -> Option<&Option<Arc<CheckpointInfo>>> {
         self.checkpoint_info.get()
     }
 
-    /// Resolve checkpoint state once, without caching failures or holding an engine reference.
-    #[cfg(feature = "declarative-plans")]
+    /// Fallible OnceLock initialization is unstable on our MSRV. Recheck under the mutex
+    /// and publish only a complete stage. Errors leave the failed stage retryable.
+    fn discover_once<'a, T>(
+        &self,
+        cell: &'a OnceLock<T>,
+        discover: impl FnOnce() -> KernelResult<T>,
+    ) -> KernelResult<&'a T> {
+        if let Some(value) = cell.get() {
+            return Ok(value);
+        }
+        let _guard = self
+            .checkpoint_info_init
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(value) = cell.get() {
+            return Ok(value);
+        }
+        let value = discover()?;
+        Ok(cell.get_or_init(|| value))
+    }
+
+    fn checkpoint_root_with_metrics(
+        &self,
+        engine: &dyn Engine,
+    ) -> Option<CheckpointResolveResult<CheckpointRoot>> {
+        let version = self.log_segment.checkpoint_version?;
+        let cached = || self.checkpoint_root.get().and_then(Option::as_ref).cloned();
+        let from_cache = |root| CheckpointResolveResult {
+            result: Ok(root),
+            metrics: CheckpointMetrics {
+                version,
+                source: Some(CheckpointSource::SnapshotCache),
+                ..Default::default()
+            },
+        };
+        if let Some(root) = cached() {
+            return Some(from_cache(root));
+        }
+        let _guard = self
+            .checkpoint_info_init
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(root) = cached() {
+            return Some(from_cache(root));
+        }
+        let resolved = CheckpointRoot::resolve(engine, self.log_segment())?;
+        if let Ok(root) = &resolved.result {
+            let _ = self.checkpoint_root.set(Some(root.clone()));
+        }
+        Some(resolved)
+    }
+
+    fn checkpoint_summary(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<Option<Arc<CheckpointSummary>>> {
+        self.checkpoint_root_with_metrics(engine)
+            .map(|resolved| resolved.result.map(|root| root.summary.clone()))
+            .transpose()
+    }
+
     pub(crate) fn checkpoint_info(
         &self,
         engine: &dyn Engine,
@@ -405,8 +459,6 @@ impl Snapshot {
             .transpose()
     }
 
-    /// Resolve checkpoint state and retain metrics, including work performed before an error.
-    #[cfg(feature = "declarative-plans")]
     pub(crate) fn checkpoint_info_with_metrics(
         &self,
         engine: &dyn Engine,
@@ -419,49 +471,33 @@ impl Snapshot {
         Some(resolved)
     }
 
-    #[cfg(feature = "declarative-plans")]
     fn checkpoint_info_inner(&self, engine: &dyn Engine) -> Option<CheckpointResolveResult> {
         let Some(version) = self.log_segment.checkpoint_version else {
+            let _ = self.checkpoint_root.set(None);
             let _ = self.checkpoint_info.set(None);
             return None;
         };
-        let mut metrics = CheckpointMetrics {
-            version,
-            ..Default::default()
-        };
-        if let Some(Some(cached)) = self.checkpoint_info.get() {
-            metrics.source = Some(CheckpointSource::SnapshotCache);
+        if let Some(Some(info)) = self.cached_checkpoint_info() {
             return Some(CheckpointResolveResult {
-                result: Ok(cached.clone()),
-                metrics,
+                result: Ok(info.clone()),
+                metrics: CheckpointMetrics {
+                    version,
+                    source: Some(CheckpointSource::SnapshotCache),
+                    ..Default::default()
+                },
             });
         }
-        // Fallible OnceLock initialization is unstable on our MSRV. Serialize discovery so
-        // concurrent callers share one result while errors leave initialization retryable.
-        let _guard = self
-            .checkpoint_info_init
-            .lock()
-            // A panicking initializer cannot publish partial state, so retry after poisoning.
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(Some(cached)) = self.checkpoint_info.get() {
-            metrics.source = Some(CheckpointSource::SnapshotCache);
-            return Some(CheckpointResolveResult {
-                result: Ok(cached.clone()),
-                metrics,
-            });
-        }
-        let resolved = match engine.require_plan_executor() {
-            Ok(executor) => CheckpointInfo::resolve(executor.as_ref(), self.log_segment())?,
-            Err(error) => CheckpointResolveResult {
-                result: Err(error),
-                metrics,
-            },
-        };
-        // Publish selected-checkpoint metadata only after every fallible operation succeeds.
-        if let Ok(info) = &resolved.result {
-            let _ = self.checkpoint_info.set(Some(info.clone()));
-        }
-        Some(resolved)
+        // Finish root discovery before acquiring the second stage's initialization lock.
+        let resolved = self.checkpoint_root_with_metrics(engine)?;
+        let mut metrics = resolved.metrics;
+        let result = resolved.result.and_then(|root| {
+            self.discover_once(&self.checkpoint_info, || {
+                root.complete(engine, &mut metrics)
+                    .map(|info| Some(Arc::new(info)))
+            })
+            .map(|info| info.as_ref().expect("completed checkpoint info").clone())
+        });
+        Some(CheckpointResolveResult { result, metrics })
     }
 
     /// The latest AMT `checkpoint` action this snapshot covers, or `None` when the table has no
@@ -817,9 +853,8 @@ impl Snapshot {
     /// discovery, the Delta protocol's naming and feature rules, or the retained type.
     pub(crate) fn known_checkpoint_type(&self) -> Option<SelectedCheckpointType> {
         let root = self.log_segment.listed.checkpoint_parts.first()?;
-        #[cfg(feature = "declarative-plans")]
-        if let Some(Some(info)) = self.cached_checkpoint_info() {
-            return Some(info.checkpoint_type());
+        if let Some(Some(root)) = self.checkpoint_root.get() {
+            return Some(root.summary.checkpoint_type());
         }
         // TODO(#4057): the retained type is not checked against the checkpoint until it is read.
         SelectedCheckpointType::from_naming_and_protocol(root, self.table_configuration.protocol())
@@ -962,21 +997,18 @@ impl Snapshot {
                 .metadata()
                 .schema_string()
                 .capacity();
-        #[cfg(feature = "declarative-plans")]
-        let size = size
-            + self
-                .checkpoint_info
-                .get()
-                .and_then(Option::as_ref)
-                .map(|info| info.sidecars.as_ref())
-                .map_or(0, |sidecars| {
-                    std::mem::size_of_val(sidecars)
-                        + sidecars
-                            .iter()
-                            .map(|file| file.location.as_str().len())
-                            .sum::<usize>()
-                });
-        size
+        size + self
+            .checkpoint_root
+            .get()
+            .and_then(Option::as_ref)
+            .map(|root| root.sidecars.as_ref())
+            .map_or(0, |sidecars| {
+                std::mem::size_of_val(sidecars)
+                    + sidecars
+                        .iter()
+                        .map(|file| file.location.as_str().len())
+                        .sum::<usize>()
+            })
     }
 
     /// Get the [`TableProperties`] for this [`Snapshot`].
@@ -2035,8 +2067,8 @@ impl Snapshot {
     /// - If the table has adaptiveMetadata enabled: Kernel does not yet support standalone
     ///   checkpoints for such tables.
     /// - If `CheckpointSpec::V2` is used but the table does not support the `v2Checkpoint` feature.
-    /// - If `CheckpointSpec::V1` is used but the table supports `v2Checkpoint` feature. Note: the
-    ///   Delta protocol permits writing V1 checkpoints to such tables; this is a kernel limitation.
+    /// - If `CheckpointSpec::V1` is used but the table supports the `v2Checkpoint` feature. The
+    ///   Delta protocol permits writing V1 checkpoints to such tables.
     /// - If `file_actions_per_sidecar_hint` is `Some(0)`.
     /// - If the checkpoint write fails (e.g. I/O, parquet write). A `FileAlreadyExists` error is
     ///   not propagated; it returns [`CheckpointWriteResult::AlreadyExists`] instead. Note: this
@@ -2062,10 +2094,12 @@ impl Snapshot {
         skip_all,
         fields(report, operation_id = %MetricId::new(), version = self.version(), outcome, mode,
             duration_ns, size_in_bytes, num_add_files, num_remove_files, num_actions, num_sidecars,
+            num_reused_sidecars,
             log_tail_input_duration_ns, checkpoint_input_duration_ns, reconciliation_duration_ns,
             stats_transform_duration_ns, output_preparation_duration_ns,
             num_actions_from_log_tail, num_actions_from_checkpoint,
-            parquet_write_duration_ns, verification_duration_ns, bytes_written, num_sidecars_written),
+            parquet_write_duration_ns, verification_duration_ns, bytes_written,
+            num_sidecars_written),
         err
     )]
     pub fn checkpoint(
@@ -2095,54 +2129,56 @@ impl Snapshot {
         let v2_supported = self
             .table_configuration()
             .is_feature_supported(&TableFeature::V2Checkpoint);
-        match spec {
-            Some(CheckpointSpec::V2(cfg)) => {
-                if !v2_supported {
-                    return Err(Error::Kernel(KernelError::checkpoint_write(
-                        "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
-                    )));
-                }
-                if let V2CheckpointConfig::WithSidecar {
-                    file_actions_per_sidecar_hint: Some(0),
-                } = cfg
-                {
-                    return Err(Error::Kernel(KernelError::checkpoint_write(
-                        "file_actions_per_sidecar_hint must be greater than 0",
-                    )));
-                }
+        let (format, sidecar_hint) = match spec {
+            Some(CheckpointSpec::V2(_)) if !v2_supported => {
+                return Err(KernelError::checkpoint_write(
+                    "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
+                )
+                .into());
             }
             Some(CheckpointSpec::V1) if v2_supported => {
-                // TODO: remove this once we support writing V1 checkpoints even if table supports
-                // v2Checkpoint See <https://github.com/delta-io/delta-kernel-rs/issues/2454>.
-                return Err(Error::Kernel(KernelError::unsupported(
-                    "Kernel does not support writing V1 checkpoints when the table supports v2Checkpoint",
-                )));
+                // Preserve the legacy explicit V1 restriction (issue #2454).
+                return Err(KernelError::unsupported(
+                    "Kernel does not support writing V1 checkpoints when the table supports \
+                     v2Checkpoint",
+                )
+                .into());
             }
-            _ => {}
-        }
-
-        let mode = match spec {
-            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar { .. })) => {
-                CheckpointWriteMode::V2WithSidecars
+            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+                file_actions_per_sidecar_hint,
+            })) => {
+                let hint =
+                    file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT);
+                if hint == 0 {
+                    return Err(KernelError::checkpoint_write(
+                        "file_actions_per_sidecar_hint must be greater than 0",
+                    )
+                    .into());
+                }
+                (SelectedCheckpointType::V2, Some(hint))
             }
-            _ if v2_supported => CheckpointWriteMode::V2WithoutSidecars,
-            _ => CheckpointWriteMode::V1,
+            Some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar)) => {
+                (SelectedCheckpointType::V2, None)
+            }
+            None if v2_supported => (SelectedCheckpointType::V2, None),
+            Some(CheckpointSpec::V1) | None => (SelectedCheckpointType::V1, None),
+        };
+        let is_v2 = format == SelectedCheckpointType::V2;
+        let mode = if sidecar_hint.is_some() {
+            CheckpointWriteMode::V2WithSidecars
+        } else if is_v2 {
+            CheckpointWriteMode::V2WithoutSidecars
+        } else {
+            CheckpointWriteMode::V1
         };
         span.record("mode", mode.as_ref());
 
         let metrics = crate::checkpoint::metrics::CheckpointMetrics::new(&span);
         let _metrics_report = metrics.report_on_drop(span.clone());
         let writer = Arc::clone(self).create_checkpoint_writer(engine)?;
-
-        let write_result = match spec {
-            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-                file_actions_per_sidecar_hint,
-            })) => {
-                let hint =
-                    file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT);
-                writer.write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone())
-            }
-            _ => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
+        let write_result = match sidecar_hint {
+            Some(hint) => writer.write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone()),
+            None => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
         };
 
         let info = match write_result {
@@ -2169,37 +2205,143 @@ impl Snapshot {
         );
         // TODO(#3828): Report separate outcome and duration metrics for `_last_checkpoint`
         // publication.
-        writer.finalize(engine, &info.last_checkpoint_stats)?;
+        let new_snapshot = self.complete_checkpoint(engine, writer, &info, format, &span)?;
+        Ok((CheckpointWriteResult::Written, new_snapshot))
+    }
 
-        let checkpoint_log_path = ParsedLogPath::new(info.file_meta).ok_or_else(|| {
+    /// Tries to reuse all base sidecars and automatically continues with a full checkpoint
+    /// if reuse is ineligible. This call can incur the full cost of base reconstruction.
+    ///
+    /// Like [`Self::checkpoint`], this selects the format from feature support, ignoring
+    /// `delta.checkpointPolicy`. With `v2Checkpoint` support, it writes V2 with sidecars even on
+    /// full fallback, keeping the reconciled tail and any sidecars already written. Otherwise it
+    /// writes inline V1 and reports [`CheckpointIneligibility::V2Unsupported`].
+    ///
+    /// As with [`Self::checkpoint`], storage and decoding errors propagate. The
+    /// [`crate::metrics::CheckpointWriteFailure`] event reports work completed before the error.
+    ///
+    /// Callers must protect inherited sidecars from cleanup through publication and
+    /// while referenced. Only use this method if writers preserve file versions on
+    /// recommit or emit a protocol action when assigning a new version to an existing
+    /// path. Otherwise a restored file may be indistinguishable from a new append.
+    ///
+    /// Inspect [`CheckpointReport::fallback`] for the reason and
+    /// [`CheckpointReport::completed_mode`] for the actual write mode. An existing checkpoint
+    /// produces neither a fallback reason nor a completed mode. Kernel metrics subscribers
+    /// receive the same reason in [`crate::metrics::CheckpointWriteSuccess::fallback`].
+    ///
+    /// ```no_run
+    /// use delta_kernel::{Engine, Result, SnapshotRef};
+    /// use delta_kernel::checkpoint::SidecarOptions;
+    ///
+    /// fn checkpoint(snapshot: &SnapshotRef, engine: &dyn Engine) -> Result<()> {
+    ///     let result = snapshot.checkpoint_incremental(engine, SidecarOptions::default())?;
+    ///     if let Some(reason) = result.report.fallback {
+    ///         eprintln!("Wrote a full checkpoint because reuse was ineligible: {reason:?}");
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    #[cfg(feature = "incremental-checkpoints-in-dev")]
+    #[instrument(
+        parent = &self.span,
+        name = "snap.checkpoint",
+        skip_all,
+        fields(report, operation_id = %MetricId::new(), version = self.version(), outcome, mode,
+            duration_ns, size_in_bytes, num_add_files, num_remove_files, num_actions, num_sidecars,
+            num_reused_sidecars, fallback,
+            log_tail_input_duration_ns, checkpoint_input_duration_ns, reconciliation_duration_ns,
+            stats_transform_duration_ns, output_preparation_duration_ns,
+            num_actions_from_log_tail, num_actions_from_checkpoint,
+            parquet_write_duration_ns, verification_duration_ns, bytes_written,
+            num_sidecars_written),
+        err
+    )]
+    pub fn checkpoint_incremental(
+        self: &SnapshotRef,
+        engine: &dyn Engine,
+        options: SidecarOptions,
+    ) -> Result<CheckpointResult> {
+        let start = Instant::now();
+        let span = tracing::Span::current();
+        let mut report = CheckpointReport::default();
+        if self.log_segment.checkpoint_version == Some(self.version()) {
+            span.record("outcome", CheckpointWriteOutcome::AlreadyExists.as_ref());
+            return Ok(CheckpointResult {
+                outcome: CheckpointWriteResult::AlreadyExists,
+                snapshot: Arc::clone(self),
+                report,
+            });
+        }
+        ensure_standalone_checkpoint_supported(self.table_configuration())?;
+        let is_v2 = self
+            .table_configuration()
+            .is_feature_supported(&TableFeature::V2Checkpoint);
+        let (format, mode) = if is_v2 {
+            (
+                SelectedCheckpointType::V2,
+                CheckpointWriteMode::V2ReusingEligibleSidecars,
+            )
+        } else {
+            (SelectedCheckpointType::V1, CheckpointWriteMode::V1)
+        };
+        span.record("mode", mode.as_ref());
+        report.format = Some(format);
+        let metrics = crate::checkpoint::metrics::CheckpointMetrics::enabled();
+        let _metrics_report = metrics.report_on_drop(span.clone());
+        let writer = Arc::clone(self).create_checkpoint_writer(engine)?;
+        let info = if is_v2 {
+            let hint = options.actions_per_sidecar();
+            writer.write_incremental_checkpoint(engine, hint, metrics.clone(), &mut report)?
+        } else {
+            report.fallback = Some(CheckpointIneligibility::V2Unsupported);
+            writer.write_checkpoint_without_sidecars(engine, metrics.clone())?
+        };
+        span.record(
+            "duration_ns",
+            u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        );
+        let snapshot = self.complete_checkpoint(engine, writer, &info, format, &span)?;
+        if let Some(reason) = report.fallback {
+            span.record("fallback", reason.as_ref());
+        }
+        (report.processing, report.output) = metrics.work();
+        report.completed = Some(crate::metrics::CheckpointWriteStats {
+            size_in_bytes: info.last_checkpoint_stats.size_in_bytes as u64,
+            num_add_files: info.last_checkpoint_stats.num_of_add_files as u64,
+            num_remove_files: info.num_remove_files,
+            num_actions: info.last_checkpoint_stats.num_actions as u64,
+            num_sidecars: info.num_sidecars,
+            num_reused_sidecars: info.num_reused_sidecars,
+        });
+        Ok(CheckpointResult {
+            outcome: CheckpointWriteResult::Written,
+            snapshot,
+            report,
+        })
+    }
+
+    fn complete_checkpoint(
+        &self,
+        engine: &dyn Engine,
+        writer: CheckpointWriter,
+        info: &crate::checkpoint::WrittenCheckpointInfo,
+        checkpoint_type: SelectedCheckpointType,
+        span: &tracing::Span,
+    ) -> Result<SnapshotRef> {
+        writer.finalize(engine, &info.last_checkpoint_stats)?;
+        let checkpoint_log_path = ParsedLogPath::new(info.file_meta.clone()).ok_or_else(|| {
             KernelError::internal_error("Checkpoint path could not be parsed as a log path")
         })?;
-        let checkpoint_type = match mode {
-            CheckpointWriteMode::NotAttempted => {
-                return Err(KernelError::internal_error(
-                    "a successful checkpoint write must select a checkpoint mode",
-                )
-                .into());
-            }
-            CheckpointWriteMode::V1 => SelectedCheckpointType::V1,
-            CheckpointWriteMode::V2WithoutSidecars | CheckpointWriteMode::V2WithSidecars => {
-                SelectedCheckpointType::V2
-            }
-        };
-        let new_log_segment = self
-            .log_segment
-            .try_new_with_checkpoint(checkpoint_log_path)?;
-        // Carry only an at-version CRC forward: the checkpoint drops the commits below it, so a
-        // stale base could no longer be advanced over them.
-        let mut new_snapshot = Snapshot::new_with_crc(
-            new_log_segment,
+        let mut snapshot = Snapshot::new_with_crc(
+            self.log_segment
+                .try_new_with_checkpoint(checkpoint_log_path)?,
             self.table_configuration().clone(),
             self.crc_at_version().cloned(),
             self.built_as_latest,
-            false, /* skipped_new_checkpoints */
+            false,
         )?;
-        new_snapshot.retained_checkpoint_type = Some(checkpoint_type);
-        let new_snapshot = Arc::new(new_snapshot);
+        snapshot.retained_checkpoint_type = Some(checkpoint_type);
         span.record(
             "size_in_bytes",
             info.last_checkpoint_stats.size_in_bytes as u64,
@@ -2211,7 +2353,8 @@ impl Snapshot {
         span.record("num_remove_files", info.num_remove_files);
         span.record("num_actions", info.last_checkpoint_stats.num_actions as u64);
         span.record("num_sidecars", info.num_sidecars);
-        Ok((CheckpointWriteResult::Written, new_snapshot))
+        span.record("num_reused_sidecars", info.num_reused_sidecars);
+        Ok(Arc::new(snapshot))
     }
 
     /// Publishes all catalog commits at this table version. Applicable only to catalog-managed
