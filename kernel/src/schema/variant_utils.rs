@@ -27,8 +27,8 @@ pub(crate) fn validate_variant_type_feature_support(tc: &TableConfiguration) -> 
     // Both the reader and writer need to have either the VariantType or the VariantTypePreview
     // features.
     let protocol = tc.protocol();
-    if !protocol.has_table_feature(&TableFeature::VariantType)
-        && !protocol.has_table_feature(&TableFeature::VariantTypePreview)
+    if !protocol.supports_feature(&TableFeature::VariantType)
+        && !protocol.supports_feature(&TableFeature::VariantTypePreview)
     {
         require!(
             !schema_contains_variant_type(&tc.logical_schema()),
