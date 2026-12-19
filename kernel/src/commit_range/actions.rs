@@ -3,14 +3,17 @@ use std::sync::LazyLock;
 
 use url::Url;
 
-use crate::actions::visitors::InCommitTimestampVisitor;
-use crate::actions::{COMMIT_INFO_FIELD, METADATA_FIELD, Metadata, PROTOCOL_FIELD, Protocol};
+use crate::actions::visitors::{InCommitTimestampVisitor, ManifestContentRootVersionVisitor};
+use crate::actions::{
+    COMMIT_INFO_NAME, METADATA_FIELD, Metadata, PROTOCOL_FIELD, Protocol,
+    file_actions_only_in_tree_error, schema_contains_file_actions,
+};
 use crate::commit_range::with_version_context;
 use crate::engine_data::RowVisitor as _;
 use crate::path::ParsedLogPath;
 use crate::schema::{SchemaRef, lazy_schema_ref};
 use crate::table_configuration::{InCommitTimestampEnablement, TableConfiguration};
-use crate::table_features::{Operation, ensure_table_can_be_read};
+use crate::table_features::{Operation, TableFeature, ensure_table_can_be_read};
 use crate::{Engine, FileDataReadResultIterator, KernelError, KernelResult, Result, Version};
 
 /// A Delta log action kind.
@@ -36,21 +39,25 @@ pub enum DeltaAction {
 static HEADER_READ_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     (&PROTOCOL_FIELD),
     (&METADATA_FIELD),
-    (&COMMIT_INFO_FIELD),
+    nullable COMMIT_INFO_NAME: {
+        nullable "inCommitTimestamp": LONG,
+        nullable "lastManifestCommit": {
+            nullable "contentRootVersion": LONG,
+        },
+    },
 };
 
 /// Per-commit handle returned by [`super::CommitRange::commits`].
 ///
-/// Carries the commit's version, timestamp, and the effective (extracted from this
-/// commit overlaid onto the iterator's accumulated state) `Protocol` / `Metadata`.
-/// Reading the commit's action batches is lazy and re-buildable via
-/// [`Self::get_actions`], which issues a fresh JSON read on every call.
+/// Carries the commit's version, timestamp, and effective `Protocol` / `Metadata`.
+/// Each successful call to [`Self::get_actions`] returns a fresh iterator.
 pub struct CommitAction {
     table_root: Url,
     log_path: ParsedLogPath,
     read_schema: SchemaRef,
     protocol: Option<Protocol>,
     metadata: Option<Metadata>,
+    is_tree_only: bool,
     /// Resolved commit timestamp (in-commit timestamp or file `last_modified`).
     timestamp: i64,
 }
@@ -78,6 +85,7 @@ impl CommitAction {
             read_schema,
             protocol: seed_protocol,
             metadata: seed_metadata,
+            is_tree_only: false,
             timestamp,
         };
         let extracted_ict = this.read_commit_header(engine)?;
@@ -139,14 +147,15 @@ impl CommitAction {
             None,
         )?;
 
+        let reads_file_actions = schema_contains_file_actions(&self.read_schema);
         let mut extracted_protocol: Option<Protocol> = None;
         let mut extracted_metadata: Option<Metadata> = None;
         let mut ict_visitor = InCommitTimestampVisitor::default();
+        let mut root_visitor = ManifestContentRootVersionVisitor::default();
         for (batch_index, batch_res) in json_iter.enumerate() {
             let batch = batch_res?;
-            // The protocol requires commitInfo to be the first action when in-commit timestamps
-            // are enabled, so it lives in the first batch (the visitor inspects only its first
-            // row). Visiting only that batch matches the `table_changes` reference behavior.
+            root_visitor.visit_rows_of(batch.as_ref())?;
+            // When ICT is enabled, commitInfo is first, so its batch has already been visited.
             if batch_index == 0 {
                 ict_visitor.visit_rows_of(batch.as_ref())?;
             }
@@ -156,7 +165,13 @@ impl CommitAction {
             if extracted_metadata.is_none() {
                 extracted_metadata = Metadata::try_new_from_data(batch.as_ref())?;
             }
-            if extracted_protocol.is_some() && extracted_metadata.is_some() {
+            let effective_protocol = extracted_protocol.as_ref().or(self.protocol.as_ref());
+            let needs_pointer = reads_file_actions
+                && effective_protocol.is_none_or(|protocol| {
+                    protocol.has_table_feature(&TableFeature::AdaptiveMetadataPreview)
+                });
+            let pointer_resolved = !needs_pointer || root_visitor.points_at(self.version());
+            if extracted_protocol.is_some() && extracted_metadata.is_some() && pointer_resolved {
                 break;
             }
         }
@@ -167,6 +182,9 @@ impl CommitAction {
         if extracted_metadata.is_some() {
             self.metadata = extracted_metadata;
         }
+        self.is_tree_only = self.protocol.as_ref().is_none_or(|protocol| {
+            protocol.has_table_feature(&TableFeature::AdaptiveMetadataPreview)
+        }) && root_visitor.points_at(self.version());
         Ok(ict_visitor.in_commit_timestamp)
     }
 
@@ -190,12 +208,23 @@ impl CommitAction {
         ensure_commit_readable(table_config.as_ref(), self.protocol.as_ref())
     }
 
-    /// Return an iterator over the commit's action batches projected to the
-    /// caller-requested `read_schema`.
+    /// Returns the commit's action batches projected to the caller-requested `read_schema`.
+    ///
+    /// Returns [`KernelError::Unsupported`] before yielding any batches if the request includes
+    /// [`DeltaAction::Add`] or [`DeltaAction::Remove`] and the commit stores its file actions only
+    /// in the adaptiveMetadata tree. To read other actions from that commit, omit `Add` and
+    /// `Remove` from the request. When no snapshot or protocol action resolves the protocol, a
+    /// matching content-root pointer is treated cautiously and rejected as tree-only.
     ///
     /// Batches contain raw actions exactly as recorded in the commit JSON; no column-mapping
     /// translation is applied.
     pub fn get_actions(&self, engine: &dyn Engine) -> KernelResult<FileDataReadResultIterator> {
+        if self.is_tree_only && schema_contains_file_actions(&self.read_schema) {
+            return Err(file_actions_only_in_tree_error(
+                self.version(),
+                "file action reads",
+            ));
+        }
         engine.json_handler().read_json_files(
             slice::from_ref(&self.log_path.location),
             self.read_schema.clone(),

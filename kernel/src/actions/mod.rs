@@ -33,9 +33,10 @@ use crate::table_properties::TableProperties;
 use crate::utils::{require, to_file_size};
 use crate::{
     DeltaError, EngineData, Error, FileMeta, KernelError, KernelResult, Result, RowVisitor as _,
+    Version,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::{Engine, Version, create_row};
+use crate::{Engine, create_row};
 
 const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SCHEMA_RECURSION_LIMIT: usize = 1000;
@@ -1464,6 +1465,26 @@ pub(crate) struct ContentRoot {
     /// version). Distinct from [`CheckpointAction::version`], which is
     /// `checkpointMetadata.version`.
     version: i64,
+}
+
+/// Returns whether the commit's file actions are stored only in the metadata tree.
+///
+/// This requires adaptive metadata and a content root at the commit's own version.
+pub(crate) fn file_actions_only_in_tree(
+    has_adaptive_metadata: bool,
+    content_root_version: Option<i64>,
+    version: Version,
+) -> bool {
+    has_adaptive_metadata
+        && content_root_version.is_some_and(|root| Version::try_from(root) == Ok(version))
+}
+
+/// Returns an error for a reader that cannot read file actions stored only in the metadata tree.
+pub(crate) fn file_actions_only_in_tree_error(version: Version, reader: &str) -> KernelError {
+    KernelError::unsupported(format!(
+        "Commit {version} records its file changes only in the adaptiveMetadata tree; \
+         {reader} does not support it"
+    ))
 }
 
 /// Identifies the latest manifest commit up to a given table version.
