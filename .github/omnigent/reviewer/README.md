@@ -198,6 +198,56 @@ After fixing what the comment lists, post `/verdict` again. Changed code needs a
 Configuration errors, and an `approve`-time recheck that finds the PR or discussion changed, fail
 the job instead of posting a comment. The Actions log records each step.
 
+## Kaptain Kernel Classification
+
+The [rubric](../classifier/rubric.py) assesses the whole change separately from the work
+that remains. A settled change can still require two reviewers. The caller provides the
+evidence, a model function, the author's write access and the number of changed lines.
+No workflow invokes the classifier.
+
+If the change includes golden files, [summarize_tests](../classifier/golden.py) asks for
+a finding per test fragment. Python checks coverage and extracts quotes from the supplied
+lines. The main assessment receives the findings and the remaining patches. Moves between
+tests and production keep the raw patch.
+
+Complexity measures how many behaviors the reviewer must reason about together. Risk measures
+the consequences of a plausible failure in the changed behavior. Both scores use Kernel examples
+in the rubric. A severe bug in the original code does not automatically make its fix high risk.
+
+The model selects numbered sources from the evidence packet. Python resolves each ID to the
+supplied file or discussion link before saving the answer. Every change score or flag needs a
+file citation. An unknown ID, an empty reason or a discussion-only code citation can trigger
+one correction. The same retry covers low-confidence settled ratings and generic requests
+to check readiness. The retry names the failing field and rule. It must preserve all scores,
+API and persistence flags and security status. A second failure or conflicting answers yield
+no recommendation.
+
+Every security assessment must cite a changed file, even when the model identifies no concern.
+A security concern requires human review and raises a numeric remaining-work rating to at least
+3. An unrated assessment must explain which evidence is missing.
+
+### Classification policy
+
+If any row calls for two reviewers, suggest two. If every row allows zero, suggest zero.
+Otherwise, suggest one. Python applies these defaults from [`Policy`](../classifier/policy.py).
+A dash means that row never calls for that count under the defaults.
+
+| Criterion | Possible values | 0 reviewers | 1 reviewer | 2 reviewers |
+| --- | --- | --- | --- | --- |
+| Complexity | 1 (mechanical) to 5 (architectural) | 1 | 2-3 | 4-5 |
+| Risk | 1 (negligible) to 5 (critical) | 1-2 | 3 | 4-5 |
+| Uncertainty about impact | 1 (very low) to 5 (impact unclear) | 1-2 | 3-4 | 5 |
+| Adds a public API | Yes or no | No | Yes | - |
+| Breaks a public API or documented contract | Yes or no | No | - | Yes |
+| Changes persisted data or metadata | Yes or no | No | - | Yes |
+| Security concerns | None, sensitive or uncertain | None | Sensitive or uncertain | - |
+| Change size | Additions + deletions | 0-300 | 301-600 | 601 or more |
+| Author has repository write access | Yes, no or unverified | Yes | No or unverified | - |
+
+The size row uses additions plus deletions before test summaries. A replacement counts
+twice. A pure rename adds zero. Unverified access requires at least one reviewer even if
+the configured minimum for authors without write access is zero.
+
 ## Components
 
 | Component | Responsibility |
