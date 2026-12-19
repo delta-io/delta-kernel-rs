@@ -101,7 +101,7 @@ default = []
 internal-api = []
 # prettyprint enables Arrow pretty-print helpers (test/example oriented).
 prettyprint = ["arrow_59?/prettyprint", "arrow_60?/prettyprint"]
-# test-utils exposes test-only constructors for downstream crate tests
+# test-utils exposes test helpers and constructors for downstream crate tests
 test-utils = ["prettyprint", "dep:futures"]
 # integration-test turns on a particularly heavy test for hdfs-object-store
 integration-test = ["hdfs-native-object-store/integration-test"]

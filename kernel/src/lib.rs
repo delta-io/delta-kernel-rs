@@ -130,6 +130,11 @@ mod winning_commits;
 
 pub use crc::{FileSizeHistogram, FileStats};
 pub use log_path::LogPath;
+#[cfg(all(
+    feature = "test-utils",
+    any(feature = "arrow-59", feature = "arrow-60")
+))]
+pub use log_path::{create_log_path, delta_path_for_version, staged_commit_path_for_version};
 pub use row_tracking::ROW_TRACKING_INITIAL_HIGH_WATER_MARK;
 pub use winning_commits::{WinningCommit, WinningCommits};
 
