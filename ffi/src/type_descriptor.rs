@@ -49,6 +49,13 @@ pub enum FfiTypeDescriptor {
     /// A type this descriptor cannot reconstruct, such as a struct, array, map, variant, void,
     /// geometry, or geography.
     NonPrimitive,
+    // Not gated on `nanosecond-timestamps`, so these discriminants stay reserved and the C enum
+    // is identical with or without the feature. Without it, reconstructing a type from these
+    // descriptors returns an error.
+    /// EXPERIMENTAL. Timestamp type (nanoseconds since epoch, UTC-adjusted).
+    TimestampNanos,
+    /// EXPERIMENTAL. Timestamp without time zone type (nanoseconds since epoch).
+    TimestampNanosNtz,
 }
 
 impl FfiTypeDescriptor {
@@ -68,6 +75,10 @@ impl FfiTypeDescriptor {
                 PrimitiveType::Date => Self::Date,
                 PrimitiveType::Timestamp => Self::Timestamp,
                 PrimitiveType::TimestampNtz => Self::TimestampNtz,
+                #[cfg(feature = "nanosecond-timestamps")]
+                PrimitiveType::TimestampNanos => Self::TimestampNanos,
+                #[cfg(feature = "nanosecond-timestamps")]
+                PrimitiveType::TimestampNanosNtz => Self::TimestampNanosNtz,
                 PrimitiveType::IntervalYearMonth(_) => Self::IntervalYearMonth,
                 PrimitiveType::IntervalDayTime(_) => Self::IntervalDayTime,
                 PrimitiveType::Decimal(decimal) => Self::Decimal {
@@ -103,6 +114,22 @@ impl FfiTypeDescriptor {
             Self::Date => DataType::DATE,
             Self::Timestamp => DataType::TIMESTAMP,
             Self::TimestampNtz => DataType::TIMESTAMP_NTZ,
+            #[cfg(feature = "nanosecond-timestamps")]
+            Self::TimestampNanos => DataType::TIMESTAMP_NANOS,
+            #[cfg(not(feature = "nanosecond-timestamps"))]
+            Self::TimestampNanos => {
+                return Err(delta_kernel::KernelError::unsupported(
+                    "`nanosecond-timestamps` feature not enabled in delta-kernel",
+                ));
+            }
+            #[cfg(feature = "nanosecond-timestamps")]
+            Self::TimestampNanosNtz => DataType::TIMESTAMP_NANOS_NTZ,
+            #[cfg(not(feature = "nanosecond-timestamps"))]
+            Self::TimestampNanosNtz => {
+                return Err(delta_kernel::KernelError::unsupported(
+                    "`nanosecond-timestamps` feature not enabled in delta-kernel",
+                ));
+            }
             Self::Decimal { precision, scale } => {
                 DataType::Primitive(PrimitiveType::decimal(precision, scale)?)
             }

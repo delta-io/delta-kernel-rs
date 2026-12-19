@@ -389,6 +389,87 @@ pub extern "C" fn visit_expression_literal_timestamp(
     wrap_expression(state, lit(Scalar::Timestamp(value)))
 }
 
+/// Visit a timestamp literal expression 'value' (i64 representing nanoseconds since unix epoch)
+///
+/// Returns an error if kernel was not built with the `nanosecond-timestamps` feature.
+///
+/// # Safety
+///
+/// `error_allocators` must be non-null, aligned, and point to an initialized [`ErrorAllocators`]
+/// for this call. Its callbacks and context must satisfy [`ErrorAllocators`]'s requirements
+/// until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn visit_expression_literal_timestamp_nanos(
+    state: &mut KernelExpressionVisitorState,
+    value: i64,
+    error_allocators: *const ErrorAllocators,
+) -> ExternResult<usize> {
+    let result = catch_panic(|| visit_expression_literal_timestamp_nanos_impl(state, value));
+    unsafe { result.into_extern_result(&*error_allocators) }
+}
+
+#[cfg(feature = "nanosecond-timestamps")]
+fn visit_expression_literal_timestamp_nanos_impl(
+    state: &mut KernelExpressionVisitorState,
+    value: i64,
+) -> KernelResult<usize> {
+    Ok(wrap_expression(
+        state,
+        Expression::literal(Scalar::TimestampNanos(value)),
+    ))
+}
+
+#[cfg(not(feature = "nanosecond-timestamps"))]
+fn visit_expression_literal_timestamp_nanos_impl(
+    _state: &mut KernelExpressionVisitorState,
+    _value: i64,
+) -> KernelResult<usize> {
+    Err(delta_kernel::KernelError::unsupported(
+        "`nanosecond-timestamps` feature not enabled in delta-kernel",
+    ))
+}
+
+/// Visit a timestamp literal expression 'value' (i64 representing nanoseconds since
+/// unix epoch, with no timezone)
+///
+/// Returns an error if kernel was not built with the `nanosecond-timestamps` feature.
+///
+/// # Safety
+///
+/// `error_allocators` must be non-null, aligned, and point to an initialized [`ErrorAllocators`]
+/// for this call. Its callbacks and context must satisfy [`ErrorAllocators`]'s requirements
+/// until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn visit_expression_literal_timestamp_nanos_ntz(
+    state: &mut KernelExpressionVisitorState,
+    value: i64,
+    error_allocators: *const ErrorAllocators,
+) -> ExternResult<usize> {
+    let result = catch_panic(|| visit_expression_literal_timestamp_nanos_ntz_impl(state, value));
+    unsafe { result.into_extern_result(&*error_allocators) }
+}
+
+#[cfg(feature = "nanosecond-timestamps")]
+fn visit_expression_literal_timestamp_nanos_ntz_impl(
+    state: &mut KernelExpressionVisitorState,
+    value: i64,
+) -> KernelResult<usize> {
+    Ok(wrap_expression(
+        state,
+        Expression::literal(Scalar::TimestampNanosNtz(value)),
+    ))
+}
+
+#[cfg(not(feature = "nanosecond-timestamps"))]
+fn visit_expression_literal_timestamp_nanos_ntz_impl(
+    _state: &mut KernelExpressionVisitorState,
+    _value: i64,
+) -> KernelResult<usize> {
+    Err(delta_kernel::KernelError::unsupported(
+        "`nanosecond-timestamps` feature not enabled in delta-kernel",
+    ))
+}
+
 /// visit a timestamp_ntz literal expression 'value' (i64 representing microseconds since unix
 /// epoch)
 #[unsafe(no_mangle)]
@@ -761,6 +842,8 @@ mod tests {
 
     use super::*;
     use crate::expressions::FfiMapToStructOptions;
+    #[cfg(not(feature = "nanosecond-timestamps"))]
+    use crate::ffi_test_utils::assert_extern_result_error_contains;
 
     #[rstest]
     #[case::default(None)]
@@ -823,6 +906,14 @@ mod tests {
     #[case(DataType::DATE, FfiTypeDescriptor::Date)]
     #[case(DataType::TIMESTAMP, FfiTypeDescriptor::Timestamp)]
     #[case(DataType::TIMESTAMP_NTZ, FfiTypeDescriptor::TimestampNtz)]
+    #[cfg_attr(
+        feature = "nanosecond-timestamps",
+        case(DataType::TIMESTAMP_NANOS, FfiTypeDescriptor::TimestampNanos)
+    )]
+    #[cfg_attr(
+        feature = "nanosecond-timestamps",
+        case(DataType::TIMESTAMP_NANOS_NTZ, FfiTypeDescriptor::TimestampNanosNtz)
+    )]
     #[case(DataType::decimal(18, 5).unwrap(), FfiTypeDescriptor::Decimal { precision: 18, scale: 5 })]
     #[case(
         DataType::Primitive(PrimitiveType::interval_year_month(
@@ -886,6 +977,66 @@ mod tests {
         assert_eq!(
             unwrap_kernel_expression(&mut state, id).unwrap(),
             null_lit(reconstructed_type)
+        );
+    }
+
+    #[cfg(not(feature = "nanosecond-timestamps"))]
+    #[rstest]
+    fn ffi_type_descriptor_timestamp_nanos_requires_feature(
+        #[values(
+            FfiTypeDescriptor::TimestampNanos,
+            FfiTypeDescriptor::TimestampNanosNtz
+        )]
+        descriptor: FfiTypeDescriptor,
+    ) {
+        let error = descriptor.to_data_type().unwrap_err();
+        assert!(
+            matches!(
+                error.without_backtrace(),
+                delta_kernel::KernelError::Unsupported(_)
+            ),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("nanosecond-timestamps"),
+            "{error}"
+        );
+    }
+
+    type VisitTimestampNanosFn = unsafe extern "C" fn(
+        &mut KernelExpressionVisitorState,
+        i64,
+        *const ErrorAllocators,
+    ) -> ExternResult<usize>;
+
+    #[cfg(feature = "nanosecond-timestamps")]
+    #[rstest]
+    #[case(visit_expression_literal_timestamp_nanos, Scalar::TimestampNanos(-123))]
+    #[case(visit_expression_literal_timestamp_nanos_ntz, Scalar::TimestampNanosNtz(-123))]
+    fn timestamp_nanos_literal_visitors_build_nanos_scalars(
+        #[case] visit: VisitTimestampNanosFn,
+        #[case] expected: Scalar,
+    ) {
+        let mut state = KernelExpressionVisitorState::default();
+        let id = ok_or_panic(unsafe { visit(&mut state, -123, &TEST_ERROR_ALLOCATORS) });
+        let expr = unwrap_kernel_expression(&mut state, id).unwrap();
+        assert_eq!(expr, lit(expected));
+    }
+
+    #[cfg(not(feature = "nanosecond-timestamps"))]
+    #[rstest]
+    fn timestamp_nanos_literal_visitors_require_feature(
+        #[values(
+            visit_expression_literal_timestamp_nanos,
+            visit_expression_literal_timestamp_nanos_ntz
+        )]
+        visit: VisitTimestampNanosFn,
+    ) {
+        let mut state = KernelExpressionVisitorState::default();
+        assert_extern_result_error_contains(
+            unsafe { visit(&mut state, -123, &TEST_ERROR_ALLOCATORS) },
+            FFIKernelError::UnsupportedError,
+            "nanosecond-timestamps",
         );
     }
 

@@ -80,6 +80,10 @@ static const char* nullable_type_name(
       return "IntervalDayTime";
     case FfiTypeDescriptorNonPrimitive:
       return "NonPrimitive";
+    case FfiTypeDescriptorTimestampNanos:
+      return "TimestampNanos";
+    case FfiTypeDescriptorTimestampNanosNtz:
+      return "TimestampNanosNtz";
   }
   return "Unknown";
 }
@@ -228,6 +232,12 @@ void print_tree_helper(ExpressionItem ref, int depth) {
           break;
         case TimestampNtz:
           printf("TimestampNtz(%lld)\n", (long long)lit->value.long_data);
+          break;
+        case TimestampNanos:
+          printf("TimestampNanos(%lld)\n", (long long)lit->value.long_data);
+          break;
+        case TimestampNanosNtz:
+          printf("TimestampNanosNtz(%lld)\n", (long long)lit->value.long_data);
           break;
         case Date:
           printf("Date(%d)\n", lit->value.integer_data);
