@@ -1,0 +1,102 @@
+//! Helpers shared by the full and incremental CRC plans.
+
+use crate::action_reconciliation::plan::MetadataPlanner;
+use crate::action_reconciliation::plan::action_set::ActionSet;
+use crate::actions::fields;
+use crate::crc::DeletedRecordCountsHistogram;
+use crate::expressions::{Expression as Expr, col, column_name, lit, null_lit};
+use crate::plans::PlanBuilder;
+use crate::plans::ir::nodes::{Agg, AggregateBuilder};
+use crate::scan::StatsOptions;
+use crate::schema::{DataType, StructField};
+use crate::snapshot::Snapshot;
+use crate::struct_patch::ProjectionStructPatchBuilder;
+use crate::{Engine, KernelResult};
+
+pub(super) const KIND: &str = "kind";
+pub(super) const DV_CARDINALITY: &str = "dvCardinality";
+pub(super) const SIZE_BUCKET: &str = "sizeBucket";
+pub(super) const DV_BUCKET: &str = "dvBucket";
+
+/// The `kind` codes of the plans' rows.
+pub(crate) mod kind {
+    pub(crate) const ADD: i64 = 1;
+    pub(crate) const REMOVE: i64 = 2;
+    /// A `commitInfo` whose operation has a known file statistics policy.
+    pub(crate) const COMMIT: i64 = 3;
+    /// A `commitInfo` whose operation has no known file statistics policy.
+    pub(crate) const UNKNOWN_COMMIT: i64 = 4;
+}
+
+/// The live adds at `snapshot`'s version, with their identity, size and DV, reconstructed by the
+/// newest-action-wins replay that the scan and checkpoint plans share.
+pub(crate) fn live_adds(snapshot: &Snapshot, engine: &dyn Engine) -> KernelResult<PlanBuilder> {
+    let actions = ActionSet {
+        live_adds: true,
+        ..Default::default()
+    };
+    MetadataPlanner::new(
+        snapshot.log_segment(),
+        actions,
+        /* use_compactions */ false,
+    )
+    .with_stats(StatsOptions::none())
+    .with_checkpoint_info(snapshot.checkpoint_info(engine)?)
+    .replay()
+}
+
+pub(super) fn append_buckets<'a>(
+    patch: ProjectionStructPatchBuilder<'a>,
+    size_boundaries: &[i64],
+) -> ProjectionStructPatchBuilder<'a> {
+    patch
+        .append(
+            StructField::nullable(SIZE_BUCKET, DataType::LONG),
+            bin_expr(col!(fields::SIZE), size_boundaries),
+        )
+        .append(
+            StructField::nullable(DV_BUCKET, DataType::LONG),
+            bin_expr(
+                col!(DV_CARDINALITY),
+                &DeletedRecordCountsHistogram::BIN_BOUNDARIES,
+            ),
+        )
+}
+
+pub(super) fn file_aggregates(aggregate: AggregateBuilder) -> AggregateBuilder {
+    aggregate
+        .aggregate_as(Agg::count_star(), "files")
+        .aggregate_as(Agg::sum(column_name!(fields::SIZE)), "bytes")
+        .aggregate_as(Agg::sum(column_name!(DV_CARDINALITY)), "deletedRows")
+        .first_non_null(column_name!(fields::OPERATION))
+}
+
+/// Binary search using nested CASE WHENs. Returns the largest `i` with `boundaries[i] <= value`,
+/// -1 below the first boundary, and NULL for a NULL `value`.
+pub(crate) fn bin_expr(value: Expr, boundaries: &[i64]) -> Expr {
+    let Some(&first) = boundaries.first() else {
+        return null_lit(DataType::LONG);
+    };
+    Expr::case_when(
+        [
+            (value.clone().is_null(), null_lit(DataType::LONG)),
+            (value.clone().lt(lit(first)), lit(-1i64)),
+        ],
+        bin_search(&value, boundaries, 0, boundaries.len() - 1),
+    )
+}
+
+/// The bucket of a non-NULL `value` at or above the first boundary, among buckets `low..=high`.
+fn bin_search(value: &Expr, boundaries: &[i64], low: usize, high: usize) -> Expr {
+    if low >= high {
+        return lit(low as i64);
+    }
+    let middle = (low + high).div_ceil(2);
+    Expr::case_when(
+        [(
+            value.clone().ge(lit(boundaries[middle])),
+            bin_search(value, boundaries, middle, high),
+        )],
+        bin_search(value, boundaries, low, middle - 1),
+    )
+}

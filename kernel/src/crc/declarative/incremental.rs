@@ -1,0 +1,281 @@
+//! The incremental CRC aggregates file actions after a base CRC by commit and histogram bin.
+//!
+//! The plan reads the commits in one scan and one aggregate without joins. Each commit's
+//! `commitInfo` operation is a row of its own, so
+//! [`into_crc_delta`] applies each commit's file statistics policy as Kernel's log replay does: it
+//! skips the adds of operations that only re-add files and the removes of deletion vector
+//! tombstones.
+//! Like log replay, it trusts that every remove names a live file with its size.
+//!
+//! A commit with file actions and an operation without a known file statistics policy, or without
+//! a `commitInfo`, makes the file statistics indeterminate, as in log replay. The plan doesn't
+//! read transactions or domains, so the CRC omits them.
+
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use super::common::{
+    DV_BUCKET, DV_CARDINALITY, KIND, SIZE_BUCKET, append_buckets, file_aggregates, kind,
+};
+use super::plan_result::{DeclarativeCrcPlanResult, file_stats_delta};
+use super::{CrcTarget, default_size_boundaries};
+use crate::action_reconciliation::plan::VERSION;
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
+use crate::actions::fields::{CARDINALITY, DELETION_VECTOR, OPERATION, PATH, SIZE};
+use crate::actions::{ADD_NAME, COMMIT_INFO_NAME, REMOVE_NAME};
+use crate::crc::file_stats::{
+    APPLY_ALL_OPERATIONS, FileStatsPolicy, IGNORE_ADDS_OPERATIONS, IGNORE_REMOVES_OPERATIONS,
+};
+use crate::crc::{Crc, CrcDelta, tracks_dv_stats};
+use crate::expressions::{Expression as Expr, Predicate, Scalar, col, column_name, lit, null_lit};
+use crate::path::ParsedLogPath;
+use crate::plans::ir::nodes::ScanFile;
+use crate::plans::{Plan, PlanBuilder, PlanExecutor, PlanExecutorExt};
+use crate::schema::{
+    DataType, SchemaRef, StructField, ToSchema as _, lazy_schema_ref, schema, schema_ref,
+};
+use crate::{KernelError, KernelResult, Version};
+
+static TAIL_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    (file_action_field(ADD_NAME)),
+    (file_action_field(REMOVE_NAME)),
+    nullable COMMIT_INFO_NAME: { nullable OPERATION: STRING },
+    nullable VERSION: LONG,
+};
+
+/// The plan that aggregates `commits`, the commit files right after `base`, in ascending order
+/// without gaps.
+pub(crate) fn plan(base: &Crc, commits: &[ParsedLogPath]) -> KernelResult<Plan> {
+    validate_commits(base.version, commits)?;
+    let files = commits
+        .iter()
+        .map(|commit| {
+            Ok(ScanFile {
+                meta: commit.location.clone(),
+                file_constants: vec![Scalar::Long(commit.version_as_i64()?)],
+            })
+        })
+        .collect::<KernelResult<Vec<_>>>()?;
+    // TODO: Cache each commit file's operation, keyed by its path, filled by `commit_policies`
+    // and by Kernel's own commits. For cached commits, drop the ignored adds and removes with
+    // `version IN (...)` filters before aggregation, and group them by a NULL version so the
+    // output stays bounded. Skip a cached commit's file when nothing in it counts.
+    let operation = col!(COMMIT_INFO_NAME, OPERATION);
+    PlanBuilder::scan_json(files, &[VERSION], TAIL_SCHEMA.clone())?
+        .project(
+            Expr::struct_from([
+                action_kind(&operation),
+                Expr::coalesce([col!(ADD_NAME, SIZE), col!(REMOVE_NAME, SIZE)]),
+                Expr::coalesce([
+                    col!(ADD_NAME, DELETION_VECTOR, CARDINALITY),
+                    col!(REMOVE_NAME, DELETION_VECTOR, CARDINALITY),
+                ]),
+                operation,
+                col!(VERSION),
+            ]),
+            schema_ref! {
+                nullable KIND: LONG,
+                nullable SIZE: LONG,
+                nullable DV_CARDINALITY: LONG,
+                nullable OPERATION: STRING,
+                nullable VERSION: LONG,
+            },
+        )?
+        .filter(col!(KIND).is_not_null())?
+        .project_patch(|patch| append_buckets(patch, &size_boundaries(base)))?
+        .aggregate_by(
+            [
+                column_name!(KIND),
+                column_name!(SIZE_BUCKET),
+                column_name!(DV_BUCKET),
+                column_name!(VERSION),
+            ],
+            file_aggregates,
+        )?
+        .build()
+}
+
+/// Advances `base` to `target` over `commits`: runs [`plan`] on `executor`, builds the delta with
+/// [`into_crc_delta`] and applies it.
+pub(crate) fn build_crc(
+    executor: &dyn PlanExecutor,
+    base: &Crc,
+    target: CrcTarget,
+    commits: &[ParsedLogPath],
+) -> KernelResult<Crc> {
+    if commits.last().map(|commit| commit.version) != Some(target.version) {
+        return Err(KernelError::internal_error(format!(
+            "the incremental CRC's commits don't end at version {}",
+            target.version
+        )));
+    }
+    let rows = executor.execute_plan_into(plan(base, commits)?)?;
+    let version = target.version;
+    let delta = into_crc_delta(rows, base, target)?;
+    Ok(base.clone().apply(delta, version))
+}
+
+/// The [`CrcDelta`] of the commits after `base`, ending at `target`.
+///
+/// Fails on a file action with a negative size or DV cardinality and on an add without a size. A
+/// remove without a size, or an operation without a known policy, makes the delta not
+/// incremental-safe.
+fn into_crc_delta(
+    rows: Vec<DeclarativeCrcPlanResult>,
+    base: &Crc,
+    target: CrcTarget,
+) -> KernelResult<CrcDelta> {
+    let mut safe = true;
+    let mut unsupported_operation = None;
+    let policies = commit_policies(&rows)?;
+    let (mut added, mut removed) = (vec![], vec![]);
+    for row in rows {
+        let Some(kind @ (kind::ADD | kind::REMOVE)) = row.kind else {
+            continue;
+        };
+        let version = row.commit_version()?;
+        let (policy, operation) = policies.get(&version).map_or(
+            (FileStatsPolicy::Unsupported, None),
+            |(policy, operation)| (*policy, operation.as_deref()),
+        );
+        match policy {
+            FileStatsPolicy::IgnoreAdds if kind == kind::ADD => continue,
+            FileStatsPolicy::IgnoreRemoves if kind == kind::REMOVE => continue,
+            FileStatsPolicy::Unsupported => {
+                safe = false;
+                if unsupported_operation.is_none() {
+                    unsupported_operation = operation.map(str::to_owned);
+                }
+                continue;
+            }
+            FileStatsPolicy::ApplyAll
+            | FileStatsPolicy::IgnoreAdds
+            | FileStatsPolicy::IgnoreRemoves => {}
+        }
+        if row.size_bucket == Some(-1) || row.dv_bucket == Some(-1) {
+            return Err(invalid_file());
+        }
+        if row.size_bucket.is_none() {
+            if kind == kind::ADD {
+                return Err(invalid_file());
+            }
+            // Only a remove may omit its size, which leaves the file statistics indeterminate.
+            safe = false;
+            continue;
+        }
+        if kind == kind::ADD {
+            added.push(row);
+        } else {
+            removed.push(row);
+        }
+    }
+    let base_boundaries = base
+        .file_stats()
+        .and_then(|stats| stats.file_size_histogram())
+        .map(|histogram| histogram.sorted_bin_boundaries());
+    let mut file_stats = file_stats_delta(&added, &removed, base_boundaries)?;
+    if !tracks_base_dv_stats(base, &target) {
+        file_stats.deletion_vector_stats = None;
+    }
+    Ok(CrcDelta {
+        file_stats,
+        is_incremental_safe: safe,
+        unsupported_operation,
+        ..target.into_delta()
+    })
+}
+
+/// Checks that `commits` start right after `base_version` and have no gaps.
+fn validate_commits(base_version: Version, commits: &[ParsedLogPath]) -> KernelResult<()> {
+    if commits.is_empty() {
+        return Err(KernelError::ChecksumWriteUnsupported(format!(
+            "Cannot advance the CRC at version {base_version}: no commits after it"
+        )));
+    }
+    for (expected, commit) in (base_version + 1..).zip(commits) {
+        if commit.version != expected {
+            return Err(KernelError::ChecksumWriteUnsupported(format!(
+                "Cannot advance the CRC at version {base_version}: expected commit {expected}, \
+                 got {}",
+                commit.version
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn file_action_field(name: &str) -> StructField {
+    StructField::nullable(
+        name,
+        schema! {
+            nullable PATH: STRING,
+            nullable SIZE: LONG,
+            nullable DELETION_VECTOR: (DeletionVectorDescriptor::to_schema()),
+        },
+    )
+}
+
+fn action_kind(operation: &Expr) -> Expr {
+    let known = [
+        IGNORE_ADDS_OPERATIONS,
+        IGNORE_REMOVES_OPERATIONS,
+        APPLY_ALL_OPERATIONS,
+    ]
+    .concat();
+    let cases = [
+        (col!(ADD_NAME, PATH).is_not_null(), lit(kind::ADD)),
+        (col!(REMOVE_NAME, PATH).is_not_null(), lit(kind::REMOVE)),
+        (is_one_of(operation, &known), lit(kind::COMMIT)),
+        (operation.clone().is_not_null(), lit(kind::UNKNOWN_COMMIT)),
+    ];
+    Expr::case_when(cases, null_lit(DataType::LONG))
+}
+
+/// Each commit's file statistics policy and operation, from its `commitInfo` row. A commit
+/// without one has no entry.
+// TODO: Record these operations in the commit operation cache (see `plan`), and sum the bins of
+// cached commits, which have no version and were filtered in the plan, without a policy.
+fn commit_policies(
+    rows: &[DeclarativeCrcPlanResult],
+) -> KernelResult<HashMap<Version, (FileStatsPolicy, Option<String>)>> {
+    let mut policies = HashMap::new();
+    for row in rows {
+        let Some(kind @ (kind::COMMIT | kind::UNKNOWN_COMMIT)) = row.kind else {
+            continue;
+        };
+        let policy = match (kind, row.operation.as_deref()) {
+            (kind::COMMIT, Some(operation)) => FileStatsPolicy::for_operation(operation),
+            _ => FileStatsPolicy::Unsupported,
+        };
+        policies.insert(row.commit_version()?, (policy, row.operation.clone()));
+    }
+    Ok(policies)
+}
+
+fn invalid_file() -> KernelError {
+    KernelError::ChecksumWriteUnsupported(
+        "Cannot resolve a CRC to write: a file action has an invalid size or DV".to_owned(),
+    )
+}
+
+/// Whether `value` equals one of `options`. An empty list matches nothing.
+fn is_one_of(value: &Expr, options: &[&str]) -> Predicate {
+    Predicate::or_from(options.iter().map(|option| value.clone().eq(lit(*option))))
+}
+
+/// The file-size bin boundaries of `base`'s histogram, or the default ones.
+fn size_boundaries(base: &Crc) -> Vec<i64> {
+    base.file_stats()
+        .and_then(|stats| stats.file_size_histogram())
+        .map(|histogram| histogram.sorted_bin_boundaries().to_vec())
+        .unwrap_or_else(default_size_boundaries)
+}
+
+/// Whether the delta advances DV statistics: when the table tracks them at `target` and `base`
+/// has any of them for [`Crc::apply`] to advance.
+fn tracks_base_dv_stats(base: &Crc, target: &CrcTarget) -> bool {
+    tracks_dv_stats(&target.protocol, &target.metadata)
+        && (base.num_deletion_vectors_opt.is_some()
+            || base.num_deleted_records_opt.is_some()
+            || base.deleted_record_counts_histogram_opt.is_some())
+}
