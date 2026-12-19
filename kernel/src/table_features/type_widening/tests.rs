@@ -1,0 +1,287 @@
+use std::error::Error as _;
+
+use rstest::rstest;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::Error;
+use crate::error::DeltaErrorCondition;
+use crate::schema::ArrayType;
+use crate::unit_test_utils::{MockProtocolBuilder, MockTableConfigurationBuilder};
+
+fn data_type(name: &str) -> DataType {
+    serde_json::from_value(json!(name)).unwrap()
+}
+
+fn recording(name: &str, data_type: impl Into<DataType>, type_changes: Value) -> StructField {
+    let type_changes_key = ColumnMetadataKey::TypeChanges.as_ref();
+    StructField::nullable(name, data_type)
+        .add_metadata([(type_changes_key, MetadataValue::Other(type_changes))])
+}
+
+fn load(
+    field: StructField,
+    features: impl IntoIterator<Item = TableFeature>,
+) -> Result<TableConfiguration> {
+    MockTableConfigurationBuilder::new()
+        .with_schema(StructType::try_new([field]).unwrap())
+        .with_protocol(MockProtocolBuilder::new().with_features(features).build())
+        .try_build()
+}
+
+#[test]
+fn protocol_widenings_are_exactly_the_type_widening_feature_list() {
+    // GIVEN: primitive types and the widenings the type widening protocol lists between them.
+    let types = [
+        "byte",
+        "short",
+        "integer",
+        "long",
+        "float",
+        "double",
+        "date",
+        "timestamp",
+        "timestamp_ntz",
+        "string",
+        "boolean",
+        "binary",
+        "decimal(5,2)",
+        "decimal(7,2)",
+        "decimal(7,4)",
+        "decimal(10,0)",
+        "decimal(20,0)",
+    ];
+    let widenings = [
+        ("byte", "short"),
+        ("byte", "integer"),
+        ("byte", "long"),
+        ("byte", "double"),
+        ("byte", "decimal(10,0)"),
+        ("byte", "decimal(20,0)"),
+        ("short", "integer"),
+        ("short", "long"),
+        ("short", "double"),
+        ("short", "decimal(10,0)"),
+        ("short", "decimal(20,0)"),
+        ("integer", "long"),
+        ("integer", "double"),
+        ("integer", "decimal(10,0)"),
+        ("integer", "decimal(20,0)"),
+        ("long", "decimal(20,0)"),
+        ("float", "double"),
+        ("date", "timestamp_ntz"),
+        ("decimal(5,2)", "decimal(7,2)"),
+        ("decimal(5,2)", "decimal(7,4)"),
+        ("decimal(10,0)", "decimal(20,0)"),
+    ];
+    // WHEN: every ordered pair of types is checked.
+    // THEN: exactly the listed widenings and identity changes are allowed.
+    for from in types {
+        for to in types {
+            let expected = from == to || widenings.contains(&(from, to));
+            let allowed = is_allowed_type_change(&data_type(from), &data_type(to));
+            assert_eq!(allowed, expected, "{from} -> {to}");
+        }
+    }
+    // Identity changes of non-primitive types, which writers may record, are allowed too.
+    assert!(is_allowed_type_change(
+        &data_type("variant"),
+        &data_type("variant")
+    ));
+}
+
+fn change(from: &str, to: &str, field_path: Option<&str>) -> Value {
+    let mut entry = json!({"fromType": from, "toType": to});
+    if let Some(field_path) = field_path {
+        entry["fieldPath"] = json!(field_path);
+    }
+    json!([entry])
+}
+
+#[test]
+fn readable_type_changes_load() {
+    let type_changes = json!([
+        {"fromType": "byte", "toType": "integer"},
+        {"fromType": "integer", "toType": "long", "tableVersion": 1},
+        {"fromType": "char(3)", "toType": "varchar(5)"},
+    ]);
+    let field = recording("a", DataType::LONG, type_changes);
+    load(field, Some(TableFeature::TypeWidening)).unwrap();
+}
+
+#[test]
+fn empty_type_changes_load() {
+    let field = recording("a", DataType::LONG, json!([]));
+    load(field, Some(TableFeature::TypeWidening)).unwrap();
+}
+
+#[rstest]
+#[case::tinyint("TinyInt", Some(DataType::BYTE))]
+#[case::byte("byte", Some(DataType::BYTE))]
+#[case::smallint("SMALLINT", Some(DataType::SHORT))]
+#[case::short("short", Some(DataType::SHORT))]
+#[case::int(" int ", Some(DataType::INTEGER))]
+#[case::integer("integer", Some(DataType::INTEGER))]
+#[case::bigint("BIGINT", Some(DataType::LONG))]
+#[case::long("long", Some(DataType::LONG))]
+#[case::float("float", Some(DataType::FLOAT))]
+#[case::real("Real", Some(DataType::FLOAT))]
+#[case::double("DOUBLE", Some(DataType::DOUBLE))]
+#[case::boolean("boolean", Some(DataType::BOOLEAN))]
+#[case::string("String", Some(DataType::STRING))]
+#[case::char("char(3)", Some(DataType::STRING))]
+#[case::character("CHARACTER(3)", Some(DataType::STRING))]
+#[case::varchar("varchar( 5 )", Some(DataType::STRING))]
+#[case::binary("binary", Some(DataType::BINARY))]
+#[case::date("date", Some(DataType::DATE))]
+#[case::timestamp("timestamp", Some(DataType::TIMESTAMP))]
+#[case::timestamp_ltz("TIMESTAMP_LTZ", Some(DataType::TIMESTAMP))]
+#[case::timestamp_ntz("timestamp_ntz", Some(DataType::TIMESTAMP_NTZ))]
+#[case::bare_numeric("numeric", Some(DataType::decimal(10, 0).unwrap()))]
+#[case::decimal_precision("decimal(12)", Some(DataType::decimal(12, 0).unwrap()))]
+#[case::decimal_spaced("DECIMAL (10, 2)", Some(DataType::decimal(10, 2).unwrap()))]
+#[case::dec("dec(7,2)", Some(DataType::decimal(7, 2).unwrap()))]
+#[case::unknown_name("int32", None)]
+#[case::char_without_length("char", None)]
+#[case::varchar_with_a_name("varchar(n)", None)]
+#[case::unclosed("varchar(5", None)]
+#[case::int_with_arguments("int(5)", None)]
+#[case::decimal_with_three_arguments("decimal(10,2,1)", None)]
+#[case::decimal_out_of_range("decimal(39,0)", None)]
+#[case::nested_type("array<int>", None)]
+fn type_names_parse_like_spark_sql(#[case] name: &str, #[case] expected: Option<DataType>) {
+    assert_eq!(parse_type_name(name), expected);
+}
+
+#[rstest]
+#[case::not_an_array(json!("x"), "non-array")]
+#[case::missing_to_type(json!([{"fromType": "integer"}]), "missing field `toType`")]
+#[case::not_a_type_name(change("int32", "long", None), "invalid")]
+#[case::char_without_length(change("char(n)", "string", None), "invalid")]
+#[case::varchar_without_paren(change("varchar(5", "string", None), "invalid")]
+fn malformed_type_changes_fail_to_load(#[case] type_changes: Value, #[case] expected: &str) {
+    // GIVEN: a field whose `delta.typeChanges` is not an array, or holds an entry that
+    // can't be read.
+    let type_changes = match type_changes {
+        Value::String(value) => MetadataValue::String(value),
+        other => MetadataValue::Other(other),
+    };
+    let field = StructField::nullable("a", DataType::LONG)
+        .add_metadata([(ColumnMetadataKey::TypeChanges.as_ref(), type_changes)]);
+    // WHEN: a type widening table with that field is loaded.
+    let error = load(field, Some(TableFeature::TypeWidening)).unwrap_err();
+    // THEN: the load fails with a schema error that names the problem.
+    let Error::Kernel(error) = error else {
+        panic!("expected a Kernel error, got {error:?}");
+    };
+    let KernelError::Schema(message) = error.without_backtrace() else {
+        panic!("expected a schema error, got {error:?}");
+    };
+    assert!(message.contains(expected), "unexpected error: {message}");
+}
+
+fn assert_unsupported_type_change(error: Error, path: &[&str], from: DataType, to: DataType) {
+    let Error::Delta(error) = error else {
+        panic!("expected a Delta error, got {error:?}");
+    };
+    assert_eq!(
+        error.condition(),
+        DeltaErrorCondition::DeltaUnsupportedTypeChangeInSchema
+    );
+    let source =
+        (error.source().unwrap().downcast_ref::<KernelError>()).map(KernelError::without_backtrace);
+    let Some(KernelError::UnsupportedTypeChange {
+        field_path,
+        from_type,
+        to_type,
+    }) = source
+    else {
+        panic!("expected an unsupported type change, got {source:?}");
+    };
+    assert_eq!(*field_path, ColumnName::new(path.iter().copied()));
+    assert_eq!((**from_type).clone(), from);
+    assert_eq!((**to_type).clone(), to);
+}
+
+#[rstest]
+#[case::narrowing(None, "long", "integer", &["a"])]
+#[case::preview_narrow_decimal(None, "byte", "decimal(4,1)", &["a"])]
+#[case::long_to_double(None, "long", "double", &["a"])]
+#[case::array_element(Some("element"), "string", "integer", &["a", "element"])]
+#[case::map_key(Some("key"), "string", "integer", &["a", "key"])]
+#[case::map_value(Some("value"), "string", "integer", &["a", "value"])]
+#[case::nested_map_value(Some("element.value"), "string", "integer", &["a", "element", "value"])]
+fn unsupported_type_changes_fail_to_load(
+    #[case] field_path: Option<&str>,
+    #[case] from: &str,
+    #[case] to: &str,
+    #[case] path: &[&str],
+    #[values(
+        vec![TableFeature::TypeWidening],
+        vec![TableFeature::TypeWideningPreview],
+        vec![TableFeature::TypeWidening, TableFeature::IcebergCompatV2]
+    )]
+    features: Vec<TableFeature>,
+) {
+    // GIVEN: field `a` records a change the protocol doesn't allow, optionally at a `fieldPath`
+    // inside it.
+    let field = recording("a", DataType::LONG, change(from, to, field_path));
+    // WHEN: a table with stable or preview type widening, possibly also IcebergCompatV2, is loaded.
+    let error = load(field, features).unwrap_err();
+    // THEN: it fails with DELTA_UNSUPPORTED_TYPE_CHANGE_IN_SCHEMA, whose typed source names the
+    // owning field joined with the `fieldPath` segments, and both types.
+    assert_unsupported_type_change(error, path, data_type(from), data_type(to));
+}
+
+#[rstest]
+#[case::varchar("varchar(5)", "integer", DataType::STRING, DataType::INTEGER)]
+#[case::bigint_int("BIGINT", "INT", DataType::LONG, DataType::INTEGER)]
+#[case::double_real("double", "REAL", DataType::DOUBLE, DataType::FLOAT)]
+#[case::numeric_dec(
+    "NUMERIC(7,2)", "DEC(5,2)", DataType::decimal(7, 2).unwrap(), DataType::decimal(5, 2).unwrap()
+)]
+fn unsupported_changes_with_type_name_aliases_report_the_parsed_types(
+    #[case] from: &str,
+    #[case] to: &str,
+    #[case] from_type: DataType,
+    #[case] to_type: DataType,
+) {
+    // GIVEN: field `a` records a change the protocol doesn't allow, written with type name aliases.
+    let field = recording("a", DataType::INTEGER, change(from, to, None));
+    // WHEN: the type widening table is loaded.
+    let error = load(field, Some(TableFeature::TypeWidening)).unwrap_err();
+    // THEN: the rejected change's source reports the types the aliases name.
+    assert_unsupported_type_change(error, &["a"], from_type, to_type);
+}
+
+#[test]
+fn unsupported_type_change_of_a_struct_in_an_array_names_the_nested_field() {
+    // GIVEN: struct field `x`, inside the elements of array `a`, records `long -> integer`.
+    let x = recording("x", DataType::INTEGER, change("long", "integer", None));
+    let element = StructType::try_new([x]).unwrap();
+    let field = StructField::nullable("a", ArrayType::new(element, true));
+    // WHEN: the type widening table is loaded.
+    let error = load(field, Some(TableFeature::TypeWidening)).unwrap_err();
+    // THEN: the rejected change's path is `a.element.x`.
+    assert_unsupported_type_change(
+        error,
+        &["a", "element", "x"],
+        DataType::LONG,
+        DataType::INTEGER,
+    );
+}
+
+#[rstest]
+fn only_tables_supporting_type_widening_are_checked(
+    #[values(TableFeature::TypeWidening, TableFeature::TypeWideningPreview)] feature: TableFeature,
+) {
+    // GIVEN: field `a` records `long -> integer`, which the protocol doesn't allow.
+    let field = || recording("a", DataType::INTEGER, change("long", "integer", None));
+    // WHEN: the table's protocol supports neither type widening feature.
+    // THEN: the annotation isn't checked and the table loads.
+    load(field(), None).unwrap();
+    // WHEN: the protocol supports stable or preview type widening.
+    // THEN: the load fails with DELTA_UNSUPPORTED_TYPE_CHANGE_IN_SCHEMA.
+    let error = load(field(), Some(feature)).unwrap_err();
+    assert_unsupported_type_change(error, &["a"], DataType::LONG, DataType::INTEGER);
+}

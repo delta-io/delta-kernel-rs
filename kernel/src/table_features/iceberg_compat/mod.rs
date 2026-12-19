@@ -10,10 +10,11 @@ pub(crate) mod v3;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 pub(crate) mod v4;
 
+use crate::expressions::ColumnName;
 use crate::schema::PrimitiveType::{Byte, Decimal, Double, Float, Integer, Long, Short};
-use crate::schema::{ColumnMetadataKey, DataType, MetadataValue, StructField};
+use crate::schema::{ColumnMetadataKey, DataType, StructField};
 use crate::table_configuration::TableConfiguration;
-use crate::table_features::TableFeature;
+use crate::table_features::{TableFeature, TypeChange};
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::{KernelError, KernelResult};
 
@@ -222,13 +223,6 @@ impl<'a> SchemaTransform<'a> for LegacyNestedIdsVisitor {
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TypeChange {
-    from_type: DataType,
-    to_type: DataType,
-}
-
 /// The widenings legal under Iceberg V2, and therefore under `icebergCompatV1`/`V2`.
 /// `icebergCompatV3` currently also permits exactly this set; if V3 ever allows additional
 /// widenings those must be added separately, not by expanding this list.
@@ -246,79 +240,18 @@ fn is_iceberg_allowed_type_change(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-struct TypeChangesValidator {
-    path: Vec<String>,
+/// The error for a recorded type change that Iceberg schema evolution doesn't allow.
+fn iceberg_type_change_error(
     version: IcebergCompatVersion,
-}
-
-impl TypeChangesValidator {
-    fn validate_field_type_changes(&self, field: &StructField) -> KernelResult<()> {
-        let type_changes_key = ColumnMetadataKey::TypeChanges.as_ref();
-        let Some(metadata) = field.metadata().get(type_changes_key) else {
-            return Ok(());
-        };
-        let path = self.path.join(".");
-        let MetadataValue::Other(value) = metadata else {
-            return Err(KernelError::schema(format!(
-                "Field '{path}' has a non-array `{type_changes_key}` annotation: \
-                 {metadata}"
-            )));
-        };
-        let type_changes: Vec<TypeChange> = serde_json::from_value(value.clone()).map_err(|e| {
-            KernelError::schema(format!(
-                "Field '{path}' has an invalid `{type_changes_key}` annotation: {e}"
-            ))
-        })?;
-        for type_change in type_changes {
-            if !is_iceberg_allowed_type_change(&type_change.from_type, &type_change.to_type) {
-                return Err(KernelError::schema(format!(
-                    "{} does not support type change on field '{path}': {} -> {}",
-                    self.version.as_table_feature(),
-                    type_change.from_type,
-                    type_change.to_type
-                )));
-            }
-        }
-        Ok(())
-    }
-}
-
-impl<'a> SchemaTransform<'a> for TypeChangesValidator {
-    transform_output_type!(|'a, T| KernelResult<()>);
-
-    fn transform_struct_field(&mut self, field: &'a StructField) -> KernelResult<()> {
-        self.path.push(field.name().clone());
-        let result = self
-            .validate_field_type_changes(field)
-            .and_then(|_| self.recurse_into_struct_field(field));
-        self.path.pop();
-        result
-    }
-
-    fn transform_array_element(&mut self, etype: &'a DataType) -> KernelResult<()> {
-        self.path.push("element".to_string());
-        let result = self.transform(etype);
-        self.path.pop();
-        result
-    }
-
-    fn transform_map_key(&mut self, ktype: &'a DataType) -> KernelResult<()> {
-        self.path.push("key".to_string());
-        let result = self.transform(ktype);
-        self.path.pop();
-        result
-    }
-
-    fn transform_map_value(&mut self, vtype: &'a DataType) -> KernelResult<()> {
-        self.path.push("value".to_string());
-        let result = self.transform(vtype);
-        self.path.pop();
-        result
-    }
-
-    fn transform_variant(&mut self, _stype: &'a crate::schema::StructType) -> KernelResult<()> {
-        Ok(())
-    }
+    owning_path: &ColumnName,
+    change: &TypeChange,
+) -> KernelError {
+    KernelError::schema(format!(
+        "{} does not support type change on field '{owning_path}': {} -> {}",
+        version.as_table_feature(),
+        change.from_type,
+        change.to_type,
+    ))
 }
 
 #[cfg(test)]

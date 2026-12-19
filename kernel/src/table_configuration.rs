@@ -43,7 +43,7 @@ use crate::table_features::{
     TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature, V2_VALIDATOR, V3_VALIDATOR,
     check_reader_version_range, column_mapping_mode, extract_enabled_reader_features,
     get_any_level_column_physical_name, snapshot_load_only, validate_iceberg_compat_if_needed,
-    validate_timestamp_ntz_feature_support,
+    validate_timestamp_ntz_feature_support, validate_type_changes_readable,
 };
 use crate::table_properties::{COLUMN_MAPPING_MODE, TableProperties};
 use crate::transforms::SchemaTransform as _;
@@ -519,6 +519,7 @@ impl TableConfiguration {
         validate_variant_type_feature_support(&table_config)?;
         validate_file_type_feature_support(&table_config)?;
         validate_collations_feature_support(&table_config)?;
+        validate_type_changes_readable(&table_config)?;
         // Reject corrupt column-default metadata (a non-string `CURRENT_DEFAULT`, or a non-`NULL`
         // default on a Variant column) and retain whether the validated schema declares any column
         // defaults.
