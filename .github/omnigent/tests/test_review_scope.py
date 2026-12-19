@@ -863,7 +863,7 @@ class GitReviewScopeTest(unittest.TestCase):
         steps = {
             step["name"]: step["run"]
             for job in yaml.safe_load(workflow.read_text())["jobs"].values()
-            for step in job["steps"] if "name" in step and "run" in step
+            for step in job.get("steps", ()) if "name" in step and "run" in step
         }
         runtime = steps["Validate AI reviewer runtime"]
         checks = runtime[runtime.index("for excluded in ("):runtime.index("guidance_line,")]
