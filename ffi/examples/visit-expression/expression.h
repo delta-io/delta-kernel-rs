@@ -34,6 +34,7 @@ enum OpType {
   Distinct,
   In,
   MapHasKey,
+  MumblingBitmapContains,
 };
 enum LitType {
   Integer,
@@ -230,6 +231,7 @@ DEFINE_BINOP(visit_expr_eq, Equal)
 DEFINE_BINOP(visit_expr_distinct, Distinct)
 DEFINE_BINOP(visit_expr_in, In)
 DEFINE_BINOP(visit_expr_map_has_key, MapHasKey)
+DEFINE_BINOP(visit_expr_mumbling_bitmap_contains, MumblingBitmapContains)
 #undef DEFINE_BINOP
 
 /*************************************************************
@@ -566,6 +568,7 @@ ExpressionItemList construct_expression(SharedExpression* expression) {
     .visit_distinct = visit_expr_distinct,
     .visit_in = visit_expr_in,
     .visit_map_has_key = visit_expr_map_has_key,
+    .visit_mumbling_bitmap_contains = visit_expr_mumbling_bitmap_contains,
     .visit_add = visit_expr_add,
     .visit_minus = visit_expr_minus,
     .visit_multiply = visit_expr_multiply,
@@ -624,6 +627,7 @@ ExpressionItemList construct_predicate(SharedPredicate* predicate) {
     .visit_distinct = visit_expr_distinct,
     .visit_in = visit_expr_in,
     .visit_map_has_key = visit_expr_map_has_key,
+    .visit_mumbling_bitmap_contains = visit_expr_mumbling_bitmap_contains,
     .visit_add = visit_expr_add,
     .visit_minus = visit_expr_minus,
     .visit_multiply = visit_expr_multiply,
