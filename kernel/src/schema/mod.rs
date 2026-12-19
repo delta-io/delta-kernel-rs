@@ -2103,6 +2103,12 @@ pub enum PrimitiveType {
     Short,
     /// i8: 1-byte signed integer number. Range: -128 to 127
     Byte,
+    /// IEEE 754 half-precision (16-bit) floating-point number (`f16`).
+    ///
+    /// Requires the `float16-in-dev` Cargo feature. A table with a column of this type
+    /// must support the `float16-dev` table feature.
+    #[cfg(feature = "float16-in-dev")]
+    Float16,
     /// f32: 4-byte single-precision floating-point numbers
     Float,
     /// f64: 8-byte double-precision floating-point numbers
@@ -2164,27 +2170,30 @@ impl PrimitiveType {
     ///
     /// Widening rules:
     /// - Integer widening: byte -> short -> int -> long (Delta protocol type widening)
-    /// - Float widening: float -> double (Delta protocol type widening)
+    /// - Float widening: float16 -> float -> double (float -> double is Delta protocol type
+    ///   widening; float16 widening requires the `float16-in-dev` Cargo feature)
     /// - Timestamp interchangeability: Timestamp <-> TimestampNtz (both are i64 microseconds since
     ///   epoch, differing only in timezone semantics; this is a physical read accommodation, not a
     ///   Delta protocol type widening rule)
     #[internal_api]
     pub(crate) fn can_widen_to(&self, target: &Self) -> bool {
         use PrimitiveType::*;
-        matches!(
-            (self, target),
+        match (self, target) {
             // Integer widening: smaller types can be read as larger ones
             (Byte, Short | Integer | Long)
-                | (Short, Integer | Long)
-                | (Integer, Long)
-                // Float widening: float can be read as double
-                | (Float, Double)
-                // Timestamp equivalence: both are i64 microseconds since epoch, differing only
-                // in timezone semantics. The parquet representation is identical, so reading
-                // one as the other is safe at the data layer.
-                | (Timestamp, TimestampNtz)
-                | (TimestampNtz, Timestamp)
-        )
+            | (Short, Integer | Long)
+            | (Integer, Long)
+            // Float widening: smaller float types can be read as larger ones
+            | (Float, Double)
+            // Timestamp equivalence: both are i64 microseconds since epoch, differing only
+            // in timezone semantics. The parquet representation is identical, so reading
+            // one as the other is safe at the data layer.
+            | (Timestamp, TimestampNtz)
+            | (TimestampNtz, Timestamp) => true,
+            #[cfg(feature = "float16-in-dev")]
+            (Float16, Float | Double) => true,
+            _ => false,
+        }
     }
 
     /// Returns `true` if `self` can back `target` in the given checkpoint field.
@@ -2466,6 +2475,8 @@ impl<'de> serde::Deserialize<'de> for PrimitiveType {
             "integer" => Ok(PrimitiveType::Integer),
             "short" => Ok(PrimitiveType::Short),
             "byte" => Ok(PrimitiveType::Byte),
+            #[cfg(feature = "float16-in-dev")]
+            "float16" => Ok(PrimitiveType::Float16),
             "float" => Ok(PrimitiveType::Float),
             "double" => Ok(PrimitiveType::Double),
             "boolean" => Ok(PrimitiveType::Boolean),
@@ -2548,6 +2559,8 @@ impl Display for PrimitiveType {
             PrimitiveType::Integer => write!(f, "integer"),
             PrimitiveType::Short => write!(f, "short"),
             PrimitiveType::Byte => write!(f, "byte"),
+            #[cfg(feature = "float16-in-dev")]
+            PrimitiveType::Float16 => write!(f, "float16"),
             PrimitiveType::Float => write!(f, "float"),
             PrimitiveType::Double => write!(f, "double"),
             PrimitiveType::Boolean => write!(f, "boolean"),
@@ -2725,6 +2738,10 @@ impl DataType {
     pub const INTEGER: Self = DataType::Primitive(PrimitiveType::Integer);
     pub const SHORT: Self = DataType::Primitive(PrimitiveType::Short);
     pub const BYTE: Self = DataType::Primitive(PrimitiveType::Byte);
+    /// IEEE 754 half-precision (16-bit) floating-point number. See [`PrimitiveType::Float16`]
+    /// for its representation and table-feature requirements.
+    #[cfg(feature = "float16-in-dev")]
+    pub const FLOAT16: Self = DataType::Primitive(PrimitiveType::Float16);
     pub const FLOAT: Self = DataType::Primitive(PrimitiveType::Float);
     pub const DOUBLE: Self = DataType::Primitive(PrimitiveType::Double);
     pub const BOOLEAN: Self = DataType::Primitive(PrimitiveType::Boolean);
@@ -3851,6 +3868,7 @@ mod tests {
     #[case("integer", DataType::INTEGER)]
     #[case("short", DataType::SHORT)]
     #[case("byte", DataType::BYTE)]
+    #[cfg_attr(feature = "float16-in-dev", case("float16", DataType::FLOAT16))]
     #[case("float", DataType::FLOAT)]
     #[case("double", DataType::DOUBLE)]
     #[case("boolean", DataType::BOOLEAN)]
@@ -3951,6 +3969,7 @@ mod tests {
     #[case("\"integer\"", DataType::INTEGER)]
     #[case("\"short\"", DataType::SHORT)]
     #[case("\"byte\"", DataType::BYTE)]
+    #[cfg_attr(feature = "float16-in-dev", case("\"float16\"", DataType::FLOAT16))]
     #[case("\"float\"", DataType::FLOAT)]
     #[case("\"double\"", DataType::DOUBLE)]
     #[case("\"boolean\"", DataType::BOOLEAN)]

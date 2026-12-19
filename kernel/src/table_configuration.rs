@@ -34,6 +34,8 @@ use crate::schema::{
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::table_features::V4_VALIDATOR;
+#[cfg(feature = "float16-in-dev")]
+use crate::table_features::validate_float16_feature_support;
 #[cfg(feature = "geo-type-in-dev")]
 use crate::table_features::validate_geospatial_feature_support;
 use crate::table_features::{
@@ -543,6 +545,9 @@ impl TableConfiguration {
             &V4_VALIDATOR,
             IcebergCompatValidationContext::TableConfiguration,
         )?;
+
+        #[cfg(feature = "float16-in-dev")]
+        validate_float16_feature_support(&table_config)?;
 
         Ok(table_config)
     }
@@ -2602,6 +2607,30 @@ mod test {
         assert!(
             result.is_ok(),
             "Should succeed when TIMESTAMP_NTZ is used with required features"
+        );
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[test]
+    fn test_float16_validation_integration() {
+        let schema = schema_ref! { nullable "f16": FLOAT16 };
+        let config = |features: &[TableFeature]| {
+            MockTableConfigurationBuilder::new()
+                .with_schema(schema.clone())
+                .with_protocol(MockProtocolBuilder::new().with_features(features).build())
+                .try_build()
+        };
+
+        let result = config(&[]);
+        assert_result_error_with_message(
+            result,
+            "Unsupported: Table contains FLOAT16 columns but does not have the required 'float16-dev' feature in reader and writer features",
+        );
+
+        let result = config(&[TableFeature::Float16Dev]);
+        assert!(
+            result.is_ok(),
+            "Should succeed when FLOAT16 is used with required features"
         );
     }
 

@@ -40,6 +40,7 @@ enum LitType {
   Long,
   Short,
   Byte,
+  Float16,
   Float,
   Double,
   String,
@@ -175,6 +176,7 @@ struct Literal {
     int64_t long_data;
     int16_t short_data;
     int8_t byte_data;
+    uint16_t float16_bits; // raw IEEE 754 binary16 bits
     float float_data;
     double double_data;
     bool boolean_data;
@@ -248,6 +250,7 @@ DEFINE_SIMPLE_SCALAR(visit_expr_int_literal, Integer, int32_t, integer_data);
 DEFINE_SIMPLE_SCALAR(visit_expr_long_literal, Long, int64_t, long_data);
 DEFINE_SIMPLE_SCALAR(visit_expr_short_literal, Short, int16_t, short_data);
 DEFINE_SIMPLE_SCALAR(visit_expr_byte_literal, Byte, int8_t, byte_data);
+DEFINE_SIMPLE_SCALAR(visit_expr_float16_literal, Float16, uint16_t, float16_bits);
 DEFINE_SIMPLE_SCALAR(visit_expr_float_literal, Float, float, float_data);
 DEFINE_SIMPLE_SCALAR(visit_expr_double_literal, Double, double, double_data);
 DEFINE_SIMPLE_SCALAR(visit_expr_boolean_literal, Boolean, _Bool, boolean_data);
@@ -538,6 +541,7 @@ ExpressionItemList construct_expression(SharedExpression* expression) {
     .visit_literal_long = visit_expr_long_literal,
     .visit_literal_short = visit_expr_short_literal,
     .visit_literal_byte = visit_expr_byte_literal,
+    .visit_literal_float16 = visit_expr_float16_literal,
     .visit_literal_float = visit_expr_float_literal,
     .visit_literal_double = visit_expr_double_literal,
     .visit_literal_bool = visit_expr_boolean_literal,
@@ -597,6 +601,7 @@ ExpressionItemList construct_predicate(SharedPredicate* predicate) {
     .visit_literal_long = visit_expr_long_literal,
     .visit_literal_short = visit_expr_short_literal,
     .visit_literal_byte = visit_expr_byte_literal,
+    .visit_literal_float16 = visit_expr_float16_literal,
     .visit_literal_float = visit_expr_float_literal,
     .visit_literal_double = visit_expr_double_literal,
     .visit_literal_bool = visit_expr_boolean_literal,
@@ -728,6 +733,7 @@ void free_expression_item(ExpressionItem ref) {
         case Long:
         case Short:
         case Byte:
+        case Float16:
         case Float:
         case Double:
         case Boolean:

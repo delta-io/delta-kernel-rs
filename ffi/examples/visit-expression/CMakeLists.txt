@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.12)
 project(visit_expressions)
+# The expected output includes the literals of every type feature. Turn on the option for each
+# feature delta_kernel_ffi was built with; the literals of the others are excluded.
+option(FLOAT16_IN_DEV "delta_kernel_ffi is built with --features float16-in-dev." OFF)
 
 add_executable(visit_expression visit_expression.c ../common/kernel_utils.c)
 target_compile_definitions(visit_expression PUBLIC DEFINE_DEFAULT_ENGINE_BASE)
@@ -22,4 +25,10 @@ endif()
 include(CTest)
 set(ExprTestRunner "../../../tests/test-expression-visitor/run_test.sh")
 set(ExprExpectedPath "../../../tests/test-expression-visitor/expected.txt")
-add_test(NAME test_expression_visitor COMMAND ${ExprTestRunner} ${ExprExpectedPath})
+set(ExprExcludedLiterals "")
+if(NOT FLOAT16_IN_DEV)
+  list(APPEND ExprExcludedLiterals Float16)
+endif()
+list(JOIN ExprExcludedLiterals "|" ExprExcludedLiterals)
+add_test(NAME test_expression_visitor
+  COMMAND ${ExprTestRunner} ${ExprExpectedPath} "${ExprExcludedLiterals}")

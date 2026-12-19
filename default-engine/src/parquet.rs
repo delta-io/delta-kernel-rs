@@ -603,6 +603,8 @@ mod tests {
     use bytes::Bytes;
     use delta_kernel::EngineData;
     use delta_kernel::actions::{NUM_RECORDS, TIGHT_BOUNDS};
+    #[cfg(feature = "float16-in-dev")]
+    use delta_kernel::arrow::array::Float16Array;
     use delta_kernel::arrow::array::{
         Array, AsArray, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
         Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, StringArray,
@@ -630,6 +632,8 @@ mod tests {
         assert_result_error_with_message, current_time_ms,
         try_into_record_batch as into_record_batch,
     };
+    #[cfg(feature = "float16-in-dev")]
+    use half::f16;
     use itertools::Itertools;
     use test_utils::engine_contract::{
         test_parquet_handler_footer_errors_on_missing_file,
@@ -1748,6 +1752,17 @@ mod tests {
                     Arc::new(Int64Array::from(vec![10000i64, 20000, 30000, 40000, 50000]))
                         as Arc<dyn Array>,
                 ),
+                #[cfg(feature = "float16-in-dev")]
+                // Float (f16)
+                (
+                    "float16_col",
+                    Arc::new(Float16Array::from(
+                        [1.5f32, 2.5, 3.5, 4.5, 5.5]
+                            .into_iter()
+                            .map(f16::from_f32)
+                            .collect::<Vec<f16>>(),
+                    )) as Arc<dyn Array>,
+                ),
                 // Float (f32)
                 (
                     "float_col",
@@ -1863,7 +1878,10 @@ mod tests {
         // Verify the data
         assert_eq!(data.len(), 1);
         assert_eq!(data[0].num_rows(), 5);
-        assert_eq!(data[0].num_columns(), 13);
+        assert_eq!(
+            data[0].num_columns(),
+            13 + cfg!(feature = "float16-in-dev") as usize
+        );
 
         let mut col_idx = 0;
 
@@ -1902,6 +1920,27 @@ mod tests {
             .unwrap();
         assert_eq!(long_col.values(), &[10000i64, 20000, 30000, 40000, 50000]);
         col_idx += 1;
+
+        #[cfg(feature = "float16-in-dev")]
+        {
+            // Verify float16 column
+            let float_col = data[0]
+                .column(col_idx)
+                .as_any()
+                .downcast_ref::<Float16Array>()
+                .unwrap();
+            assert_eq!(
+                float_col.values(),
+                &[
+                    f16::from_f32(1.5f32),
+                    f16::from_f32(2.5),
+                    f16::from_f32(3.5),
+                    f16::from_f32(4.5),
+                    f16::from_f32(5.5)
+                ]
+            );
+            col_idx += 1;
+        }
 
         // Verify float column
         let float_col = data[0]

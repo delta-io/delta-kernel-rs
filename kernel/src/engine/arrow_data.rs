@@ -6,6 +6,8 @@ use itertools::Itertools;
 use tracing::trace;
 
 use crate::arrow::array::cast::AsArray;
+#[cfg(feature = "float16-in-dev")]
+use crate::arrow::array::types::Float16Type;
 use crate::arrow::array::types::{
     Date32Type, Decimal128Type, Float32Type, Float64Type, GenericStringType, Int8Type, Int16Type,
     Int32Type, Int64Type, TimestampMicrosecondType,
@@ -500,6 +502,13 @@ impl ArrowEngineData {
                     .map(|a| a as _)
                     .or_else(|| Self::try_extract_with_ree(col))
                     .ok_or("long")
+            }
+            #[cfg(feature = "float16-in-dev")]
+            &DataType::FLOAT16 => {
+                trace!("Pushing float16 array for {}", ColumnName::new(path));
+                col.as_primitive_opt::<Float16Type>()
+                    .map(|a| a as _)
+                    .ok_or("float16")
             }
             &DataType::FLOAT => {
                 trace!("Pushing float array for {}", ColumnName::new(path));

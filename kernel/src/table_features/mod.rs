@@ -15,6 +15,8 @@ pub(crate) use column_mapping::{
 #[internal_api]
 pub(crate) use column_mapping::{assign_column_mapping_metadata, find_max_column_id_in_schema};
 use delta_kernel_derive::internal_api;
+#[cfg(feature = "float16-in-dev")]
+pub(crate) use float16::{schema_contains_float16, validate_float16_feature_support};
 #[cfg(feature = "geo-type-in-dev")]
 pub(crate) use geospatial::{schema_contains_geospatial, validate_geospatial_feature_support};
 pub(crate) use iceberg_compat::v2::V2_VALIDATOR;
@@ -40,6 +42,8 @@ use crate::utils::require;
 use crate::{DeltaError, KernelError, KernelResult, Result};
 
 mod column_mapping;
+#[cfg(feature = "float16-in-dev")]
+mod float16;
 #[cfg(feature = "geo-type-in-dev")]
 mod geospatial;
 mod iceberg_compat;
@@ -182,6 +186,13 @@ pub(crate) enum TableFeature {
     #[strum(to_string = "timestampNtz", serialize = "timestampWithoutTimezone")]
     #[serde(rename = "timestampNtz", alias = "timestampWithoutTimezone")]
     TimestampWithoutTimezone,
+    /// Experimental float16 primitive datatype. The `-dev` suffix marks the feature as
+    /// experimental until standardized in the Delta protocol. Gated by the `float16-in-dev` Cargo
+    /// feature.
+    #[cfg(feature = "float16-in-dev")]
+    #[strum(serialize = "float16-dev")]
+    #[serde(rename = "float16-dev")]
+    Float16Dev,
     // Allow columns to change type
     TypeWidening,
     #[strum(serialize = "typeWidening-preview")]
@@ -784,6 +795,15 @@ static DELETION_VECTORS_INFO: FeatureInfo = FeatureInfo {
     }),
 };
 
+#[cfg(feature = "float16-in-dev")]
+static FLOAT16_DEV_INFO: FeatureInfo = FeatureInfo {
+    feature_type: FeatureType::ReaderWriter,
+    min_legacy_version: None,
+    feature_requirements: &[],
+    kernel_support: KernelSupport::Supported,
+    enablement_check: EnablementCheck::AlwaysIfSupported,
+};
+
 static TIMESTAMP_WITHOUT_TIMEZONE_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
@@ -1012,6 +1032,8 @@ impl TableFeature {
             | TableFeature::AdaptiveMetadata
             | TableFeature::AdaptiveMetadataDev
             | TableFeature::GeospatialType => FeatureType::ReaderWriter,
+            #[cfg(feature = "float16-in-dev")]
+            TableFeature::Float16Dev => FeatureType::ReaderWriter,
             TableFeature::AppendOnly
             | TableFeature::DomainMetadata
             | TableFeature::Invariants
@@ -1086,6 +1108,8 @@ impl TableFeature {
             TableFeature::ColumnMapping => &COLUMN_MAPPING_INFO,
             TableFeature::DeletionVectors => &DELETION_VECTORS_INFO,
             TableFeature::TimestampWithoutTimezone => &TIMESTAMP_WITHOUT_TIMEZONE_INFO,
+            #[cfg(feature = "float16-in-dev")]
+            TableFeature::Float16Dev => &FLOAT16_DEV_INFO,
             TableFeature::TypeWidening => &TYPE_WIDENING_INFO,
             TableFeature::TypeWideningPreview => &TYPE_WIDENING_PREVIEW_INFO,
             TableFeature::V2Checkpoint => &V2_CHECKPOINT_INFO,
@@ -1504,6 +1528,8 @@ mod tests {
                 TableFeature::ColumnMapping => "columnMapping",
                 TableFeature::DeletionVectors => "deletionVectors",
                 TableFeature::TimestampWithoutTimezone => "timestampNtz",
+                #[cfg(feature = "float16-in-dev")]
+                TableFeature::Float16Dev => "float16-dev",
                 TableFeature::TypeWidening => "typeWidening",
                 TableFeature::TypeWideningPreview => "typeWidening-preview",
                 TableFeature::V2Checkpoint => "v2Checkpoint",

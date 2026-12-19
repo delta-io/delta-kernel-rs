@@ -171,6 +171,10 @@ make
 ./visit_expression
 ```
 
+The example needs the Rust library built with the `test-ffi` feature. Its test expressions include a
+literal of each feature-gated type the library was built with, so pass CMake `-DFLOAT16_IN_DEV=ON`
+when the library is built with the `float16-in-dev` feature.
+
 ## Testing
 
 The examples include comprehensive testing capabilities:

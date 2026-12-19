@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(feature = "float16-in-dev")]
+use delta_kernel::arrow::array::Float16Array;
 use delta_kernel::arrow::array::{
     Array, ArrayRef, BinaryArray, Int32Array, Int32Builder, ListArray, ListBuilder, StringArray,
     StringBuilder, StructArray, TimestampMicrosecondArray, new_null_array,
@@ -20,6 +22,8 @@ use delta_kernel::schema::{DataType, SchemaRef, StructField, schema_ref};
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table as kernel_create_table;
 use delta_kernel::{KernelError, Snapshot};
+#[cfg(feature = "float16-in-dev")]
+use half::f16;
 use itertools::Itertools;
 use rstest::rstest;
 use serde_json::Deserializer;
@@ -32,21 +36,78 @@ use url::Url;
 
 #[tokio::test]
 async fn test_append_timestamp_ntz() -> Result<(), Box<dyn std::error::Error>> {
+    // Create Arrow data with TIMESTAMP_NTZ values including edge cases
+    // These are microseconds since Unix epoch
+    let timestamp_values = vec![
+        0i64,                  // Unix epoch (1970-01-01T00:00:00.000000)
+        1634567890123456i64,   // 2021-10-18T12:31:30.123456
+        1634567950654321i64,   // 2021-10-18T12:32:30.654321
+        1672531200000000i64,   // 2023-01-01T00:00:00.000000
+        253402300799999999i64, // 9999-12-31T23:59:59.999999 (near max valid timestamp)
+        -62135596800000000i64, // 0001-01-01T00:00:00.000000 (near min valid timestamp)
+    ];
+
+    test_append_round_trip(
+        DataType::TIMESTAMP_NTZ,
+        "ts_ntz",
+        "test_table_timestamp_ntz",
+        vec!["timestampNtz"],
+        Arc::new(TimestampMicrosecondArray::from(timestamp_values)),
+        Some(("0001-01-01T00:00:00.000", "9999-12-31T23:59:59.999")),
+    )
+    .await
+}
+
+#[cfg(feature = "float16-in-dev")]
+#[tokio::test]
+async fn test_append_float16() -> Result<(), Box<dyn std::error::Error>> {
+    let f16_values = vec![
+        f16::from_f32(0.0),
+        f16::from_f32(1.5),
+        f16::from_f32(-2.25),
+        f16::from_f32(0.125),
+        f16::MAX,
+        f16::MIN,
+        f16::INFINITY,
+        f16::NEG_INFINITY,
+        f16::NAN,
+    ];
+
+    test_append_round_trip(
+        DataType::FLOAT16,
+        "f16",
+        "test_table_float16",
+        vec!["float16-dev"],
+        Arc::new(Float16Array::from(f16_values)),
+        None,
+    )
+    .await
+}
+
+async fn test_append_round_trip(
+    dtype: DataType,
+    col: &str,
+    path: &str,
+    features: Vec<&str>,
+    values: ArrayRef,
+    expected_bounds: Option<(&str, &str)>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // setup tracing
     let _ = tracing_subscriber::fmt::try_init();
 
-    // create a table with TIMESTAMP_NTZ column
-    let schema = schema_ref! { nullable "ts_ntz": TIMESTAMP_NTZ };
+    let schema = Arc::new(delta_kernel::schema::StructType::try_new(vec![
+        StructField::nullable(col, dtype),
+    ])?);
 
-    let (store, engine, table_location) = engine_store_setup("test_table_timestamp_ntz", None);
+    let (store, engine, table_location) = engine_store_setup(path, None);
     let table_url = create_table(
         store.clone(),
         table_location,
         schema.clone(),
         &[],
         true,
-        vec!["timestampNtz"],
-        vec!["timestampNtz"],
+        features.clone(),
+        features,
     )
     .await?;
 
@@ -59,21 +120,7 @@ async fn test_append_timestamp_ntz() -> Result<(), Box<dyn std::error::Error>> {
         |builder| builder,
     )?;
 
-    // Create Arrow data with TIMESTAMP_NTZ values including edge cases
-    // These are microseconds since Unix epoch
-    let timestamp_values = vec![
-        0i64,                  // Unix epoch (1970-01-01T00:00:00.000000)
-        1634567890123456i64,   // 2021-10-18T12:31:30.123456
-        1634567950654321i64,   // 2021-10-18T12:32:30.654321
-        1672531200000000i64,   // 2023-01-01T00:00:00.000000
-        253402300799999999i64, // 9999-12-31T23:59:59.999999 (near max valid timestamp)
-        -62135596800000000i64, // 0001-01-01T00:00:00.000000 (near min valid timestamp)
-    ];
-
-    let data = RecordBatch::try_new(
-        Arc::new(schema.as_ref().try_into_arrow()?),
-        vec![Arc::new(TimestampMicrosecondArray::from(timestamp_values))],
-    )?;
+    let data = RecordBatch::try_new(Arc::new(schema.as_ref().try_into_arrow()?), vec![values])?;
 
     // Write data
     let engine = Arc::new(engine);
@@ -93,9 +140,9 @@ async fn test_append_timestamp_ntz() -> Result<(), Box<dyn std::error::Error>> {
 
     // Verify the commit was written correctly
     let commit1 = store
-        .get(&Path::from(
-            "/test_table_timestamp_ntz/_delta_log/00000000000000000001.json",
-        ))
+        .get(&Path::from(format!(
+            "/{path}/_delta_log/00000000000000000001.json"
+        )))
         .await?;
 
     let parsed_commits: Vec<_> = Deserializer::from_slice(&commit1.bytes().await?)
@@ -120,8 +167,10 @@ async fn test_append_timestamp_ntz() -> Result<(), Box<dyn std::error::Error>> {
 
     let stats: serde_json::Value =
         serde_json::from_str(parsed_commits[1]["add"]["stats"].as_str().unwrap())?;
-    assert_eq!(stats["minValues"]["ts_ntz"], "0001-01-01T00:00:00.000");
-    assert_eq!(stats["maxValues"]["ts_ntz"], "9999-12-31T23:59:59.999");
+    if let Some((expected_min, expected_max)) = expected_bounds {
+        assert_eq!(stats["minValues"][col], expected_min);
+        assert_eq!(stats["maxValues"][col], expected_max);
+    }
 
     // Verify the data can be read back correctly
     test_read(&ArrowEngineData::new(data), &table_url, engine)?;

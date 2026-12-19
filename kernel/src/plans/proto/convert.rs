@@ -806,6 +806,8 @@ impl From<&Scalar> for proto_expr::Scalar {
             Scalar::Long(v) => Value::Long(*v),
             Scalar::Short(v) => Value::Short(*v as i32),
             Scalar::Byte(v) => Value::Byte(*v as i32),
+            #[cfg(feature = "float16-in-dev")]
+            Scalar::Float16(v) => Value::Float16(u32::from(v.to_bits())),
             Scalar::Float(v) => Value::Float(*v),
             Scalar::Double(v) => Value::Double(*v),
             Scalar::String(v) => Value::String(v.clone()),
@@ -915,6 +917,8 @@ impl From<&PrimitiveType> for proto_schema::PrimitiveType {
             PrimitiveType::Integer => PrimitiveTypeKind::Simple(Simple::Integer as i32),
             PrimitiveType::Short => PrimitiveTypeKind::Simple(Simple::Short as i32),
             PrimitiveType::Byte => PrimitiveTypeKind::Simple(Simple::Byte as i32),
+            #[cfg(feature = "float16-in-dev")]
+            PrimitiveType::Float16 => PrimitiveTypeKind::Simple(Simple::Float16 as i32),
             PrimitiveType::Float => PrimitiveTypeKind::Simple(Simple::Float as i32),
             PrimitiveType::Double => PrimitiveTypeKind::Simple(Simple::Double as i32),
             PrimitiveType::Boolean => PrimitiveTypeKind::Simple(Simple::Boolean as i32),
@@ -1139,6 +1143,14 @@ impl TryFrom<proto_schema::PrimitiveType> for PrimitiveType {
                     Simple::Date => PrimitiveType::Date,
                     Simple::Timestamp => PrimitiveType::Timestamp,
                     Simple::TimestampNtz => PrimitiveType::TimestampNtz,
+                    #[cfg(feature = "float16-in-dev")]
+                    Simple::Float16 => PrimitiveType::Float16,
+                    #[cfg(not(feature = "float16-in-dev"))]
+                    Simple::Float16 => {
+                        return Err(KernelError::schema(
+                            "float16 type requires the 'float16-in-dev' feature",
+                        ));
+                    }
                     Simple::Void => PrimitiveType::Void,
                     Simple::IntervalYearMonth => PrimitiveType::interval_year_month(
                         IntervalYearToMonthType::IntervalYearToMonth,
@@ -2805,6 +2817,10 @@ mod tests {
     #[case(Scalar::Long(7), "long")]
     #[case(Scalar::Short(7), "short")]
     #[case(Scalar::Byte(7), "byte")]
+    #[cfg_attr(
+        feature = "float16-in-dev",
+        case(Scalar::Float16(half::f16::from_f32(1.5)), "float16")
+    )]
     #[case(Scalar::Float(1.5), "float")]
     #[case(Scalar::Double(1.5), "double")]
     #[case(Scalar::String("hi".into()), "string")]
@@ -2850,6 +2866,7 @@ mod tests {
             Value::Long(_) => "long",
             Value::Short(_) => "short",
             Value::Byte(_) => "byte",
+            Value::Float16(_) => "float16",
             Value::Float(_) => "float",
             Value::Double(_) => "double",
             Value::String(_) => "string",
@@ -3102,6 +3119,10 @@ mod tests {
     #[case(PrimitiveType::Integer, proto_schema::SimplePrimitiveType::Integer)]
     #[case(PrimitiveType::Short, proto_schema::SimplePrimitiveType::Short)]
     #[case(PrimitiveType::Byte, proto_schema::SimplePrimitiveType::Byte)]
+    #[cfg_attr(
+        feature = "float16-in-dev",
+        case(PrimitiveType::Float16, proto_schema::SimplePrimitiveType::Float16)
+    )]
     #[case(PrimitiveType::Float, proto_schema::SimplePrimitiveType::Float)]
     #[case(PrimitiveType::Double, proto_schema::SimplePrimitiveType::Double)]
     #[case(PrimitiveType::Boolean, proto_schema::SimplePrimitiveType::Boolean)]
@@ -3273,6 +3294,26 @@ mod tests {
         primitive: PrimitiveType,
     ) {
         assert_data_type_round_trips(DataType::Primitive(primitive));
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[test]
+    fn round_trip_float16() {
+        assert_data_type_round_trips(DataType::FLOAT16);
+    }
+
+    #[cfg(not(feature = "float16-in-dev"))]
+    #[test]
+    fn float16_decode_requires_feature() {
+        let err = DataType::try_from(simple_primitive_data_type(
+            proto_schema::SimplePrimitiveType::Float16 as i32,
+        ))
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("requires the 'float16-in-dev' feature"),
+            "{err}"
+        );
     }
 
     #[rstest]

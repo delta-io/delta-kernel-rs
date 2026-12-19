@@ -53,6 +53,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
+#[cfg(feature = "float16-in-dev")]
+use delta_kernel::arrow::array::Float16Array;
 use delta_kernel::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
     Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, StringArray,
@@ -82,6 +84,8 @@ use delta_kernel_default_engine::executor::tokio::{
     TokioBackgroundExecutor, TokioMultiThreadExecutor,
 };
 use delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
+#[cfg(feature = "float16-in-dev")]
+use half::f16;
 
 use crate::log_compaction::write_compaction_from_commits;
 
@@ -1593,6 +1597,13 @@ fn generate_column(arrow_type: &ArrowDataType, rows: usize, base: i32) -> ArrayR
             let values: Vec<i64> = (0..rows).map(|i| (base + i as i32) as i64 * 1000).collect();
             Arc::new(Int64Array::from(values))
         }
+        #[cfg(feature = "float16-in-dev")]
+        ArrowDataType::Float16 => {
+            let values: Vec<f16> = (0..rows)
+                .map(|i| f16::from_f32(base as f32) + f16::from_f32(i as f32 * 0.5))
+                .collect();
+            Arc::new(Float16Array::from(values))
+        }
         ArrowDataType::Float32 => {
             let values: Vec<f32> = (0..rows).map(|i| base as f32 + i as f32 * 0.5).collect();
             Arc::new(Float32Array::from(values))
@@ -1931,6 +1942,8 @@ fn scalar_for_type(data_type: &DataType, seed: usize) -> Scalar {
                     Scalar::interval_day_time(micros, *dtype)
                         .expect("test seed produced invalid interval day-time")
                 }
+                #[cfg(feature = "float16-in-dev")]
+                PrimitiveType::Float16 => Scalar::Float16(f16::from_f32(seed as f32 * 0.5)),
                 other => panic!("{other:?} is not a valid partition column type"),
             }
         }

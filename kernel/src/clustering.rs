@@ -103,9 +103,13 @@ pub(crate) fn validate_clustering_columns(
         match field.data_type() {
             DataType::Primitive(ptype) if is_skipping_eligible_datatype(ptype) => {}
             dt => {
+                #[cfg(feature = "float16-in-dev")]
+                let float16 = "Float16, ";
+                #[cfg(not(feature = "float16-in-dev"))]
+                let float16 = "";
                 return Err(KernelError::generic(format!(
                     "Clustering column '{col}' has unsupported type '{dt}'. \
-                     Supported types: Byte, Short, Integer, Long, Float, Double, \
+                     Supported types: Byte, Short, Integer, Long, {float16}Float, Double, \
                      Decimal, Date, Timestamp, TimestampNtz, String"
                 )));
             }
@@ -304,6 +308,28 @@ mod tests {
                 field.data_type()
             );
         }
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[test]
+    fn test_validate_clustering_columns_accepts_float16() {
+        let schema = schema! { nullable "f16": FLOAT16 };
+        validate_clustering_columns(&schema, &[ColumnName::new(["f16"])]).unwrap();
+    }
+
+    // The supported-types list in the error names Float16 only when the feature is enabled.
+    #[test]
+    fn test_validate_clustering_unsupported_type_error_lists_float16_when_enabled() {
+        let schema = schema! { nullable "b": BOOLEAN };
+        let error = validate_clustering_columns(&schema, &[ColumnName::new(["b"])])
+            .unwrap_err()
+            .to_string();
+        let expected = if cfg!(feature = "float16-in-dev") {
+            "Long, Float16, Float"
+        } else {
+            "Long, Float"
+        };
+        assert!(error.contains(expected), "{error}");
     }
 
     #[test]
