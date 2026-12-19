@@ -19,6 +19,7 @@ from review_publish import BOT_MARKER, REVISION_MARKER
 from review_scope import declared_parent_number
 from source_context import read_source_lines
 
+CLASSIFICATION_MARKER = "<!-- ai-reviewer-suggestion:v1 -->"
 WITHHOLD_MARKER = "<!-- ai-verdict-withheld -->"
 OLD_WITHHOLD_MARKER = "<!-- final-review-withheld -->"
 NOT_APPROVED_HEADING = "## [Experimental] AI Verdict: Not Approved ❌"
@@ -141,9 +142,19 @@ def unresolved_threads(repo, number):
     return open_threads
 
 
-def read_comments(github, repo, number, trusted):
-    """Read all public discussion in chronological order, omitting earlier withhold notices.
+def is_classification_report(kind, item):
+    """Recognize only the workflow's conversation report, even if a reviewer quotes its marker."""
+    author = item.get("user") or {}
+    return (kind == "conversation" and author.get("type") == "Bot"
+            and author.get("login") == "github-actions[bot]"
+            and (item.get("body") or "").partition("\n")[0] == CLASSIFICATION_MARKER)
 
+
+def read_comments(github, repo, number, trusted):
+    """Read public discussion in time order.
+
+    Skip trusted bot withhold notices and the workflow's classification report. Keep approval
+    reviews and human replies to the bot in the discussion.
     Each comment carries a `timestamp`. An inline comment takes its review's submission time,
     so replies and reviews sort by when the reviewer's text became visible.
     """
@@ -155,6 +166,8 @@ def read_comments(github, repo, number, trusted):
                        ("inline", f"pulls/{number}/comments")):
         for page in github.pages(f"{prefix}/{path}?per_page=100"):
             for item in page:
+                if is_classification_report(kind, item):
+                    continue
                 user = item["user"] or {}
                 author = user.get("login")
                 is_bot = user.get("type") == "Bot" and normalize_login(author) in trusted
@@ -508,6 +521,26 @@ def print_tail(*streams):
         print("Verifier output tail: " + json.dumps(text[-OUTPUT_TAIL_CHARS:]))
 
 
+def run_model(prompt, packet, schema, *, timeout=300):
+    """Run the tool-free CLI without the repository, GitHub credentials or runner output files."""
+    with tempfile.TemporaryDirectory() as directory:
+        return subprocess.run(
+            ["claude", "-p", "--model", os.environ["MODEL"], "--tools", "",
+             "--setting-sources", "", "--strict-mcp-config", "--mcp-config",
+             '{"mcpServers":{}}', "--no-session-persistence", "--system-prompt",
+             prompt, "--json-schema", json.dumps(schema), "--output-format", "json"],
+            input=json.dumps(packet),
+            cwd=directory, text=True, capture_output=True, check=False, timeout=timeout,
+            env={
+                **{k: v for k, v in os.environ.items() if k in
+                   {"HOME", "PATH", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN",
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"}},
+                "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+                "DISABLE_PROMPT_CACHING": "1",
+            },
+        )
+
+
 def assess(discussion, patch):
     """Run the tool-free reviewer in an empty directory and validate its structured answer.
 
@@ -518,27 +551,12 @@ def assess(discussion, patch):
     print(f"Checking {len(comments)} discussion entries against {len(patch.encode())}-byte "
           f"patch and {len(excerpts)} source excerpts.")
     started = time.monotonic()
-    with tempfile.TemporaryDirectory() as directory:
-        try:
-            result = subprocess.run(
-                ["claude", "-p", "--model", os.environ["MODEL"], "--tools", "",
-                 "--setting-sources", "", "--strict-mcp-config", "--mcp-config",
-                 '{"mcpServers":{}}', "--no-session-persistence", "--system-prompt",
-                 INSTRUCTIONS, "--json-schema", json.dumps(SCHEMA), "--output-format", "json"],
-                input=json.dumps({"pr_title": title, "pr_body": body, "comments": comments,
-                                  "final_patch": patch, "head_source": excerpts}),
-                cwd=directory, text=True, capture_output=True, check=False, timeout=300,
-                env={
-                    **{k: v for k, v in os.environ.items() if k in
-                       {"HOME", "PATH", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN",
-                        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"}},
-                    "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
-                    "DISABLE_PROMPT_CACHING": "1",
-                },
-            )
-        except subprocess.TimeoutExpired as error:
-            print_tail(error.stderr, error.stdout)
-            return "the verifier model timed out.", []
+    try:
+        result = run_model(INSTRUCTIONS, {"pr_title": title, "pr_body": body, "comments": comments,
+                                          "final_patch": patch, "head_source": excerpts}, SCHEMA)
+    except subprocess.TimeoutExpired as error:
+        print_tail(error.stderr, error.stdout)
+        return "the verifier model timed out.", []
     if result.returncode:
         print_tail(result.stderr, result.stdout)
         return f"the verifier model failed (exit {result.returncode}).", []

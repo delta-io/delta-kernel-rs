@@ -3,6 +3,7 @@
 [`ai-review.yml`](../../workflows/ai-review.yml) runs an orchestrator model and specialist review
 models. Python prepares their inputs and output requests; workflow steps create GitHub comments
 and Checks. This document defines those responsibilities and the text exchanged.
+See the [workflow map](../README.md) for how review, verdict and classification fit together.
 For changes to the reviewer, see the [authoring guide](../AGENTS.md).
 Contributor disclosures belong in [`AI_POLICY.md`](../../../AI_POLICY.md).
 
@@ -148,6 +149,9 @@ flowchart TD
     E -->|verified| F["approve (environment final-review): recheck PR and discussion"]
     F -->|changed| G["Job fails"]
     F -->|unchanged| H["App APPROVE pinned to head commit"]
+    H --> I["Assess reviewer count"]
+    R -->|withheld verdict posted| I
+    I --> J["Publish observation"]
 ```
 
 | Job | Token and secrets | Responsibility |
@@ -156,6 +160,8 @@ flowchart TD
 | `verify` | Read-only `GITHUB_TOKEN`, gateway key | Run the checks below and emit a fingerprint or a failure comment. |
 | `report` | `pull-requests: write`, no secrets, no checkout | Post the Not Approved Conversation comment. |
 | `approve` | `final-review` Environment App key | Recheck, then submit the approval. |
+| `classify` | Read-only `GITHUB_TOKEN`, gateway key | Assess the change after either completed verdict. |
+| `publish_classification` | `pull-requests: write`, no model or App key | Recheck evidence and update the [experimental count](#kaptain-kernel-classification). |
 
 The `verify` job requires the newest trusted AI review comment for the PR's current head, full
 or incremental, to be complete with zero Blockers and zero Should Fixes; Nits do not block, but
@@ -197,6 +203,229 @@ After fixing what the comment lists, post `/verdict` again. Changed code needs a
 `/review` first.
 Configuration errors, and an `approve`-time recheck that finds the PR or discussion changed, fail
 the job instead of posting a comment. The Actions log records each step.
+
+## Kaptain Kernel Classification
+
+After `/verdict`, look for `human-reviewers: 0`, `human-reviewers: 1` or `human-reviewers: 2`
+in the PR sidebar. This experiment suggests how many people to ask for review. The number is
+the total for the assessed change. A human approval leaves it alone. Zero grants no approval.
+GitHub's merge requirements and reviewer assignments stay the same.
+
+Under the default policy, only authors with write access to the target repository can receive
+zero. A maintainer can request a verdict on a contributor's PR. The count still depends on
+the contributor's permissions. The AI review allowlist grants access to review commands and
+has no effect on this minimum.
+
+1. Open a ready PR or post `/review`. The review alone produces no count.
+2. Post `/verdict`. Both an App approval (including a repeat) and a **Not Approved** verdict
+   refresh the count. An authorized manual verdict works the same way.
+3. After a push, the previous label stays visible. Check the commit in **Show evaluation**.
+   Run `/review` and then `/verdict` to refresh the same comment. For example, adding a public
+   method might suggest one reviewer. Sharing ownership of its executor might raise that to two.
+   Splitting out the executor can bring the count back to one.
+
+### Example report
+
+**[Experimental] Kaptain Kernel Classification: 2 human reviewers required**
+
+Sharing an executor changes who controls shutdown (complexity 5/5).
+
+<details>
+<summary>Show evaluation</summary>
+
+| Criterion | Assessment | Reviewers |
+| --- | --- | ---: |
+| **Complexity** | **5/5 · Architectural** | **2** |
+| Risk | 3/5 · Moderate | 1 |
+| Uncertainty | 2/5 · Low | 0 |
+| Additive public API | Yes | 1 |
+| Breaking public API | No | 0 |
+| Persisted data changes | No | 0 |
+| Security concerns | None identified | 0 |
+| Change size | 412 changed lines | 1 |
+| Author write access | Yes | 0 |
+| **Final classification** | **Highest applicable count** | **2** |
+
+[Classification policy](#classification-policy) · Assessed commit `a4608b3` · Workflow run
+
+Informational only. GitHub merge rules are unchanged.
+
+</details>
+
+The live report links the explanation to evidence, and the policy, commit and run to their
+exact revisions. Expanding it shows every minimum. Bold rows tie for the highest positive count.
+
+### What the model judges
+
+The [rubric](../classifier/rubric.py) assesses the whole change separately from the work
+that remains. A settled change can still require two reviewers. The remaining-work rating ranges from
+settled (1) through a specific fix or check (2), an expert decision (3), cross-area agreement
+(4) and an open design decision (5). Insufficient evidence can leave it unrated.
+
+If the change includes golden files, [summarize_tests](../classifier/golden.py) asks for
+a finding per test fragment. Python checks coverage and extracts quotes from the supplied
+lines. The main assessment receives the findings and the remaining patches. Moves between
+tests and production keep the raw patch.
+
+Complexity measures how many behaviors the reviewer must reason about together. Risk measures
+the consequences of a plausible failure in the changed behavior. Both scores use Kernel examples
+in the rubric. A severe bug in the original code does not automatically make its fix high risk.
+
+The model selects numbered sources from the evidence packet. Python resolves each ID to the
+supplied file or discussion link before saving the answer. Every change score or flag needs a
+file citation. An unknown ID, an empty reason or a discussion-only code citation can trigger
+one correction. The same retry covers low-confidence settled ratings and generic requests
+to check readiness. The retry names the failing field and rule. It must preserve all scores,
+API and persistence flags and security status. A second failure or conflicting answers yield
+no recommendation.
+
+Every security assessment must cite a changed file, even when the model identifies no concern.
+A security concern requires human review and raises a numeric remaining-work rating to at least
+3. An unrated assessment must explain which evidence is missing.
+
+### Classification policy
+
+If any row calls for two reviewers, suggest two. If every row allows zero, suggest zero.
+Otherwise, suggest one. Python applies these defaults from [`Policy`](../classifier/policy.py).
+A dash means that row never calls for that count under the defaults.
+
+| Criterion | Possible values | 0 reviewers | 1 reviewer | 2 reviewers |
+| --- | --- | --- | --- | --- |
+| Complexity | 1 (mechanical) to 5 (architectural) | 1 | 2-3 | 4-5 |
+| Risk | 1 (negligible) to 5 (critical) | 1-2 | 3 | 4-5 |
+| Uncertainty about impact | 1 (very low) to 5 (impact unclear) | 1-2 | 3-4 | 5 |
+| Adds a public API | Yes or no | No | Yes | - |
+| Breaks a public API or documented contract | Yes or no | No | - | Yes |
+| Changes persisted data or metadata | Yes or no | No | - | Yes |
+| Security concerns | None, sensitive or uncertain | None | Sensitive or uncertain | - |
+| Change size | Additions + deletions | 0-300 | 301-600 | 601 or more |
+| Author has repository write access | Yes, no or unverified | Yes | No or unverified | - |
+
+**Which lines count?** Even after an incremental review, Python counts every addition and
+deletion in the full scoped diff. A replacement counts twice. A pure rename adds zero.
+Inherited stack changes are excluded. Tests, golden outputs, documentation and generated
+files all count before any model summaries. A missing or incomplete diff yields an unavailable
+count. A small change can still require two reviewers if a mistake could corrupt data.
+
+For example, 200 additions and 101 deletions require at least one reviewer. Splitting out one
+line brings the size row to zero. The PR still needs one if it adds a public method.
+
+Unverified access requires at least one reviewer even if the configured minimum for authors
+without write access is zero. A label, comment or saved assessment cannot authorize a merge.
+
+### Read-only assessment
+
+The [assessor](../classifier/assess.py) compares the verified head with the
+[review base](#pr-change-patch-and-stacked-prs).
+It matches each file to its diff section, checks additions and deletions, and links removed
+or renamed paths to the merge base. If another file takes a renamed file's old path,
+each revision gets its own source ID and the saved citation must include its exact URL.
+The assessment step logs the failing field and rule for rejected citations without logging
+the rejected answer. The failure artifact records only the category and run metadata.
+Missing patches, binary changes and comparisons at GitHub's file limit leave the count
+unavailable. The model receives human discussion, including replies to bots. Command-only
+comments and bot messages stay out of the assessment. Changed paths select directory rules
+and task-specific guides from the trusted checkout. An edit to a selected guide invalidates
+cached judgments even if the PR head stays the same.
+
+The [artifact reader](../classifier/record.py) accepts history from a matching default-branch
+verdict run and attempt. The report's `run` orders publications. Its `source` identifies the
+artifact to try. Missing or invalid history means a fresh assessment. The revision, scope,
+diff, guidance, discussion, citation sources, model and rubric must match to reuse the answer.
+A human correction can change every judgment. An edit to a comment counts even if its URL
+stays the same.
+
+Every assessment checks the author's permission in the target repository. Only `write`,
+`maintain` and `admin` qualify for zero under the default policy. Reuse avoids model calls
+and still applies the current policy and permissions.
+
+GitHub reads and model calls share a 13-minute budget starting at assessor startup.
+Each request is limited to the time left. Model calls also have a 300-second limit.
+The versioned `assessment.json` binds the result
+to the PR, revision, workflow run and attempt. If the answer exceeds the saved record limit,
+the assessor saves a compact failure. An invalid current artifact yields an unavailable
+count. A superseded attempt signals `skip=true`. Unreadable publication order stops the
+assessment with a diagnostic in the Actions summary.
+
+### Tune and replay
+
+Set `max_lines_for_zero` and `max_lines_for_one` to nonnegative, inclusive limits in ascending
+order. Raising either permits larger changes in that band. For model scores, increase
+`max_*_for_zero` to allow more zeros or increase `*_for_two` to require two less often.
+Score cutoffs range from 1 to 5. Two wins if score ranges overlap. The remaining minimums
+accept 0 to 2, except `security_minimum`, which accepts 1 to 2.
+
+**Observe the effect of size.** In successful `assessment.json` files, `size_raised_count`
+is true only when removing the size rule would lower the recommendation. Count each assessed
+revision once. The Actions summary also shows the line totals in `sources.line_counts`.
+These path-based estimates group golden outputs, tests, docs, generated files and other files.
+Inline tests share the implementation's path. Category estimates never affect the total.
+
+Compare saved examples before editing `Policy` and increment `POLICY_VERSION` when its
+defaults change. For example, download the run's
+`classification-pr-{pr_number}-{run_id}-{run_attempt}` artifact and run this from the repo root
+beside the extracted `assessment.json` file.
+
+```bash
+PYTHONPATH=.github/omnigent python3 - <<'PY'
+import json
+from dataclasses import replace
+from pathlib import Path
+from classifier.policy import Policy, recommendation
+from classifier.rubric import policy_inputs
+
+record = json.loads(Path("assessment.json").read_text())
+policy = Policy(**record["policy"])
+for candidate in (policy, replace(policy, max_lines_for_one=800)):
+    print(recommendation(policy_inputs(record), candidate,
+                         author_write_access=record["author_write_access"],
+                         lines_changed=sum(record["sources"]["line_counts"].values())))
+PY
+```
+
+With the larger limit, a 700-line change contributes one. A risk score of 4 still contributes two.
+Changing the scoring instructions requires a `RUBRIC_VERSION` bump and fresh model judgments.
+
+### How a verdict reaches the sidebar
+
+```text
+  approve succeeds       report posts a withheld verdict
+          |                            |
+          +--------------+-------------+
+                         v
+       classify (read only, tool-free model)
+                         |
+                  assessment.json
+                         v
+       publish_classification (one writer per PR)
+          |              |                   |
+       stale          unavailable         validated
+          |              |                   |
+       skip           explain failure     explain count
+                         +---------+---------+
+                                   v
+                    edit report and reconcile labels
+```
+
+[The publisher](../classifier/publish.py) checks the verified revision, scope and evidence
+again. A closed or draft PR, superseded run, cancellation or failure before a verdict leaves the
+prior report alone. A change to the revision, review scope or discussion also skips publication.
+
+If the revision, scope and discussion still match but the saved evidence differs from the live
+PR, the publisher reports **Reviewer count unavailable** and removes the count label. Incomplete
+evidence, a model failure or an invalid artifact has the same effect. Check the Actions summary
+if a write fails. GitHub updates comments and labels in separate requests.
+The publisher reads labels after the comment write, verifies changes and retries a partial
+update once. Rerunning just the publisher retries the same assessment after rechecking the PR.
+If feedback or code changed, request a new verdict. The next verdict also reconciles manual label edits.
+Classifier failures cannot reverse a verdict.
+Verification excludes the marked classification report from `github-actions[bot]`.
+Human replies and quotes of the report still count as feedback.
+
+**Repository setup.** Create the labels `human-reviewers: 0`, `human-reviewers: 1` and
+`human-reviewers: 2` with the description "Experimental reviewer count from the last verdict.
+GitHub merge rules are unchanged." The publisher uses `GITHUB_TOKEN` so its label edits do
+not trigger other workflows.
 
 ## Components
 
