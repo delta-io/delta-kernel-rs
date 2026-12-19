@@ -288,6 +288,7 @@ impl CheckpointWriter {
         Ok(
             MetadataPlanner::new(segment, actions, /* use_compactions */ false)
                 .with_prefer_reading_json_over_structured_stats()
+                .with_keep_compatible_partition_fields()
                 .with_stats_schemas(read_stats_schema, output_stats_schema)
                 .with_read_collations(stats.synthesize_json && config.has_collations_feature())
                 .with_stats(stats)

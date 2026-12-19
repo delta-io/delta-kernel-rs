@@ -58,10 +58,14 @@ pub enum DeltaErrorCondition {
     DeltaTruncatedTransactionLog,
     /// `DELTA_TXN_LOG_FAILED_INTEGRITY` (SQLSTATE `XXKDS`).
     DeltaTxnLogFailedIntegrity,
+    /// `DELTA_UNSUPPORTED_ALTER_TABLE_CHANGE_COL_OP` (SQLSTATE `0AKDC`).
+    DeltaUnsupportedAlterTableChangeColOp,
     /// `DELTA_UNSUPPORTED_FEATURE_STATUS` (SQLSTATE `0AKDE`).
     DeltaUnsupportedFeatureStatus,
     /// `DELTA_UNSUPPORTED_NESTED_FIELD_IN_OPERATION` (SQLSTATE `0AKDC`).
     DeltaUnsupportedNestedFieldInOperation,
+    /// `DELTA_UNSUPPORTED_TYPE_CHANGE_IN_SCHEMA` (SQLSTATE `0AKDC`).
+    DeltaUnsupportedTypeChangeInSchema,
     /// `DELTA_VERSIONS_NOT_CONTIGUOUS` (SQLSTATE `KD00C`).
     DeltaVersionsNotContiguous,
     /// `DELTA_VERSION_INVALID` (SQLSTATE `42815`).
@@ -209,6 +213,12 @@ impl DeltaErrorCondition {
                 parameter_names: &["version", "mismatchStringOpt"],
                 message_template: "The transaction log has failed integrity checks. Failed verification at version <version> of:\n<mismatchStringOpt>",
             },
+            Self::DeltaUnsupportedAlterTableChangeColOp => ConditionMetadata {
+                name: "DELTA_UNSUPPORTED_ALTER_TABLE_CHANGE_COL_OP",
+                sql_state: Some("0AKDC"),
+                parameter_names: &["fieldPath", "oldField", "newField"],
+                message_template: "ALTER TABLE CHANGE COLUMN is not supported for changing column <fieldPath> from <oldField> to <newField>",
+            },
             Self::DeltaUnsupportedFeatureStatus => ConditionMetadata {
                 name: "DELTA_UNSUPPORTED_FEATURE_STATUS",
                 sql_state: Some("0AKDE"),
@@ -220,6 +230,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("0AKDC"),
                 parameter_names: &["operation", "fieldName"],
                 message_template: "Nested field is not supported in the <operation> (field = <fieldName>).",
+            },
+            Self::DeltaUnsupportedTypeChangeInSchema => ConditionMetadata {
+                name: "DELTA_UNSUPPORTED_TYPE_CHANGE_IN_SCHEMA",
+                sql_state: Some("0AKDC"),
+                parameter_names: &["fieldName", "fromType", "toType"],
+                message_template: "Unable to operate on this table because an unsupported type change was applied. Field <fieldName> was changed from <fromType> to <toType>.",
             },
             Self::DeltaVersionsNotContiguous => ConditionMetadata {
                 name: "DELTA_VERSIONS_NOT_CONTIGUOUS",

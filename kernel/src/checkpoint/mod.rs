@@ -112,6 +112,7 @@ use url::Url;
 
 use crate::action_reconciliation::file_metadata::{
     StatsTransformConfig, build_checkpoint_read_schema, build_checkpoint_transform,
+    build_partition_values_rebuild,
 };
 use crate::action_reconciliation::log_replay::{
     ActionReconciliationBatch, ActionReconciliationProcessor,
@@ -129,7 +130,7 @@ use crate::expressions::Scalar;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::HasSelectionVector;
 use crate::path::{self, ParsedLogPath};
-use crate::schema::{SchemaRef, StructField, lazy_schema_ref};
+use crate::schema::{SchemaRef, StructField, StructType, lazy_schema_ref};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
@@ -373,6 +374,9 @@ pub struct CheckpointWriter {
     version: i64,
 
     schema_context: CheckpointSchemaContext,
+    /// Partition fields whose `partitionValues_parsed` values in the snapshot's checkpoint can't
+    /// be kept, so they are rebuilt from `partitionValues`.
+    rebuilt_partition_fields: Vec<String>,
     read_schema: SchemaRef,
 }
 
@@ -396,15 +400,35 @@ impl CheckpointWriter {
         snapshot.log_segment().validate_published()?;
 
         let schema_context = Self::checkpoint_schema_context(&snapshot, engine)?;
+        let rebuilt_partition_fields = match &schema_context.partition_schema {
+            Some(schema) if schema_context.stats_config.write_stats_as_struct => snapshot
+                .log_segment()
+                .checkpoint_partition_fields_to_rebuild(engine, schema)?,
+            _ => Vec::new(),
+        };
+        // Rebuilt fields aren't read, so the reader never casts their stored values. Without
+        // `writeStatsAsStruct` no parsed values are written, so none are read.
+        let read_partition_schema = schema_context
+            .partition_schema
+            .as_deref()
+            .filter(|_| schema_context.stats_config.write_stats_as_struct)
+            .and_then(|schema| {
+                let kept = schema
+                    .fields()
+                    .filter(|field| !rebuilt_partition_fields.contains(field.name()));
+                let kept = StructType::new_unchecked(kept.cloned());
+                (kept.num_fields() > 0).then_some(kept)
+            });
         let read_schema = build_checkpoint_read_schema(
             &schema_context.checkpoint_base_schema,
             &schema_context.stats_schema,
-            schema_context.partition_schema.as_deref(),
+            read_partition_schema.as_ref(),
         )?;
         Ok(Self {
             version: version_as_i64(snapshot.version())?,
             snapshot,
             schema_context,
+            rebuilt_partition_fields,
             read_schema,
         })
     }
@@ -508,17 +532,35 @@ impl CheckpointWriter {
         } else {
             (context.stats_schema.clone(), Vec::new())
         };
+        let rebuilt_partition_fields = &self.rebuilt_partition_fields;
+        // Rebuilding some `partitionValues_parsed` fields first adds their parsed values as a
+        // column the checkpoint transform reads.
+        let mut transform_input_schema = self.read_schema.clone();
+        let rebuild_evaluator = match &context.partition_schema {
+            Some(schema) if !rebuilt_partition_fields.is_empty() => {
+                let (rebuild_schema, rebuild_expr) =
+                    build_partition_values_rebuild(&self.read_schema, schema)?;
+                transform_input_schema = rebuild_schema.clone();
+                Some(engine.evaluation_handler().new_expression_evaluator(
+                    self.read_schema.clone(),
+                    rebuild_expr,
+                    rebuild_schema.into(),
+                )?)
+            }
+            _ => None,
+        };
         let (output_schema, transform_expr) = build_checkpoint_transform(
             &context.stats_config,
-            &self.read_schema,
+            &transform_input_schema,
             &stats_schema,
             context.partition_schema.as_ref(),
+            rebuilt_partition_fields,
         )?;
 
         // Create the expression evaluator for the checkpoint transform.
         // The transform is applied to reconciled action batches only (not checkpoint metadata).
         let evaluator = engine.evaluation_handler().new_expression_evaluator(
-            self.read_schema.clone(),
+            transform_input_schema,
             transform_expr,
             output_schema.clone().into(),
         )?;
@@ -528,7 +570,10 @@ impl CheckpointWriter {
         let transformed = checkpoint_data.map(move |batch_result| {
             let batch = batch_result?;
             let _timer = metrics.start(CheckpointPhase::StatsTransform);
-            let (data, sv) = batch.filtered_data.into_parts();
+            let (mut data, sv) = batch.filtered_data.into_parts();
+            if let Some(rebuild_evaluator) = &rebuild_evaluator {
+                data = rebuild_evaluator.evaluate(data.as_ref())?;
+            }
             let transformed = evaluator.evaluate(data.as_ref())?;
             Ok(ActionReconciliationBatch {
                 filtered_data: FilteredEngineData::try_new(transformed, sv)?,

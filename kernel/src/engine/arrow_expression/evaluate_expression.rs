@@ -1459,7 +1459,7 @@ fn parse_partition_scalar(
         }
         _ => {}
     }
-    let scalar = prim.parse_scalar(raw)?;
+    let scalar = prim.parse_partition_value(raw)?;
     Ok((!matches!(scalar, Scalar::Null(_))).then_some(scalar))
 }
 
