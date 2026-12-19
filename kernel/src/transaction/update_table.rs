@@ -180,7 +180,7 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
         }
         if !self
             .effective_table_config
-            .is_feature_enabled(&TableFeature::DeletionVectors)
+            .is_feature_enabled(&TableFeature::DeletionVectors)?
         {
             return Err(KernelError::unsupported(
                 "Deletion vector writes require reader version 3, writer version 7, the \

@@ -77,7 +77,8 @@ fn test_create_table_with_materialize_partition_columns_partitioned_and_not(
     assert!(
         snapshot
             .table_configuration()
-            .is_feature_enabled(&TableFeature::MaterializePartitionColumns),
+            .is_feature_enabled(&TableFeature::MaterializePartitionColumns)
+            .unwrap(),
         "MaterializePartitionColumns should be enabled (partitioned={partitioned})"
     );
 

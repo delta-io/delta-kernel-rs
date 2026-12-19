@@ -227,16 +227,16 @@ impl<S> Transaction<S, Declarative> {
         if self.data_change
             && self
                 .effective_table_config
-                .is_feature_enabled(&TableFeature::AppendOnly)
+                .is_feature_enabled(&TableFeature::AppendOnly)?
         {
             checks.push(Box::new(AppendOnlyCheck));
         }
 
         // TODO(#4391): Require file-level statistics for clustered tables even without keys.
-        if self.effective_table_config.requires_stats_num_records()
+        if self.effective_table_config.requires_stats_num_records()?
             || self
                 .effective_table_config
-                .should_assign_fresh_row_tracking_metadata()
+                .should_assign_fresh_row_tracking_metadata()?
         {
             checks.push(Box::new(NumRecordsCheck));
         }

@@ -10,7 +10,6 @@ use crate::action_reconciliation::{ActionReconciliationIterator, RetentionCalcul
 use crate::log_replay::HasSelectionVector;
 use crate::log_segment::LogSegment;
 use crate::path::ParsedLogPath;
-use crate::table_properties::TableProperties;
 use crate::{Engine, Error, KernelError, KernelResult, Result, SnapshotRef, Version};
 
 /// Determine if log compaction should be performed based on the commit version and
@@ -47,7 +46,7 @@ pub struct LogCompactionWriter {
 }
 
 impl RetentionCalculator for LogCompactionWriter {
-    fn table_properties(&self) -> &TableProperties {
+    fn table_properties(&self) -> &crate::table_properties::TableProperties {
         self.snapshot.table_properties()
     }
 }

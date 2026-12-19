@@ -65,6 +65,8 @@ After every commit, write the checksum first, then decide whether to
 checkpoint:
 
 ```rust,ignore
+use delta_kernel::table_properties::CHECKPOINT_INTERVAL_PROPERTY;
+
 let committed = match txn.commit(&engine, &FileSystemCommitter)? {
     CommitResult::Committed(c) => c,
     _ => panic!("unexpected result"),
@@ -78,7 +80,7 @@ if let Some(snapshot) = committed.post_commit_snapshot() {
     let stats = committed.post_commit_stats();
     let interval = snapshot
         .table_properties()
-        .checkpoint_interval
+        .get(&CHECKPOINT_INTERVAL_PROPERTY)?
         .map(|n| n.get())
         .unwrap_or(10);
 

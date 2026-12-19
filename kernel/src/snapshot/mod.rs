@@ -316,7 +316,7 @@ impl Snapshot {
     ) -> Result<SnapshotCrc> {
         table_configuration.ensure_operation_supported(Operation::SnapshotLoad)?;
         require!(
-            !table_configuration.is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+            !table_configuration.is_feature_supported(&TableFeature::AdaptiveMetadataPreview)
                 || log_segment.has_complete_original_commits(),
             KernelError::unsupported("compaction-only hints for adaptive metadata tables").into()
         );
@@ -981,7 +981,10 @@ impl Snapshot {
         size
     }
 
-    /// Get the [`TableProperties`] for this [`Snapshot`].
+    /// Returns the table properties at this snapshot's version.
+    ///
+    /// Typed access parses and caches requested values and errors; defaults apply only when a
+    /// value is absent. Unknown keys retain their original values.
     pub fn table_properties(&self) -> &TableProperties {
         self.table_configuration().table_properties()
     }
@@ -994,7 +997,7 @@ impl Snapshot {
     /// instead.
     #[cfg(feature = "check-constraints-in-dev")]
     pub fn check_constraints(&self) -> &[CheckConstraint] {
-        &self.table_properties().check_constraints
+        self.table_configuration().check_constraints()
     }
 
     /// The table's [`GeneratedColumn`]s at this snapshot's version, in schema order. Empty when
@@ -1536,7 +1539,7 @@ impl Snapshot {
     /// Whether the snapshot's table has adaptive metadata enabled.
     pub(crate) fn has_adaptive_metadata(&self) -> bool {
         self.table_configuration()
-            .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+            .is_feature_supported(&TableFeature::AdaptiveMetadataPreview)
     }
 
     /// Reads the In-Commit Timestamp and `lastManifestCommit` from this version's commit file,
@@ -1758,7 +1761,7 @@ impl Snapshot {
         self.table_configuration().ensure_read_write_supported()?;
         if self
             .table_configuration()
-            .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+            .is_feature_supported(&TableFeature::AdaptiveMetadataPreview)
         {
             return Err(KernelError::unsupported(
                 "Declarative log compaction does not support adaptiveMetadata",
@@ -1953,7 +1956,7 @@ impl Snapshot {
                 #[cfg(feature = "adaptive-metadata-in-dev")]
                 if self
                     .table_configuration()
-                    .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+                    .is_feature_supported(&TableFeature::AdaptiveMetadataPreview)
                 {
                     let (in_commit_timestamp, last_manifest_commit) =
                         self.read_ict_and_last_manifest_commit(engine)?;
@@ -1998,7 +2001,7 @@ impl Snapshot {
             .filter(|first| first.version > 0)
             .filter(|_| {
                 self.table_configuration()
-                    .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+                    .is_feature_supported(&TableFeature::AdaptiveMetadataPreview)
             })
         {
             span.record("root", "content_tree");

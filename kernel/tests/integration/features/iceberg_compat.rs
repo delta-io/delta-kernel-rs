@@ -26,6 +26,7 @@ use delta_kernel::schema::{
 };
 use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::{ColumnMappingMode, get_any_level_column_physical_name};
+use delta_kernel::table_properties::COLUMN_MAPPING_MODE_PROPERTY;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
@@ -45,9 +46,9 @@ use crate::common::write_utils::{collect_all_parquet_field_ids, read_parquet_roo
 const TABLE_ROOT: &str = "memory:///";
 
 /// Hand-crafts a V0 create commit on an icebergCompatV3 table whose `data` field carries the
-/// to-be-deprecated `parquet.field.nested.ids` metadata. Loading the snapshot must fail.
+/// to-be-deprecated `parquet.field.nested.ids` metadata. Consuming Iceberg compatibility must fail.
 #[tokio::test]
-async fn snapshot_blocked_when_v3_schema_has_legacy_nested_ids() {
+async fn scan_blocked_when_v3_schema_has_legacy_nested_ids() {
     let (storage, engine) = make_default_engine_and_store();
     // Create table doesn't support the legacy nested ids metadata, so we hand-craft a V0 commit.
     let nested_ids_legacy = serde_json::json!({
@@ -130,10 +131,10 @@ async fn snapshot_blocked_when_v3_schema_has_legacy_nested_ids() {
         .await
         .unwrap();
 
-    let err = Snapshot::builder_for(TABLE_ROOT)
+    let snapshot = Snapshot::builder_for(TABLE_ROOT)
         .build(engine.as_ref())
-        .unwrap_err()
-        .to_string();
+        .unwrap();
+    let err = snapshot.scan_builder().build().unwrap_err().to_string();
     assert!(
         err.contains("parquet.field.nested.ids")
             && err.contains("delta.columnMapping.nested.ids")
@@ -516,7 +517,8 @@ async fn v3_e2e_partitioned_writes_with_field_ids(
     verify_protocol(&final_snap, &expected);
     let cm_mode = final_snap
         .table_properties()
-        .column_mapping_mode
+        .get(&COLUMN_MAPPING_MODE_PROPERTY)
+        .unwrap()
         .expect("V3 must enable column mapping");
     let expected_cm_mode = extra_props
         .iter()

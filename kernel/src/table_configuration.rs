@@ -1,11 +1,9 @@
-//! This module defines [`TableConfiguration`], a high level api to check feature support and
-//! feature enablement for a table at a given version. This encapsulates [`Protocol`], [`Metadata`],
-//! [`Schema`], [`TableProperties`], and [`ColumnMappingMode`]. These structs in isolation should
-//! be considered raw and unvalidated if they are not a part of [`TableConfiguration`]. We unify
-//! these fields because they are deeply intertwined when dealing with table features. For example:
-//! To check that deletion vector writes are enabled, you must check both both the protocol's
-//! reader/writer features, and ensure that the deletion vector table property is enabled in the
-//! [`TableProperties`].
+//! Feature support and enablement for a table at a given version.
+//!
+//! [`TableConfiguration`] combines [`Protocol`], [`Metadata`], [`Schema`], and [`TableProperties`]
+//! so feature checks can use protocol support, schema, and property values together. Construction
+//! validates the metadata needed to interpret the table's schema and column mapping. Other property
+//! values are validated on typed access or by the operation that requires them.
 //!
 //! [`Schema`]: crate::schema::Schema
 use std::borrow::Cow;
@@ -41,11 +39,14 @@ use crate::table_features::{
     IcebergCompatValidationContext, KernelSupport, LEGACY_WRITER_FEATURES,
     MAX_VALID_WRITER_VERSION, MIN_VALID_RW_VERSION, Operation, TABLE_FEATURES_MIN_READER_VERSION,
     TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature, V2_VALIDATOR, V3_VALIDATOR,
-    check_reader_version_range, column_mapping_mode, extract_enabled_reader_features,
-    get_any_level_column_physical_name, snapshot_load_only, validate_iceberg_compat_if_needed,
-    validate_timestamp_ntz_feature_support,
+    check_reader_version_range, column_mapping_mode, column_mapping_read_supported,
+    extract_enabled_reader_features, get_any_level_column_physical_name, snapshot_load_only,
+    validate_iceberg_compat_if_needed, validate_timestamp_ntz_feature_support,
 };
-use crate::table_properties::{COLUMN_MAPPING_MODE, TableProperties};
+use crate::table_properties::{
+    COLUMN_MAPPING_MODE, COLUMN_MAPPING_MODE_PROPERTY, CheckConstraint, TableProperties,
+    check_constraints,
+};
 use crate::transforms::SchemaTransform as _;
 use crate::utils::require;
 use crate::{DeltaError, Error, KernelError, KernelResult, Result, Version};
@@ -220,10 +221,12 @@ impl<'a> StatsSchemaBuilder<'a> {
     pub(crate) fn build(self) -> KernelResult<SchemaRef> {
         let tc = self.table_configuration;
         let physical_data_schema = tc.physical_data_schema_without_partition_columns();
-        let required_physical_stats_columns = tc.required_physical_stats_columns();
+        let required_physical_stats_columns = tc.required_physical_stats_columns()?;
         let config = StatsConfig {
             data_skipping_stats_columns: required_physical_stats_columns.as_deref(),
-            data_skipping_num_indexed_cols: tc.table_properties().data_skipping_num_indexed_cols,
+            data_skipping_num_indexed_cols: tc
+                .table_properties()
+                .get(&crate::table_properties::DATA_SKIPPING_NUM_INDEXED_COLS_PROPERTY)?,
             variant_min_max: self.variant_min_max,
             #[cfg(feature = "geo-type-in-dev")]
             geometry_min_max: self.geometry_min_max,
@@ -393,7 +396,7 @@ pub(crate) struct TableConfiguration {
     physical_schema: OnceLock<SchemaRef>,
     /// Logical and physical schemas without partition columns, initialized together on first use.
     data_schemas_without_partition_columns: OnceLock<FilteredDataSchemas>,
-    table_properties: TableProperties,
+    check_constraints: OnceLock<Vec<CheckConstraint>>,
     column_mapping_mode: ColumnMappingMode,
     table_root: Url,
     version: Version,
@@ -409,7 +412,7 @@ impl PartialEq for TableConfiguration {
             has_column_with_default,
             physical_schema: _,
             data_schemas_without_partition_columns: _,
-            table_properties,
+            check_constraints: _,
             column_mapping_mode,
             table_root,
             version,
@@ -418,7 +421,6 @@ impl PartialEq for TableConfiguration {
             && protocol == &other.protocol
             && logical_schema == &other.logical_schema
             && has_column_with_default == &other.has_column_with_default
-            && table_properties == &other.table_properties
             && column_mapping_mode == &other.column_mapping_mode
             && table_root == &other.table_root
             && version == &other.version
@@ -481,9 +483,12 @@ impl TableConfiguration {
         version: Version,
         logical_schema: SchemaRef,
     ) -> Result<Self> {
-        let table_properties = metadata.parse_table_properties()?;
-        let column_mapping_mode =
-            column_mapping_mode(&protocol, table_properties.column_mapping_mode);
+        let properties = metadata.table_properties();
+        let column_mapping_mode = if column_mapping_read_supported(&protocol) {
+            column_mapping_mode(&protocol, properties.get(&COLUMN_MAPPING_MODE_PROPERTY)?)
+        } else {
+            ColumnMappingMode::None
+        };
 
         MakePhysical::validate_read_column_mapping(column_mapping_mode, &logical_schema)?;
 
@@ -494,25 +499,13 @@ impl TableConfiguration {
             data_schemas_without_partition_columns: OnceLock::new(),
             metadata,
             protocol,
-            table_properties,
+            check_constraints: OnceLock::new(),
             column_mapping_mode,
             table_root,
             version,
         };
 
         validate_partition_columns(&table_config.metadata, &table_config.logical_schema)?;
-
-        // The protocol does not define behavior when row tracking is both enabled and suspended.
-        // Although row tracking is a writer-only feature, Kernel scans can read stable row IDs and
-        // row commit versions. As a conservative choice, reject such tables for both reads and
-        // writes.
-        require!(
-            !(table_config.table_properties.enable_row_tracking == Some(true)
-                && table_config.is_row_tracking_suspended()),
-            Error::Kernel(KernelError::invalid_protocol(
-                "Row tracking cannot be enabled and suspended at the same time"
-            ))
-        );
 
         // Validate schema against protocol features now that we have a TC instance.
         validate_timestamp_ntz_feature_support(&table_config)?;
@@ -527,22 +520,6 @@ impl TableConfiguration {
         // Reject tables with geo-typed columns that don't declare the `geospatial` feature.
         #[cfg(feature = "geo-type-in-dev")]
         validate_geospatial_feature_support(&table_config)?;
-        validate_iceberg_compat_if_needed(
-            &table_config,
-            &V2_VALIDATOR,
-            IcebergCompatValidationContext::TableConfiguration,
-        )?;
-        validate_iceberg_compat_if_needed(
-            &table_config,
-            &V3_VALIDATOR,
-            IcebergCompatValidationContext::TableConfiguration,
-        )?;
-        #[cfg(feature = "adaptive-metadata-in-dev")]
-        validate_iceberg_compat_if_needed(
-            &table_config,
-            &V4_VALIDATOR,
-            IcebergCompatValidationContext::TableConfiguration,
-        )?;
 
         Ok(table_config)
     }
@@ -621,12 +598,14 @@ impl TableConfiguration {
             })
             .collect();
 
+        let stats_columns = self
+            .table_properties()
+            .get(&crate::table_properties::DATA_SKIPPING_STATS_COLUMNS_PROPERTY)?;
         let logical_config = StatsConfig {
-            data_skipping_stats_columns: self
+            data_skipping_stats_columns: stats_columns.as_deref(),
+            data_skipping_num_indexed_cols: self
                 .table_properties()
-                .data_skipping_stats_columns
-                .as_deref(),
-            data_skipping_num_indexed_cols: self.table_properties().data_skipping_num_indexed_cols,
+                .get(&crate::table_properties::DATA_SKIPPING_NUM_INDEXED_COLS_PROPERTY)?,
             ..Default::default()
         };
         let logical_columns = stats_column_names(
@@ -754,18 +733,20 @@ impl TableConfiguration {
     pub(crate) fn physical_stats_column_names(
         &self,
         required_columns: Option<&[ColumnName]>,
-    ) -> Vec<ColumnName> {
-        let physical_stats_columns = self.required_physical_stats_columns();
+    ) -> KernelResult<Vec<ColumnName>> {
+        let physical_stats_columns = self.required_physical_stats_columns()?;
         let config = StatsConfig {
             data_skipping_stats_columns: physical_stats_columns.as_deref(),
-            data_skipping_num_indexed_cols: self.table_properties().data_skipping_num_indexed_cols,
+            data_skipping_num_indexed_cols: self
+                .table_properties()
+                .get(&crate::table_properties::DATA_SKIPPING_NUM_INDEXED_COLS_PROPERTY)?,
             ..Default::default()
         };
-        stats_column_names(
+        Ok(stats_column_names(
             &self.physical_data_schema_without_partition_columns(),
             &config,
             required_columns,
-        )
+        ))
     }
 
     /// Stats-column set for `DataSkippingFilter`'s predicate-rewrite gate. The gate tests
@@ -782,7 +763,7 @@ impl TableConfiguration {
     pub(crate) fn physical_stats_columns_set(
         &self,
         required_columns: Option<&[ColumnName]>,
-    ) -> HashSet<ColumnName> {
+    ) -> KernelResult<HashSet<ColumnName>> {
         // TODO(#3608): track null-count eligibility apart from min/max, so `checksum` keeps
         // `IS NULL` skipping.
         let schema = self.physical_data_schema_without_partition_columns();
@@ -795,10 +776,11 @@ impl TableConfiguration {
                     })
             })
         };
-        self.physical_stats_column_names(required_columns)
+        Ok(self
+            .physical_stats_column_names(required_columns)?
             .into_iter()
             .filter(|col| !lacks_min_max_of_its_type(col))
-            .collect()
+            .collect())
     }
 
     /// Returns the physical partition schema for `partitionValues_parsed`.
@@ -902,9 +884,10 @@ impl TableConfiguration {
     ///
     /// Returns `None` if the table property is not set. Entries that cannot be resolved
     /// (e.g. non-existent columns) are silently skipped with a warning.
-    fn required_physical_stats_columns(&self) -> Option<Vec<ColumnName>> {
-        self.table_properties()
-            .data_skipping_stats_columns
+    fn required_physical_stats_columns(&self) -> KernelResult<Option<Vec<ColumnName>>> {
+        Ok(self
+            .table_properties()
+            .get(&crate::table_properties::DATA_SKIPPING_STATS_COLUMNS_PROPERTY)?
             .as_ref()
             .map(|cols| {
                 let logical_schema = self.logical_schema_without_partition_columns();
@@ -924,7 +907,7 @@ impl TableConfiguration {
                             .ok()
                     })
                     .collect()
-            })
+            }))
     }
 
     /// The [`Metadata`] for this table at this version.
@@ -963,7 +946,12 @@ impl TableConfiguration {
 
     /// Whether the table's metadata configuration declares at least one CHECK constraint.
     pub(crate) fn has_check_constraints(&self) -> bool {
-        !self.table_properties.check_constraints.is_empty()
+        !self.check_constraints().is_empty()
+    }
+
+    pub(crate) fn check_constraints(&self) -> &[CheckConstraint] {
+        self.check_constraints
+            .get_or_init(|| check_constraints(self.metadata.configuration()))
     }
 
     /// Returns whether the protocol declares stable or preview collation support.
@@ -1025,11 +1013,13 @@ impl TableConfiguration {
     /// [`MaterializePartitionColumns`]: crate::table_features::TableFeature::MaterializePartitionColumns
     /// [`IcebergCompatV2`]: crate::table_features::TableFeature::IcebergCompatV2
     /// [`IcebergCompatV3`]: crate::table_features::TableFeature::IcebergCompatV3
-    pub(crate) fn should_materialize_partition_columns(&self) -> bool {
+    pub(crate) fn should_materialize_partition_columns(&self) -> KernelResult<bool> {
         // TODO(#1125): add IcebergCompatV1 here when it is supported.
-        self.is_feature_enabled(&TableFeature::MaterializePartitionColumns)
-            || self.is_feature_enabled(&TableFeature::IcebergCompatV2)
-            || self.is_feature_enabled(&TableFeature::IcebergCompatV3)
+        Ok(
+            self.is_feature_enabled(&TableFeature::MaterializePartitionColumns)?
+                || self.is_feature_enabled(&TableFeature::IcebergCompatV2)?
+                || self.is_feature_enabled(&TableFeature::IcebergCompatV3)?,
+        )
     }
 
     /// The physical schema for writing data files.
@@ -1040,19 +1030,19 @@ impl TableConfiguration {
     /// returned schema, since they are never written to Parquet.
     ///
     /// [`should_materialize_partition_columns`]: Self::should_materialize_partition_columns
-    pub(crate) fn physical_write_schema(&self) -> SchemaRef {
-        let with_partition_cols = if self.should_materialize_partition_columns() {
+    pub(crate) fn physical_write_schema(&self) -> KernelResult<SchemaRef> {
+        let with_partition_cols = if self.should_materialize_partition_columns()? {
             self.physical_schema()
         } else {
             self.physical_data_schema_without_partition_columns()
         };
-        strip_void_from_schema(with_partition_cols)
+        Ok(strip_void_from_schema(with_partition_cols))
     }
 
-    /// The [`TableProperties`] of this table at this version.
+    /// Returns the table properties at this version.
     #[internal_api]
     pub(crate) fn table_properties(&self) -> &TableProperties {
-        &self.table_properties
+        self.metadata.table_properties()
     }
 
     /// Whether this table is catalog-managed (has the CatalogManaged or CatalogOwnedPreview
@@ -1089,7 +1079,7 @@ impl TableConfiguration {
 
     /// Table root for normalizing paths. `Some` iff adaptiveMetadata is enabled.
     pub(crate) fn dv_normalization_root(&self) -> Option<Url> {
-        self.is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+        self.is_feature_supported(&TableFeature::AdaptiveMetadataPreview)
             .then(|| self.table_root.clone())
     }
 
@@ -1118,7 +1108,11 @@ impl TableConfiguration {
     }
 
     /// Validates that all feature requirements for a given feature are satisfied.
-    fn validate_feature_requirements(&self, feature: &TableFeature) -> Result<()> {
+    fn validate_feature_requirements(
+        &self,
+        feature: &TableFeature,
+        validate_enabled: bool,
+    ) -> Result<()> {
         for req in feature.info().feature_requirements {
             match req {
                 FeatureRequirement::Supported(dep) => {
@@ -1129,17 +1123,17 @@ impl TableConfiguration {
                         )))
                     );
                 }
+                FeatureRequirement::Enabled(_) | FeatureRequirement::NotEnabled(_)
+                    if !validate_enabled => {}
                 FeatureRequirement::Enabled(dep) => {
                     if *feature == TableFeature::AdaptiveMetadataPreview
                         && *dep == TableFeature::ColumnMapping
                         && self.is_feature_supported(dep)
-                        && !self.is_feature_enabled(dep)
+                        && !self.is_feature_enabled(dep)?
                         && let Some(mode) = self.metadata.configuration().get(COLUMN_MAPPING_MODE)
                     {
-                        // The dependency check runs before the mode check. Only a disabled or
-                        // unrecognized mode reaches this point, because any casing of `id`
-                        // enables ColumnMapping. Read the stored value here because property
-                        // parsing leaves unrecognized mode strings unset.
+                        // The dependency check runs before the preview feature's id-mode
+                        // check. Preserve the stored spelling when reporting a disabled mode.
                         return Err(DeltaError::adaptive_metadata_mapping_mode(
                             mode,
                             Some(Box::new(KernelError::invalid_protocol(format!(
@@ -1149,7 +1143,7 @@ impl TableConfiguration {
                         .into());
                     }
                     require!(
-                        self.is_feature_enabled(dep),
+                        self.is_feature_enabled(dep)?,
                         Error::Kernel(KernelError::invalid_protocol(format!(
                             "Feature '{feature}' requires '{dep}' to be enabled"
                         )))
@@ -1165,14 +1159,14 @@ impl TableConfiguration {
                 }
                 FeatureRequirement::NotEnabled(dep) => {
                     require!(
-                        !self.is_feature_enabled(dep),
+                        !self.is_feature_enabled(dep)?,
                         Error::Kernel(KernelError::invalid_protocol(format!(
                             "Feature '{feature}' requires '{dep}' to not be enabled"
                         )))
                     );
                 }
                 FeatureRequirement::Custom(check) => {
-                    check(feature, &self.protocol, &self.table_properties)?;
+                    check(feature, &self.protocol, self.table_properties())?;
                 }
             }
         }
@@ -1181,7 +1175,12 @@ impl TableConfiguration {
 
     /// Checks that kernel supports a feature for the given operation.
     /// Returns an error if the feature is unknown, not supported, or fails validation.
-    fn check_feature_support(&self, feature: &TableFeature, operation: Operation) -> Result<()> {
+    fn check_feature_support(
+        &self,
+        feature: &TableFeature,
+        operation: Operation,
+        validate_enabled: bool,
+    ) -> Result<()> {
         let info = feature.info();
         match &info.kernel_support {
             KernelSupport::Supported => {}
@@ -1191,11 +1190,11 @@ impl TableConfiguration {
                 ))));
             }
             KernelSupport::Custom(check) => {
-                check(&self.protocol, &self.table_properties, operation)?;
+                check(&self.protocol, self.table_properties(), operation)?;
             }
             KernelSupport::SnapshotLoadOnly => snapshot_load_only(feature, operation)?,
         };
-        self.validate_feature_requirements(feature)
+        self.validate_feature_requirements(feature, validate_enabled)
     }
 
     /// Returns all reader features enabled for this table based on protocol version.
@@ -1238,10 +1237,14 @@ impl TableConfiguration {
     pub(crate) fn ensure_operation_supported(&self, operation: Operation) -> Result<()> {
         match operation {
             Operation::SnapshotLoad | Operation::Scan | Operation::Cdf => {
-                self.ensure_read_supported(operation)
+                self.ensure_read_supported(operation)?;
             }
-            Operation::Write => self.ensure_write_supported(),
+            Operation::Write => self.ensure_write_supported()?,
         }
+        if matches!(operation, Operation::Scan | Operation::Cdf) {
+            self.validate_iceberg_compat(IcebergCompatValidationContext::TableConfiguration)?;
+        }
+        Ok(())
     }
 
     /// Ensures Kernel supports both scanning and writing this table.
@@ -1265,13 +1268,25 @@ impl TableConfiguration {
         }
     }
 
+    fn validate_iceberg_compat(&self, context: IcebergCompatValidationContext) -> KernelResult<()> {
+        for validator in [
+            &V2_VALIDATOR,
+            &V3_VALIDATOR,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            &V4_VALIDATOR,
+        ] {
+            validate_iceberg_compat_if_needed(self, validator, context)?;
+        }
+        Ok(())
+    }
+
     /// Internal helper for read operations (Scan, Cdf, SnapshotLoad)
     fn ensure_read_supported(&self, operation: Operation) -> Result<()> {
         check_reader_version_range(&self.protocol)?;
 
         // Check all enabled reader features have kernel support
         for feature in self.get_enabled_reader_features() {
-            self.check_feature_support(&feature, operation)?;
+            self.check_feature_support(&feature, operation, true)?;
         }
 
         Ok(())
@@ -1279,6 +1294,16 @@ impl TableConfiguration {
 
     /// Internal helper for write operations
     pub(crate) fn ensure_write_supported(&self) -> Result<()> {
+        self.ensure_write_supported_inner(true)?;
+        self.validate_iceberg_compat(IcebergCompatValidationContext::Write)?;
+        Ok(())
+    }
+
+    pub(crate) fn ensure_property_update_supported(&self) -> Result<()> {
+        self.ensure_write_supported_inner(false)
+    }
+
+    fn ensure_write_supported_inner(&self, validate_enabled: bool) -> Result<()> {
         // Version check: kernel supports writer versions
         // MIN_VALID_RW_VERSION..=MAX_VALID_WRITER_VERSION
         require!(
@@ -1300,7 +1325,7 @@ impl TableConfiguration {
         // TODO(#3769): This validates requirements of supported-but-not-enabled features too,
         // which is stricter than the protocol.
         for feature in self.get_enabled_writer_features() {
-            self.check_feature_support(&feature, Operation::Write)?;
+            self.check_feature_support(&feature, Operation::Write, validate_enabled)?;
         }
 
         // The protocol allows CHECK constraints only on tables that support the `checkConstraints`
@@ -1340,16 +1365,16 @@ impl TableConfiguration {
     pub(crate) fn in_commit_timestamp_enablement(
         &self,
     ) -> KernelResult<InCommitTimestampEnablement> {
-        if !self.is_feature_enabled(&TableFeature::InCommitTimestamp) {
+        if !self.is_feature_enabled(&TableFeature::InCommitTimestamp)? {
             return Ok(InCommitTimestampEnablement::NotEnabled);
         }
 
         let enablement_version = self
             .table_properties()
-            .in_commit_timestamp_enablement_version;
+            .get(&crate::table_properties::IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION_PROPERTY)?;
         let enablement_timestamp = self
             .table_properties()
-            .in_commit_timestamp_enablement_timestamp;
+            .get(&crate::table_properties::IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP_PROPERTY)?;
 
         match (enablement_version, enablement_timestamp) {
             (Some(version), Some(timestamp)) => Ok(InCommitTimestampEnablement::Enabled {
@@ -1373,10 +1398,11 @@ impl TableConfiguration {
     /// `true`. Note that:
     /// - Row tracking can be _supported_ and _suspended_ at the same time.
     /// - Row tracking cannot be _enabled_ while _suspended_.
-    pub(crate) fn is_row_tracking_suspended(&self) -> bool {
-        self.table_properties()
-            .row_tracking_suspended
-            .unwrap_or(false)
+    pub(crate) fn is_row_tracking_suspended(&self) -> KernelResult<bool> {
+        Ok(self
+            .table_properties()
+            .get(&crate::table_properties::ROW_TRACKING_SUSPENDED_PROPERTY)?
+            .unwrap_or(false))
     }
 
     /// Returns `true` if fresh Row IDs and fresh Row Commit Versions should be assigned for
@@ -1385,8 +1411,9 @@ impl TableConfiguration {
     /// Fresh Row IDs and fresh Row Commit Versions should be assigned when:
     /// - Row tracking is supported
     /// - Row tracking is not suspended
-    pub(crate) fn should_assign_fresh_row_tracking_metadata(&self) -> bool {
-        self.is_feature_supported(&TableFeature::RowTracking) && !self.is_row_tracking_suspended()
+    pub(crate) fn should_assign_fresh_row_tracking_metadata(&self) -> KernelResult<bool> {
+        Ok(self.is_feature_supported(&TableFeature::RowTracking)
+            && !self.is_row_tracking_suspended()?)
     }
 
     /// Returns true if the protocol uses legacy reader version (< 3)
@@ -1462,27 +1489,27 @@ impl TableConfiguration {
     /// 1. It is supported in the protocol
     /// 2. The enablement check passes
     #[internal_api]
-    pub(crate) fn is_feature_enabled(&self, feature: &TableFeature) -> bool {
+    pub(crate) fn is_feature_enabled(&self, feature: &TableFeature) -> KernelResult<bool> {
         if !self.is_feature_supported(feature) {
-            return false;
+            return Ok(false);
         }
 
         match feature.info().enablement_check {
-            EnablementCheck::AlwaysIfSupported => true,
-            EnablementCheck::EnabledIf(check_fn) => check_fn(&self.table_properties),
-            EnablementCheck::EnabledIfSchema(check_fn) => check_fn(&self.logical_schema),
+            EnablementCheck::AlwaysIfSupported => Ok(true),
+            EnablementCheck::EnabledIf(check_fn) => check_fn(self.table_properties()),
+            EnablementCheck::EnabledIfSchema(check_fn) => Ok(check_fn(&self.logical_schema)),
         }
     }
 
     /// Returns true when the table requires every AddFile to carry a non-null
     /// `stats.numRecords`.
-    pub(crate) fn requires_stats_num_records(&self) -> bool {
-        self.is_feature_enabled(&TableFeature::IcebergCompatV2)
-            || self.is_feature_enabled(&TableFeature::IcebergCompatV3)
+    pub(crate) fn requires_stats_num_records(&self) -> KernelResult<bool> {
+        Ok(self.is_feature_enabled(&TableFeature::IcebergCompatV2)?
+            || self.is_feature_enabled(&TableFeature::IcebergCompatV3)?)
     }
 
     pub(crate) fn validate_feature_support_for_remove(&self) -> KernelResult<()> {
-        if self.is_feature_enabled(&TableFeature::IcebergCompatV3) {
+        if self.is_feature_enabled(&TableFeature::IcebergCompatV3)? {
             return Err(KernelError::unsupported(
                 "Remove actions are not yet supported on tables with icebergCompatV3 enabled",
             ));
@@ -1519,9 +1546,10 @@ mod test {
         TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
     };
     use crate::table_properties::{
-        ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1, ENABLE_ICEBERG_COMPAT_V2,
-        ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4, ENABLE_IN_COMMIT_TIMESTAMPS,
-        ENABLE_ROW_TRACKING, ENABLE_VARIANT_SHREDDING, TableProperties,
+        APPEND_ONLY, ENABLE_CHANGE_DATA_FEED, ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1,
+        ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4,
+        ENABLE_IN_COMMIT_TIMESTAMPS, ENABLE_ROW_TRACKING, ENABLE_TYPE_WIDENING,
+        ENABLE_VARIANT_SHREDDING, ROW_TRACKING_SUSPENDED,
     };
     use crate::unit_test_utils::{
         MockProtocolBuilder, MockTableConfigurationBuilder, assert_result_error_with_message,
@@ -1531,7 +1559,7 @@ mod test {
         test_schema_with_array_and_column_mapping, test_schema_with_map,
         test_schema_with_map_and_column_mapping,
     };
-    use crate::{DeltaErrorCondition, Error, KernelError};
+    use crate::{DeltaErrorCondition, Error, KernelError, KernelResult};
 
     #[rstest]
     fn collations_feature_without_annotations_requires_only_domain_metadata_for_writes(
@@ -2208,7 +2236,11 @@ mod test {
             )
             .build();
         assert!(table_config.is_feature_supported(&TableFeature::DeletionVectors));
-        assert!(!table_config.is_feature_enabled(&TableFeature::DeletionVectors));
+        assert!(
+            !table_config
+                .is_feature_enabled(&TableFeature::DeletionVectors)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -2227,7 +2259,11 @@ mod test {
             )
             .build();
         assert!(table_config.is_feature_supported(&TableFeature::DeletionVectors));
-        assert!(table_config.is_feature_enabled(&TableFeature::DeletionVectors));
+        assert!(
+            table_config
+                .is_feature_enabled(&TableFeature::DeletionVectors)
+                .unwrap()
+        );
     }
 
     #[rstest]
@@ -2253,7 +2289,9 @@ mod test {
                     .build(),
             )
             .build();
-        let is_enabled = table_config.is_feature_enabled(&TableFeature::CheckConstraints);
+        let is_enabled = table_config
+            .is_feature_enabled(&TableFeature::CheckConstraints)
+            .unwrap();
         assert_eq!(is_enabled, feature_listed);
     }
 
@@ -2404,7 +2442,11 @@ mod test {
             )
             .build();
         assert!(table_config.is_feature_supported(&TableFeature::InCommitTimestamp));
-        assert!(table_config.is_feature_enabled(&TableFeature::InCommitTimestamp));
+        assert!(
+            table_config
+                .is_feature_enabled(&TableFeature::InCommitTimestamp)
+                .unwrap()
+        );
         // When ICT is enabled from table creation (version 0), it's perfectly normal
         // for enablement properties to be missing
         let info = table_config.in_commit_timestamp_enablement().unwrap();
@@ -2433,7 +2475,11 @@ mod test {
             )
             .build();
         assert!(table_config.is_feature_supported(&TableFeature::InCommitTimestamp));
-        assert!(table_config.is_feature_enabled(&TableFeature::InCommitTimestamp));
+        assert!(
+            table_config
+                .is_feature_enabled(&TableFeature::InCommitTimestamp)
+                .unwrap()
+        );
         let info = table_config.in_commit_timestamp_enablement().unwrap();
         assert_eq!(
             info,
@@ -2461,7 +2507,11 @@ mod test {
             )
             .build();
         assert!(table_config.is_feature_supported(&TableFeature::InCommitTimestamp));
-        assert!(table_config.is_feature_enabled(&TableFeature::InCommitTimestamp));
+        assert!(
+            table_config
+                .is_feature_enabled(&TableFeature::InCommitTimestamp)
+                .unwrap()
+        );
         assert!(matches!(
             table_config.in_commit_timestamp_enablement(),
             Err(KernelError::Generic(msg)) if msg.contains("In-commit timestamp enabled, but enablement timestamp is missing")
@@ -2477,7 +2527,11 @@ mod test {
             )
             .build();
         assert!(table_config.is_feature_supported(&TableFeature::InCommitTimestamp));
-        assert!(!table_config.is_feature_enabled(&TableFeature::InCommitTimestamp));
+        assert!(
+            !table_config
+                .is_feature_enabled(&TableFeature::InCommitTimestamp)
+                .unwrap()
+        );
         let info = table_config.in_commit_timestamp_enablement().unwrap();
         assert_eq!(info, InCommitTimestampEnablement::NotEnabled);
     }
@@ -2512,7 +2566,11 @@ mod test {
             )
             .build();
         assert!(!table_config.is_feature_supported(&TableFeature::DeletionVectors));
-        assert!(!table_config.is_feature_enabled(&TableFeature::DeletionVectors));
+        assert!(
+            !table_config
+                .is_feature_enabled(&TableFeature::DeletionVectors)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -2568,12 +2626,18 @@ mod test {
             table_config.logical_schema()
         );
         assert_eq!(
-            new_table_config.table_properties(),
-            &TableProperties {
-                enable_change_data_feed: Some(false),
-                enable_deletion_vectors: Some(true),
-                ..Default::default()
-            }
+            new_table_config
+                .table_properties()
+                .get(&crate::table_properties::ENABLE_CHANGE_DATA_FEED_PROPERTY)
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            new_table_config
+                .table_properties()
+                .get(&crate::table_properties::ENABLE_DELETION_VECTORS_PROPERTY)
+                .unwrap(),
+            Some(true)
         );
         assert_eq!(
             new_table_config.column_mapping_mode(),
@@ -2708,7 +2772,10 @@ mod test {
         #[case] expected_enabled: bool,
     ) {
         let (unknown, config) = create_unknown_feature_config(shape);
-        assert_eq!(config.is_feature_enabled(&unknown), expected_enabled);
+        assert_eq!(
+            config.is_feature_enabled(&unknown).unwrap(),
+            expected_enabled
+        );
     }
 
     #[rstest]
@@ -2918,8 +2985,6 @@ mod test {
 
     #[test]
     fn test_is_feature_enabled_with_property_check() {
-        use crate::table_properties::APPEND_ONLY;
-
         let feature = TableFeature::AppendOnly;
 
         // Test when property check fails - should be supported but not enabled
@@ -2927,7 +2992,7 @@ mod test {
             .with_protocol(MockProtocolBuilder::new().with_versions(1, 2).build())
             .build();
         assert!(config.is_feature_supported(&feature));
-        assert!(!config.is_feature_enabled(&feature));
+        assert!(!config.is_feature_enabled(&feature).unwrap());
 
         // Test when property check passes - should be both supported and enabled
         let config = MockTableConfigurationBuilder::new()
@@ -2935,7 +3000,7 @@ mod test {
             .with_protocol(MockProtocolBuilder::new().with_versions(1, 2).build())
             .build();
         assert!(config.is_feature_supported(&feature));
-        assert!(config.is_feature_enabled(&feature));
+        assert!(config.is_feature_enabled(&feature).unwrap());
 
         // Test when property is set but feature is not supported by protocol versions.
         // TODO: Reject this orphaned metadata
@@ -2944,7 +3009,112 @@ mod test {
             .with_protocol(MockProtocolBuilder::new().with_versions(1, 1).build())
             .build();
         assert!(!config.is_feature_supported(&feature));
-        assert!(!config.is_feature_enabled(&feature));
+        assert!(!config.is_feature_enabled(&feature).unwrap());
+    }
+
+    #[rstest]
+    #[case::append_only(TableFeature::AppendOnly, APPEND_ONLY)]
+    #[case::change_data_feed(TableFeature::ChangeDataFeed, ENABLE_CHANGE_DATA_FEED)]
+    #[case::in_commit_timestamp(TableFeature::InCommitTimestamp, ENABLE_IN_COMMIT_TIMESTAMPS)]
+    #[case::row_tracking(TableFeature::RowTracking, ENABLE_ROW_TRACKING)]
+    #[case::iceberg_v1(TableFeature::IcebergCompatV1, ENABLE_ICEBERG_COMPAT_V1)]
+    #[case::iceberg_v2(TableFeature::IcebergCompatV2, ENABLE_ICEBERG_COMPAT_V2)]
+    #[case::iceberg_v3(TableFeature::IcebergCompatV3, ENABLE_ICEBERG_COMPAT_V3)]
+    #[case::deletion_vectors(TableFeature::DeletionVectors, ENABLE_DELETION_VECTORS)]
+    #[case::type_widening(TableFeature::TypeWidening, ENABLE_TYPE_WIDENING)]
+    #[case::type_widening_preview(TableFeature::TypeWideningPreview, ENABLE_TYPE_WIDENING)]
+    #[case::variant_shredding_preview(
+        TableFeature::VariantShreddingPreview,
+        ENABLE_VARIANT_SHREDDING
+    )]
+    fn property_controlled_features_validate_flags_only_when_supported(
+        #[case] feature: TableFeature,
+        #[case] key: &str,
+        #[values(false, true)] supported: bool,
+        #[values(None, Some("true"), Some("false"), Some("invalid"))] raw: Option<&str>,
+    ) {
+        // GIVEN: protocol support and the stored flag vary independently.
+        let config = MockTableConfigurationBuilder::new()
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features(supported.then_some(feature.clone()))
+                    .build(),
+            )
+            .with_properties(raw.map(|value| (key, value)))
+            .build();
+        assert_eq!(config.is_feature_supported(&feature), supported);
+
+        // WHEN: the feature's enablement is requested.
+        let enabled = config.is_feature_enabled(&feature);
+
+        // THEN: unsupported features skip the flag; supported features propagate invalid values.
+        if !supported {
+            assert!(!enabled.unwrap());
+        } else if raw == Some("invalid") {
+            let error = enabled.unwrap_err().to_string();
+            assert!(error.contains(key), "{error}");
+            assert!(error.contains("invalid"), "{error}");
+        } else {
+            assert_eq!(enabled.unwrap(), raw == Some("true"));
+        }
+        assert_eq!(
+            config
+                .table_properties()
+                .as_map()
+                .get(key)
+                .map(String::as_str),
+            raw
+        );
+    }
+
+    #[rstest]
+    #[case::absent(None, None, Ok(false))]
+    #[case::disabled(Some("false"), None, Ok(false))]
+    #[case::suspended(Some("false"), Some("true"), Ok(false))]
+    #[case::unused_invalid_suspension(Some("false"), Some("invalid"), Ok(false))]
+    #[case::enabled(Some("true"), None, Ok(true))]
+    #[case::explicitly_unsuspended(Some("true"), Some("false"), Ok(true))]
+    #[case::conflicting_flags(
+        Some("true"),
+        Some("true"),
+        Err("Row tracking cannot be enabled and suspended")
+    )]
+    #[case::invalid_enablement(Some("invalid"), None, Err(ENABLE_ROW_TRACKING))]
+    #[case::invalid_suspension(Some("true"), Some("invalid"), Err(ROW_TRACKING_SUSPENDED))]
+    fn row_tracking_enablement_validates_only_relevant_flag_combinations(
+        #[case] enabled: Option<&str>,
+        #[case] suspended: Option<&str>,
+        #[case] expected: KernelResult<bool, &str>,
+        #[values(false, true)] supported: bool,
+    ) {
+        // GIVEN: independent enablement and suspension flags on a table-feature protocol.
+        let properties = [
+            (ENABLE_ROW_TRACKING, enabled),
+            (ROW_TRACKING_SUSPENDED, suspended),
+        ]
+        .into_iter()
+        .filter_map(|(key, raw)| raw.map(|value| (key, value)));
+        let config = MockTableConfigurationBuilder::new()
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features(supported.then_some(TableFeature::RowTracking))
+                    .build(),
+            )
+            .with_properties(properties)
+            .build();
+
+        // WHEN: enablement consumes the flags needed for the supported feature.
+        let result = config.is_feature_enabled(&TableFeature::RowTracking);
+
+        // THEN: irrelevant flags remain unvalidated; enabled-and-suspended state is rejected.
+        if !supported {
+            assert!(!result.unwrap());
+        } else {
+            match expected {
+                Ok(enabled) => assert_eq!(result.unwrap(), enabled),
+                Err(message) => assert_result_error_with_message(result, message),
+            }
+        }
     }
 
     #[rstest]
@@ -2972,7 +3142,7 @@ mod test {
             )
             .build();
         assert!(config.is_feature_supported(&feature));
-        assert!(config.is_feature_enabled(&feature));
+        assert!(config.is_feature_enabled(&feature).unwrap());
 
         // Test when not supported - should be neither supported nor enabled
         let config = MockTableConfigurationBuilder::new()
@@ -2983,7 +3153,7 @@ mod test {
             )
             .build();
         assert!(!config.is_feature_supported(&feature));
-        assert!(!config.is_feature_enabled(&feature));
+        assert!(!config.is_feature_enabled(&feature).unwrap());
     }
 
     #[test]
@@ -3110,7 +3280,7 @@ mod test {
             )
             .build();
         assert!(config.is_feature_supported(&shredding));
-        assert_eq!(config.is_feature_enabled(&shredding), expected);
+        assert_eq!(config.is_feature_enabled(&shredding).unwrap(), expected);
     }
 
     #[test]
@@ -3317,7 +3487,8 @@ mod test {
         #[values(Some(ColumnMappingMode::None), None)] mode: Option<ColumnMappingMode>,
     ) {
         assert_result_error_with_message(
-            load_only_table_config(&feature, None, mode).validate_feature_requirements(&feature),
+            load_only_table_config(&feature, None, mode)
+                .validate_feature_requirements(&feature, true),
             &format!("Feature '{feature}' requires 'columnMapping' to be enabled"),
         );
     }
@@ -3778,12 +3949,12 @@ mod test {
             .with_protocol(MockProtocolBuilder::new().with_versions(2, 5).build())
             .build();
 
-        let column_names = config.physical_stats_column_names(None);
+        let column_names = config.physical_stats_column_names(None).unwrap();
         assert_eq!(column_names, vec![column_name!("phys_data")]);
 
         // Also verify partition columns are excluded when passed as required columns
         let required = [column_name!("phys_part_a"), column_name!("phys_part_b")];
-        let column_names = config.physical_stats_column_names(Some(&required));
+        let column_names = config.physical_stats_column_names(Some(&required)).unwrap();
         assert_eq!(column_names, vec![column_name!("phys_data")]);
     }
 
@@ -3799,7 +3970,7 @@ mod test {
             .with_protocol(MockProtocolBuilder::new().with_versions(1, 2).build())
             .build();
 
-        let column_names = config.physical_stats_column_names(None);
+        let column_names = config.physical_stats_column_names(None).unwrap();
         assert_eq!(column_names, vec![column_name!("data_col")]);
     }
 
@@ -3814,7 +3985,7 @@ mod test {
             .with_protocol(MockProtocolBuilder::new().with_versions(1, 2).build())
             .build();
 
-        let column_names = config.physical_stats_column_names(None);
+        let column_names = config.physical_stats_column_names(None).unwrap();
         assert!(column_names.is_empty());
     }
 
@@ -3828,7 +3999,9 @@ mod test {
             .with_protocol(MockProtocolBuilder::new().with_versions(2, 5).build())
             .build();
 
-        let column_names = config.physical_stats_column_names(None /* required_columns */);
+        let column_names = config
+            .physical_stats_column_names(None /* required_columns */)
+            .unwrap();
 
         // Should return physical names, not logical names
         assert_eq!(
@@ -3861,6 +4034,7 @@ mod test {
             .build();
         let mut columns: Vec<_> = config
             .physical_stats_columns_set(None)
+            .unwrap()
             .into_iter()
             .map(|col| col.to_string())
             .collect();
@@ -3883,7 +4057,7 @@ mod test {
             .with_properties([("delta.dataSkippingStatsColumns", "id,info.name")])
             .with_protocol(MockProtocolBuilder::new().with_versions(2, 5).build())
             .build();
-        let column_names = config.physical_stats_column_names(None);
+        let column_names = config.physical_stats_column_names(None).unwrap();
         assert_eq!(
             column_names,
             vec![column_name!("phys_id"), column_name!("phys_info.phys_name"),],
@@ -3898,7 +4072,7 @@ mod test {
             .with_properties([("delta.dataSkippingStatsColumns", "id,nonexistent")])
             .with_protocol(MockProtocolBuilder::new().with_versions(2, 5).build())
             .build();
-        let column_names = config.physical_stats_column_names(None);
+        let column_names = config.physical_stats_column_names(None).unwrap();
         assert_eq!(column_names, vec![column_name!("phys_id")],);
     }
 
@@ -3995,7 +4169,7 @@ mod test {
             .with_column_mapping(mode)
             .with_protocol(MockProtocolBuilder::new().with_versions(2, 5).build())
             .build();
-        let physical_names = config.physical_stats_column_names(None);
+        let physical_names = config.physical_stats_column_names(None).unwrap();
         assert_eq!(
             physical_names, expected_physical,
             "Incorrect physical column names for mode '{mode:?}'"
@@ -4053,7 +4227,7 @@ mod test {
             )
             .build();
 
-        let write_schema = config.physical_write_schema();
+        let write_schema = config.physical_write_schema().unwrap();
         // This is the final check: whether the partition column `pcol` is present in the
         // physical schema as expected.
         let field_names: Vec<&str> = write_schema.fields().map(|f| f.name.as_str()).collect();
@@ -4076,7 +4250,7 @@ mod test {
             })
             .build();
 
-        let write_schema = config.physical_write_schema();
+        let write_schema = config.physical_write_schema().unwrap();
 
         // Top-level void is dropped.
         let top_names: Vec<&str> = write_schema.fields().map(|f| f.name().as_str()).collect();
@@ -4145,7 +4319,9 @@ mod test {
             )
             .build();
         assert_eq!(
-            config.is_feature_enabled(&TableFeature::IcebergCompatV3),
+            config
+                .is_feature_enabled(&TableFeature::IcebergCompatV3)
+                .unwrap(),
             expected_enabled,
         );
     }
@@ -4277,7 +4453,7 @@ mod test {
                     .build(),
             )
             .build();
-        let result = config.validate_feature_requirements(&TableFeature::IcebergCompatV3);
+        let result = config.validate_feature_requirements(&TableFeature::IcebergCompatV3, true);
         match expected_error_substring {
             Some(msg) => assert_result_error_with_message(result, msg),
             None => assert!(result.is_ok(), "expected Ok, got {result:?}"),
@@ -4355,7 +4531,7 @@ mod test {
         all_adaptive_metadata_props().into_iter().chain([("delta.columnMapping.mode", "custom")]).collect(),
         None,
         all_adaptive_metadata_deps(),
-        None
+        Some("Invalid value 'custom' for table property 'delta.columnMapping.mode'")
     )]
     // A raw mode in `props` overrides the lowercase value `cm_mode` stores, while `cm_mode` still
     // picks the schema annotations.
@@ -4401,8 +4577,10 @@ mod test {
                     .with_writer_features(&writer_features)
                     .build(),
             )
-            .build();
-        let result = config.validate_feature_requirements(&TableFeature::AdaptiveMetadataPreview);
+            .try_build();
+        let result = config.and_then(|config| {
+            config.validate_feature_requirements(&TableFeature::AdaptiveMetadataPreview, true)
+        });
         let stored_mode = props
             .iter()
             .find_map(|(key, value)| (*key == "delta.columnMapping.mode").then_some(*value))
@@ -4413,8 +4591,10 @@ mod test {
                     ColumnMappingMode::Id => "id",
                 })
             });
-        if stored_mode.is_some_and(|mode| !mode.eq_ignore_ascii_case("id"))
-            && deps.contains(&TableFeature::ColumnMapping)
+        if stored_mode.is_some_and(|mode| {
+            mode.parse::<ColumnMappingMode>()
+                .is_ok_and(|mode| mode != ColumnMappingMode::Id)
+        }) && deps.contains(&TableFeature::ColumnMapping)
         {
             let Error::Delta(error) = result.unwrap_err() else {
                 panic!("expected Delta error")
@@ -4575,7 +4755,7 @@ mod test {
         let config = MockTableConfigurationBuilder::new()
             .with_protocol(MockProtocolBuilder::new().with_features(features).build())
             .build();
-        let result = config.validate_feature_requirements(&iceberg_native_v4);
+        let result = config.validate_feature_requirements(&iceberg_native_v4, true);
         match expected_error {
             Some(msg) => assert_result_error_with_message(result, &msg),
             None => assert!(result.is_ok(), "expected Ok, got {result:?}"),
@@ -4603,7 +4783,8 @@ mod test {
                     .build(),
             )
             .build();
-        let result = config.validate_feature_requirements(&TableFeature::IcebergNativeV4Preview);
+        let result =
+            config.validate_feature_requirements(&TableFeature::IcebergNativeV4Preview, true);
         assert_result_error_with_message(result, "requires 'invariants' to not be enabled");
     }
 
@@ -4621,7 +4802,8 @@ mod test {
                     .build(),
             )
             .build();
-        let result = config.validate_feature_requirements(&TableFeature::IcebergNativeV4Preview);
+        let result =
+            config.validate_feature_requirements(&TableFeature::IcebergNativeV4Preview, true);
         assert!(result.is_ok(), "expected Ok, got {result:?}");
     }
 
@@ -4647,7 +4829,9 @@ mod test {
             .build();
         assert!(config.is_feature_supported(&TableFeature::IcebergNativeV4Preview));
         assert_eq!(
-            config.is_feature_enabled(&TableFeature::IcebergNativeV4Preview),
+            config
+                .is_feature_enabled(&TableFeature::IcebergNativeV4Preview)
+                .unwrap(),
             expected_enabled,
         );
     }
@@ -4719,7 +4903,7 @@ mod test {
             )
             .build();
         assert_result_error_with_message(
-            config.validate_feature_requirements(&feature_to_enable),
+            config.validate_feature_requirements(&feature_to_enable, true),
             expected_error_substring,
         );
     }
@@ -4811,17 +4995,19 @@ mod test {
                     .build(),
             )
             .build();
-        let result = config.validate_feature_requirements(&TableFeature::IcebergCompatV2);
+        let result = config.validate_feature_requirements(&TableFeature::IcebergCompatV2, true);
         match expected_error_substring {
             Some(msg) => assert_result_error_with_message(result, msg),
             None => assert!(result.is_ok(), "expected Ok, got {result:?}"),
         }
     }
 
-    /// A table that enables IcebergCompatV2 with a column whose type is outside V2's allow-list
-    #[test]
-    fn test_iceberg_compat_v2_rejects_unsupported_type_at_load() {
-        let result = MockTableConfigurationBuilder::new()
+    #[rstest]
+    fn iceberg_compat_v2_rejects_unsupported_type_when_consumed(
+        #[values(Operation::Scan, Operation::Cdf)] operation: Operation,
+    ) {
+        // GIVEN: a valid Delta schema contains a type IcebergCompatV2 cannot represent.
+        let config = MockTableConfigurationBuilder::new()
             .with_schema(schema! { nullable "maybe": VOID })
             .with_properties([(ENABLE_ICEBERG_COMPAT_V2, "true")])
             .with_protocol(
@@ -4829,8 +5015,19 @@ mod test {
                     .with_features([TableFeature::IcebergCompatV2])
                     .build(),
             )
-            .try_build();
-        assert_result_error_with_message(result, "does not support type");
+            .try_build()
+            .unwrap();
+
+        // WHEN: metadata is loaded without consuming Iceberg compatibility.
+        config
+            .ensure_operation_supported(Operation::SnapshotLoad)
+            .unwrap();
+
+        // THEN: an operation that consumes it still rejects the unsupported type.
+        assert_result_error_with_message(
+            config.ensure_operation_supported(operation),
+            "does not support type",
+        );
     }
 
     /// IcebergCompatV2 implies partition-column materialization and the `numRecords` stat
@@ -4851,14 +5048,14 @@ mod test {
                     .build(),
             )
             .build();
-        assert!(v2.should_materialize_partition_columns());
-        assert!(v2.requires_stats_num_records());
+        assert!(v2.should_materialize_partition_columns().unwrap());
+        assert!(v2.requires_stats_num_records().unwrap());
 
         let plain = MockTableConfigurationBuilder::new()
             .with_schema(test_schema_flat())
             .build();
-        assert!(!plain.should_materialize_partition_columns());
-        assert!(!plain.requires_stats_num_records());
+        assert!(!plain.should_materialize_partition_columns().unwrap());
+        assert!(!plain.requires_stats_num_records().unwrap());
     }
 
     #[rstest]

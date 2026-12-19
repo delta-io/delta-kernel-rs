@@ -90,7 +90,9 @@ pub(super) fn assert_column_mapping_config(snapshot: &Snapshot, expected_mode: C
                 "Protocol should support columnMapping feature"
             );
             assert!(
-                table_config.is_feature_enabled(&TableFeature::ColumnMapping),
+                table_config
+                    .is_feature_enabled(&TableFeature::ColumnMapping)
+                    .unwrap(),
                 "ColumnMapping feature should be enabled"
             );
 

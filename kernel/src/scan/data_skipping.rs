@@ -250,7 +250,7 @@ impl DataSkippingFilter {
         table_configuration: &TableConfiguration,
         input_schema: SchemaRef,
         map_to_struct_options: MapToStructOptions,
-    ) -> Option<Self> {
+    ) -> KernelResult<Option<Self>> {
         // Predicate refs become the `requested_physical_columns` filter; refs outside
         // `physical_stats_columns` fold to NULL via the gate below. Clustering columns are
         // deliberately not required here (see the scan path and #2588): loading clustering
@@ -260,12 +260,11 @@ impl DataSkippingFilter {
             .into_iter()
             .cloned()
             .collect();
-        let physical_stats_columns = table_configuration.physical_stats_columns_set(None);
+        let physical_stats_columns = table_configuration.physical_stats_columns_set(None)?;
         let physical_stats_read_schema = table_configuration
             .stats_schema_builder()
             .with_requested_physical_columns(Some(&predicate_refs))
-            .build()
-            .ok()?;
+            .build()?;
         let partition_schema = table_configuration.predicate_partition_schema(&predicate_refs);
 
         // Parse JSON stats from the raw action batch's `add.stats` column, parse partition values
@@ -280,7 +279,7 @@ impl DataSkippingFilter {
             map_to_struct_options,
         ));
         let is_add_expr = Arc::new(expr!(is_not_null(col("add.path"))));
-        Self::new(
+        Ok(Self::new(
             engine,
             Some(physical_predicate),
             Some(&physical_stats_read_schema),
@@ -291,7 +290,7 @@ impl DataSkippingFilter {
             input_schema,
             &physical_stats_columns,
             None,
-        )
+        ))
     }
 
     /// Builds the unified schema and extraction expression from separate data stats and partition

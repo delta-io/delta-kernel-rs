@@ -18,6 +18,10 @@ use delta_kernel::schema::{
     StructField, StructType, schema_ref,
 };
 use delta_kernel::snapshot::{Snapshot, SnapshotRef};
+use delta_kernel::table_properties::{
+    COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY, DATA_SKIPPING_STATS_COLUMNS_PROPERTY,
+    MATERIALIZED_ROW_ID_COLUMN_NAME_PROPERTY,
+};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{Transaction, UpdateTable, UpdateTableOperation};
@@ -45,7 +49,8 @@ fn base_schema() -> SchemaRef {
 fn max_column_id(snapshot: &Snapshot) -> i64 {
     snapshot
         .table_properties()
-        .column_mapping_max_column_id
+        .get(&COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY)
+        .unwrap()
         .expect("column mapping tables track the max column ID")
 }
 
@@ -909,7 +914,9 @@ async fn with_schema_updates_stats_columns_on_drop_or_rename(
         .map(|name| ColumnName::new([*name]))
         .collect();
     assert_eq!(
-        v1.table_properties().data_skipping_stats_columns,
+        v1.table_properties()
+            .get(&DATA_SKIPPING_STATS_COLUMNS_PROPERTY)
+            .unwrap(),
         Some(expected)
     );
     Ok(())
@@ -957,7 +964,8 @@ async fn with_schema_rejects_a_physical_name_used_by_row_tracking() -> Result<()
     )?;
     let row_id_column = v0
         .table_properties()
-        .materialized_row_id_column_name
+        .get(&MATERIALIZED_ROW_ID_COLUMN_NAME_PROPERTY)
+        .unwrap()
         .clone()
         .expect("row tracking sets a materialized row ID column name");
 

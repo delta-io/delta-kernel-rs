@@ -1912,7 +1912,7 @@ mod tests {
         assert_eq!(
             snapshot_v3
                 .table_properties()
-                .unknown_properties
+                .unknown_properties()
                 .get("delta.myKey"),
             Some(&"myValue".to_string())
         );
@@ -1935,7 +1935,7 @@ mod tests {
         assert_eq!(
             updated
                 .table_properties()
-                .unknown_properties
+                .unknown_properties()
                 .get("delta.myKey"),
             Some(&"myValue".to_string())
         );
@@ -1999,7 +1999,7 @@ mod tests {
         assert_eq!(
             snapshot_v3
                 .table_properties()
-                .unknown_properties
+                .unknown_properties()
                 .get("delta.myKey"),
             Some(&"myValue".to_string())
         );
@@ -2023,7 +2023,7 @@ mod tests {
         assert_eq!(
             updated
                 .table_properties()
-                .unknown_properties
+                .unknown_properties()
                 .get("delta.myKey"),
             Some(&"myValue".to_string())
         );

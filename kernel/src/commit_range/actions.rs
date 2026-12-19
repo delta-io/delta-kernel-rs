@@ -90,12 +90,6 @@ impl CommitAction {
                 this.table_root.clone(),
                 this.version(),
             )?),
-            (None, Some(metadata)) => {
-                // Partial ranges and descending iteration may not have a protocol.
-                // Still reject invalid retention properties before exposing the commit.
-                metadata.parse_table_properties()?;
-                None
-            }
             _ => None,
         };
         this.protocol_validation(&table_config)?;

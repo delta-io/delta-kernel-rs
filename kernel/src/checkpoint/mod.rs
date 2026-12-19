@@ -133,7 +133,6 @@ use crate::schema::{SchemaRef, StructField, lazy_schema_ref};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
-use crate::table_properties::TableProperties;
 use crate::{
     Engine, EngineData, FileMeta, KernelError, KernelResult, KernelResultIterator, Result, Version,
     version_as_i64,
@@ -377,7 +376,7 @@ pub struct CheckpointWriter {
 }
 
 impl RetentionCalculator for CheckpointWriter {
-    fn table_properties(&self) -> &TableProperties {
+    fn table_properties(&self) -> &crate::table_properties::TableProperties {
         self.snapshot.table_properties()
     }
 }
@@ -793,7 +792,7 @@ impl CheckpointWriter {
         engine: &dyn Engine,
     ) -> KernelResult<CheckpointSchemaContext> {
         let tc = snapshot.table_configuration();
-        let config = StatsTransformConfig::from_table_properties(snapshot.table_properties());
+        let config = StatsTransformConfig::from_table_properties(snapshot.table_properties())?;
 
         // Select schema based on V2 checkpoint support
         let is_v2 = tc.is_feature_supported(&TableFeature::V2Checkpoint);
@@ -833,7 +832,7 @@ pub(crate) fn ensure_standalone_checkpoint_supported(
 ) -> KernelResult<()> {
     // TODO(#3683): support standalone checkpoints for adaptiveMetadata tables.
     #[cfg(feature = "adaptive-metadata-in-dev")]
-    if table_configuration.is_feature_enabled(&TableFeature::AdaptiveMetadataPreview) {
+    if table_configuration.is_feature_supported(&TableFeature::AdaptiveMetadataPreview) {
         return Err(KernelError::unsupported(
             "Standalone checkpoints are not yet supported for tables with adaptiveMetadata enabled",
         ));

@@ -248,7 +248,7 @@ impl IncrementalScanBuilder {
                     map_to_struct_options(
                         self.partition_values_options.timestamp_timezone.as_deref(),
                     ),
-                );
+                )?;
                 Ok(filter.map_or(AddSkipping::KeepAll, |f| AddSkipping::Filter(Arc::new(f))))
             }
         }

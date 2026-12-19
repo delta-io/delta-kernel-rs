@@ -353,7 +353,7 @@ impl TableChanges {
             require!(
                 snapshot
                     .table_configuration()
-                    .is_feature_enabled(&mode.required_feature()),
+                    .is_feature_enabled(&mode.required_feature())?,
                 mode.feature_disabled_error(snapshot.version())
             );
             Ok(())
@@ -364,7 +364,9 @@ impl TableChanges {
         if mode == CdfMode::RowTracking {
             let properties = end_snapshot.table_properties();
             require!(
-                properties.materialized_row_id_column_name.is_some(),
+                properties
+                    .get(&crate::table_properties::MATERIALIZED_ROW_ID_COLUMN_NAME_PROPERTY)?
+                    .is_some(),
                 KernelError::generic(format!(
                     "Row tracking is enabled at version {}, but metadata property {} is missing",
                     end_snapshot.version(),
@@ -373,9 +375,7 @@ impl TableChanges {
                 .into()
             );
             require!(
-                properties
-                    .materialized_row_commit_version_column_name
-                    .is_some(),
+                properties.get(&crate::table_properties::MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PROPERTY)?.is_some(),
                 KernelError::generic(format!(
                     "Row tracking is enabled at version {}, but metadata property {} is missing",
                     end_snapshot.version(),
@@ -440,8 +440,8 @@ impl TableChanges {
     #[internal_api]
     pub(crate) fn materialized_row_id_column_name(&self) -> KernelResult<&str> {
         self.row_tracking_table_properties()?
-            .materialized_row_id_column_name
-            .as_deref()
+            .get(crate::table_properties::MATERIALIZED_ROW_ID_COLUMN_NAME)
+            .map(String::as_str)
             .ok_or_else(|| {
                 KernelError::internal_error(
                     "A row-tracking TableChanges is missing its materialized row ID column name",
@@ -459,8 +459,8 @@ impl TableChanges {
     #[internal_api]
     pub(crate) fn materialized_row_commit_version_column_name(&self) -> KernelResult<&str> {
         self.row_tracking_table_properties()?
-            .materialized_row_commit_version_column_name
-            .as_deref()
+            .get(crate::table_properties::MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME)
+            .map(String::as_str)
             .ok_or_else(|| {
                 KernelError::internal_error(
                     "A row-tracking TableChanges is missing its materialized row commit version \
@@ -471,14 +471,18 @@ impl TableChanges {
 
     fn row_tracking_table_properties(
         &self,
-    ) -> KernelResult<&crate::table_properties::TableProperties> {
+    ) -> KernelResult<&std::collections::HashMap<String, String>> {
         require!(
             self.mode == CdfMode::RowTracking,
             KernelError::unsupported(
                 "Row-tracking column names are only available for row-tracking change feeds"
             )
         );
-        Ok(self.end_snapshot.table_properties())
+        Ok(self
+            .end_snapshot
+            .table_configuration()
+            .metadata()
+            .configuration())
     }
 
     /// Create a [`TableChangesScanBuilder`] for an `Arc<TableChanges>`.

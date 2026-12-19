@@ -181,7 +181,7 @@ fn validate_metadata_columns<'a>(
                 metadata_info.selected_row_index_col_name = Some(metadata_column.name());
             }
             Some(MetadataColumnSpec::RowId) => {
-                if table_configuration.table_properties().enable_row_tracking != Some(true) {
+                if !table_configuration.is_feature_enabled(&TableFeature::RowTracking)? {
                     return Err(KernelError::unsupported(
                         "Row ids are not enabled on this table",
                     ));
@@ -194,15 +194,15 @@ fn validate_metadata_columns<'a>(
                 metadata_info.materialized_row_id_column_name = Some(row_id_col);
             }
             Some(MetadataColumnSpec::RowCommitVersion) => {
-                if !table_configuration.is_feature_enabled(&TableFeature::RowTracking) {
+                if !table_configuration.is_feature_enabled(&TableFeature::RowTracking)? {
                     return Err(KernelError::unsupported(
                         "Row commit versions are not enabled on this table",
                     ));
                 }
                 let row_commit_version_col = table_configuration
-                    .table_properties()
-                    .materialized_row_commit_version_column_name
-                    .as_ref()
+                    .metadata()
+                    .configuration()
+                    .get(crate::table_properties::MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME)
                     .ok_or(KernelError::generic(
                         "No delta.rowTracking.materializedRowCommitVersionColumnName key found in \
                          metadata configuration",
@@ -577,7 +577,8 @@ impl StateInfo {
             if matches!(physical_predicate, PhysicalPredicate::Some(_, _))
                 || !matches!(stats.struct_stats, StructStats::None)
             {
-                table_configuration.physical_stats_columns_set(requested_physical_stats_columns_ref)
+                table_configuration
+                    .physical_stats_columns_set(requested_physical_stats_columns_ref)?
             } else {
                 HashSet::new()
             };
@@ -1396,6 +1397,34 @@ pub(crate) mod tests {
             true, // we did request row indexes
             "some_row_id_col",
             "row_index",
+        );
+    }
+
+    #[rstest]
+    fn row_tracking_metadata_rejects_enabled_and_suspended(
+        #[values(MetadataColumnSpec::RowId, MetadataColumnSpec::RowCommitVersion)]
+        spec: MetadataColumnSpec,
+    ) {
+        // GIVEN: row tracking is both enabled and suspended in stored metadata.
+        let properties = get_string_map(&[
+            ("delta.enableRowTracking", "true"),
+            ("delta.rowTrackingSuspended", "true"),
+        ]);
+
+        // WHEN: a scan requests a row-tracking metadata column.
+        let result = get_state_info(
+            schema_ref! { nullable "id": STRING },
+            vec![],
+            None,
+            ROW_TRACKING_FEATURES,
+            properties,
+            vec![("metadata", spec)],
+        );
+
+        // THEN: the shared enablement check rejects the inconsistent state.
+        assert_result_error_with_message(
+            result,
+            "Row tracking cannot be enabled and suspended at the same time",
         );
     }
 

@@ -288,23 +288,6 @@ mod tests {
     use super::*;
     use crate::expressions::column_name;
     use crate::schema::{StructType, schema};
-    use crate::table_properties::TableProperties;
-
-    fn make_props_with_num_cols(n: u64) -> TableProperties {
-        TableProperties::try_from_iter([(
-            "delta.dataSkippingNumIndexedCols".to_string(),
-            n.to_string(),
-        )])
-        .unwrap()
-    }
-
-    fn make_props_with_stats_cols(cols: &str) -> TableProperties {
-        TableProperties::try_from_iter([(
-            "delta.dataSkippingStatsColumns".to_string(),
-            cols.to_string(),
-        )])
-        .unwrap()
-    }
 
     /// Standard 3-column schema for required column tests: a (LONG), b (STRING), c (INTEGER)
     fn abc_schema() -> StructType {
@@ -317,16 +300,11 @@ mod tests {
 
     /// Helper to run column collection and return results
     fn collect_stats_columns(
-        props: &TableProperties,
+        config: &StatsConfig<'_>,
         required_cols: Option<&[ColumnName]>,
         schema: &Schema,
     ) -> Vec<ColumnName> {
-        let config = StatsConfig {
-            data_skipping_stats_columns: props.data_skipping_stats_columns.as_deref(),
-            data_skipping_num_indexed_cols: props.data_skipping_num_indexed_cols,
-            ..Default::default()
-        };
-        let mut filter = StatsColumnFilter::new(&config, required_cols, None);
+        let mut filter = StatsColumnFilter::new(config, required_cols, None);
         let mut columns = Vec::new();
         filter.collect_columns(schema, &mut columns);
         columns
@@ -350,7 +328,10 @@ mod tests {
         #[case] required: Vec<&str>,
         #[case] expected: Vec<&str>,
     ) {
-        let props = make_props_with_num_cols(num_cols);
+        let config = StatsConfig {
+            data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::NumColumns(num_cols)),
+            ..Default::default()
+        };
         let required_cols: Vec<ColumnName> =
             required.iter().map(|c| ColumnName::new([*c])).collect();
         let required_ref = if required_cols.is_empty() {
@@ -360,7 +341,7 @@ mod tests {
         };
         let schema = abc_schema();
 
-        let columns = collect_stats_columns(&props, required_ref, &schema);
+        let columns = collect_stats_columns(&config, required_ref, &schema);
 
         let expected_cols: Vec<ColumnName> =
             expected.iter().map(|c| ColumnName::new([*c])).collect();
@@ -369,26 +350,29 @@ mod tests {
 
     #[rstest::rstest]
     #[case::required_added_to_stats(
-        "a",                            // stats columns
+        vec![column_name!("a")],         // stats columns
         vec!["c"],                      // required columns
         vec!["a", "c"]                  // expected: "a" (explicit) + "c" (required)
     )]
     #[case::required_already_in_stats(
-        "a,b",                          // stats columns include required col
+        vec![column_name!("a"), column_name!("b")], // stats columns include required col
         vec!["a"],                      // required columns (already in stats)
         vec!["a", "b"]                  // expected: no duplicates
     )]
     fn test_required_with_stats_columns(
-        #[case] stats_cols: &str,
+        #[case] stats_cols: Vec<ColumnName>,
         #[case] required: Vec<&str>,
         #[case] expected: Vec<&str>,
     ) {
-        let props = make_props_with_stats_cols(stats_cols);
+        let config = StatsConfig {
+            data_skipping_stats_columns: Some(&stats_cols),
+            ..Default::default()
+        };
         let required_cols: Vec<ColumnName> =
             required.iter().map(|c| ColumnName::new([*c])).collect();
         let schema = abc_schema();
 
-        let columns = collect_stats_columns(&props, Some(&required_cols), &schema);
+        let columns = collect_stats_columns(&config, Some(&required_cols), &schema);
 
         let expected_cols: Vec<ColumnName> =
             expected.iter().map(|c| ColumnName::new([*c])).collect();
@@ -398,7 +382,10 @@ mod tests {
     #[test]
     fn test_nested_required_column_with_limit() {
         // Test that nested required columns are found even with a column limit.
-        let props = make_props_with_num_cols(2);
+        let config = StatsConfig {
+            data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::NumColumns(2)),
+            ..Default::default()
+        };
 
         // Required column is deeply nested: user.address.city
         let required_cols = vec![column_name!("user.address.city")];
@@ -422,7 +409,7 @@ mod tests {
             nullable "extra2": STRING,
         };
 
-        let columns = collect_stats_columns(&props, Some(&required_cols), &schema);
+        let columns = collect_stats_columns(&config, Some(&required_cols), &schema);
 
         // Should include: id, name (first 2 within limit) + user.address.city (required)
         assert_eq!(
@@ -453,7 +440,12 @@ mod tests {
         #[case] num_indexed_cols: u64,
         #[case] expected: Vec<ColumnName>,
     ) {
-        let props = make_props_with_num_cols(num_indexed_cols);
+        let config = StatsConfig {
+            data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::NumColumns(
+                num_indexed_cols,
+            )),
+            ..Default::default()
+        };
         let required_cols = vec![column_name!("s")];
         let schema = schema! {
             nullable "a": LONG,
@@ -464,7 +456,7 @@ mod tests {
             },
         };
 
-        let columns = collect_stats_columns(&props, Some(&required_cols), &schema);
+        let columns = collect_stats_columns(&config, Some(&required_cols), &schema);
         assert_eq!(columns, expected);
     }
 
@@ -472,14 +464,17 @@ mod tests {
     /// the column limit.
     #[test]
     fn test_required_file_column_expands_to_sub_fields() {
-        let props = make_props_with_num_cols(1);
+        let config = StatsConfig {
+            data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::NumColumns(1)),
+            ..Default::default()
+        };
         let required_cols = vec![column_name!("f")];
         let schema = StructType::new_unchecked([
             StructField::nullable("a", DataType::LONG),
             StructField::nullable("f", DataType::file_type()),
         ]);
 
-        let columns = collect_stats_columns(&props, Some(&required_cols), &schema);
+        let columns = collect_stats_columns(&config, Some(&required_cols), &schema);
         let expected: Vec<_> = [
             "a",
             "f.uri",
@@ -498,11 +493,14 @@ mod tests {
     #[test]
     fn test_required_column_not_in_schema() {
         // Required column that doesn't exist in schema should be silently ignored
-        let props = make_props_with_num_cols(2);
+        let config = StatsConfig {
+            data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::NumColumns(2)),
+            ..Default::default()
+        };
         let required_cols = vec![column_name!("nonexistent.column")];
         let schema = abc_schema();
 
-        let columns = collect_stats_columns(&props, Some(&required_cols), &schema);
+        let columns = collect_stats_columns(&config, Some(&required_cols), &schema);
 
         // Should only include normal columns, required column not found
         assert_eq!(columns, vec![column_name!("a"), column_name!("b"),]);
