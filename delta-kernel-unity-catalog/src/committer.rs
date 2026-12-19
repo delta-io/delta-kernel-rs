@@ -319,7 +319,10 @@ impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for UCCommitter
 
     /// Loads winning history from published files and catalog-ratified staged commits.
     ///
-    /// Call this method from within a multi-threaded Tokio runtime.
+    /// Call this method from within a multi-threaded Tokio runtime. Inside a
+    /// [`tokio::task::LocalSet`], hand off the entire synchronous call to
+    /// [`tokio::task::spawn_blocking`]. Tokio disallows `block_in_place` inside a `LocalSet`, so
+    /// calling directly returns an error from the catalog blocking bridge.
     ///
     /// Returns [`delta_kernel::KernelError::Unsupported`] if the client's
     /// [`LoadTableClient::load_table`] returns [`ClientError::UnsupportedOperation`].
@@ -906,6 +909,70 @@ mod tests {
                     .unwrap(),
             );
         }
+    }
+
+    #[rstest]
+    #[case::catalog_only(vec![], vec![1, 2, 3], 0)]
+    #[case::published_prefix(vec![1, 2], vec![3], 1)]
+    #[case::published_only(vec![1, 2, 3], vec![], 1)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_set_discovery_hands_off_whole_call_to_blocking_pool(
+        #[case] published_versions: Vec<Version>,
+        #[case] catalog_versions: Vec<Version>,
+        #[case] storage_operations: u64,
+    ) {
+        // GIVEN: catalog and published history needed by a caller running inside a LocalSet.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = Url::from_directory_path(tmp_dir.path()).unwrap();
+        fs::create_dir_all(tmp_dir.path().join("_delta_log")).unwrap();
+        for version in published_versions {
+            fs::write(
+                tmp_dir
+                    .path()
+                    .join(format!("_delta_log/{version:020}.json")),
+                "{}",
+            )
+            .unwrap();
+        }
+        let committer = test_committer();
+        committer.table_client.history.lock().unwrap().response = Some(catalog_table_response(
+            "test-table-id",
+            Some(3),
+            catalog_versions.into_iter().map(staged_commit).collect(),
+        ));
+        let engine = Arc::new(CountingEngine::new_only_storage_io(Arc::new(
+            DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build(),
+        )));
+        let worker_engine = Arc::clone(&engine);
+
+        // WHEN: a local task hands the entire synchronous discovery call to the blocking pool.
+        let winners = tokio::task::LocalSet::new()
+            .run_until(async move {
+                tokio::task::spawn_local(async move {
+                    tokio::task::spawn_blocking(move || {
+                        committer.get_winning_commits(worker_engine.as_ref(), &table_root, 1)
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap()
+                })
+                .await
+                .unwrap()
+            })
+            .await;
+
+        // THEN: discovery covers the requested range and lists only for missing published history.
+        assert_eq!(winners.start_version(), 1);
+        assert_eq!(winners.end_version(), 3);
+        assert_eq!(
+            winners
+                .commits()
+                .iter()
+                .map(|commit| commit.version())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(engine.storage.op_count(), storage_operations);
     }
 
     #[rstest]
