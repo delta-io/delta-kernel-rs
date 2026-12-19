@@ -25,8 +25,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use delta_kernel::schema::{
-    ArrayType, DataType, DecimalType, IntervalDayToSecondType, IntervalYearToMonthType, MapType,
-    MetadataKey, MetadataValue, PrimitiveType, StructField, StructType,
+    ArrayType, DataType, DecimalType, IntervalDayToSecondType, MapType, MetadataKey, MetadataValue,
+    PrimitiveType, StructField, StructType,
 };
 #[cfg(feature = "geo-type-in-dev")]
 use delta_kernel::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
@@ -37,8 +37,8 @@ use crate::delta_types::FfiNullableStringMap;
 use crate::panic::catch_panic;
 use crate::scan::{CMetadataMap, CMetadataValueKind};
 use crate::{
-    ErrorAllocators, ExternResult, IntoExternResult, KernelStringSlice, ReferenceSet,
-    TryFromStringSlice,
+    ErrorAllocators, ExternResult, FfiIntervalYearToMonthType, IntoExternResult, KernelStringSlice,
+    ReferenceSet, TryFromStringSlice,
 };
 
 /// In-progress fields created by an engine while reconstructing a Kernel schema.
@@ -520,7 +520,9 @@ pub unsafe extern "C" fn visit_field_timestamp_ntz(
     unsafe { result.into_extern_result(&*error_allocators) }
 }
 
-/// Visit an interval year-month field. Values store signed month counts.
+/// Visit a year-month interval field with its exact qualifier.
+///
+/// `qualifier` is an [`FfiIntervalYearToMonthType`] discriminant; unknown values return an error.
 ///
 /// # Safety
 ///
@@ -536,15 +538,17 @@ pub unsafe extern "C" fn visit_field_interval_year_month(
     name: KernelStringSlice,
     nullable: bool,
     metadata: *const EngineMetadata,
+    qualifier: u8,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
     let result = catch_panic(|| {
         let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let qualifier = FfiIntervalYearToMonthType::try_from(qualifier)?;
         let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
         visit_field_primitive_impl(
             state,
             name_str,
-            PrimitiveType::interval_year_month(IntervalYearToMonthType::IntervalYearToMonth),
+            PrimitiveType::interval_year_month(qualifier.into()),
             nullable,
             metadata,
         )
@@ -1088,7 +1092,7 @@ mod tests {
     use std::ffi::c_void;
     use std::ptr::{NonNull, null};
 
-    use delta_kernel::schema::{DataType, MetadataValue, PrimitiveType};
+    use delta_kernel::schema::{DataType, IntervalYearToMonthType, MetadataValue, PrimitiveType};
     use rstest::rstest;
 
     use super::*;
@@ -1675,6 +1679,19 @@ mod tests {
     }
 
     macro_rules! visit_field {
+        (interval_year_month, $state:ident, $name:expr, $qualifier:expr, $nullable:tt, $metadata:expr) => {{
+            ok_or_panic(unsafe {
+                visit_field_interval_year_month(
+                    &mut $state,
+                    KernelStringSlice::new_unsafe($name),
+                    $nullable,
+                    $metadata,
+                    $qualifier,
+                    &TEST_ERROR_ALLOCATORS,
+                )
+            })
+        }};
+
         ($type:ident, $state:ident, $name:expr, $nullable:tt, $metadata:expr) => {{
             paste::paste! { ok_or_panic(unsafe {
                 [<visit_field_ $type>](
@@ -1858,7 +1875,11 @@ mod tests {
         assert_field_metadata!(date, "date");
         assert_field_metadata!(timestamp, "timestamp");
         assert_field_metadata!(timestamp_ntz, "timestamp_ntz");
-        assert_field_metadata!(interval_year_month, "interval_year_month");
+        assert_field_metadata!(
+            interval_year_month,
+            "interval_year_month",
+            FfiIntervalYearToMonthType::IntervalYearToMonth as u8
+        );
         assert_field_metadata!(interval_day_time, "interval_day_time");
         assert_field_metadata!(void, "void");
         assert_field_metadata!(decimal, "decimal", 10, 2);
@@ -1876,6 +1897,65 @@ mod tests {
                 KernelStringSlice::new_unsafe("spherical")
             );
         }
+    }
+
+    #[rstest]
+    #[case::year(
+        FfiIntervalYearToMonthType::IntervalYear,
+        IntervalYearToMonthType::IntervalYear
+    )]
+    #[case::month(
+        FfiIntervalYearToMonthType::IntervalMonth,
+        IntervalYearToMonthType::IntervalMonth
+    )]
+    #[case::year_to_month(
+        FfiIntervalYearToMonthType::IntervalYearToMonth,
+        IntervalYearToMonthType::IntervalYearToMonth
+    )]
+    fn visit_field_interval_year_month_preserves_qualifier(
+        #[case] ffi_qualifier: FfiIntervalYearToMonthType,
+        #[case] expected_qualifier: IntervalYearToMonthType,
+    ) {
+        let mut state = KernelSchemaVisitorState::default();
+        let field_id = unsafe {
+            ok_or_panic(visit_field_interval_year_month(
+                &mut state,
+                KernelStringSlice::new_unsafe("period"),
+                true,
+                null(),
+                ffi_qualifier as u8,
+                &TEST_ERROR_ALLOCATORS,
+            ))
+        };
+
+        let field = unwrap_field(&mut state, field_id).unwrap();
+        assert_eq!(
+            field.data_type(),
+            &DataType::Primitive(PrimitiveType::IntervalYearMonth(expected_qualifier))
+        );
+        assert!(field.is_nullable());
+    }
+
+    #[test]
+    fn visit_field_interval_year_month_rejects_unknown_qualifier_without_state_change() {
+        let mut state = KernelSchemaVisitorState::default();
+        let result = unsafe {
+            visit_field_interval_year_month(
+                &mut state,
+                KernelStringSlice::new_unsafe("period"),
+                true,
+                null(),
+                3,
+                &TEST_ERROR_ALLOCATORS,
+            )
+        };
+
+        assert_extern_result_error_contains(
+            result,
+            FFIKernelError::SchemaError,
+            "invalid interval year-month qualifier",
+        );
+        assert!(state.elements.is_empty());
     }
 
     #[cfg(feature = "geo-type-in-dev")]
@@ -2229,6 +2309,7 @@ mod tests {
             interval_year_month,
             state,
             "col_interval_year_month",
+            FfiIntervalYearToMonthType::IntervalYearToMonth as u8,
             false,
             null()
         );

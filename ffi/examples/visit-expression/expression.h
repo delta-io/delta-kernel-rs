@@ -150,6 +150,10 @@ struct Decimal {
   uint8_t precision;
   uint8_t scale;
 };
+struct IntervalYearMonth {
+  int32_t months;
+  enum FfiIntervalYearToMonthType qualifier;
+};
 typedef struct {
   size_t list_count;
   ExpressionItemList* lists;
@@ -173,6 +177,7 @@ struct Literal {
   union LiteralValue {
     int32_t integer_data;
     int64_t long_data;
+    struct IntervalYearMonth interval_year_month;
     int16_t short_data;
     int8_t byte_data;
     float float_data;
@@ -254,11 +259,17 @@ DEFINE_SIMPLE_SCALAR(visit_expr_boolean_literal, Boolean, _Bool, boolean_data);
 DEFINE_SIMPLE_SCALAR(visit_expr_timestamp_literal, Timestamp, int64_t, long_data);
 DEFINE_SIMPLE_SCALAR(visit_expr_timestamp_ntz_literal, TimestampNtz, int64_t, long_data);
 DEFINE_SIMPLE_SCALAR(visit_expr_date_literal, Date, int32_t, integer_data);
-DEFINE_SIMPLE_SCALAR(
-    visit_expr_interval_year_month_literal,
-    IntervalYearMonth,
-    int32_t,
-    integer_data);
+void visit_expr_interval_year_month_literal(
+    void* data,
+    uintptr_t sibling_list_id,
+    int32_t months,
+    enum FfiIntervalYearToMonthType qualifier) {
+  struct Literal* lit = malloc(sizeof(struct Literal));
+  lit->type = IntervalYearMonth;
+  lit->value.interval_year_month.months = months;
+  lit->value.interval_year_month.qualifier = qualifier;
+  put_expr_item(data, sibling_list_id, lit, Literal);
+}
 DEFINE_SIMPLE_SCALAR(
     visit_expr_interval_day_time_literal,
     IntervalDayTime,

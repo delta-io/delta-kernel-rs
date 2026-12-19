@@ -7,7 +7,7 @@ use crate::delta_types::FfiNullableStringMap;
 use crate::delta_types::FfiNullableStringMapEntry;
 use crate::handle::Handle;
 use crate::scan::CMetadataMap;
-use crate::{KernelStringSlice, SharedSchema, kernel_string_slice};
+use crate::{FfiIntervalYearToMonthType, KernelStringSlice, SharedSchema, kernel_string_slice};
 
 /// The `EngineSchemaVisitor` defines a visitor system to allow engines to build their own
 /// representation of a schema from a particular schema within kernel.
@@ -197,13 +197,14 @@ pub struct EngineSchemaVisitor {
         metadata: &CMetadataMap,
     ),
 
-    /// Visit an `interval year to month` belonging to the list identified by `sibling_list_id`.
+    /// Visit a year-month interval with its exact qualifier.
     pub visit_interval_year_month: extern "C" fn(
         data: *mut c_void,
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
         metadata: &CMetadataMap,
+        qualifier: FfiIntervalYearToMonthType,
     ),
 
     /// Visit an `interval day to second` belonging to the list identified by `sibling_list_id`.
@@ -458,9 +459,8 @@ fn visit_schema_impl(schema: &StructType, visitor: &mut EngineSchemaVisitor) -> 
             &DataType::DATE => call!(visit_date),
             &DataType::TIMESTAMP => call!(visit_timestamp),
             &DataType::TIMESTAMP_NTZ => call!(visit_timestamp_ntz),
-            DataType::Primitive(PrimitiveType::IntervalYearMonth(_)) => {
-                // The callback carries no qualifier, so narrowed types lose it here.
-                call!(visit_interval_year_month)
+            DataType::Primitive(PrimitiveType::IntervalYearMonth(qualifier)) => {
+                call!(visit_interval_year_month, (*qualifier).into())
             }
             DataType::Primitive(PrimitiveType::IntervalDayTime(_)) => {
                 call!(visit_interval_day_time)
@@ -671,10 +671,25 @@ mod tests {
     visit_simple_type!(visit_date, "date");
     visit_simple_type!(visit_timestamp, "timestamp");
     visit_simple_type!(visit_timestamp_ntz, "timestamp_ntz");
-    visit_simple_type!(visit_interval_year_month, "interval year to month");
     visit_simple_type!(visit_interval_day_time, "interval day to second");
     visit_simple_type!(visit_void, "void");
     visit_simple_type!(visit_variant, "variant");
+
+    extern "C" fn visit_interval_year_month(
+        data: *mut c_void,
+        sibling_list_id: usize,
+        name: KernelStringSlice,
+        is_nullable: bool,
+        _metadata: &CMetadataMap,
+        qualifier: FfiIntervalYearToMonthType,
+    ) {
+        let type_name = match qualifier {
+            FfiIntervalYearToMonthType::IntervalYear => "interval year",
+            FfiIntervalYearToMonthType::IntervalMonth => "interval month",
+            FfiIntervalYearToMonthType::IntervalYearToMonth => "interval year to month",
+        };
+        add_field(data, sibling_list_id, name, is_nullable, type_name, None);
+    }
 
     extern "C" fn visit_geometry(
         data: *mut c_void,
@@ -749,7 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn visit_schema_encodes_interval_fields_with_generic_tags() {
+    fn visit_schema_preserves_interval_year_month_qualifiers() {
         let schema = schema! {
             nullable "ym": INTERVAL_YEAR_MONTH,
             nullable "narrow_year": INTERVAL_YEAR,
@@ -775,11 +790,11 @@ mod tests {
         );
         assert_eq!(
             builder.lists[0][1],
-            VisitedField::new("narrow_year", "interval year to month", true, None)
+            VisitedField::new("narrow_year", "interval year", true, None)
         );
         assert_eq!(
             builder.lists[0][2],
-            VisitedField::new("narrow_month", "interval year to month", true, None)
+            VisitedField::new("narrow_month", "interval month", true, None)
         );
         assert_eq!(
             builder.lists[0][3],

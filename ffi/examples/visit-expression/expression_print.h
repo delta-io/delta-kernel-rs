@@ -39,6 +39,19 @@ void print_opaque_op_name(void* op_type, KernelStringSlice name) {
   printf("%s(%.*s)\n", (char*) op_type, len, name.ptr);
 }
 
+static const char* interval_year_month_qualifier_name(
+    enum FfiIntervalYearToMonthType qualifier) {
+  switch (qualifier) {
+    case FfiIntervalYearToMonthTypeIntervalYear:
+      return "IntervalYear";
+    case FfiIntervalYearToMonthTypeIntervalMonth:
+      return "IntervalMonth";
+    case FfiIntervalYearToMonthTypeIntervalYearToMonth:
+      return "IntervalYearToMonth";
+  }
+  return "UnknownIntervalYearMonth";
+}
+
 static const char* nullable_type_name(
     struct FfiTypeDescriptor nullable_type, char* name_buffer, size_t name_buffer_size) {
   switch (nullable_type.tag) {
@@ -75,7 +88,12 @@ static const char* nullable_type_name(
           (unsigned int)nullable_type.decimal.scale);
       return name_buffer;
     case FfiTypeDescriptorIntervalYearMonth:
-      return "IntervalYearMonth";
+      snprintf(
+          name_buffer,
+          name_buffer_size,
+          "IntervalYearMonth(%s)",
+          interval_year_month_qualifier_name(nullable_type.interval_year_month.qualifier));
+      return name_buffer;
     case FfiTypeDescriptorIntervalDayTime:
       return "IntervalDayTime";
     case FfiTypeDescriptorNonPrimitive:
@@ -233,7 +251,9 @@ void print_tree_helper(ExpressionItem ref, int depth) {
           printf("Date(%d)\n", lit->value.integer_data);
           break;
         case IntervalYearMonth:
-          printf("IntervalYearMonth(%d)\n", lit->value.integer_data);
+          printf("IntervalYearMonth(%d,%s)\n",
+                 lit->value.interval_year_month.months,
+                 interval_year_month_qualifier_name(lit->value.interval_year_month.qualifier));
           break;
         case IntervalDayTime:
           printf("IntervalDayTime(%lld)\n", (long long)lit->value.long_data);
@@ -258,7 +278,7 @@ void print_tree_helper(ExpressionItem ref, int depth) {
         case Null: {
           struct NullTypeInfo* nt = &lit->value.null_type;
           const struct FfiTypeDescriptor nullable_type = nt->nullable_type;
-          char name_buffer[32];
+          char name_buffer[64];
           const char* name = nullable_type_name(nullable_type, name_buffer, sizeof(name_buffer));
           printf("Null(%s)\n", name);
           break;

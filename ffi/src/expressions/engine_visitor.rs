@@ -16,9 +16,18 @@ use crate::expressions::{
     SharedPredicate,
 };
 use crate::handle::Handle;
-use crate::{FfiTypeDescriptor, KernelStringSlice, SharedSchema, kernel_string_slice};
+use crate::{
+    FfiIntervalYearToMonthType, FfiTypeDescriptor, KernelStringSlice, SharedSchema,
+    kernel_string_slice,
+};
 
 type VisitLiteralFn<T> = extern "C" fn(data: *mut c_void, sibling_list_id: usize, value: T);
+type VisitIntervalYearMonthFn = extern "C" fn(
+    data: *mut c_void,
+    sibling_list_id: usize,
+    months: i32,
+    qualifier: FfiIntervalYearToMonthType,
+);
 type VisitUnaryFn = extern "C" fn(data: *mut c_void, sibling_list_id: usize, child_list_id: usize);
 type VisitBinaryFn = extern "C" fn(data: *mut c_void, sibling_list_id: usize, child_list_id: usize);
 type VisitVariadicFn =
@@ -111,8 +120,8 @@ pub struct EngineExpressionVisitor {
     /// Visit a 32bit integer `date` representing days since UNIX epoch 1970-01-01.  The `date`
     /// belongs to the list identified by `sibling_list_id`.
     pub visit_literal_date: VisitLiteralFn<i32>,
-    /// Visit an `interval year to month` literal as a signed month count.
-    pub visit_literal_interval_year_month: VisitLiteralFn<i32>,
+    /// Visit a year-month interval literal as a signed month count with its exact qualifier.
+    pub visit_literal_interval_year_month: VisitIntervalYearMonthFn,
     /// Visit an `interval day to second` literal as a signed microsecond count.
     pub visit_literal_interval_day_time: VisitLiteralFn<i64>,
     /// Visit binary data at the `buffer` with length `len` belonging to the list identified by
@@ -154,8 +163,8 @@ pub struct EngineExpressionVisitor {
     ),
     /// Visits a typed null value belonging to the list identified by `sibling_list_id`.
     ///
-    /// `nullable_type` carries decimal parameters and identifies the interval family, but does not
-    /// preserve an individual interval qualifier.
+    /// `nullable_type` carries decimal parameters and preserves year-month interval qualifiers.
+    /// Day-time interval descriptors carry only the family, without the qualifier.
     /// `FfiTypeDescriptor::NonPrimitive` reports types that require a schema visitor or opaque
     /// expression for reconstruction.
     pub visit_literal_null:
@@ -649,7 +658,8 @@ fn visit_expression_scalar(
                 visitor,
                 visit_literal_interval_year_month,
                 sibling_list_id,
-                val.months()
+                val.months(),
+                (*val.ty()).into()
             )
         }
         Scalar::IntervalDayTime(val) => {
@@ -865,6 +875,7 @@ mod tests {
         IntervalYearMonth {
             sibling_list_id: usize,
             value: i32,
+            qualifier: FfiIntervalYearToMonthType,
         },
         IntervalDayTime {
             sibling_list_id: usize,
@@ -923,11 +934,13 @@ mod tests {
         data: *mut c_void,
         sibling_list_id: usize,
         value: i32,
+        qualifier: FfiIntervalYearToMonthType,
     ) {
         let builder = unsafe { &mut *(data as *mut TestExpressionBuilder) };
         builder.events.push(LiteralEvent::IntervalYearMonth {
             sibling_list_id,
             value,
+            qualifier,
         });
     }
 
@@ -1129,15 +1142,27 @@ mod tests {
     #[rstest]
     #[case(
         lit(Scalar::interval_year_month(26, IntervalYearToMonthType::IntervalYearToMonth).unwrap()),
-        LiteralEvent::IntervalYearMonth { sibling_list_id: 0, value: 26 }
+        LiteralEvent::IntervalYearMonth {
+            sibling_list_id: 0,
+            value: 26,
+            qualifier: FfiIntervalYearToMonthType::IntervalYearToMonth,
+        }
     )]
     #[case(
         lit(Scalar::interval_year_month(24, IntervalYearToMonthType::IntervalYear).unwrap()),
-        LiteralEvent::IntervalYearMonth { sibling_list_id: 0, value: 24 }
+        LiteralEvent::IntervalYearMonth {
+            sibling_list_id: 0,
+            value: 24,
+            qualifier: FfiIntervalYearToMonthType::IntervalYear,
+        }
     )]
     #[case(
         lit(Scalar::interval_year_month(26, IntervalYearToMonthType::IntervalMonth).unwrap()),
-        LiteralEvent::IntervalYearMonth { sibling_list_id: 0, value: 26 }
+        LiteralEvent::IntervalYearMonth {
+            sibling_list_id: 0,
+            value: 26,
+            qualifier: FfiIntervalYearToMonthType::IntervalMonth,
+        }
     )]
     #[case(
         lit(Scalar::interval_day_time(987_654, IntervalDayToSecondType::IntervalDayToSecond).unwrap()),
@@ -1153,15 +1178,27 @@ mod tests {
     )]
     #[case(
         lit(Scalar::interval_year_month(-13, IntervalYearToMonthType::IntervalYearToMonth).unwrap()),
-        LiteralEvent::IntervalYearMonth { sibling_list_id: 0, value: -13 }
+        LiteralEvent::IntervalYearMonth {
+            sibling_list_id: 0,
+            value: -13,
+            qualifier: FfiIntervalYearToMonthType::IntervalYearToMonth,
+        }
     )]
     #[case(
         lit(Scalar::interval_year_month(i32::MIN, IntervalYearToMonthType::IntervalYearToMonth).unwrap()),
-        LiteralEvent::IntervalYearMonth { sibling_list_id: 0, value: i32::MIN }
+        LiteralEvent::IntervalYearMonth {
+            sibling_list_id: 0,
+            value: i32::MIN,
+            qualifier: FfiIntervalYearToMonthType::IntervalYearToMonth,
+        }
     )]
     #[case(
         lit(Scalar::interval_year_month(i32::MAX, IntervalYearToMonthType::IntervalYearToMonth).unwrap()),
-        LiteralEvent::IntervalYearMonth { sibling_list_id: 0, value: i32::MAX }
+        LiteralEvent::IntervalYearMonth {
+            sibling_list_id: 0,
+            value: i32::MAX,
+            qualifier: FfiIntervalYearToMonthType::IntervalYearToMonth,
+        }
     )]
     #[case(
         lit(Scalar::interval_day_time(-86_400_000_000, IntervalDayToSecondType::IntervalDayToSecond).unwrap()),
@@ -1199,7 +1236,25 @@ mod tests {
         null_lit(DataType::Primitive(PrimitiveType::interval_year_month(
             IntervalYearToMonthType::IntervalYear
         ))),
-        FfiTypeDescriptor::IntervalYearMonth
+        FfiTypeDescriptor::IntervalYearMonth {
+            qualifier: FfiIntervalYearToMonthType::IntervalYear
+        }
+    )]
+    #[case::month_interval(
+        null_lit(DataType::Primitive(PrimitiveType::interval_year_month(
+            IntervalYearToMonthType::IntervalMonth
+        ))),
+        FfiTypeDescriptor::IntervalYearMonth {
+            qualifier: FfiIntervalYearToMonthType::IntervalMonth
+        }
+    )]
+    #[case::year_to_month_interval(
+        null_lit(DataType::Primitive(PrimitiveType::interval_year_month(
+            IntervalYearToMonthType::IntervalYearToMonth
+        ))),
+        FfiTypeDescriptor::IntervalYearMonth {
+            qualifier: FfiIntervalYearToMonthType::IntervalYearToMonth
+        }
     )]
     #[case::day_time_interval(
         null_lit(DataType::Primitive(PrimitiveType::interval_day_time(

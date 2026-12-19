@@ -19,8 +19,8 @@ use crate::handle::Handle;
 use crate::panic::catch_panic;
 use crate::scan::{EngineExpression, EnginePredicate};
 use crate::{
-    EngineIterator, ErrorAllocators, ExternResult, FfiTypeDescriptor, IntoExternResult,
-    KernelStringSlice, ReferenceSet, TryFromStringSlice,
+    EngineIterator, ErrorAllocators, ExternResult, FfiIntervalYearToMonthType, FfiTypeDescriptor,
+    IntoExternResult, KernelStringSlice, ReferenceSet, TryFromStringSlice,
 };
 
 pub(crate) enum ExpressionOrPredicate {
@@ -399,15 +399,30 @@ pub extern "C" fn visit_expression_literal_timestamp_ntz(
     wrap_expression(state, lit(Scalar::TimestampNtz(value)))
 }
 
-/// Registers a `YEAR TO MONTH` literal containing `value` total months in `state`.
+/// Register a year-month interval literal with its exact qualifier.
 ///
-/// Returns its expression ID. Every `i32` month count is valid.
+/// `value` is a signed month count. An `INTERVAL YEAR` value must be divisible by 12. `qualifier`
+/// is a [`FfiIntervalYearToMonthType`] discriminant encoded as `u8`.
+///
+/// Returns an error for an unknown qualifier or a month count that does not match the qualifier.
+///
+/// # Safety
+///
+/// `error_allocators` must point to an initialized [`ErrorAllocators`] for this call. Its context
+/// and callbacks must remain valid for the call and support concurrency when shared.
 #[unsafe(no_mangle)]
-pub extern "C" fn visit_expression_literal_interval_year_month(
+pub unsafe extern "C" fn visit_expression_literal_interval_year_month(
     state: &mut KernelExpressionVisitorState,
     value: i32,
-) -> usize {
-    wrap_expression(state, lit(Scalar::IntervalYearMonth(value.into())))
+    qualifier: u8,
+    error_allocators: *const ErrorAllocators,
+) -> ExternResult<usize> {
+    let result: KernelResult<usize> = catch_panic(|| {
+        let qualifier = FfiIntervalYearToMonthType::try_from(qualifier)?;
+        let scalar = Scalar::interval_year_month(value, qualifier.into())?;
+        Ok(wrap_expression(state, lit(scalar)))
+    });
+    unsafe { result.into_extern_result(&*error_allocators) }
 }
 
 /// Visit an interval day-time literal (signed microsecond count).
@@ -470,14 +485,16 @@ fn visit_expression_literal_decimal_impl(
 
 /// Visit a typed null literal expression.
 ///
-/// The `nullable_type` identifies the null's data type and carries decimal parameters when needed.
+/// The `nullable_type` identifies the null's data type and carries decimal parameters and the
+/// year-month interval qualifier when needed.
 ///
-/// Returns an error for [`FfiTypeDescriptor::NonPrimitive`] or invalid decimal precision and scale.
+/// Returns an error for [`FfiTypeDescriptor::NonPrimitive`] or invalid type parameters.
 /// # Safety
 ///
 /// `error_allocators` must point to an initialized [`ErrorAllocators`] for this call. Its context
 /// and callbacks must remain valid for the call and support concurrency when shared.
 /// `nullable_type` must be a valid [`FfiTypeDescriptor`] value with an initialized active payload.
+/// For [`FfiTypeDescriptor::IntervalYearMonth`], its qualifier must be a valid enum discriminant.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn visit_expression_literal_null(
     state: &mut KernelExpressionVisitorState,
@@ -752,6 +769,9 @@ fn visit_predicate_opaque_with_eval_impl(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+    use std::os::raw::c_void;
+    use std::ptr::NonNull;
+
     use delta_kernel::expressions::{MapToStructOptions, Scalar, col, lit};
     use delta_kernel::schema::{
         ArrayType, DataType, IntervalDayToSecondType, IntervalYearToMonthType, MapType,
@@ -760,7 +780,13 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::error::FFIKernelError;
     use crate::expressions::FfiMapToStructOptions;
+    use crate::ffi_test_utils::{
+        TEST_ERROR_ALLOCATORS, assert_extern_result_error_contains,
+        assert_extern_result_error_with_message, ok_or_panic,
+    };
+    use crate::kernel_string_slice;
 
     #[rstest]
     #[case::default(None)]
@@ -828,19 +854,25 @@ mod tests {
         DataType::Primitive(PrimitiveType::interval_year_month(
             IntervalYearToMonthType::IntervalYear
         )),
-        FfiTypeDescriptor::IntervalYearMonth
+        FfiTypeDescriptor::IntervalYearMonth {
+            qualifier: FfiIntervalYearToMonthType::IntervalYear
+        }
     )]
     #[case(
         DataType::Primitive(PrimitiveType::interval_year_month(
             IntervalYearToMonthType::IntervalMonth
         )),
-        FfiTypeDescriptor::IntervalYearMonth
+        FfiTypeDescriptor::IntervalYearMonth {
+            qualifier: FfiIntervalYearToMonthType::IntervalMonth
+        }
     )]
     #[case(
         DataType::Primitive(PrimitiveType::interval_year_month(
             IntervalYearToMonthType::IntervalYearToMonth
         )),
-        FfiTypeDescriptor::IntervalYearMonth
+        FfiTypeDescriptor::IntervalYearMonth {
+            qualifier: FfiIntervalYearToMonthType::IntervalYearToMonth
+        }
     )]
     #[case(
         DataType::Primitive(PrimitiveType::interval_day_time(
@@ -866,7 +898,7 @@ mod tests {
         )),
         FfiTypeDescriptor::IntervalDayTime
     )]
-    fn ffi_type_descriptor_maps_to_data_type_family_and_null_expression(
+    fn ffi_type_descriptor_preserves_year_month_and_collapses_day_time_qualifiers(
         #[case] data_type: DataType,
         #[case] type_descriptor: FfiTypeDescriptor,
     ) {
@@ -875,7 +907,6 @@ mod tests {
             type_descriptor
         );
         let reconstructed_type = match type_descriptor {
-            FfiTypeDescriptor::IntervalYearMonth => DataType::INTERVAL_YEAR_MONTH,
             FfiTypeDescriptor::IntervalDayTime => DataType::INTERVAL_DAY_TIME,
             _ => data_type,
         };
@@ -942,6 +973,8 @@ mod tests {
 
     #[rstest]
     #[case(Scalar::interval_year_month(17, IntervalYearToMonthType::IntervalYearToMonth).unwrap())]
+    #[case(Scalar::interval_year_month(24, IntervalYearToMonthType::IntervalYear).unwrap())]
+    #[case(Scalar::interval_year_month(-13, IntervalYearToMonthType::IntervalMonth).unwrap())]
     #[case(Scalar::interval_day_time(1_234_567, IntervalDayToSecondType::IntervalDayToSecond).unwrap())]
     #[case(Scalar::interval_day_time(1, IntervalDayToSecondType::IntervalDayToSecond).unwrap())]
     #[case(Scalar::interval_year_month(-13, IntervalYearToMonthType::IntervalYearToMonth).unwrap())]
@@ -953,9 +986,14 @@ mod tests {
     fn interval_literal_visitors_build_interval_scalars(#[case] expected: Scalar) {
         let mut state = KernelExpressionVisitorState::default();
         let id = match expected {
-            Scalar::IntervalYearMonth(ref value) => {
-                visit_expression_literal_interval_year_month(&mut state, value.months())
-            }
+            Scalar::IntervalYearMonth(ref value) => ok_or_panic(unsafe {
+                visit_expression_literal_interval_year_month(
+                    &mut state,
+                    value.months(),
+                    FfiIntervalYearToMonthType::from(*value.ty()) as u8,
+                    &TEST_ERROR_ALLOCATORS,
+                )
+            }),
             Scalar::IntervalDayTime(ref value) => {
                 visit_expression_literal_interval_day_time(&mut state, value.micros())
             }
@@ -963,6 +1001,62 @@ mod tests {
         };
         let expr = unwrap_kernel_expression(&mut state, id).unwrap();
         assert_eq!(expr, lit(expected));
+    }
+
+    #[rstest]
+    #[case::unknown_qualifier(
+        13,
+        3,
+        FFIKernelError::SchemaError,
+        "invalid interval year-month qualifier"
+    )]
+    #[case::fractional_year(
+        13,
+        FfiIntervalYearToMonthType::IntervalYear as u8,
+        FFIKernelError::InvalidIntervalError,
+        "not divisible by 12"
+    )]
+    fn interval_year_month_literal_rejects_invalid_qualifier_or_value(
+        #[case] months: i32,
+        #[case] qualifier: u8,
+        #[case] expected_error: FFIKernelError,
+        #[case] expected_message: &str,
+    ) {
+        let mut state = KernelExpressionVisitorState::default();
+        let result = unsafe {
+            visit_expression_literal_interval_year_month(
+                &mut state,
+                months,
+                qualifier,
+                &TEST_ERROR_ALLOCATORS,
+            )
+        };
+
+        assert_extern_result_error_contains(result, expected_error, expected_message);
+        assert!(state.inflight_ids.is_empty());
+    }
+
+    #[rstest]
+    #[case(FfiIntervalYearToMonthType::IntervalYear)]
+    #[case(FfiIntervalYearToMonthType::IntervalMonth)]
+    #[case(FfiIntervalYearToMonthType::IntervalYearToMonth)]
+    fn public_typed_null_constructor_preserves_year_month_qualifier(
+        #[case] qualifier: FfiIntervalYearToMonthType,
+    ) {
+        let mut state = KernelExpressionVisitorState::default();
+        let id = ok_or_panic(unsafe {
+            visit_expression_literal_null(
+                &mut state,
+                FfiTypeDescriptor::IntervalYearMonth { qualifier },
+                &TEST_ERROR_ALLOCATORS,
+            )
+        });
+        let data_type = DataType::Primitive(PrimitiveType::IntervalYearMonth(qualifier.into()));
+
+        assert_eq!(
+            unwrap_kernel_expression(&mut state, id).unwrap(),
+            lit(Scalar::Null(data_type))
+        );
     }
 
     /// A field name containing a literal period must survive as a single field part.
@@ -1024,9 +1118,6 @@ mod tests {
     // These tests drive the `_impl` functions directly so we can construct
     // `EngineIterator` from a plain Vec without going through the C FFI.
     // ============================================================================
-
-    use std::os::raw::c_void;
-    use std::ptr::NonNull;
 
     /// Backing buffer for a test `EngineIterator`: yields each id as a pointer (consumer casts back
     /// via `c as usize`). An id of 0 reads as end-of-iteration, fine since 0 is kernel's "invalid
@@ -1103,12 +1194,6 @@ mod tests {
     // an engine-supplied `error_allocators` and the handle alloc/dealloc dance) so
     // miri can validate the unsafe boundary, not just the `_impl` helpers above.
     // ============================================================================
-
-    use crate::error::FFIKernelError;
-    use crate::ffi_test_utils::{
-        TEST_ERROR_ALLOCATORS, assert_extern_result_error_with_message, ok_or_panic,
-    };
-    use crate::kernel_string_slice;
 
     #[test]
     fn visit_predicate_opaque_ffi_builds_null_literal_placeholder() {

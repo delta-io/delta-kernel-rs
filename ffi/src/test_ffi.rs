@@ -273,6 +273,8 @@ pub unsafe extern "C" fn get_simple_testing_kernel_expression() -> Handle<Shared
         lit(Scalar::Date(19000)),
         lit(Scalar::Timestamp(1234567890)),
         lit(Scalar::TimestampNtz(9876543210)),
+        lit(Scalar::interval_year_month(24, IntervalYearToMonthType::IntervalYear).unwrap()),
+        lit(Scalar::interval_year_month(25, IntervalYearToMonthType::IntervalMonth).unwrap()),
         lit(
             Scalar::interval_year_month(-13, IntervalYearToMonthType::IntervalYearToMonth).unwrap(),
         ),
@@ -282,6 +284,8 @@ pub unsafe extern "C" fn get_simple_testing_kernel_expression() -> Handle<Shared
         ),
         null_lit(DataType::INTEGER),
         null_lit(DataType::decimal(10, 5).unwrap()),
+        null_lit(DataType::INTERVAL_YEAR),
+        null_lit(DataType::INTERVAL_MONTH),
         null_lit(DataType::INTERVAL_YEAR_MONTH),
         null_lit(DataType::INTERVAL_DAY_TIME),
         Expr::binary(BinaryExpressionOp::Plus, lit(10), lit(20)),
