@@ -21,6 +21,7 @@ use crate::table_features::ColumnMappingMode;
 use crate::{KernelError, Version};
 
 mod config;
+mod definition;
 mod deserialize;
 mod interval;
 pub(crate) use config::{
@@ -29,6 +30,7 @@ pub(crate) use config::{
     validate_log_and_deleted_file_retention, validate_property_values_for_create,
     validate_property_values_for_update, validate_retention_for_property_adds,
 };
+pub use definition::{CHECKPOINT_STATS_AS_JSON, InvalidBoolean, LOG_RETENTION, TableProperty};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 pub(crate) use deserialize::parse_bool;
 pub use interval::ParseIntervalError;

@@ -6,7 +6,8 @@
 
 use std::collections::HashMap;
 
-use super::deserialize::{parse_bool, parse_column_names, parse_positive_int};
+use super::definition::{LOG_RETENTION, parse_boolean, parse_retention_interval};
+use super::deserialize::{parse_column_names, parse_positive_int};
 use super::interval::{ParseIntervalError, parse_interval};
 use super::{
     APPEND_ONLY, AUTO_COMPACT, CHECKPOINT_INTERVAL, CHECKPOINT_POLICY,
@@ -431,10 +432,13 @@ fn check_log_and_deleted_file_retention(
     table_properties: &HashMap<String, String>,
     operation: PropertySetOperation,
 ) -> KernelResult<()> {
+    let log_default = LOG_RETENTION
+        .raw_default()
+        .ok_or_else(|| KernelError::internal_error("log retention has no default"))?;
     let (log_raw, log) = retention_or_default(
         table_properties,
         LOG_RETENTION_DURATION,
-        DEFAULT_LOG_RETENTION_DURATION,
+        log_default,
         operation,
     )?;
     let (deleted_raw, deleted) = retention_or_default(
@@ -485,15 +489,15 @@ fn retention_or_default(
 }
 
 fn validate_interval(value: &str) -> Result<(), InvalidPropertyError> {
-    parse_interval(value, false)
+    parse_retention_interval(value)
         .map(|_| ())
         .map_err(InvalidPropertyError::InvalidInterval)
 }
 
 fn validate_bool(value: &str) -> Result<(), InvalidPropertyError> {
-    parse_bool(value)
+    parse_boolean(value)
         .map(|_| ())
-        .ok_or(InvalidPropertyError::InvalidValue)
+        .map_err(|_| InvalidPropertyError::InvalidValue)
 }
 
 fn validate_positive_int(value: &str) -> Result<(), InvalidPropertyError> {
