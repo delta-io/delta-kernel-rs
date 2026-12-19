@@ -1,0 +1,587 @@
+diff --git a/src/extract/Extract.ml b/src/extract/Extract.ml
+index 018541a6..626753cc 100644
+--- a/src/extract/Extract.ml
++++ b/src/extract/Extract.ml
+@@ -785,7 +785,8 @@ and extract_App (span : Meta.span) (ctx : extraction_ctx) (fmt : F.formatter)
+           F.pp_print_string fmt ("." ^ add_brackets name)
+       | MkDynTrait trait_ref, _ ->
+           (* Open parentheses *)
+-          if inside then F.pp_print_string fmt "(";
++          let ascribe = backend () = Lean in
++          if inside || ascribe then F.pp_print_string fmt "(";
+           F.pp_print_string fmt (dyn_constructor ());
+           F.pp_print_space fmt ();
+           F.pp_print_string fmt "_";
+@@ -798,8 +799,14 @@ and extract_App (span : Meta.span) (ctx : extraction_ctx) (fmt : F.formatter)
+               F.pp_print_space fmt ();
+               extract_texpr span ctx fmt ~inside:true ~inside_do ve)
+             args;
++          if ascribe then (
++            (* The dictionary alone does not determine which trait argument
++               is the existential Self when other type arguments are present. *)
++            F.pp_print_string fmt " : ";
++            extract_ty span ctx fmt TypeDeclId.TreeSet.empty ~inside:false
++              out_ty);
+           (* Close parentheses *)
+-          if inside then F.pp_print_string fmt ")"
++          if inside || ascribe then F.pp_print_string fmt ")"
+       | LoopOp, _ ->
+           (* Open a box *)
+           F.pp_open_vbox fmt 2;
+diff --git a/src/extract/ExtractTypes.ml b/src/extract/ExtractTypes.ml
+index 406da87c..b7d65949 100644
+--- a/src/extract/ExtractTypes.ml
++++ b/src/extract/ExtractTypes.ml
+@@ -518,7 +518,14 @@ let rec extract_ty (span : Meta.span) (ctx : extraction_ctx) (fmt : F.formatter)
+           let ctx = ctx_add span (TypeVarId (Method, self.index)) varname ctx in
+           F.pp_print_string fmt "(fun";
+           F.pp_print_space fmt ();
++          if backend () = Lean then F.pp_print_string fmt "(";
+           F.pp_print_string fmt varname;
++          if backend () = Lean then (
++            (* An existential carrier in a generic structure field has no
++               surrounding term from which Lean can infer its universe. *)
++            F.pp_print_string fmt " : ";
++            F.pp_print_string fmt (type_keyword ~poly:false span);
++            F.pp_print_string fmt ")");
+           F.pp_print_space fmt ();
+           F.pp_print_string fmt "=>";
+           F.pp_print_space fmt ();
+diff --git a/src/symbolic/SymbolicToPureTypes.ml b/src/symbolic/SymbolicToPureTypes.ml
+index 56dc6dc4..1c337306 100644
+--- a/src/symbolic/SymbolicToPureTypes.ml
++++ b/src/symbolic/SymbolicToPureTypes.ml
+@@ -188,8 +188,18 @@ let rec translate_sty (span : Meta.span option) (ty : T.ty) : ty =
+       TTraitType (trait_ref, type_name)
+   | TFnDef _ | TFnPtr _ ->
+       [%craise_opt_span] span "Arrow types are not supported yet"
+-  | TDynTrait _ ->
+-      [%craise_opt_span] span "Dynamic trait types are not supported yet"
++  | TDynTrait predicate ->
++      (* Type analysis does not yet track regions hidden inside dyn values. *)
++      [%cassert_opt_span] span
++        (predicate.binder.binder_params.outlives <> []
++        && List.for_all
++             (fun (bound : (T.region * T.region) T.region_binder) ->
++               match (bound.binder_regions, bound.binder_value) with
++               | [], (_, T.RStatic) -> true
++               | _ -> false)
++             predicate.binder.binder_params.outlives)
++        "Only 'static dyn trait fields are currently supported";
++      TDynTrait (translate_dyn_predicate span predicate)
+   | TError _ ->
+       [%craise_opt_span] span "Found type error in the output of charon"
+   | _ -> [%craise_opt_span] span ("unsupported type: " ^ T.show_ty ty)
+@@ -202,28 +212,28 @@ and translate_strait_ref (span : Meta.span option) (tr : T.trait_ref) :
+     trait_ref =
+   translate_trait_ref span (translate_sty span) tr
+ 
+-let translate_strait_decl_ref (span : Meta.span option) (tr : T.trait_decl_ref)
++and translate_strait_decl_ref (span : Meta.span option) (tr : T.trait_decl_ref)
+     : trait_decl_ref =
+   translate_trait_decl_ref span (translate_sty span) tr
+ 
+-let translate_trait_clause (span : Meta.span option) (clause : T.trait_param) :
++and translate_trait_clause (span : Meta.span option) (clause : T.trait_param) :
+     trait_param =
+   let { T.clause_id; span = _; origin = _; trait } = clause in
+   let trait = translate_region_binder (translate_strait_decl_ref span) trait in
+   { clause_id; trait_id = trait.trait_decl_id; generics = trait.decl_generics }
+ 
+-let translate_strait_type_constraint (span : Meta.span option)
++and translate_strait_type_constraint (span : Meta.span option)
+     (ttc : T.trait_type_constraint) : trait_type_constraint =
+   let { T.trait_ref; type_id; ty } = ttc in
+   let trait_ref = translate_strait_ref span trait_ref in
+   let ty = translate_sty span ty in
+   { trait_ref; type_id; ty }
+ 
+-let translate_type_param (p : T.type_param) : type_param =
++and translate_type_param (p : T.type_param) : type_param =
+   let { index; name; variance = _ } : T.type_param = p in
+   { index; name }
+ 
+-let translate_generic_params (span : Meta.span option)
++and translate_generic_params (span : Meta.span option)
+     (generics : T.generic_params) : generic_params * predicates =
+   let {
+     T.regions = _;
+@@ -247,6 +257,16 @@ let translate_generic_params (span : Meta.span option)
+   in
+   ({ types; const_generics; trait_clauses }, { trait_type_constraints })
+ 
++and translate_dyn_predicate (span : Meta.span option)
++    (predicate : T.dyn_predicate) : dyn_predicate =
++  let params, predicates =
++    translate_generic_params span predicate.binder.binder_params
++  in
++  [%cassert_opt_span] span
++    (predicates.trait_type_constraints = [])
++    "Associated type constraints in dyn traits are not supported yet";
++  { params }
++
+ let translate_field (span : Meta.span) (f : T.field) : field =
+   let field_name = if f.is_positional then None else Some f.field_name in
+   let field_ty = translate_sty (Some span) f.field_ty in
+@@ -420,11 +440,7 @@ let rec translate_fwd_ty (span : Meta.span option) (decls_ctx : C.decls_ctx)
+           ty_substitute subst sigs.ty
+       | T.TraitMethod _ -> [%craise_opt_span] span "Unimplemented")
+   | TFnPtr _ -> [%craise_opt_span] span "Arrow types are not supported yet"
+-  | TDynTrait { binder } ->
+-      let params, _predicates =
+-        translate_generic_params span binder.binder_params
+-      in
+-      TDynTrait { params }
++  | TDynTrait predicate -> TDynTrait (translate_dyn_predicate span predicate)
+   | TError _ ->
+       [%craise_opt_span] span "Found type error in the output of charon"
+   | _ -> [%craise_opt_span] span ("unsupported type: " ^ T.show_ty ty)
+diff --git a/tests/lean/Derive.lean b/tests/lean/Derive.lean
+index 5371a0af..59edce85 100644
+--- a/tests/lean/Derive.lean
++++ b/tests/lean/Derive.lean
+@@ -118,7 +118,9 @@ def CopyEnumOneVariant.Insts.CoreFmtDebug.fmt
+   Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+   := do
+   let ⟨ __self_0 ⟩ := self
+-  let __self_01 := Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugBool) __self_0
++  let __self_01 :=
++    (Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugBool) __self_0 : Dyn (fun
++      (_dyn : Type) => core.fmt.Debug _dyn))
+   core.fmt.Formatter.debug_tuple_field1_finish f (toStr "Variant") __self_01
+ 
+ /-- Trait implementation: [derive::{impl core::fmt::Debug for derive::CopyEnumOneVariant}]
+@@ -347,13 +349,18 @@ def CopyEnum.Insts.CoreFmtDebug.fmt
+   | CopyEnum.Variant0 => core.fmt.Formatter.write_str f (toStr "Variant0")
+   | CopyEnum.Variant1 __self_0 =>
+     let __self_01 :=
+-      Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugBool) __self_0
++      (Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugBool) __self_0 : Dyn (fun
++        (_dyn : Type) => core.fmt.Debug _dyn))
+     core.fmt.Formatter.debug_tuple_field1_finish f (toStr "Variant1") __self_01
+   | CopyEnum.Variant2 __self_0 =>
+-    let __self_01 := Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugU32) __self_0
++    let __self_01 :=
++      (Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugU32) __self_0 : Dyn (fun
++        (_dyn : Type) => core.fmt.Debug _dyn))
+     core.fmt.Formatter.debug_tuple_field1_finish f (toStr "Variant2") __self_01
+   | CopyEnum.Variant3 __self_0 =>
+-    let __self_01 := Dyn.mk _ (core.fmt.DebugShared corefmtDebugInst) __self_0
++    let __self_01 :=
++      (Dyn.mk _ (core.fmt.DebugShared corefmtDebugInst) __self_0 : Dyn (fun
++        (_dyn : Type) => core.fmt.Debug _dyn))
+     core.fmt.Formatter.debug_tuple_field1_finish f (toStr "Variant3") __self_01
+ 
+ /-- Trait implementation: [derive::{impl core::fmt::Debug for derive::CopyEnum<T>}]
+@@ -502,18 +509,23 @@ def Enum.Insts.CoreFmtDebug.fmt
+   | Enum.Variant0 => core.fmt.Formatter.write_str f (toStr "Variant0")
+   | Enum.Variant1 __self_0 =>
+     let __self_01 :=
+-      Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugBool) __self_0
++      (Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugBool) __self_0 : Dyn (fun
++        (_dyn : Type) => core.fmt.Debug _dyn))
+     core.fmt.Formatter.debug_tuple_field1_finish f (toStr "Variant1") __self_01
+   | Enum.Variant2 __self_0 =>
+-    let __self_01 := Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugU32) __self_0
++    let __self_01 :=
++      (Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugU32) __self_0 : Dyn (fun
++        (_dyn : Type) => core.fmt.Debug _dyn))
+     core.fmt.Formatter.debug_tuple_field1_finish f (toStr "Variant2") __self_01
+   | Enum.Variant3 __self_0 =>
+-    let __self_01 := Dyn.mk _ (core.fmt.DebugShared corefmtDebugInst) __self_0
++    let __self_01 :=
++      (Dyn.mk _ (core.fmt.DebugShared corefmtDebugInst) __self_0 : Dyn (fun
++        (_dyn : Type) => core.fmt.Debug _dyn))
+     core.fmt.Formatter.debug_tuple_field1_finish f (toStr "Variant3") __self_01
+   | Enum.Variant4 __self_0 =>
+     let __self_01 :=
+-      Dyn.mk _ (core.fmt.DebugShared (core.fmt.DebugVec corefmtDebugInst))
+-        __self_0
++      (Dyn.mk _ (core.fmt.DebugShared (core.fmt.DebugVec corefmtDebugInst))
++        __self_0 : Dyn (fun (_dyn : Type) => core.fmt.Debug _dyn))
+     core.fmt.Formatter.debug_tuple_field1_finish f (toStr "Variant4") __self_01
+ 
+ /-- Trait implementation: [derive::{impl core::fmt::Debug for derive::Enum<T>}]
+@@ -723,10 +735,18 @@ def CopyStruct.Insts.CoreFmtDebug.fmt
+   (f : core.fmt.Formatter) :
+   Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+   := do
+-  let dyn := Dyn.mk _ core.fmt.DebugUnit ()
+-  let dyn1 := Dyn.mk _ core.fmt.DebugBool self.f1
+-  let dyn2 := Dyn.mk _ core.fmt.DebugU32 self.f2
+-  let dyn3 := Dyn.mk _ (core.fmt.DebugShared corefmtDebugInst) self.f3
++  let dyn :=
++    (Dyn.mk _ core.fmt.DebugUnit () : Dyn (fun (_dyn : Type) => core.fmt.Debug
++      _dyn))
++  let dyn1 :=
++    (Dyn.mk _ core.fmt.DebugBool self.f1 : Dyn (fun (_dyn : Type) =>
++      core.fmt.Debug _dyn))
++  let dyn2 :=
++    (Dyn.mk _ core.fmt.DebugU32 self.f2 : Dyn (fun (_dyn : Type) =>
++      core.fmt.Debug _dyn))
++  let dyn3 :=
++    (Dyn.mk _ (core.fmt.DebugShared corefmtDebugInst) self.f3 : Dyn (fun
++      (_dyn : Type) => core.fmt.Debug _dyn))
+   core.fmt.Formatter.debug_struct_field4_finish f (toStr "CopyStruct") (toStr
+     "f0") dyn (toStr "f1") dyn1 (toStr "f2") dyn2 (toStr "f3") dyn3
+ 
+@@ -818,7 +838,8 @@ def Struct.Insts.CoreFmtDebug.fmt
+   Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+   := do
+   let dyn :=
+-    Dyn.mk _ (core.fmt.DebugShared (core.fmt.DebugVec corefmtDebugInst)) self.f
++    (Dyn.mk _ (core.fmt.DebugShared (core.fmt.DebugVec corefmtDebugInst))
++      self.f : Dyn (fun (_dyn : Type) => core.fmt.Debug _dyn))
+   core.fmt.Formatter.debug_struct_field1_finish f (toStr "Struct") (toStr "f")
+     dyn
+ 
+@@ -920,12 +941,24 @@ def Struct6Fields.Insts.CoreFmtDebug.fmt
+   (self : Struct6Fields) (f : core.fmt.Formatter) :
+   Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+   := do
+-  let dyn := Dyn.mk _ core.fmt.DebugU32 self.a
+-  let dyn1 := Dyn.mk _ core.fmt.DebugU32 self.b
+-  let dyn2 := Dyn.mk _ core.fmt.DebugU32 self.c
+-  let dyn3 := Dyn.mk _ core.fmt.DebugU32 self.d
+-  let dyn4 := Dyn.mk _ core.fmt.DebugU32 self.e
+-  let dyn5 := Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugU32) self.f
++  let dyn :=
++    (Dyn.mk _ core.fmt.DebugU32 self.a : Dyn (fun (_dyn : Type) =>
++      core.fmt.Debug _dyn))
++  let dyn1 :=
++    (Dyn.mk _ core.fmt.DebugU32 self.b : Dyn (fun (_dyn : Type) =>
++      core.fmt.Debug _dyn))
++  let dyn2 :=
++    (Dyn.mk _ core.fmt.DebugU32 self.c : Dyn (fun (_dyn : Type) =>
++      core.fmt.Debug _dyn))
++  let dyn3 :=
++    (Dyn.mk _ core.fmt.DebugU32 self.d : Dyn (fun (_dyn : Type) =>
++      core.fmt.Debug _dyn))
++  let dyn4 :=
++    (Dyn.mk _ core.fmt.DebugU32 self.e : Dyn (fun (_dyn : Type) =>
++      core.fmt.Debug _dyn))
++  let dyn5 :=
++    (Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugU32) self.f : Dyn (fun
++      (_dyn : Type) => core.fmt.Debug _dyn))
+   let values :=
+     Array.to_slice (Array.make 6#usize [ dyn, dyn1, dyn2, dyn3, dyn4, dyn5 ])
+   let s ←
+diff --git a/tests/lean/Dyn.lean b/tests/lean/Dyn.lean
+index 8cfce55a..4fa5e790 100644
+--- a/tests/lean/Dyn.lean
++++ b/tests/lean/Dyn.lean
+@@ -21,79 +21,82 @@ set_option maxRecDepth 2048
+ namespace dyn
+ 
+ /-- Trait declaration: [dyn::Trait]
+-    Source: 'tests/src/dyn.rs', lines 3:0-5:1 -/
++    Source: 'tests/src/dyn.rs', lines 6:0-8:1 -/
+ structure Trait (Self : Type _) where
+   get : Self → Result Std.U32
+ 
+ /-- [dyn::{impl dyn::Trait for u32}::get]:
+-    Source: 'tests/src/dyn.rs', lines 8:4-10:5 -/
++    Source: 'tests/src/dyn.rs', lines 11:4-13:5 -/
+ def U32.Insts.DynTrait.get (self : Std.U32) : Result Std.U32 := do
+   ok self
+ 
+ /-- Trait implementation: [dyn::{impl dyn::Trait for u32}]
+-    Source: 'tests/src/dyn.rs', lines 7:0-11:1 -/
++    Source: 'tests/src/dyn.rs', lines 10:0-14:1 -/
+ @[reducible]
+ def U32.Insts.DynTrait : Trait Std.U32 := {
+   get := U32.Insts.DynTrait.get
+ }
+ 
+ /-- [dyn::{impl dyn::Trait for bool}::get]:
+-    Source: 'tests/src/dyn.rs', lines 14:4-16:5 -/
++    Source: 'tests/src/dyn.rs', lines 17:4-19:5 -/
+ def Bool.Insts.DynTrait.get (self : Bool) : Result Std.U32 := do
+   ok (UScalar.cast_fromBool .U32 self)
+ 
+ /-- Trait implementation: [dyn::{impl dyn::Trait for bool}]
+-    Source: 'tests/src/dyn.rs', lines 13:0-17:1 -/
++    Source: 'tests/src/dyn.rs', lines 16:0-20:1 -/
+ @[reducible]
+ def Bool.Insts.DynTrait : Trait Bool := {
+   get := Bool.Insts.DynTrait.get
+ }
+ 
+ /-- [dyn::bool_to_trait]:
+-    Source: 'tests/src/dyn.rs', lines 19:0-21:1 -/
++    Source: 'tests/src/dyn.rs', lines 22:0-24:1 -/
+ def bool_to_trait (b : Bool) : Result Bool := do
+   ok b
+ 
+ /-- [dyn::mk_trait]:
+-    Source: 'tests/src/dyn.rs', lines 23:0-29:1 -/
+-def mk_trait (b : Bool) : Result (Dyn (fun _dyn => Trait _dyn)) := do
++    Source: 'tests/src/dyn.rs', lines 26:0-32:1 -/
++def mk_trait (b : Bool) : Result (Dyn (fun (_dyn : Type) => Trait _dyn)) := do
+   if b
+-  then ok (Dyn.mk _ Bool.Insts.DynTrait b)
+-  else ok (Dyn.mk _ U32.Insts.DynTrait 0#u32)
++  then
++    ok (Dyn.mk _ Bool.Insts.DynTrait b : Dyn (fun (_dyn : Type) => Trait _dyn))
++  else
++    ok (Dyn.mk _ U32.Insts.DynTrait 0#u32 : Dyn (fun (_dyn : Type) => Trait
++      _dyn))
+ 
+ /-- Trait declaration: [dyn::Into]
+-    Source: 'tests/src/dyn.rs', lines 31:0-33:1 -/
++    Source: 'tests/src/dyn.rs', lines 34:0-36:1 -/
+ structure Into (Self : Type _) (T : Type _) where
+   into : Self → Result T
+ 
+ /-- [dyn::mk_into]:
+-    Source: 'tests/src/dyn.rs', lines 36:0-46:1 -/
++    Source: 'tests/src/dyn.rs', lines 39:0-49:1 -/
+ def mk_into
+   (U : Type _) {V : Type _} {T : Type _} {W : Type _} (IntoInst : Into T V)
+   (IntoInst1 : Into W V) (b : Bool) (x : T) (y : W) :
+-  Result (Dyn (fun _dyn => Into _dyn V))
++  Result (Dyn (fun (_dyn : Type) => Into _dyn V))
+   := do
+   if b
+-  then ok (Dyn.mk _ IntoInst x)
+-  else ok (Dyn.mk _ IntoInst1 y)
++  then ok (Dyn.mk _ IntoInst x : Dyn (fun (_dyn : Type) => Into _dyn V))
++  else ok (Dyn.mk _ IntoInst1 y : Dyn (fun (_dyn : Type) => Into _dyn V))
+ 
+ /-- Trait declaration: [dyn::Trivial]
+-    Source: 'tests/src/dyn.rs', lines 48:0-48:16 -/
++    Source: 'tests/src/dyn.rs', lines 51:0-51:16 -/
+ structure Trivial (Self : Type _) where
+ 
+ /-- [dyn::dyn_closure::{closure}]
+-    Source: 'tests/src/dyn.rs', lines 51:12-51:33 -/
++    Source: 'tests/src/dyn.rs', lines 54:12-54:33 -/
+ @[reducible]
+ def dyn_closure.closure (T0 : Type _) := Unit
+ 
+ /-- [dyn::dyn_closure]:
+-    Source: 'tests/src/dyn.rs', lines 50:0-52:1 -/
++    Source: 'tests/src/dyn.rs', lines 53:0-55:1 -/
+ def dyn_closure
+   {T0 : Type _} (TrivialInst : Trivial T0) (t : T0) : Result Unit := do
+   ok ()
+ 
+ /-- [dyn::dyn_closure::{impl core::ops::function::Fn<(u32,), u32> for dyn::dyn_closure::{closure}<T0>}::call]:
+-    Source: 'tests/src/dyn.rs', lines 51:12-51:33 -/
++    Source: 'tests/src/dyn.rs', lines 54:12-54:33 -/
+ def dyn_closure.closure.Insts.CoreOpsFunctionFnTupleU32U32.call
+   {T0 : Type _} (TrivialInst : Trivial T0) (c : dyn_closure.closure T0)
+   (tupled_args : Std.U32) :
+@@ -101,4 +104,75 @@ def dyn_closure.closure.Insts.CoreOpsFunctionFnTupleU32U32.call
+   := do
+   ok tupled_args
+ 
++/-- [dyn::TraitField]
++    Source: 'tests/src/dyn.rs', lines 57:0-60:1 -/
++structure TraitField where
++  value : Dyn (fun (_dyn : Type) => Trait _dyn)
++  tag : Std.U32
++
++/-- [dyn::pack_trait_field]:
++    Source: 'tests/src/dyn.rs', lines 62:0-64:1 -/
++def pack_trait_field
++  (value : Dyn (fun (_dyn : Type) => Trait _dyn)) (tag : Std.U32) :
++  Result TraitField
++  := do
++  ok { value, tag }
++
++/-- [dyn::unpack_trait_field]:
++    Source: 'tests/src/dyn.rs', lines 66:0-68:1 -/
++def unpack_trait_field
++  (value : TraitField) : Result (Dyn (fun (_dyn : Type) => Trait _dyn)) := do
++  ok value.value
++
++/-- [dyn::ErrorField]
++    Source: 'tests/src/dyn.rs', lines 70:0-73:1 -/
++@[discriminant isize]
++inductive ErrorField where
++| Code : Std.U32 → ErrorField
++| Payload : Dyn (fun (_dyn : Type) => Trait _dyn) → ErrorField
++
++/-- [dyn::error_code]:
++    Source: 'tests/src/dyn.rs', lines 75:0-80:1 -/
++def error_code (value : ErrorField) : Result Std.U32 := do
++  match value with
++  | ErrorField.Code code => ok code
++  | ErrorField.Payload _ => ok 0#u32
++
++/-- [dyn::GenericTraitField]
++    Source: 'tests/src/dyn.rs', lines 82:0-84:1 -/
++structure GenericTraitField (T : Type _) where
++  value : Dyn (fun (_dyn : Type) => Into _dyn T)
++
++/-- [dyn::pack_generic_trait_field]:
++    Source: 'tests/src/dyn.rs', lines 86:0-90:1 -/
++def pack_generic_trait_field
++  (U : Type _) {V : Type _} {T : Type _} (IntoInst : Into T V) (value : T) :
++  Result (GenericTraitField V)
++  := do
++  let dyn := (Dyn.mk _ IntoInst value : Dyn (fun (_dyn : Type) => Into _dyn V))
++  ok { value := dyn }
++
++/-- [dyn::test_trait_field_tag]:
++    Source: 'tests/src/dyn.rs', lines 93:0-96:1 -/
++def test_trait_field_tag : Result Unit := do
++  let dyn ← mk_trait true
++  let value ← pack_trait_field dyn 17#u32
++  massert (value.tag = 17#u32)
++
++/- Unit test for [dyn::test_trait_field_tag] -/
++#guard (test_trait_field_tag).reducesTo ()
++
++/-- [dyn::test_error_field_variants]:
++    Source: 'tests/src/dyn.rs', lines 99:0-102:1 -/
++def test_error_field_variants : Result Unit := do
++  let i ← error_code (ErrorField.Code 23#u32)
++  massert (i = 23#u32)
++  let dyn :=
++    (Dyn.mk _ Bool.Insts.DynTrait true : Dyn (fun (_dyn : Type) => Trait _dyn))
++  let i1 ← error_code (ErrorField.Payload dyn)
++  massert (i1 = 0#u32)
++
++/- Unit test for [dyn::test_error_field_variants] -/
++#guard (test_error_field_variants).reducesTo ()
++
+ end dyn
+diff --git a/tests/src/dyn.rs b/tests/src/dyn.rs
+index fa2b2929..1d364f5d 100644
+--- a/tests/src/dyn.rs
++++ b/tests/src/dyn.rs
+@@ -1,5 +1,8 @@
+ //@ [!lean] skip
+ 
++#![feature(register_tool)]
++#![register_tool(verify)]
++
+ trait Trait {
+     fn get(&self) -> u32;
+ }
+@@ -50,3 +53,63 @@ trait Trivial {}
+ fn dyn_closure(_: impl Trivial) {
+     let f = |x: u32| -> u32 { x };
+ }
++
++struct TraitField {
++    value: Box<dyn Trait>,
++    tag: u32,
++}
++
++fn pack_trait_field(value: Box<dyn Trait>, tag: u32) -> TraitField {
++    TraitField { value, tag }
++}
++
++fn unpack_trait_field(value: TraitField) -> Box<dyn Trait> {
++    value.value
++}
++
++enum ErrorField {
++    Code(u32),
++    Payload(Box<dyn Trait + Send + Sync>),
++}
++
++fn error_code(value: ErrorField) -> u32 {
++    match value {
++        ErrorField::Code(code) => code,
++        ErrorField::Payload(_) => 0,
++    }
++}
++
++struct GenericTraitField<T> {
++    value: Box<dyn Into<T>>,
++}
++
++fn pack_generic_trait_field<U, V, T: Into<V> + 'static>(value: T) -> GenericTraitField<V> {
++    GenericTraitField {
++        value: Box::new(value),
++    }
++}
++
++#[verify::test]
++fn test_trait_field_tag() {
++    let value = pack_trait_field(mk_trait(true), 17);
++    assert!(value.tag == 17);
++}
++
++#[verify::test]
++fn test_error_field_variants() {
++    assert!(error_code(ErrorField::Code(23)) == 23);
++    assert!(error_code(ErrorField::Payload(Box::new(true))) == 0);
++}
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn trait_field_tag() {
++        super::test_trait_field_tag();
++    }
++
++    #[test]
++    fn error_field_variants() {
++        super::test_error_field_variants();
++    }
++}
+diff --git a/tests/src/dyn-field-borrowed.lean.out b/tests/src/dyn-field-borrowed.lean.out
+new file mode 100644
+index 00000000..d48d07b0
+--- /dev/null
++++ b/tests/src/dyn-field-borrowed.lean.out
+@@ -0,0 +1,5 @@
++[[92mInfo[39m ] Imported: tests/llbc/dyn_field_borrowed.llbc
++[[91mError[39m] Only 'static dyn trait fields are currently supported
++Source: 'tests/src/dyn-field-borrowed.rs', lines 6:0-8:1
++Compiler source: symbolic/SymbolicToPureTypes.ml, line 193
++
+diff --git a/tests/src/dyn-field-borrowed.rs b/tests/src/dyn-field-borrowed.rs
+new file mode 100644
+index 00000000..831de7de
+--- /dev/null
++++ b/tests/src/dyn-field-borrowed.rs
+@@ -0,0 +1,12 @@
++//@ [!lean] skip
++//@ [lean] known-failure
++
++trait Trait {}
++
++struct BorrowedField<'a> {
++    value: Box<dyn Trait + 'a>,
++}
++
++fn pass_through(value: BorrowedField<'_>) -> BorrowedField<'_> {
++    value
++}
+diff --git a/tests/src/dyn-field-dispatch.lean.out b/tests/src/dyn-field-dispatch.lean.out
+new file mode 100644
+index 00000000..1b4e6dfa
+--- /dev/null
++++ b/tests/src/dyn-field-dispatch.lean.out
+@@ -0,0 +1,5 @@
++[[92mInfo[39m ] Imported: tests/llbc/dyn_field_dispatch.llbc
++[[91mError[39m] Function pointers are not supported yet
++Source: 'tests/src/dyn-field-dispatch.rs', lines 13:4-13:21
++Compiler source: interp/InterpStatements.ml, line 1249
++
+diff --git a/tests/src/dyn-field-dispatch.rs b/tests/src/dyn-field-dispatch.rs
+new file mode 100644
+index 00000000..432e5238
+--- /dev/null
++++ b/tests/src/dyn-field-dispatch.rs
+@@ -0,0 +1,14 @@
++//@ [!lean] skip
++//@ [lean] known-failure
++
++trait Trait {
++    fn get(&self) -> u32;
++}
++
++struct TraitField {
++    value: Box<dyn Trait>,
++}
++
++fn dispatch(value: TraitField) -> u32 {
++    value.value.get()
++}

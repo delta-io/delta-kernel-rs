@@ -1,0 +1,7 @@
+{
+  "base_toolchain_lock": "../toolchain.lock.json",
+  "patch": "aeneas-static-dyn-fields.patch",
+  "patch_sha256": "5cbcd158681b38f95afd7d0af7e40c82f04cd0ec258dd0cbdb88a144136d2804",
+  "opam_export": "opam-switch.export",
+  "opam_export_sha256": "85be77ef6ee5db917169c0459219893d2e15c74e4103757c7b5aa6f3c386c658"
+}

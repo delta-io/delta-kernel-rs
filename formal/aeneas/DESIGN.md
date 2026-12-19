@@ -33,6 +33,10 @@ These sources support the architecture below; they do not establish compatibilit
 component with Aeneas. This pilot uses the pinned versions in `toolchain.lock.json`, not upstream
 main. Aeneas/rustc/Charon translation and standard-library semantics remain trusted boundaries.
 
+The [toolchain experiment](tooling/README.md) implements a restricted static trait-object
+extension and measures proof failures, local repairs, unsupported refactors, and uncovered
+callers with fixed contracts.
+
 ## Layers and ownership
 
 1. **Protocol contracts:** relations over accepted histories, logical file identities, versions,

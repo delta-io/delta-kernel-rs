@@ -2,8 +2,10 @@
 """Probe real Kernel entry points in an isolated checkout; extraction outcomes are not proofs."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -33,8 +35,17 @@ def main():
                         help="Probe the pinned baseline or the current committed HEAD")
     parser.add_argument("--no-normalize", action="store_true",
                         help="Keep associated types unnormalized; retain translation typechecks")
+    parser.add_argument("--translator", type=Path,
+                        help="Probe an experimental Aeneas binary; record its version and hash")
     args = parser.parse_args()
     lock, aeneas, charon, environment = pinned_configuration()
+    if args.translator:
+        aeneas = args.translator.resolve(strict=True)
+    translator = dict(
+        path=str(aeneas), sha256=hashlib.sha256(aeneas.read_bytes()).hexdigest(),
+        version=subprocess.check_output([str(aeneas), "-version"], text=True).strip(),
+        experimental=args.translator is not None,
+    )
     revision = (subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
                 if args.revision == "current" else lock["kernel_commit"])
     area = args.area
@@ -42,9 +53,12 @@ def main():
         area = "snapshot" if args.target.startswith("snapshot-") else "log_segment"
     flavor = args.constants + ("-unnormalized" if args.no_normalize else "")
     output = HERE / "build/boundaries" / area / flavor
+    if args.translator:
+        output = output / ("translator-" + translator["sha256"][:12])
     if args.target:
         output = output / args.target
     output.mkdir(parents=True, exist_ok=True)
+    (output / "report.json").unlink(missing_ok=True)
     parent = Path.home() / ".worktrees/delta-kernel-rs"
     parent.mkdir(parents=True, exist_ok=True)
     results = []
@@ -58,10 +72,11 @@ def main():
                         {name: target for name, target in TARGETS.items()
                          if name.startswith("snapshot-") == (area == "snapshot")})
             for label, target in selected.items():
-                directory = output / label
-                directory.mkdir(exist_ok=True)
+                directory = output if args.target else output / label
+                directory.mkdir(parents=True, exist_ok=True)
                 llbc = directory / "kernel.llbc"
                 llbc.unlink(missing_ok=True)
+                shutil.rmtree(directory / "Generated", ignore_errors=True)
                 command = [charon, "cargo", "--preset=aeneas", "--sysroot", "default",
                            "--consts", args.constants, "--start-from", target, "--dest-file", str(llbc), "--", "--locked",
                            "-p", "delta_kernel", "--lib", "--no-default-features"]
@@ -94,8 +109,10 @@ def main():
                         extracted = subprocess.run(command, cwd=checkout, env=environment,
                                                    stdout=log, stderr=subprocess.STDOUT)
                     result["aeneas_exit"] = extracted.returncode
+                    result["aeneas_command"] = command
                     result["diagnostic"] = next((line for line in
-                        (directory / "aeneas.log").read_text().splitlines() if "Error" in line), "")
+                        (directory / "aeneas.log").read_text().splitlines()
+                        if "error" in line.lower() or "exception" in line.lower()), "")
                     generated = directory / "Generated"
                     result["external_templates"] = sorted(
                         path.name for path in generated.glob("*_Template.lean"))
@@ -106,6 +123,7 @@ def main():
                            cwd=ROOT, check=True, capture_output=True)
     (output / "report.json").write_text(json.dumps(dict(
         revision=revision, constants=args.constants, area=area,
+        translator=translator,
         normalize_associated_types=not args.no_normalize, proof_attempted=False,
         source="Unmodified committed production revision; no opaque application bodies",
         cases=results), indent=2) + "\n")

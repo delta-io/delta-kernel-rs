@@ -3,6 +3,8 @@
 This package regenerates Lean from production Rust and proves contracts about the translated
 functions. It is an experiment in keeping implementation proofs separate from protocol semantics.
 Read [DESIGN.md](DESIGN.md) for the research, abstraction choices, and maintenance rules.
+The [toolchain experiment](tooling/README.md) adds a source patch for static trait-object fields
+and an executable audit of supported mutations, proof maintenance, and uncovered callers.
 
 ## Layout
 
@@ -16,7 +18,8 @@ Each component owns its Lean package, generated bindings, contracts, and axiom a
 | [`components/file_replay/`](components/file_replay/README.md) | File identity, mutable key recording, and checkpoint membership. |
 | `models/` | Shared standard-library equality and hashing models. Component-specific collection models are in the external binding files. |
 | `scripts/` | Extraction, proof checks, mutations, and capability probes. |
-| `fixtures/log_segment/` | An alternative Rust loop and its local proof repair for the maintenance check. |
+| `fixtures/log_segment/` | Rust refactors and a local proof repair used by the maintenance and mutation audits. |
+| [`tooling/`](tooling/README.md) | A pinned experimental translator patch and OCaml package versions. |
 
 `Types.lean` and `Funs.lean` are generated. `TypesExternal.lean` and `FunsExternal.lean` are
 handwritten library models, not additional Rust extraction. The packages share pinned dependency
