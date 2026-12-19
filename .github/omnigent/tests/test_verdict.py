@@ -855,6 +855,179 @@ class FinalReviewTest(unittest.TestCase):
         self.assertEqual(env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"], "1")
         self.assertEqual(env["DISABLE_PROMPT_CACHING"], "1")
 
+    def test_source_excerpts_merges_overlapping_windows_and_deduplicates_absent_files(self):
+        # GIVEN: Comments with overlapping and distant lines in one file plus two comments on a
+        # deleted file.
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, PR_SOURCE_ROOT=directory):
+            Path(directory, "big.rs").write_text(
+                "".join(f"line_{n}();\n" for n in range(1, 121)))
+            comments = [
+                dict(self.comments[0], path="big.rs", line=10),
+                dict(self.comments[0], path="big.rs", line=25),
+                dict(self.comments[0], path="big.rs", line=110),
+                dict(self.comments[0], path="gone.rs", line=5),
+                dict(self.comments[0], path="gone.rs", line=60),
+            ]
+            # WHEN: Gathering pinned source excerpts.
+            excerpts = gate.source_excerpts(comments)
+            # THEN: Overlapping lines 10 and 25 merge into one excerpt, distant line 110 stays
+            # separate, and the absent file gets one absence marker.
+            self.assertEqual(list(excerpts), ["big.rs:10", "big.rs:110", "gone.rs:5"])
+            self.assertIn("1\tline_1();", excerpts["big.rs:10"])
+            self.assertIn("50\tline_50();", excerpts["big.rs:10"])
+            self.assertIn("110\tline_110();", excerpts["big.rs:110"])
+            self.assertEqual(excerpts["gone.rs:5"], "0\t<file absent at reviewed head: gone.rs>")
+
+            # GIVEN: Dense comments spanning > 1,000 lines AND wide 1,000-char lines hitting the
+            # 40,000-char cap in read_source_lines.
+            Path(directory, "huge.rs").write_text(
+                "".join(f"huge_{n}();\n" for n in range(1, 1301)))
+            dense = [dict(self.comments[0], path="huge.rs", line=line)
+                     for line in range(50, 1251, 50)]
+            dense_excerpts = gate.source_excerpts(dense)
+            self.assertGreater(len(dense_excerpts), 1)
+            all_text = "\n".join(dense_excerpts.values())
+            self.assertIn("50\thuge_50();", all_text)
+            self.assertIn("1250\thuge_1250();", all_text)
+
+            Path(directory, "wide.rs").write_text(
+                "".join(f"wide_{n}_" + ("x" * 980) + "\n" for n in range(1, 151)))
+            wide = [dict(self.comments[0], path="wide.rs", line=line) for line in (50, 100, 125)]
+            wide_text = "\n".join(gate.source_excerpts(wide).values())
+            for line in (50, 100, 125):
+                self.assertIn(f"{line}\twide_{line}_", wide_text)
+
+    def test_assess_skips_empty_commented_review_wrappers_and_batches_large_discussions(self):
+        # GIVEN: Empty COMMENTED review wrappers plus multiple inline threads (including a
+        # Nit + reply thread) and a conversation comment, with a small per-batch cap.
+        comments = [
+            {"id": "review-1", "state": "COMMENTED", "body": "", "author": "github-actions[bot]",
+             "timestamp": "2026-01-01T00:00:00Z"},
+            {"id": "conversation-2", "body": "Looks good overall.", "author": "reviewer",
+             "timestamp": "2026-01-01T00:01:00Z"},
+            {"id": "inline-10", "path": "lib.rs", "line": 1, "side": "RIGHT",
+             "body": "Please return Err.", "author": "reviewer",
+             "timestamp": "2026-01-01T00:02:00Z"},
+            {"id": "inline-20", "path": "other.rs", "line": 1, "side": "RIGHT",
+             "diff_hunk": "\n".join(f"+hunk_line_{n}" for n in range(1, 21)),
+             "body": "**[Nit 1]** Consider renaming.", "author": "github-actions[bot]",
+             "timestamp": "2026-01-01T00:03:00Z"},
+            {"id": "inline-21", "path": "other.rs", "line": 1, "side": "RIGHT",
+             "diff_hunk": "\n".join(f"+hunk_line_{n}" for n in range(1, 21)),
+             "in_reply_to_id": 20, "author": "author",
+             "body": "Keeping the existing name for consistency with nearby callers.",
+             "timestamp": "2026-01-01T00:04:00Z"},
+        ]
+        discussion = dict(self.discussion, comments=comments)
+        seen_batches = []
+        seen_comments = {}
+
+        def fake_run(_cmd, **kwargs):
+            payload = json.loads(kwargs["input"])
+            ids = [c["id"] for c in payload["comments"]]
+            for c in payload["comments"]:
+                seen_comments[c["id"]] = c
+            seen_batches.append((ids, payload["final_patch"]))
+            by_id = {
+                "conversation-2": {"id": "conversation-2", "status": "no_request", "source": "none",
+                                   "quote": "", "evidence_comment_id": "", "reason": ""},
+                "inline-10": {"id": "inline-10", "status": "fixed", "source": "patch",
+                              "quote": "+return Err(error);", "evidence_comment_id": "", "reason": ""},
+                "inline-20": {"id": "inline-20", "status": "nit_declined", "source": "none",
+                              "quote": "", "evidence_comment_id": "inline-21", "reason": ""},
+                "inline-21": {"id": "inline-21", "status": "no_request", "source": "none",
+                              "quote": "", "evidence_comment_id": "", "reason": ""},
+            }
+            return CompletedProcess([], 0, json.dumps({
+                "is_error": False,
+                "structured_output": {"decisions": [by_id[i] for i in ids]},
+            }), "")
+
+        # WHEN: assess runs with MAX_VERIFIER_BATCH_COMMENTS=2 so batches must split.
+        with patch.dict(os.environ, {"MODEL": "m"}), \
+             patch.object(gate, "MAX_VERIFIER_BATCH_COMMENTS", 2), \
+             patch.object(gate.subprocess, "run", side_effect=fake_run), \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = gate.assess(discussion, self.PATCH)
+        # THEN: Empty wrapper review-1 is skipped without LLM call, thread 20+21 stays together in
+        # one batch, and all comments verify cleanly across batches.
+        self.assertIsNone(result)
+        self.assertEqual(
+            [ids for ids, _ in seen_batches],
+            [["conversation-2"], ["inline-10"], ["inline-20", "inline-21"]],
+        )
+        # Replies drop diff_hunk; root inline comments keep only trailing MAX_DIFF_HUNK_LINES.
+        self.assertNotIn("diff_hunk", seen_comments["inline-21"])
+        self.assertEqual(len(seen_comments["inline-20"]["diff_hunk"].splitlines()),
+                         gate.MAX_DIFF_HUNK_LINES)
+        self.assertIn("+hunk_line_20", seen_comments["inline-20"]["diff_hunk"])
+        self.assertNotIn("+hunk_line_1\n", seen_comments["inline-20"]["diff_hunk"])
+
+    def test_assess_slices_patch_when_full_patch_exceeds_byte_budget_and_rejects_cross_batch_ids(self):
+        # GIVEN: Two inline threads on different files with a byte budget smaller than the full
+        # multi-file patch, and a model response returning an ID from another batch.
+        comments = [
+            {"id": "inline-10", "path": "lib.rs", "line": 1, "side": "RIGHT", "body": "Fix lib."},
+            {"id": "inline-20", "path": "other.rs", "line": 1, "side": "RIGHT", "body": "Fix other."},
+        ]
+        big_patch = (
+            "diff --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/lib.rs\n@@ -1 +1 @@\n+return Err(error);\n"
+            "diff --git a/other.rs b/other.rs\n--- a/other.rs\n+++ b/other.rs\n@@ -1 +1 @@\n"
+            + "+" + ("y" * 600) + "\n"
+        )
+        batches = gate._comment_batches(comments, "t", "b", big_patch, max_bytes=450, max_comments=40)
+        # THEN: Inline batch for lib.rs gets only lib.rs's diff section when full patch overflows.
+        self.assertEqual(len(batches), 2)
+        first_payload = json.loads(batches[0][1])
+        self.assertIn("diff --git a/lib.rs b/lib.rs", first_payload["final_patch"])
+        self.assertNotIn("diff --git a/other.rs b/other.rs", first_payload["final_patch"])
+
+        # WHEN: A sliced batch quotes a line from an omitted file's diff.
+        def unseen_quote_run(_cmd, **kwargs):
+            ids = [c["id"] for c in json.loads(kwargs["input"])["comments"]]
+            decisions = [
+                {"id": i, "status": "fixed", "source": "patch",
+                 "quote": "+" + ("y" * 600), "evidence_comment_id": "", "reason": ""}
+                for i in ids
+            ]
+            return CompletedProcess([], 0, json.dumps({
+                "is_error": False, "structured_output": {"decisions": decisions}}), "")
+
+        # THEN: Per-batch evidence validation rejects the quote that was never sent to lib.rs's batch.
+        with patch.dict(os.environ, {"MODEL": "m"}), \
+             patch.object(gate, "MAX_VERIFIER_PROMPT_BYTES", 450), \
+             patch.object(gate.subprocess, "run", side_effect=unseen_quote_run), \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = gate.assess(dict(self.discussion, comments=comments), big_patch)
+        self.assertIsNotNone(result)
+        self.assertIn("did not substantiate", result[0])
+
+        # WHEN: An indivisible batch still exceeds MAX_INDIVISIBLE_PROMPT_BYTES.
+        # THEN: assess fails closed without invoking the model.
+        with patch.dict(os.environ, {"MODEL": "m"}), \
+             patch.object(gate, "MAX_INDIVISIBLE_PROMPT_BYTES", 100), \
+             patch.object(gate.subprocess, "run") as run, \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = gate.assess(dict(self.discussion, comments=comments), big_patch)
+        self.assertIn("exceeded the prompt size limit", result[0])
+        run.assert_not_called()
+
+        # WHEN: A batch returns a decision for an ID belonging to a different batch.
+        bad_output = CompletedProcess([], 0, json.dumps({
+            "is_error": False,
+            "structured_output": {"decisions": [
+                {"id": "inline-20", "status": "no_request", "source": "none",
+                 "quote": "", "evidence_comment_id": "", "reason": ""}]},
+        }), "")
+        # THEN: assess rejects the malformed batch output immediately.
+        with patch.dict(os.environ, {"MODEL": "m"}), \
+             patch.object(gate, "MAX_VERIFIER_BATCH_COMMENTS", 1), \
+             patch.object(gate.subprocess, "run", return_value=bad_output), \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = gate.assess(dict(self.discussion, comments=comments), big_patch)
+        self.assertIn("invalid output", result[0])
+
     PATCH = ("diff --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/lib.rs\n@@ -1,4 +1,4 @@\n"
              " fn run() {\n-    panic!();\n+    return Err(error);\n }\n"
              "diff --git a/other.rs b/other.rs\nnew file mode 100644\n--- /dev/null\n"

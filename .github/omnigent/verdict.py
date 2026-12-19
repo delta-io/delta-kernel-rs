@@ -300,34 +300,78 @@ def patched_files(patch):
     return names
 
 
+def _patch_for_paths(patch, paths):
+    """Return only the file diff sections in `patch` whose headers match any path in `paths`."""
+    if not patch or not paths:
+        return ""
+    sections = re.split(r"(?=^diff --git )", patch, flags=re.M)
+    kept = [s for s in sections if s and patched_files(s) & paths]
+    return "".join(kept)
+
+
+MAX_EXCERPT_LINES = 200
+
+
 def source_excerpts(comments, patch=""):
-    """Gather pinned source around inline feedback, including files reverted out of the diff.
+    """Gather pinned source around inline feedback, merging overlapping windows per file.
 
     A base-side comment on a file the patch does not touch still gets an excerpt, because
-    the file matches the base. A file absent at the reviewed head gets an absence marker.
+    the file matches the base. A file absent at the reviewed head gets one absence marker.
+    Merged spans are capped at `MAX_EXCERPT_LINES` so `read_source_lines` limits are never hit.
     """
     touched = patched_files(patch)
-    excerpts = {}
+    ranges_by_path = {}
     for comment in comments:
         path = comment.get("path")
-        if comment.get("side") == "LEFT" and path in touched:
+        if not path or (comment.get("side") == "LEFT" and path in touched):
             continue
         line = comment.get("line") or comment.get("original_line") or 1
-        if path and f"{path}:{line}" not in excerpts:
-            try:
-                numbered = read_source_lines("pr", path, max(1, line - 25), 51)
-            except FileNotFoundError:
-                excerpts[f"{path}:{line}"] = f"0\t<file absent at reviewed head: {path}>"
-                continue
-            except (OSError, ValueError):
-                continue
-            excerpts[f"{path}:{line}"] = "\n".join(f"{n}\t{text}" for n, text in numbered)
+        ranges_by_path.setdefault(path, []).append((max(1, line - 25), line + 25, line))
+
+    excerpts = {}
+    for path, spans in ranges_by_path.items():
+        spans.sort(key=lambda item: (item[0], item[1]))
+        merged = []
+        for start, end, anchor in spans:
+            if (merged and start <= merged[-1][1] + 1
+                    and max(merged[-1][1], end) - merged[-1][0] + 1 <= MAX_EXCERPT_LINES):
+                prev_start, prev_end, prev_anchor = merged[-1]
+                merged[-1] = (prev_start, max(prev_end, end), prev_anchor)
+            else:
+                merged.append((start, end, anchor))
+        for start, end, anchor in merged:
+            cursor = start
+            key_anchor = anchor
+            while cursor <= end:
+                try:
+                    numbered = read_source_lines("pr", path, cursor, end - cursor + 1)
+                except FileNotFoundError:
+                    excerpts[f"{path}:{key_anchor}"] = f"0\t<file absent at reviewed head: {path}>"
+                    cursor = end + 1
+                    break
+                except (OSError, ValueError):
+                    cursor = end + 1
+                    break
+                if not numbered:
+                    break
+                excerpts[f"{path}:{key_anchor}"] = "\n".join(f"{n}\t{text}" for n, text in numbered)
+                last_line = numbered[-1][0]
+                if last_line >= end or len(numbered) == end - cursor + 1 or last_line < cursor:
+                    break
+                cursor = last_line + 1
+                key_anchor = cursor
+            if f"{path}:{anchor}" in excerpts and excerpts[f"{path}:{anchor}"].startswith("0\t<file absent"):
+                break
     return excerpts
 
 
 MIN_QUOTE_CHARS = 6
 OUTPUT_TAIL_CHARS = 500
 MAX_COMMENT_CHARS = 30_000
+MAX_DIFF_HUNK_LINES = 10
+MAX_VERIFIER_PROMPT_BYTES = 180_000
+MAX_INDIVISIBLE_PROMPT_BYTES = 400_000
+MAX_VERIFIER_BATCH_COMMENTS = 60
 NOT_APPROVED_NOTE = (
     "This run did not grant approval. It does not revoke an earlier App approval. "
     "Check the latest discussion before merging."
@@ -427,12 +471,12 @@ def _later_evidence(comment, decision, positions, comments):
     return evidence, None
 
 
-def verification_problems(comments, evidence, decisions):
+def verification_problems(comments, evidence, decisions, *, evidence_by_id=None):
     """List every comment whose resolution the discussion and evidence do not substantiate.
 
     `comments` is in chronological order. `evidence` maps "patch", "title" and "description"
-    to text and "source" to a list of excerpts. A quote is only checked against the evidence
-    its decision names. Withdrawals and declined Nits are checked against the cited comment.
+    to text and "source" to a list of excerpts. When `evidence_by_id` is supplied, each
+    comment's `fixed` quote is checked against the exact evidence supplied to its batch.
     """
     if not isinstance(decisions, list):
         return ["The verifier returned no decisions."]
@@ -467,7 +511,8 @@ def verification_problems(comments, evidence, decisions):
                 elif len(reply) < MIN_REASON_CHARS:
                     problem = "the reply gives no substantive reason"
         elif status == "fixed" and source in ("patch", "source", "title", "description"):
-            texts = evidence["source"] if source == "source" else [evidence[source]]
+            scoped = (evidence_by_id or {}).get(comment["id"], evidence)
+            texts = scoped["source"] if source == "source" else [scoped[source]]
             if comment.get("path") and source not in ("patch", "source"):
                 problem = "inline file feedback requires code evidence in patch or source"
             elif not any(quoted(decision.get("quote"), text, source) for text in texts):
@@ -508,16 +553,116 @@ def print_tail(*streams):
         print("Verifier output tail: " + json.dumps(text[-OUTPUT_TAIL_CHARS:]))
 
 
-def assess(discussion, patch):
-    """Run the tool-free reviewer in an empty directory and validate its structured answer.
+def _is_empty_comment_review(comment):
+    """Return True for GitHub shell COMMENTED review wrappers with an empty body."""
+    return (comment["id"].startswith("review-")
+            and comment.get("state") == "COMMENTED"
+            and isinstance(comment.get("body"), str)
+            and not comment["body"].strip())
 
-    Returns None if every requested fix is verified, otherwise `(reason, bullets)`.
+
+def _trim_comment_for_prompt(comment):
+    """Return a prompt copy of `comment` without redundant outdated `diff_hunk` bloat.
+
+    GitHub repeats the root comment's full `diff_hunk` on every reply, and outdated diff hunks
+    are never valid evidence. Dropping `diff_hunk` on replies and keeping only the trailing lines
+    on root inline comments keeps prompts compact without modifying `discussion` or `fingerprint`.
     """
-    comments, title, body = discussion["comments"], discussion["title"], discussion["body"]
-    excerpts = source_excerpts(comments, patch)
-    print(f"Checking {len(comments)} discussion entries against {len(patch.encode())}-byte "
-          f"patch and {len(excerpts)} source excerpts.")
-    started = time.monotonic()
+    if "diff_hunk" not in comment:
+        return comment
+    trimmed = dict(comment)
+    if trimmed.get("in_reply_to_id"):
+        trimmed.pop("diff_hunk", None)
+    elif isinstance(trimmed.get("diff_hunk"), str):
+        lines = trimmed["diff_hunk"].splitlines()
+        if len(lines) > MAX_DIFF_HUNK_LINES:
+            trimmed["diff_hunk"] = "\n".join(lines[-MAX_DIFF_HUNK_LINES:])
+    return trimmed
+
+
+def _batch_payload(title, body, batch_comments, patch, excerpts):
+    return json.dumps({
+        "pr_title": title, "pr_body": body,
+        "comments": [_trim_comment_for_prompt(c) for c in batch_comments],
+        "final_patch": patch, "head_source": excerpts,
+    })
+
+
+def _comment_batches(comments, title, body, patch, *,
+                     max_bytes=None, max_comments=None):
+    """Partition discussion comments into bounded verifier payloads preserving thread locality.
+
+    Returns a list of `(batch_comments, payload, batch_evidence)` tuples. Uses a single payload
+    when everything fits under `max_bytes` and `max_comments`. Otherwise groups inline comments
+    by thread root and keeps non-inline comments together so intra-thread and conversation-level
+    `withdrawn`/`nit_declined` references stay in the same batch.
+    """
+    if max_bytes is None:
+        max_bytes = MAX_VERIFIER_PROMPT_BYTES
+    if max_comments is None:
+        max_comments = MAX_VERIFIER_BATCH_COMMENTS
+    if not comments:
+        return []
+    full_excerpts = source_excerpts(comments, patch)
+    full_evidence = {"patch": patch, "title": title, "description": body,
+                     "source": list(full_excerpts.values())}
+    single = _batch_payload(title, body, comments, patch, full_excerpts)
+    if len(comments) <= max_comments and len(single.encode("utf-8")) <= max_bytes:
+        return [(comments, single, full_evidence)]
+
+    non_inline = [c for c in comments if not c["id"].startswith("inline-")]
+    inline_groups = {}
+    for comment in comments:
+        if comment["id"].startswith("inline-"):
+            inline_groups.setdefault(_root_id(comment), []).append(comment)
+
+    batches = []
+    if non_inline:
+        non_inline_ev = {"patch": patch, "title": title, "description": body, "source": []}
+        chunk = []
+        for comment in non_inline:
+            candidate = chunk + [comment]
+            payload = _batch_payload(title, body, candidate, patch, {})
+            if chunk and (len(candidate) > max_comments
+                          or len(payload.encode("utf-8")) > max_bytes):
+                batches.append((chunk, _batch_payload(title, body, chunk, patch, {}),
+                                non_inline_ev))
+                chunk = [comment]
+            else:
+                chunk = candidate
+        if chunk:
+            batches.append((chunk, _batch_payload(title, body, chunk, patch, {}), non_inline_ev))
+
+    def _inline_batch(items):
+        excerpts = source_excerpts(items, patch)
+        payload = _batch_payload(title, body, items, patch, excerpts)
+        if len(payload.encode("utf-8")) <= max_bytes:
+            ev = {"patch": patch, "title": title, "description": body,
+                  "source": list(excerpts.values())}
+            return items, payload, ev
+        paths = {c["path"] for c in items if c.get("path")}
+        sliced_patch = _patch_for_paths(patch, paths)
+        ev = {"patch": sliced_patch, "title": title, "description": body,
+              "source": list(excerpts.values())}
+        return items, _batch_payload(title, body, items, sliced_patch, excerpts), ev
+
+    current = []
+    for group in inline_groups.values():
+        candidate = current + group
+        _, payload, _ = _inline_batch(candidate)
+        if current and (len(candidate) > max_comments
+                        or len(payload.encode("utf-8")) > max_bytes):
+            batches.append(_inline_batch(current))
+            current = list(group)
+        else:
+            current = candidate
+    if current:
+        batches.append(_inline_batch(current))
+    return batches
+
+
+def _run_verifier_batch(payload):
+    """Run one tool-free `claude -p` verification batch and return `(decisions, error_reason)`."""
     with tempfile.TemporaryDirectory() as directory:
         try:
             result = subprocess.run(
@@ -525,8 +670,7 @@ def assess(discussion, patch):
                  "--setting-sources", "", "--strict-mcp-config", "--mcp-config",
                  '{"mcpServers":{}}', "--no-session-persistence", "--system-prompt",
                  INSTRUCTIONS, "--json-schema", json.dumps(SCHEMA), "--output-format", "json"],
-                input=json.dumps({"pr_title": title, "pr_body": body, "comments": comments,
-                                  "final_patch": patch, "head_source": excerpts}),
+                input=payload,
                 cwd=directory, text=True, capture_output=True, check=False, timeout=300,
                 env={
                     **{k: v for k, v in os.environ.items() if k in
@@ -538,10 +682,10 @@ def assess(discussion, patch):
             )
         except subprocess.TimeoutExpired as error:
             print_tail(error.stderr, error.stdout)
-            return "the verifier model timed out.", []
+            return None, "the verifier model timed out."
     if result.returncode:
         print_tail(result.stderr, result.stdout)
-        return f"the verifier model failed (exit {result.returncode}).", []
+        return None, f"the verifier model failed (exit {result.returncode})."
     try:
         output = json.loads(result.stdout)
         decisions = (output.get("structured_output") or {}).get("decisions")
@@ -550,14 +694,50 @@ def assess(discussion, patch):
         valid = False
     if not valid:
         print_tail(result.stderr, result.stdout)
-        return "the verifier model returned an error or invalid output.", []
+        return None, "the verifier model returned an error or invalid output."
+    return decisions, None
+
+
+def assess(discussion, patch):
+    """Run the tool-free reviewer in an empty directory and validate its structured answer.
+
+    Returns None if every requested fix is verified, otherwise `(reason, bullets)`.
+    """
+    comments, title, body = discussion["comments"], discussion["title"], discussion["body"]
+    excerpts = source_excerpts(comments, patch)
+    empty_reviews = [c for c in comments if _is_empty_comment_review(c)]
+    to_verify = [c for c in comments if not _is_empty_comment_review(c)]
+    batches = _comment_batches(to_verify, title, body, patch)
+    print(f"Checking {len(to_verify)} discussion entries ({len(empty_reviews)} empty reviews "
+          f"skipped) across {len(batches)} batch{'es' * (len(batches) != 1)} against "
+          f"{len(patch.encode())}-byte patch and {len(excerpts)} source excerpts.")
+    started = time.monotonic()
+    decisions = [
+        {"id": c["id"], "status": "no_request", "source": "none", "quote": "",
+         "evidence_comment_id": "", "reason": ""}
+        for c in empty_reviews
+    ]
+    evidence_by_id = {}
+    for batch_comments, payload, batch_evidence in batches:
+        if len(payload.encode("utf-8")) > MAX_INDIVISIBLE_PROMPT_BYTES:
+            return ("a verification batch exceeded the prompt size limit even after batching.", [])
+        batch_decisions, error = _run_verifier_batch(payload)
+        if error is not None:
+            return error, []
+        batch_ids = {c["id"] for c in batch_comments}
+        if any(not isinstance(d, dict) or d.get("id") not in batch_ids for d in batch_decisions):
+            return "the verifier model returned an error or invalid output.", []
+        for comment in batch_comments:
+            evidence_by_id[comment["id"]] = batch_evidence
+        decisions.extend(batch_decisions)
     tally = {status: sum(1 for d in decisions if isinstance(d, dict) and d.get("status") == status)
-             for status in ("fixed", "informational", "blocked")}
+             for status in ("fixed", "no_request", "withdrawn", "nit_declined", "blocked")}
     print(f"Verifier completed in {time.monotonic() - started:.1f}s: {tally['fixed']} fixed, "
-          f"{tally['informational']} informational, {tally['blocked']} blocked.")
+          f"{tally['no_request']} no_request, {tally['withdrawn']} withdrawn, "
+          f"{tally['nit_declined']} nit_declined, {tally['blocked']} blocked.")
     problems = verification_problems(
         comments, {"patch": patch, "title": title, "description": body,
-                   "source": list(excerpts.values())}, decisions)
+                   "source": list(excerpts.values())}, decisions, evidence_by_id=evidence_by_id)
     if problems:
         return ("the final patch did not substantiate all requested fixes.", problems)
     return None
