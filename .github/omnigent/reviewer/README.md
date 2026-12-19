@@ -183,8 +183,11 @@ run `/review full` for that. Every review thread, including outdated ones, must 
 
 A tool-free model then classifies each public conversation comment, review body and inline
 comment, in chronological order, against the PR title and description, the final patch and
-pinned source around inline comments. The AI review's "Out of scope / existing issues" notes are
-not sent to it. Python enforces these checks deterministically:
+pinned source around inline comments (merging overlapping source excerpts per file, trimming
+redundant outdated `diff_hunk` text, skipping empty `COMMENTED` review wrappers, and splitting
+long multi-round discussions into bounded, thread-preserving batches when needed so prompts stay
+within the model context window). The AI review's "Out of scope / existing issues" notes are not
+sent to it. Python enforces these checks deterministically:
 - A `fixed` decision needs a verbatim whole-line quote from the evidence it names, and
   feedback on a file line can only be fixed by patch or source evidence, never by the title or
   description.
