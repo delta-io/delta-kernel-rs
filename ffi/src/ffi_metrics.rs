@@ -130,6 +130,8 @@ impl From<kernel::CheckpointWriteMode> for CheckpointWriteMode {
             kernel::CheckpointWriteMode::V1 => Self::V1,
             kernel::CheckpointWriteMode::V2WithoutSidecars => Self::V2WithoutSidecars,
             kernel::CheckpointWriteMode::V2WithSidecars => Self::V2WithSidecars,
+            // The C API has no incremental entry point or reuse-specific metrics fields.
+            kernel::CheckpointWriteMode::V2ReusingEligibleSidecars => Self::V2WithSidecars,
         }
     }
 }
@@ -461,7 +463,8 @@ pub struct CheckpointProcessingStats {
     /// Includes schema/footer reads, sidecar-reference extraction, decoding, waits, and final
     /// or failing iterator calls, including for JSON main checkpoints.
     pub checkpoint_input_duration_ns: u64,
-    /// Time reconciling actions and constructing selection vectors, in nanoseconds.
+    /// Time checking reuse eligibility, reconciling actions and building selection vectors,
+    /// in nanoseconds.
     pub reconciliation_duration_ns: u64,
     /// Time evaluating statistics and partition-value transforms for checkpoint output,
     /// in nanoseconds. Reuses or converts existing statistics.
@@ -473,8 +476,8 @@ pub struct CheckpointProcessingStats {
     /// Input Delta log actions from original commit files after the previous checkpoint,
     /// or from version zero when there is no previous checkpoint.
     pub num_actions_from_log_tail: u64,
-    /// Input Delta log actions from the previous checkpoint and its sidecars.
-    /// Zero when there is no previous checkpoint.
+    /// Input Delta log action rows received from the previous checkpoint and its sidecars.
+    /// Includes rows reread on fallback. Zero when there is no previous checkpoint.
     pub num_actions_from_checkpoint: u64,
 }
 
@@ -1199,6 +1202,9 @@ impl MetricEvent {
                 duration,
                 processing_stats,
                 output_stats,
+                // The C checkpoint API only supports full writes. Keep its event layout stable
+                // when another workspace crate enables incremental checkpointing.
+                ..
             }) => Self::CheckpointWriteSuccess(CheckpointWriteSuccess {
                 ctx: ctx.into(),
                 version: *version,
@@ -1558,6 +1564,10 @@ mod tests {
         kernel::CheckpointWriteMode::V2WithSidecars,
         CheckpointWriteMode::V2WithSidecars
     )]
+    #[case::v2_reusing_eligible(
+        kernel::CheckpointWriteMode::V2ReusingEligibleSidecars,
+        CheckpointWriteMode::V2WithSidecars
+    )]
     fn from_kernel_checkpoint_written_preserves_stats(
         #[case] mode: kernel::CheckpointWriteMode,
         #[case] expected_mode: CheckpointWriteMode,
@@ -1574,12 +1584,20 @@ mod tests {
         let (bytes, adds, removes, actions, sidecars) = if zero_stats {
             (0, 0, 0, 0, 0)
         } else {
-            let sidecars = u64::from(mode == kernel::CheckpointWriteMode::V2WithSidecars) * 2;
+            let sidecars = u64::from(matches!(
+                mode,
+                kernel::CheckpointWriteMode::V2WithSidecars
+                    | kernel::CheckpointWriteMode::V2ReusingEligibleSidecars
+            )) * 2;
             (101, 3, 5, 11 + sidecars, sidecars)
         };
+        let reused_sidecars =
+            if matches!(mode, kernel::CheckpointWriteMode::V2ReusingEligibleSidecars) {
+                sidecars / 2
+            } else {
+                0
+            };
         let event = kernel::MetricEvent::CheckpointWriteSuccess(kernel::CheckpointWriteSuccess {
-            ctx: kernel::MetricContext::new(operation_id),
-            version: 42,
             outcome: kernel::CheckpointWriteOutcome::Written {
                 stats: kernel::CheckpointWriteStats {
                     size_in_bytes: bytes,
@@ -1587,12 +1605,14 @@ mod tests {
                     num_remove_files: removes,
                     num_actions: actions,
                     num_sidecars: sidecars,
+                    num_reused_sidecars: reused_sidecars,
                 },
             },
             mode,
             duration: Duration::from_nanos(123),
             processing_stats,
             output_stats,
+            ..kernel::CheckpointWriteSuccess::new(operation_id, 42)
         });
 
         with_ffi_event(&event, |ffi| {
@@ -1637,6 +1657,10 @@ mod tests {
         kernel::CheckpointWriteMode::V2WithSidecars,
         CheckpointWriteMode::V2WithSidecars
     )]
+    #[case::v2_reusing_eligible(
+        kernel::CheckpointWriteMode::V2ReusingEligibleSidecars,
+        CheckpointWriteMode::V2WithSidecars
+    )]
     fn from_kernel_checkpoint_nonwritten_preserves_mode_and_duration(
         #[case] mode: kernel::CheckpointWriteMode,
         #[case] expected_mode: CheckpointWriteMode,
@@ -1669,13 +1693,12 @@ mod tests {
             })
         } else {
             kernel::MetricEvent::CheckpointWriteSuccess(kernel::CheckpointWriteSuccess {
-                ctx: kernel::MetricContext::new(operation_id),
-                version: 42,
                 outcome: kernel::CheckpointWriteOutcome::AlreadyExists,
                 mode,
                 duration,
                 processing_stats,
                 output_stats,
+                ..kernel::CheckpointWriteSuccess::new(operation_id, 42)
             })
         };
 

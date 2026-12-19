@@ -22,6 +22,42 @@ use crate::{FileDataReadResultIterator, FileSize, KernelResult, ParquetHandler};
 pub(crate) struct CheckpointMetrics(Option<Arc<CheckpointCounters>>);
 
 impl CheckpointMetrics {
+    #[cfg(feature = "incremental-checkpoints-in-dev")]
+    pub(crate) fn enabled() -> Self {
+        Self(Some(Arc::default()))
+    }
+
+    #[cfg(feature = "incremental-checkpoints-in-dev")]
+    pub(crate) fn work(
+        &self,
+    ) -> (
+        crate::metrics::CheckpointProcessingStats,
+        crate::metrics::CheckpointOutputStats,
+    ) {
+        let Some(counters) = &self.0 else {
+            return Default::default();
+        };
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let time = |counter: &AtomicU64| Duration::from_nanos(load(counter));
+        (
+            crate::metrics::CheckpointProcessingStats {
+                log_tail_input_duration: time(&counters.log_tail_input_duration_ns),
+                checkpoint_input_duration: time(&counters.checkpoint_input_duration_ns),
+                reconciliation_duration: time(&counters.reconciliation_duration_ns),
+                stats_transform_duration: time(&counters.stats_transform_duration_ns),
+                output_preparation_duration: time(&counters.output_preparation_duration_ns),
+                num_actions_from_log_tail: load(&counters.num_actions_from_log_tail),
+                num_actions_from_checkpoint: load(&counters.num_actions_from_checkpoint),
+            },
+            crate::metrics::CheckpointOutputStats {
+                parquet_write_duration: time(&counters.parquet_write_duration_ns),
+                verification_duration: time(&counters.verification_duration_ns),
+                bytes_written: load(&counters.bytes_written),
+                num_sidecars_written: load(&counters.num_sidecars_written),
+            },
+        )
+    }
+
     pub(crate) fn new(span: &Span) -> Self {
         Self((!span.is_disabled()).then(Default::default))
     }
@@ -119,6 +155,15 @@ impl CheckpointMetrics {
         };
         rows.fetch_add(batch.actions.len() as u64, Ordering::Relaxed);
     }
+
+    #[cfg(feature = "incremental-checkpoints-in-dev")]
+    pub(crate) fn record_checkpoint_rows(&self, rows: usize) {
+        if let Some(counters) = &self.0 {
+            counters
+                .num_actions_from_checkpoint
+                .fetch_add(rows as u64, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Timed sections of checkpoint input, processing, and verification.
@@ -137,8 +182,9 @@ pub(crate) enum CheckpointPhase {
     /// checkpoint.
     CheckpointInput,
     /// Processing each received batch with `ActionReconciliationProcessor`, before dropping batches
-    /// with no selected rows. Includes action deduplication, retention checks, and selection-vector
-    /// construction. Input iterator calls have already completed.
+    /// with no selected rows. Includes sidecar-reuse eligibility checks, action deduplication,
+    /// retention checks, and selection-vector construction. Input iterator calls have already
+    /// completed.
     Reconciliation,
     /// Evaluating statistics and partition-value transforms on reconciled batches with selected
     /// rows, including wrapping the result in `FilteredEngineData`. Excludes evaluator setup and

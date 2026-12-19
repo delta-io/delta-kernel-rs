@@ -159,6 +159,17 @@ impl ActionReconciliationIterator {
         Arc::clone(&self.state)
     }
 
+    /// Continues the same counts after the previous phase was exhausted.
+    #[cfg(feature = "incremental-checkpoints-in-dev")]
+    pub(crate) fn with_shared_state(
+        mut self,
+        state: Arc<ActionReconciliationIteratorState>,
+    ) -> Self {
+        state.is_exhausted.store(false, Ordering::Release);
+        self.state = state;
+        self
+    }
+
     /// Helper to transform a batch: update metrics and extract filtered data
     fn transform_batch(
         &mut self,

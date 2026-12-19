@@ -103,6 +103,8 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
         panic!("expected CheckpointWriteSuccess");
     };
     assert_eq!(event.mode, mode);
+    #[cfg(feature = "incremental-checkpoints-in-dev")]
+    assert_eq!(event.fallback, None);
     let operation_id = event.ctx.operation_id;
     assert_ne!(operation_id.as_bytes(), [0; 16]);
     assert_eq!(event.version, snapshot.version());
@@ -187,6 +189,8 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
     };
     assert_eq!(event.outcome, CheckpointWriteOutcome::AlreadyExists);
     assert_eq!(event.mode, CheckpointWriteMode::NotAttempted);
+    #[cfg(feature = "incremental-checkpoints-in-dev")]
+    assert_eq!(event.fallback, None);
     assert_ne!(event.ctx.operation_id, operation_id);
     assert_eq!(event.version, snapshot.version());
     assert_eq!(event.processing_stats, CheckpointProcessingStats::default());

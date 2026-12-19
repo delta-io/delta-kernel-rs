@@ -32,6 +32,8 @@ pub(crate) use config::{
 #[cfg(feature = "adaptive-metadata-in-dev")]
 pub(crate) use deserialize::parse_bool;
 pub use interval::ParseIntervalError;
+#[cfg(feature = "incremental-checkpoints-in-dev")]
+pub(crate) use interval::parse_interval;
 
 /// Prefix for delta table properties (e.g., `delta.enableChangeDataFeed`, `delta.appendOnly`).
 pub const DELTA_PROPERTY_PREFIX: &str = "delta.";
