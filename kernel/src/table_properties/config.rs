@@ -6,31 +6,14 @@
 
 use std::collections::HashMap;
 
-use super::definition::{LOG_RETENTION, parse_boolean, parse_retention_interval};
-use super::deserialize::{parse_column_names, parse_positive_int};
+use super::definition::*;
 use super::interval::{ParseIntervalError, parse_interval};
 use super::{
-    APPEND_ONLY, AUTO_COMPACT, CHECKPOINT_INTERVAL, CHECKPOINT_POLICY,
-    CHECKPOINT_WRITE_STATS_AS_JSON, CHECKPOINT_WRITE_STATS_AS_STRUCT, COLUMN_MAPPING_MAX_COLUMN_ID,
-    COLUMN_MAPPING_MODE, CheckpointPolicy, DATA_SKIPPING_NUM_INDEXED_COLS,
-    DATA_SKIPPING_STATS_COLUMNS, DELETED_FILE_RETENTION_DURATION, DELTA_PROPERTY_PREFIX,
-    DataSkippingNumIndexedCols, ENABLE_CHANGE_DATA_FEED, ENABLE_DELETION_VECTORS,
-    ENABLE_EXPIRED_LOG_CLEANUP, ENABLE_ICEBERG_COMPAT_V1, ENABLE_ICEBERG_COMPAT_V2,
-    ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4, ENABLE_IN_COMMIT_TIMESTAMPS,
-    ENABLE_ROW_TRACKING, ENABLE_TYPE_WIDENING, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
-    IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, ISOLATION_LEVEL, LOG_RETENTION_DURATION,
-    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME, OPTIMIZE_WRITE,
-    PARQUET_COMPRESSION_CODEC, PARQUET_FORMAT_VERSION, ParquetCompressionCodec,
-    RANDOM_PREFIX_LENGTH, RANDOMIZE_FILE_PREFIXES, ROW_TRACKING_SUSPENDED,
-    SET_TRANSACTION_RETENTION_DURATION, TARGET_FILE_SIZE, TUNE_FILE_SIZES_FOR_REWRITES,
+    DELETED_FILE_RETENTION_DURATION, DELTA_PROPERTY_PREFIX, LOG_RETENTION_DURATION,
     strip_check_constraint_prefix,
 };
-use crate::table_features::{ColumnMappingMode, SET_TABLE_FEATURE_SUPPORTED_PREFIX};
+use crate::table_features::SET_TABLE_FEATURE_SUPPORTED_PREFIX;
 use crate::{KernelError, KernelResult};
-
-/// Spark / protocol defaults used when a retention key is absent from the table properties.
-pub(crate) const DEFAULT_LOG_RETENTION_DURATION: &str = "interval 30 days";
-pub(crate) const DEFAULT_DELETED_FILE_RETENTION_DURATION: &str = "interval 1 week";
 
 #[derive(Debug)]
 enum InvalidPropertyError {
@@ -40,6 +23,43 @@ enum InvalidPropertyError {
 
 /// Checks the supplied property value.
 type PropertyValidator = fn(&str) -> Result<(), InvalidPropertyError>;
+
+impl From<InvalidBoolean> for InvalidPropertyError {
+    fn from(_: InvalidBoolean) -> Self {
+        Self::InvalidValue
+    }
+}
+impl From<InvalidPropertyValue> for InvalidPropertyError {
+    fn from(_: InvalidPropertyValue) -> Self {
+        Self::InvalidValue
+    }
+}
+impl From<ParseIntervalError> for InvalidPropertyError {
+    fn from(value: ParseIntervalError) -> Self {
+        Self::InvalidInterval(value)
+    }
+}
+
+// The legacy registry erases values after parsing; each callback still uses the property's parser.
+macro_rules! editable_property {
+    ($property:ident) => {
+        editable($property.key(), |value| {
+            $property.parse(value).map(|_| ()).map_err(Into::into)
+        })
+    };
+}
+macro_rules! create_only_property {
+    ($property:ident) => {
+        create_only($property.key(), |value| {
+            $property.parse(value).map(|_| ()).map_err(Into::into)
+        })
+    };
+}
+macro_rules! recognized_property {
+    ($property:ident) => {
+        recognized($property.key())
+    };
+}
 
 /// Determines which table builders may set a property and how they check the supplied value.
 #[derive(Clone, Copy)]
@@ -85,61 +105,58 @@ const fn recognized(key: &'static str) -> TablePropertyDef {
 }
 
 const EDITABLE_CONFIG_PROPERTIES: &[TablePropertyDef] = &[
-    editable(CHECKPOINT_WRITE_STATS_AS_JSON, validate_bool),
-    editable(CHECKPOINT_WRITE_STATS_AS_STRUCT, validate_bool),
-    editable(
-        DATA_SKIPPING_NUM_INDEXED_COLS,
-        validate_data_skipping_num_indexed_cols,
-    ),
-    editable(DATA_SKIPPING_STATS_COLUMNS, validate_column_names),
-    editable(LOG_RETENTION_DURATION, validate_interval),
-    editable(DELETED_FILE_RETENTION_DURATION, validate_interval),
-    editable(ENABLE_EXPIRED_LOG_CLEANUP, validate_bool),
-    editable(CHECKPOINT_INTERVAL, validate_positive_int),
-    editable(PARQUET_COMPRESSION_CODEC, validate_compression_codec),
-    editable(SET_TRANSACTION_RETENTION_DURATION, validate_interval),
-    editable(PARQUET_FORMAT_VERSION, validate_parquet_format_version),
+    editable_property!(CHECKPOINT_STATS_AS_JSON),
+    editable_property!(CHECKPOINT_WRITE_STATS_AS_STRUCT_PROPERTY),
+    editable_property!(DATA_SKIPPING_NUM_INDEXED_COLS_PROPERTY),
+    editable_property!(DATA_SKIPPING_STATS_COLUMNS_PROPERTY),
+    editable_property!(LOG_RETENTION),
+    editable_property!(DELETED_FILE_RETENTION_DURATION_PROPERTY),
+    editable_property!(ENABLE_EXPIRED_LOG_CLEANUP_PROPERTY),
+    editable_property!(CHECKPOINT_INTERVAL_PROPERTY),
+    editable_property!(PARQUET_COMPRESSION_CODEC_PROPERTY),
+    editable_property!(SET_TRANSACTION_RETENTION_DURATION_PROPERTY),
+    editable_property!(PARQUET_FORMAT_VERSION_PROPERTY),
 ];
 
 /// Feature-enablement properties accepted on CREATE. UPDATE rejects them until protocol
 /// preparation can upgrade the table.
 const FEATURE_ENABLEMENT_PROPERTIES: &[TablePropertyDef] = &[
-    create_only(APPEND_ONLY, validate_bool),
-    create_only(COLUMN_MAPPING_MODE, validate_column_mapping_mode),
-    create_only(ENABLE_CHANGE_DATA_FEED, validate_bool),
-    create_only(ENABLE_DELETION_VECTORS, validate_bool),
-    create_only(ENABLE_TYPE_WIDENING, validate_bool),
-    create_only(ENABLE_ICEBERG_COMPAT_V2, validate_bool),
-    create_only(ENABLE_ICEBERG_COMPAT_V3, validate_bool),
+    create_only_property!(APPEND_ONLY_PROPERTY),
+    create_only_property!(COLUMN_MAPPING_MODE_PROPERTY),
+    create_only_property!(ENABLE_CHANGE_DATA_FEED_PROPERTY),
+    create_only_property!(ENABLE_DELETION_VECTORS_PROPERTY),
+    create_only_property!(ENABLE_TYPE_WIDENING_PROPERTY),
+    create_only_property!(ENABLE_ICEBERG_COMPAT_V2_PROPERTY),
+    create_only_property!(ENABLE_ICEBERG_COMPAT_V3_PROPERTY),
     #[cfg(feature = "adaptive-metadata-in-dev")]
-    create_only(ENABLE_ICEBERG_NATIVE_V4, validate_bool),
-    create_only(CHECKPOINT_POLICY, validate_checkpoint_policy),
-    create_only(ENABLE_ROW_TRACKING, validate_bool),
-    create_only(ENABLE_IN_COMMIT_TIMESTAMPS, validate_bool),
+    create_only_property!(ENABLE_ICEBERG_NATIVE_V4_PROPERTY),
+    create_only_property!(CHECKPOINT_POLICY_PROPERTY),
+    create_only_property!(ENABLE_ROW_TRACKING_PROPERTY),
+    create_only_property!(ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY),
     // Known enablement keys that CREATE does not accept today.
-    recognized(ENABLE_ICEBERG_COMPAT_V1),
+    recognized_property!(ENABLE_ICEBERG_COMPAT_V1_PROPERTY),
     #[cfg(not(feature = "adaptive-metadata-in-dev"))]
-    recognized(ENABLE_ICEBERG_NATIVE_V4),
+    recognized_property!(ENABLE_ICEBERG_NATIVE_V4_PROPERTY),
 ];
 
 /// Kernel-managed keys. Writers must not set these directly.
 const KERNEL_MANAGED_PROPERTIES: &[TablePropertyDef] = &[
-    recognized(COLUMN_MAPPING_MAX_COLUMN_ID),
-    recognized(MATERIALIZED_ROW_ID_COLUMN_NAME),
-    recognized(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME),
-    recognized(IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION),
-    recognized(IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP),
-    recognized(ROW_TRACKING_SUSPENDED),
+    recognized_property!(COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY),
+    recognized_property!(MATERIALIZED_ROW_ID_COLUMN_NAME_PROPERTY),
+    recognized_property!(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PROPERTY),
+    recognized_property!(IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION_PROPERTY),
+    recognized_property!(IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP_PROPERTY),
+    recognized_property!(ROW_TRACKING_SUSPENDED_PROPERTY),
 ];
 
 const OTHER_RECOGNIZED_PROPERTIES: &[TablePropertyDef] = &[
-    recognized(AUTO_COMPACT),
-    recognized(OPTIMIZE_WRITE),
-    recognized(ISOLATION_LEVEL),
-    recognized(RANDOMIZE_FILE_PREFIXES),
-    recognized(RANDOM_PREFIX_LENGTH),
-    recognized(TARGET_FILE_SIZE),
-    recognized(TUNE_FILE_SIZES_FOR_REWRITES),
+    recognized_property!(AUTO_COMPACT_PROPERTY),
+    recognized_property!(OPTIMIZE_WRITE_PROPERTY),
+    recognized_property!(ISOLATION_LEVEL_PROPERTY),
+    recognized_property!(RANDOMIZE_FILE_PREFIXES_PROPERTY),
+    recognized_property!(RANDOM_PREFIX_LENGTH_PROPERTY),
+    recognized_property!(TARGET_FILE_SIZE_PROPERTY),
+    recognized_property!(TUNE_FILE_SIZES_FOR_REWRITES_PROPERTY),
 ];
 
 /// All known `delta.*` properties, grouped by ownership.
@@ -437,14 +454,16 @@ fn check_log_and_deleted_file_retention(
         .ok_or_else(|| KernelError::internal_error("log retention has no default"))?;
     let (log_raw, log) = retention_or_default(
         table_properties,
-        LOG_RETENTION_DURATION,
+        LOG_RETENTION.key(),
         log_default,
         operation,
     )?;
     let (deleted_raw, deleted) = retention_or_default(
         table_properties,
         DELETED_FILE_RETENTION_DURATION,
-        DEFAULT_DELETED_FILE_RETENTION_DURATION,
+        DELETED_FILE_RETENTION_DURATION_PROPERTY
+            .raw_default()
+            .ok_or_else(|| KernelError::internal_error("deleted-file retention has no default"))?,
         operation,
     )?;
 
@@ -488,86 +507,27 @@ fn retention_or_default(
     Ok((raw.clone(), duration))
 }
 
-fn validate_interval(value: &str) -> Result<(), InvalidPropertyError> {
-    parse_retention_interval(value)
-        .map(|_| ())
-        .map_err(InvalidPropertyError::InvalidInterval)
-}
-
-fn validate_bool(value: &str) -> Result<(), InvalidPropertyError> {
-    parse_boolean(value)
-        .map(|_| ())
-        .map_err(|_| InvalidPropertyError::InvalidValue)
-}
-
-fn validate_positive_int(value: &str) -> Result<(), InvalidPropertyError> {
-    parse_positive_int(value)
-        .map(|_| ())
-        .ok_or(InvalidPropertyError::InvalidValue)
-}
-
-fn validate_column_names(value: &str) -> Result<(), InvalidPropertyError> {
-    parse_column_names(value)
-        .map(|_| ())
-        .ok_or(InvalidPropertyError::InvalidValue)
-}
-
-fn validate_data_skipping_num_indexed_cols(value: &str) -> Result<(), InvalidPropertyError> {
-    DataSkippingNumIndexedCols::try_from(value)
-        .map(|_| ())
-        .map_err(|_| InvalidPropertyError::InvalidValue)
-}
-
-fn validate_compression_codec(value: &str) -> Result<(), InvalidPropertyError> {
-    value
-        .parse::<ParquetCompressionCodec>()
-        .map(|_| ())
-        .map_err(|_| InvalidPropertyError::InvalidValue)
-}
-
-/// Accepts protocol values `"1.0.0"` and `"2.MINOR.PATCH"` with numeric MINOR/PATCH.
-fn validate_parquet_format_version(value: &str) -> Result<(), InvalidPropertyError> {
-    if value == "1.0.0" {
-        return Ok(());
-    }
-    let mut parts = value.split('.');
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some("2"), Some(minor), Some(patch), None)
-            if !minor.is_empty()
-                && !patch.is_empty()
-                && minor.chars().all(|c| c.is_ascii_digit())
-                && patch.chars().all(|c| c.is_ascii_digit()) =>
-        {
-            Ok(())
-        }
-        _ => Err(InvalidPropertyError::InvalidValue),
-    }
-}
-
-fn validate_column_mapping_mode(value: &str) -> Result<(), InvalidPropertyError> {
-    value
-        .parse::<ColumnMappingMode>()
-        .map(|_| ())
-        .map_err(|_| InvalidPropertyError::InvalidValue)
-}
-
-fn validate_checkpoint_policy(value: &str) -> Result<(), InvalidPropertyError> {
-    value
-        .parse::<CheckpointPolicy>()
-        .map(|_| ())
-        .map_err(|_| InvalidPropertyError::InvalidValue)
-}
-
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
 
+    use super::super::*;
     use super::*;
 
     #[rstest]
     #[case::user_prop("app.owner", "kernel", "app.owner")]
     #[case::canonical("delta.checkpointInterval", "10", "delta.checkpointInterval")]
     #[case::case_insensitive("DELTA.checkpointInterval", "10", "delta.checkpointInterval")]
+    #[case::stats_json(
+        "DELTA.CHECKPOINT.WRITESTATSASJSON",
+        "false",
+        "delta.checkpoint.writeStatsAsJson"
+    )]
+    #[case::log_retention(
+        "DELTA.LOGRETENTIONDURATION",
+        "interval 30 days",
+        "delta.logRetentionDuration"
+    )]
     #[case::compression_codec(
         "delta.parquet.compression.codec",
         "zstd",
@@ -617,6 +577,16 @@ mod tests {
     #[rstest]
     #[case::user_prop("app.owner", "kernel", "app.owner")]
     #[case::case_insensitive("DELTA.checkpointInterval", "10", "delta.checkpointInterval")]
+    #[case::stats_json(
+        "DELTA.CHECKPOINT.WRITESTATSASJSON",
+        "false",
+        "delta.checkpoint.writeStatsAsJson"
+    )]
+    #[case::log_retention(
+        "DELTA.LOGRETENTIONDURATION",
+        "interval 30 days",
+        "delta.logRetentionDuration"
+    )]
     #[case::feature_enablement(
         "DELTA.enableDeletionVectors",
         "true",
@@ -642,6 +612,7 @@ mod tests {
 
     #[rstest]
     #[case::unknown("delta.unknownProperty", "true", "Unknown configuration key")]
+    #[case::protocol_version("delta.minReaderVersion", "1", "Unknown configuration key")]
     #[case::not_editable("delta.appendOnly", "true", "Cannot modify the table property")]
     #[case::feature_enablement(
         "delta.enableChangeDataFeed",
@@ -667,6 +638,16 @@ mod tests {
         "delta.enableExpiredLogCleanup",
         "yes",
         "Invalid value 'yes' for table property"
+    )]
+    #[case::invalid_stats_json(
+        "delta.checkpoint.writeStatsAsJson",
+        "yes",
+        "Invalid value 'yes' for table property 'delta.checkpoint.writeStatsAsJson'"
+    )]
+    #[case::nanosecond_log_retention(
+        "delta.logRetentionDuration",
+        "1000 nanoseconds",
+        "Unknown interval unit 'nanoseconds'"
     )]
     #[case::invalid_interval(
         "delta.checkpointInterval",
@@ -716,12 +697,27 @@ mod tests {
         "true",
         "Setting delta property 'delta.unknownProperty' is not supported during CREATE TABLE"
     )]
+    #[case::protocol_version(
+        "delta.minWriterVersion",
+        "2",
+        "Setting delta property 'delta.minWriterVersion' is not supported during CREATE TABLE"
+    )]
     #[case::kernel_managed(
         "delta.columnMapping.maxColumnId",
         "20",
         "Setting delta property 'delta.columnMapping.maxColumnId' is not supported during CREATE TABLE"
     )]
     #[case::invalid_bool("delta.enableDeletionVectors", "yes", "Invalid value 'yes' for")]
+    #[case::invalid_stats_json(
+        "delta.checkpoint.writeStatsAsJson",
+        "yes",
+        "Invalid value 'yes' for 'delta.checkpoint.writeStatsAsJson'"
+    )]
+    #[case::nanosecond_log_retention(
+        "delta.logRetentionDuration",
+        "1000 nanoseconds",
+        "Unknown interval unit 'nanoseconds'"
+    )]
     #[case::invalid_interval(
         "delta.checkpointInterval",
         "abc",
@@ -830,6 +826,14 @@ mod tests {
             ),
         ]))
         .unwrap();
+    }
+
+    #[test]
+    fn create_validation_does_not_insert_absent_defaults() {
+        let properties = canonicalize_property_batch_for_create(HashMap::new()).unwrap();
+        validate_property_values_for_create(&properties).unwrap();
+        validate_log_and_deleted_file_retention(&properties).unwrap();
+        assert!(properties.is_empty());
     }
 
     #[rstest]
@@ -1027,7 +1031,11 @@ mod tests {
             let expected_deleted = existing
                 .get(DELETED_FILE_RETENTION_DURATION)
                 .map(String::as_str)
-                .unwrap_or(DEFAULT_DELETED_FILE_RETENTION_DURATION);
+                .unwrap_or_else(|| {
+                    DELETED_FILE_RETENTION_DURATION_PROPERTY
+                        .raw_default()
+                        .unwrap()
+                });
             assert!(
                 matches!(
                     error.without_backtrace(),
