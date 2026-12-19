@@ -45,7 +45,7 @@ class ReferencedGuidanceTest(AssessmentTestCase):
         for path, expected in cases:
             with self.subTest(path=path):
                 self.github.set_files([(path, 1, 1)])
-                self.assertEqual(self.assess(answer(path=path))["status"], "ok")
+                self.assertEqual(self.assess(answer())["status"], "ok")
                 packet = self.model.call_args.args[1]
                 guides = {guide["path"]: guide["text"] for guide in packet["guidance"]}
                 self.assertEqual(set(guides), {"AGENTS.md", *expected})
@@ -56,7 +56,7 @@ class ReferencedGuidanceTest(AssessmentTestCase):
         # GIVEN: An assessment used the original testing guide.
         guide = self.write_guide(TEST_GUIDE, "Original testing guidance.")
         self.github.set_files([(TEST_FILE, 1, 1)])
-        reply = answer(path=TEST_FILE)
+        reply = answer()
         first = self.assess(reply)
         self.remember(first)
 
@@ -89,7 +89,7 @@ class ReferencedGuidanceTest(AssessmentTestCase):
             with self.subTest(external=external):
                 if external:
                     target.symlink_to(outside)
-                self.assertEqual(self.assess(answer(path=TEST_FILE))["status"], "ok")
+                self.assertEqual(self.assess(answer())["status"], "ok")
 
                 # THEN: The model gets a gap for the guide and only the trusted root rules.
                 packet = self.model.call_args.args[1]

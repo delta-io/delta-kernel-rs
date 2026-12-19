@@ -252,7 +252,9 @@ the configured minimum for authors without write access is zero.
 The assessor compares the verified head with the [review base](#pr-change-patch-and-stacked-prs).
 It matches each file to its diff section, checks additions and deletions, and links removed
 or renamed paths to the merge base. If another file takes a renamed file's old path,
-citations to that path must include the URL for the intended revision.
+each revision gets its own source ID and the saved citation must include its exact URL.
+The assessment step logs the failing field and rule for rejected citations without logging
+the rejected answer. The failure artifact records only the category and run metadata.
 Missing patches, binary changes and comparisons at GitHub's file limit leave the count
 unavailable. The model receives human discussion, including replies to bots. Command-only
 comments and bot messages stay out of the assessment. Changed paths select directory rules

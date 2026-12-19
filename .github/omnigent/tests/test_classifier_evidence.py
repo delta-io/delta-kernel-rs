@@ -122,7 +122,7 @@ class EvidenceTest(AssessmentTestCase):
                 self.github.files[0].update(filename=path, status=status, additions=0, deletions=0)
                 header = f"diff --git a/{path} b/{path}\n{mode} file mode 100644\n"
                 self.github.diff = header + f"index {index}\n"
-                value = answer(path=path)
+                value = answer()
                 record = self.assess(value)
                 self.assertEqual(record["status"], "ok")
                 sha = HEAD if status == "added" else self.github.merge_base
@@ -186,7 +186,7 @@ class EvidenceTest(AssessmentTestCase):
                             f"rename from {old}\nrename to {PATH}\n")
 
         # WHEN: The model cites the original name.
-        record = self.assess(answer(path=old))
+        record = self.assess(answer(source=1))
 
         # THEN: Only the merge base has the old file and only the head has the new one.
         prefix = f"https://github.com/{REPO}/blob"
@@ -194,6 +194,7 @@ class EvidenceTest(AssessmentTestCase):
             old: f"{prefix}/{self.github.merge_base}/kernel/src/old%20name.rs",
             PATH: f"{prefix}/{HEAD}/{PATH}",
         })
+        self.assertEqual(record["evidence"]["risk"]["path"], old)
         self.assertEqual(evidence.lines_changed(record["sources"]), 0)
         self.assertTrue(self.model.call_args.args[1]["files"][0]["metadata_only"])
         self.github.files[0]["previous_filename"] = "different.rs"
@@ -220,21 +221,26 @@ class EvidenceTest(AssessmentTestCase):
         before, after = f"{prefix}/{self.github.merge_base}/{PATH}", f"{prefix}/{HEAD}/{PATH}"
 
         # WHEN: The model cites both revisions of the same path.
-        value = answer(path=moved)
-        value["evidence"]["risk"].update(path=PATH, url=before)
-        value["evidence"]["complexity"].update(path=PATH, url=after)
+        value = answer(source=2)
+        value["evidence"]["risk"]["source"] = 3
+        value["evidence"]["complexity"]["source"] = 1
         record = self.assess(value)
 
         # THEN: Both targets survive validation when the saved artifact is read back.
         self.assertEqual(record["status"], "ok")
         self.assertEqual(record["sources"]["previous_files"][PATH], before)
         self.assertEqual(record["sources"]["files"][PATH], after)
-        self.assertEqual(record["evidence"], value["evidence"])
+        table = self.model.call_args.args[1]["citation_sources"]
+        self.assertEqual([row for row in table if row["path"] == PATH], [
+            dict(id=1, path=PATH, url=after), dict(id=3, path=PATH, url=before)])
+        self.assertEqual(record["evidence"]["risk"]["url"], before)
+        self.assertEqual(record["evidence"]["complexity"]["url"], after)
         self.assertEqual(read_assessment(new_record()), record)
         for url in ("", f"{prefix}/{HEAD}/{moved}"):
             with self.subTest(url=url):
-                value["evidence"]["risk"]["url"] = url
-                self.assertEqual(self.assess(value)["reason"], "invalid")
+                record["evidence"]["risk"]["url"] = url
+                self.path.write_text(json.dumps(record))
+                self.assertEqual(read_assessment(new_record())["reason"], "artifact")
 
     def test_invalid_merge_base_stops_before_reading_the_patch(self):
         for base in (None, "g" * 40, BASE[:-1], BASE + "0"):

@@ -1,5 +1,7 @@
 """Run the assessor with fixed evidence, model replies and history. No GitHub writes."""
 
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import os
 import subprocess
@@ -226,6 +228,25 @@ class AssessmentTest(AssessmentTestCase):
                 self.assertEqual(read_assessment(new_record()), record)
                 self.assertNotIn(raw, self.path.read_text() + self.summary.read_text())
 
+    def test_invalid_source_logs_the_field_and_rule_without_model_text(self):
+        # GIVEN: Both calls reference an unknown source. The second fails in a different field.
+        first, second = answer(), answer()
+        first["evidence"]["risk"]["source"] = 0
+        second["kaizen"]["evidence"][0].update(source=999, reason="sensitive output")
+        self.model.side_effect = [self.response(first), self.response(second)]
+
+        # WHEN: The assessor exhausts its single correction.
+        with redirect_stdout(StringIO()) as log:
+            result = self.assess()
+
+        # THEN: Maintainers can diagnose both failures without exposing a rejected response.
+        self.assertEqual((result["reason"], result["model_calls"]), ("invalid", 2))
+        self.assertIsNone(result["reviewer_count"])
+        self.assertIn("evidence.risk.source: unknown source ID", log.getvalue())
+        self.assertIn("kaizen.evidence[0].source: unknown source ID", log.getvalue())
+        self.assertNotIn("sensitive output",
+                         log.getvalue() + self.path.read_text() + self.summary.read_text())
+
     def test_retry_conflict_is_unavailable_even_if_the_second_answer_allows_zero(self):
         first = answer(persisted_data=True)
         first["kaizen"]["confidence"] = "low"
@@ -296,4 +317,7 @@ class AssessmentTest(AssessmentTestCase):
         self.assertEqual((replay["reuse"], replay["model_calls"]), ("full", 0))
         for record in (updated, replay):
             self.assertEqual(record["reviewer_count"], 2)
-            self.assertEqual(record["evidence"], corrected["evidence"])
+            citation = record["evidence"]["persisted_data"]
+            self.assertEqual(citation["reason"], "The stored value changes.")
+            self.assertEqual(citation["url"], record["sources"]["files"][PATH])
+        self.assertEqual(updated["evidence"], replay["evidence"])
