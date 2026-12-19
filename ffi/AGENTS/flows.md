@@ -35,6 +35,8 @@ Snapshot builder API (`ffi/src/snapshot/builder.rs` and `ffi/src/snapshot/hint/m
   within a commit limit or without a limit; defaults to disabled for fresh and incremental builds
 - `snapshot_builder_with_log_tail(builder, log_tail)` -- optional: set log tail (for catalog-managed tables)
 - `snapshot_builder_with_max_catalog_version(builder, version)` -- optional: set max catalog version (for catalog-managed tables)
+- `snapshot_builder_with_checkpoint_search_batch_size(builder, batch_size)` -- optional, table-path
+  builders only: versions per listing window when searching backward for a checkpoint
 - `snapshot_builder_with_snapshot_hint(builder, hint)` -- optional: validate and copy a complete
   typed snapshot hint into the builder. Log paths may name published or staged commits, checkpoint
   files, CRC files, or compaction commits. See the `snapshot_builder_with_snapshot_hint` rustdoc for
