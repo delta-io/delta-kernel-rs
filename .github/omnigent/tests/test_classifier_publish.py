@@ -399,12 +399,29 @@ class PublicationTest(AssessmentTestCase):
                       body)
         self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 0"})
 
+    def test_publish_only_the_corrected_citation_for_a_high_risk_change(self):
+        # GIVEN: The model cites an unknown source and then fixes the ID without changing risk.
+        first, second = answer(risk=4), answer(risk=4)
+        first["evidence"]["risk"].update(source=99, reason="Rejected reason")
+        second["evidence"]["risk"]["reason"] = "A filter may omit matching rows."
+        self.model.side_effect = [self.response(first), self.response(second)]
+
+        # WHEN: The publisher reads the saved correction.
+        result = self.assess()
+        body = self.publish()
+
+        # THEN: Only the accepted explanation and its verified link reach the PR.
+        self.assertEqual((result["model_calls"], result["reviewer_count"]), (2, 2))
+        self.assertIn(f"[A filter may omit matching rows](<https://github.com/{REPO}/blob/"
+                      f"{HEAD}/{PATH}>)", body)
+        self.assertNotIn("Rejected reason", body)
+        self.assertEqual(self.github.labels, {"unrelated", "human-reviewers: 2"})
+
     def test_amendment_with_identical_patch_uses_fresh_scores_and_citations(self):
         # GIVEN: The previous assessment cites the original commit.
-        original = answer(complexity=4)
-        original["evidence"]["complexity"]["url"] = f"https://github.com/{REPO}/blob/{HEAD}/{PATH}"
-        old = self.assess(original)
-        self.publish()
+        old = self.assess(answer(complexity=4))
+        self.assertEqual(old["reviewer_count"], 2)
+        self.assertIn(f"/blob/{HEAD}/{PATH}", self.publish())
 
         # WHEN: Amending the commit changes its SHA but leaves the patch intact.
         amended = "d" * 40
