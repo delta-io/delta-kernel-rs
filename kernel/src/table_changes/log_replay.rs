@@ -9,10 +9,12 @@ use std::sync::{Arc, LazyLock};
 use itertools::Itertools;
 use tracing::info;
 
-use crate::actions::visitors::{InCommitTimestampVisitor, visit_deletion_vector_at};
+use crate::actions::visitors::{
+    InCommitTimestampVisitor, ManifestContentRootVersionVisitor, visit_deletion_vector_at,
+};
 use crate::actions::{
     ADD_FIELD, CDC_FIELD, COMMIT_INFO_NAME, METADATA_FIELD, Metadata, PROTOCOL_FIELD, Protocol,
-    REMOVE_FIELD,
+    REMOVE_FIELD, file_actions_only_in_tree_error,
 };
 use crate::engine_data::{GetData, TypedGetData};
 use crate::expressions::{ColumnName, MapToStructOptions, column_name};
@@ -238,9 +240,11 @@ impl LogReplayScanner {
         let mut remove_dvs = HashMap::default();
         let mut add_paths = HashSet::default();
         let mut has_cdc_action = false;
+        let mut root_visitor = ManifestContentRootVersionVisitor::default();
 
         for actions in action_iter {
             let actions = actions?;
+            root_visitor.visit_rows_of(actions.as_ref())?;
 
             let mut visitor = PreparePhaseVisitor {
                 add_paths: &mut add_paths,
@@ -333,6 +337,14 @@ impl LogReplayScanner {
                         other => other,
                     })?;
             }
+        }
+        let has_adaptive_metadata = table_configuration
+            .protocol()
+            .has_table_feature(&TableFeature::AdaptiveMetadataPreview);
+        if !has_cdc_action && has_adaptive_metadata && root_visitor.points_at(commit_file.version) {
+            return Err(
+                file_actions_only_in_tree_error(commit_file.version, "table changes").into(),
+            );
         }
         // We resolve the remove deletion vector map after visiting the entire commit.
         if has_cdc_action {
@@ -451,6 +463,9 @@ impl PreparePhaseVisitor<'_> {
             (&PROTOCOL_FIELD),
             nullable COMMIT_INFO_NAME: {
                 nullable "inCommitTimestamp": LONG,
+                nullable "lastManifestCommit": {
+                    nullable "contentRootVersion": LONG,
+                },
             },
         }
     }

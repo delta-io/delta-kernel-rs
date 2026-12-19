@@ -750,7 +750,7 @@ pub(crate) mod adaptive_metadata_fixtures {
 
     /// One commit of a [`table_with_commits`] table.
     pub(crate) struct TestCommit {
-        add: &'static str,
+        add: Option<&'static str>,
         content_root_version: Option<Version>,
     }
 
@@ -758,8 +758,16 @@ pub(crate) mod adaptive_metadata_fixtures {
         /// A commit that adds the file `path`.
         pub(crate) fn add(path: &'static str) -> Self {
             Self {
-                add: path,
+                add: Some(path),
                 content_root_version: None,
+            }
+        }
+
+        /// A manifest commit whose file actions are stored only in the metadata tree.
+        pub(crate) fn tree_only(version: Version) -> Self {
+            Self {
+                add: None,
+                content_root_version: Some(version),
             }
         }
 
@@ -778,14 +786,19 @@ pub(crate) mod adaptive_metadata_fixtures {
         let (engine, table_root) = setup_adaptive_metadata_table();
         let mut pointer = None;
         for (commit, version) in commits.iter().zip(1..) {
-            let add = serde_json::json!({ "add": {
-                "path": commit.add,
-                "partitionValues": {},
-                "size": 1,
-                "modificationTime": 0,
-                "dataChange": true,
-            } });
-            let mut actions = add.to_string();
+            let mut actions = commit
+                .add
+                .map(|path| {
+                    serde_json::json!({ "add": {
+                        "path": path,
+                        "partitionValues": {},
+                        "size": 1,
+                        "modificationTime": 0,
+                        "dataChange": true,
+                    } })
+                    .to_string()
+                })
+                .unwrap_or_default();
             if let Some(content_root_version) = commit.content_root_version {
                 pointer = Some(
                     LastManifestCommit::new(
@@ -799,7 +812,10 @@ pub(crate) mod adaptive_metadata_fixtures {
                     content_root_version,
                 )
                 .unwrap();
-                actions = format!("{actions}\n{}", checkpoint_line(&checkpoint));
+                if !actions.is_empty() {
+                    actions.push('\n');
+                }
+                actions.push_str(&checkpoint_line(&checkpoint));
             }
             write_ict_commit(&engine, &table_root, version, pointer.as_ref(), &actions);
         }
