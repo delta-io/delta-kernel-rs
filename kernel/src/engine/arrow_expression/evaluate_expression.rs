@@ -12,9 +12,9 @@ use super::timestamp_timezone::TimestampTimezone;
 use crate::arrow::array::types::*;
 use crate::arrow::array::{
     self as arrow_array, Array, ArrayBuilder, ArrayData, ArrayRef, AsArray, BooleanArray, Datum,
-    LargeStringBuilder, ListArray, MapArray, MutableArrayData, NullBufferBuilder, RecordBatch,
-    StringArray, StringArrayType, StringViewBuilder, StructArray, UInt32Array, make_array,
-    new_null_array,
+    LargeStringBuilder, ListArray, MapArray, MutableArrayData, NullBufferBuilder, PrimitiveArray,
+    RecordBatch, StringArray, StringArrayType, StringBuilder, StringViewBuilder, StructArray,
+    UInt32Array, make_array, new_null_array,
 };
 use crate::arrow::buffer::{NullBuffer, OffsetBuffer};
 use crate::arrow::compute::kernels::cast_utils::{Parser, string_to_datetime};
@@ -25,7 +25,7 @@ use crate::arrow::compute::kernels::length::length;
 use crate::arrow::compute::kernels::numeric::{add, div, mul, sub};
 use crate::arrow::compute::{
     CastOptions, and_kleene, can_cast_types, cast, cast_with_options, filter_record_batch,
-    is_not_null, is_null, not, or_kleene, take,
+    is_not_null, is_null, not, nullif, or_kleene, take,
 };
 use crate::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, Fields as ArrowFields, IntervalUnit,
@@ -34,6 +34,7 @@ use crate::arrow::datatypes::{
 use crate::arrow::error::ArrowError;
 use crate::arrow::json::StructMode;
 use crate::arrow::json::writer::{EncoderOptions, make_encoder};
+use crate::arrow::util::display::FormatOptions;
 use crate::delta_kernel_derive::internal_api;
 use crate::engine::arrow_conversion::{
     LIST_ARRAY_ROOT, MAP_KEY_DEFAULT, MAP_ROOT_DEFAULT, MAP_VALUE_DEFAULT, TryFromKernel,
@@ -51,6 +52,9 @@ use crate::expressions::{
     JunctionPredicateOp, MapData, MapExpression, MumblingBitmapContainsPredicate, OpaqueExpression,
     OpaquePredicate, Predicate, Scalar, UnaryExpression, UnaryExpressionOp, UnaryPredicate,
     UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
+};
+use crate::partition::serialization::{
+    PARTITION_TIMESTAMP_NTZ_FORMAT, PARTITION_TIMESTAMP_TZ_FORMAT, format_f32, format_f64,
 };
 use crate::schema::{ArrayType, DataType, PrimitiveType, StructField, StructType};
 use crate::uri_reference::{scheme_len, uri_encode_location};
@@ -328,7 +332,7 @@ pub fn evaluate_expression(
         ))),
         (Unary(UnaryExpression { op, expr }), result_type) => {
             let output_type = match op {
-                ToJson { .. } | UriEncodeFileLocation => DataType::STRING,
+                ToJson { .. } | UriEncodeFileLocation | PartitionValueToString => DataType::STRING,
                 MapLen => DataType::INTEGER,
             };
             if let Some(expected) = result_type
@@ -355,6 +359,7 @@ pub fn evaluate_expression(
                     as_map_array(&input, "MapLen")?;
                     Ok(length(&input)?)
                 }
+                PartitionValueToString => partition_value_to_string(&input),
             }
         }
         (Binary(BinaryExpression { op, left, right }), _) => {
@@ -1130,6 +1135,109 @@ pub fn evaluate_predicate(
     }
 }
 
+/// Evaluates [`UnaryExpressionOp::PartitionValueToString`]: the Delta partition value string of
+/// each row of a primitive `input`.
+fn partition_value_to_string(input: &ArrayRef) -> KernelResult<ArrayRef> {
+    let op = UnaryExpressionOp::PartitionValueToString;
+    let to_utf8 = |array: &ArrayRef, options: CastOptions<'_>| -> KernelResult<ArrayRef> {
+        Ok(cast_with_options(array, &ArrowDataType::Utf8, &options)?)
+    };
+    let format_timestamps = |array: &ArrayRef| {
+        to_utf8(
+            array,
+            CastOptions {
+                safe: false,
+                format_options: FormatOptions::new()
+                    .with_timestamp_format(Some(PARTITION_TIMESTAMP_FORMATS.ntz))
+                    .with_timestamp_tz_format(Some(PARTITION_TIMESTAMP_FORMATS.tz)),
+            },
+        )
+    };
+    match input.data_type() {
+        // Normalize to an Arrow type handled by the arms below.
+        ArrowDataType::Dictionary(_, value_type) => {
+            partition_value_to_string(&cast(input, value_type)?)
+        }
+        ArrowDataType::Date64 => partition_value_to_string(&cast(input, &ArrowDataType::Date32)?),
+        ArrowDataType::FixedSizeBinary(_) => {
+            partition_value_to_string(&cast(input, &ArrowDataType::Binary)?)
+        }
+        // Arrow formats a timezone-aware value in its own zone, which would print local wall-clock
+        // time under the literal `Z`. Relabeling as UTC keeps the instant.
+        ArrowDataType::Timestamp(unit, Some(_)) => {
+            let utc = ArrowDataType::Timestamp(*unit, Some(Arc::from("UTC")));
+            format_timestamps(&cast(input, &utc)?)
+        }
+        ArrowDataType::Timestamp(_, None) => format_timestamps(input),
+        ArrowDataType::Boolean
+        | ArrowDataType::Int8
+        | ArrowDataType::Int16
+        | ArrowDataType::Int32
+        | ArrowDataType::Int64
+        | ArrowDataType::UInt8
+        | ArrowDataType::UInt16
+        | ArrowDataType::UInt32
+        | ArrowDataType::UInt64
+        | ArrowDataType::Date32
+        | ArrowDataType::Decimal128(..) => to_utf8(
+            input,
+            CastOptions {
+                safe: false,
+                ..Default::default()
+            },
+        ),
+        ArrowDataType::Float32 => {
+            floats_to_strings(input.as_primitive::<Float32Type>(), format_f32)
+        }
+        ArrowDataType::Float64 => {
+            floats_to_strings(input.as_primitive::<Float64Type>(), format_f64)
+        }
+        ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View => {
+            empty_strings_to_null(input, op)
+        }
+        ArrowDataType::Binary | ArrowDataType::LargeBinary | ArrowDataType::BinaryView => {
+            let strings = to_utf8(
+                input,
+                CastOptions {
+                    safe: false,
+                    ..Default::default()
+                },
+            )?;
+            empty_strings_to_null(&strings, op)
+        }
+        other => Err(KernelError::unsupported(format!(
+            "{op} does not support {other} input"
+        ))),
+    }
+}
+
+/// Sets every empty row of a string array of any representation to NULL, keeping the
+/// representation. Returns `input` itself when no row is empty.
+fn empty_strings_to_null(input: &ArrayRef, op: impl Display) -> KernelResult<ArrayRef> {
+    let is_empty = BooleanArray::from(map_string_rows(input, op, str::is_empty)?);
+    if is_empty.true_count() == 0 {
+        return Ok(input.clone());
+    }
+    Ok(nullif(input, &is_empty)?)
+}
+
+/// Formats each float with `format` in one pass.
+fn floats_to_strings<T: ArrowPrimitiveType>(
+    values: &PrimitiveArray<T>,
+    format: impl Fn(T::Native) -> String,
+) -> KernelResult<ArrayRef> {
+    // Rendered floats are at most 24 bytes, so this keeps the i32 value offsets from overflowing.
+    require!(
+        values.len() <= i32::MAX as usize / 32,
+        KernelError::generic("Too many rows to serialize floats as partition values")
+    );
+    let mut builder = StringBuilder::with_capacity(values.len(), values.len() * 8);
+    for value in values.iter() {
+        builder.append_option(value.map(&format));
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
 /// Applies `f` to every non-NULL row of a string array, keeping NULLs and the input's string
 /// representation. Returns `input` itself when `f` borrows every row unchanged. Other array types
 /// are an error naming `op`.
@@ -1265,6 +1373,12 @@ const STATS_TIMESTAMP_MILLIS_FORMATS: TimestampFormats = TimestampFormats {
 const STATS_TIMESTAMP_MICROS_FORMATS: TimestampFormats = TimestampFormats {
     ntz: "%Y-%m-%dT%H:%M:%S%.6f",
     tz: "%Y-%m-%dT%H:%M:%S%.6fZ",
+};
+
+/// The timestamp encoding of [`UnaryExpressionOp::PartitionValueToString`].
+const PARTITION_TIMESTAMP_FORMATS: TimestampFormats = TimestampFormats {
+    ntz: PARTITION_TIMESTAMP_NTZ_FORMAT,
+    tz: PARTITION_TIMESTAMP_TZ_FORMAT,
 };
 
 /// Converts a StructArray to JSON-encoded strings, as [`UnaryExpressionOp::TO_JSON`] does.
@@ -1602,11 +1716,14 @@ mod tests {
 
     use super::super::expected_timestamp_micros;
     use super::*;
+    use crate::EvaluationHandler as _;
     use crate::arrow::array::{
-        ArrayData as ArrowArrayData, ArrayRef, BinaryArray, BooleanArray, Date32Array,
-        DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array, LargeStringArray,
-        ListArray, MapBuilder, StringArray, StringBuilder, StringViewArray, StructArray,
-        TimestampMicrosecondArray, TimestampMillisecondArray,
+        ArrayData as ArrowArrayData, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray,
+        Date32Array, Date64Array, DictionaryArray, FixedSizeBinaryArray, Float32Array,
+        Float64Array, Int32Array, Int64Array, IntervalYearMonthArray, LargeBinaryArray,
+        LargeStringArray, ListArray, MapBuilder, StringArray, StringBuilder, StringViewArray,
+        StructArray, TimestampMicrosecondArray, TimestampMillisecondArray, UInt8Array, UInt16Array,
+        UInt32Array, UInt64Array,
     };
     use crate::arrow::buffer::{BooleanBuffer, OffsetBuffer, ScalarBuffer};
     use crate::arrow::datatypes::{
@@ -1614,14 +1731,17 @@ mod tests {
         TimestampMicrosecondType,
     };
     use crate::engine::arrow_conversion::TryIntoKernel;
+    use crate::engine::arrow_expression::ArrowEvaluationHandler;
     use crate::expressions::{
         ArrayData, BinaryExpressionOp, BinaryPredicateOp, Expression as Expr,
         ExpressionStructPatchBuilder, JunctionPredicateOp, MapData, MapToStructOptions,
         Predicate as Pred, StructData, col, column_expr_ref, column_pred, expr, lit, null_lit,
     };
     use crate::mumbling::tests::encode_positions;
+    use crate::partition::serialization::serialize_partition_value;
     use crate::schema::{
-        ArrayType, DataType, MapType, SchemaRef, StructField, StructType, schema, schema_ref,
+        ArrayType, DataType, IntervalDayToSecondType, IntervalYearToMonthType, MapType, SchemaRef,
+        StructField, StructType, schema, schema_ref,
     };
     use crate::unit_test_utils::assert_result_error_with_message;
 
@@ -2790,7 +2910,11 @@ mod tests {
 
     #[rstest]
     fn test_unary_expression_rejects_non_string_output(
-        #[values(UnaryExpressionOp::TO_JSON, UnaryExpressionOp::UriEncodeFileLocation)]
+        #[values(
+            UnaryExpressionOp::TO_JSON,
+            UnaryExpressionOp::UriEncodeFileLocation,
+            UnaryExpressionOp::PartitionValueToString
+        )]
         op: UnaryExpressionOp,
     ) {
         let batch =
@@ -2800,6 +2924,440 @@ mod tests {
         let err = evaluate_expression(&expr, &batch, Some(&DataType::INTEGER)).unwrap_err();
         assert!(
             matches!(err, KernelError::InvalidExpressionEvaluation(_)),
+            "{err}"
+        );
+    }
+
+    fn partition_value_strings(input: ArrayRef) -> KernelResult<Vec<Option<String>>> {
+        let batch = RecordBatch::try_from_iter([("v", input)]).unwrap();
+        let expr = Expr::partition_value_to_string(col!("v"));
+        let result = evaluate_expression(&expr, &batch, Some(&DataType::STRING))?;
+        let rows = result.as_string::<i32>();
+        Ok(rows.iter().map(|row| row.map(str::to_string)).collect())
+    }
+
+    fn scalars_array(scalars: &[Scalar]) -> ArrayRef {
+        let arrays: Vec<_> = scalars.iter().map(|s| s.to_array(1).unwrap()).collect();
+        let refs: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
+        crate::arrow::compute::concat(&refs).unwrap()
+    }
+
+    fn decimal(bits: i128, precision: u8, scale: u8) -> Scalar {
+        Scalar::decimal(bits, precision, scale).unwrap()
+    }
+
+    #[rstest]
+    #[case::string(
+        vec![Scalar::from("US/East"), Scalar::from(""), Scalar::Null(DataType::STRING)],
+        vec![Some("US/East"), None, None],
+    )]
+    #[case::boolean(
+        vec![Scalar::Boolean(true), Scalar::Boolean(false), Scalar::Null(DataType::BOOLEAN)],
+        vec![Some("true"), Some("false"), None],
+    )]
+    #[case::byte(
+        vec![Scalar::Byte(i8::MIN), Scalar::Byte(0), Scalar::Byte(i8::MAX)],
+        vec![Some("-128"), Some("0"), Some("127")],
+    )]
+    #[case::short(
+        vec![Scalar::Short(i16::MIN), Scalar::Short(7), Scalar::Null(DataType::SHORT)],
+        vec![Some("-32768"), Some("7"), None],
+    )]
+    #[case::integer(
+        vec![Scalar::Integer(i32::MIN), Scalar::Integer(42), Scalar::Integer(i32::MAX)],
+        vec![Some("-2147483648"), Some("42"), Some("2147483647")],
+    )]
+    #[case::long(
+        vec![Scalar::Long(i64::MIN), Scalar::Long(-1), Scalar::Long(i64::MAX)],
+        vec![Some("-9223372036854775808"), Some("-1"), Some("9223372036854775807")],
+    )]
+    #[case::date(
+        vec![Scalar::Date(0), Scalar::Date(19_000), Scalar::Date(-1), Scalar::Date(-25_567)],
+        vec![Some("1970-01-01"), Some("2022-01-08"), Some("1969-12-31"), Some("1900-01-01")],
+    )]
+    #[case::timestamp(
+        vec![
+            Scalar::Timestamp(0),
+            Scalar::Timestamp(1_700_000_000_123_456),
+            Scalar::Timestamp(1_700_000_000_000_000),
+            Scalar::Timestamp(-1),
+            Scalar::Timestamp(-86_400_000_000),
+            Scalar::Timestamp(-2_208_988_800_000_001),
+            Scalar::Null(DataType::TIMESTAMP),
+        ],
+        vec![
+            Some("1970-01-01T00:00:00.000000Z"),
+            Some("2023-11-14T22:13:20.123456Z"),
+            Some("2023-11-14T22:13:20.000000Z"),
+            Some("1969-12-31T23:59:59.999999Z"),
+            Some("1969-12-31T00:00:00.000000Z"),
+            Some("1899-12-31T23:59:59.999999Z"),
+            None,
+        ],
+    )]
+    #[case::timestamp_ntz(
+        vec![
+            Scalar::TimestampNtz(0),
+            Scalar::TimestampNtz(1_700_000_000_123_456),
+            Scalar::TimestampNtz(1_700_000_000_000_000),
+            Scalar::TimestampNtz(-1),
+            Scalar::Null(DataType::TIMESTAMP_NTZ),
+        ],
+        vec![
+            Some("1970-01-01 00:00:00.000000"),
+            Some("2023-11-14 22:13:20.123456"),
+            Some("2023-11-14 22:13:20.000000"),
+            Some("1969-12-31 23:59:59.999999"),
+            None,
+        ],
+    )]
+    #[case::float(
+        vec![
+            Scalar::Float(1.0),
+            Scalar::Float(0.5),
+            Scalar::Float(1.0e20),
+            Scalar::Float(1.5e-5),
+            Scalar::Float(0.001),
+            Scalar::Float(9_999_999.0),
+            Scalar::Float(10_000_000.0),
+            Scalar::Float(f32::MAX),
+            Scalar::Float(f32::MIN_POSITIVE),
+            Scalar::Float(f32::INFINITY),
+            Scalar::Float(f32::NEG_INFINITY),
+            Scalar::Float(f32::NAN),
+            Scalar::Float(0.0),
+            Scalar::Float(-0.0),
+            Scalar::Null(DataType::FLOAT),
+        ],
+        vec![
+            Some("1.0"),
+            Some("0.5"),
+            Some("1.0E20"),
+            Some("1.5E-5"),
+            Some("0.001"),
+            Some("9999999.0"),
+            Some("1.0E7"),
+            Some("3.4028235E38"),
+            Some("1.1754944E-38"),
+            Some("Infinity"),
+            Some("-Infinity"),
+            Some("NaN"),
+            Some("0.0"),
+            Some("-0.0"),
+            None,
+        ],
+    )]
+    #[case::double(
+        vec![
+            Scalar::Double(1.0),
+            Scalar::Double(-2.5),
+            Scalar::Double(1.0e20),
+            Scalar::Double(1.5e-5),
+            Scalar::Double(f64::MAX),
+            Scalar::Double(f64::MIN_POSITIVE),
+            Scalar::Double(f64::INFINITY),
+            Scalar::Double(f64::NEG_INFINITY),
+            Scalar::Double(f64::NAN),
+            Scalar::Double(0.0),
+            Scalar::Double(-0.0),
+            Scalar::Null(DataType::DOUBLE),
+        ],
+        vec![
+            Some("1.0"),
+            Some("-2.5"),
+            Some("1.0E20"),
+            Some("1.5E-5"),
+            Some("1.7976931348623157E308"),
+            Some("2.2250738585072014E-308"),
+            Some("Infinity"),
+            Some("-Infinity"),
+            Some("NaN"),
+            Some("0.0"),
+            Some("-0.0"),
+            None,
+        ],
+    )]
+    #[case::decimal_scale_0(
+        vec![decimal(42, 10, 0), decimal(-7, 10, 0)],
+        vec![Some("42"), Some("-7")],
+    )]
+    #[case::decimal_scale_2(
+        vec![decimal(4200, 10, 2), decimal(-5, 10, 2), decimal(0, 10, 2), decimal(123, 10, 2)],
+        vec![Some("42.00"), Some("-0.05"), Some("0.00"), Some("1.23")],
+    )]
+    #[case::decimal_max_precision_with_scale(
+        vec![
+            decimal(10_i128.pow(38) - 1, 38, 18),
+            decimal(-(10_i128.pow(38) - 1), 38, 18),
+            Scalar::Null(DataType::decimal(38, 18).unwrap()),
+        ],
+        vec![
+            Some("99999999999999999999.999999999999999999"),
+            Some("-99999999999999999999.999999999999999999"),
+            None,
+        ],
+    )]
+    #[case::decimal_max_precision_scale_0(
+        vec![decimal(-(10_i128.pow(38) - 1), 38, 0)],
+        vec![Some("-99999999999999999999999999999999999999")],
+    )]
+    #[case::decimal_max_precision_all_fraction(
+        vec![decimal(1, 38, 38)],
+        vec![Some("0.00000000000000000000000000000000000001")],
+    )]
+    #[case::binary(
+        vec![
+            Scalar::Binary(b"HI".to_vec()),
+            Scalar::Binary(vec![]),
+            Scalar::Binary("Mu\u{308}nchen".as_bytes().to_vec()),
+            Scalar::Null(DataType::BINARY),
+        ],
+        vec![Some("HI"), None, Some("Mu\u{308}nchen"), None],
+    )]
+    fn test_partition_value_to_string_matches_serialization(
+        #[case] scalars: Vec<Scalar>,
+        #[case] expected: Vec<Option<&str>>,
+    ) {
+        let actual = partition_value_strings(scalars_array(&scalars)).unwrap();
+        let serialized: Vec<_> = scalars
+            .iter()
+            .map(|s| serialize_partition_value(s).unwrap())
+            .collect();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|e| e.map(str::to_string))
+            .collect();
+        assert_eq!(serialized, expected, "serialize_partition_value");
+        assert_eq!(actual, expected, "PartitionValueToString");
+    }
+
+    #[rstest]
+    fn test_partition_value_to_string_keeps_string_representation(
+        #[values(0, 1, 2)] representation: usize,
+    ) {
+        let make_array = STRING_ARRAYS[representation];
+        let input = make_array(vec![Some("a"), Some(""), None, Some("b")]);
+        let expected_type = input.data_type().clone();
+        let batch = RecordBatch::try_from_iter([("v", input)]).unwrap();
+        let expr = Expr::partition_value_to_string(col!("v"));
+        let result = evaluate_expression(&expr, &batch, None).unwrap();
+        assert_eq!(result.data_type(), &expected_type);
+        assert_eq!(result.null_count(), 2);
+        assert!(result.is_null(1) && result.is_null(2));
+    }
+
+    #[test]
+    fn test_partition_value_to_string_returns_unchanged_strings_without_empty_rows() {
+        let input: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None, Some("b")]));
+        let batch = RecordBatch::try_from_iter([("v", input.clone())]).unwrap();
+        let expr = Expr::partition_value_to_string(col!("v"));
+        let result = evaluate_expression(&expr, &batch, None).unwrap();
+        assert!(Arc::ptr_eq(&result, &input));
+    }
+
+    #[rstest]
+    #[case::unix_micros_utc(
+        Arc::new(TimestampMicrosecondArray::from(vec![Some(-1), None]).with_timezone("UTC")),
+        vec![Scalar::Timestamp(-1), Scalar::Null(DataType::TIMESTAMP)],
+        vec![Some("1969-12-31T23:59:59.999999Z"), None],
+    )]
+    #[case::non_utc_offset_timezone(
+        Arc::new(
+            TimestampMicrosecondArray::from(vec![Some(1_700_000_000_123_456), None])
+                .with_timezone("+05:00"),
+        ),
+        vec![Scalar::Timestamp(1_700_000_000_123_456), Scalar::Null(DataType::TIMESTAMP)],
+        vec![Some("2023-11-14T22:13:20.123456Z"), None],
+    )]
+    #[case::named_timezone(
+        Arc::new(
+            TimestampMicrosecondArray::from(vec![Some(1_700_000_000_123_456), None])
+                .with_timezone("America/Los_Angeles"),
+        ),
+        vec![Scalar::Timestamp(1_700_000_000_123_456), Scalar::Null(DataType::TIMESTAMP)],
+        vec![Some("2023-11-14T22:13:20.123456Z"), None],
+    )]
+    #[case::millis_ntz(
+        Arc::new(TimestampMillisecondArray::from(vec![Some(1_500)])),
+        vec![Scalar::TimestampNtz(1_500_000)],
+        vec![Some("1970-01-01 00:00:01.500000")],
+    )]
+    #[case::date64(
+        Arc::new(Date64Array::from(vec![Some(0), Some(19_000 * 86_400_000), None])),
+        vec![Scalar::Date(0), Scalar::Date(19_000), Scalar::Null(DataType::DATE)],
+        vec![Some("1970-01-01"), Some("2022-01-08"), None],
+    )]
+    #[case::dictionary_string(
+        Arc::new(DictionaryArray::<Int32Type>::from_iter([Some("US/East"), Some(""), None])),
+        vec![Scalar::from("US/East"), Scalar::from(""), Scalar::Null(DataType::STRING)],
+        vec![Some("US/East"), None, None],
+    )]
+    #[case::dictionary_date(
+        Arc::new(
+            DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(vec![Some(1), None, Some(0)]),
+                Arc::new(Date32Array::from(vec![0, 19_000])),
+            )
+            .unwrap(),
+        ),
+        vec![Scalar::Date(19_000), Scalar::Null(DataType::DATE), Scalar::Date(0)],
+        vec![Some("2022-01-08"), None, Some("1970-01-01")],
+    )]
+    #[case::fixed_size_binary(
+        Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                [Some(b"HI".as_slice()), None, Some(b"Mu".as_slice())].into_iter(),
+                2,
+            )
+            .unwrap(),
+        ),
+        vec![
+            Scalar::Binary(b"HI".to_vec()),
+            Scalar::Null(DataType::BINARY),
+            Scalar::Binary(b"Mu".to_vec()),
+        ],
+        vec![Some("HI"), None, Some("Mu")],
+    )]
+    #[case::uint8(
+        Arc::new(UInt8Array::from(vec![Some(0), Some(255), None])),
+        vec![Scalar::Short(0), Scalar::Short(255), Scalar::Null(DataType::SHORT)],
+        vec![Some("0"), Some("255"), None],
+    )]
+    #[case::uint16(
+        Arc::new(UInt16Array::from(vec![Some(65_535), None])),
+        vec![Scalar::Integer(65_535), Scalar::Null(DataType::INTEGER)],
+        vec![Some("65535"), None],
+    )]
+    #[case::uint32(
+        Arc::new(UInt32Array::from(vec![Some(4_294_967_295), None])),
+        vec![Scalar::Long(4_294_967_295), Scalar::Null(DataType::LONG)],
+        vec![Some("4294967295"), None],
+    )]
+    #[case::uint64(
+        Arc::new(UInt64Array::from(vec![Some(i64::MAX as u64), None])),
+        vec![Scalar::Long(i64::MAX), Scalar::Null(DataType::LONG)],
+        vec![Some("9223372036854775807"), None],
+    )]
+    #[case::large_binary(
+        Arc::new(LargeBinaryArray::from(vec![Some(b"ab".as_slice()), None])),
+        vec![Scalar::Binary(b"ab".to_vec()), Scalar::Null(DataType::BINARY)],
+        vec![Some("ab"), None],
+    )]
+    #[case::binary_view(
+        Arc::new(BinaryViewArray::from(vec![Some(b"ab".as_slice()), Some(b"".as_slice())])),
+        vec![Scalar::Binary(b"ab".to_vec()), Scalar::Binary(vec![])],
+        vec![Some("ab"), None],
+    )]
+    fn test_partition_value_to_string_other_arrow_representations_match_serialization(
+        #[case] input: ArrayRef,
+        #[case] scalars: Vec<Scalar>,
+        #[case] expected: Vec<Option<&str>>,
+    ) {
+        let expected: Vec<Option<String>> = expected
+            .into_iter()
+            .map(|e| e.map(str::to_string))
+            .collect();
+        let serialized: Vec<_> = scalars
+            .iter()
+            .map(|s| serialize_partition_value(s).unwrap())
+            .collect();
+        assert_eq!(serialized, expected, "serialize_partition_value");
+        assert_eq!(partition_value_strings(input).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_partition_value_to_string_rejects_invalid_utf8_binary() {
+        let input: ArrayRef = Arc::new(BinaryArray::from(vec![Some(&[0xFF_u8, 0xFE][..])]));
+        let err = partition_value_strings(input).unwrap_err();
+        assert!(
+            matches!(err.without_backtrace(), KernelError::Arrow(_)),
+            "{err}"
+        );
+    }
+
+    #[rstest]
+    #[case::year_month_interval(
+        Arc::new(IntervalYearMonthArray::from(vec![12])) as ArrayRef
+    )]
+    #[case::list(
+        Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>([Some([Some(1)])])) as ArrayRef
+    )]
+    fn test_partition_value_to_string_rejects_unsupported_types(#[case] input: ArrayRef) {
+        let err = partition_value_strings(input).unwrap_err();
+        assert!(
+            matches!(err.without_backtrace(), KernelError::Unsupported(_)),
+            "{err}"
+        );
+    }
+
+    #[rstest]
+    #[case::year_month_column(
+        StructType::try_new([StructField::nullable(
+            "i",
+            DataType::interval_year_month(IntervalYearToMonthType::IntervalYearToMonth),
+        )])
+        .unwrap(),
+        col!("i"),
+    )]
+    #[case::day_time_nested_column(
+        StructType::try_new([StructField::nullable(
+            "s",
+            StructType::try_new([StructField::nullable(
+                "d",
+                DataType::interval_day_time(IntervalDayToSecondType::IntervalDay),
+            )])
+            .unwrap(),
+        )])
+        .unwrap(),
+        col!("s.d"),
+    )]
+    #[case::year_month_literal(
+        StructType::try_new([StructField::nullable("v", DataType::STRING)]).unwrap(),
+        lit(Scalar::interval_year_month(12, IntervalYearToMonthType::IntervalYear).unwrap()),
+    )]
+    #[case::day_time_literal(
+        StructType::try_new([StructField::nullable("v", DataType::STRING)]).unwrap(),
+        lit(
+            Scalar::interval_day_time(86_400_000_000, IntervalDayToSecondType::IntervalDay)
+                .unwrap()
+        ),
+    )]
+    fn test_partition_value_to_string_rejects_interval_operands(
+        #[case] schema: StructType,
+        #[case] operand: Expr,
+    ) {
+        // GIVEN: a PARTITION_VALUE_TO_STRING whose operand is an interval column or literal
+        // WHEN: the evaluator is constructed
+        let expr = Expr::partition_value_to_string(operand);
+        let result = ArrowEvaluationHandler.new_expression_evaluator(
+            Arc::new(schema),
+            Arc::new(expr),
+            DataType::STRING,
+        );
+        // THEN: construction fails with Unsupported, before any batch is evaluated
+        let err = result.err().expect("interval operand must be rejected");
+        assert!(
+            matches!(err.without_backtrace(), KernelError::Unsupported(_)),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_partition_value_to_string_predicate_rejects_interval_column() {
+        // GIVEN: a predicate comparing PARTITION_VALUE_TO_STRING of an interval column
+        let schema = StructType::try_new([StructField::nullable(
+            "i",
+            DataType::interval_year_month(IntervalYearToMonthType::IntervalYearToMonth),
+        )])
+        .unwrap();
+        let pred = Expr::partition_value_to_string(col!("i")).eq(lit("1-0"));
+        // WHEN: the predicate evaluator is constructed
+        let result =
+            ArrowEvaluationHandler.new_predicate_evaluator(Arc::new(schema), Arc::new(pred));
+        // THEN: construction fails with Unsupported
+        let err = result.err().expect("interval operand must be rejected");
+        assert!(
+            matches!(err.without_backtrace(), KernelError::Unsupported(_)),
             "{err}"
         );
     }

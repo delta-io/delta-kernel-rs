@@ -13,8 +13,12 @@ use crate::arrow::datatypes::{
 use crate::engine::arrow_data::{ArrowEngineData, extract_record_batch};
 use crate::engine::arrow_utils::apply_schema::{apply_schema, apply_schema_to};
 use crate::error::{KernelError, KernelResult};
-use crate::expressions::{ArrayData, Expression, ExpressionRef, PredicateRef, Scalar};
-use crate::schema::{DataType, PrimitiveType, SchemaRef};
+use crate::expressions::{
+    ArrayData, ColumnName, Expression, ExpressionRef, PredicateRef, Scalar, UnaryExpression,
+    UnaryExpressionOp,
+};
+use crate::schema::{DataType, PrimitiveType, SchemaRef, StructType};
+use crate::transforms::{ExpressionTransform, transform_output_type};
 use crate::utils::require;
 use crate::{EngineData, EvaluationHandler, ExpressionEvaluator, PredicateEvaluator};
 
@@ -266,6 +270,7 @@ impl EvaluationHandler for ArrowEvaluationHandler {
         expression: ExpressionRef,
         output_type: DataType,
     ) -> KernelResult<Arc<dyn ExpressionEvaluator>> {
+        reject_interval_partition_value_operands(&schema, &expression)?;
         Ok(Arc::new(DefaultExpressionEvaluator {
             input_schema: schema,
             expression,
@@ -278,6 +283,10 @@ impl EvaluationHandler for ArrowEvaluationHandler {
         schema: SchemaRef,
         predicate: PredicateRef,
     ) -> KernelResult<Arc<dyn PredicateEvaluator>> {
+        IntervalPartitionValueCheck {
+            input_schema: &schema,
+        }
+        .transform_pred(&predicate)?;
         Ok(Arc::new(DefaultPredicateEvaluator {
             input_schema: schema,
             predicate,
@@ -447,6 +456,61 @@ fn validate_data_schema_top_level(
         );
     }
     Ok(())
+}
+
+/// Rejects [`UnaryExpressionOp::PartitionValueToString`] over an interval, which the op does not
+/// support. Intervals reach the op as Arrow integers, so the kernel type must be resolved here.
+/// Only literal and column operands can be resolved without type inference, so other operand
+/// shapes are not checked.
+fn reject_interval_partition_value_operands(
+    input_schema: &StructType,
+    expression: &Expression,
+) -> KernelResult<()> {
+    IntervalPartitionValueCheck { input_schema }.transform_expr(expression)
+}
+
+/// Visits every expression node and fails on a `PartitionValueToString` whose operand resolves to
+/// an interval type in `input_schema`.
+struct IntervalPartitionValueCheck<'a> {
+    input_schema: &'a StructType,
+}
+
+impl<'a> ExpressionTransform<'a> for IntervalPartitionValueCheck<'a> {
+    transform_output_type!(|'a, T| KernelResult<()>);
+
+    fn transform_expr_unary(&mut self, expr: &'a UnaryExpression) -> KernelResult<()> {
+        if expr.op == UnaryExpressionOp::PartitionValueToString {
+            let operand_type = match expr.expr.as_ref() {
+                Expression::Literal(scalar) => Some(scalar.data_type()),
+                Expression::Column(name) => column_data_type(self.input_schema, name).cloned(),
+                _ => None,
+            };
+            if let Some(data_type) = operand_type {
+                require!(
+                    !matches!(&data_type, DataType::Primitive(p) if p.is_interval()),
+                    KernelError::unsupported(format!(
+                        "{} does not support {data_type} input",
+                        UnaryExpressionOp::PartitionValueToString
+                    ))
+                );
+            }
+        }
+        self.recurse_into_expr_unary(expr)
+    }
+}
+
+/// Resolves a column path through nested struct fields of `schema`, or returns `None` if the
+/// path is not in the schema.
+fn column_data_type<'s>(schema: &'s StructType, name: &ColumnName) -> Option<&'s DataType> {
+    let (first, rest) = name.path().split_first()?;
+    let mut data_type = schema.field(first)?.data_type();
+    for segment in rest {
+        let DataType::Struct(inner) = data_type else {
+            return None;
+        };
+        data_type = inner.field(segment)?.data_type();
+    }
+    Some(data_type)
 }
 
 /// Checks top-level type compatibility using the Arrow-to-Kernel mappings from
