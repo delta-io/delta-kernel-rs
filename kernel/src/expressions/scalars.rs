@@ -1023,7 +1023,7 @@ impl PrimitiveType {
             String => Ok(Scalar::String(raw.to_string())),
             Binary => Ok(Scalar::Binary(raw.to_string().into_bytes())),
             Byte => self.parse_str_as_scalar(raw, Scalar::Byte),
-            Decimal(dtype) => Self::parse_decimal(raw, *dtype),
+            Decimal(dtype) => Self::parse_decimal(raw, *dtype, dtype.scale()),
             Short => self.parse_str_as_scalar(raw, Scalar::Short),
             Integer => self.parse_str_as_scalar(raw, Scalar::Integer),
             Long => self.parse_str_as_scalar(raw, Scalar::Long),
@@ -1103,6 +1103,25 @@ impl PrimitiveType {
         }
     }
 
+    /// Parses a partition value like [`parse_scalar`], and also reads a value written before a
+    /// [type widening] of its column, which keeps its old type's form. As Delta Spark's string
+    /// cast does, it reads a date as midnight for TimestampNtz, and a number with fewer fractional
+    /// digits than a Decimal's scale rescaled exactly.
+    ///
+    /// [`parse_scalar`]: PrimitiveType::parse_scalar
+    /// [type widening]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#type-widening
+    pub(crate) fn parse_partition_value(&self, raw: &str) -> KernelResult<Scalar> {
+        self.parse_scalar(raw).or_else(|error| match self {
+            PrimitiveType::TimestampNtz => {
+                let date = NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| error)?;
+                let micros = NaiveDateTime::from(date).and_utc().timestamp_micros();
+                Ok(Scalar::TimestampNtz(micros))
+            }
+            PrimitiveType::Decimal(dtype) => Self::parse_decimal(raw, *dtype, 0),
+            _ => Err(error),
+        })
+    }
+
     fn parse_error(&self, raw: &str) -> KernelError {
         KernelError::ParseError(raw.to_string(), self.data_type())
     }
@@ -1123,7 +1142,9 @@ impl PrimitiveType {
         }
     }
 
-    fn parse_decimal(raw: &str, dtype: DecimalType) -> KernelResult<Scalar> {
+    /// Parses `raw` as a `dtype` decimal. A value with fewer fractional digits than the scale, but
+    /// at least `min_scale`, is rescaled exactly.
+    fn parse_decimal(raw: &str, dtype: DecimalType, min_scale: u8) -> KernelResult<Scalar> {
         let parse_error = || PrimitiveType::from(dtype).parse_error(raw);
         let (base, exp): (&str, i128) = match raw.find(['e', 'E']) {
             None => (raw, 0), // no 'e' or 'E', so there's no exponent
@@ -1155,13 +1176,17 @@ impl PrimitiveType {
         // most i128::MAX, and 0-i128::MAX doesn't underflow
         let scale = frac_digits - exp;
         let scale: u8 = scale.try_into().map_err(|_| parse_error())?;
-        require!(scale == dtype.scale(), parse_error());
+        require!(scale >= min_scale, parse_error());
+        let scale_increase = dtype.scale().checked_sub(scale).ok_or_else(parse_error)?;
         let int: i128 = match frac_part {
             None => int_part.parse().map_err(|_| parse_error())?,
             Some(frac_part) => format!("{int_part}{frac_part}")
                 .parse()
                 .map_err(|_| parse_error())?,
         };
+        let int = int
+            .checked_mul(10_i128.pow(scale_increase.into()))
+            .ok_or_else(parse_error)?;
         DecimalData::try_new(int, dtype)
             .map(Scalar::Decimal)
             .map_err(|_| parse_error())
@@ -1436,8 +1461,8 @@ mod tests {
     fn test_bad_decimal() {
         let dtype = DecimalType::try_new(3, 0).unwrap();
         DecimalData::try_new(123456789, dtype).expect_err("should have failed");
-        PrimitiveType::parse_decimal("0.12345", dtype).expect_err("should have failed");
-        PrimitiveType::parse_decimal("12345", dtype).expect_err("should have failed");
+        PrimitiveType::parse_decimal("0.12345", dtype, 0).expect_err("should have failed");
+        PrimitiveType::parse_decimal("12345", dtype, 0).expect_err("should have failed");
     }
 
     #[test]
@@ -1715,6 +1740,47 @@ mod tests {
     #[case::normalization_overflow(PrimitiveType::Timestamp, "-262143-01-01T00:00:00+05:00")]
     fn test_timestamp_parse_fails(#[case] p_type: PrimitiveType, #[case] raw: &str) {
         assert!(p_type.parse_scalar(raw).is_err());
+    }
+
+    #[rstest]
+    #[case::date_as_timestamp_ntz(
+        PrimitiveType::TimestampNtz,
+        "1971-07-22",
+        Scalar::TimestampNtz(48_988_800_000_000)
+    )]
+    #[case::integer_as_decimal(PrimitiveType::decimal(12, 2).unwrap(), "5", Scalar::decimal(500, 12, 2).unwrap())]
+    #[case::smaller_scale(PrimitiveType::decimal(7, 3).unwrap(), "-1.5", Scalar::decimal(-1_500, 7, 3).unwrap())]
+    #[case::exponent(PrimitiveType::decimal(3, 3).unwrap(), "1E-1", Scalar::decimal(100, 3, 3).unwrap())]
+    #[case::long_as_decimal(
+        PrimitiveType::decimal(22, 2).unwrap(),
+        "-9223372036854775808",
+        Scalar::decimal(-922_337_203_685_477_580_800_i128, 22, 2).unwrap()
+    )]
+    #[case::current_form(
+        PrimitiveType::TimestampNtz,
+        "1971-07-22 03:06:40",
+        Scalar::TimestampNtz(49_000_000_000_000)
+    )]
+    #[case::empty(PrimitiveType::decimal(5, 2).unwrap(), "", Scalar::Null(DataType::decimal(5, 2).unwrap()))]
+    fn test_parse_partition_value(
+        #[case] p_type: PrimitiveType,
+        #[case] raw: &str,
+        #[case] expected: Scalar,
+    ) {
+        assert_eq!(p_type.parse_partition_value(raw).unwrap(), expected);
+    }
+
+    #[rstest]
+    #[case::more_fractional_digits(PrimitiveType::decimal(7, 2).unwrap(), "1.505")]
+    #[case::exceeds_precision(PrimitiveType::decimal(5, 2).unwrap(), "12345")]
+    #[case::partial_date(PrimitiveType::TimestampNtz, "1971-07")]
+    #[case::date_as_timestamp(PrimitiveType::Timestamp, "1971-07-22")]
+    #[case::not_a_number(PrimitiveType::Long, "5.0")]
+    fn test_parse_partition_value_fails(#[case] p_type: PrimitiveType, #[case] raw: &str) {
+        assert!(matches!(
+            p_type.parse_partition_value(raw),
+            Err(KernelError::ParseError(..))
+        ));
     }
 
     #[test]

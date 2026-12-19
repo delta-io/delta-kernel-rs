@@ -11,9 +11,9 @@ pub(crate) mod v3;
 pub(crate) mod v4;
 
 use crate::schema::PrimitiveType::{Byte, Decimal, Double, Float, Integer, Long, Short};
-use crate::schema::{ColumnMetadataKey, DataType, MetadataValue, StructField};
+use crate::schema::{ColumnMetadataKey, DataType, StructField};
 use crate::table_configuration::TableConfiguration;
-use crate::table_features::TableFeature;
+use crate::table_features::{TableFeature, check_recorded_type_changes, is_allowed_type_change};
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::{KernelError, KernelResult};
 
@@ -222,17 +222,10 @@ impl<'a> SchemaTransform<'a> for LegacyNestedIdsVisitor {
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TypeChange {
-    from_type: DataType,
-    to_type: DataType,
-}
-
 /// The widenings legal under Iceberg V2, and therefore under `icebergCompatV1`/`V2`.
 /// `icebergCompatV3` currently also permits exactly this set; if V3 ever allows additional
 /// widenings those must be added separately, not by expanding this list.
-fn is_iceberg_allowed_type_change(from: &DataType, to: &DataType) -> bool {
+pub(crate) fn is_iceberg_allowed_type_change(from: &DataType, to: &DataType) -> bool {
     match (from, to) {
         (DataType::Primitive(Byte), DataType::Primitive(Short | Integer | Long)) => true,
         (DataType::Primitive(Short), DataType::Primitive(Integer | Long)) => true,
@@ -246,79 +239,29 @@ fn is_iceberg_allowed_type_change(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-struct TypeChangesValidator {
-    path: Vec<String>,
+/// Fails with a schema error if the table records a type widening that Iceberg schema evolution
+/// doesn't allow. Like Delta Spark, skips recorded changes that aren't widenings: changes that keep
+/// the type, such as `char(n)` -> `string`, and changes the type widening protocol doesn't allow,
+/// which the type widening reader check rejects when the table loads.
+///
+/// Like Delta Spark, this runs only when the feature is enabled. New type changes are limited
+/// whenever the protocol supports the feature; see `is_column_type_change_allowed`.
+pub(super) fn check_iceberg_type_changes(
+    tc: &TableConfiguration,
     version: IcebergCompatVersion,
-}
-
-impl TypeChangesValidator {
-    fn validate_field_type_changes(&self, field: &StructField) -> KernelResult<()> {
-        let type_changes_key = ColumnMetadataKey::TypeChanges.as_ref();
-        let Some(metadata) = field.metadata().get(type_changes_key) else {
-            return Ok(());
-        };
-        let path = self.path.join(".");
-        let MetadataValue::Other(value) = metadata else {
-            return Err(KernelError::schema(format!(
-                "Field '{path}' has a non-array `{type_changes_key}` annotation: \
-                 {metadata}"
-            )));
-        };
-        let type_changes: Vec<TypeChange> = serde_json::from_value(value.clone()).map_err(|e| {
-            KernelError::schema(format!(
-                "Field '{path}' has an invalid `{type_changes_key}` annotation: {e}"
-            ))
-        })?;
-        for type_change in type_changes {
-            if !is_iceberg_allowed_type_change(&type_change.from_type, &type_change.to_type) {
-                return Err(KernelError::schema(format!(
-                    "{} does not support type change on field '{path}': {} -> {}",
-                    self.version.as_table_feature(),
-                    type_change.from_type,
-                    type_change.to_type
-                )));
-            }
-        }
-        Ok(())
-    }
-}
-
-impl<'a> SchemaTransform<'a> for TypeChangesValidator {
-    transform_output_type!(|'a, T| KernelResult<()>);
-
-    fn transform_struct_field(&mut self, field: &'a StructField) -> KernelResult<()> {
-        self.path.push(field.name().clone());
-        let result = self
-            .validate_field_type_changes(field)
-            .and_then(|_| self.recurse_into_struct_field(field));
-        self.path.pop();
-        result
-    }
-
-    fn transform_array_element(&mut self, etype: &'a DataType) -> KernelResult<()> {
-        self.path.push("element".to_string());
-        let result = self.transform(etype);
-        self.path.pop();
-        result
-    }
-
-    fn transform_map_key(&mut self, ktype: &'a DataType) -> KernelResult<()> {
-        self.path.push("key".to_string());
-        let result = self.transform(ktype);
-        self.path.pop();
-        result
-    }
-
-    fn transform_map_value(&mut self, vtype: &'a DataType) -> KernelResult<()> {
-        self.path.push("value".to_string());
-        let result = self.transform(vtype);
-        self.path.pop();
-        result
-    }
-
-    fn transform_variant(&mut self, _stype: &'a crate::schema::StructType) -> KernelResult<()> {
-        Ok(())
-    }
+) -> KernelResult<()> {
+    let is_allowed = |from: &DataType, to: &DataType| {
+        from == to || !is_allowed_type_change(from, to) || is_iceberg_allowed_type_change(from, to)
+    };
+    let Some((path, change)) = check_recorded_type_changes(tc, is_allowed)? else {
+        return Ok(());
+    };
+    Err(KernelError::schema(format!(
+        "{} does not support type change on field '{path}': {} -> {}",
+        version.as_table_feature(),
+        change.from_type,
+        change.to_type,
+    )))
 }
 
 #[cfg(test)]
