@@ -681,6 +681,13 @@ async fn test_create_table_txn_debug() -> delta_kernel::Result<()> {
 )]
 #[case("v2Checkpoint", TableFeature::V2Checkpoint, true, true, false)]
 #[case("variantType", TableFeature::VariantType, true, true, false)]
+#[case(
+    "timestampNtz",
+    TableFeature::TimestampWithoutTimezone,
+    true,
+    true,
+    false
+)]
 // ReaderWriter features (EnabledIf -- feature signal alone does not enable)
 #[case("variantShredding", TableFeature::VariantShredding, true, false, false)]
 #[case("deletionVectors", TableFeature::DeletionVectors, true, false, false)]

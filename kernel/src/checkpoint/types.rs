@@ -40,7 +40,7 @@ impl SelectedCheckpointType {
             Some(checkpoint_type) => Some(checkpoint_type),
             // TODO(#4057): this is the snapshot's protocol, not the one the checkpoint was written
             // under, so a V2 checkpoint selected after the table drops v2Checkpoint reports V1.
-            None if !protocol.has_table_feature(&TableFeature::V2Checkpoint) => Some(Self::V1),
+            None if !protocol.supports_feature(&TableFeature::V2Checkpoint) => Some(Self::V1),
             None => None,
         }
     }
