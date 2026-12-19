@@ -31,6 +31,22 @@ Choose a fixture that exercises the change:
 Keep the fixture unchanged if possible: dispatch accepts a PR number and reads its current head
 during input collection. Another review of the same PR can cancel yours across workflow branches.
 
+## Compare classifier rubrics
+
+For changes to [complexity or risk scoring](classifier/rubric.py), use a read-only assessment.
+Select real changes of similar size with different failure modes. Before running either rubric,
+record each PR number, head, scoped base, expected scores and the behavior behind those scores.
+Keep the expected scores out of model inputs. Separate examples used to tune the prompt from
+cases reserved for evaluation. Distinguish provisional estimates from maintainer ratings.
+
+Run `python3 -m classifier.assess` on both trusted revisions with the same model and PR evidence.
+Use the assessment job's read permissions and network restrictions. Omit verdict and publication
+steps. For each pair of `assessment.json` files, check the revisions and evidence digests, complete
+coverage, positive model call counts and `reuse == "none"`. A successful job can still save an
+unavailable assessment. Report those separately. Compare scores on cases where both returned a
+judgment, especially disagreements that cross a reviewer threshold. Inspect the cited reasons
+before treating a score difference as a regression.
+
 ## Check locally and publish the candidate
 
 From the candidate checkout, run the `ai-review-config` checks with Python 3.12 and
