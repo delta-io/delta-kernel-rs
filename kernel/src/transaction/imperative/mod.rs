@@ -106,6 +106,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         // === Pre-commit validation ===
         self.validate_operation_compatibility()?;
         self.validate_commit()?;
+        self.validate_removal_dependent_guards(self.staged_data_changes.num_dv_updates > 0)?;
         self.validate_file_actions()?;
 
         // === Action generation ===

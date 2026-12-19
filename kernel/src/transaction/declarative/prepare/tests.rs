@@ -1,11 +1,13 @@
 use rstest::rstest;
 use serde_json::json;
-use test_utils::assert_batches_sorted_eq;
+use test_utils::{IntoArray, assert_batches_sorted_eq, record_batch_to_bytes};
 
 use super::*;
 use crate::Result;
-use crate::actions::deletion_vector::DeletionVectorDescriptor;
+use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorPath};
+use crate::actions::deletion_vector_writer::{KernelDeletionVector, StreamingDeletionVectorWriter};
 use crate::arrow::array::{Array, AsArray, RecordBatch};
+use crate::arrow::datatypes::Int64Type;
 use crate::committer::FileSystemCommitter;
 use crate::engine::DelegatingEngine;
 use crate::engine::arrow_conversion::TryIntoKernel;
@@ -15,9 +17,9 @@ use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::Predicate;
 use crate::plans::{Operation, PlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
-use crate::scan::StatsOptions;
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
 use crate::scan::log_replay::scan_row_schema_with_parsed_columns;
+use crate::scan::{ScanMetadata, StatsOptions};
 use crate::schema::{ColumnName, StructField, StructType, ToSchema as _};
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
@@ -572,18 +574,8 @@ fn commits_deletion_vector_replacement(
         .build()?;
     let mut inputs = Vec::new();
     for batch in scan.scan_metadata(&engine)? {
-        let batch = batch?
-            .scan_files
-            .apply_selection_vector()?
-            .try_into_record_batch()?;
-        let schema: StructType = batch
-            .schema()
-            .try_into_kernel()
-            .map_err(KernelError::from)?;
-        inputs.push(PlanBuilder::relation_source(executor.create_ref(
-            "scan",
-            Arc::new(schema),
-            batch,
+        inputs.push(PlanBuilder::relation_source(retain_scan_files(
+            &executor, batch?,
         )?));
     }
     let mut files = PlanBuilder::union_all(inputs)?;
@@ -913,6 +905,21 @@ fn stage_descriptors(
     )
 }
 
+fn retain_scan_files(
+    executor: &SyncPlanExecutor,
+    metadata: ScanMetadata,
+) -> KernelResult<RelationRef> {
+    let batch = metadata
+        .scan_files
+        .apply_selection_vector()?
+        .try_into_record_batch()?;
+    let schema: StructType = batch
+        .schema()
+        .try_into_kernel()
+        .map_err(KernelError::from)?;
+    executor.create_ref("scan", Arc::new(schema), batch)
+}
+
 #[rstest]
 #[case::same_dv_id("sameDvId", "same DV identity")]
 #[case::decreasing_cardinality("smallerDv", "cardinality must not decrease")]
@@ -1004,6 +1011,80 @@ fn invalid_deletion_vector_transaction_leaves_log_unchanged(
 }
 
 #[rstest]
+#[case::empty_requests(false, false, None)]
+#[case::matched_without_ack(true, false, Some("ack_row_tracking_preservation"))]
+#[case::matched_with_ack(true, true, Some("Cannot add and remove data in the same transaction"))]
+fn append_with_dv_requests_validates_only_matched_updates(
+    #[case] request_update: bool,
+    #[case] acknowledge_row_tracking: bool,
+    #[case] expected_error: Option<&str>,
+) -> Result<()> {
+    // GIVEN: one active file on a table with DVs, row tracking and CDF enabled.
+    let dir = tempfile::tempdir().map_err(KernelError::from)?;
+    let executor = Arc::new(SyncPlanExecutor::default());
+    let engine =
+        DelegatingEngine::new(Arc::new(SyncEngine::new())).with_plan_executor(executor.clone());
+    let mut create = create_table(
+        dir.path().to_string_lossy(),
+        schema_ref! { not_null "id": LONG },
+        "test-engine",
+        true,
+    )
+    .with_table_properties([
+        ("delta.enableDeletionVectors", "true"),
+        ("delta.enableChangeDataFeed", "true"),
+        ("delta.enableRowTracking", "true"),
+    ])
+    .with_execution_mode::<Declarative>()
+    .build(&engine)?;
+    let stats = create.stats_schema()?;
+    let file =
+        |path| add_with_stats(path, Stats::with_num_records(5)).with_stats_schema(stats.clone());
+    create.stage_file_additions_ref(make_ref(&executor, &[file("existing")])?)?;
+    let snapshot = create
+        .commit_declarative(&engine, &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+    let scan = snapshot
+        .clone()
+        .scan_builder()
+        .with_stats(StatsOptions::all_struct())
+        .build()?;
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_execution_mode::<Declarative>()
+        .build(&engine)?;
+
+    // WHEN: append a fresh file and stage an empty request relation or a DV for the existing file.
+    txn.stage_file_additions_ref(make_ref(&executor, &[file("fresh")])?)?;
+    if acknowledge_row_tracking {
+        txn.ack_row_tracking_preservation();
+    }
+    let request = json!({
+        "path": "existing",
+        "deletionVector": {
+            "storageType": "i", "pathOrInlineDv": "00000", "sizeInBytes": 4, "cardinality": 1
+        }
+    });
+    let descriptors = stage_descriptors(&executor, request_update.then_some(request))?;
+    for batch in scan.scan_metadata(&engine)? {
+        txn.stage_deletion_vector_updates_ref(
+            descriptors.clone(),
+            retain_scan_files(&executor, batch?)?,
+        )?;
+    }
+
+    // THEN: the append succeeds with empty requests. A match triggers the row-tracking and CDF
+    // guards.
+    let result = txn.commit_declarative(&engine, &FileSystemCommitter);
+    if let Some(error) = expected_error {
+        assert_result_error_with_message(result, error);
+    } else {
+        assert_eq!(result?.unwrap_post_commit_snapshot().version(), 1);
+    }
+    Ok(())
+}
+
+#[rstest]
 #[case::disabled_with_no_rows(false, false, true, false, Some("deletionVectors"))]
 #[case::append_only_with_rows(true, true, true, true, Some("Append-only"))]
 #[case::append_only_without_rows(true, true, true, false, None)]
@@ -1015,12 +1096,12 @@ fn dv_commit_checks_effective_table_features(
     #[case] has_update: bool,
     #[case] expected: Option<&str>,
 ) -> Result<()> {
-    // GIVEN: an existing table with the requested DV and append-only properties.
+    // GIVEN: a table with five visible rows in one file.
     let dir = tempfile::tempdir().map_err(KernelError::from)?;
     let executor = Arc::new(SyncPlanExecutor::default());
     let engine =
         DelegatingEngine::new(Arc::new(SyncEngine::new())).with_plan_executor(executor.clone());
-    let snapshot = create_table(
+    let mut create = create_table(
         dir.path().to_string_lossy(),
         schema_ref! { not_null "id": LONG },
         "test-engine",
@@ -1030,38 +1111,84 @@ fn dv_commit_checks_effective_table_features(
         ("delta.enableDeletionVectors", dv_enabled.to_string()),
         ("delta.appendOnly", append_only.to_string()),
     ])
-    .build(&engine)?
-    .commit(&engine, &FileSystemCommitter)?
-    .unwrap_post_commit_snapshot();
+    .with_execution_mode::<Declarative>()
+    .build(&engine)?;
+    let add_schema = schema_ref! {
+        ..(crate::transaction::mandatory_add_file_schema().fields().cloned()),
+        nullable "stats": (create.stats_schema()?),
+    };
+    let write_file = |path: &str, rows: &RecordBatch| -> KernelResult<RelationRef> {
+        let bytes = record_batch_to_bytes(rows);
+        let size = bytes.len();
+        std::fs::write(dir.path().join(path), bytes)?;
+        stage_rows(
+            &executor,
+            add_schema.clone(),
+            [json!({
+                "path": path, "size": size, "modificationTime": 100, "partitionValues": {},
+                "stats": {"numRecords": rows.num_rows()}
+            })],
+        )
+    };
+    let rows = RecordBatch::try_from_iter([("id", vec![10i64, 20, 30, 40, 50].into_arrow_array())])
+        .map_err(KernelError::from)?;
+    let source = "source.parquet";
+    create.stage_file_additions_ref(write_file(source, &rows)?)?;
+    let snapshot = create
+        .commit_declarative(&engine, &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+    let table_root = snapshot.table_root().clone();
+    let scan = snapshot
+        .clone()
+        .scan_builder()
+        .with_stats(StatsOptions::all_struct())
+        .build()?;
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", data_change)
         .with_execution_mode::<Declarative>()
         .build(&engine)?;
-    let scan = stage_rows(
-        &executor,
-        scan_row_schema_with_parsed_columns(true, Some(txn.stats_schema()?), None)?,
-        [json!({
-            "path":"file","size":10,"modificationTime":100,"stats_parsed":{"numRecords":5},
-            "fileConstantValues":{"partitionValues":{}}
-        })],
-    )?;
-    let descriptors = stage_descriptors(&executor,has_update.then(||json!({
-        "path":"file","deletionVector":{"storageType":"i","pathOrInlineDv":"00000","sizeInBytes":4,"cardinality":1}
-    })))?;
-    // WHEN: stage the requested updates against the effective table configuration.
-    let staged = txn.stage_deletion_vector_updates_ref(descriptors, scan);
-    // THEN: staging requires DVs enabled, and commit enforces append-only semantics.
-    if !dv_enabled {
-        assert_result_error_with_message(staged, expected.unwrap());
-        assert!(txn.staged_data_changes.dv_updates.is_empty());
-        return Ok(());
+    // WHEN: mask the middle row, copying it into a second file in the same commit for a reorg.
+    let row_index = 2;
+    let request = if has_update {
+        let path = DeletionVectorPath::new(table_root, String::new());
+        let mut file = std::fs::File::create(path.absolute_path()?.to_file_path().unwrap())
+            .map_err(KernelError::from)?;
+        let mut writer = StreamingDeletionVectorWriter::new(&mut file);
+        let mut dv = KernelDeletionVector::new();
+        dv.add_deleted_row_indexes([row_index as u64]);
+        let descriptor = writer.write_deletion_vector(dv)?.to_descriptor(&path);
+        writer.finalize()?;
+        if !data_change {
+            txn.stage_file_additions_ref(write_file("copied.parquet", &rows.slice(row_index, 1))?)?;
+        }
+        Some(json!({"path": source, "deletionVector": descriptor}))
+    } else {
+        None
+    };
+    let descriptors = stage_descriptors(&executor, request)?;
+    for batch in scan.scan_metadata(&engine)? {
+        let files = retain_scan_files(&executor, batch?)?;
+        let staged = txn.stage_deletion_vector_updates_ref(descriptors.clone(), files);
+        if !dv_enabled {
+            assert_result_error_with_message(staged, expected.unwrap());
+            assert!(txn.staged_data_changes.dv_updates.is_empty());
+            return Ok(());
+        }
+        staged?;
     }
-    staged?;
+    // THEN: append-only rejects a deletion. Both a no-op and a reorg preserve every visible row.
     let result = txn.commit_declarative(&engine, &FileSystemCommitter);
     if let Some(expected) = expected {
         assert_result_error_with_message(result, expected);
     } else {
-        result?.unwrap_committed();
+        let snapshot = result?.unwrap_post_commit_snapshot();
+        let mut ids = Vec::new();
+        for batch in snapshot.scan_builder().build()?.execute(Arc::new(engine))? {
+            let batch = batch?.try_into_record_batch()?;
+            ids.extend_from_slice(batch["id"].as_primitive::<Int64Type>().values());
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, [10, 20, 30, 40, 50]);
     }
     Ok(())
 }

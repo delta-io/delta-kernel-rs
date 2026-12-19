@@ -93,6 +93,7 @@ impl<S> Transaction<S, Declarative> {
             self.stats_schema()?.as_ref(),
             dv_updates.as_ref(),
         )?;
+        self.validate_removal_dependent_guards(num_dv_updates > 0)?;
 
         // === Action generation ===
         let nonfile = self.prepare_nonfile_actions(engine)?;
@@ -422,24 +423,26 @@ impl Transaction<UpdateTable, Declarative> {
     /// unique file paths within each input relation and use the same structured stats schema
     /// across DV staging calls. Only paths present in both relations in the same
     /// call produce updates.
-    /// The replacement Add preserves the file's row-tracking metadata and sets
-    /// `stats.tightBounds` to false.
+    /// The replacement Add sets `stats.tightBounds` to false.
     /// Staging does not execute the relations or validate their rows. Errors leave previously
     /// staged relations unchanged.
     ///
     /// # Arguments
     ///
     /// * `new_dv_descriptors` - A relation with a string `path` column and a `deletionVector`
-    ///   column containing the new [`DeletionVectorDescriptor`] for each file. The caller must
-    ///   encode the descriptor path according to its storage type.
+    ///   column containing a non-null replacement [`DeletionVectorDescriptor`] for each file. The
+    ///   replacement DV must include all previously deleted rows. Encode the descriptor path
+    ///   according to its storage type.
     /// * `existing_data_files` - Selected [scan metadata](crate::scan::Scan::scan_metadata) rows
-    ///   covering every requested path. The nullable `stats_parsed` struct must include a LONG
-    ///   `numRecords` with the accurate physical row count. If present, `tightBounds` must be
-    ///   BOOLEAN. The scan stats schema is independent of the schema for newly staged Adds. Request
-    ///   [all indexed stats](crate::scan::StatsOptions::all_struct) and [include any additional
-    ///   clustering columns](crate::scan::StatsOptions::all_struct_with_extra_indexed). Both
-    ///   actions serialize the supplied struct, including additional fields at any struct level.
-    ///   The JSON `stats` and `partitionValues_parsed` columns are optional.
+    ///   covering every requested path. On row-tracked tables, preserve the file's non-negative
+    ///   `baseRowId` and `defaultRowCommitVersion` in `fileConstantValues`. Supply the physical row
+    ///   count in `stats_parsed.numRecords` (LONG) and, if present, a BOOLEAN `tightBounds`. The
+    ///   scan stats schema is independent of the schema for newly staged Adds. Request [all indexed
+    ///   stats](crate::scan::StatsOptions::all_struct) and [include any additional clustering
+    ///   columns](crate::scan::StatsOptions::all_struct_with_extra_indexed). Both actions serialize
+    ///   only `stats_parsed`, including additional fields at any struct level. Fields present only
+    ///   in the JSON `stats` are lost. The JSON `stats` and `partitionValues_parsed` columns are
+    ///   optional.
     ///
     /// See [`Declarative`] for the lifetime requirements of both relations.
     pub fn stage_deletion_vector_updates_ref(
@@ -1272,7 +1275,6 @@ mod tests {
         assert_eq!(txn.staged_data_changes.has_adds(), add_files);
         assert_eq!(txn.staged_data_changes.has_removes(), remove_files);
         assert_eq!(txn.staged_data_changes.has_dv_inputs(), update_dvs);
-        assert_eq!(txn.staged_data_changes.has_dv_updates(), update_dvs);
         Ok(())
     }
 
