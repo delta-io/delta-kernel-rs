@@ -30,7 +30,7 @@ from .record import (
     unavailable,
 )
 from .rubric import ConflictingJudgments, judge, policy_inputs
-from .schema import EvidenceError
+from .schema import EvidenceError, InvalidJudgment
 
 MAX_PACKET_BYTES = 1_750_000
 ASSESSMENT_SECONDS = 13 * 60
@@ -114,6 +114,11 @@ def _assess(record, packet, remaining):
         raise AssessmentFailure("evidence") from None
     except ConflictingJudgments:
         raise AssessmentFailure("conflict") from None
+    except InvalidJudgment as error:
+        # Only validator-authored diagnostics are safe to log. Decoder and CLI errors can
+        # contain model output, PR text or other untrusted data.
+        print(f"Rejected assessment: {error}")
+        raise AssessmentFailure("invalid") from None
     except (ValueError, KeyError, TypeError, RecursionError):
         raise AssessmentFailure("invalid") from None
 
