@@ -1573,6 +1573,68 @@ fn timestamp_ntz() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The `type-widening` table records `byte -> decimal(4,1)` and `short -> decimal(6,1)`, which a
+/// `typeWidening-preview` writer allowed but readers reject, so it fails to load.
+#[test]
+fn type_widening_table_with_narrow_preview_decimals_fails_to_load() {
+    // GIVEN: the `type-widening` golden table, whose `byte_decimal` column records
+    // `byte -> decimal(4,1)`.
+    let path = std::fs::canonicalize("./tests/data/type-widening/").unwrap();
+    let url = Url::from_directory_path(path).unwrap();
+    let engine = test_utils::create_default_engine(&url).unwrap();
+    // WHEN: a snapshot and a change data feed of the table are loaded.
+    let snapshot = Snapshot::builder_for(url.clone()).build(engine.as_ref());
+    let change_feed =
+        delta_kernel::table_changes::TableChanges::try_new(url, engine.as_ref(), 0, None);
+    // THEN: both fail with DELTA_UNSUPPORTED_TYPE_CHANGE_IN_SCHEMA for the first such column.
+    for result in [snapshot.map(|_| ()), change_feed.map(|_| ())] {
+        let Err(delta_kernel::Error::Delta(error)) = result else {
+            panic!("expected a Delta error, got {result:?}");
+        };
+        assert_eq!(
+            error.condition(),
+            delta_kernel::DeltaErrorCondition::DeltaUnsupportedTypeChangeInSchema
+        );
+        assert_eq!(error.parameters()[0].value(), "byte_decimal");
+    }
+}
+
+/// A copy of the `type-widening` table without `byte_decimal` and `short_decimal`, so its other
+/// widenings can be read.
+fn type_widening_table_without_narrow_decimals() -> tempfile::TempDir {
+    let table = tempfile::tempdir().unwrap();
+    test_utils::copy_directory(
+        std::path::Path::new("./tests/data/type-widening/"),
+        table.path(),
+    )
+    .unwrap();
+    for entry in std::fs::read_dir(table.path().join("_delta_log")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let commit: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let mut action: serde_json::Value = serde_json::from_str(line).unwrap();
+                if let Some(schema_string) = action.pointer_mut("/metaData/schemaString") {
+                    let mut schema: serde_json::Value =
+                        serde_json::from_str(schema_string.as_str().unwrap()).unwrap();
+                    let fields = schema["fields"].as_array_mut().unwrap();
+                    fields.retain(|field| {
+                        field["name"] != "byte_decimal" && field["name"] != "short_decimal"
+                    });
+                    *schema_string = serde_json::Value::String(schema.to_string());
+                }
+                action.to_string()
+            })
+            .collect();
+        std::fs::write(&path, commit.join("\n")).unwrap();
+    }
+    table
+}
+
 #[test]
 fn type_widening_basic() -> Result<(), Box<dyn std::error::Error>> {
     let expected = vec![
@@ -1593,7 +1655,8 @@ fn type_widening_basic() -> Result<(), Box<dyn std::error::Error>> {
         "date_timestamp_ntz",
     ]);
 
-    read_table_data_str("./tests/data/type-widening/", select_cols, None, expected)
+    let table = type_widening_table_without_narrow_decimals();
+    read_table_data_str(table.path().to_str().unwrap(), select_cols, None, expected)
 }
 
 #[tokio::test]
@@ -1696,28 +1759,25 @@ async fn array_element_type_widening_reads_older_files() -> Result<(), Box<dyn s
 #[test]
 fn type_widening_decimal() -> Result<(), Box<dyn std::error::Error>> {
     let expected = vec![
-        "+----------------------------+-------------------------------+--------------+---------------+--------------+----------------------+",
-        "| decimal_decimal_same_scale | decimal_decimal_greater_scale | byte_decimal | short_decimal | int_decimal  | long_decimal         |",
-        "+----------------------------+-------------------------------+--------------+---------------+--------------+----------------------+",
-        "| 123.45                     | 67.89000                      | 1.0          | 2.0           | 3.0          | 4.0                  |",
-        "| 12345678901234.56          | 12345678901.23456             | 123.4        | 12345.6       | 1234567890.1 | 123456789012345678.9 |",
-        "+----------------------------+-------------------------------+--------------+---------------+--------------+----------------------+",
+        "+----------------------------+-------------------------------+--------------+----------------------+",
+        "| decimal_decimal_same_scale | decimal_decimal_greater_scale | int_decimal  | long_decimal         |",
+        "+----------------------------+-------------------------------+--------------+----------------------+",
+        "| 123.45                     | 67.89000                      | 3.0          | 4.0                  |",
+        "| 12345678901234.56          | 12345678901.23456             | 1234567890.1 | 123456789012345678.9 |",
+        "+----------------------------+-------------------------------+--------------+----------------------+",
     ];
     let select_cols: Option<&[&str]> = Some(&[
         "decimal_decimal_same_scale",
         "decimal_decimal_greater_scale",
-        "byte_decimal",
-        "short_decimal",
         "int_decimal",
         "long_decimal",
     ]);
-    read_table_data_str("./tests/data/type-widening/", select_cols, None, expected)
+    let table = type_widening_table_without_narrow_decimals();
+    read_table_data_str(table.path().to_str().unwrap(), select_cols, None, expected)
 }
 
 #[rstest::rstest]
 #[case::decimal_greater_scale("decimal_decimal_greater_scale", 6_789_000, 20, 5)]
-#[case::byte_decimal("byte_decimal", 10, 4, 1)]
-#[case::short_decimal("short_decimal", 20, 6, 1)]
 #[case::int_decimal("int_decimal", 30, 11, 1)]
 #[case::long_decimal("long_decimal", 40, 21, 1)]
 fn type_widening_decimal_predicate_keeps_older_scale_file(
@@ -1727,8 +1787,8 @@ fn type_widening_decimal_predicate_keeps_older_scale_file(
     #[case] scale: u8,
     #[values(false, true)] use_scan_metadata: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::fs::canonicalize("./tests/data/type-widening/")?;
-    let url = Url::from_directory_path(path).unwrap();
+    let table = type_widening_table_without_narrow_decimals();
+    let url = Url::from_directory_path(table.path()).unwrap();
     let engine = test_utils::create_default_engine(&url)?;
     let snapshot = Snapshot::builder_for(url.clone()).build(engine.as_ref())?;
     let field = snapshot.schema().field(column).unwrap().clone();
