@@ -10,6 +10,7 @@ use delta_kernel_derive::internal_api;
 use crate::Version;
 #[cfg(feature = "default-engine-base")]
 use crate::arrow::error::ArrowError;
+use crate::expressions::ColumnName;
 #[cfg(feature = "default-engine-base")]
 use crate::object_store;
 use crate::schema::{DataType, StructType};
@@ -569,6 +570,18 @@ pub enum KernelError {
     /// Schema mismatch has occurred or invalid/not-kernel-supported schema used somewhere
     #[error("Schema error: {0}")]
     Schema(String),
+
+    /// A recorded change that isn't a type widening the protocol allows. It is the source of the
+    /// `DELTA_UNSUPPORTED_TYPE_CHANGE_IN_SCHEMA` error, so engines can render their own message.
+    #[error("Unsupported type change of field {field_path}: {from_type} -> {to_type}")]
+    UnsupportedTypeChange {
+        /// Path of the changed column.
+        field_path: ColumnName,
+        /// The type before the change.
+        from_type: Box<DataType>,
+        /// The type after the change.
+        to_type: Box<DataType>,
+    },
 
     /// Validation error for file statistics (e.g., missing required clustering column stats)
     #[error("Stats validation error: {0}")]
