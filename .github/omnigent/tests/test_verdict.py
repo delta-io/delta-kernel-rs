@@ -273,6 +273,44 @@ class FinalReviewTest(unittest.TestCase):
              ("PUT", "repos/delta-io/delta-kernel-rs/pulls/7/reviews/91/dismissals")],
         )
 
+        # GIVEN: Ambiguous POST with unchanged head re-raises post_error without any PUT.
+        with self.subTest("ambiguous post head unchanged"), \
+             patch.object(gate, "snapshot", return_value=self.discussion), \
+             patch.object(gate.GitHub, "read", return_value={"head": {"sha": HEAD}}), \
+             patch.object(gate.GitHub, "pages") as pages, \
+             patch.object(gate.GitHub, "write",
+                          side_effect=gate.PublicationError("timeout")) as write, \
+             self.assertRaises(gate.PublicationError) as ctx:
+            self.run_main("approve")
+        self.assertIn("timeout", str(ctx.exception))
+        self.assertEqual(len(write.call_args_list), 1)
+        pages.assert_not_called()
+
+        # GIVEN: Ambiguous POST, moved head, and unresolved cleanup (empty list, list error, PUT fail).
+        for name, pages_effect, put_error in (
+                ("ambiguous empty list", lambda _p: [[]], False),
+                ("ambiguous list error", gate.PublicationError("list fail"), False),
+                ("ambiguous put error", lambda _p: accepted, True)):
+            post_err = gate.PublicationError("response lost")
+
+            def _write(method, _path, _payload, err=post_err, fail_put=put_error):
+                if method == "POST":
+                    raise err
+                if fail_put:
+                    raise gate.PublicationError("put fail")
+                return {}
+
+            with self.subTest(name), \
+                 patch.object(gate, "snapshot", return_value=self.discussion), \
+                 patch.object(gate.GitHub, "read", return_value={"head": {"sha": moved}}), \
+                 patch.object(gate.GitHub, "pages", side_effect=pages_effect), \
+                 patch.object(gate.GitHub, "write", side_effect=_write), \
+                 self.assertRaises(RuntimeError) as ctx:
+                self.run_main("approve")
+            self.assertIs(type(ctx.exception), RuntimeError)
+            self.assertIs(ctx.exception.__cause__, post_err)
+            self.assertIn("may still be active; dismiss it manually", str(ctx.exception))
+
         # GIVEN: Definite POST rejection (ambiguous=False) skips recheck and self-dismissal.
         with self.subTest("definite rejection"), \
              patch.object(gate, "snapshot", return_value=self.discussion), \
@@ -285,7 +323,7 @@ class FinalReviewTest(unittest.TestCase):
         read.assert_not_called()
         pages.assert_not_called()
 
-        # GIVEN: Missing review id falls back to listing reviews; failed PUT reports unresolved.
+        # GIVEN: Missing review id falls back to listing; empty/failing list and failed PUT report unresolved.
         with self.subTest("missing id"), \
              patch.object(gate, "snapshot", return_value=self.discussion), \
              patch.object(gate.GitHub, "read", return_value={"head": {"sha": moved}}), \
@@ -298,6 +336,17 @@ class FinalReviewTest(unittest.TestCase):
             [("POST", "repos/delta-io/delta-kernel-rs/pulls/7/reviews"),
              ("PUT", "repos/delta-io/delta-kernel-rs/pulls/7/reviews/91/dismissals")],
         )
+        for name, pages_effect in (
+                ("missing id empty list", lambda _p: [[]]),
+                ("missing id list error", gate.PublicationError("list fail"))):
+            with self.subTest(name), \
+                 patch.object(gate, "snapshot", return_value=self.discussion), \
+                 patch.object(gate.GitHub, "read", return_value={"head": {"sha": moved}}), \
+                 patch.object(gate.GitHub, "pages", side_effect=pages_effect), \
+                 patch.object(gate.GitHub, "write", return_value={}) as write, \
+                 self.assertRaisesRegex(SystemExit, "may still be active; dismiss it manually"):
+                self.run_main("approve")
+            self.assertEqual(len(write.call_args_list), 1)
         with self.subTest("dismiss put fails"), \
              patch.object(gate, "snapshot", return_value=self.discussion), \
              patch.object(gate.GitHub, "read", return_value={"head": {"sha": moved}}), \
@@ -390,12 +439,14 @@ class FinalReviewTest(unittest.TestCase):
                 raise gate.PublicationError("already dismissed")
             return {}
 
-        # WHEN / THEN: Both dismissals are attempted and RuntimeError reports the failed ID.
+        # WHEN / THEN: Both dismissals are attempted; RuntimeError reports only the failed ID + cause.
         with patch.object(gate.GitHub, "read", return_value=pr), \
              patch.object(gate.GitHub, "pages", return_value=reviews), \
              patch.object(gate.GitHub, "write", side_effect=fake_write), \
-             self.assertRaisesRegex(RuntimeError, "10"):
+             self.assertRaises(RuntimeError) as ctx:
             self.run_main("dismiss")
+        self.assertIn("10 (already dismissed)", str(ctx.exception))
+        self.assertNotIn("14", str(ctx.exception))
         self.assertEqual(len(calls), 2)
 
     def test_dismiss_lists_reviews_before_reading_head_so_new_head_approval_is_kept(self):
@@ -445,6 +496,20 @@ class FinalReviewTest(unittest.TestCase):
             [(call.args[0], call.args[1]) for call in write.call_args_list],
             [("PUT", "repos/delta-io/delta-kernel-rs/pulls/7/reviews/10/dismissals")],
         )
+
+        # GIVEN: PR closes partway through dismissal (open before first PUT, closed before second).
+        states = iter([{"state": "open", "head": {"sha": HEAD}},
+                       {"state": "closed", "head": {"sha": HEAD}}])
+        # WHEN / THEN: Only review 10 is dismissed and dismissal stops cleanly when closed.
+        with patch.object(gate.GitHub, "pages", return_value=reviews), \
+             patch.object(gate.GitHub, "read", side_effect=lambda _p: next(states)), \
+             patch.object(gate.GitHub, "write") as write:
+            self.run_main("dismiss")
+        self.assertEqual(
+            [(call.args[0], call.args[1]) for call in write.call_args_list],
+            [("PUT", "repos/delta-io/delta-kernel-rs/pulls/7/reviews/10/dismissals")],
+        )
+        self.assertIn("closed during dismissal", self.printed)
 
     def test_dismiss_skips_closed_prs_and_rejects_empty_app_slug(self):
         # GIVEN: A closed PR that still has a stale verdict-App approval.
