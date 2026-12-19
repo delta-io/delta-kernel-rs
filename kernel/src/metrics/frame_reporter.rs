@@ -477,12 +477,18 @@ mod tests {
         });
         let callstacks = entered_callstacks(&events);
 
-        // Then: discovery and plan construction are both attributed to the scan.
+        // Root discovery and leaf schema resolution run separately under the scan.
         assert_contains_callstack(
             &callstacks,
             &[
                 "scan.declarative_metadata_scan_plan",
                 "checkpoint_info.resolve",
+            ],
+        );
+        assert_contains_callstack(
+            &callstacks,
+            &[
+                "scan.declarative_metadata_scan_plan",
                 "checkpoint_info.read_parquet_footer_schema",
             ],
         );
