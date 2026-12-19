@@ -211,6 +211,7 @@ def publish_findings(
     *, github: Any, repository: str, pr_number: int, head_sha: str, run_url: str,
     review_base_sha: str, report: dict, github_pr_patch: str, pr_change_patch: str | None,
     trusted_bot_logins: list[str], metadata_only: bool = False,
+    metadata_hash: str | None = None,
 ) -> dict[str, Any]:
     """Post or reuse finding comments and update the main AI review comment for one commit.
 
@@ -263,7 +264,14 @@ def publish_findings(
     source = {"head_sha": head_sha, "run_url": run_url}
     if metadata_only:
         source["metadata_only"] = True
-    main = next((item for item in issues if _metadata(item, _MAIN_MARKER) == source), None)
+    if metadata_hash:
+        source["metadata_hash"] = metadata_hash
+    run_key = {"head_sha": head_sha, "run_url": run_url}
+    main = next((
+        item for item in issues
+        if (meta := _metadata(item, _MAIN_MARKER))
+        and {k: meta.get(k) for k in run_key} == run_key
+    ), None)
     main_marker = f"<!-- ai-review-main {json.dumps(source, sort_keys=True)} -->"
     if main is None:
         provisional = (
@@ -458,6 +466,7 @@ def main() -> None:
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--pr-number", type=int, required=True)
     parser.add_argument("--metadata-only", action="store_true")
+    parser.add_argument("--metadata-hash")
     args = parser.parse_args()
     report = json.loads(args.report.read_text())
     record = publish_findings(
@@ -471,6 +480,7 @@ def main() -> None:
         ),
         trusted_bot_logins=json.loads(args.trusted_bot_logins.read_text()),
         metadata_only=args.metadata_only,
+        metadata_hash=args.metadata_hash,
     )
     review_events.record("publication", complete=record["complete"])
     args.output.write_text(json.dumps(record, indent=2) + "\n")

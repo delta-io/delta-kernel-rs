@@ -3,11 +3,12 @@
 #
 # Post /verdict on a PR to verify the completed AI review of its current head and, if every
 # review thread and request is substantiated, submit a commit-pinned App approval. ai-review.yml
-# also calls this workflow automatically when a review finishes with zero findings (quiet on
-# withhold; PR failure comments are posted only for explicit /verdict or manual dispatch). Pushing
-# a new commit (synchronize) to a PR targeting the default branch automatically dismisses only
-# stale approvals from this App without touching human approvals or triggering a new AI review.
-# See "AI PR Verdict" in .github/omnigent/reviewer/README.md.
+# also calls this workflow automatically when a review finishes with zero Blockers and zero
+# Should Fixes, or on a clean unchanged shortcut (quiet on withhold; PR failure comments are
+# posted only for explicit /verdict or manual dispatch). Pushing a new commit (synchronize) to a
+# PR targeting the default branch automatically dismisses only stale approvals from this App
+# without touching human approvals or triggering a new AI review. See "AI PR Verdict" in
+# .github/omnigent/reviewer/README.md.
 #
 # Required repository secrets:
 #   LLM_API_KEY       Bearer token for the LLM gateway.

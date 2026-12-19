@@ -28,7 +28,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from review_incremental import (
     latest_reviewed_revision,
+    metadata_fingerprint,
     publication_findings,
+    review_has_no_severe_findings,
     revision_marker,
     select_review_diff,
 )
@@ -91,13 +93,13 @@ class IncrementalReviewTest(unittest.TestCase):
         self.calls.append((repository, base, head, diff))
         return self.diff if diff else self.comparison
 
-    def select(self, document=None, *, force_full=False):
+    def select(self, document=None, **kwargs):
         return select_review_diff(
             metadata=self.metadata,
             history=history() if document is None else document,
             full_diff="complete PR diff",
             compare=self.compare,
-            force_full=force_full,
+            **kwargs,
         )
 
     def assertFull(self, document=None):
@@ -126,6 +128,69 @@ class IncrementalReviewTest(unittest.TestCase):
         self.assertEqual(selection.reason, "unchanged_revision")
         self.assertIn("description", selection.scope)
         self.assertEqual(self.calls, [])
+
+    def test_same_head_and_matching_metadata_hash_shortcuts_review(self):
+        # GIVEN: A real main comment published with metadata_hash via finding_publication.
+        self.metadata["head"]["sha"] = OLD
+        meta_hash = metadata_fingerprint("fix: title", "description")
+        github = FakeGitHub()
+        publish(github, [], assessment="Looks good.", review_base_sha=BASE,
+                head_sha=OLD, metadata_hash=meta_hash)
+        published_body = github.issues[0]["body"]
+
+        def doc_with(body):
+            return {
+                "data": {"repository": {"pullRequest": {"comments": {"nodes": [{
+                    "author": {"login": "github-actions", "__typename": "Bot"},
+                    "createdAt": "2026-11-13T01:00:00Z",
+                    "body": body,
+                }]}}}}
+            }
+
+        # WHEN: select_review_diff runs on the same head with the same metadata_hash.
+        selection = self.select(doc_with(published_body), metadata_hash=meta_hash)
+        # THEN: It shortcuts with mode='unchanged' and records previous_clean=True.
+        self.assertEqual(selection.mode, "unchanged")
+        self.assertEqual(selection.reason, "unchanged_revision_and_metadata")
+        self.assertEqual(selection.diff, "")
+        self.assertTrue(selection.previous_clean)
+        self.assertEqual(self.calls, [])
+
+        # WHEN: Title/description changed, or a legacy baseline lacks metadata_hash, or force_full.
+        # THEN: Changed/legacy fall back to metadata_only; force_full runs full.
+        changed = metadata_fingerprint("fix: new title", "description")
+        self.assertEqual(
+            self.select(doc_with(published_body), metadata_hash=changed).mode, "metadata_only"
+        )
+        legacy_gh = FakeGitHub()
+        publish(legacy_gh, [], assessment="Looks good.", review_base_sha=BASE, head_sha=OLD)
+        self.assertEqual(
+            self.select(doc_with(legacy_gh.issues[0]["body"]), metadata_hash=meta_hash).mode,
+            "metadata_only",
+        )
+        self.assertEqual(
+            self.select(doc_with(published_body), metadata_hash=meta_hash, force_full=True).mode,
+            "full",
+        )
+
+    def test_review_has_no_severe_findings_checks_blockers_should_fixes_and_completeness(self):
+        # GIVEN / WHEN / THEN: 0/0/0 and 0/0/N pass; Blockers, Should Fixes, incomplete/missing fail.
+        for name, body, expected in (
+                ("0/0/0", "**\U0001F6D1 0 Blockers · \U0001F527 0 Should Fix "
+                          "· \U0001F4A1 0 Nits**", True),
+                ("0/0/2 nits", "**\U0001F6D1 0 Blockers · \U0001F527 0 Should Fix "
+                               "· \U0001F4A1 2 Nits**", True),
+                ("1 blocker", "**\U0001F6D1 1 Blocker · \U0001F527 0 Should Fix "
+                              "· \U0001F4A1 0 Nits**", False),
+                ("1 should fix", "**\U0001F6D1 0 Blockers · \U0001F527 1 Should Fix "
+                                 "· \U0001F4A1 0 Nits**", False),
+                ("incomplete", "Publication incomplete: x\n"
+                               "**\U0001F6D1 0 Blockers · \U0001F527 0 Should Fix "
+                               "· \U0001F4A1 0 Nits**", False),
+                ("counts unavailable", "Finding counts unavailable.", False),
+                ("no headline", "No headline present.", False)):
+            with self.subTest(name):
+                self.assertEqual(review_has_no_severe_findings(body), expected)
 
     def test_empty_update_on_new_head_still_requires_code_review(self):
         self.comparison["files"] = []
