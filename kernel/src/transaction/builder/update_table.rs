@@ -157,10 +157,10 @@ impl TransactionBuilder<UpdateTable> {
 impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Sets the complete target schema for the table.
     ///
-    /// Kernel matches each field of `schema` to the current schema by its column mapping ID, not
-    /// by its name. By name, a rename looks the same as a drop and an add. So the table must use
-    /// column mapping, in `name` or `id` mode. Both modes give each field an ID. A field of the
-    /// current schema whose ID is not in `schema` is dropped.
+    /// Kernel pairs each field of `schema` with the field of the current schema that has its column
+    /// mapping ID, not its name: by name, a rename looks the same as a drop and an add. So the
+    /// table must use column mapping, in `name` or `id` mode, which both give each field an ID. A
+    /// current field whose ID is not in `schema` is dropped.
     ///
     /// [`build`](Self::build) validates the target, and the commit writes the new schema in the
     /// Metadata action. For a data operation, [`Transaction::write_state`] uses the new schema. A
@@ -177,8 +177,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// - Make a field, an array element, or a map value nullable.
     /// - Reorder fields.
     ///
-    /// A field that stays must have the same metadata as in the current schema, for example the
-    /// same comment, default value, and `delta.typeChanges`.
+    /// A field that stays must keep its column mapping ID and physical name, and its metadata, for
+    /// example its comment, default value, and `delta.typeChanges`.
     ///
     /// # New fields
     ///
