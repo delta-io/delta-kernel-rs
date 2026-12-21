@@ -469,14 +469,14 @@ mod tests {
     // recombination, or a mis-dispatched nullable type. They build a throwaway in-memory engine.
     #[cfg(feature = "default-engine-base")]
     mod ffi {
-        use delta_kernel::schema::{DataType, PrimitiveType};
+        use delta_kernel::schema::{DataType, IntervalYearToMonthType, PrimitiveType};
         use rstest::rstest;
 
         use super::*;
         use crate::error::{ExternResult, FFIKernelError};
         use crate::ffi_test_utils::{ok_or_panic, recover_error};
-        use crate::kernel_string_slice;
         use crate::tests::get_default_engine;
+        use crate::{FfiIntervalYearToMonthType, kernel_string_slice};
 
         #[test]
         fn typed_wrappers_construct_expected_scalars() {
@@ -691,23 +691,23 @@ mod tests {
         #[rstest]
         #[case::year(
             "year_null",
-            crate::FfiIntervalYearToMonthType::IntervalYear,
-            delta_kernel::schema::IntervalYearToMonthType::IntervalYear
+            FfiIntervalYearToMonthType::IntervalYear,
+            IntervalYearToMonthType::IntervalYear
         )]
         #[case::month(
             "month_null",
-            crate::FfiIntervalYearToMonthType::IntervalMonth,
-            delta_kernel::schema::IntervalYearToMonthType::IntervalMonth
+            FfiIntervalYearToMonthType::IntervalMonth,
+            IntervalYearToMonthType::IntervalMonth
         )]
         #[case::year_to_month(
             "year_to_month_null",
-            crate::FfiIntervalYearToMonthType::IntervalYearToMonth,
-            delta_kernel::schema::IntervalYearToMonthType::IntervalYearToMonth
+            FfiIntervalYearToMonthType::IntervalYearToMonth,
+            IntervalYearToMonthType::IntervalYearToMonth
         )]
         fn null_interval_year_month_retains_qualifier(
             #[case] key: &str,
-            #[case] qualifier: crate::FfiIntervalYearToMonthType,
-            #[case] expected_qualifier: delta_kernel::schema::IntervalYearToMonthType,
+            #[case] qualifier: FfiIntervalYearToMonthType,
+            #[case] expected_qualifier: IntervalYearToMonthType,
         ) {
             // GIVEN: An empty partition-value map and an engine for decoding names.
             let engine = get_default_engine("memory:///partition_value_interval_null_test/");
