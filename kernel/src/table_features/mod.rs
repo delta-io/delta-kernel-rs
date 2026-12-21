@@ -30,6 +30,10 @@ use strum::{AsRefStr, Display as StrumDisplay, EnumCount, EnumIter, EnumString};
 pub(crate) use timestamp_ntz::{
     schema_contains_timestamp_ntz, validate_timestamp_ntz_feature_support,
 };
+pub(crate) use type_widening::{
+    TypeChange, check_recorded_type_changes, is_column_type_change_allowed,
+    validate_type_changes_readable,
+};
 
 use crate::actions::Protocol;
 use crate::expressions::Scalar;
@@ -44,6 +48,7 @@ mod column_mapping;
 mod geospatial;
 mod iceberg_compat;
 mod timestamp_ntz;
+mod type_widening;
 
 /// Minimum reader/writer protocol version that the kernel can handle.
 pub const MIN_VALID_RW_VERSION: i32 = 1;

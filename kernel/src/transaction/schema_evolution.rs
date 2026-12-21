@@ -42,6 +42,18 @@ pub(crate) enum SchemaOperation {
     },
     /// Change a column's nullability from NOT NULL to nullable.
     SetNullable { column: ColumnName },
+    /// Change the type of a primitive column, nested field, array element, or map key or value.
+    /// [`TableConfiguration::is_schema_operation_allowed`] checks it; building a transaction with
+    /// it fails.
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    ChangeType {
+        /// The column whose type changes.
+        column: ColumnName,
+        /// The type the caller expects the column to have now.
+        old_type: DataType,
+        /// The type to change it to.
+        new_type: DataType,
+    },
 }
 
 impl SchemaOperation {
@@ -222,6 +234,11 @@ pub(crate) fn apply_schema_operations(
                 set_field_nullable(root.struct_at_path(parent)?, leaf).map_err(|e| {
                     KernelError::generic(format!("Cannot set nullable on column '{column}': {e}"))
                 })?;
+            }
+            SchemaOperation::ChangeType { column, .. } => {
+                return Err(KernelError::unsupported(format!(
+                    "Changing the type of column '{column}' is not supported"
+                )));
             }
         }
 
