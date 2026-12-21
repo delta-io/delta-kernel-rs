@@ -1,6 +1,7 @@
 #[cfg(feature = "declarative-plans")]
 pub(crate) mod plans;
 pub(crate) mod recording_reads;
+pub(crate) mod shaped_parquet;
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -30,7 +31,6 @@ use crate::arrow::array::{
 use crate::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use crate::arrow::compute::concat_batches;
 use crate::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
-use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_conversion::{TryIntoArrow as _, parquet_field_id_metadata};
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::sync::SyncEngine;
@@ -142,9 +142,11 @@ pub(crate) fn is_io_event(event: &MetricEvent) -> bool {
         | MetricEvent::CrcReadSuccess(_)
         | MetricEvent::CrcReadFailure(_)
         | MetricEvent::LastCheckpointReadCompleted(_)
+        | MetricEvent::PublishCompleted(_)
         | MetricEvent::ChecksumWriteSuccess(_)
         | MetricEvent::ChecksumWriteFailure(_)
         | MetricEvent::ScanPlanGenerationCompleted(_)
+        | MetricEvent::DeclarativeCheckpointWriteCompleted(_)
         | MetricEvent::ScanMetadataCompleted(_) => false,
     }
 }
@@ -446,6 +448,7 @@ pub(crate) mod adaptive_metadata_fixtures {
         LastManifestCommit, Sidecar,
     };
     use crate::arrow::array::{Array as _, AsArray as _};
+    use crate::committer::FileSystemCommitter;
     use crate::content_tree::ContentTreeNodeEntry;
     use crate::content_tree::test_utils::write_manifest;
     use crate::engine_data::FilteredEngineData;
@@ -586,8 +589,8 @@ pub(crate) mod adaptive_metadata_fixtures {
         let engine = SyncEngine::in_memory();
         let schema = schema_ref! { nullable "id": INTEGER };
         let _ = create_table("memory:///", schema, "test", true)
-            .build(&engine, Box::new(FileSystemCommitter::new()))?
-            .commit(&engine)?;
+            .build(&engine)?
+            .commit(&engine, &FileSystemCommitter)?;
         let table_root = Snapshot::builder_for("memory:///")
             .build(&engine)?
             .table_root()
@@ -842,7 +845,7 @@ pub(crate) mod adaptive_metadata_fixtures {
             .unwrap();
         let mut txn = write_transaction(engine, snapshot.clone());
         if let Some(adds) = adds {
-            txn.add_files(adds);
+            txn.stage_file_additions(adds);
         }
         if !removes.is_empty() {
             // The removed files are not rewritten, so there are no row IDs to preserve.
@@ -864,7 +867,7 @@ pub(crate) mod adaptive_metadata_fixtures {
                     })
                     .collect();
                 removed += selection.iter().filter(|selected| **selected).count();
-                txn.remove_files(FilteredEngineData::try_new(batch, selection).unwrap());
+                txn.stage_file_removals(FilteredEngineData::try_new(batch, selection).unwrap());
             }
             assert_eq!(
                 removed,
@@ -872,7 +875,7 @@ pub(crate) mod adaptive_metadata_fixtures {
                 "not every file in {removes:?} is live"
             );
         }
-        txn.commit(engine)
+        txn.commit(engine, &FileSystemCommitter)
             .unwrap()
             .unwrap_committed()
             .commit_version()
@@ -903,7 +906,7 @@ pub(crate) mod adaptive_metadata_fixtures {
         write_transaction(engine, snapshot)
             .with_root_manifest_file(file)
             .unwrap()
-            .commit(engine)
+            .commit(engine, &FileSystemCommitter)
             .unwrap()
             .unwrap_committed()
             .commit_version()
@@ -929,7 +932,7 @@ pub(crate) mod adaptive_metadata_fixtures {
     fn write_transaction(engine: &SyncEngine, snapshot: SnapshotRef) -> Transaction {
         snapshot
             .update_table(UpdateTableOperation::Write, "test", true)
-            .build(engine, Box::new(FileSystemCommitter::new()))
+            .build(engine)
             .unwrap()
     }
 }
@@ -1747,7 +1750,7 @@ pub(crate) fn setup_column_mapping_txn(
 
     let txn = create_table("memory:///test_table", schema, "DefaultEngine", true)
         .with_table_properties([("delta.columnMapping.mode", mode_str)])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build(engine.as_ref())?;
     Ok((engine, txn))
 }
 

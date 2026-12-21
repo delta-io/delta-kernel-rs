@@ -85,7 +85,7 @@ pub(crate) static ADD_DV_HELPER_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 };
 
 /// Builds `Add.deletionVector` (schema [`DeletionVectorDescriptor::to_schema`]) from a content
-/// entry's `deletionVector` column plus the [`ADD_DV_HELPER_SCHEMA`] columns: the inverse of
+/// entry's `deletion_vector` column plus the [`ADD_DV_HELPER_SCHEMA`] columns: the inverse of
 /// [`extract_deletion_vector_content`].
 ///
 /// The descriptor is null for every entry [`AddDeletionVectorColumns`] pushed as null, and is
@@ -113,12 +113,12 @@ pub(crate) fn add_deletion_vector_expression() -> Expression {
             ),
             dv_field(DV_INFO_CARDINALITY),
         ],
-        // Keyed off the storage type helper, not `deletionVector`: row visitors read leaves
+        // Keyed off the storage type helper, not `deletion_vector`: row visitors read leaves
         // without the parent's null mask, so the descriptor must be null exactly where its
         // `storageType` leaf is, including for entries the caller drops.
         Expression::from(Expression::column([DV_STORAGE_TYPE_HELPER]).is_not_null()),
     );
-    // Engines need not null out the leaves of a null `deletionVector` struct, and CASE evaluates a
+    // Engines need not null out the leaves of a null `deletion_vector` struct, and CASE evaluates a
     // branch only on the rows it selects, so the strict casts see only real deletion vectors.
     Expression::case_when(
         [(Expression::column([DV_INFO]).is_not_null(), descriptor)],
@@ -135,7 +135,7 @@ pub(crate) struct AddDeletionVectorColumns {
 }
 
 impl AddDeletionVectorColumns {
-    /// Validates the next entry's AMT `deletionVector` struct, read from `getters` in
+    /// Validates the next entry's AMT `deletion_vector` struct, read from `getters` in
     /// [`DV_INFO_COLUMNS`] order, and appends its row. Returns whether the entry has a deletion
     /// vector; a null struct appends a null row.
     pub(crate) fn try_push<'a>(
@@ -151,7 +151,7 @@ impl AddDeletionVectorColumns {
             )));
         }
         // `location` is a required field of the struct, so it reads null iff the whole
-        // `deletionVector` struct is null.
+        // `deletion_vector` struct is null.
         let Some(location) = getters[0].get_opt(row, LOCATION)? else {
             self.push_null();
             return Ok(false);
@@ -196,7 +196,7 @@ impl AddDeletionVectorColumns {
         if has_key_metadata {
             return Err(KernelError::unsupported(format!(
                 "Encrypted deletion vectors are not supported (deletion vector '{location}' has \
-                 keyMetadata)"
+                 {KEY_METADATA})"
             )));
         }
         let invalid = |message: String| {
@@ -209,7 +209,7 @@ impl AddDeletionVectorColumns {
         }
         if size_in_bytes < 8 {
             return Err(invalid(format!(
-                "sizeInBytes {size_in_bytes} is not a valid Iceberg blob size"
+                "{DV_INFO_SIZE_IN_BYTES} {size_in_bytes} is not a valid Iceberg blob size"
             )));
         }
         if cardinality < 0 {
@@ -847,7 +847,7 @@ mod tests {
     }
 
     /// Converts `info` back to the descriptor its `Add` carries, through
-    /// [`add_deletion_vector_expression`] over a batch of the entry's `deletionVector` column and
+    /// [`add_deletion_vector_expression`] over a batch of the entry's `deletion_vector` column and
     /// the helper columns. A trailing DV-less row checks that the descriptor (and so each of its
     /// leaves) is null there.
     fn descriptor_from_info(info: &DeletionVectorInfo) -> KernelResult<DeletionVectorDescriptor> {

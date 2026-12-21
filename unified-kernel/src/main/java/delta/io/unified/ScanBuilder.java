@@ -6,7 +6,7 @@ import delta.io.unified.schema.StructType;
 public interface ScanBuilder extends AutoCloseable {
     /**
      * Copies an opaque correlation ID into scan metrics. Replaces a previous ID; an empty string
-     * clears it. The ID is not propagated through serialized parallel scan state.
+     * clears it.
      *
      * @throws NullPointerException if the ID is null; the builder remains usable
      */

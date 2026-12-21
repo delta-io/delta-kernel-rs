@@ -32,12 +32,19 @@ pub fn load_all_workloads() -> Result<Vec<Workload>, Box<dyn std::error::Error>>
         (benchmarks_dir, get_required_tags())
     };
 
-    let table_directories = find_table_directories(&base_dir)?;
+    load_workloads(&base_dir, required_tags.as_deref())
+}
+
+fn load_workloads(
+    base_dir: &Path,
+    required_tags: Option<&[String]>,
+) -> Result<Vec<Workload>, Box<dyn std::error::Error>> {
+    let table_directories = find_table_directories(base_dir)?;
 
     let mut all_workloads = Vec::new();
 
     for table_dir in table_directories {
-        all_workloads.extend(load_specs_from_table(&table_dir, required_tags.as_deref())?);
+        all_workloads.extend(load_specs_from_table(&table_dir, required_tags)?);
     }
 
     Ok(all_workloads)
@@ -181,7 +188,42 @@ fn load_single_spec(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
+    use crate::registry::BenchRegistry;
+
+    #[test]
+    fn checked_in_registry_keys_match_real_workloads() {
+        // GIVEN: the checked-in registry and the unfiltered benchmark workload archive.
+        let base_dir = PathBuf::from(OUTPUT_FOLDER).join(BENCHMARKS_DIR_NAME);
+        if !base_dir.try_exists().unwrap() {
+            return;
+        }
+        let workloads = load_workloads(&base_dir, None).unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("bench-registry.json");
+
+        // WHEN: the registry is loaded and checked against the archive.
+        let registry = BenchRegistry::load_from_path(&path).unwrap();
+        registry.validate(&workloads).unwrap();
+
+        // THEN: every entry names an existing read workload instead of silently falling back.
+        let workload_keys: HashSet<_> = workloads
+            .iter()
+            .map(|workload| {
+                (
+                    workload.table_info.registry_table_key().unwrap(),
+                    workload.case_name.as_str(),
+                )
+            })
+            .collect();
+        for (table, case) in registry.keys() {
+            assert!(
+                workload_keys.contains(&(table, case)),
+                "registry key '{table}/{case}' matches no workload"
+            );
+        }
+    }
 
     #[test]
     fn test_get_required_tags() {
@@ -210,8 +252,7 @@ mod tests {
 
     #[test]
     fn load_specs_from_table_uses_directory_basename_not_table_info_name() {
-        // A remote `tablePath` skips the local `delta/` requirement, so only `tableInfo.json` and
-        // `specs/` are needed.
+        // GIVEN: a remote table with a label distinct from its workload directory.
         let root = tempfile::tempdir().unwrap();
         let table_dir = root.path().join("dirBasename");
         std::fs::create_dir_all(table_dir.join(SPECS_DIR_NAME)).unwrap();
@@ -234,7 +275,10 @@ mod tests {
         )
         .unwrap();
 
+        // WHEN: loading workload specs from that directory.
         let workloads = load_specs_from_table(&table_dir, None).unwrap();
+
+        // THEN: lookup uses the directory while the label and case name are preserved.
         assert_eq!(workloads.len(), 1);
         assert_eq!(
             workloads[0].table_info.registry_table_key(),

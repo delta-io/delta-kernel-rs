@@ -22,13 +22,12 @@ use crate::actions::{
     LOG_PROTOCOL_SCHEMA, LOG_REMOVE_SCHEMA, LOG_TXN_SCHEMA, Metadata, Protocol, SetTransaction,
     as_log_add_schema,
 };
-use crate::committer::{CommitMetadata, CommitResponse};
+use crate::committer::{CommitMetadata, CommitResponse, Committer};
 use crate::crc::FileStatsDelta;
 use crate::engine_data::FilteredEngineData;
 use crate::error::KernelError;
 use crate::expressions::{ArrayData, ColumnName, column_name};
 use crate::log_replay::HasSelectionVector;
-use crate::metrics::CommitFailureReason;
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::row_tracking::{RowTrackingDomainMetadata, RowTrackingVisitor};
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
@@ -65,8 +64,15 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     ///   transaction in case of a conflict so the user can retry, etc.)
     /// - Err(KernelError) indicates a non-retryable error (e.g. logic/validation error).
     ///
+    /// `committer` performs the atomic commit. Catalog-managed tables require a catalog committer
+    /// and path-based tables a non-catalog one, such as [`FileSystemCommitter`]. A retry of a
+    /// [`RetryableTransaction`] may pass the same committer again.
+    ///
     /// `ALTER TABLE` returns a validation error if any data-file batches or manifest writes are
     /// staged. Empty or fully unselected data-file batches are also rejected.
+    ///
+    /// [`FileSystemCommitter`]: crate::committer::FileSystemCommitter
+    /// [`RetryableTransaction`]: super::RetryableTransaction
     #[instrument(
         parent = &self.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -91,7 +97,11 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         ),
         err
     )]
-    pub fn commit(self, engine: &dyn Engine) -> Result<CommitResult<STATE>> {
+    pub fn commit(
+        self,
+        engine: &dyn Engine,
+        committer: &dyn Committer,
+    ) -> Result<CommitResult<STATE>> {
         let commit_start = Instant::now();
 
         // === Pre-commit validation ===
@@ -123,6 +133,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
 
         // === Commit ===
         let commit_metadata = self.create_commit_metadata(
+            committer,
             commit_version,
             kernel_commit_info.in_commit_timestamp,
             protocol,
@@ -131,12 +142,13 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         )?;
         let prepare_duration = commit_start.elapsed();
         let (commit_response, committer_duration) =
-            self.perform_commit(engine, actions, commit_metadata);
+            self.perform_commit(engine, committer, actions, commit_metadata);
 
         // === Result translation ===
         let post_commit_inputs = PostCommitInputs {
             commit_info: kernel_commit_info,
             dm_changes,
+            num_dv_updates: self.staged_data_changes.num_dv_updates as u64,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             checkpoint_action,
         };
@@ -145,6 +157,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             post_commit_inputs,
             prepare_duration,
             committer_duration,
+            Self::compute_file_stats,
         )
     }
 
@@ -177,13 +190,11 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         self
     }
 
-    /// Add files to include in this transaction. This API generally enables the engine to
-    /// add/append/insert data (files) to the table. Note that this API can be called multiple times
-    /// to add multiple batches.
+    /// Stages a batch of metadata for data files the connector has already written.
     ///
-    /// The base schema and supported optional columns for `add_metadata` are described by
-    /// [`Transaction::add_files_schema`].
-    pub fn add_files(&mut self, add_metadata: Box<dyn EngineData>) {
+    /// Each call appends a batch for inclusion in the commit. See [`Transaction::add_files_schema`]
+    /// for the required metadata and supported optional columns.
+    pub fn stage_file_additions(&mut self, add_metadata: Box<dyn EngineData>) {
         self.staged_data_changes
             .add_files_metadata
             .push(add_metadata.into());
@@ -198,73 +209,30 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     fn perform_commit(
         &self,
         engine: &dyn Engine,
+        committer: &dyn Committer,
         actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
         commit_metadata: CommitMetadata,
     ) -> (KernelResult<CommitResponse>, Duration) {
         let committer_start = Instant::now();
-        let commit_response = self.committer.commit(engine, actions, commit_metadata);
+        let commit_response = committer.commit(engine, actions, commit_metadata);
         (commit_response, committer_start.elapsed())
     }
 
-    /// Translates a commit response, retaining the transaction on recoverable failures.
-    /// File statistics are computed only when the committer reports success.
-    fn translate_commit_result(
-        self,
-        commit_response: KernelResult<CommitResponse>,
-        post_commit_inputs: PostCommitInputs,
-        prepare_duration: Duration,
-        committer_duration: Duration,
-    ) -> Result<CommitResult<STATE>> {
-        match commit_response {
-            Ok(CommitResponse::Committed { file_meta }) => {
-                let PostCommitInputs {
-                    commit_info,
-                    dm_changes,
-                    #[cfg(feature = "adaptive-metadata-in-dev")]
-                    checkpoint_action,
-                } = post_commit_inputs;
-                // TODO(#2717): the commit already succeeded atomically; the post-commit `?`
-                //              below must not fail the txn (and must not mislabel the metric).
-                let bin_boundaries = self
-                    .read_snapshot_opt
-                    .as_ref()
-                    .and_then(|snap| snap.get_file_stats_if_present())
-                    .and_then(|s| s.file_size_histogram)
-                    .map(|h| h.sorted_bin_boundaries);
-                let file_stats = FileStatsDelta::try_compute_for_txn(
-                    &self.staged_data_changes.add_files_metadata,
-                    &self.staged_data_changes.remove_files_metadata,
-                    &self.staged_data_changes.dv_matched_files,
-                    bin_boundaries.as_deref(),
-                )?;
-                self.record_commit_success_metrics(
-                    &file_stats,
-                    self.staged_data_changes.num_dv_updates as u64,
-                    prepare_duration,
-                    committer_duration,
-                );
-                let crc_delta = self.build_crc_delta(file_stats, commit_info, dm_changes)?;
-                Ok(CommitResult::Committed(self.into_committed(
-                    file_meta,
-                    crc_delta,
-                    #[cfg(feature = "adaptive-metadata-in-dev")]
-                    checkpoint_action,
-                )?))
-            }
-            Ok(CommitResponse::Conflict { version }) => {
-                tracing::Span::current()
-                    .record("failure_reason", CommitFailureReason::Conflict.as_ref());
-                Ok(CommitResult::Conflicted(self.into_conflicted(version)))
-            }
-            // TODO: we may want to be more or less selective about what is retryable (this is tied
-            // to the idea of "what kind of Errors should write_json_file return?")
-            Err(e) if matches!(e.without_backtrace(), KernelError::IOError(_)) => {
-                tracing::Span::current()
-                    .record("failure_reason", CommitFailureReason::RetryableIo.as_ref());
-                Ok(CommitResult::Retryable(self.into_retryable(e)))
-            }
-            Err(e) => Err(e.into()),
-        }
+    /// Computes file statistics using the read snapshot's histogram boundaries when available.
+    fn compute_file_stats(&self) -> KernelResult<Option<FileStatsDelta>> {
+        let bin_boundaries = self
+            .read_snapshot_opt
+            .as_ref()
+            .and_then(|snap| snap.get_file_stats_if_present())
+            .and_then(|s| s.file_size_histogram)
+            .map(|h| h.sorted_bin_boundaries);
+        FileStatsDelta::try_compute_for_txn(
+            &self.staged_data_changes.add_files_metadata,
+            &self.staged_data_changes.remove_files_metadata,
+            &self.staged_data_changes.dv_matched_files,
+            bin_boundaries.as_deref(),
+        )
+        .map(Some)
     }
 
     // Reject data-file removals / DV updates on appendOnly tables when `data_change` is true.
@@ -575,8 +543,8 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// Generates Remove actions from scan file metadata.
     ///
     /// This internal method transforms scan row metadata into Remove actions for the Delta log.
-    /// It's called during commit to process files staged via [`remove_files`] or files being
-    /// updated with new deletion vectors via [`update_deletion_vectors`].
+    /// It's called during commit to process files staged via [`stage_file_removals`] or files being
+    /// updated with new deletion vectors via [`stage_deletion_vector_updates`].
     ///
     /// # Parameters
     ///
@@ -589,8 +557,8 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     ///
     /// An iterator of FilteredEngineData containing Remove actions in the log schema format.
     ///
-    /// [`remove_files`]: Transaction::remove_files
-    /// [`update_deletion_vectors`]: Transaction::update_deletion_vectors
+    /// [`stage_file_removals`]: Transaction::stage_file_removals
+    /// [`stage_deletion_vector_updates`]: Transaction::stage_deletion_vector_updates
     #[instrument(name = "txn.gen_removes", skip_all, err)]
     fn generate_remove_actions<T>(
         &self,
@@ -705,7 +673,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use ::test_utils::get_column;
+    use ::test_utils::{get_column, read_actions_from_commit};
     use rstest::rstest;
 
     use super::*;
@@ -714,7 +682,7 @@ mod tests {
     };
     use crate::arrow::array::builder::{MapBuilder, MapFieldNames, StringBuilder};
     use crate::arrow::array::{
-        ArrayRef, BooleanArray, Int64Array, StringArray, StructArray, new_null_array,
+        Array, ArrayRef, BooleanArray, Int64Array, StringArray, StructArray, new_null_array,
     };
     use crate::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
     use crate::arrow::record_batch::RecordBatch;
@@ -730,8 +698,9 @@ mod tests {
     use crate::scan::log_replay::{
         FILE_CONSTANT_VALUES_NAME, PARTITION_VALUES_NAME, PATH_NAME, SIZE_NAME,
     };
-    use crate::schema::{MapType, StructField, column_name};
+    use crate::schema::{MapType, StructField, StructType, column_name};
     use crate::table_configuration::TableConfiguration;
+    use crate::table_features::ColumnMappingMode;
     use crate::table_properties::APPEND_ONLY;
     use crate::transaction::create_table::create_table;
     use crate::transaction::operation::UpdateTableOperation;
@@ -940,7 +909,7 @@ mod tests {
         let snapshot = Snapshot::builder_for(url).build(&engine)?;
         let txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", data_change)
-            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+            .build(&engine)?;
         Ok((engine, txn, tempdir))
     }
 
@@ -1032,7 +1001,7 @@ mod tests {
     fn stage_data_removal(txn: &mut Transaction, removal: DataRemoval, selection_vector: &[bool]) {
         let data = make_scan_files(selection_vector);
         match removal {
-            DataRemoval::RemoveFile => txn.remove_files(data),
+            DataRemoval::RemoveFile => txn.stage_file_removals(data),
             DataRemoval::DeletionVectorUpdate => {
                 let data = data.into();
                 txn.staged_data_changes.dv_matched_files.push(data)
@@ -1052,10 +1021,10 @@ mod tests {
             "test-engine",
             data_change,
         )
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
-        transaction.add_files(Box::new(ArrowEngineData::new(create_valid_add_file_batch(
-            false, /* all_nullable */
-        ))));
+        .build(&engine)?;
+        transaction.stage_file_additions(Box::new(ArrowEngineData::new(
+            create_valid_add_file_batch(false /* all_nullable */),
+        )));
 
         let (mut adds, _) = transaction.generate_adds(&engine, 0)?;
         let add = ArrowEngineData::try_from_engine_data(adds.next().expect("Add action")?)?;
@@ -1065,6 +1034,99 @@ mod tests {
             data_change
         );
         assert!(adds.next().is_none());
+        Ok(())
+    }
+
+    fn add_files_metadata_with_stats(
+        stats_schema: &StructType,
+        input: &str,
+    ) -> Box<dyn EngineData> {
+        let arrow_schema: ArrowSchema = stats_schema.try_into_arrow().unwrap();
+        let mut reader = crate::arrow::json::ReaderBuilder::new(Arc::new(arrow_schema))
+            .build(input.as_bytes())
+            .unwrap();
+        let stats = StructArray::from(reader.next().unwrap().unwrap());
+        let metadata = create_valid_add_file_batch(false);
+        let index = metadata.schema().index_of("stats").unwrap();
+        let mut fields = metadata.schema().fields().to_vec();
+        let mut columns = metadata.columns().to_vec();
+        fields[index] = Arc::new(crate::arrow::datatypes::Field::new(
+            "stats",
+            stats.data_type().clone(),
+            true,
+        ));
+        columns[index] = Arc::new(stats);
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+        Box::new(ArrowEngineData::new(batch))
+    }
+
+    #[rstest]
+    #[case::unmapped(ColumnMappingMode::None, "none")]
+    #[case::mapped(ColumnMappingMode::Name, "name")]
+    fn api_generated_collation_schema_serializes_both_bounds_with_physical_names(
+        #[case] mapping_mode: ColumnMappingMode,
+        #[case] mapping_property: &str,
+    ) -> Result<()> {
+        // GIVEN: an API-generated stats schema for a nested string, with optional column mapping.
+        let directory = tempfile::tempdir().map_err(KernelError::from)?;
+        let table_url = url::Url::from_directory_path(directory.path()).unwrap();
+        let engine = SyncEngine::new();
+        let mut transaction = create_table(
+            table_url.as_str(),
+            schema_ref! { nullable "logical.with.dot": { nullable "name": STRING } },
+            "test",
+            true,
+        )
+        .with_table_properties([
+            ("delta.columnMapping.mode", mapping_property),
+            ("delta.feature.collations", "supported"),
+        ])
+        .build(&engine)?;
+        let logical_schema = transaction.effective_table_config.logical_schema_ref();
+        let parent = logical_schema.field("logical.with.dot").unwrap();
+        let DataType::Struct(children) = parent.data_type() else {
+            panic!("expected struct");
+        };
+        let physical_parent = parent.physical_name(mapping_mode).to_owned();
+        let physical_child = children
+            .field("name")
+            .unwrap()
+            .physical_name(mapping_mode)
+            .to_owned();
+        if mapping_mode == ColumnMappingMode::Name {
+            assert_ne!(physical_parent, "logical.with.dot");
+            assert_ne!(physical_child, "name");
+        }
+        let stats_schema = transaction.stats_schema_with_collations(&["ICU.en_US.72".into()])?;
+        let input = serde_json::json!({
+            "numRecords": 2,
+            "statsWithCollation": {"ICU.en_US.72": {
+                "minValues": {(physical_parent.as_str()): {(physical_child.as_str()): "Alice"}},
+                "maxValues": {(physical_parent.as_str()): {(physical_child.as_str()): "Zoe"}}
+            }}
+        });
+        // WHEN: typed add-files metadata uses the exact schema returned by the new API.
+        transaction.stage_file_additions(add_files_metadata_with_stats(
+            &stats_schema,
+            &input.to_string(),
+        ));
+        transaction
+            .commit(&engine, &FileSystemCommitter)?
+            .unwrap_committed();
+
+        // THEN: both collation bounds survive under the mapped physical path.
+        let adds = read_actions_from_commit(&table_url, 0, "add").unwrap();
+        let stats: serde_json::Value =
+            serde_json::from_str(adds[0]["stats"].as_str().unwrap()).map_err(KernelError::from)?;
+        let collation = &stats["statsWithCollation"]["ICU.en_US.72"];
+        assert_eq!(
+            collation["minValues"][&physical_parent][&physical_child],
+            "Alice"
+        );
+        assert_eq!(
+            collation["maxValues"][&physical_parent][&physical_child],
+            "Zoe"
+        );
         Ok(())
     }
 
@@ -1222,7 +1284,7 @@ mod tests {
         let (engine, snapshot) = non_dv_table();
         let txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(&engine, Box::new(FileSystemCommitter::new()))
+            .build(&engine)
             .unwrap()
             .with_clustering_columns_for_test(vec![column_name!("value")]);
 
@@ -1241,7 +1303,7 @@ mod tests {
         let (engine, snapshot) = non_dv_table();
         let txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(&engine, Box::new(FileSystemCommitter::new()))
+            .build(&engine)
             .unwrap()
             // Enable clustering columns for this test
             .with_clustering_columns_for_test(vec![column_name!("value")]);
@@ -1269,7 +1331,7 @@ mod tests {
         let (engine, snapshot) = non_dv_table();
         let txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(&engine, Box::new(FileSystemCommitter::new()))
+            .build(&engine)
             .unwrap()
             // Enable clustering columns for this test
             .with_clustering_columns_for_test(vec![column_name!("value")]);
@@ -1291,7 +1353,7 @@ mod tests {
         let (engine, snapshot) = non_dv_table();
         let txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(&engine, Box::new(FileSystemCommitter::new()))
+            .build(&engine)
             .unwrap();
         // No clustering columns set (default)
 

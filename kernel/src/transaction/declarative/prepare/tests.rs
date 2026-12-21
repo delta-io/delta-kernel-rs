@@ -8,7 +8,7 @@ use crate::arrow::array::RecordBatch;
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::EngineDataArrowExt;
 use crate::engine::sync::SyncEngine;
-use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
+use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::Predicate;
 use crate::plans::{Operation, PlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
@@ -22,7 +22,7 @@ use crate::transaction::declarative::test_utils::{
 use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
 
 fn action_batches(
-    executor: &ScopedSyncPlanExecutor,
+    executor: &SyncPlanExecutor,
     actions: &[RelationRef],
     name: &str,
     columns: &[&str],
@@ -98,7 +98,7 @@ fn assembles_create_actions_with_commit_info_first(
     // GIVEN: A row-tracking create transaction stages add relations with matching schemas.
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let mut txn = create_table(
         tempdir.path().to_string_lossy(),
         schema_ref! { not_null "physical.id": LONG },
@@ -111,7 +111,7 @@ fn assembles_create_actions_with_commit_info_first(
     ])
     .with_transaction_id("app", 7)
     .with_execution_mode::<Declarative>()
-    .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    .build(&engine)?;
     txn.commit_timestamp = 1000;
     for rows in [first, second] {
         if !rows.is_empty() {
@@ -120,7 +120,7 @@ fn assembles_create_actions_with_commit_info_first(
                 .cloned()
                 .map(|action| action.with_tags(json!({"key": "value"})))
                 .collect::<Vec<_>>();
-            txn.add_files_ref(make_ref(&executor, &actions)?)?;
+            txn.stage_file_additions_ref(make_ref(&executor, &actions)?)?;
         }
     }
 
@@ -219,7 +219,7 @@ fn rejects_add_relations_with_different_optional_columns(
     // GIVEN: Staged adds differ in their optional columns.
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let mut txn = create_table(
         tempdir.path().to_string_lossy(),
         schema_ref! { not_null "physical.id": LONG },
@@ -228,12 +228,12 @@ fn rejects_add_relations_with_different_optional_columns(
     )
     .with_table_properties([("delta.enableRowTracking", row_tracking.to_string())])
     .with_execution_mode::<Declarative>()
-    .build(&engine, Box::new(FileSystemCommitter::new()))?;
-    txn.add_files_ref(make_ref(
+    .build(&engine)?;
+    txn.stage_file_additions_ref(make_ref(
         &executor,
         &[add_with_stats("a", Stats::with_num_records(3))],
     )?)?;
-    txn.add_files_ref(make_ref(
+    txn.stage_file_additions_ref(make_ref(
         &executor,
         &[add_with_stats("b", Stats::with_num_records(2)).with_tags(json!({"key": "value"}))],
     )?)?;
@@ -249,12 +249,12 @@ fn rejects_add_relations_with_different_optional_columns(
 #[test]
 fn assembles_append_without_row_tracking_fields() -> Result<()> {
     let (engine, snapshot, _table_dir) = load_test_table("table-without-dv-small")?;
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_execution_mode::<Declarative>()
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
-    txn.add_files_ref(make_ref(
+        .build(engine.as_ref())?;
+    txn.stage_file_additions_ref(make_ref(
         &executor,
         &[add_with_stats("new.parquet", Stats::with_num_records(3))
             .with_stats_schema(txn.stats_schema()?)],
@@ -307,7 +307,7 @@ fn rejects_invalid_num_records_when_assigning_row_ids(#[case] stats: Stats) -> R
     // GIVEN: One staged add has missing or negative row-count statistics.
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let mut txn = create_table(
         tempdir.path().to_string_lossy(),
         schema_ref! { not_null "id": LONG },
@@ -316,9 +316,9 @@ fn rejects_invalid_num_records_when_assigning_row_ids(#[case] stats: Stats) -> R
     )
     .with_table_properties([("delta.enableRowTracking", "true")])
     .with_execution_mode::<Declarative>()
-    .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    .build(&engine)?;
     let stats_schema = txn.stats_schema()?;
-    txn.add_files_ref(make_ref(
+    txn.stage_file_additions_ref(make_ref(
         &executor,
         &[
             add_with_stats("valid.parquet", Stats::with_num_records(3))
@@ -335,11 +335,11 @@ fn rejects_invalid_num_records_when_assigning_row_ids(#[case] stats: Stats) -> R
 #[test]
 fn assembles_only_one_relation_for_a_commit_with_no_other_actions() -> Result<()> {
     let (engine, snapshot, _table_dir) = load_test_table("table-without-dv-small")?;
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", false)
         .with_execution_mode::<Declarative>()
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build(engine.as_ref())?;
     txn.commit_timestamp = 1000;
     let batches = txn.assemble_commit_batches(
         engine.as_ref(),
@@ -375,7 +375,7 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
     // GIVEN: A table has a reserved row ID range and user domain metadata to remove.
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let snapshot = create_table(
         tempdir.path().to_string_lossy(),
         schema_ref! { not_null "id": LONG },
@@ -384,21 +384,21 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
     )
     .with_table_properties([("delta.enableRowTracking", "true")])
     .with_domain_metadata("app.config", "previous")
-    .build(&engine, Box::new(FileSystemCommitter::new()))?
-    .commit(&engine)?
+    .build(&engine)?
+    .commit(&engine, &FileSystemCommitter)?
     .unwrap_post_commit_snapshot();
     let snapshot = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", false)
-        .build(&engine, Box::new(FileSystemCommitter::new()))?
+        .build(&engine)?
         .with_row_tracking_high_water_mark(19)?
-        .commit(&engine)?
+        .commit(&engine, &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", false)
         .with_domain_metadata_removed("app.config")
         .with_domain_metadata_removed("app.missing")
         .with_execution_mode::<Declarative>()
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        .build(&engine)?;
     txn.commit_timestamp = 1000;
     if add_file || empty_add_relation {
         let adds = make_ref(
@@ -408,16 +408,17 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
                 .with_stats_schema(txn.stats_schema()?)],
         )?;
         if add_file {
-            txn.add_files_ref(adds.clone())?;
+            txn.stage_file_additions_ref(adds.clone())?;
         }
         if empty_add_relation {
             let empty_adds = PlanBuilder::relation_source(adds)
                 .filter(Predicate::FALSE)?
                 .build()?;
-            txn.add_files_ref(executor.execute_and_retain("empty_adds", empty_adds)?)?;
+            txn.stage_file_additions_ref(executor.execute_and_retain("empty_adds", empty_adds)?)?;
         }
     }
     let schema = scan_row_schema_with_parsed_columns(
+        true,
         with_parsed_stats.then(|| schema_ref! { nullable NUM_RECORDS: LONG }),
         None,
     )?;
@@ -435,7 +436,7 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
         remove["stats"] = json!(null);
         remove[STATS_PARSED_NAME] = json!({"numRecords": 5});
     }
-    txn.remove_files_ref(stage_rows(&executor, schema, [remove])?)?;
+    txn.stage_file_removals_ref(stage_rows(&executor, schema, [remove])?)?;
 
     // WHEN: A remove, optional add, and optional empty add relation are prepared with domain
     // removals.

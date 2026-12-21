@@ -211,7 +211,6 @@ public final class KernelMetricsImpl {
                                         new MetricEvent.ParquetReadCompleted(
                                                 numFiles, bytesRead)),
                 (tableType,
-                        scanType,
                         durationNs,
                         numAddFilesSeen,
                         numAddFilesSeenFromDeltaFiles,
@@ -232,7 +231,6 @@ public final class KernelMetricsImpl {
                                 () ->
                                         new MetricEvent.ScanMetadataCompleted(
                                                 tableType(tableType),
-                                                scanType(scanType),
                                                 durationNs,
                                                 numAddFilesSeen,
                                                 numAddFilesSeenFromDeltaFiles,
@@ -398,19 +396,6 @@ public final class KernelMetricsImpl {
                 return MetricEvent.CommitFailureReason.ERROR;
             default:
                 throw unknownEnum("CommitFailureReason", value);
-        }
-    }
-
-    static MetricEvent.ScanType scanType(int value) {
-        switch (value) {
-            case 0:
-                return MetricEvent.ScanType.SEQUENTIAL;
-            case 1:
-                return MetricEvent.ScanType.PARALLEL;
-            case 2:
-                return MetricEvent.ScanType.FULL;
-            default:
-                throw unknownEnum("ScanType", value);
         }
     }
 

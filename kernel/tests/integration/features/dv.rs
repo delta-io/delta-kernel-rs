@@ -201,10 +201,7 @@ async fn test_write_deletion_vectors_end_to_end() -> delta_kernel::Result<()> {
     let mut txn = Snapshot::builder_for(table_url.clone())
         .build(engine.as_ref())?
         .update_table(UpdateTableOperation::Write, "test engine", true)
-        .build(
-            engine.as_ref(),
-            Box::new(delta_kernel::committer::FileSystemCommitter::new()),
-        )?;
+        .build(engine.as_ref())?;
 
     // Create add file metadata for both files
     let add_files_schema = txn.add_files_schema();
@@ -226,8 +223,8 @@ async fn test_write_deletion_vectors_end_to_end() -> delta_kernel::Result<()> {
         ],
     )?;
 
-    txn.add_files(add_metadata);
-    let commit_result = txn.commit(engine.as_ref())?;
+    txn.stage_file_additions(add_metadata);
+    let commit_result = txn.commit(engine.as_ref(), &FileSystemCommitter)?;
     assert!(matches!(commit_result, CommitResult::Committed(_)));
 
     // Step 3: Verify we can read all 20 rows before deletion
@@ -258,8 +255,8 @@ async fn test_write_deletion_vectors_end_to_end() -> delta_kernel::Result<()> {
     let mut dv_map = HashMap::new();
     dv_map.insert(data_file_path_1.clone(), dv_descriptor_1);
 
-    txn.update_deletion_vectors(dv_map, scan_files.into_iter().map(Ok))?;
-    let commit_result = txn.commit(engine.as_ref())?;
+    txn.stage_deletion_vector_updates(dv_map, scan_files.into_iter().map(Ok))?;
+    let commit_result = txn.commit(engine.as_ref(), &FileSystemCommitter)?;
     assert!(matches!(commit_result, CommitResult::Committed(_)));
 
     // Step 6: Verify first deletion - should have 17 rows (7 from file 1 + 10 from file 2)
@@ -299,19 +296,19 @@ async fn test_write_deletion_vectors_end_to_end() -> delta_kernel::Result<()> {
     dv_map2.insert(data_file_path_2.clone(), dv_descriptor_2);
 
     // Test multiple calls
-    txn.update_deletion_vectors(
+    txn.stage_deletion_vector_updates(
         dv_map1,
         get_scan_files(snapshot.clone(), engine.as_ref())?
             .into_iter()
             .map(Ok),
     )?;
-    txn.update_deletion_vectors(
+    txn.stage_deletion_vector_updates(
         dv_map2,
         get_scan_files(snapshot.clone(), engine.as_ref())?
             .into_iter()
             .map(Ok),
     )?;
-    let commit_result = txn.commit(engine.as_ref())?;
+    let commit_result = txn.commit(engine.as_ref(), &FileSystemCommitter)?;
     assert!(matches!(commit_result, CommitResult::Committed(_)));
 
     // Step 9: Verify final deletion - should have 14 rows (6 from file 1 + 8 from file 2)
@@ -349,7 +346,7 @@ async fn commit_deletion_vectors(
     let mut txn = snapshot
         .clone()
         .update_table(UpdateTableOperation::Delete, "test engine", true)
-        .build(engine, Box::new(FileSystemCommitter::new()))?;
+        .build(engine)?;
     let write_context = txn.write_state()?.write_context_builder().build()?;
     let mut dv_map = HashMap::new();
     for (path, rows) in deletions {
@@ -358,13 +355,15 @@ async fn commit_deletion_vectors(
         let descriptor = write_deletion_vector_to_store(store, &write_context, dv, "").await?;
         dv_map.insert(path.to_string(), descriptor);
     }
-    txn.update_deletion_vectors(
+    txn.stage_deletion_vector_updates(
         dv_map,
         get_scan_files(snapshot.clone(), engine)?
             .into_iter()
             .map(Ok),
     )?;
-    Ok(txn.commit(engine)?.unwrap_post_commit_snapshot())
+    Ok(txn
+        .commit(engine, &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot())
 }
 
 /// The `(numDeletionVectorsOpt, numDeletedRecordsOpt)` totals of the snapshot's CRC.
@@ -424,10 +423,10 @@ async fn test_crc_tracks_deletion_vector_totals_across_commits() -> delta_kernel
     let mut txn = Snapshot::builder_for(table_url.clone())
         .build(&engine)?
         .update_table(UpdateTableOperation::Write, "test engine", true)
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
-    txn.add_files(new_files(&txn, &[(&path_1, len_1), (&path_2, len_2)])?);
+        .build(&engine)?;
+    txn.stage_file_additions(new_files(&txn, &[(&path_1, len_1), (&path_2, len_2)])?);
     let (_, snapshot) = txn
-        .commit(&engine)?
+        .commit(&engine, &FileSystemCommitter)?
         .unwrap_post_commit_snapshot()
         .write_checksum(&engine)?;
     assert_eq!(deletion_vector_totals(&snapshot), (Some(0), Some(0)));
@@ -458,9 +457,11 @@ async fn test_crc_tracks_deletion_vector_totals_across_commits() -> delta_kernel
     let (path_3, len_3) = write_parquet_file(&store, &table_url, "3", &data).await?;
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "test engine", true)
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
-    txn.add_files(new_files(&txn, &[(&path_3, len_3)])?);
-    let snapshot = txn.commit(&engine)?.unwrap_post_commit_snapshot();
+        .build(&engine)?;
+    txn.stage_file_additions(new_files(&txn, &[(&path_3, len_3)])?);
+    let snapshot = txn
+        .commit(&engine, &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
     // THEN: the totals are unchanged and the new file counts in bin 0.
     assert_eq!(deletion_vector_totals(&snapshot), (Some(2), Some(12)));
     assert_deleted_record_bins(&snapshot, &[1, 1, 1]);
@@ -469,11 +470,13 @@ async fn test_crc_tracks_deletion_vector_totals_across_commits() -> delta_kernel
     let mut txn = snapshot
         .clone()
         .update_table(UpdateTableOperation::Delete, "test engine", true)
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        .build(&engine)?;
     for scan_files in get_scan_files(snapshot, &engine)? {
-        txn.remove_files(scan_files);
+        txn.stage_file_removals(scan_files);
     }
-    let snapshot = txn.commit(&engine)?.unwrap_post_commit_snapshot();
+    let snapshot = txn
+        .commit(&engine, &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
     // THEN: the removed files' DVs are subtracted, leaving known zeros.
     assert_eq!(deletion_vector_totals(&snapshot), (Some(0), Some(0)));
     assert_deleted_record_bins(&snapshot, &[]);
@@ -659,8 +662,9 @@ async fn test_dv_update_stats_tight_bound(
     let scan_files = get_scan_files(snapshot, engine.as_ref())?;
     let mut dv_map = HashMap::new();
     dv_map.insert(data_file_path.to_string(), dv_descriptor);
-    txn.update_deletion_vectors(dv_map, scan_files.into_iter().map(Ok))?;
-    txn.commit(engine.as_ref())?.unwrap_committed();
+    txn.stage_deletion_vector_updates(dv_map, scan_files.into_iter().map(Ok))?;
+    txn.commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_committed();
 
     // The new AddFile must report tightBounds: false while preserving every other stats field.
     let v2_adds = read_actions_from_commit(&table_url, 2, "add")?;

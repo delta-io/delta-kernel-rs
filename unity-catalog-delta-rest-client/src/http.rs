@@ -52,6 +52,7 @@ where
                 );
             }
             Ok(response) => {
+                // TODO(#4482): preserve UC response diagnostics after exhausting retries.
                 return Err(Error::HttpStatusError {
                     status: response.status().as_u16(),
                     message: "Server error".to_string(),

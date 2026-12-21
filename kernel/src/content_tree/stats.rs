@@ -17,7 +17,9 @@ use std::sync::Arc;
 
 use tracing::warn;
 
-use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS, TIGHT_BOUNDS};
+use crate::actions::{
+    COLLATION_STATS, MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS, TIGHT_BOUNDS,
+};
 use crate::content_tree::{
     ADDED_ROWS_COUNT, CONTENT_STATS_FIELD_NAME, CONTENT_TYPE, DELETED_ROWS_COUNT, DataContentType,
     EXISTING_ROWS_COUNT, LOWER_BOUND, MANIFEST_INFO, MODIFIED_ROWS_COUNT, NAN_VALUE_COUNT,
@@ -60,7 +62,7 @@ const STATS_SPACE_FIELD_ID_END: i32 = 200_000_000;
 const MAX_DATA_STATS_FIELD_ID: i32 = STATS_SPACE_FIELD_ID_END - NUM_SUPPORTED_STATS_PER_COLUMN;
 
 /// The maximum data field ID whose stats struct fits within the reserved range.
-const MAX_DATA_FIELD_ID: i32 = (MAX_DATA_STATS_FIELD_ID
+pub(crate) const MAX_DATA_FIELD_ID: i32 = (MAX_DATA_STATS_FIELD_ID
     - STATS_SPACE_FIELD_ID_START_FOR_DATA_FIELDS)
     / NUM_SUPPORTED_STATS_PER_COLUMN;
 
@@ -120,11 +122,45 @@ const DATA_SPACE: StatsSpace = StatsSpace {
 pub(crate) fn field_id_to_statistics_base(field_id: i32) -> Option<i32> {
     if SUPPORTED_METADATA_FIELD_IDS.contains(&field_id) {
         Some(METADATA_SPACE.base(field_id))
-    } else if (0..=MAX_DATA_FIELD_ID).contains(&field_id) {
+    } else if is_data_field_id(field_id) {
         Some(DATA_SPACE.base(field_id))
     } else {
         None
     }
+}
+
+/// Whether `field_id` is a data field ID, one whose stats struct fits in the stats field ID range.
+/// Reserved metadata field IDs are not data field IDs, even though they have stats.
+fn is_data_field_id(field_id: i32) -> bool {
+    (0..=MAX_DATA_FIELD_ID).contains(&field_id)
+}
+
+/// Builds the `content_stats` field, named `#{key}`, whose `lower_bound` of type
+/// `lower_bound_type` holds the value of the file metadata field with ID `field_id`. Returns `None`
+/// unless `field_id` is a data field ID (see [`is_data_field_id`]).
+pub(crate) fn file_metadata_stats_field(
+    key: &str,
+    field_id: i32,
+    lower_bound_type: &DataType,
+) -> Option<StructField> {
+    if !is_data_field_id(field_id) {
+        return None;
+    }
+    let base_id = DATA_SPACE.base(field_id);
+    let categories = StatCategories {
+        null_count: false,
+        min_values: true,
+        max_values: false,
+    };
+    let stats = build_stats_struct(base_id, lower_bound_type, Some(categories));
+    // `ColumnName` escapes `#`, so this name differs from every Delta stats struct name Kernel
+    // requests in the same `content_stats` projection.
+    Some(field_with_id(
+        &format!("#{key}"),
+        stats.into(),
+        true,
+        base_id,
+    ))
 }
 
 /// Creates a physical-schema [`StructField`] carrying the Iceberg/Parquet field ID.
@@ -693,8 +729,8 @@ impl<'a> StatsLeafVisitor<'a> for StatsSchemaCollector {
 /// `delta_stats_schema`:
 ///
 /// ```text
-/// numRecords:  long               <- recordCount (data file entry)
-///                                    manifestInfo.*RowsCount summed (data manifest entry)
+/// numRecords:  long               <- record_count (data file entry)
+///                                    manifest_info.*_rows_count summed (data manifest entry)
 /// nullCount:   {<table nesting>}  <- content_stats.<leaf>.null_value_count
 /// minValues:   {<table nesting>}  <- content_stats.<leaf>.lower_bound
 /// maxValues:   {<table nesting>}  <- content_stats.<leaf>.upper_bound
@@ -809,8 +845,8 @@ fn assemble_parsed_stats_expr(
     for field in delta_stats_schema.fields() {
         let name = field.name().as_str();
         let expr = match name {
-            // A manifest entry's `recordCount` counts the entries of the manifest it references,
-            // not rows, so its rows come from `manifestInfo` instead.
+            // A manifest entry's `record_count` counts the entries of the manifest it references,
+            // not rows, so its rows come from `manifest_info` instead.
             NUM_RECORDS => Expression::case_when(
                 [
                     (
@@ -829,6 +865,8 @@ fn assemble_parsed_stats_expr(
             // as tight.
             // TODO(#3843): derive tightBounds and tightStats from the entry's tight_stats.
             TIGHT_BOUNDS => lit(false),
+            // Content stats record no collation bounds, so requested ones read as NULL.
+            COLLATION_STATS => null_lit(field.data_type().clone()),
             _ => STAT_CATEGORIES
                 .iter()
                 .position(|category| *category == name)
@@ -1029,6 +1067,42 @@ mod tests {
     #[case(2_147_483_646)] // _file (unsupported reserved metadata)
     fn field_id_to_statistics_base_rejects_invalid(#[case] field_id: i32) {
         assert_eq!(field_id_to_statistics_base(field_id), None);
+    }
+
+    #[rstest]
+    #[case::string(DataType::STRING)]
+    #[case::variant(DataType::unshredded_variant())]
+    fn file_metadata_stats_field_holds_lower_bound_at_data_stats_base(
+        #[case] lower_bound_type: DataType,
+    ) {
+        let field = file_metadata_stats_field("key", 100, &lower_bound_type).unwrap();
+        assert_eq!(field.name(), "#key");
+        assert_eq!(get_field_id(&field), Some(30_000));
+        let DataType::Struct(stats) = field.data_type() else {
+            panic!("file metadata stats must be a struct");
+        };
+        let sub_fields: Vec<_> = stats
+            .fields()
+            .map(|f| {
+                (
+                    f.name().as_str(),
+                    get_field_id(f).unwrap(),
+                    f.data_type().clone(),
+                )
+            })
+            .collect();
+        assert_eq!(sub_fields, [(LOWER_BOUND, 30_001, lower_bound_type)]);
+    }
+
+    #[rstest]
+    #[case(-1)]
+    #[case(MAX_DATA_FIELD_ID + 1)]
+    #[case(ROW_ID_FIELD_ID)]
+    fn file_metadata_stats_field_rejects_non_data_ids(#[case] field_id: i32) {
+        assert_eq!(
+            file_metadata_stats_field("key", field_id, &DataType::STRING),
+            None
+        );
     }
 
     /// Returns the stats struct named `name` (the flat dotted output key) in `stats`, panicking if
@@ -2263,7 +2337,7 @@ mod tests {
             .clone()
     }
 
-    /// The `manifestInfo` row counts the conversion reads.
+    /// The `manifest_info` row counts the conversion reads.
     fn manifest_row_counts_schema() -> StructType {
         let rows_counts = [
             ADDED_ROWS_COUNT,
@@ -2278,7 +2352,7 @@ mod tests {
     }
 
     /// The input schema the conversion reads: `content_stats` read with [`projected_stats_schema`],
-    /// plus the entry's `recordCount`, `contentType`, and `manifestInfo` row counts.
+    /// plus the entry's `record_count`, `content_type`, and `manifest_info` row counts.
     fn parsed_stats_input_schema(table: &StructType, delta: &StructType) -> StructType {
         StructType::new_unchecked([
             StructField::nullable(
@@ -2310,7 +2384,7 @@ mod tests {
     }
 
     /// Converts a single input row and asserts the produced Delta stats equal `expected_stats`.
-    /// The row is a data manifest entry with `manifest_rows_counts` as its `manifestInfo` row
+    /// The row is a data manifest entry with `manifest_rows_counts` as its `manifest_info` row
     /// counts when given, else a data file entry. Uses the real evaluator end to end.
     fn assert_parsed_stats_of(
         manifest_rows_counts: Option<[i64; 5]>,
@@ -2436,7 +2510,7 @@ mod tests {
         let expected = struct_scalar(
             &delta,
             vec![
-                Scalar::Long(100), // numRecords <- recordCount
+                Scalar::Long(100), // numRecords <- record_count
                 struct_scalar(
                     &stat_cols(["id", "score"]),
                     vec![Scalar::Long(5), Scalar::Long(4)],
@@ -2456,8 +2530,8 @@ mod tests {
         assert_parsed_stats(&table, &delta, content_stats, 100, expected);
     }
 
-    /// A manifest entry's `recordCount` counts entries, not rows, so its `numRecords` sums the
-    /// `manifestInfo` row counts of every status, live or not.
+    /// A manifest entry's `record_count` counts entries, not rows, so its `numRecords` sums the
+    /// `manifest_info` row counts of every status, live or not.
     #[test]
     fn parsed_stats_of_manifest_entry_sums_manifest_row_counts() {
         let table = StructType::new_unchecked([field_with_id("id", DataType::LONG, true, 0)]);

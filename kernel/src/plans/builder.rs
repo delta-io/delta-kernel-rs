@@ -40,18 +40,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
-use url::Url;
 
 use super::ir::nodes::{
-    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, JoinKey,
-    Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, UnionAll,
-    Values, WriteJson, WriteParquet,
+    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, InnerJoin,
+    JoinKey, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin,
+    UnionAll, Values, WriteJson, WriteMultiFileParquet, WriteParquet, derive_write_output_schema,
+    validate_base_url,
 };
 use super::ir::plan::{Plan, PlanNode};
 use crate::expressions::{
     ColumnName, Expression, ExpressionRef, PredicateRef, Scalar, StructData, col,
 };
-use crate::schema::compare::fields_equal_ignoring_metadata;
 use crate::schema::{DataType, SchemaRef, StructField, ToSchema};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::utils::CollectInto;
@@ -260,14 +259,14 @@ impl PlanBuilder {
     /// # use std::sync::Arc;
     /// # use delta_kernel::{KernelResult, PlanBuilder};
     /// # use delta_kernel::expressions::col;
-    /// # use delta_kernel::plans::ScopedPlanExecutor;
+    /// # use delta_kernel::plans::PlanExecutor;
     /// # use delta_kernel::schema::{DataType, StructField, StructType};
-    /// # fn build_plan(scoped: &dyn ScopedPlanExecutor) -> KernelResult<()> {
+    /// # fn build_plan(executor: &dyn PlanExecutor) -> KernelResult<()> {
     /// let schema = Arc::new(StructType::try_new([
     ///     StructField::not_null("id", DataType::INTEGER),
     /// ])?);
     /// let source = PlanBuilder::values(schema, vec![vec![1i32.into()]])?.build()?;
-    /// let relation_ref = scoped.execute_and_retain("example", source)?;
+    /// let relation_ref = executor.execute_and_retain("example", source)?;
     /// let plan = PlanBuilder::relation_source(relation_ref)
     ///     .filter(col!("id").is_not_null())?
     ///     .build()?;
@@ -280,56 +279,37 @@ impl PlanBuilder {
         Self::present(schema, relation_ref, vec![])
     }
 
-    /// Writes `inputs` to the fully qualified `file_path` as newline-delimited JSON.
-    /// All inputs must share the first input's schema. Absent inputs are dropped.
-    /// `overwrite` controls whether an existing file may be replaced. When `ordered` is true,
-    /// all rows from each input precede all rows from the next input; row order within an input
-    /// is unspecified. See [`WriteJson`].
+    /// Writes `inputs` to one newline-delimited JSON file with the supplied configuration.
     ///
-    /// Returns a relation with one row of [`FILE_META_SCHEMA`]. Returns [`KernelError::Schema`]
-    /// if input schemas differ, or [`KernelError::Generic`] if no inputs remain after dropping
-    /// absent relations.
+    /// Every input must have the first input's schema, including the order of fields at every
+    /// nesting level; that schema becomes the write schema. Absent inputs are dropped; no
+    /// remaining inputs is an error. Returns one row of [`FILE_META_SCHEMA`] followed by the
+    /// named statistics. Missing operands and duplicate output names are errors.
+    /// See [`WriteJson`] for the execution contract.
     pub fn write_json(
         inputs: impl IntoIterator<Item = PlanBuilder>,
-        file_path: Url,
-        overwrite: bool,
-        ordered: bool,
+        mut write: WriteJson,
     ) -> KernelResult<Self> {
-        let inputs = Vec::from_iter(inputs);
-        let Some(schema) = inputs.first().map(|input| input.schema().clone()) else {
+        let mut inputs = inputs.into_iter().peekable();
+        let Some(schema) = inputs.peek().map(|input| input.schema().clone()) else {
             return Err(KernelError::generic(
                 "WriteJson requires at least one input",
             ));
         };
-        for (i, input) in inputs.iter().enumerate() {
-            if !input.schema().fields().eq(schema.fields()) {
-                return Err(KernelError::schema(format!(
-                    "WriteJson input {i} has a schema differing from input 0"
-                )));
-            }
-        }
-        let inputs: Vec<_> = inputs
-            .into_iter()
-            .filter_map(|input| match input.0 {
-                PlanBuilderRoot::Present(node) => Some(node),
-                PlanBuilderRoot::Absent(_) => None,
-            })
-            .collect();
-        if inputs.is_empty() {
+        let inputs = validate_write_inputs(inputs, &schema, "WriteJson")?;
+        let Some((first, remaining)) = inputs.split_first() else {
             return Err(KernelError::generic(
                 "WriteJson requires at least one input row",
             ));
-        }
-        Ok(Self::present(
-            FILE_META_SCHEMA.clone(),
-            WriteJson {
-                schema,
-                file_path,
-                overwrite,
-                ordered,
-            },
-            inputs,
-        ))
+        };
+        write.write_schema = schema;
+        write.output_schema = derive_write_output_schema(
+            &first.schema,
+            remaining.iter().map(|input| &input.schema),
+            &write.stats_agg,
+            &FILE_META_SCHEMA,
+        )?;
+        Ok(Self::present(write.output_schema.clone(), write, inputs))
     }
 
     /// Writes `inputs` to one Parquet file with the supplied configuration.
@@ -348,54 +328,51 @@ impl PlanBuilder {
                 "WriteParquet requires at least one field",
             ));
         }
-        let mut present = Vec::new();
-        for input in inputs {
-            if input.schema().num_fields() != write.write_schema.num_fields() {
-                return Err(KernelError::schema(
-                    "WriteParquet must write every input column",
-                ));
-            }
-            for (source, field) in input.schema().fields().zip(write.write_schema.fields()) {
-                if !fields_equal_ignoring_metadata(source, field) {
-                    return Err(KernelError::schema(format!(
-                        "WriteParquet field {} must match its input",
-                        field.name()
-                    )));
-                }
-            }
-            if let PlanBuilderRoot::Present(node) = input.0 {
-                present.push(node);
-            }
-        }
-        if present.is_empty() {
+        let present = validate_write_inputs(inputs, &write.write_schema, "WriteParquet")?;
+        let Some((first, remaining)) = present.split_first() else {
             return Err(KernelError::generic(
                 "WriteParquet requires at least one input row",
             ));
-        }
-        let stats_schema = write
-            .stats_agg
-            .iter()
-            .fold(
-                Aggregate::ungrouped(present[0].schema.clone()),
-                |builder, stats| builder.aggregate_as(stats.agg.clone(), &stats.name),
-            )
-            .build()?
-            .schema;
-        // Input field metadata may differ, but statistics must have identical output metadata.
-        for input in &present[1..] {
-            for (stats, output) in write.stats_agg.iter().zip(stats_schema.fields()) {
-                let field = stats
-                    .agg
-                    .output_field(&input.schema, Some(stats.name.clone()))?;
-                if &field != output {
-                    return Err(KernelError::schema(
-                        "WriteParquet statistics must match every input",
-                    ));
-                }
-            }
-        }
-        write.output_schema = Arc::new(FILE_META_SCHEMA.add(stats_schema.fields().cloned())?);
+        };
+        write.output_schema = derive_write_output_schema(
+            &first.schema,
+            remaining.iter().map(|input| &input.schema),
+            &write.stats_agg,
+            &FILE_META_SCHEMA,
+        )?;
         Ok(Self::present(write.output_schema.clone(), write, present))
+    }
+
+    /// Writes engine-sized Parquet files with file metadata and per-file statistics.
+    /// Requires at least one present input. Inputs that execute zero rows produce no files or
+    /// output rows.
+    /// The write schema must match every input column, with metadata as in
+    /// [`Self::write_parquet`]. See [`WriteMultiFileParquet`] for naming and execution
+    /// requirements.
+    pub fn write_multi_file_parquet(
+        inputs: impl IntoIterator<Item = PlanBuilder>,
+        mut write: WriteMultiFileParquet,
+    ) -> crate::Result<Self> {
+        validate_base_url(&write.base_url)?;
+        if write.write_schema.num_fields() == 0 {
+            return Err(
+                KernelError::schema("WriteMultiFileParquet requires at least one field").into(),
+            );
+        }
+        let inputs = validate_write_inputs(inputs, &write.write_schema, "WriteMultiFileParquet")?;
+        let Some((first, remaining)) = inputs.split_first() else {
+            return Err(KernelError::generic(
+                "WriteMultiFileParquet requires at least one present input",
+            )
+            .into());
+        };
+        write.output_schema = derive_write_output_schema(
+            &first.schema,
+            remaining.iter().map(|input| &input.schema),
+            &write.stats_agg,
+            &FILE_META_SCHEMA,
+        )?;
+        Ok(Self::present(write.output_schema.clone(), write, inputs))
     }
 
     /// Keep rows where `predicate` holds. Output schema is unchanged. See [`Filter`].
@@ -674,25 +651,12 @@ impl PlanBuilder {
     ) -> KernelResult<Self> {
         let probe_keys = Vec::from_iter(probe_keys);
         let build_keys = Vec::from_iter(build_keys);
-        if probe_keys.len() != build_keys.len() {
-            return Err(KernelError::generic(format!(
-                "join: {} probe key(s) {probe_keys:?} but {} build key(s) {build_keys:?}; \
-                 they must match in length.",
-                probe_keys.len(),
-                build_keys.len(),
-            )));
-        }
         // Resolve the keys first so a missing column names its side and lists that side's schema;
-        // `JoinKey::try_new` then checks the key types.
+        // `JoinKey::try_new_from_pairs` then checks the key counts and types.
         check_columns_resolve(self.schema(), &probe_keys, "join probe")?;
         check_columns_resolve(build.schema(), &build_keys, "join build")?;
-        let keys = probe_keys
-            .into_iter()
-            .zip(build_keys)
-            .map(|(probe_key, build_key)| {
-                JoinKey::try_new(probe_key, build_key, self.schema(), build.schema())
-            })
-            .collect::<KernelResult<_>>()?;
+        let keys =
+            JoinKey::try_new_from_pairs(probe_keys, build_keys, self.schema(), build.schema())?;
         // An uninhabited probe always produces an uninhabited result; forward it unchanged.
         let PlanBuilderRoot::Present(probe) = self.0 else {
             return Ok(self);
@@ -709,6 +673,52 @@ impl PlanBuilder {
         let node = SemiJoin { inverted, keys };
         let schema = Arc::clone(&probe.schema);
         Ok(Self::present(schema, node, vec![probe, build]))
+    }
+
+    /// Inner join: emit one row per key present in both `self` (probe) and `build`, holding the
+    /// probe columns followed by the build columns. Inputs are recorded as `[probe, build]`. See
+    /// [`InnerJoin`] for the unique-key contract and NULL key semantics.
+    ///
+    /// Joining with an absent input yields an absent result with the joined schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error under the same conditions as [`InnerJoin::try_new`].
+    ///
+    /// # Example
+    /// ```
+    /// # use delta_kernel::PlanBuilder;
+    /// # use delta_kernel::expressions::column_name;
+    /// # use delta_kernel::schema::schema_ref;
+    /// let files = schema_ref! { not_null "path": STRING, not_null "size": LONG };
+    /// let dvs = schema_ref! { not_null "file": STRING, nullable "dv": STRING };
+    /// let files = PlanBuilder::values(files, vec![vec!["a".into(), 10i64.into()]])?;
+    /// let dvs = PlanBuilder::values(dvs, vec![vec!["a".into(), "x".into()]])?;
+    /// let plan = files
+    ///     .inner_join(dvs, [column_name!("path")], [column_name!("file")])?
+    ///     .build()?;
+    /// let names = Vec::from_iter(plan.schema.fields().map(|field| field.name().as_str()));
+    /// assert_eq!(names, ["path", "size", "file", "dv"]);
+    /// # Ok::<(), delta_kernel::KernelError>(())
+    /// ```
+    pub fn inner_join(
+        self,
+        build: PlanBuilder,
+        probe_keys: impl IntoIterator<Item = ColumnName>,
+        build_keys: impl IntoIterator<Item = ColumnName>,
+    ) -> KernelResult<Self> {
+        let probe_keys = Vec::from_iter(probe_keys);
+        let build_keys = Vec::from_iter(build_keys);
+        check_columns_resolve(self.schema(), &probe_keys, "inner join probe")?;
+        check_columns_resolve(build.schema(), &build_keys, "inner join build")?;
+        let join = InnerJoin::try_new(self.schema(), build.schema(), probe_keys, build_keys)?;
+        let schema = Arc::clone(&join.schema);
+        match (self.0, build.0) {
+            (PlanBuilderRoot::Present(probe), PlanBuilderRoot::Present(build)) => {
+                Ok(Self::present(schema, join, vec![probe, build]))
+            }
+            _ => Ok(Self::absent(schema)),
+        }
     }
 
     /// Unordered bag union of `inputs` into a [`UnionAll`]. All inputs must share the same schema;
@@ -845,6 +855,27 @@ fn check_columns_resolve<'a>(
     Ok(())
 }
 
+/// Validates every supplied schema, including those of absent inputs, then returns the
+/// present inputs in their original order. Mismatch errors name the writer.
+fn validate_write_inputs(
+    inputs: impl IntoIterator<Item = PlanBuilder>,
+    write_schema: &SchemaRef,
+    writer: &str,
+) -> KernelResult<Vec<BuilderNodeRef>> {
+    let mut present = Vec::new();
+    for (i, input) in inputs.into_iter().enumerate() {
+        if !input.schema().equals_ignoring_metadata(write_schema) {
+            return Err(KernelError::schema(format!(
+                "{writer} input {i} has a schema differing from the write schema"
+            )));
+        }
+        if let PlanBuilderRoot::Present(node) = input.0 {
+            present.push(node);
+        }
+    }
+    Ok(present)
+}
+
 /// Error unless each of `names` is a top-level, non-metadata field of `schema`. A file-constant is
 /// one scalar broadcast into a top-level field, so nested paths and engine-generated metadata
 /// columns are rejected.
@@ -874,6 +905,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use test_utils::assert_result_error_with_message;
+    use url::Url;
 
     use super::*;
     use crate::FileMeta;
@@ -909,6 +941,12 @@ mod tests {
     fn x_schema() -> SchemaRef {
         schema_ref! {
             nullable "x": LONG,
+        }
+    }
+
+    fn key_schema() -> SchemaRef {
+        schema_ref! {
+            nullable "key": STRING,
         }
     }
 
@@ -1136,18 +1174,18 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn write_json_preserves_inputs_and_declares_schema(
+    fn write_json_preserves_inputs_and_resolves_write_schema(
         #[values(false, true)] overwrite: bool,
         #[values(false, true)] ordered: bool,
     ) -> KernelResult<()> {
         let first = vals(id_schema());
         let second = vals(id_schema());
-        let path = Url::parse("memory:///output")?;
+        let path = Url::parse("memory:///output").map_err(KernelError::from)?;
         let builder = PlanBuilder::write_json(
             [first.clone(), absent_src(), second, first],
-            path.clone(),
-            overwrite,
-            ordered,
+            WriteJson::new(path.clone())
+                .with_overwrite(overwrite)
+                .with_ordered(ordered),
         )?;
         assert_eq!(builder.schema(), &*FILE_META_SCHEMA);
         let plan = assert_plan(
@@ -1157,10 +1195,60 @@ mod tests {
         let Operator::WriteJson(node) = &plan.nodes[2].op else {
             panic!("expected WriteJson");
         };
-        assert_eq!(node.schema, id_schema());
+        assert_eq!(node.write_schema, id_schema());
+        assert_eq!(node.output_schema.as_ref(), FILE_META_SCHEMA.as_ref());
+        assert!(node.stats_agg.is_empty());
         assert_eq!(node.file_path, path);
         assert_eq!(node.overwrite, overwrite);
         assert_eq!(node.ordered, ordered);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn write_resolves_statistics_after_file_metadata(
+        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
+    ) -> KernelResult<()> {
+        // GIVEN: two present inputs around an absent one, and statistics whose output nullability
+        // differs: counts are never null, while MAX over a nullable column can be.
+        let schema = schema_ref! { nullable "id": STRING, nullable "n": LONG };
+        let path = Url::parse("memory:///output").map_err(KernelError::from)?;
+        let stats = [
+            StatsAgg::new("rows", Agg::CountStar),
+            StatsAgg::new("ids", Agg::count(column_name!("id"))),
+            StatsAgg::new("peak", Agg::max(column_name!("n"))),
+        ];
+        let inputs = [
+            vals(schema.clone()),
+            absent_over(schema.clone()),
+            vals(schema.clone()),
+        ];
+
+        // WHEN: the builder resolves the write
+        let builder = match file_type {
+            FileType::Json => {
+                PlanBuilder::write_json(inputs, WriteJson::new(path).with_stats_agg(stats))
+            }
+            FileType::Parquet => PlanBuilder::write_parquet(
+                inputs,
+                WriteParquet::new(schema, path).with_stats_agg(stats),
+            ),
+        }?;
+
+        // THEN: the relation and the node's output schema are the file metadata followed by the
+        // statistics in list order
+        let expected = FILE_META_SCHEMA.add([
+            StructField::not_null("rows", DataType::LONG),
+            StructField::not_null("ids", DataType::LONG),
+            StructField::nullable("peak", DataType::LONG),
+        ])?;
+        assert_eq!(builder.schema().as_ref(), &expected);
+        let plan = builder.build()?;
+        let output_schema = match &plan.nodes.last().unwrap().op {
+            Operator::WriteJson(write) => &write.output_schema,
+            Operator::WriteParquet(write) => &write.output_schema,
+            _ => panic!("expected a write"),
+        };
+        assert_eq!(output_schema, &plan.schema);
         Ok(())
     }
 
@@ -1169,17 +1257,34 @@ mod tests {
     #[case::absent_inputs(vec![absent_src(), absent_src()])]
     fn write_rejects_empty_inputs(
         #[case] inputs: Vec<PlanBuilder>,
-        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
-    ) -> KernelResult<()> {
-        let path = Url::parse("memory:///output")?;
-        let result = match file_type {
-            FileType::Json => PlanBuilder::write_json(inputs, path, false, false),
-            FileType::Parquet => {
-                PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path))
+        #[values("json", "parquet", "multi_file_parquet")] writer: &str,
+    ) -> crate::Result<()> {
+        let path = Url::parse("memory:///output").map_err(KernelError::from)?;
+        let result = match writer {
+            "json" => {
+                PlanBuilder::write_json(inputs, WriteJson::new(path)).map_err(crate::Error::from)
             }
+            "parquet" => PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path))
+                .map_err(crate::Error::from),
+            "multi_file_parquet" => PlanBuilder::write_multi_file_parquet(
+                inputs,
+                WriteMultiFileParquet::try_new(
+                    id_schema(),
+                    Url::parse("memory:///files/").map_err(KernelError::from)?,
+                    crate::plans::FileNamer::UuidParquet { prefix: None },
+                    [],
+                )?,
+            ),
+            _ => panic!("unexpected writer {writer}"),
         };
-        assert!(matches!(result, Err(KernelError::Generic(message))
-            if message.contains("at least one input")));
+        let Err(error) = result else {
+            panic!("expected an error")
+        };
+        assert!(matches!(
+            error,
+            crate::Error::Kernel(KernelError::Generic(_))
+        ));
+        assert!(error.to_string().contains("at least one"));
         Ok(())
     }
 
@@ -1194,39 +1299,176 @@ mod tests {
     #[case::absent_unwritten_field(absent_over(schema_ref! { nullable "id": STRING, nullable "extra": LONG }))]
     fn write_rejects_mismatched_input_schema(
         #[case] other: PlanBuilder,
+        #[values("json", "parquet", "multi_file_parquet")] writer: &str,
+    ) -> crate::Result<()> {
+        let path = Url::parse("memory:///output").map_err(KernelError::from)?;
+        let inputs = [vals(id_schema()), other];
+        let result = match writer {
+            "json" => {
+                PlanBuilder::write_json(inputs, WriteJson::new(path)).map_err(crate::Error::from)
+            }
+            "parquet" => PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path))
+                .map_err(crate::Error::from),
+            "multi_file_parquet" => PlanBuilder::write_multi_file_parquet(
+                inputs,
+                WriteMultiFileParquet::try_new(
+                    id_schema(),
+                    Url::parse("memory:///files/").map_err(KernelError::from)?,
+                    crate::plans::FileNamer::UuidParquet { prefix: None },
+                    [],
+                )?,
+            ),
+            _ => panic!("unexpected writer {writer}"),
+        };
+        assert!(matches!(
+            result,
+            Err(crate::Error::Kernel(KernelError::Schema(_)))
+        ));
+        Ok(())
+    }
+
+    // Inputs match the write schema, so only statistics resolution can reject the write.
+    #[rstest::rstest]
+    #[case::missing_operand(vec![StatsAgg::new("count", Agg::count(column_name!("missing")))],
+        "Could not resolve column 'missing'")]
+    #[case::unsupported_sum(vec![StatsAgg::new("sum", Agg::sum(column_name!("id")))],
+        "SUM requires a LONG operand")]
+    #[case::duplicate_alias(vec![StatsAgg::new("count", Agg::CountStar); 2],
+        "Duplicate field name (case-insensitive): 'count'")]
+    #[case::file_column_collision(vec![StatsAgg::new("SIZE", Agg::CountStar)],
+        "Duplicate field name (case-insensitive): 'SIZE'")]
+    fn write_rejects_invalid_statistics(
+        #[case] stats: Vec<StatsAgg>,
+        #[case] expected: &str,
         #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
     ) -> KernelResult<()> {
-        let path = Url::parse("memory:///output")?;
-        let inputs = [vals(id_schema()), other];
+        let path = Url::parse("memory:///output").map_err(KernelError::from)?;
+        let inputs = [vals(id_schema())];
         let result = match file_type {
-            FileType::Json => PlanBuilder::write_json(inputs, path, false, false),
-            FileType::Parquet => {
-                PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path))
+            FileType::Json => {
+                PlanBuilder::write_json(inputs, WriteJson::new(path).with_stats_agg(stats))
             }
+            FileType::Parquet => PlanBuilder::write_parquet(
+                inputs,
+                WriteParquet::new(id_schema(), path).with_stats_agg(stats),
+            ),
         };
-        assert!(matches!(result, Err(KernelError::Schema(_))));
+        assert_result_error_with_message(result, expected);
         Ok(())
     }
 
     #[rstest::rstest]
-    #[case::missing_operand(id_schema(), vec![StatsAgg::new("count", Agg::count(column_name!("missing")))])]
-    #[case::unsupported_sum(id_schema(), vec![StatsAgg::new("sum", Agg::sum(column_name!("id")))])]
-    #[case::duplicate_alias(id_schema(), vec![StatsAgg::new("count", Agg::CountStar); 2])]
-    #[case::file_column_collision(id_schema(), vec![StatsAgg::new("SIZE", Agg::CountStar)])]
-    #[case::unwritten_operand(schema_ref! { nullable "id": STRING, nullable "n": LONG },
-        vec![StatsAgg::new("min", Agg::min(column_name!("n")))])]
+    fn write_schema_comparison_ignores_metadata(
+        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
+        #[values(false, true)] first_absent: bool,
+        #[values(false, true)] different_metadata: bool,
+        #[values(false, true)] nested: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: two inputs with matching logical fields. The first input may be absent.
+        let tagged_schema = |tag| {
+            if nested {
+                schema_ref! {
+                    nullable "s": {
+                        (StructField::nullable("id", DataType::STRING).with_metadata([("tag", tag)])),
+                    }
+                }
+            } else {
+                schema_ref! {
+                    (StructField::nullable("id", DataType::STRING).with_metadata([("tag", tag)])),
+                }
+            }
+        };
+        let first_schema = tagged_schema("first");
+        let first = if first_absent {
+            absent_over(first_schema.clone())
+        } else {
+            vals(first_schema.clone())
+        };
+        let second_schema = if different_metadata {
+            tagged_schema("second")
+        } else {
+            first_schema.clone()
+        };
+        let write_schema = if nested { first_schema } else { id_schema() };
+        let inputs = [first, vals(second_schema)];
+        let path = Url::parse("memory:///output").map_err(KernelError::from)?;
+
+        // WHEN: either writer validates the supplied input schemas.
+        let result = match file_type {
+            FileType::Json => PlanBuilder::write_json(inputs, WriteJson::new(path)),
+            FileType::Parquet => {
+                PlanBuilder::write_parquet(inputs, WriteParquet::new(write_schema, path))
+            }
+        };
+
+        // THEN: the builder accepts the metadata difference and resolves the output to
+        // FILE_META_SCHEMA.
+        assert_eq!(result?.schema(), &*FILE_META_SCHEMA);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::missing_operand(id_schema(), vec![StatsAgg::new("count", Agg::count(column_name!("missing")))],
+        "Could not resolve column 'missing'")]
+    #[case::unsupported_sum(id_schema(), vec![StatsAgg::new("sum", Agg::sum(column_name!("id")))],
+        "SUM requires a LONG operand")]
+    #[case::duplicate_alias(id_schema(), vec![StatsAgg::new("count", Agg::CountStar); 2],
+        "Duplicate field name (case-insensitive)")]
+    #[case::file_column_collision(id_schema(), vec![StatsAgg::new("SIZE", Agg::CountStar)],
+        "Duplicate field name (case-insensitive)")]
+    #[case::unwritten_column(schema_ref! { nullable "id": STRING, nullable "n": LONG },
+        vec![StatsAgg::new("count", Agg::CountStar)], "differing from the write schema")]
     fn write_parquet_rejects_invalid_statistics(
         #[case] input_schema: SchemaRef,
         #[case] stats: Vec<StatsAgg>,
-    ) -> KernelResult<()> {
-        assert!(
+        #[case] expected: &str,
+        #[values(false, true)] multiple_files: bool,
+    ) -> crate::Result<()> {
+        let result = if multiple_files {
+            WriteMultiFileParquet::try_new(
+                id_schema(),
+                Url::parse("memory:///files/").map_err(KernelError::from)?,
+                crate::plans::FileNamer::UuidParquet { prefix: None },
+                stats,
+            )
+            .and_then(|write| PlanBuilder::write_multi_file_parquet([vals(input_schema)], write))
+        } else {
             PlanBuilder::write_parquet(
                 [vals(input_schema)],
-                WriteParquet::new(id_schema(), Url::parse("memory:///output")?)
-                    .with_stats_agg(stats),
+                WriteParquet::new(
+                    id_schema(),
+                    Url::parse("memory:///output").map_err(KernelError::from)?,
+                )
+                .with_stats_agg(stats),
             )
-            .is_err()
-        );
+            .map_err(crate::Error::from)
+        };
+        assert_result_error_with_message(result, expected);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::file_name("file_name", true)]
+    #[case::location("location", false)]
+    #[case::size("size", false)]
+    #[case::last_modified("last_modified", false)]
+    #[case::case_insensitive("LOCATION", false)]
+    fn write_multi_file_parquet_validates_statistic_names(
+        #[case] name: &str,
+        #[case] valid: bool,
+    ) -> crate::Result<()> {
+        let result = WriteMultiFileParquet::try_new(
+            id_schema(),
+            Url::parse("memory:///files/").map_err(KernelError::from)?,
+            crate::plans::FileNamer::UuidParquet { prefix: None },
+            [StatsAgg::new(name, Agg::CountStar)],
+        )
+        .and_then(|write| PlanBuilder::write_multi_file_parquet([vals(id_schema())], write));
+        if valid {
+            assert!(result.is_ok());
+        } else {
+            assert_result_error_with_message(result, "Duplicate field name (case-insensitive)");
+        }
         Ok(())
     }
 
@@ -1236,7 +1478,7 @@ mod tests {
     #[case::array_element(|schema| schema! { nullable "value": (ArrayType::new(schema, true)) })]
     #[case::map_key(|schema| schema! { nullable "value": (MapType::new(schema, DataType::LONG, true)) })]
     #[case::map_value(|schema| schema! { nullable "value": (MapType::new(DataType::STRING, schema, true)) })]
-    fn write_parquet_rejects_incompatible_fields(
+    fn write_rejects_incompatible_fields(
         #[case] wrap: fn(StructType) -> StructType,
         #[values(
             schema! { nullable "b": LONG, nullable "a": LONG },
@@ -1245,16 +1487,65 @@ mod tests {
             schema! { not_null "a": LONG, nullable "b": LONG }
         )]
         target: StructType,
-    ) -> KernelResult<()> {
+        #[values("json", "parquet", "multi_file_parquet")] writer: &str,
+    ) -> crate::Result<()> {
+        // GIVEN: an input over fields `a, b`, and another schema that reorders them, adds a field,
+        // or changes a type or nullability, either at the top level or within a struct, array, or
+        // map. `StructType` equality accepts the reordered variant, so it exercises the ordered
+        // comparison at every nesting level.
         let source = Arc::new(wrap(schema! { nullable "a": LONG, nullable "b": LONG }));
-        let result = PlanBuilder::write_parquet(
-            [vals(source)],
-            WriteParquet::new(
-                Arc::new(wrap(target)),
-                Url::parse("memory:///output.parquet")?,
+        let target = Arc::new(wrap(target));
+        let path = Url::parse("memory:///output").map_err(KernelError::from)?;
+
+        // WHEN: a JSON write combines the input with a second input of the other schema, or a
+        // Parquet write declares the other schema as its write schema
+        let result = match writer {
+            "json" => PlanBuilder::write_json([vals(source), vals(target)], WriteJson::new(path))
+                .map_err(crate::Error::from),
+            "parquet" => {
+                PlanBuilder::write_parquet([vals(source)], WriteParquet::new(target, path))
+                    .map_err(crate::Error::from)
+            }
+            "multi_file_parquet" => PlanBuilder::write_multi_file_parquet(
+                [vals(source)],
+                WriteMultiFileParquet::try_new(
+                    target,
+                    Url::parse("memory:///").map_err(KernelError::from)?,
+                    crate::plans::FileNamer::UuidParquet { prefix: None },
+                    [],
+                )?,
             ),
+            _ => panic!("unexpected writer {writer}"),
+        };
+
+        // THEN: the builder rejects the mismatch as a schema error
+        assert!(matches!(
+            result,
+            Err(crate::Error::Kernel(KernelError::Schema(_)))
+        ));
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::valid("memory:///files/", true)]
+    #[case::base_file("memory:///files", false)]
+    #[case::base_query("memory:///files/?x", false)]
+    #[case::base_fragment("memory:///files/#x", false)]
+    #[case::opaque_base("data:files/", false)]
+    fn write_multi_file_parquet_constructor_validates_base(
+        #[case] base_url: &str,
+        #[case] valid: bool,
+    ) -> crate::Result<()> {
+        let result = WriteMultiFileParquet::try_new(
+            id_schema(),
+            Url::parse(base_url).map_err(KernelError::from)?,
+            crate::plans::FileNamer::UuidParquet { prefix: None },
+            [],
         );
-        assert!(matches!(result, Err(KernelError::Schema(_))));
+        assert_eq!(result.is_ok(), valid);
+        if valid {
+            assert_eq!(result?.base_url.as_str(), base_url);
+        }
         Ok(())
     }
 
@@ -1283,6 +1574,10 @@ mod tests {
         absent_src().semi_join(vals(id_schema()), [column_name!("id")], [column_name!("id")]))]
     #[case::anti_join_absent_probe(
         absent_src().anti_join(vals(id_schema()), [column_name!("id")], [column_name!("id")]))]
+    #[case::inner_join_absent_probe(
+        absent_src().inner_join(vals(key_schema()), [column_name!("id")], [column_name!("key")]))]
+    #[case::inner_join_absent_build(vals(id_schema())
+        .inner_join(absent_over(key_schema()), [column_name!("id")], [column_name!("key")]))]
     #[case::union_all_of_absent(PlanBuilder::union_all([absent_src(), absent_src()]))]
     fn collapses_to_absent(#[case] builder: KernelResult<PlanBuilder>) -> KernelResult<()> {
         assert!(builder?.build_opt()?.is_none()); // absent has no plan to run
@@ -1625,6 +1920,41 @@ mod tests {
         Ok(())
     }
 
+    #[rstest::rstest]
+    fn inner_join_appends_build_schema(
+        #[values(false, true)] build_absent: bool,
+    ) -> KernelResult<()> {
+        let build = if build_absent {
+            absent_over(key_schema())
+        } else {
+            vals(key_schema())
+        };
+        let joined =
+            vals(id_schema()).inner_join(build, [column_name!("id")], [column_name!("key")])?;
+        let expected_schema = schema_ref! { nullable "id": STRING, nullable "key": STRING };
+        assert_eq!(joined.schema(), &expected_schema);
+        Ok(())
+    }
+
+    #[test]
+    fn inner_join_records_keys_and_orders_inputs() -> KernelResult<()> {
+        let joined = vals(id_schema()).inner_join(
+            vals(key_schema()),
+            [column_name!("id")],
+            [column_name!("key")],
+        )?;
+        let plan = assert_plan(
+            joined,
+            &[(&[], "values"), (&[], "values"), (&[0, 1], "inner_join")],
+        );
+        let Operator::InnerJoin(node) = &plan.nodes[2].op else {
+            panic!("expected InnerJoin");
+        };
+        let keys = Vec::from_iter(node.keys.iter().map(|key| (key.probe(), key.build())));
+        assert_eq!(keys, [(&column_name!("id"), &column_name!("key"))]);
+        Ok(())
+    }
+
     fn dynamic_scan_node(
         input_schema: &SchemaRef,
         out_schema: SchemaRef,
@@ -1873,6 +2203,24 @@ mod tests {
     #[case::join_key_float_absent_probe("float is not a supported join key type",
         || absent_over(schema_ref! { nullable "k": FLOAT }).semi_join(
             vals(schema_ref! { nullable "k": FLOAT }), [column_name!("k")], [column_name!("k")]))]
+    // inner-join keys and output schema
+    #[case::inner_join_unknown_probe_key("inner join probe: column `nope`",
+        || vals(id_schema()).inner_join(vals(key_schema()), [column_name!("nope")], [column_name!("key")]))]
+    #[case::inner_join_unknown_build_key("inner join build: column `nope`",
+        || vals(id_schema()).inner_join(vals(key_schema()), [column_name!("id")], [column_name!("nope")]))]
+    #[case::inner_join_key_arity("1 probe key(s)",
+        || vals(id_schema()).inner_join(vals(key_schema()), [column_name!("id")], [column_name!("key"), column_name!("key")]))]
+    #[case::inner_join_no_keys("at least one key",
+        || vals(id_schema()).inner_join(vals(key_schema()), [], []))]
+    #[case::inner_join_key_type_mismatch("key types must match exactly",
+        || vals(id_schema()).inner_join(vals(x_schema()), [column_name!("id")], [column_name!("x")]))]
+    #[case::inner_join_unsupported_key_type("double is not a supported join key type", || {
+        let probe = schema_ref! { nullable "a": DOUBLE };
+        let build = schema_ref! { nullable "b": DOUBLE };
+        vals(probe).inner_join(vals(build), [column_name!("a")], [column_name!("b")])
+    })]
+    #[case::inner_join_duplicate_output_name("Duplicate field name",
+        || vals(id_schema()).inner_join(vals(id_schema()), [column_name!("id")], [column_name!("id")]))]
     // dynamic scan file constants
     #[case::dynamic_scan_missing_source("`version`", || build_dynamic_scan_with_schemas(
         dynamic_scan_input_missing("version"),

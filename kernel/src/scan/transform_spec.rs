@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
 
 use crate::expressions::{
     Expression, ExpressionRef, ExpressionStructPatchBuilder, Scalar, expr, lit,
@@ -39,7 +38,7 @@ pub(crate) struct FileRowTrackingMetadata {
 ///
 /// These transformations are sparse: they only specify what changes, while unchanged fields pass
 /// through implicitly in their original order.
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum FieldTransformSpec {
     /// Insert the given expression after the named input column (None = prepend instead)
     // NOTE: It's quite likely we will sometimes need to reorder columns for one reason or another,

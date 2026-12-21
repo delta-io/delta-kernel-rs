@@ -339,12 +339,7 @@ async fn test_checkpoint_partitioned_with_real_data(
         let ckpt_schema = ckpt_batches[0].schema();
         let ckpt_merged = concat_batches(&ckpt_schema, &ckpt_batches).map_err(KernelError::from)?;
 
-        let add_col = ckpt_merged
-            .column_by_name("add")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let add_col = test_utils::get_column!(ckpt_merged, "add", StructArray);
 
         // Verify partitionValues_parsed has correctly typed partition values
         let pv_parsed = add_col
@@ -510,12 +505,7 @@ async fn test_checkpoint_partition_values_parsed_with_column_mapping() -> delta_
     let ckpt_schema = ckpt_batches[0].schema();
     let ckpt_merged = concat_batches(&ckpt_schema, &ckpt_batches).map_err(KernelError::from)?;
 
-    let add_col = ckpt_merged
-        .column_by_name("add")
-        .unwrap()
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .unwrap();
+    let add_col = test_utils::get_column!(ckpt_merged, "add", StructArray);
 
     let pv_parsed = add_col
         .column_by_name("partitionValues_parsed")
