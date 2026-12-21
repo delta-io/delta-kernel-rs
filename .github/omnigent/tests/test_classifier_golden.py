@@ -131,19 +131,19 @@ class GoldenTest(unittest.TestCase):
         self.assertEqual([row["id"] for row in findings], ["0", "1"])
 
         # WHEN: The model omits a finding or returns an invalid field or quote.
-        invalid = "Invalid or duplicate test finding"
+        invalid_id = "Unknown or duplicate test finding ID"
         malformed = "Invalid field at .*findings.*: expected"
         for rows, expected in (
             ([], "Expected one finding per test fragment"),
             ([finding(), finding("1", summary="x" * 24_000)],
              "Test reply exceeds the output limit"),
-            ([finding(), finding()], invalid),
-            ([finding("2"), finding("1")], invalid),
+            ([finding(), finding()], invalid_id),
+            ([finding("2"), finding("1")], invalid_id),
             ([finding(), finding("1", path="unexpected.rs")], malformed),
             ([finding(), finding("1", limitations="none")], malformed),
             ([finding(), finding("1", change="unknown")], malformed),
             ([finding(), finding("1", limitations=[""])], "Invalid finding field limitations"),
-            ([finding(), finding("1", summary=" ")], invalid),
+            ([finding(), finding("1", summary=" ")], "Invalid finding field summary"),
             ([finding(), finding("1", before_lines=[2, 3])], "Invalid test quote side"),
             ([finding(), finding("1", after_lines=[1, 1])], "Invalid test quote side"),
             ([finding(), finding("1", after_lines=[3, 4])], "Invalid test quote range"),
@@ -152,6 +152,27 @@ class GoldenTest(unittest.TestCase):
             # THEN: Each case fails at the corresponding validation rule.
             with self.subTest(expected=expected), self.assertRaisesRegex(InvalidJudgment, expected):
                 summarize_tests(files, Mock(return_value={"findings": rows}))
+
+    def test_quote_range_accepts_up_to_three_lines_including_context(self):
+        # GIVEN: An unchanged line and three additions are all valid on the after side.
+        patch = "@@ -1 +1,4 @@\n keep\n+a\n+b\n+c"
+        files = [dict(changed(GOLDEN, patch), additions=3, deletions=0)]
+
+        def summarize_span(span):
+            row = finding(before_lines=[2, 2], after_lines=span)
+            _, findings = summarize_tests(files, Mock(return_value={"findings": [row]}))
+            return findings[0]
+
+        # WHEN: The model quotes three consecutive lines starting with context.
+        result = summarize_span([2, 4])
+
+        # THEN: Context is valid on either side, and the range includes both endpoints.
+        self.assertEqual(result["before"], " keep")
+        self.assertEqual(result["after"], " keep\n+a\n+b")
+        for span in ([2], [2, 3, 4], [3, 2], [0, 1], [2, 5]):
+            with self.subTest(span=span), self.assertRaisesRegex(
+                    InvalidJudgment, "Invalid test quote range"):
+                summarize_span(span)
 
     def test_finding_limits_are_inclusive(self):
         # GIVEN: A finding fills each field budget and the combined budget including empty quotes.
@@ -165,7 +186,7 @@ class GoldenTest(unittest.TestCase):
 
         # WHEN: One field or the combined finding exceeds its budget by one.
         for invalid, message in (
-            (finding(summary="s" * 801), "Invalid or duplicate test finding"),
+            (finding(summary="s" * 801), "Invalid finding field summary"),
             (finding(test_cases=["t"] * 7), "Invalid finding field test_cases"),
             (finding(test_cases=["t" * 161]), "Invalid finding field test_cases"),
             (finding(limitations=["l"] * 5), "Invalid finding field limitations"),
@@ -225,13 +246,18 @@ class GoldenTest(unittest.TestCase):
         self.assertEqual(call.call_count, len(files))
 
     def test_empty_golden_and_long_unicode_quotes_preserve_coverage(self):
+        # GIVEN: An empty golden accompanies test lines larger than the serialized quote limit.
         empty = dict(changed(GOLDEN, ""), status="added", additions=0, deletions=0,
                      metadata_only=True)
         line = "é" * 149
         test = changed("tests/test_output.py", f"@@ -1 +1 @@\n-{line}\n+{line}!")
         call = Mock(return_value={"findings": [
             finding("0", before_lines=None, after_lines=None), finding("1")]})
+
+        # WHEN: The model returns a finding for each file.
         remaining, findings = summarize_tests([empty, test], call)
+
+        # THEN: Both files survive and both excerpts keep diff text within the byte limit.
         self.assertEqual(remaining, [])
         self.assertEqual([f["path"] for f in findings], [GOLDEN, test["path"]])
         for side, sign in (("before", "-"), ("after", "+")):

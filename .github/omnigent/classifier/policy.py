@@ -10,6 +10,8 @@ The work rating can change after a reply without changing the scope of human rev
 
 from dataclasses import asdict, dataclass
 
+from .schema import EvidenceError
+
 POLICY_VERSION = 3
 
 
@@ -50,6 +52,7 @@ def recommendation(change, policy, *, author_write_access: bool | None, lines_ch
     """Return each rule's minimum and the highest minimum as the suggested reviewer count.
 
     The size flag indicates whether removing the size rule would lower the count.
+    Invalid change sizes or author access values raise EvidenceError.
     """
     rows = _reviewer_minimums(change, policy, author_write_access=author_write_access,
                               lines_changed=lines_changed)
@@ -66,14 +69,14 @@ def _reviewer_minimums(change, policy, *, author_write_access: bool | None, line
         return 0 if score <= zero_through else 1
 
     if type(lines_changed) is not int or lines_changed < 0:
-        raise ValueError("Invalid change size")
+        raise EvidenceError("Invalid change size")
     if author_write_access is None:
         # A failed lookup must never qualify an author for zero, even under a relaxed policy.
         author_minimum = max(1, policy.author_without_write_access_minimum)
     elif type(author_write_access) is bool:
         author_minimum = 0 if author_write_access else policy.author_without_write_access_minimum
     else:
-        raise ValueError("Invalid author write access")
+        raise EvidenceError("Invalid author write access")
 
     return {
         "complexity": minimum(change["complexity"], policy.max_complexity_for_zero,

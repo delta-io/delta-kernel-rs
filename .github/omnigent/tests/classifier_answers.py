@@ -12,7 +12,7 @@ def answer(source=1, **changes):
     return {
         "change": change,
         "evidence": {key: source.copy() for key in change},
-        "kaizen": {
+        "remaining_work": {
             "rating": 1, "summary": "Clarify the path error.", "rationale": "No contract changes.",
             "impact": "low", "discussion": "addressed", "confidence": "high",
             "security": {"status": status, "reason": "The input checks stay the same.",

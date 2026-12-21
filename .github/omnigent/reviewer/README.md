@@ -217,10 +217,17 @@ in the rubric. A severe bug in the original code does not automatically make its
 The model selects numbered sources from the evidence packet. Python resolves each ID to the
 supplied file or discussion link before saving the answer. Every change score or flag needs a
 file citation. An unknown ID, an empty reason or a discussion-only code citation can trigger
-one correction. The same retry covers low-confidence settled ratings and generic requests
-to check readiness. The retry names the failing field and rule. It must preserve all scores,
-API and persistence flags and security status. A second failure or conflicting answers yield
-no recommendation.
+one correction.
+
+The `remaining_work` rating shares that retry. An otherwise valid settled rating (1) needs
+a correction if confidence is low or medium. For a rating of 2, the readiness check triggers
+a retry only if every blocker and proposed action matches a stock phrase, such as
+"Low confidence in readiness" paired with "Check readiness". A concrete action alongside
+a generic request passes this check.
+
+The retry names the failing fields and rule. It must preserve all change scores, API and
+persistence flags and security status. A second failure or conflicting answers yield no
+recommendation.
 
 Every security assessment must cite a changed file, even when the model identifies no concern.
 A security concern requires human review and raises a numeric remaining-work rating to at least

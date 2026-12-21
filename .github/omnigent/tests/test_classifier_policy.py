@@ -10,6 +10,7 @@ from classifier_answers import CHANGE
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 try:
     from classifier.policy import Policy, recommendation
+    from classifier.schema import EvidenceError
 finally:
     sys.path.pop(0)
 
@@ -39,7 +40,7 @@ class PolicyTest(unittest.TestCase):
     def test_author_access_rejects_non_boolean_values(self):
         for access in (1, 0, "true", "false"):
             with self.subTest(access=access), self.assertRaisesRegex(
-                    ValueError, "Invalid author write access"):
+                    EvidenceError, "Invalid author write access"):
                 recommendation(CHANGE, Policy(), author_write_access=access, lines_changed=2)
 
     def test_tunable_author_floor_requires_verified_access_for_zero(self):
@@ -65,7 +66,8 @@ class PolicyTest(unittest.TestCase):
             result = recommendation(CHANGE, policy, author_write_access=True, lines_changed=lines)
             self.assertEqual(result["reviewer_count"], lines)
         for invalid in (True, 3.0, -1, None):
-            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "change size"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(
+                    EvidenceError, "Invalid change size"):
                 recommendation(CHANGE, policy, author_write_access=True, lines_changed=invalid)
 
     def test_inclusive_cutoffs_and_ties(self):

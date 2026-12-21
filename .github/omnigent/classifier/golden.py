@@ -142,8 +142,10 @@ def _validate(batch, reply):
     if len(json.dumps(reply)) > 24_000:
         raise InvalidJudgment("Test reply exceeds the output limit")
     for row in reply["findings"]:
-        if row["id"] not in pending or not _text(row["summary"], 800):
-            raise InvalidJudgment("Invalid or duplicate test finding")
+        if row["id"] not in pending:
+            raise InvalidJudgment("Unknown or duplicate test finding ID")
+        if not _text(row["summary"], 800):
+            raise InvalidJudgment("Invalid finding field summary")
         for field, count, limit in (("test_cases", 6, 160), ("limitations", 4, 240)):
             values = row[field]
             if len(values) > count or not all(_text(value, limit) for value in values):
