@@ -7,6 +7,10 @@ use rstest::rstest;
 use test_utils::LoggingTest;
 
 use super::TableChangesScanMetadata;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::Snapshot;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::actions::LastManifestCommit;
 use crate::actions::{Add, Cdc, CommitInfo, Metadata, Protocol, Remove};
 use crate::engine::sync::SyncEngine;
 use crate::expressions::expr;
@@ -17,6 +21,8 @@ use crate::scan::state::DvInfo;
 use crate::schema::{DataType, SchemaRef, StructField, schema, schema_ref};
 use crate::table_changes::CdfMode;
 use crate::table_changes::log_replay::LogReplayScanner;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::table_changes::scan_file::{CdfScanFileType, scan_metadata_to_scan_file};
 use crate::table_changes::test_utils::{
     row_tracking_metadata, row_tracking_table_config, test_deletion_vector,
 };
@@ -25,6 +31,14 @@ use crate::table_features::{ColumnMappingMode, TableFeature};
 use crate::table_properties::{
     ENABLE_CHANGE_DATA_FEED, ENABLE_ROW_TRACKING, ROW_TRACKING_SUSPENDED,
 };
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::unit_test_utils::adaptive_metadata_fixtures::{
+    TestCommit, adaptive_metadata_protocol_and_metadata, checkpoint_line, commit_info_line,
+    minimal_checkpoint_action, setup_adaptive_metadata_table, setup_table, table_with_commits,
+    txn_line, write_commit, write_ict_commit,
+};
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::unit_test_utils::parse_json_batch;
 use crate::unit_test_utils::{
     Action, LocalMockTable, MockProtocolBuilder, MockTableConfigurationBuilder,
     assert_result_error_with_message,
@@ -1745,4 +1759,240 @@ async fn test_timestamp_with_commit_info_not_first() {
         result,
         "In-commit timestamp is enabled but not found in commit at version 0",
     );
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+struct TableChangesReplayCase {
+    engine: SyncEngine,
+    table_root: url::Url,
+    expected_error: bool,
+    cdc_only: bool,
+    expected_files: &'static [(&'static str, CdfScanFileType)],
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn replay_case(
+    engine: SyncEngine,
+    table_root: url::Url,
+    expected_error: bool,
+    cdc_only: bool,
+    expected_files: &'static [(&'static str, CdfScanFileType)],
+) -> TableChangesReplayCase {
+    TableChangesReplayCase {
+        engine,
+        table_root,
+        expected_error,
+        cdc_only,
+        expected_files,
+    }
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn setup_log_commit() -> TableChangesReplayCase {
+    let (engine, table_root) = table_with_commits(&[TestCommit::add("file")]);
+    replay_case(
+        engine,
+        table_root,
+        false,
+        false,
+        &[("file", CdfScanFileType::Add)],
+    )
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn setup_tree_only_commit() -> TableChangesReplayCase {
+    let (engine, table_root) = table_with_commits(&[TestCommit::tree_only(1)]);
+    replay_case(engine, table_root, true, false, &[])
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn setup_lagging_commit() -> TableChangesReplayCase {
+    let (engine, table_root) = table_with_commits(&[TestCommit::add("file").manifest_commit(0)]);
+    replay_case(
+        engine,
+        table_root,
+        false,
+        false,
+        &[("file", CdfScanFileType::Add)],
+    )
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn setup_duplicate_roots() -> TableChangesReplayCase {
+    let (engine, table_root) = setup_adaptive_metadata_table();
+    let first_root = LastManifestCommit::new(1, 0).unwrap();
+    let matching_root = LastManifestCommit::new(1, 1).unwrap();
+    let checkpoint = minimal_checkpoint_action("_delta_log/_manifests/root.avro", 0).unwrap();
+    let rows = vec![
+        commit_info_line(2, Some(&first_root)),
+        commit_info_line(2, Some(&matching_root)),
+        checkpoint_line(&checkpoint),
+    ];
+    write_commit(&engine, &table_root, 1, parse_json_batch(rows.into())).unwrap();
+    replay_case(engine, table_root, true, false, &[])
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn setup_non_amt_matching_pointer() -> TableChangesReplayCase {
+    let (engine, table_root) = setup_table().unwrap();
+    let pointer = LastManifestCommit::new(1, 1).unwrap();
+    let add = serde_json::json!({"add": {
+        "path": "inline.parquet",
+        "partitionValues": {},
+        "size": 1,
+        "modificationTime": 0,
+        "dataChange": true,
+    }});
+    write_ict_commit(&engine, &table_root, 1, Some(&pointer), &add.to_string());
+    replay_case(
+        engine,
+        table_root,
+        false,
+        false,
+        &[("inline.parquet", CdfScanFileType::Add)],
+    )
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn setup_cdc_tree_only_commit() -> TableChangesReplayCase {
+    let (engine, table_root) = setup_adaptive_metadata_table();
+    let pointer = LastManifestCommit::new(1, 1).unwrap();
+    let checkpoint = minimal_checkpoint_action("_delta_log/_manifests/root.avro", 1).unwrap();
+    let actions = format!(
+        "{}\n{}\n{}",
+        serde_json::json!({"add": {
+            "path": "inline.parquet",
+            "partitionValues": {},
+            "size": 1,
+            "modificationTime": 0,
+            "dataChange": true,
+        }}),
+        serde_json::json!({"cdc": {
+            "path": "cdc.parquet",
+            "partitionValues": {},
+            "size": 1,
+            "dataChange": false,
+        }}),
+        checkpoint_line(&checkpoint),
+    );
+    write_ict_commit(&engine, &table_root, 1, Some(&pointer), &actions);
+    replay_case(
+        engine,
+        table_root,
+        false,
+        true,
+        &[("cdc.parquet", CdfScanFileType::Cdc)],
+    )
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn setup_upgrade_tree_only_commit() -> TableChangesReplayCase {
+    let engine = SyncEngine::in_memory();
+    let table_root = url::Url::parse("memory:///").unwrap();
+    let (amt_protocol, metadata) = adaptive_metadata_protocol_and_metadata();
+    let previous_protocol = MockProtocolBuilder::new()
+        .with_features([
+            TableFeature::ColumnMapping,
+            TableFeature::DeletionVectors,
+            TableFeature::RowTracking,
+            TableFeature::DomainMetadata,
+            TableFeature::InCommitTimestamp,
+        ])
+        .build();
+    let initial_actions = format!(
+        "{}\n{}",
+        serde_json::json!({"protocol": previous_protocol}),
+        serde_json::json!({"metaData": metadata}),
+    );
+    write_ict_commit(&engine, &table_root, 0, None, &initial_actions);
+    let checkpoint = minimal_checkpoint_action("_delta_log/_manifests/root.avro", 1).unwrap();
+    let padding_actions = (0..2048)
+        .map(|version| txn_line("padding", version))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let actions = format!(
+        "{}\n{}\n{}",
+        padding_actions,
+        serde_json::json!({"protocol": amt_protocol}),
+        checkpoint_line(&checkpoint)
+    );
+    write_ict_commit(
+        &engine,
+        &table_root,
+        1,
+        Some(&LastManifestCommit::new(1, 1).unwrap()),
+        &actions,
+    );
+    replay_case(engine, table_root, true, false, &[])
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+#[rstest]
+#[case::log(setup_log_commit)]
+#[case::tree_only(setup_tree_only_commit)]
+#[case::lagging(setup_lagging_commit)]
+#[case::duplicate_roots(setup_duplicate_roots)]
+#[case::non_amt_pointer(setup_non_amt_matching_pointer)]
+#[case::cdc(setup_cdc_tree_only_commit)]
+#[case::protocol_upgrade(setup_upgrade_tree_only_commit)]
+fn tree_only_commits_fail_table_changes(
+    #[case] setup: fn() -> TableChangesReplayCase,
+    #[values(CdfMode::ChangeDataFeed, CdfMode::RowTracking)] mode: CdfMode,
+) {
+    // GIVEN: a commit with the selected pointer, protocol, and file-action state.
+    let setup = setup();
+    let engine = Arc::new(setup.engine);
+    let snapshot = Snapshot::builder_for(setup.table_root.clone())
+        .at_version(0)
+        .build(engine.as_ref())
+        .unwrap();
+    let mut configuration = snapshot.table_configuration().clone();
+    let segment = LogSegment::for_table_changes(
+        engine.storage_handler().as_ref(),
+        setup.table_root.join("_delta_log/").unwrap(),
+        1,
+        Some(1),
+    )
+    .unwrap();
+    let commit = segment
+        .listed
+        .ascending_commit_files
+        .into_iter()
+        .next()
+        .unwrap();
+    let schema = configuration.logical_schema_ref().clone();
+
+    // WHEN: TableChanges prepares and selects file actions for the commit.
+    let result = LogReplayScanner::try_new(
+        engine.as_ref(),
+        &mut configuration,
+        commit,
+        &schema,
+        1..=1,
+        mode,
+    );
+    let expected_error = setup.expected_error || (setup.cdc_only && mode == CdfMode::RowTracking);
+
+    // THEN: tree-only file-action reads fail; successful CDF reads select the expected files.
+    if expected_error {
+        assert_result_error_with_message(
+            result,
+            "Commit 1 records its file changes only in the adaptiveMetadata tree",
+        );
+    } else {
+        let scanner = result.unwrap();
+        let batches = scanner.into_scan_batches(engine.clone(), None).unwrap();
+        let batches = batches.map(|batch| batch.map_err(Error::from));
+        let files: Vec<_> = scan_metadata_to_scan_file(batches).try_collect().unwrap();
+        let actual: Vec<_> = files
+            .into_iter()
+            .map(|file| (file.path, file.scan_type))
+            .collect();
+        let expected: Vec<_> = setup
+            .expected_files
+            .iter()
+            .map(|(path, scan_type)| ((*path).to_string(), *scan_type))
+            .collect();
+        assert_eq!(actual, expected);
+    }
 }

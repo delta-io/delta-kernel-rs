@@ -752,6 +752,47 @@ impl RowVisitor for InCommitTimestampVisitor {
     }
 }
 
+/// Extracts content root versions without interpreting other commit provenance fields.
+#[derive(Default)]
+pub(crate) struct ManifestContentRootVersionVisitor {
+    content_root_versions: Vec<i64>,
+}
+
+impl ManifestContentRootVersionVisitor {
+    /// Returns whether any visited content root points at `version`.
+    pub(crate) fn points_at(&self, version: Version) -> bool {
+        self.content_root_versions
+            .iter()
+            .any(|root| file_actions_only_in_tree(true, Some(*root), version))
+    }
+}
+
+impl RowVisitor for ManifestContentRootVersionVisitor {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+            (
+                vec![column_name!(
+                    "commitInfo.lastManifestCommit.contentRootVersion"
+                )],
+                vec![DataType::LONG],
+            )
+                .into()
+        });
+        NAMES_AND_TYPES.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        for i in 0..row_count {
+            if let Some(version) =
+                getters[0].get_long(i, "commitInfo.lastManifestCommit.contentRootVersion")?
+            {
+                self.content_root_versions.push(version);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Extracts `commitInfo.lastManifestCommit` (adaptiveMetadata) from a commit's actions. Leaves
 /// `last_manifest_commit` as `None` if no visited row carries it.
 #[cfg(feature = "adaptive-metadata-in-dev")]
