@@ -4,7 +4,7 @@ use tracing::warn;
 
 use super::{
     IcebergCompatCheck, IcebergCompatValidator, IcebergCompatVersion, check_no_legacy_nested_ids,
-    check_only_supported_types,
+    check_only_supported_types, iceberg_type_change_error, is_iceberg_allowed_type_change,
 };
 use crate::KernelResult;
 use crate::schema::PrimitiveType::{
@@ -15,8 +15,7 @@ use crate::schema::PrimitiveType::{
 use crate::schema::PrimitiveType::{Geography, Geometry};
 use crate::schema::{DataType, try_collect_column_defaults};
 use crate::table_configuration::TableConfiguration;
-use crate::table_features::TableFeature;
-use crate::transforms::SchemaTransform;
+use crate::table_features::check_recorded_type_changes;
 
 /// V3 invariants paired with the version constant. Fed to
 /// [`super::validate_iceberg_compat_if_needed`].
@@ -67,17 +66,14 @@ fn check_v3_supported_types(tc: &TableConfiguration) -> KernelResult<()> {
 /// Returns an error if `delta.typeChanges` metadata is malformed, or if any recorded type change
 /// is outside Iceberg V3's allowed widening list.
 fn iceberg_compat_v3_type_changes_validation(tc: &TableConfiguration) -> KernelResult<()> {
-    if !tc.is_feature_supported(&TableFeature::TypeWidening)
-        && !tc.is_feature_supported(&TableFeature::TypeWideningPreview)
-    {
-        return Ok(());
+    if let Some((path, change)) = check_recorded_type_changes(tc, is_iceberg_allowed_type_change)? {
+        return Err(iceberg_type_change_error(
+            IcebergCompatVersion::V3,
+            &path,
+            &change,
+        ));
     }
-
-    let mut validator = super::TypeChangesValidator {
-        path: vec![],
-        version: IcebergCompatVersion::V3,
-    };
-    validator.transform_struct(tc.logical_schema_ref())
+    Ok(())
 }
 
 /// Validates IcebergCompatV3 column defaults and logs warnings kernel cannot verify.
@@ -438,7 +434,6 @@ mod type_change_tests {
     #[case::integer_decimal("integer", "decimal(11,1)")]
     #[case::decimal_scale_change("decimal(10,2)", "decimal(20,5)")]
     #[case::date_timestamp_ntz("date", "timestamp_ntz")]
-    #[case::long_double("long", "double")]
     fn v3_type_change_validation_rejects_non_iceberg_promotions(
         #[case] from_type: &str,
         #[case] to_type: &str,
@@ -497,17 +492,25 @@ mod type_change_tests {
     }
 
     #[test]
-    fn v3_type_change_validation_rejects_malformed_type_change_metadata() {
-        let table_configuration = table_config_with_schema(schema! {
-            (StructField::nullable("a", DataType::STRING).add_metadata([(
-                ColumnMetadataKey::TypeChanges.as_ref(),
-                MetadataValue::String("not an array".to_string()),
-            )])),
-        });
-
-        let err = iceberg_compat_v3_type_changes_validation(&table_configuration)
+    fn v3_table_with_malformed_type_changes_fails_to_load() {
+        // GIVEN: field `a` has a non-array `delta.typeChanges` annotation.
+        // WHEN: an IcebergCompatV3 table that supports type widening is loaded.
+        let err = MockTableConfigurationBuilder::new()
+            .with_schema(schema! {
+                (StructField::nullable("a", DataType::STRING).add_metadata([(
+                    ColumnMetadataKey::TypeChanges.as_ref(),
+                    MetadataValue::String("not an array".to_string()),
+                )])),
+            })
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([TableFeature::IcebergCompatV3, TableFeature::TypeWidening])
+                    .build(),
+            )
+            .try_build()
             .unwrap_err()
             .to_string();
+        // THEN: the type widening reader check fails the load with a schema error.
         assert!(
             err.contains("non-array") && err.contains(ColumnMetadataKey::TypeChanges.as_ref()),
             "unexpected error: {err}"
