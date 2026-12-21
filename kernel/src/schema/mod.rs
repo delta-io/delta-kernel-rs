@@ -23,8 +23,8 @@ pub(crate) use crate::expressions::{ColumnName, column_name};
 use crate::reserved_field_ids::FILE_NAME;
 use crate::schema::collation_utils::rewrite_collation_field_prefix;
 use crate::table_features::{
-    ColumnMappingMode, StaleAnnotationPolicy, validate_and_extract_column_mapping_annotations,
-    validate_column_mapping_id,
+    ColumnMappingMode, StaleAnnotationPolicy, is_allowed_type_change,
+    validate_and_extract_column_mapping_annotations, validate_column_mapping_id,
 };
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::{CollectInto, require};
@@ -2216,9 +2216,13 @@ impl PrimitiveType {
     /// Returns `true` if this primitive type is compatible with `target` for reading
     /// `stats_parsed` or `partitionValues_parsed` columns from checkpoint parquet files.
     ///
-    /// This is a superset of [`can_widen_to`]: it includes all Delta protocol type widening
-    /// rules plus physical Parquet encoding accommodations for checkpoint interop (see
-    /// [`is_checkpoint_cast_compatible`]).
+    /// It includes [`can_widen_to`] plus physical Parquet encoding accommodations for checkpoint
+    /// interop (see [`is_checkpoint_cast_compatible`]). Statistics also accept every type change
+    /// the type widening table feature allows, such as `integer` -> `double`: a checkpoint written
+    /// before a column was widened keeps its statistics at the old type, which the engine's
+    /// Parquet reader casts to the new one. Partition values don't accept `float` -> `double`: a
+    /// partition value reads as its string cast to the column's type, so the string `0.1` reads
+    /// as the double 0.1, not as the float 0.1 widened to 0.10000000149011612.
     ///
     /// [`can_widen_to`]: PrimitiveType::can_widen_to
     /// [`is_checkpoint_cast_compatible`]: PrimitiveType::is_checkpoint_cast_compatible
@@ -2227,9 +2231,16 @@ impl PrimitiveType {
         target: &Self,
         kind: CheckpointFieldKind,
     ) -> bool {
+        let is_float_partition_value_widening = kind == CheckpointFieldKind::PartitionValues
+            && (self, target) == (&Self::Float, &Self::Double);
         self == target
-            || self.can_widen_to(target)
+            || (self.can_widen_to(target) && !is_float_partition_value_widening)
             || self.is_checkpoint_cast_compatible(target, kind)
+            || (kind == CheckpointFieldKind::Stats
+                && is_allowed_type_change(
+                    &DataType::Primitive(self.clone()),
+                    &DataType::Primitive(target.clone()),
+                ))
     }
 }
 
@@ -2794,6 +2805,18 @@ impl DataType {
     /// Returns an error if a field does not exist, a path segment does not match the current data
     /// type, or the path target is not a struct.
     pub fn struct_at_path<'a>(&'a mut self, path: &[String]) -> KernelResult<&'a mut StructType> {
+        let DataType::Struct(target) = self.type_at_path(path)? else {
+            return Err(KernelError::schema("path target is not a struct"));
+        };
+        Ok(target)
+    }
+
+    /// Resolves a path to a mutable nested type, as [`Self::struct_at_path`] does, but the target
+    /// may be any type.
+    pub(crate) fn type_at_path<'a>(
+        &'a mut self,
+        path: &[String],
+    ) -> KernelResult<&'a mut DataType> {
         let mut data_type = self;
         for segment in path {
             data_type = match (segment.as_str(), data_type) {
@@ -2820,10 +2843,7 @@ impl DataType {
                 }
             };
         }
-        let DataType::Struct(target) = data_type else {
-            return Err(KernelError::schema("path target is not a struct"));
-        };
-        Ok(target)
+        Ok(data_type)
     }
 
     /// Compact type name for diagnostics that must not expand nested schemas.

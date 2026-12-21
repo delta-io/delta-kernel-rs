@@ -879,6 +879,7 @@ mod tests {
             version: version_as_i64(snapshot.version())?,
             snapshot,
             schema_context,
+            rebuilt_partition_fields: Vec::new(),
             read_schema,
         })
     }
