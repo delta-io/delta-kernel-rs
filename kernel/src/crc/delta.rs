@@ -496,20 +496,16 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_drops_version_specific_extended_fields() {
+    fn test_apply_drops_txn_id_and_all_files() {
         let crc = Crc {
             txn_id: Some("txn".to_string()),
             all_files: Some(vec![Add::default()]),
-            deleted_record_counts_histogram_opt: Some(
-                DeletedRecordCountsHistogram::try_new(vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap(),
-            ),
             ..base_crc()
         }
         .apply(CrcDelta::default(), 1);
 
         assert_eq!(crc.txn_id, None);
         assert_eq!(crc.all_files, None);
-        assert_eq!(crc.deleted_record_counts_histogram_opt, None);
     }
 
     /// A delta whose only change is the given net `(deletion vectors, deleted records)`, or an

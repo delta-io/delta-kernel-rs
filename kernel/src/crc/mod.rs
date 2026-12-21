@@ -124,7 +124,7 @@ pub struct Crc {
 impl Crc {
     /// Reconstructs CRC state from its in-memory fields.
     ///
-    /// When `all_files` is present, it determines any deletion-vector total passed as `None`.
+    /// When `all_files` is present, it determines any deletion-vector stat passed as `None`.
     ///
     /// Returns an error when fields violate CRC invariants or contain inconsistent file,
     /// deletion-vector, histogram, or in-commit-timestamp aggregates.
@@ -148,17 +148,28 @@ impl Crc {
             LastManifestCommit,
         >,
     ) -> KernelResult<Self> {
-        let (num_deleted_records_opt, num_deletion_vectors_opt) = match &all_files {
+        let (
+            num_deleted_records_opt,
+            num_deletion_vectors_opt,
+            deleted_record_counts_histogram_opt,
+        ) = match &all_files {
             Some(files)
-                if num_deleted_records_opt.is_none() || num_deletion_vectors_opt.is_none() =>
+                if num_deleted_records_opt.is_none()
+                    || num_deletion_vectors_opt.is_none()
+                    || deleted_record_counts_histogram_opt.is_none() =>
             {
                 let derived = DerivedDeletionStats::try_from(files.as_slice())?;
                 (
                     num_deleted_records_opt.or(Some(derived.deleted_records)),
                     num_deletion_vectors_opt.or(Some(derived.deletion_vectors)),
+                    deleted_record_counts_histogram_opt.or(Some(derived.histogram)),
                 )
             }
-            _ => (num_deleted_records_opt, num_deletion_vectors_opt),
+            _ => (
+                num_deleted_records_opt,
+                num_deletion_vectors_opt,
+                deleted_record_counts_histogram_opt,
+            ),
         };
         let crc = Self {
             version,
@@ -1693,12 +1704,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::both_missing(None, None)]
-    #[case::one_missing(Some(7), None)]
-    #[case::both_present(Some(7), Some(1))]
-    fn de_all_files_determines_missing_deletion_vector_totals(
+    #[case::all_missing(None, None, false)]
+    #[case::one_missing(Some(7), None, true)]
+    #[case::only_histogram_missing(Some(7), Some(1), false)]
+    #[case::all_present(Some(7), Some(1), true)]
+    fn de_all_files_determines_missing_deletion_vector_stats(
         #[case] num_deleted_records: Option<i64>,
         #[case] num_deletion_vectors: Option<i64>,
+        #[case] has_histogram: bool,
     ) {
         let mut crc: serde_json::Value =
             serde_json::from_str(&crc_json_with_counts(10, 2, 1, 1)).unwrap();
@@ -1724,13 +1737,23 @@ mod tests {
         if let Some(value) = num_deletion_vectors {
             crc["numDeletionVectorsOpt"] = value.into();
         }
+        let expected_bins = vec![1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        if has_histogram {
+            crc["deletedRecordCountsHistogramOpt"] =
+                serde_json::json!({"deletedRecordCounts": expected_bins});
+        }
 
         // WHEN: parsing the CRC
         let crc = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap();
 
-        // THEN: missing totals are computed from `allFiles` and agree with the present ones
+        // THEN: missing stats are computed from `allFiles` and agree with the present ones
         assert_eq!(crc.num_deleted_records(), Some(7));
         assert_eq!(crc.num_deletion_vectors(), Some(1));
+        assert_eq!(
+            crc.deleted_record_counts_histogram()
+                .map(|histogram| &histogram.deleted_record_counts),
+            Some(&expected_bins)
+        );
     }
 
     #[rstest]

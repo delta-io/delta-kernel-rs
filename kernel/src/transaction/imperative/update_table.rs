@@ -1,14 +1,16 @@
 //! Imperative file staging and deletion vector updates for existing tables.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use delta_kernel_derive::internal_api;
-use tracing::instrument;
+use tracing::{instrument, warn};
 
 use super::{Imperative, Transaction, UpdateTable};
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::{LOG_ADD_SCHEMA, NUM_RECORDS, TIGHT_BOUNDS};
+use crate::crc::{FileDeletionVector, FileStatsDelta};
 use crate::engine_data::{
     FilteredEngineData, FilteredRowVisitor, GetData, RowIndexIterator, TypedGetData,
 };
@@ -18,6 +20,7 @@ use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
 use crate::scan::{ScanMetadata, scan_row_schema};
 use crate::schema::{ArrayType, SchemaRef, ToSchema, lazy_schema_ref};
 use crate::transaction::actions::build_dv_add_projection;
+use crate::utils::require;
 use crate::{
     DataType, Engine, Error, Expression, KernelResult, KernelResultIterator, Result, ResultIterator,
 };
@@ -248,7 +251,7 @@ fn selection_vector_for_matches(num_rows: usize, matched_file_indexes: &[usize])
 /// Column name for temporary column used during deletion vector updates.
 /// This column holds new DV descriptors appended to scan file metadata before transforming to final
 /// add actions.
-pub(crate) static NEW_DELETION_VECTOR_NAME: &str = "newDeletionVector";
+pub(super) static NEW_DELETION_VECTOR_NAME: &str = "newDeletionVector";
 
 /// Column name for the temporary column holding the rewritten `stats` string for a DV update.
 static NEW_STATS_NAME: &str = "newStats";
@@ -525,16 +528,101 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
     }
 }
 
+// =============================================================================
+// DvUpdateDeletionVectorVisitor: records how DV updates change the CRC deletion-vector stats
+// =============================================================================
+
+/// Records in `file_stats` the deletion vectors that the staged DV updates replace. This runs after
+/// the commit is written, so a read failure makes the totals unknown instead of failing the commit.
+pub(super) fn record_dv_update_deletion_vectors(
+    file_stats: &mut FileStatsDelta,
+    dv_matched_files: &[impl Borrow<FilteredEngineData>],
+) {
+    for batch in dv_matched_files {
+        let visited = DvUpdateDeletionVectorVisitor { file_stats }.visit_rows_of(batch.borrow());
+        if let Err(e) = visited {
+            warn!("Dropping deletion-vector totals: {e}");
+            file_stats.deletion_vector_stats = None;
+        }
+    }
+}
+
+/// Visitor that records each selected DV-update row (in [`intermediate_dv_schema`]) as removing
+/// the file's `deletionVector` and adding its `newDeletionVector`.
+struct DvUpdateDeletionVectorVisitor<'a> {
+    file_stats: &'a mut FileStatsDelta,
+}
+
+impl FilteredRowVisitor for DvUpdateDeletionVectorVisitor<'_> {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        static NAMES_AND_TYPES: LazyLock<(Vec<ColumnName>, Vec<DataType>)> = LazyLock::new(|| {
+            let names = vec![
+                column_name!("deletionVector.storageType"),
+                column_name!("deletionVector.cardinality"),
+                column_name!(NEW_DELETION_VECTOR_NAME, "storageType"),
+                column_name!(NEW_DELETION_VECTOR_NAME, "cardinality"),
+            ];
+            let types = vec![
+                DataType::STRING,
+                DataType::LONG,
+                DataType::STRING,
+                DataType::LONG,
+            ];
+            (names, types)
+        });
+        (&NAMES_AND_TYPES.0, &NAMES_AND_TYPES.1)
+    }
+
+    fn visit_filtered<'a>(
+        &mut self,
+        getters: &[&'a dyn GetData<'a>],
+        rows: RowIndexIterator<'_>,
+    ) -> KernelResult<()> {
+        require!(
+            getters.len() == 4,
+            KernelError::internal_error(format!(
+                "Wrong number of DvUpdateDeletionVectorVisitor getters: {}",
+                getters.len()
+            ))
+        );
+        for row in rows {
+            let old_storage_type: Option<&str> =
+                getters[0].get_opt(row, "deletionVector.storageType")?;
+            let old_cardinality: Option<i64> =
+                getters[1].get_opt(row, "deletionVector.cardinality")?;
+            let new_storage_type: Option<&str> =
+                getters[2].get_opt(row, "newDeletionVector.storageType")?;
+            let new_cardinality: Option<i64> =
+                getters[3].get_opt(row, "newDeletionVector.cardinality")?;
+            self.file_stats.record_deletion_vector(
+                FileDeletionVector::from_descriptor_leaves(old_storage_type, old_cardinality),
+                true,
+            );
+            self.file_stats.record_deletion_vector(
+                FileDeletionVector::from_descriptor_leaves(new_storage_type, new_cardinality),
+                false,
+            );
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+
+    use serde_json::json;
 
     use super::*;
     use crate::actions::deletion_vector::DeletionVectorStorageType;
     use crate::arrow::array::{ArrayRef, StringArray};
     use crate::arrow::datatypes::{DataType as ArrowDataType, Field as ArrowField, Schema};
     use crate::arrow::record_batch::RecordBatch;
+    use crate::crc::DeletionVectorStatsDelta;
     use crate::engine::arrow_data::ArrowEngineData;
+    use crate::engine::sync::SyncEngine;
+    use crate::schema::schema_ref;
+    use crate::unit_test_utils::string_array_to_engine_data;
 
     const TEST_PATH: &str = "data/file.parquet";
 
@@ -618,5 +706,69 @@ mod tests {
             .visit_rows_of(&data)
             .expect("unmatched rows must not trigger stats validation");
         assert!(visitor.matched_file_indexes.is_empty());
+    }
+
+    /// DV-update rows with the deletion-vector leaves that `DvUpdateDeletionVectorVisitor` reads.
+    /// Pass `include_new_dv = false` to leave out the `newDeletionVector` column.
+    fn dv_update_rows(rows: &[serde_json::Value], include_new_dv: bool) -> FilteredEngineData {
+        let schema = if include_new_dv {
+            schema_ref! {
+                nullable "deletionVector": { nullable "storageType": STRING, nullable "cardinality": LONG },
+                nullable NEW_DELETION_VECTOR_NAME: {
+                    nullable "storageType": STRING,
+                    nullable "cardinality": LONG,
+                },
+            }
+        } else {
+            schema_ref! {
+                nullable "deletionVector": { nullable "storageType": STRING, nullable "cardinality": LONG },
+            }
+        };
+        let json: StringArray = rows.iter().map(|row| Some(row.to_string())).collect();
+        let data = SyncEngine::new()
+            .json_handler()
+            .parse_json(string_array_to_engine_data(json), schema)
+            .unwrap();
+        FilteredEngineData::with_all_rows_selected(data)
+    }
+
+    fn dv(cardinality: i64) -> serde_json::Value {
+        json!({"storageType": "u", "cardinality": cardinality})
+    }
+
+    #[test]
+    fn record_dv_update_deletion_vectors_replaces_deletion_vectors() {
+        // GIVEN: DV updates that replace a 2-row DV with a 5-row DV and give a file its first DV
+        // of 4 rows
+        let dv_updates = vec![dv_update_rows(
+            &[
+                json!({"deletionVector": dv(2), "newDeletionVector": dv(5)}),
+                json!({"newDeletionVector": dv(4)}),
+            ],
+            true,
+        )];
+        let mut file_stats = FileStatsDelta::empty(None);
+
+        // WHEN: recording the DV updates
+        record_dv_update_deletion_vectors(&mut file_stats, &dv_updates);
+
+        // THEN: DVs net to 0 (replaced) + 1 (first DV) = 1, and deleted records to (5 - 2) + 4 =
+        // 7. The replaced DV stays in bin 1, and the first DV moves its file from bin 0 to bin 1.
+        assert_eq!(
+            file_stats.deletion_vector_stats,
+            Some(DeletionVectorStatsDelta {
+                net_deletion_vectors: 1,
+                net_deleted_records: 7,
+                net_histogram: [-1, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+            })
+        );
+    }
+
+    #[test]
+    fn record_dv_update_deletion_vectors_without_new_dv_column_makes_totals_unknown() {
+        let dv_updates = vec![dv_update_rows(&[json!({"deletionVector": dv(2)})], false)];
+        let mut file_stats = FileStatsDelta::empty(None);
+        record_dv_update_deletion_vectors(&mut file_stats, &dv_updates);
+        assert_eq!(file_stats.deletion_vector_stats, None);
     }
 }

@@ -68,7 +68,6 @@ mod declarative;
 mod domain_metadata;
 mod exec_mode;
 mod imperative;
-pub(crate) use imperative::NEW_DELETION_VECTOR_NAME;
 mod operation;
 #[cfg(test)]
 mod test_utils;
