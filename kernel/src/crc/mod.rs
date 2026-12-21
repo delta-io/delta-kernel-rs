@@ -7,8 +7,8 @@
 //! [`Crc`] holds the in-memory state using shapes that make kernel queries easy: typed
 //! state enums (`FileStatsState`, `DomainMetadataState`, `SetTransactionState`) and `HashMap`s
 //! keyed by id, instead of the flat scalars and arrays of the on-disk format. It deserializes the
-//! on-disk JSON through the private `CrcRaw` serde intermediate. Serialization omits
-//! version-specific fields that incremental replay does not reconstruct.
+//! on-disk JSON through the private `CrcRaw` serde intermediate. Serialization omits `txnId`, and
+//! writes `allFiles` and the deletion vector statistics only when the `Crc` carries them.
 //!
 //! [CRC file]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#version-checksum-file
 
@@ -16,8 +16,10 @@
 // but pub(crate) otherwise.
 #![allow(unreachable_pub)]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
+#[cfg(feature = "declarative-plans")]
+pub mod declarative;
 mod delta;
 mod file_size_histogram;
 mod file_stats;
@@ -32,7 +34,8 @@ pub use file_size_histogram::FileSizeHistogram;
 pub use file_stats::FileStats;
 #[allow(unused)]
 pub(crate) use file_stats::{
-    FileStatsDelta, FileStatsPolicy, is_incremental_safe_operation, size_to_u64,
+    DeletionVectorStatsDelta, FileDeletionVector, FileStatsDelta, FileStatsPolicy,
+    is_incremental_safe_operation, size_to_u64,
 };
 pub(crate) use reader::read_crc_file_or_none;
 #[cfg(test)]
@@ -45,8 +48,10 @@ pub(crate) use writer::try_write_crc_file;
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::LastManifestCommit;
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::{Add, DomainMetadata, Metadata, Protocol, SetTransaction};
-use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
+use crate::table_features::TableFeature;
+use crate::table_properties::{ENABLE_IN_COMMIT_TIMESTAMPS, SET_TRANSACTION_RETENTION_DURATION};
 use crate::{KernelError, KernelResult, Version};
 
 // ============================================================================
@@ -96,18 +101,20 @@ pub struct Crc {
     ///       action can exist, so `Partial(_)` is semantically equivalent to
     ///       `Complete(empty)` and both serde paths could collapse the distinction.
     pub domain_metadata_state: DomainMetadataState,
-    /// All live [`Add`] file actions at this version. Present only when read whole from an
-    /// at-version CRC; `Crc::apply` drops it, since incremental advance does not reconstruct the
-    /// set.
-    // TODO(#3361): read-only for now; advancing, writing, and data-skipping use are unsupported.
+    /// All live [`Add`] file actions at this version. Present when read whole from an at-version
+    /// CRC or computed by the declarative CRC plans; `Crc::apply` drops it, since incremental
+    /// advance does not reconstruct the set.
+    // TODO(#3361): data-skipping use is unsupported.
     pub(crate) all_files: Option<Vec<Add>>,
 
     // ===== Extended optional fields =====
     /// A unique identifier for the transaction that produced this commit.
     pub(crate) txn_id: Option<String>,
-    /// Number of records deleted through Deletion Vectors in this table version.
+    /// Sum of deletion-vector cardinalities over the live files in this table version, or `None`
+    /// when unknown.
     pub(crate) num_deleted_records_opt: Option<i64>,
-    /// Number of Deletion Vectors active in this table version.
+    /// Number of live files in this table version that carry a deletion vector, or `None` when
+    /// unknown.
     pub(crate) num_deletion_vectors_opt: Option<i64>,
     /// Distribution of deleted record counts across files.
     pub(crate) deleted_record_counts_histogram_opt: Option<DeletedRecordCountsHistogram>,
@@ -119,6 +126,10 @@ pub struct Crc {
 
 impl Crc {
     /// Reconstructs CRC state from its in-memory fields.
+    ///
+    /// When `all_files` is present and the table tracks DV statistics, it determines any
+    /// deletion-vector total passed as `None`. Delta writes no DV statistics for a table that
+    /// doesn't enable deletion vectors, so none are derived for it.
     ///
     /// Returns an error when fields violate CRC invariants or contain inconsistent file,
     /// deletion-vector, histogram, or in-commit-timestamp aggregates.
@@ -142,6 +153,19 @@ impl Crc {
             LastManifestCommit,
         >,
     ) -> KernelResult<Self> {
+        let (num_deleted_records_opt, num_deletion_vectors_opt) = match &all_files {
+            Some(files)
+                if (num_deleted_records_opt.is_none() || num_deletion_vectors_opt.is_none())
+                    && tracks_dv_stats(&protocol, &metadata) =>
+            {
+                let derived = DerivedDeletionStats::try_from(files.as_slice())?;
+                (
+                    num_deleted_records_opt.or(Some(derived.deleted_records)),
+                    num_deletion_vectors_opt.or(Some(derived.deletion_vectors)),
+                )
+            }
+            _ => (num_deleted_records_opt, num_deletion_vectors_opt),
+        };
         let crc = Self {
             version,
             metadata,
@@ -263,12 +287,23 @@ struct CrcRaw {
     domain_metadata: Option<Vec<DomainMetadata>>,
     #[serde(default, skip_serializing)]
     all_files: Option<Vec<Add>>,
-    #[serde(default, skip_serializing)]
+    /// The written form of `all_files`.
+    #[serde(
+        rename = "allFiles",
+        skip_deserializing,
+        skip_serializing_if = "Option::is_none"
+    )]
+    written_all_files: Option<Vec<AllFileRaw>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     num_deleted_records_opt: Option<i64>,
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     num_deletion_vectors_opt: Option<i64>,
-    #[serde(default, skip_serializing)]
-    deleted_record_counts_histogram_opt: Option<DeletedRecordCountsHistogramRaw>,
+    #[serde(
+        default,
+        deserialize_with = "de_validated_deleted_record_counts_histogram",
+        skip_serializing_if = "Option::is_none"
+    )]
+    deleted_record_counts_histogram_opt: Option<DeletedRecordCountsHistogram>,
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_manifest_commit: Option<LastManifestCommit>,
@@ -346,9 +381,7 @@ impl Crc {
             raw.all_files,
             raw.num_deleted_records_opt,
             raw.num_deletion_vectors_opt,
-            raw.deleted_record_counts_histogram_opt
-                .map(TryInto::try_into)
-                .transpose()?,
+            raw.deleted_record_counts_histogram_opt,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             raw.last_manifest_commit,
         )
@@ -386,13 +419,78 @@ impl TryFrom<&Crc> for CrcRaw {
                 DomainMetadataState::Partial(_) => None,
             },
             all_files: None,
-            num_deleted_records_opt: None,
-            num_deletion_vectors_opt: None,
-            deleted_record_counts_histogram_opt: None,
+            written_all_files: AllFileRaw::all_of(crc),
+            num_deleted_records_opt: crc.num_deleted_records_opt,
+            num_deletion_vectors_opt: crc.num_deletion_vectors_opt,
+            deleted_record_counts_histogram_opt: crc.deleted_record_counts_histogram_opt.clone(),
             file_size_histogram: stats.file_size_histogram.clone(),
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit: crc.last_manifest_commit_opt.clone(),
         })
+    }
+}
+
+/// An `allFiles` entry as written: an `add` action. [`Add`] drops NULL partition values, so every
+/// partition column without a value is written as NULL, as Delta writers do.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AllFileRaw {
+    path: String,
+    partition_values: BTreeMap<String, Option<String>>,
+    size: i64,
+    modification_time: i64,
+    data_change: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tags: Option<BTreeMap<String, Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deletion_vector: Option<DeletionVectorDescriptor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_row_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_row_commit_version: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clustering_provider: Option<String>,
+}
+
+impl AllFileRaw {
+    /// The written `allFiles` of `crc`, if it carries them.
+    fn all_of(crc: &Crc) -> Option<Vec<Self>> {
+        let partition_columns = crc.metadata.partition_columns();
+        let files = crc.all_files.as_ref()?;
+        Some(
+            files
+                .iter()
+                .map(|add| Self::new(add, partition_columns))
+                .collect(),
+        )
+    }
+
+    fn new(add: &Add, partition_columns: &[String]) -> Self {
+        let mut partition_values: BTreeMap<String, Option<String>> = partition_columns
+            .iter()
+            .map(|column| (column.clone(), None))
+            .collect();
+        for (column, value) in &add.partition_values {
+            partition_values.insert(column.clone(), Some(value.clone()));
+        }
+        Self {
+            path: add.path.clone(),
+            partition_values,
+            size: add.size,
+            modification_time: add.modification_time,
+            data_change: add.data_change,
+            stats: add.stats.clone(),
+            tags: add
+                .tags
+                .as_ref()
+                .map(|tags| tags.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+            deletion_vector: add.deletion_vector.clone(),
+            base_row_id: add.base_row_id,
+            default_row_commit_version: add.default_row_commit_version,
+            clustering_provider: add.clustering_provider.clone(),
+        }
     }
 }
 
@@ -430,6 +528,20 @@ where
         }
         None => Ok(None),
     }
+}
+
+/// Deserializes an `Option<DeletedRecordCountsHistogram>` from a CRC JSON file, validating it via
+/// [`DeletedRecordCountsHistogram::try_new`].
+fn de_validated_deleted_record_counts_histogram<'de, D>(
+    deserializer: D,
+) -> KernelResult<Option<DeletedRecordCountsHistogram>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt: Option<DeletedRecordCountsHistogram> = Option::deserialize(deserializer)?;
+    opt.map(|hist| DeletedRecordCountsHistogram::try_new(hist.deleted_record_counts))
+        .transpose()
+        .map_err(serde::de::Error::custom)
 }
 
 impl Crc {
@@ -606,6 +718,30 @@ impl TryFrom<&[Add]> for DerivedDeletionStats {
     }
 }
 
+/// Whether a CRC records deletion vector statistics: when the table supports deletion vectors and
+/// enables them, as Delta computes them only for tables it can write deletion vectors to.
+fn tracks_dv_stats(protocol: &Protocol, metadata: &Metadata) -> bool {
+    protocol.has_table_feature(&TableFeature::DeletionVectors)
+        && metadata
+            .parse_table_properties()
+            .is_ok_and(|properties| properties.enable_deletion_vectors == Some(true))
+}
+
+/// Whether `metadata` sets a transaction retention duration, so a CRC omits `setTransactions` as
+/// in Delta. A value Kernel can't parse counts too, since Spark accepts forms Kernel rejects.
+fn retains_set_transactions(metadata: &Metadata) -> bool {
+    metadata
+        .configuration()
+        .contains_key(SET_TRANSACTION_RETENTION_DURATION)
+}
+
+/// Whether the table may still hold deletion vectors. Delta keeps advancing DV statistics of a
+/// table that disables deletion vectors, since its existing files keep theirs.
+fn deletion_vectors_readable(protocol: &Protocol, metadata: &Metadata) -> bool {
+    protocol.has_table_feature(&TableFeature::DeletionVectors)
+        && metadata.format_provider() == "parquet"
+}
+
 fn validate_sum(name: &str, values: &[i64], expected: i64) -> KernelResult<()> {
     let actual = checked_sum(name, values.iter().copied())?;
     if actual != expected {
@@ -640,28 +776,44 @@ fn checked_sum(name: &str, mut values: impl Iterator<Item = i64>) -> KernelResul
 /// Bin 9: [2147483647, inf) (files with 2,147,483,647 or more deleted records)
 ///
 /// [DeletedRecordCountsHistogram]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deleted-record-counts-histogram-schema
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeletedRecordCountsHistogram {
     /// Array of size 10 where each element represents the count of files falling into a specific
     /// deletion count range.
     pub(crate) deleted_record_counts: Vec<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DeletedRecordCountsHistogramRaw {
-    deleted_record_counts: [i64; 10],
-}
-
-impl TryFrom<DeletedRecordCountsHistogramRaw> for DeletedRecordCountsHistogram {
-    type Error = KernelError;
-
-    fn try_from(value: DeletedRecordCountsHistogramRaw) -> KernelResult<Self> {
-        Self::try_new(value.deleted_record_counts.into())
-    }
-}
-
 impl DeletedRecordCountsHistogram {
+    /// The lower bound of each bin, in bin order.
+    pub(crate) const BIN_BOUNDARIES: [i64; 10] = [
+        0,
+        1,
+        10,
+        100,
+        1_000,
+        10_000,
+        100_000,
+        1_000_000,
+        10_000_000,
+        i32::MAX as i64,
+    ];
+
+    /// A histogram with no files.
+    pub(crate) fn empty() -> Self {
+        Self {
+            deleted_record_counts: vec![0; Self::BIN_BOUNDARIES.len()],
+        }
+    }
+
+    /// The bin of a file whose deletion vector marks `cardinality` rows as deleted; a file without
+    /// a deletion vector falls in bin 0.
+    pub(crate) fn bin_index(cardinality: i64) -> usize {
+        Self::BIN_BOUNDARIES
+            .partition_point(|lower| *lower <= cardinality)
+            .saturating_sub(1)
+    }
+
     /// Returns the file counts in the deletion-count bins.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
@@ -682,26 +834,14 @@ impl DeletedRecordCountsHistogram {
     }
 
     fn try_from_cardinalities(cardinalities: impl IntoIterator<Item = i64>) -> KernelResult<Self> {
-        let mut bins = vec![0; 10];
+        let mut bins = vec![0; Self::BIN_BOUNDARIES.len()];
         for cardinality in cardinalities {
             if cardinality < 0 {
                 return Err(KernelError::generic(format!(
                     "allFiles contains negative deletion-vector cardinality {cardinality}"
                 )));
             }
-            let bin = match cardinality {
-                0 => 0,
-                1..=9 => 1,
-                10..=99 => 2,
-                100..=999 => 3,
-                1_000..=9_999 => 4,
-                10_000..=99_999 => 5,
-                100_000..=999_999 => 6,
-                1_000_000..=9_999_999 => 7,
-                10_000_000..=2_147_483_646 => 8,
-                _ => 9,
-            };
-            bins[bin] += 1;
+            bins[Self::bin_index(cardinality)] += 1;
         }
         Self::try_new(bins)
     }
@@ -1307,8 +1447,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::too_few(vec![0; 9], "invalid length")]
-    #[case::too_many(vec![0; 11], "trailing characters")]
+    #[case::too_few(vec![0; 9], "exactly 10 bins, got 9")]
+    #[case::too_many(vec![0; 11], "exactly 10 bins, got 11")]
     #[case::negative(vec![0, 0, -1, 0, 0, 0, 0, 0, 0, 0], "negative file count")]
     fn de_deleted_record_histogram_shape_is_validated(
         #[case] bins: Vec<i64>,
@@ -1437,6 +1577,7 @@ mod tests {
             valid_protocol(),
             FileStatsState::Indeterminate {
                 unsupported_operation: None,
+                invalid_file_stats: None,
             },
             None,
             Default::default(),
@@ -1564,7 +1705,7 @@ mod tests {
     }
 
     #[test]
-    fn ser_does_not_emit_newly_read_extended_fields() {
+    fn ser_emits_dv_stats_and_all_files_but_not_txn_id() {
         let crc = Crc {
             protocol: valid_protocol(),
             file_stats_state: FileStatsState::Complete(FileStats::try_new(1, 5, None).unwrap()),
@@ -1583,18 +1724,113 @@ mod tests {
         };
 
         let json = serde_json::to_value(crc).unwrap();
+        assert!(
+            json.get("txnId").is_none(),
+            "unexpected field txnId: {json}"
+        );
+        assert_eq!(json["allFiles"][0]["path"], "part.parquet");
         for field in [
-            "txnId",
-            "allFiles",
             "numDeletedRecordsOpt",
             "numDeletionVectorsOpt",
             "deletedRecordCountsHistogramOpt",
         ] {
-            assert!(
-                json.get(field).is_none(),
-                "unexpected field {field}: {json}"
-            );
+            assert!(json.get(field).is_some(), "missing field {field}: {json}");
         }
+    }
+
+    #[rstest]
+    #[case::known_zero(Some(0), Some(0))]
+    #[case::populated(Some(7), Some(2))]
+    #[case::unpaired(Some(7), None)]
+    #[case::unknown(None, None)]
+    fn deletion_vector_totals_round_trip_through_serde(
+        #[case] num_deleted_records: Option<i64>,
+        #[case] num_deletion_vectors: Option<i64>,
+    ) {
+        let crc = Crc {
+            protocol: valid_protocol(),
+            file_stats_state: FileStatsState::Complete(FileStats::try_new(2, 10, None).unwrap()),
+            num_deleted_records_opt: num_deleted_records,
+            num_deletion_vectors_opt: num_deletion_vectors,
+            ..Default::default()
+        };
+
+        let json = serde_json::to_value(&crc).unwrap();
+        assert_eq!(
+            json.get("numDeletedRecordsOpt")
+                .map(|v| v.as_i64().unwrap()),
+            num_deleted_records
+        );
+        assert_eq!(
+            json.get("numDeletionVectorsOpt")
+                .map(|v| v.as_i64().unwrap()),
+            num_deletion_vectors
+        );
+        let read = Crc::try_from_json_bytes(json.to_string().as_bytes(), 0).unwrap();
+        assert_eq!(read.num_deleted_records(), num_deleted_records);
+        assert_eq!(read.num_deletion_vectors(), num_deletion_vectors);
+    }
+
+    /// A CRC with `allFiles` of a table with deletion vectors enabled or not.
+    fn crc_json_with_dv_all_files(deletion_vectors_enabled: bool) -> serde_json::Value {
+        let mut crc: serde_json::Value =
+            serde_json::from_str(&crc_json_with_counts(10, 2, 1, 1)).unwrap();
+        crc["protocol"] = serde_json::json!({
+            "minReaderVersion": 3, "minWriterVersion": 7,
+            "readerFeatures": ["deletionVectors"], "writerFeatures": ["deletionVectors"]
+        });
+        crc["metadata"]["configuration"] = serde_json::json!({
+            "delta.enableDeletionVectors": deletion_vectors_enabled.to_string()
+        });
+        crc["allFiles"] = serde_json::json!([
+            {
+                "path": "a.parquet", "partitionValues": {}, "size": 5,
+                "modificationTime": 0, "dataChange": false,
+                "deletionVector": {
+                    "storageType": "u", "pathOrInlineDv": "ab^-aqEH.-t@S}K{vb[*k^",
+                    "offset": 1, "sizeInBytes": 36, "cardinality": 7
+                }
+            },
+            {
+                "path": "b.parquet", "partitionValues": {}, "size": 5,
+                "modificationTime": 0, "dataChange": false
+            }
+        ]);
+        crc
+    }
+
+    #[rstest]
+    #[case::both_missing(None, None)]
+    #[case::one_missing(Some(7), None)]
+    #[case::both_present(Some(7), Some(1))]
+    fn de_all_files_determines_missing_deletion_vector_totals(
+        #[case] num_deleted_records: Option<i64>,
+        #[case] num_deletion_vectors: Option<i64>,
+    ) {
+        let mut crc = crc_json_with_dv_all_files(true);
+        if let Some(value) = num_deleted_records {
+            crc["numDeletedRecordsOpt"] = value.into();
+        }
+        if let Some(value) = num_deletion_vectors {
+            crc["numDeletionVectorsOpt"] = value.into();
+        }
+
+        let crc = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap();
+        assert_eq!(crc.num_deleted_records(), Some(7));
+        assert_eq!(crc.num_deletion_vectors(), Some(1));
+        let json = serde_json::to_value(&crc).unwrap();
+        assert_eq!(json["numDeletedRecordsOpt"], 7);
+        assert_eq!(json["numDeletionVectorsOpt"], 1);
+    }
+
+    /// As in Delta, a table that doesn't enable deletion vectors gets no DV totals from `allFiles`,
+    /// so a CRC advanced from it has none either.
+    #[test]
+    fn de_all_files_determines_no_deletion_vector_totals_when_disabled() {
+        let crc = crc_json_with_dv_all_files(false);
+        let crc = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap();
+        assert_eq!(crc.num_deleted_records(), None);
+        assert_eq!(crc.num_deletion_vectors(), None);
     }
 
     #[rstest]
@@ -1742,6 +1978,7 @@ mod tests {
         let crc = Crc {
             file_stats_state: FileStatsState::Indeterminate {
                 unsupported_operation: None,
+                invalid_file_stats: None,
             },
             ..Default::default()
         };
@@ -1757,6 +1994,7 @@ mod tests {
         let crc = Crc {
             file_stats_state: FileStatsState::Indeterminate {
                 unsupported_operation: None,
+                invalid_file_stats: None,
             },
             ..Default::default()
         };

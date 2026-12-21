@@ -12,8 +12,9 @@ use write_validation::RowTrackingEnablement;
 use super::actions::{build_add_action_projection, build_remove_action_projection};
 use super::stats_verifier::StatsColumnVerifier;
 use super::{
-    CommitResult, EngineDataResultIterator, Imperative, NonfileCommitActions, PostCommitInputs,
-    Transaction, UpdateTable, add_files_schema_with, stats_verifier, with_row_tracking_cols,
+    CommitFileStats, CommitResult, EngineDataResultIterator, Imperative, NonfileCommitActions,
+    PostCommitInputs, Transaction, UpdateTable, add_files_schema_with, stats_verifier,
+    with_row_tracking_cols,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::CheckpointAction;
@@ -42,6 +43,7 @@ use crate::{
 };
 
 mod update_table;
+pub(crate) use update_table::NEW_DELETION_VECTOR_NAME;
 mod write_validation;
 
 /// The encoded commit actions, plus the state the post-commit CRC and snapshot are built from.
@@ -156,7 +158,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             post_commit_inputs,
             prepare_duration,
             committer_duration,
-            Self::compute_file_stats,
+            |txn| txn.compute_file_stats().map(CommitFileStats::Computed),
         )
     }
 
@@ -228,6 +230,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         FileStatsDelta::try_compute_for_txn(
             &self.staged_data_changes.add_files_metadata,
             &self.staged_data_changes.remove_files_metadata,
+            &self.staged_data_changes.dv_matched_files,
             bin_boundaries.as_deref(),
         )
         .map(Some)
