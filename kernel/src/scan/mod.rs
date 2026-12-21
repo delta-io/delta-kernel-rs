@@ -95,6 +95,8 @@ use crate::{
 pub(crate) mod data_skipping;
 pub(crate) mod field_classifiers;
 pub mod log_replay;
+#[cfg(feature = "declarative-plans")]
+mod metadata_refresh;
 pub(crate) mod metrics;
 #[cfg(feature = "declarative-plans")]
 pub(crate) mod scan_plan;
@@ -1589,26 +1591,7 @@ impl Scan {
         engine: &dyn Engine,
         report: &mut ScanPlanReport,
     ) -> KernelResult<Option<Plan>> {
-        // TODO(#3609): Support connector-supplied timezone in declarative metadata scans.
-        require!(
-            !table_requires_timestamp_timezone_support(
-                self.snapshot.table_configuration(),
-                &self.partition_values_options,
-            ),
-            KernelError::unsupported(
-                "Kernel does not yet support with_timestamp_timezone in \
-                 declarative_metadata_scan_plan on tables with TIMESTAMP partition columns; \
-                 use scan_metadata instead"
-            )
-        );
-        #[cfg(feature = "adaptive-metadata-in-dev")]
-        if let Some(checkpoint) = self.snapshot.latest_checkpoint_action(engine)? {
-            return Err(KernelError::unsupported(format!(
-                "declarative_metadata_scan_plan does not yet read the adaptiveMetadata \
-                 checkpoint action at version {}",
-                checkpoint.version()
-            )));
-        }
+        self.ensure_declarative_metadata_supported(engine)?;
 
         // A statically-unsatisfiable predicate (e.g. `x > 10 AND FALSE`) skips the whole table.
         if self.state_info.physical_predicate == PhysicalPredicate::StaticSkipAll {
@@ -1625,6 +1608,32 @@ impl Scan {
         report.metadata_planning.replay_base = Some(replay_base);
         report.metadata_planning.base_version = base_version;
         result
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn ensure_declarative_metadata_supported(&self, _engine: &dyn Engine) -> KernelResult<()> {
+        // TODO(#3609): Support connector-supplied timezone in declarative metadata scans.
+        require!(
+            !table_requires_timestamp_timezone_support(
+                self.snapshot.table_configuration(),
+                &self.partition_values_options,
+            ),
+            KernelError::unsupported(
+                "Kernel does not yet support with_timestamp_timezone in \
+                 declarative_metadata_scan_plan on tables with TIMESTAMP partition columns; \
+                 use scan_metadata instead"
+            )
+        );
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if let Some(checkpoint) = self.snapshot.latest_checkpoint_action(_engine)? {
+            return Err(KernelError::unsupported(format!(
+                "declarative_metadata_scan_plan does not yet read the adaptiveMetadata \
+                 checkpoint action at version {}",
+                checkpoint.version()
+            )));
+        }
+
+        Ok(())
     }
 
     #[cfg(feature = "declarative-plans")]

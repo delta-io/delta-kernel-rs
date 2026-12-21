@@ -37,6 +37,7 @@ pub(crate) enum ActionSource {
     Commit,
     Checkpoint,
     Crc,
+    Relation,
 }
 
 impl ActionSet {
@@ -78,7 +79,7 @@ impl ActionSet {
         match source {
             ActionSource::Commit => self.live_adds,
             ActionSource::Checkpoint => self.live_adds && self.include_tombstones,
-            ActionSource::Crc => false,
+            ActionSource::Crc | ActionSource::Relation => false,
         }
     }
 
