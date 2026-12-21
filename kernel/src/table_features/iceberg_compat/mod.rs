@@ -245,6 +245,8 @@ impl<'a> SchemaTransform<'a> for LegacyNestedIdsVisitor {
 struct TypeChange {
     from_type: DataType,
     to_type: DataType,
+    #[serde(default)]
+    field_path: Option<String>,
 }
 
 /// The widenings legal under Iceberg V2, and therefore under `icebergCompatV1`/`V2`.
@@ -290,6 +292,12 @@ impl TypeChangesValidator {
         })?;
         for type_change in type_changes {
             if !is_iceberg_allowed_type_change(&type_change.from_type, &type_change.to_type) {
+                // Array and map changes record the path relative to the enclosing struct field.
+                let mut segments = self.path.clone();
+                if let Some(relative) = type_change.field_path.filter(|path| !path.is_empty()) {
+                    segments.extend(relative.split('.').map(String::from));
+                }
+                let path = ColumnName::new(segments).to_string();
                 let source = KernelError::schema(format!(
                     "{} does not support type change on field '{path}': {} -> {}",
                     self.version.as_table_feature(),
@@ -301,7 +309,7 @@ impl TypeChangesValidator {
                 };
                 return Err(DeltaError::iceberg_compat_unsupported_type_widening(
                     version,
-                    &ColumnName::new(&self.path).to_string(),
+                    &path,
                     &type_change.from_type,
                     &type_change.to_type,
                     Some(Box::new(source)),

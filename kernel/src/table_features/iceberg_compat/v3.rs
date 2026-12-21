@@ -358,7 +358,8 @@ mod type_change_tests {
 
     use super::iceberg_compat_v3_type_changes_validation;
     use crate::schema::{
-        ColumnMetadataKey, DataType, MetadataValue, StructField, StructType, schema,
+        ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, StructField, StructType,
+        schema,
     };
     use crate::table_configuration::TableConfiguration;
     use crate::table_features::{ColumnMappingMode, TableFeature};
@@ -391,6 +392,15 @@ mod type_change_tests {
                 "fromType": from_type,
                 "toType": to_type,
                 "tableVersion": 2
+            }])),
+        )])
+    }
+
+    fn collection_with_type_change(data_type: impl Into<DataType>, path: &str) -> StructField {
+        StructField::nullable("vals", data_type).add_metadata([(
+            ColumnMetadataKey::TypeChanges.as_ref(),
+            MetadataValue::Other(json!([{
+                "fromType": "integer", "toType": "double", "fieldPath": path
             }])),
         )])
     }
@@ -492,16 +502,48 @@ mod type_change_tests {
         },
         "m.value.inner",
     )]
+    #[case::array_element(
+        schema! {
+            (collection_with_type_change(
+                ArrayType::new(DataType::DOUBLE, true /* contains_null */), "element"
+            )),
+        },
+        "vals.element",
+    )]
+    #[case::nested_map_value(
+        schema! {
+            nullable "s": {
+                (collection_with_type_change(
+                    ArrayType::new(
+                        MapType::new(
+                            DataType::STRING, DataType::DOUBLE, true /* value_contains_null */
+                        ),
+                        true /* contains_null */,
+                    ),
+                    "element.value",
+                )),
+            },
+        },
+        "s.vals.element.value",
+    )]
     fn v3_type_change_validation_reports_field_path(
         #[case] schema: StructType,
         #[case] expected_path: &str,
     ) {
         let table_configuration = table_config_with_schema(schema);
 
-        let err = iceberg_compat_v3_type_changes_validation(&table_configuration)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains(expected_path), "unexpected error: {err}");
+        let error = iceberg_compat_v3_type_changes_validation(&table_configuration).unwrap_err();
+        let Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.parameters()[1].value(), expected_path);
+        let source = error.try_into_kernel_error().unwrap();
+        assert!(
+            source
+                .to_string()
+                .contains(&format!("field '{expected_path}'")),
+            "{source}"
+        );
     }
 
     #[test]
