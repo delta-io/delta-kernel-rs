@@ -1037,13 +1037,15 @@ including when the report contains only out-of-scope findings.
 ## Finding feedback
 
 Each published inline finding includes feedback instructions: react 👍 for helpful or 👎 for
-unhelpful or incorrect, or 👀 for out of scope. Feedback remains
-on the comment for manual review and prompt tuning; the workflow does not automatically consume
-these ratings or learn from them. Maintainers can aggregate reaction and reply counts by agent and cited rule offline with
+unhelpful or incorrect, or 👀 for out of scope. Feedback remains on the comment for manual review
+and prompt tuning; the workflow does not automatically consume these ratings or learn from them.
+The footer is excluded from exact finding deduplication.
+
+Maintainers can aggregate reaction and reply counts by agent and cited rule offline with
 `python3 .github/omnigent/review_feedback.py --input <comments.json>`, where `<comments.json>` is
 a single flattened JSON array of `pulls/{number}/comments` objects (findings posted as Conversation
-comments are not included).
-The footer is excluded from exact finding deduplication.
+comments are not included). Only `github-actions[bot]` comments are counted by default; pass
+`--trusted-login <app-login>` (repeatable) when the Omnigent App publishes findings.
 
 ## Tools
 

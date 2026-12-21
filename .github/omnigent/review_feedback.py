@@ -13,18 +13,13 @@ from typing import Any
 from inline_review import RULE_CITATION_RE
 from markdown_utils import markdown_lines
 from review_history import DEFAULT_TRUSTED_BOT_LOGINS
-from review_publish import BOT_MARKER, FINDING_FEEDBACK_PROMPT
+from review_publish import BOT_MARKER, split_finding_footer
 
-_FINDING_FOOTER_RE = re.compile(
-    r"\n+---\n+<sub>"
-    r"(?:Raised by:\s*(?P<agents>[^·\n<]+?)\s*·\s*)?"
-    r"Reviewed `[0-9a-f]+` · \[AI Review\]\([^\n]+\)</sub>(?:<br>)?"
-    rf"(?:\n+<sub>{re.escape(FINDING_FEEDBACK_PROMPT)}</sub>)?\s*$"
-)
 _FINDING_METADATA_RE = re.compile(r"^<!-- ai-review-finding \{[^\n]*\} -->\s*")
 
 
-def _normalize_login(login: Any) -> str:
+def normalize_bot_login(login: Any) -> str:
+    """Normalize a GitHub bot login by case-folding and stripping any ``[bot]`` suffix."""
     return login.casefold().removesuffix("[bot]") if isinstance(login, str) else ""
 
 
@@ -38,8 +33,8 @@ def is_ai_inline_finding(
     user = comment.get("user") or {}
     if user.get("type") != "Bot":
         return False
-    normalized_trusted = {_normalize_login(login) for login in trusted_logins}
-    if _normalize_login(user.get("login")) not in normalized_trusted:
+    normalized_trusted = {normalize_bot_login(login) for login in trusted_logins}
+    if normalize_bot_login(user.get("login")) not in normalized_trusted:
         return False
     body = comment.get("body") or ""
     return body.lstrip().startswith(BOT_MARKER)
@@ -47,16 +42,16 @@ def is_ai_inline_finding(
 
 def extract_agents(body: str) -> list[str]:
     """Extract reviewer agent names from the trailing publication footer."""
-    match = _FINDING_FOOTER_RE.search(body)
-    if match is None or not match.group("agents"):
+    _, raised_by = split_finding_footer(body)
+    if not raised_by:
         return ["unknown"]
-    agents = [part.strip() for part in match.group("agents").split(",") if part.strip()]
+    agents = [part.strip() for part in raised_by.split(",") if part.strip()]
     return agents or ["unknown"]
 
 
 def extract_rules(body: str) -> list[str]:
     """Extract a standalone trailing rule citation (outside fenced code) from a finding body."""
-    stripped = _FINDING_FOOTER_RE.sub("", body)
+    stripped, _ = split_finding_footer(body)
     stripped = stripped.lstrip().removeprefix(BOT_MARKER).lstrip()
     stripped = _FINDING_METADATA_RE.sub("", stripped)
     trailing_rule: str | None = None
@@ -176,6 +171,7 @@ def format_feedback_report(summary: dict[str, Any]) -> str:
 
 
 def _main() -> None:
+    default_logins = ", ".join(sorted(DEFAULT_TRUSTED_BOT_LOGINS))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--input",
@@ -187,14 +183,21 @@ def _main() -> None:
         "--trusted-login",
         action="append",
         dest="trusted_logins",
-        help="Trusted bot login (repeatable; defaults to DEFAULT_TRUSTED_BOT_LOGINS).",
+        help=(
+            f"Additional trusted bot login (repeatable; always includes {default_logins})."
+        ),
     )
-    parser.add_argument("--json", action="store_true", dest="as_json")
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Print the aggregated summary as JSON instead of Markdown.",
+    )
     args = parser.parse_args()
     comments = json.loads(args.input.read_text(encoding="utf-8"))
     if not isinstance(comments, list):
         raise SystemExit("Input JSON must be a list of PR review comment objects.")
-    trusted = args.trusted_logins or list(DEFAULT_TRUSTED_BOT_LOGINS)
+    trusted = [*DEFAULT_TRUSTED_BOT_LOGINS, *(args.trusted_logins or [])]
     summary = aggregate_feedback(comments, trusted_logins=trusted)
     if args.as_json:
         print(json.dumps(summary, indent=2, sort_keys=True))
