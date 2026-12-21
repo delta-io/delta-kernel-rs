@@ -359,8 +359,9 @@ jobs:
           printf 'GUIDANCE_SOURCE_ROOT=%s\n' "$guidance_dir" >> "$GITHUB_ENV"
 
       # Reference data only. Reviewers have no execution-capable tools and can
-      # access this checkout only through bounded read-only source tools.
-      # TODO: Evaluate the stability of tracking Delta master and define an update policy.
+      # access these checkouts only through bounded read-only source tools.
+      # TODO: Evaluate the stability of tracking Delta master and Iceberg main and define a
+      # shared update policy for external spec reference checkouts.
       - name: Check out Delta reference
         if: steps.creds.outputs.available == 'true'
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
@@ -368,6 +369,21 @@ jobs:
           repository: delta-io/delta
           ref: master
           path: .delta-oss
+          persist-credentials: false
+          fetch-depth: 1
+
+      # Optional reference used only for Iceberg V4 / adaptive metadata checks; a transient
+      # upstream failure must not block AI reviews on unrelated PRs.
+      - name: Check out Iceberg spec reference
+        if: steps.creds.outputs.available == 'true'
+        continue-on-error: true
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          repository: apache/iceberg
+          ref: main
+          path: .iceberg-spec
+          sparse-checkout: format/spec.md
+          sparse-checkout-cone-mode: false
           persist-credentials: false
           fetch-depth: 1
 
@@ -702,6 +718,7 @@ jobs:
               os.environ["PR_PATCH_FILE"] = str(patch_probe)
               os.environ["PR_SOURCE_ROOT"] = source_root
               os.environ["DELTA_SOURCE_ROOT"] = source_root
+              os.environ["ICEBERG_SOURCE_ROOT"] = source_root
               # Probe the deployed tool subprocesses without counting synthetic reviewer activity.
               probe_events = source_path / "probe.jsonl"
               os.environ["REVIEW_METRICS"] = str(probe_events)
@@ -724,6 +741,13 @@ jobs:
                   ("search_source_code", {"repository": "guidance", "path": "AGENTS.md",
                                           "query": guidance_query, "max_results": 1},
                    "AGENTS.md:", "ok", True),
+                  ("read_source_file", {"repository": "iceberg", "path": "runtime-probe.txt"},
+                   "child tool runtime probe", "eof", False),
+                  ("list_source_files", {"repository": "iceberg", "path": "runtime-probe.txt"},
+                   "runtime-probe.txt", "ok", False),
+                  ("search_source_code", {"repository": "iceberg", "path": "runtime-probe.txt",
+                                          "query": "child tool runtime probe", "max_results": 1},
+                   "runtime-probe.txt:", "ok", True),
               ]
               expected_events = []
               for agent in [reviewer, *reviewer.sub_agents]:
@@ -1192,6 +1216,7 @@ jobs:
         env:
           REVIEW_METRICS: ${{ runner.temp }}/ai-review.jsonl
           DELTA_SOURCE_ROOT: ${{ github.workspace }}/.delta-oss
+          ICEBERG_SOURCE_ROOT: ${{ github.workspace }}/.iceberg-spec
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           MODEL: ${{ vars.MODEL }}
           PR_SOURCE_ROOT: ${{ github.workspace }}/pr
