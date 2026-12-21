@@ -243,7 +243,9 @@ match txn.commit(&engine, &FileSystemCommitter)? {
 > [!NOTE]
 > Only `CommitResult::Committed` confirms a new table version. If another writer committed
 > the same version first, `Conflicted` gives you the conflicting version. For a retryable I/O
-> error, `Retryable` gives you the transaction to try again.
+> error, `Retryable` gives you the transaction to try again. On `Conflicted`, check the winners
+> first, with the `winner_*` plans of the `ConflictView`. These plans need the `declarative-plans`
+> feature. Without it, run the whole append again on a fresh snapshot.
 
 ## Blind appends
 
