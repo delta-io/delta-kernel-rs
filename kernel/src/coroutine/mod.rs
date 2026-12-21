@@ -14,7 +14,7 @@
 //! Under the hood, kernel protocol operations are ordinary, runtime-neutral async Rust futures
 //! paired with a typed request [`Channel`]. Futures let kernel suspend, and the channel avoids
 //! control inversion: instead of kernel invoking connector-implemented callbacks (sync or async),
-//! requests surface to the connector as intermediate outputs when it advancing the coroutine. Only
+//! requests surface to the connector as intermediate outputs when it advances the coroutine. Only
 //! the connector's driver decides when to poll kernel again.
 //!
 //! This module provides two coroutine types, both of which may issue zero or more requests. A

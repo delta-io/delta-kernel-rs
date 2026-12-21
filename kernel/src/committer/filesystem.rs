@@ -291,6 +291,38 @@ mod tests {
         assert_eq!(std::fs::read_dir(table_dir.path()).unwrap().count(), 0);
     }
 
+    #[cfg(feature = "declarative-plans")]
+    #[test]
+    fn declarative_commit_propagates_non_conflict_write_errors() {
+        use crate::plans::{Operation, PlanExecutor, PlanResult};
+
+        struct FailingPlanExecutor;
+
+        impl PlanExecutor for FailingPlanExecutor {
+            fn execute_op(&self, _op: Operation) -> KernelResult<PlanResult> {
+                Err(KernelError::generic("simulated disk full"))
+            }
+        }
+
+        // GIVEN: a declarative committer backed by a plan executor that fails with a non-conflict
+        // error.
+        let table_root = Url::parse("memory:///").unwrap();
+        let engine = DelegatingEngine::new(Arc::new(SyncEngine::new()))
+            .with_plan_executor(Arc::new(FailingPlanExecutor));
+        let actions = RelationRef::new("commit-actions", LOG_METADATA_SCHEMA.clone());
+        let commit_metadata = CommitMetadata::new_unchecked(table_root, 1).unwrap();
+
+        // WHEN: committing declaratively.
+        let result = FileSystemCommitter::new().commit_declarative(
+            &engine,
+            Box::new(std::iter::once(actions)),
+            commit_metadata,
+        );
+
+        // THEN: the non-conflict error propagates instead of being treated as a commit conflict.
+        assert_result_error_with_message(result, "simulated disk full");
+    }
+
     fn commit_with_style(
         committer: &FileSystemCommitter,
         engine: &SyncEngine,
