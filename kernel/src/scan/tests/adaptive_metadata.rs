@@ -23,7 +23,7 @@ use crate::content_tree::{ContentTreeNodeEntry, TrackingInfo, TrackingStatus};
 use crate::engine::arrow_data::{EngineDataArrowExt as _, extract_record_batch};
 use crate::engine::sync::SyncEngine;
 use crate::expressions::{Predicate as Pred, Scalar, col, column_name, lit};
-use crate::scan::{PhysicalPredicate, ScanMetadata, StatsOptions};
+use crate::scan::{PhysicalPredicate, ScanMetadata, StatsOptions, StructStats};
 use crate::schema::{SchemaRef, StructType, schema_ref};
 use crate::table_features::ColumnMappingMode;
 use crate::transaction::{BASE_ADD_FILES_SCHEMA, UpdateTableOperation};
@@ -236,8 +236,11 @@ fn scan_returns_no_stats_when_disabled(#[values(false, true)] with_predicate: bo
     assert_eq!(struct_record_counts(&metadata), None);
 }
 
-#[test]
-fn scan_keeps_tree_files_when_predicate_columns_have_no_stats() {
+#[rstest]
+#[case::json_only(StatsOptions::default())]
+#[case::all_struct(StatsOptions::all_struct())]
+#[case::all(StatsOptions::all())]
+fn scan_keeps_tree_files_when_predicate_columns_have_no_stats(#[case] stats: StatsOptions) {
     // GIVEN: `delta.dataSkippingNumIndexedCols=0` disables data skipping stats for every column.
     // Bounds [-10, -2] would prune nonempty files for `id > -1`, hiding tree counts if used.
     let (engine, _) = setup_adaptive_metadata_table();
@@ -256,24 +259,40 @@ fn scan_keeps_tree_files_when_predicate_columns_have_no_stats() {
     let scan = snapshot_at(&engine, version)
         .scan_builder()
         .with_predicate(predicate)
+        .with_stats(stats.clone())
         .build()
         .unwrap();
-
-    // THEN: the predicate is retained without a stats read schema, and all JSON counts remain.
-    assert!(scan.state_info.physical_stats_read_schema().is_none());
-    assert!(matches!(
-        scan.state_info.physical_predicate,
-        PhysicalPredicate::Some(_, _)
-    ));
     let metadata = scan
         .scan_metadata(&engine)
         .unwrap()
         .collect::<Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(
-        json_record_counts(&metadata),
+
+    // THEN: every file remains, with record counts in the requested stats representations.
+    let structured = *stats.struct_stats() != StructStats::None;
+    let expected_json = if stats.synthesize_json() {
         expected_record_counts(&ALL_RECORD_COUNTS)
+    } else {
+        expected_record_counts(&[
+            ("commit.parquet", Some(1)),
+            ("empty.parquet", None),
+            ("leaf.parquet", None),
+            ("root.parquet", None),
+        ])
+    };
+    assert_eq!(json_record_counts(&metadata), expected_json);
+    assert_eq!(
+        struct_record_counts(&metadata),
+        structured.then(|| expected_record_counts(&ALL_RECORD_COUNTS))
     );
+    assert_eq!(
+        scan.state_info.physical_stats_read_schema().is_some(),
+        structured
+    );
+    assert!(matches!(
+        scan.state_info.physical_predicate,
+        PhysicalPredicate::Some(_, _)
+    ));
 }
 
 fn scan_metadata_for(

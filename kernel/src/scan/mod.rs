@@ -254,9 +254,11 @@ impl StatsOptions {
         Self::default()
     }
 
-    /// All struct stats without JSON synthesis. Declarative metadata plans omit JSON stats.
-    /// Imperative scans omit JSON for compatible checkpoints and otherwise pass existing JSON
-    /// through.
+    /// Returns all indexed column stats and file-level stats without JSON synthesis.
+    ///
+    /// File-level stats such as `numRecords` are included even when no data column is indexed.
+    /// Declarative metadata plans omit JSON stats. Imperative scans omit JSON for compatible
+    /// checkpoints and otherwise pass existing JSON through.
     pub fn all_struct() -> Self {
         Self {
             synthesize_json: false,
@@ -271,8 +273,9 @@ impl StatsOptions {
     /// behavior of [`Self::all_struct`].
     /// Predicate-only statistics may still be read for data skipping but are not returned.
     ///
-    /// Names that cannot be resolved return an error. Missing per-file values read as NULL and do
-    /// not prune.
+    /// An empty list omits `stats_parsed`. A nonempty list includes file-level stats even when no
+    /// requested column is eligible for per-column stats. Names that cannot be resolved return an
+    /// error. Missing per-file values read as NULL and do not prune.
     pub fn struct_columns(cols: Vec<ColumnName>) -> Self {
         Self {
             synthesize_json: false,
@@ -650,9 +653,11 @@ impl ScanBuilder {
     /// Returns the logical and physical schemas for structured statistics emitted by this scan.
     ///
     /// The result reflects the current [`StatsOptions`]. It is `None` when structured statistics
-    /// are disabled or no data columns are selected. Predicate-only statistics used internally
-    /// for data skipping are not included. Clustering columns are included only when selected by
-    /// the table's stats configuration or passed as extra-indexed columns.
+    /// are disabled or [`StatsOptions::struct_columns`] requests an empty list. Otherwise,
+    /// file-level statistics such as `numRecords` are included even when no data column qualifies.
+    /// Predicate-only statistics used internally for data skipping are not included. Clustering
+    /// columns are included only when selected by the table's stats configuration or passed as
+    /// extra-indexed columns.
     ///
     /// # Errors
     ///

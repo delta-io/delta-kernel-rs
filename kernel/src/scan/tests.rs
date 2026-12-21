@@ -3,7 +3,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use ::test_utils::table_builder::{DataLayoutConfig, LogState, TableConfig, TestTableBuilder};
+use ::test_utils::table_builder::{
+    DataLayoutConfig, FeatureSet, LogState, TableConfig, TestTableBuilder,
+};
 use ::test_utils::{
     METADATA, add_commit, assert_result_error_with_message, delta_path_for_version, get_column,
     load_test_data, record_batch_to_bytes,
@@ -15,6 +17,7 @@ use url::Url;
 use super::*;
 use crate::actions::{
     MAX_VALUES, METADATA_NAME, MIN_VALUES, NULL_COUNT, NUM_RECORDS, PROTOCOL_NAME, STATS_PARSED,
+    TIGHT_BOUNDS,
 };
 use crate::arrow::array::{Array, AsArray, BooleanArray, Int64Array, StringArray, StructArray};
 use crate::arrow::compute::filter_record_batch;
@@ -2793,41 +2796,69 @@ fn scan_builder_stats_output_schemas_match_scan_output(#[case] column_mapping_mo
 #[case::no_column_mapping(None)]
 #[case::name_column_mapping(Some("name"))]
 #[case::id_column_mapping(Some("id"))]
-fn scan_builder_stats_output_schemas_returns_none_without_data_columns(
+fn scan_builder_stats_output_schemas_keep_file_stats_without_data_columns(
     #[case] column_mapping_mode: Option<&str>,
+    #[values(false, true)] structured_checkpoint: bool,
 ) {
-    let table_root = format!(
-        "memory:///expected-stats-schemas-empty-{}/",
-        column_mapping_mode.unwrap_or("none")
-    );
-    let store = Arc::new(InMemory::new());
-    let engine = SyncEngine::new_with_store(store);
-    let mut create_builder = create_table(
-        &table_root,
-        schema_ref! { nullable "id": LONG },
-        "DefaultEngine",
-        true,
-    )
-    .with_table_properties([("delta.dataSkippingNumIndexedCols", "0")]);
-    if let Some(mode) = column_mapping_mode {
-        create_builder = create_builder.with_table_properties([("delta.columnMapping.mode", mode)]);
-    }
-    create_builder
-        .build(&engine)
-        .unwrap()
-        .commit(&engine, &FileSystemCommitter)
-        .unwrap()
-        .unwrap_committed();
-
-    let builder = Snapshot::builder_for(&table_root)
+    // GIVEN: no indexed columns, with files in a checkpoint and a subsequent commit.
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(2).with_checkpoint_at([1]))
+        .with_features(FeatureSet::new().column_mapping(column_mapping_mode.unwrap_or("none")))
+        .with_table_config(
+            TableConfig::new()
+                .num_data_skipping_indexed_cols(0)
+                .write_stats_as_struct(structured_checkpoint)
+                .write_stats_as_json(!structured_checkpoint),
+        )
+        .build()
+        .unwrap();
+    let engine = SyncEngine::new_with_store(table.store().clone());
+    let builder = Snapshot::builder_for(table.table_root())
         .build(&engine)
         .unwrap()
         .scan_builder()
         .with_stats(StatsOptions::all_struct());
-    assert!(builder.stats_output_schemas().unwrap().is_none());
 
+    // WHEN: requesting structured stats and inspecting both the preview and scan metadata.
+    let schemas = builder.stats_output_schemas().unwrap().unwrap();
     let scan = builder.build().unwrap();
-    assert!(scan.state_info.physical_stats_output_schema().is_none());
+    let metadata = scan
+        .scan_metadata(&engine)
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+
+    // THEN: logical, physical, and output schemas retain only file-level stats, including counts
+    // from both the checkpoint and the commit.
+    let expected = schema_ref! {
+        nullable NUM_RECORDS: LONG,
+        nullable TIGHT_BOUNDS: BOOLEAN,
+    };
+    assert_eq!(schemas.logical, expected);
+    assert_eq!(schemas.physical, expected);
+    assert_eq!(
+        scan.state_info.physical_stats_read_schema(),
+        Some(&expected)
+    );
+    assert_eq!(
+        scan.state_info.physical_stats_output_schema(),
+        Some(&expected)
+    );
+    let mut file_count = 0;
+    for metadata in metadata {
+        let (data, selection) = metadata.scan_files.into_parts();
+        let batch = data.try_into_record_batch().unwrap();
+        let filtered = filter_record_batch(&batch, &BooleanArray::from(selection)).unwrap();
+        let stats = get_column!(filtered, STATS_PARSED, StructArray);
+        let counts = get_column!(stats, NUM_RECORDS, Int64Array);
+        assert_eq!(stats.null_count(), 0);
+        assert_eq!(counts.null_count(), 0);
+        for count in counts.values() {
+            assert_eq!(*count, 10);
+            file_count += 1;
+        }
+    }
+    assert_eq!(file_count, 2);
 }
 
 #[rstest]
@@ -2981,8 +3012,22 @@ fn scan_builder_stats_output_schemas_validate_selected_columns() {
         .clone()
         .scan_builder()
         .with_stats(StatsOptions::struct_columns(vec![column_name!("part")]));
-    assert!(partition_only.stats_output_schemas().unwrap().is_none());
-    partition_only.build().unwrap();
+    let schemas = partition_only.stats_output_schemas().unwrap().unwrap();
+    let expected = schema_ref! {
+        nullable NUM_RECORDS: LONG,
+        nullable TIGHT_BOUNDS: BOOLEAN,
+    };
+    assert_eq!(schemas.logical, expected);
+    assert_eq!(schemas.physical, expected);
+    let scan = partition_only.build().unwrap();
+    assert_eq!(
+        scan.state_info.physical_stats_read_schema(),
+        Some(&expected)
+    );
+    assert_eq!(
+        scan.state_info.physical_stats_output_schema(),
+        Some(&expected)
+    );
 
     let unresolved = snapshot
         .scan_builder()
