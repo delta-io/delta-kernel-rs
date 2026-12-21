@@ -1,3 +1,5 @@
+use std::backtrace::Backtrace;
+use std::io::{self, ErrorKind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -24,6 +26,8 @@ use crate::{
 };
 
 type Listing = Box<dyn Fn(&dyn Engine, &Url, Version) -> Result<WinningCommits> + Send>;
+/// Checks the source error of a `ConflictWinnersUnavailable` case.
+type ErrorCheck = fn(&KernelError) -> bool;
 
 /// Reports a conflict without writing the commit, and lists the winners with `listing`.
 /// The conflict is reported at the attempted version unless `reported_version` is set.
@@ -143,7 +147,16 @@ fn setup_table() -> Result<(Arc<dyn Engine>, Url, TempDir)> {
 }
 
 fn listing_io_error() -> KernelError {
-    KernelError::IOError(std::io::Error::other("simulated listing error"))
+    KernelError::IOError(io::Error::other("simulated listing error"))
+}
+
+/// A `TimedOut` IO error with a backtrace, as `From<std::io::Error>` gives with `RUST_BACKTRACE=1`.
+fn timed_out_with_backtrace(message: &str) -> KernelError {
+    let error = io::Error::new(ErrorKind::TimedOut, message.to_string());
+    KernelError::Backtraced {
+        source: Box::new(KernelError::IOError(error)),
+        backtrace: Box::new(Backtrace::force_capture()),
+    }
 }
 
 /// Commits an empty write on the latest version of the table and returns its version.
@@ -217,26 +230,68 @@ fn resent_write_that_landed_is_the_first_winner() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn listing_error_is_returned_and_the_commit_fails() -> Result<()> {
-    // GIVEN: A committer whose winner listing fails with an IO error.
+/// Any error from the winner listing is wrapped in `ConflictWinnersUnavailable` with its version
+/// and source, and the conflicting commit fails. An IO error is not retryable here: the
+/// transaction did not commit and gives no view.
+#[rstest]
+#[case::io_error(
+    listing_io_error,
+    (|error: &KernelError| matches!(error, KernelError::IOError(_))) as ErrorCheck
+)]
+#[case::backtraced_io_error(
+    || timed_out_with_backtrace("listing"),
+    (|error: &KernelError| matches!(error, KernelError::IOError(_))) as ErrorCheck
+)]
+#[case::cancelled(
+    || KernelError::Cancelled,
+    (|error: &KernelError| matches!(error, KernelError::Cancelled)) as ErrorCheck
+)]
+#[case::generic(
+    || KernelError::Generic("simulated listing error".to_string()),
+    (|error: &KernelError| matches!(
+        error,
+        KernelError::Generic(message) if message == "simulated listing error"
+    )) as ErrorCheck
+)]
+#[case::unsupported(
+    || KernelError::unsupported("no winner discovery"),
+    (|error: &KernelError| matches!(error, KernelError::Unsupported(_))) as ErrorCheck
+)]
+#[cfg_attr(
+    feature = "default-engine-base",
+    case::object_store(
+        || KernelError::from(crate::object_store::Error::Generic {
+            store: "test",
+            source: "simulated listing error".into(),
+        }),
+        (|error: &KernelError| matches!(error, KernelError::ObjectStore(_))) as ErrorCheck
+    )
+)]
+fn winner_listing_error_is_returned_and_the_commit_fails(
+    #[case] listing_error: fn() -> KernelError,
+    #[case] is_expected: ErrorCheck,
+) -> Result<()> {
+    // GIVEN: A committer whose winner listing fails with the case's error.
     let (engine, url, _tempdir) = setup_table()?;
     let engine = engine.as_ref();
-    let listing: Listing = Box::new(|_, _, _| Err(listing_io_error().into()));
+    let listing: Listing = Box::new(move |_, _, _| Err(listing_error().into()));
     let committer = ConflictingCommitter::new(listing);
     let txn = write_txn(engine, &latest_snapshot(engine, &url)?)?;
 
     // WHEN: The conflicting commit lists the winners.
     let error = txn.commit(engine, &committer).unwrap_err();
 
-    // THEN: The commit fails with the listing error, and gives no view.
-    assert!(
-        matches!(
-            &error,
-            Error::Kernel(inner) if matches!(inner.without_backtrace(), KernelError::IOError(_))
-        ),
-        "unexpected error: {error}"
+    // THEN: The error names the conflict version and keeps the listing error as its source.
+    let is_expected_error = matches!(
+        &error,
+        Error::Kernel(outer) if matches!(
+            outer.without_backtrace(),
+            KernelError::ConflictWinnersUnavailable { version: 1, source }
+                if matches!(source.as_ref(), Error::Kernel(inner)
+                    if is_expected(inner.without_backtrace()))
+        )
     );
+    assert!(is_expected_error, "unexpected error: {error}");
     Ok(())
 }
 
@@ -258,7 +313,7 @@ fn winners_of_another_table_are_an_error() -> Result<()> {
 
     // THEN: The commit fails because the winners belong to another table.
     assert!(
-        is_invalid_log_segment(&error, "belong to table"),
+        is_winners_unavailable_with_invalid_log_segment(&error, "belong to table"),
         "unexpected error: {error}"
     );
     Ok(())
@@ -283,16 +338,24 @@ fn winners_starting_after_the_conflict_version_are_an_error() -> Result<()> {
 
     // THEN: The commit fails because the winners start after the conflict version.
     assert!(
-        is_invalid_log_segment(&error, "start at version 2, expected 1"),
+        is_winners_unavailable_with_invalid_log_segment(&error, "start at version 2, expected 1"),
         "unexpected error: {error}"
     );
     Ok(())
 }
 
-/// Whether `error` is an `InvalidLogSegment` that contains `message`.
-fn is_invalid_log_segment(error: &Error, message: &str) -> bool {
+/// Whether `error` is a `ConflictWinnersUnavailable` at version 1 whose source is an
+/// `InvalidLogSegment` that contains `message`.
+fn is_winners_unavailable_with_invalid_log_segment(error: &Error, message: &str) -> bool {
+    let Error::Kernel(outer) = error else {
+        return false;
+    };
+    let KernelError::ConflictWinnersUnavailable { version: 1, source } = outer.without_backtrace()
+    else {
+        return false;
+    };
     matches!(
-        error,
+        source.as_ref(),
         Error::Kernel(inner) if matches!(
             inner.without_backtrace(),
             KernelError::InvalidLogSegment(text) if text.contains(message)
@@ -302,27 +365,27 @@ fn is_invalid_log_segment(error: &Error, message: &str) -> bool {
 
 #[test]
 fn conflict_at_another_version_than_attempted_is_an_error() -> Result<()> {
-    // GIVEN: A transaction on version 0 whose committer reports a conflict at version 5, and a
-    // listing that counts its calls.
+    // GIVEN: A transaction on version 0 whose committer reports a conflict at version 5. The
+    // winner listing counts its calls.
     let (engine, url, _tempdir) = setup_table()?;
     let engine = engine.as_ref();
-    let listings = Arc::new(AtomicUsize::new(0));
-    let counter = listings.clone();
+    let listing_calls = Arc::new(AtomicUsize::new(0));
+    let counted = listing_calls.clone();
     let listing: Listing = Box::new(move |engine, table_root, version| {
-        counter.fetch_add(1, Ordering::SeqCst);
+        counted.fetch_add(1, Ordering::SeqCst);
         FileSystemCommitter::new().get_winning_commits(engine, table_root, version)
     });
     let committer = ConflictingCommitter::reporting(5 /* reported_version */, listing);
     let txn = write_txn(engine, &latest_snapshot(engine, &url)?)?;
 
     // WHEN: The transaction commits.
-    // THEN: The commit fails, the error names the reported and the attempted version, and no
-    // winners are listed.
+    // THEN: The commit fails, the error names the reported and the attempted version, and the
+    // winners are not listed.
     assert_result_error_with_message(
         txn.commit(engine, &committer),
         "Committer reported a conflict at version 5, but the commit attempted version 1",
     );
-    assert_eq!(listings.load(Ordering::SeqCst), 0);
+    assert_eq!(listing_calls.load(Ordering::SeqCst), 0);
     Ok(())
 }
 

@@ -166,8 +166,9 @@ Unity Catalog committer includes the filename from the generated URL in its
 
 Map your catalog's "another writer won this version" error to `CommitResponse::Conflict { version:
 commit_metadata.version() }` rather than propagating it as an `Err`. Implement
-`get_winning_commits` as well, so that Kernel can list the winners for the `ConflictView`. Return
-other errors as `Err(...)`. Kernel classifies only `KernelError::IOError` as retryable (surfaced as
+`get_winning_commits` as well, so that Kernel can list the winners for the `ConflictView`. Without
+it, a conflict makes `commit` return `KernelError::ConflictWinnersUnavailable`. Return other
+errors as `Err(...)`. Kernel classifies only `KernelError::IOError` as retryable (surfaced as
 `CommitResult::Retryable`); return `IOError` for transient storage failures and other variants for
 everything else. Do not disguise non-I/O errors as `IOError` to opt into retry semantics.
 

@@ -8,6 +8,8 @@ use crate::winning_commits::WinningCommits;
 /// `STATE` is the state type of the transaction that conflicted.
 ///
 /// Read the winners with [`Self::winners`] and decide whether to start a next attempt.
+/// Kernel checks only the table and the start version of the winners. The connector must check
+/// their contents.
 ///
 /// The first winner can be this transaction's own write. This happens when the committer, or the
 /// storage client under it, resends a request whose first attempt landed. The shipped committers

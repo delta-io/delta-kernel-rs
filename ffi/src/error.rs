@@ -95,6 +95,10 @@ pub enum FFIKernelError {
     StatsValidationError = 60,
     /// A catalog operation failed or returned an invalid response.
     CatalogError = 61,
+    /// A commit conflicted, but Kernel could not list or validate the winning commits. The
+    /// commit returns no winners through the FFI. Read the table again before you retry, and
+    /// check whether the first attempt landed.
+    ConflictWinnersUnavailable = 62,
 }
 
 impl From<KernelError> for FFIKernelError {
@@ -135,6 +139,9 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::MissingVersion(_) => FFIKernelError::MissingVersionError,
             KernelError::OriginalCommitsUnavailable { .. } => {
                 FFIKernelError::OriginalCommitsUnavailable
+            }
+            KernelError::ConflictWinnersUnavailable { .. } => {
+                FFIKernelError::ConflictWinnersUnavailable
             }
             KernelError::StartVersionNotFound { .. } => FFIKernelError::StartVersionNotFound,
             KernelError::UnpublishedVersion(_) => FFIKernelError::UnpublishedVersionError,
@@ -423,7 +430,8 @@ impl From<EngineExecError> for KernelError {
             | FFIKernelError::MissingVersionError
             | FFIKernelError::OriginalCommitsUnavailable
             | FFIKernelError::UnpublishedVersionError
-            | FFIKernelError::StartVersionNotFound) => {
+            | FFIKernelError::StartVersionNotFound
+            | FFIKernelError::ConflictWinnersUnavailable) => {
                 KernelError::generic(format!("engine execution error ({code:?}): {message}"))
             }
             #[cfg(feature = "default-engine-base")]
@@ -471,6 +479,19 @@ mod error_code_tests {
             error,
             KernelError::StatsValidation(message) if message == "invalid statistics"
         ));
+    }
+
+    #[test]
+    fn conflict_winners_unavailable_has_stable_ffi_mapping() {
+        let error = KernelError::ConflictWinnersUnavailable {
+            version: 3,
+            source: Box::new(KernelError::unsupported("no winner discovery").into()),
+        };
+        assert_eq!(
+            FFIKernelError::from(&error),
+            FFIKernelError::ConflictWinnersUnavailable
+        );
+        assert_eq!(FFIKernelError::ConflictWinnersUnavailable as i32, 62);
     }
 
     #[test]
@@ -729,6 +750,10 @@ mod tests {
     #[case::fallback_start_version_not_found(
         FFIKernelError::StartVersionNotFound,
         "Generic delta kernel error: engine execution error (StartVersionNotFound): boom"
+    )]
+    #[case::fallback_conflict_winners_unavailable(
+        FFIKernelError::ConflictWinnersUnavailable,
+        "Generic delta kernel error: engine execution error (ConflictWinnersUnavailable): boom"
     )]
     fn engine_exec_error_maps_kernel_error_code(
         #[case] etype: FFIKernelError,

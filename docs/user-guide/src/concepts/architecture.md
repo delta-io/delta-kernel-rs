@@ -240,7 +240,9 @@ the kernel never touches raw bytes. It works purely with metadata and delegates 
 
 4. HANDLE RESULT
    CommittedTransaction: success.
-   ConflictView: another writer committed first. It lists the winning commits.
+   ConflictView: another writer committed first. It lists the winning commits. If the committer
+   cannot list them, `commit` returns `KernelError::ConflictWinnersUnavailable`.
+   See the `Committer::commit` contract for when the transaction is not committed.
    RetryableTransaction: transient I/O error, safe to retry.
 ```
 
