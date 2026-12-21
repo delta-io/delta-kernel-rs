@@ -12,8 +12,9 @@ use write_validation::RowTrackingEnablement;
 use super::actions::{build_add_action_projection, build_remove_action_projection};
 use super::stats_verifier::StatsColumnVerifier;
 use super::{
-    CommitResult, EngineDataResultIterator, Imperative, NonfileCommitActions, PostCommitInputs,
-    Transaction, UpdateTable, add_files_schema_with, stats_verifier, with_row_tracking_cols,
+    CommitFileStats, CommitResult, EngineDataResultIterator, Imperative, NonfileCommitActions,
+    PostCommitInputs, Transaction, UpdateTable, add_files_schema_with, stats_verifier,
+    with_row_tracking_cols,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::CheckpointAction;
@@ -157,7 +158,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             post_commit_inputs,
             prepare_duration,
             committer_duration,
-            Self::compute_file_stats,
+            |txn| txn.compute_file_stats().map(CommitFileStats::Computed),
         )
     }
 

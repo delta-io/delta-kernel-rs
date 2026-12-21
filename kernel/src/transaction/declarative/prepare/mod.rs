@@ -25,6 +25,8 @@ use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
 pub(super) struct CommitBatches {
     pub(super) actions: Vec<RelationRef>,
     pub(super) domain_metadata_changes: Vec<DomainMetadata>,
+    /// The retained actions other than `commitInfo`, in the commit schema, if any.
+    pub(super) commit_actions: Option<RelationRef>,
 }
 
 impl<S> Transaction<S, Declarative> {
@@ -99,12 +101,14 @@ impl<S> Transaction<S, Declarative> {
         let commit_info =
             actions_as_values(COMMIT_INFO_NAME, [nonfile.kernel_commit_info.clone()])?.build()?;
         let mut actions = vec![executor.execute_and_retain(COMMIT_INFO_NAME, commit_info)?];
-        if let Some(plan) = other_actions {
-            actions.push(executor.execute_and_retain("commit_actions", plan)?);
-        }
+        let commit_actions = other_actions
+            .map(|plan| executor.execute_and_retain("commit_actions", plan))
+            .transpose()?;
+        actions.extend(commit_actions.clone());
         Ok(CommitBatches {
             actions,
             domain_metadata_changes,
+            commit_actions,
         })
     }
 

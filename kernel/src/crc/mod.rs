@@ -18,6 +18,8 @@
 
 use std::collections::HashSet;
 
+#[cfg(feature = "declarative-plans")]
+pub mod declarative;
 mod delta;
 mod file_size_histogram;
 mod file_stats;
