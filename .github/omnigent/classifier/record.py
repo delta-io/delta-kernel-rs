@@ -156,13 +156,14 @@ def _validate_record(record, revision, versions, policy):
     if (author != author_identity(author)
             or (author is None and record["author_write_access"] is not None)):
         raise ValueError("Invalid author identity")
-    answer = {key: record[key] for key in ("change", "evidence", "kaizen")}
+    answer = {key: record[key] for key in ("change", "evidence", "remaining_work")}
     checked = validate(answer, record["sources"])
     expected = recommendation(policy_inputs(checked), policy,
                               author_write_access=record["author_write_access"],
                               lines_changed=lines_changed(record["sources"]))
     decision = {key: record[key] for key in expected}
-    if checked["kaizen"] != record["kaizen"] or fingerprint(decision) != fingerprint(expected):
+    if (checked["remaining_work"] != record["remaining_work"]
+            or fingerprint(decision) != fingerprint(expected)):
         raise ValueError("Inconsistent classification")
 
 

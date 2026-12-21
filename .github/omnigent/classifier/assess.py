@@ -81,7 +81,7 @@ def classify(github, record, policy, remaining):
         remaining()
     else:
         record.update(reuse="full", reused_from=old["revision"]["run"])
-        answer = {key: old[key] for key in ("change", "evidence", "kaizen")}
+        answer = {key: old[key] for key in ("change", "evidence", "remaining_work")}
 
     decision = recommendation(policy_inputs(answer), policy, author_write_access=access,
                               lines_changed=lines_changed(sources))

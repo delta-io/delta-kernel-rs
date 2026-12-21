@@ -97,7 +97,7 @@ class RecordTest(AssessmentTestCase):
         # GIVEN: Vary just one ASCII field to reach the exact serialized byte limit.
         reply = answer()
         self.assess(reply)
-        reply["kaizen"]["summary"] += "x" * (MAX_RECORD_BYTES - self.path.stat().st_size)
+        reply["remaining_work"]["summary"] += "x" * (MAX_RECORD_BYTES - self.path.stat().st_size)
         exact = self.assess(reply)
         self.assertEqual(self.path.stat().st_size, MAX_RECORD_BYTES)
         self.assertEqual(exact["status"], "ok")
@@ -106,7 +106,7 @@ class RecordTest(AssessmentTestCase):
         # WHEN: An otherwise valid result grows one byte larger.
         self.path.write_bytes(self.path.read_bytes() + b" ")
         self.assertEqual(read_assessment(new_record())["reason"], "artifact")
-        reply["kaizen"]["summary"] += "x"
+        reply["remaining_work"]["summary"] += "x"
         failed = self.assess(reply)
 
         # THEN: The writer and reader preserve the size-specific failure and omit the count.

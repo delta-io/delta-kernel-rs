@@ -138,9 +138,9 @@ class AssessmentTest(AssessmentTestCase):
         self.assertEqual(updated["sources"], old["sources"])
         self.assertEqual(updated["change"]["public_api"], "breaking")
         self.assertNotIn("security", updated["change"])
-        self.assertEqual(updated["kaizen"]["security"]["status"], "uncertain")
+        self.assertEqual(updated["remaining_work"]["security"]["status"], "uncertain")
         self.assertEqual(updated["minimums"]["security"], 1)
-        self.assertEqual(updated["kaizen"]["rating"], 3)
+        self.assertEqual(updated["remaining_work"]["rating"], 3)
         self.assertEqual(updated["reviewer_count"], 2)
 
     def test_fork_access_uses_the_author_in_the_target_repository(self):
@@ -232,7 +232,7 @@ class AssessmentTest(AssessmentTestCase):
         # GIVEN: Both calls reference an unknown source. The second fails in a different field.
         first, second = answer(), answer()
         first["evidence"]["risk"]["source"] = 0
-        second["kaizen"]["evidence"][0].update(source=999, reason="sensitive output")
+        second["remaining_work"]["evidence"][0].update(source=999, reason="sensitive output")
         self.model.side_effect = [self.response(first), self.response(second)]
 
         # WHEN: The assessor exhausts its single correction.
@@ -243,13 +243,13 @@ class AssessmentTest(AssessmentTestCase):
         self.assertEqual((result["reason"], result["model_calls"]), ("invalid", 2))
         self.assertIsNone(result["reviewer_count"])
         self.assertIn("evidence.risk.source: unknown source ID", log.getvalue())
-        self.assertIn("kaizen.evidence[0].source: unknown source ID", log.getvalue())
+        self.assertIn("remaining_work.evidence[0].source: unknown source ID", log.getvalue())
         self.assertNotIn("sensitive output",
                          log.getvalue() + self.path.read_text() + self.summary.read_text())
 
     def test_retry_conflict_is_unavailable_even_if_the_second_answer_allows_zero(self):
         first = answer(persisted_data=True)
-        first["kaizen"]["confidence"] = "low"
+        first["remaining_work"]["confidence"] = "low"
         self.model.side_effect = [self.response(first), self.response(answer())]
         record = self.assess()
         self.assertEqual((record["reason"], record["model_calls"]), ("conflict", 2))
@@ -261,7 +261,7 @@ class AssessmentTest(AssessmentTestCase):
         # GIVEN: Two batches and an assessment use most or all of the step budget.
         self.github.set_files([(PATH, 1, 1)] + [(f"tests/{i}.snap", 1, 1) for i in range(11)])
         first = answer()
-        first["kaizen"]["confidence"] = "low"
+        first["remaining_work"]["confidence"] = "low"
         for elapsed in (770, 780):
             clock = [0]
             limits = []
