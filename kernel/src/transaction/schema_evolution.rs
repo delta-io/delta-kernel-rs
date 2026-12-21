@@ -203,13 +203,7 @@ pub(crate) fn apply_schema_operations(
                 // TODO: Reject caller-supplied column mapping IDs and physical names recursively.
                 // Preserving them can reuse a dropped column's historical identity.
                 let field = if cm_enabled {
-                    let id = max_id.as_mut().ok_or_else(|| {
-                        let source = KernelError::invalid_protocol(
-                            "Column mapping is enabled but delta.columnMapping.maxColumnId \
-                             is not set in table properties",
-                        );
-                        DeltaError::column_mapping_max_column_id_not_set(Some(Box::new(source)))
-                    })?;
+                    let id = max_id.as_mut().ok_or_else(missing_max_column_id)?;
                     // ALTER TABLE doesn't support icebergCompatV3 yet, so the new field never
                     // gets `delta.columnMapping.nested.ids` here. Tracking issue:
                     // <https://github.com/delta-io/delta-kernel-rs/issues/2492>
@@ -350,6 +344,14 @@ fn build_evolved_table_config(
     TableConfiguration::try_new_with_schema(table_config, evolved_metadata, evolved_schema)
 }
 
+fn missing_max_column_id() -> DeltaError {
+    let source = KernelError::invalid_protocol(
+        "Column mapping is enabled but delta.columnMapping.maxColumnId is not set \
+         in table properties",
+    );
+    DeltaError::column_mapping_max_column_id_not_set(Some(Box::new(source)))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -362,6 +364,9 @@ mod tests {
     use crate::schema::{
         ArrayType, ColumnMetadataKey, DataType, MapType, MetadataColumnSpec, MetadataValue,
         StructField, StructType, schema,
+    };
+    use crate::unit_test_utils::{
+        MockProtocolBuilder, MockTableConfigurationBuilder, test_schema_flat_with_column_mapping,
     };
 
     fn simple_schema() -> StructType {
@@ -1002,15 +1007,29 @@ mod tests {
     #[rstest]
     fn missing_max_column_id_preserves_protocol_source(
         #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
+        #[values(false, true)] replace_schema: bool,
     ) {
-        let error = apply_schema_operations(
-            simple_schema(),
-            vec![add_col("new", true)],
-            mode,
-            None,
-            false,
-        )
+        // GIVEN: Column mapping is enabled but the table does not supply its maximum column ID.
+        let schema = test_schema_flat_with_column_mapping();
+        let config = MockTableConfigurationBuilder::new()
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([TableFeature::ColumnMapping])
+                    .build(),
+            )
+            .with_column_mapping(mode)
+            .with_schema(schema.clone())
+            .build();
+        // WHEN: Either schema evolution route needs the missing property.
+        let error = if replace_schema {
+            evolve_to_target_schema(
+                &config, &schema, /* physical_clustering_columns */ None,
+            )
+        } else {
+            evolve_table_config(&config, vec![add_col("new", true)])
+        }
         .unwrap_err();
+        // THEN: Both routes report the catalog condition with the original protocol error.
         let Error::Delta(error) = error else {
             panic!("expected Delta error")
         };
