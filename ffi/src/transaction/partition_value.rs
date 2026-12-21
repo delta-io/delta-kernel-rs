@@ -377,7 +377,6 @@ pub unsafe extern "C" fn partition_value_map_insert_decimal(
 ///
 /// Caller must pass valid handles and a valid `name` slice.
 /// `nullable_type` must be a valid [`FfiTypeDescriptor`] value with an initialized active payload.
-/// For [`FfiTypeDescriptor::IntervalYearMonth`], its qualifier must be a valid enum discriminant.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn partition_value_map_insert_null(
     mut map: Handle<ExclusivePartitionValueMap>,
@@ -471,6 +470,7 @@ mod tests {
     #[cfg(feature = "default-engine-base")]
     mod ffi {
         use delta_kernel::schema::{DataType, PrimitiveType};
+        use rstest::rstest;
 
         use super::*;
         use crate::error::{ExternResult, FFIKernelError};
@@ -648,38 +648,6 @@ mod tests {
                 Some(&expected)
             );
 
-            for (key, qualifier, expected_qualifier) in [
-                (
-                    "year_null",
-                    crate::FfiIntervalYearToMonthType::IntervalYear,
-                    delta_kernel::schema::IntervalYearToMonthType::IntervalYear,
-                ),
-                (
-                    "month_null",
-                    crate::FfiIntervalYearToMonthType::IntervalMonth,
-                    delta_kernel::schema::IntervalYearToMonthType::IntervalMonth,
-                ),
-                (
-                    "year_to_month_null",
-                    crate::FfiIntervalYearToMonthType::IntervalYearToMonth,
-                    delta_kernel::schema::IntervalYearToMonthType::IntervalYearToMonth,
-                ),
-            ] {
-                ok_or_panic(unsafe {
-                    partition_value_map_insert_null(
-                        map.shallow_copy(),
-                        kernel_string_slice!(key),
-                        FfiTypeDescriptor::IntervalYearMonth { qualifier },
-                        engine.shallow_copy(),
-                    )
-                });
-                let expected = Scalar::Null(DataType::Primitive(PrimitiveType::IntervalYearMonth(
-                    expected_qualifier,
-                )));
-                // Each stored null retains the qualifier supplied by the caller.
-                assert_eq!(unsafe { map.as_ref() }.inner.get(key), Some(&expected));
-            }
-
             // WHEN: Try to reconstruct an unsupported type and an invalid decimal type.
             // Types that the descriptor cannot reconstruct and invalid parameters fail.
             let expect_err = |result: ExternResult<bool>| match result {
@@ -713,6 +681,53 @@ mod tests {
             // THEN: The invalid decimal type is rejected without adding its key.
             assert_eq!(err, FFIKernelError::InvalidDecimalError);
             assert!(!unsafe { map.as_ref() }.inner.contains_key("bad"));
+
+            unsafe {
+                free_partition_value_map(map);
+                crate::free_engine(engine);
+            }
+        }
+
+        #[rstest]
+        #[case::year(
+            "year_null",
+            crate::FfiIntervalYearToMonthType::IntervalYear,
+            delta_kernel::schema::IntervalYearToMonthType::IntervalYear
+        )]
+        #[case::month(
+            "month_null",
+            crate::FfiIntervalYearToMonthType::IntervalMonth,
+            delta_kernel::schema::IntervalYearToMonthType::IntervalMonth
+        )]
+        #[case::year_to_month(
+            "year_to_month_null",
+            crate::FfiIntervalYearToMonthType::IntervalYearToMonth,
+            delta_kernel::schema::IntervalYearToMonthType::IntervalYearToMonth
+        )]
+        fn null_interval_year_month_retains_qualifier(
+            #[case] key: &str,
+            #[case] qualifier: crate::FfiIntervalYearToMonthType,
+            #[case] expected_qualifier: delta_kernel::schema::IntervalYearToMonthType,
+        ) {
+            // GIVEN: An empty partition-value map and an engine for decoding names.
+            let engine = get_default_engine("memory:///partition_value_interval_null_test/");
+            let map = partition_value_map_new();
+
+            // WHEN: Insert a typed null for the requested year-month qualifier.
+            ok_or_panic(unsafe {
+                partition_value_map_insert_null(
+                    map.shallow_copy(),
+                    kernel_string_slice!(key),
+                    FfiTypeDescriptor::IntervalYearMonth { qualifier },
+                    engine.shallow_copy(),
+                )
+            });
+
+            // THEN: The stored null preserves the requested qualifier.
+            let expected = Scalar::Null(DataType::Primitive(PrimitiveType::IntervalYearMonth(
+                expected_qualifier,
+            )));
+            assert_eq!(unsafe { map.as_ref() }.inner.get(key), Some(&expected));
 
             unsafe {
                 free_partition_value_map(map);

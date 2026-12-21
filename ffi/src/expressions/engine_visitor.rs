@@ -25,7 +25,7 @@ type VisitLiteralFn<T> = extern "C" fn(data: *mut c_void, sibling_list_id: usize
 type VisitIntervalYearMonthFn = extern "C" fn(
     data: *mut c_void,
     sibling_list_id: usize,
-    months: i32,
+    value: i32,
     qualifier: FfiIntervalYearToMonthType,
 );
 type VisitUnaryFn = extern "C" fn(data: *mut c_void, sibling_list_id: usize, child_list_id: usize);
