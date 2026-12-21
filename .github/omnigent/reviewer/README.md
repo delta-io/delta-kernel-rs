@@ -210,6 +210,43 @@ a finding per test fragment. Python checks coverage and extracts quotes from the
 lines. The main assessment receives the findings and the remaining patches. Moves between
 tests and production keep the raw patch.
 
+**How does a fresh assessment produce a reviewer count?**
+
+```text
+                                Changed files
+                                      |
+                                      v
+                           golden.summarize_tests
+                    +-----------------+-----------------+
+                    | No golden files                   | Golden files present
+                    v                                   v
+               Raw patches             Test findings + remaining patches
+                    |                                   |
+                    +-----------------+-----------------+
+                                      v
+                         +-------------------------+
+           PR context -->|      rubric.judge       |   No valid answer
+     Citation sources -->| Ask model, check reply  |---> No recommendation
+                         +-------------------------+
+                                      | Validated answer
+                                      v
+                            rubric.policy_inputs
+                                      | Change scores, public API impact,
+                                      | persisted-data flag and security status
+                                      v
+                         +-------------------------+
+  Author write access -->|  policy.recommendation  |<-- Policy settings
+Additions + deletions -->|   max(rule minimums)    |
+                         +-------------------------+
+                                      |
+                                      v
+                             0, 1 or 2 reviewers
+```
+
+Of the fields in `remaining_work`, only `security.status` affects the count. Suppose a settled
+change adds 600 lines of golden output and deletes one. The default policy suggests two reviewers
+for all 601 changed lines, even if the test findings fit in a single sentence.
+
 Complexity measures how many behaviors the reviewer must reason about together. Risk measures
 the consequences of a plausible failure in the changed behavior. Both scores use Kernel examples
 in the rubric. A severe bug in the original code does not automatically make its fix high risk.
