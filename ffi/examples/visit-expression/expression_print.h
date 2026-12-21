@@ -52,6 +52,33 @@ static const char* interval_year_month_qualifier_name(
   return "UnknownIntervalYearMonth";
 }
 
+static const char* interval_day_time_qualifier_name(
+    enum FfiIntervalDayToSecondType qualifier) {
+  switch (qualifier) {
+    case FfiIntervalDayToSecondTypeIntervalDay:
+      return "IntervalDay";
+    case FfiIntervalDayToSecondTypeIntervalHour:
+      return "IntervalHour";
+    case FfiIntervalDayToSecondTypeIntervalMinute:
+      return "IntervalMinute";
+    case FfiIntervalDayToSecondTypeIntervalSecond:
+      return "IntervalSecond";
+    case FfiIntervalDayToSecondTypeIntervalDayToHour:
+      return "IntervalDayToHour";
+    case FfiIntervalDayToSecondTypeIntervalDayToMinute:
+      return "IntervalDayToMinute";
+    case FfiIntervalDayToSecondTypeIntervalDayToSecond:
+      return "IntervalDayToSecond";
+    case FfiIntervalDayToSecondTypeIntervalHourToMinute:
+      return "IntervalHourToMinute";
+    case FfiIntervalDayToSecondTypeIntervalHourToSecond:
+      return "IntervalHourToSecond";
+    case FfiIntervalDayToSecondTypeIntervalMinuteToSecond:
+      return "IntervalMinuteToSecond";
+  }
+  return "UnknownIntervalDayTime";
+}
+
 static const char* nullable_type_name(
     struct FfiTypeDescriptor nullable_type, char* name_buffer, size_t name_buffer_size) {
   switch (nullable_type.tag) {
@@ -95,7 +122,12 @@ static const char* nullable_type_name(
           interval_year_month_qualifier_name(nullable_type.interval_year_month.qualifier));
       return name_buffer;
     case FfiTypeDescriptorIntervalDayTime:
-      return "IntervalDayTime";
+      snprintf(
+          name_buffer,
+          name_buffer_size,
+          "IntervalDayTime(%s)",
+          interval_day_time_qualifier_name(nullable_type.interval_day_time.qualifier));
+      return name_buffer;
     case FfiTypeDescriptorNonPrimitive:
       return "NonPrimitive";
   }
@@ -256,7 +288,9 @@ void print_tree_helper(ExpressionItem ref, int depth) {
                  interval_year_month_qualifier_name(lit->value.interval_year_month.qualifier));
           break;
         case IntervalDayTime:
-          printf("IntervalDayTime(%lld)\n", (long long)lit->value.long_data);
+          printf("IntervalDayTime(%lld,%s)\n",
+                 (long long)lit->value.interval_day_time.micros,
+                 interval_day_time_qualifier_name(lit->value.interval_day_time.qualifier));
           break;
         case Binary: {
           printf("Binary(");

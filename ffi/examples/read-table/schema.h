@@ -377,9 +377,45 @@ void visit_interval_day_time(void* data,
                              uintptr_t sibling_list_id,
                              struct KernelStringSlice name,
                              bool is_nullable,
-                             const CMetadataMap * metadata)
+                             const CMetadataMap * metadata,
+                             enum FfiIntervalDayToSecondType qualifier)
 {
-  visit_simple_type(data, sibling_list_id, name, is_nullable, metadata, "interval day to second");
+  char* type_name;
+  switch (qualifier) {
+    case FfiIntervalDayToSecondTypeIntervalDay:
+      type_name = "interval day";
+      break;
+    case FfiIntervalDayToSecondTypeIntervalHour:
+      type_name = "interval hour";
+      break;
+    case FfiIntervalDayToSecondTypeIntervalMinute:
+      type_name = "interval minute";
+      break;
+    case FfiIntervalDayToSecondTypeIntervalSecond:
+      type_name = "interval second";
+      break;
+    case FfiIntervalDayToSecondTypeIntervalDayToHour:
+      type_name = "interval day to hour";
+      break;
+    case FfiIntervalDayToSecondTypeIntervalDayToMinute:
+      type_name = "interval day to minute";
+      break;
+    case FfiIntervalDayToSecondTypeIntervalDayToSecond:
+      type_name = "interval day to second";
+      break;
+    case FfiIntervalDayToSecondTypeIntervalHourToMinute:
+      type_name = "interval hour to minute";
+      break;
+    case FfiIntervalDayToSecondTypeIntervalHourToSecond:
+      type_name = "interval hour to second";
+      break;
+    case FfiIntervalDayToSecondTypeIntervalMinuteToSecond:
+      type_name = "interval minute to second";
+      break;
+    default:
+      abort();
+  }
+  visit_simple_type(data, sibling_list_id, name, is_nullable, metadata, type_name);
 }
 
 void visit_geometry(void* data,

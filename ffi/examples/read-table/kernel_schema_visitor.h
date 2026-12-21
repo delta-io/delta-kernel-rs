@@ -53,6 +53,33 @@ void trim_trailing_whitespace(char* s)
 }
 #endif
 
+bool parse_interval_day_time_qualifier(
+    const char* type,
+    enum FfiIntervalDayToSecondType* qualifier) {
+  const struct {
+    const char* name;
+    enum FfiIntervalDayToSecondType qualifier;
+  } qualifiers[] = {
+    {"interval day", FfiIntervalDayToSecondTypeIntervalDay},
+    {"interval hour", FfiIntervalDayToSecondTypeIntervalHour},
+    {"interval minute", FfiIntervalDayToSecondTypeIntervalMinute},
+    {"interval second", FfiIntervalDayToSecondTypeIntervalSecond},
+    {"interval day to hour", FfiIntervalDayToSecondTypeIntervalDayToHour},
+    {"interval day to minute", FfiIntervalDayToSecondTypeIntervalDayToMinute},
+    {"interval day to second", FfiIntervalDayToSecondTypeIntervalDayToSecond},
+    {"interval hour to minute", FfiIntervalDayToSecondTypeIntervalHourToMinute},
+    {"interval hour to second", FfiIntervalDayToSecondTypeIntervalHourToSecond},
+    {"interval minute to second", FfiIntervalDayToSecondTypeIntervalMinuteToSecond},
+  };
+  for (size_t i = 0; i < sizeof(qualifiers) / sizeof(qualifiers[0]); i++) {
+    if (strcmp(type, qualifiers[i].name) == 0) {
+      *qualifier = qualifiers[i].qualifier;
+      return true;
+    }
+  }
+  return false;
+}
+
 // This function looks at tahe type field in the schema to figure out which visitor to call. It's a
 // bit gross as the schema code is string based, a real implementation would have a more robust way
 // to represent a schema.
@@ -61,6 +88,7 @@ uintptr_t visit_schema_item(SchemaItem* item, KernelSchemaVisitorState *state, C
   KernelStringSlice name = { item->name, strlen(item->name) };
   EngineMetadata metadata = { item, visit_schema_item_metadata };
   ExternResultusize visit_res;
+  enum FfiIntervalDayToSecondType day_time_qualifier;
   if (strcmp(item->type, "string") == 0) {
     visit_res = visit_field_string(state, name, item->is_nullable, &metadata, &error_allocators);
   } else if (strcmp(item->type, "void") == 0) {
@@ -99,8 +127,14 @@ uintptr_t visit_schema_item(SchemaItem* item, KernelSchemaVisitorState *state, C
     visit_res = visit_field_interval_year_month(
       state, name, item->is_nullable, &metadata,
       FfiIntervalYearToMonthTypeIntervalYearToMonth, &error_allocators);
-  } else if (strcmp(item->type, "interval day to second") == 0) {
-    visit_res = visit_field_interval_day_time(state, name, item->is_nullable, &metadata, &error_allocators);
+  } else if (parse_interval_day_time_qualifier(item->type, &day_time_qualifier)) {
+    visit_res = visit_field_interval_day_time(
+      state,
+      name,
+      item->is_nullable,
+      &metadata,
+      (uint8_t)day_time_qualifier,
+      &error_allocators);
 #ifdef DEFINE_GEO_TYPE_IN_DEV
   } else if (strncmp(item->type, "geometry", 8) == 0) {
     char crs_buf[256];
