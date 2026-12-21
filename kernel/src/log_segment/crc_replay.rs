@@ -28,8 +28,8 @@ use crate::actions::{
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::{LAST_MANIFEST_COMMIT_FIELD, LastManifestCommit};
 use crate::crc::{
-    Crc, CrcDelta, FileSizeHistogram, FileStatsDelta, FileStatsPolicy, read_crc_file_or_none,
-    size_to_u64,
+    Crc, CrcDelta, FileDeletionVector, FileSizeHistogram, FileStatsDelta, FileStatsPolicy,
+    read_crc_file_or_none, size_to_u64,
 };
 use crate::engine_data::{GetData, TypedGetData as _};
 use crate::metrics::{ProtocolMetadataSource, SnapshotLoadMetricContext};
@@ -42,15 +42,21 @@ use crate::snapshot::IncrementalReplay;
 use crate::utils::require;
 use crate::{Engine, FileMeta, KernelError, KernelResult, RowVisitor, Version};
 
+// Deletion-vector descriptor leaves are required, but are read as nullable so that a malformed
+// descriptor makes the deletion-vector totals unknown instead of failing the replay.
 static REPLAY_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
-    // size is the only Add leaf the visitor reads, and it is required, so its presence marks
-    // an Add row.
-    nullable ADD_NAME: { not_null "size": LONG },
+    // size is required, so its presence marks an Add row.
+    nullable ADD_NAME: {
+        not_null "size": LONG,
+        nullable "deletionVector": { nullable "storageType": STRING, nullable "cardinality": LONG },
+    },
     // remove.size is optional, so we read remove.path (required) to know a row is a Remove
     // before reading its size.
     nullable REMOVE_NAME: {
         not_null "path": STRING,
         nullable "size": LONG,
+        nullable "extendedFileMetadata": BOOLEAN,
+        nullable "deletionVector": { nullable "storageType": STRING, nullable "cardinality": LONG },
     },
     (&PROTOCOL_FIELD),
     (&METADATA_FIELD),
@@ -175,10 +181,9 @@ impl LogSegment {
     /// metadata could not be recovered from it.
     ///
     /// File stats sum the checkpoint's AddFile actions (a reconciled checkpoint holds only live
-    /// files). Domain metadata and set transactions are
-    /// [`Complete`](DomainMetadataState::Complete) since a checkpoint is authoritative.
-    /// `in_commit_timestamp_opt` is left `None`: a checkpoint carries no `commitInfo`, so the
-    /// caller sets the ICT on the returned CRC afterward.
+    /// files). Domain metadata and set transactions are complete since a checkpoint is
+    /// authoritative. `in_commit_timestamp_opt` is left `None`: a checkpoint carries no
+    /// `commitInfo`, so the caller sets the ICT on the returned CRC afterward.
     pub(crate) fn build_crc_from_checkpoint(
         &self,
         engine: &dyn Engine,
@@ -186,9 +191,8 @@ impl LogSegment {
         let Some(version) = self.checkpoint_version else {
             return Ok(None);
         };
-        // The checkpoint covers the full table, so `into_complete_crc` produces a Complete CRC.
-        // Invalid Add sizes mark replay unsafe and degrade its file stats to `Indeterminate`.
         let mut acc = CrcReplayAccumulator::new(Some(FileSizeHistogram::create_default()));
+        let mut visitor = CheckpointCrcVisitor { acc: &mut acc };
         // Read only the checkpoint parquet plus any V2 sidecars via `create_checkpoint_stream`.
         let batches = self
             .create_checkpoint_stream(
@@ -198,9 +202,7 @@ impl LogSegment {
             )?
             .actions;
         for batch in batches {
-            let batch = batch?;
-            let mut visitor = CheckpointCrcVisitor { acc: &mut acc };
-            visitor.visit_rows_of(batch.actions())?;
+            visitor.visit_rows_of(batch?.actions())?;
         }
         acc.process_commit_file_end();
         Ok(acc.into_crc_delta().into_complete_crc(version))
@@ -344,32 +346,26 @@ struct CrcReplayAccumulator {
 
     /// Operation from the first commitInfo, used to classify file actions at the commit boundary.
     current_commit_operation: Option<String>,
+    /// Why one of the current commit's file actions has invalid statistics, if one does.
+    current_commit_invalid_file_stats: Option<&'static str>,
     current_commit_saw_commit_info: bool,
 }
 
 impl CrcReplayAccumulator {
     fn new(seed_histogram: Option<FileSizeHistogram>) -> Self {
         Self {
-            current_commit_adds: Some(FileStatsDelta {
-                net_histogram: seed_histogram.clone(),
-                ..Default::default()
-            }),
-            current_commit_removes: Some(FileStatsDelta {
-                net_histogram: seed_histogram.clone(),
-                ..Default::default()
-            }),
+            current_commit_adds: Some(FileStatsDelta::empty(seed_histogram.clone())),
+            current_commit_removes: Some(FileStatsDelta::empty(seed_histogram.clone())),
             delta: CrcDelta {
                 is_incremental_safe: true,
-                file_stats: FileStatsDelta {
-                    net_histogram: seed_histogram,
-                    ..Default::default()
-                },
+                file_stats: FileStatsDelta::empty(seed_histogram),
                 ..Default::default()
             },
             is_first_commit: true,
             current_file_url: None,
             current_commit_saw_file_action: false,
             current_commit_operation: None,
+            current_commit_invalid_file_stats: None,
             current_commit_saw_commit_info: false,
         }
     }
@@ -426,6 +422,8 @@ impl CrcReplayAccumulator {
                 if policy == FileStatsPolicy::Unsupported {
                     self.delta.unsupported_operation = self.current_commit_operation.take();
                 }
+                self.delta.invalid_file_stats =
+                    self.current_commit_invalid_file_stats.map(str::to_owned);
             }
         }
         for stats in [
@@ -433,14 +431,14 @@ impl CrcReplayAccumulator {
             &mut self.current_commit_removes,
         ] {
             stats
-                .get_or_insert_with(|| FileStatsDelta {
-                    net_histogram: self.delta.file_stats.net_histogram.clone(),
-                    ..Default::default()
+                .get_or_insert_with(|| {
+                    FileStatsDelta::empty(self.delta.file_stats.net_histogram.clone())
                 })
                 .clear();
         }
         self.current_commit_saw_file_action = false;
         self.current_commit_operation = None;
+        self.current_commit_invalid_file_stats = None;
     }
 
     // ===== Row-level updates (also the seams used by `on_*` unit tests) =====
@@ -486,6 +484,7 @@ impl CrcReplayAccumulator {
         if size < 0 {
             warn!("CRC reverse-replay: add action has negative size {size}");
             self.current_commit_adds = None;
+            self.current_commit_invalid_file_stats = Some("an add action has a negative size");
             return Ok(());
         }
         let Some(fs) = self.current_commit_adds.as_mut() else {
@@ -497,6 +496,16 @@ impl CrcReplayAccumulator {
             hist.insert(size)?;
         }
         Ok(())
+    }
+
+    /// Records the deletion vector of the Add passed to the preceding [`Self::on_add`].
+    fn on_add_deletion_vector(&mut self, deletion_vector: FileDeletionVector) {
+        if !self.delta.is_incremental_safe {
+            return;
+        }
+        if let Some(fs) = self.current_commit_adds.as_mut() {
+            fs.record_deletion_vector(deletion_vector, false);
+        }
     }
 
     /// A missing size makes counted removes unsafe; excluded DV tombstones need no size.
@@ -512,6 +521,8 @@ impl CrcReplayAccumulator {
             Some(s) if s < 0 => {
                 warn!("CRC reverse-replay: remove action at {path} has negative size {s}");
                 self.current_commit_removes = None;
+                self.current_commit_invalid_file_stats =
+                    Some("a remove action has a negative size");
             }
             Some(s) => {
                 let Some(fs) = self.current_commit_removes.as_mut() else {
@@ -529,6 +540,16 @@ impl CrcReplayAccumulator {
             }
         }
         Ok(())
+    }
+
+    /// Records the deletion vector of the Remove passed to the preceding [`Self::on_remove`].
+    fn on_remove_deletion_vector(&mut self, deletion_vector: FileDeletionVector) {
+        if !self.delta.is_incremental_safe {
+            return;
+        }
+        if let Some(fs) = self.current_commit_removes.as_mut() {
+            fs.record_deletion_vector(deletion_vector, true);
+        }
     }
 
     /// Tombstones (`removed=true`) are kept in the delta; [`Crc::apply`] consumes them as
@@ -561,7 +582,19 @@ impl CrcReplayAccumulator {
     ) -> KernelResult<()> {
         // `add.size` (required) marks an Add row.
         if let Some(size) = shared[SHARED_COL_ADD_SIZE].get_opt(i, "add.size")? {
-            self.on_add(size)?;
+            let cardinality: Option<i64> = shared[SHARED_COL_ADD_DV_CARDINALITY]
+                .get_opt(i, "add.deletionVector.cardinality")?;
+            if self.current_file_url.is_some() {
+                self.on_add(size)?;
+                let storage_type = shared[SHARED_COL_ADD_DV_STORAGE_TYPE]
+                    .get_opt(i, "add.deletionVector.storageType")?;
+                self.on_add_deletion_vector(FileDeletionVector::from_descriptor_leaves(
+                    storage_type,
+                    cardinality,
+                ));
+            } else {
+                self.on_checkpoint_add(size, cardinality)?;
+            }
         }
         if let Some(domain) = shared[SHARED_COL_DM_DOMAIN].get_opt(i, "domainMetadata.domain")? {
             let configuration: String =
@@ -602,9 +635,11 @@ const SHARED_COL_DM_REMOVED: usize = 3;
 const SHARED_COL_TXN_APP_ID: usize = 4;
 const SHARED_COL_TXN_VERSION: usize = 5;
 const SHARED_COL_TXN_LAST_UPDATED: usize = 6;
+const SHARED_COL_ADD_DV_STORAGE_TYPE: usize = 7;
+const SHARED_COL_ADD_DV_CARDINALITY: usize = 8;
 /// The single-leaf shared columns end here; the protocol and metadata leaves follow them in the
 /// shared slice.
-const N_SHARED_SINGLE_LEAF_COLS: usize = SHARED_COL_TXN_LAST_UPDATED + 1;
+const N_SHARED_SINGLE_LEAF_COLS: usize = SHARED_COL_ADD_DV_CARDINALITY + 1;
 
 /// The columns every source carries (add file, domain metadata, set transaction), in the order
 /// [`CrcReplayAccumulator::apply_shared_columns`] assumes. Each visitor appends these to its
@@ -621,6 +656,14 @@ fn shared_columns() -> Vec<(DataType, ColumnName)> {
         (DataType::STRING, column_name!("txn.appId")),
         (DataType::LONG, column_name!("txn.version")),
         (DataType::LONG, column_name!("txn.lastUpdated")),
+        (
+            DataType::STRING,
+            column_name!("add.deletionVector.storageType"),
+        ),
+        (
+            DataType::LONG,
+            column_name!("add.deletionVector.cardinality"),
+        ),
     ]
 }
 
@@ -669,15 +712,18 @@ const COL_OP: usize = 1;
 const COL_ICT: usize = 2;
 const COL_REMOVE_PATH: usize = 3;
 const COL_REMOVE_SIZE: usize = 4;
+const COL_REMOVE_EXTENDED_FILE_METADATA: usize = 5;
+const COL_REMOVE_DV_STORAGE_TYPE: usize = 6;
+const COL_REMOVE_DV_CARDINALITY: usize = 7;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-const COL_LMC_VERSION: usize = 5;
+const COL_LMC_VERSION: usize = 8;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-const COL_LMC_CONTENT_ROOT_VERSION: usize = 6;
+const COL_LMC_CONTENT_ROOT_VERSION: usize = 9;
 /// Source-specific columns end here; the shared columns follow.
 #[cfg(feature = "adaptive-metadata-in-dev")]
 const N_CRC_SPECIFIC_COLS: usize = COL_LMC_CONTENT_ROOT_VERSION + 1;
 #[cfg(not(feature = "adaptive-metadata-in-dev"))]
-const N_CRC_SPECIFIC_COLS: usize = COL_REMOVE_SIZE + 1;
+const N_CRC_SPECIFIC_COLS: usize = COL_REMOVE_DV_CARDINALITY + 1;
 const N_FIXED_COLS: usize = N_CRC_SPECIFIC_COLS + N_SHARED_SINGLE_LEAF_COLS;
 
 /// Thin shim that pulls leaf values from `getters` and forwards them to the accumulator's
@@ -695,6 +741,18 @@ impl RowVisitor for CommitCrcVisitor<'_> {
                 (DataType::LONG, column_name!("commitInfo.inCommitTimestamp")),
                 (DataType::STRING, column_name!("remove.path")),
                 (DataType::LONG, column_name!("remove.size")),
+                (
+                    DataType::BOOLEAN,
+                    column_name!("remove.extendedFileMetadata"),
+                ),
+                (
+                    DataType::STRING,
+                    column_name!("remove.deletionVector.storageType"),
+                ),
+                (
+                    DataType::LONG,
+                    column_name!("remove.deletionVector.cardinality"),
+                ),
             ];
             #[cfg(feature = "adaptive-metadata-in-dev")]
             fixed.extend([
@@ -748,6 +806,8 @@ impl RowVisitor for CommitCrcVisitor<'_> {
                 let remove_size: Option<i64> =
                     getters[COL_REMOVE_SIZE].get_opt(i, "remove.size")?;
                 self.acc.on_remove(&path, remove_size)?;
+                self.acc
+                    .on_remove_deletion_vector(remove_deletion_vector(i, getters)?);
             }
 
             self.acc
@@ -757,23 +817,80 @@ impl RowVisitor for CommitCrcVisitor<'_> {
     }
 }
 
+/// Classifies the deletion vector of the Remove in row `i`. Writers may omit file details from a
+/// Remove unless it sets `extendedFileMetadata`, so a Remove without a descriptor is known to have
+/// no deletion vector only when that flag is true.
+fn remove_deletion_vector<'a>(
+    i: usize,
+    getters: &[&'a dyn GetData<'a>],
+) -> KernelResult<FileDeletionVector> {
+    let storage_type: Option<&str> =
+        getters[COL_REMOVE_DV_STORAGE_TYPE].get_opt(i, "remove.deletionVector.storageType")?;
+    let cardinality: Option<i64> =
+        getters[COL_REMOVE_DV_CARDINALITY].get_opt(i, "remove.deletionVector.cardinality")?;
+    let extended_file_metadata: Option<bool> =
+        getters[COL_REMOVE_EXTENDED_FILE_METADATA].get_opt(i, "remove.extendedFileMetadata")?;
+    Ok(
+        match FileDeletionVector::from_descriptor_leaves(storage_type, cardinality) {
+            FileDeletionVector::Absent if extended_file_metadata != Some(true) => {
+                FileDeletionVector::Unknown
+            }
+            deletion_vector => deletion_vector,
+        },
+    )
+}
+
 // ============================================================================
 // Checkpoint base construction
 // ============================================================================
 
+impl CrcReplayAccumulator {
+    // Checkpoint adds are live, so no commit policy can exclude an invalid value or offset
+    // an overflow. Check the byte total before inserting a size into a signed histogram bin.
+    fn on_checkpoint_add(&mut self, size: i64, cardinality: Option<i64>) -> KernelResult<()> {
+        let Some(stats) = &self.current_commit_adds else {
+            return Ok(());
+        };
+        if size < 0 || cardinality.is_some_and(|n| n < 0) {
+            self.current_commit_invalid_file_stats = Some(if size < 0 {
+                "a live file has a missing or negative size"
+            } else {
+                "a live file has a deletion vector with a negative cardinality"
+            });
+            self.current_commit_adds = None;
+            return Ok(());
+        }
+        if stats.gross_add_bytes > (i64::MAX - size) as u64
+            || stats
+                .deletion_vector_stats
+                .is_some_and(|dv| dv.net_deleted_records > i64::MAX - cardinality.unwrap_or(0))
+        {
+            return Err(KernelError::ChecksumWriteUnsupported(
+                "Cannot resolve a CRC to write: the table's file statistics overflow".to_owned(),
+            ));
+        }
+        self.on_add(size)?;
+        self.on_add_deletion_vector(match cardinality {
+            Some(cardinality) => FileDeletionVector::Present { cardinality },
+            None => FileDeletionVector::Absent,
+        });
+        Ok(())
+    }
+}
+
 /// Action schema for reading a checkpoint into a base [`Crc`], projecting only the leaves the
-/// accumulator needs. `add.size` is the only Add leaf read, and it is required, so its presence
-/// marks an Add row (a checkpoint Add missing `size` errors at read time). A checkpoint has no
-/// `remove` or `commitInfo` to project.
+/// visitor needs. `add.size` is required, so its presence marks an Add row (a checkpoint Add
+/// missing `size` errors at read time). A checkpoint has no `remove` or `commitInfo` to project.
 static CHECKPOINT_CRC_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
-    nullable ADD_NAME: { not_null "size": LONG },
+    nullable ADD_NAME: {
+        not_null "size": LONG,
+        nullable "deletionVector": { nullable "storageType": STRING, not_null "cardinality": LONG },
+    },
     (&PROTOCOL_FIELD),
     (&METADATA_FIELD),
     (&SET_TRANSACTION_FIELD),
     (&DOMAIN_METADATA_FIELD),
 };
-
-// A checkpoint has no source-specific columns, so its projection is the shared columns.
 
 /// Pulls leaf values from a checkpoint batch into the shared [`CrcReplayAccumulator`].
 struct CheckpointCrcVisitor<'a> {
@@ -1036,6 +1153,10 @@ mod tests {
         assert!(acc.current_commit_saw_file_action);
         acc.process_commit_file_end();
         assert!(!acc.delta.is_incremental_safe);
+        assert_eq!(
+            acc.delta.invalid_file_stats.as_deref(),
+            Some("an add action has a negative size")
+        );
     }
 
     // ===== remove =====
@@ -1059,6 +1180,8 @@ mod tests {
         assert!(acc.current_commit_saw_file_action);
         acc.process_commit_file_end();
         assert!(!acc.delta.is_incremental_safe);
+        // `remove.size` is optional, so a missing one is not invalid.
+        assert_eq!(acc.delta.invalid_file_stats, None);
     }
 
     #[test]
@@ -1068,6 +1191,10 @@ mod tests {
         assert!(acc.current_commit_saw_file_action);
         acc.process_commit_file_end();
         assert!(!acc.delta.is_incremental_safe);
+        assert_eq!(
+            acc.delta.invalid_file_stats.as_deref(),
+            Some("a remove action has a negative size")
+        );
     }
 
     // ===== domainMetadata =====
