@@ -7,7 +7,10 @@ use crate::delta_types::FfiNullableStringMap;
 use crate::delta_types::FfiNullableStringMapEntry;
 use crate::handle::Handle;
 use crate::scan::CMetadataMap;
-use crate::{FfiIntervalYearToMonthType, KernelStringSlice, SharedSchema, kernel_string_slice};
+use crate::{
+    FfiIntervalDayToSecondType, FfiIntervalYearToMonthType, KernelStringSlice, SharedSchema,
+    kernel_string_slice,
+};
 
 /// The `EngineSchemaVisitor` defines a visitor system to allow engines to build their own
 /// representation of a schema from a particular schema within kernel.
@@ -207,13 +210,14 @@ pub struct EngineSchemaVisitor {
         qualifier: FfiIntervalYearToMonthType,
     ),
 
-    /// Visit an `interval day to second` belonging to the list identified by `sibling_list_id`.
+    /// Visit a day-time interval with its exact qualifier.
     pub visit_interval_day_time: extern "C" fn(
         data: *mut c_void,
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
         metadata: &CMetadataMap,
+        qualifier: FfiIntervalDayToSecondType,
     ),
 
     /// Visit a `void` belonging to the list identified by `sibling_list_id`.
@@ -462,8 +466,8 @@ fn visit_schema_impl(schema: &StructType, visitor: &mut EngineSchemaVisitor) -> 
             DataType::Primitive(PrimitiveType::IntervalYearMonth(qualifier)) => {
                 call!(visit_interval_year_month, (*qualifier).into())
             }
-            DataType::Primitive(PrimitiveType::IntervalDayTime(_)) => {
-                call!(visit_interval_day_time)
+            DataType::Primitive(PrimitiveType::IntervalDayTime(qualifier)) => {
+                call!(visit_interval_day_time, (*qualifier).into())
             }
             &DataType::VOID => call!(visit_void),
             #[cfg(feature = "geo-type-in-dev")]
@@ -671,7 +675,6 @@ mod tests {
     visit_simple_type!(visit_date, "date");
     visit_simple_type!(visit_timestamp, "timestamp");
     visit_simple_type!(visit_timestamp_ntz, "timestamp_ntz");
-    visit_simple_type!(visit_interval_day_time, "interval day to second");
     visit_simple_type!(visit_void, "void");
     visit_simple_type!(visit_variant, "variant");
 
@@ -687,6 +690,29 @@ mod tests {
             FfiIntervalYearToMonthType::IntervalYear => "interval year",
             FfiIntervalYearToMonthType::IntervalMonth => "interval month",
             FfiIntervalYearToMonthType::IntervalYearToMonth => "interval year to month",
+        };
+        add_field(data, sibling_list_id, name, is_nullable, type_name, None);
+    }
+
+    extern "C" fn visit_interval_day_time(
+        data: *mut c_void,
+        sibling_list_id: usize,
+        name: KernelStringSlice,
+        is_nullable: bool,
+        _metadata: &CMetadataMap,
+        qualifier: FfiIntervalDayToSecondType,
+    ) {
+        let type_name = match qualifier {
+            FfiIntervalDayToSecondType::IntervalDay => "interval day",
+            FfiIntervalDayToSecondType::IntervalHour => "interval hour",
+            FfiIntervalDayToSecondType::IntervalMinute => "interval minute",
+            FfiIntervalDayToSecondType::IntervalSecond => "interval second",
+            FfiIntervalDayToSecondType::IntervalDayToHour => "interval day to hour",
+            FfiIntervalDayToSecondType::IntervalDayToMinute => "interval day to minute",
+            FfiIntervalDayToSecondType::IntervalDayToSecond => "interval day to second",
+            FfiIntervalDayToSecondType::IntervalHourToMinute => "interval hour to minute",
+            FfiIntervalDayToSecondType::IntervalHourToSecond => "interval hour to second",
+            FfiIntervalDayToSecondType::IntervalMinuteToSecond => "interval minute to second",
         };
         add_field(data, sibling_list_id, name, is_nullable, type_name, None);
     }
@@ -764,14 +790,21 @@ mod tests {
     }
 
     #[test]
-    fn visit_schema_preserves_interval_year_month_qualifiers() {
+    fn visit_schema_preserves_interval_qualifiers() {
         let schema = schema! {
             nullable "ym": INTERVAL_YEAR_MONTH,
             nullable "narrow_year": INTERVAL_YEAR,
             nullable "narrow_month": INTERVAL_MONTH,
             not_null "dt": INTERVAL_DAY_TIME,
-            nullable "narrow_day": INTERVAL_DAY,
-            nullable "narrow_hour_minute": INTERVAL_HOUR_MINUTE,
+            nullable "day": INTERVAL_DAY,
+            nullable "hour": INTERVAL_HOUR,
+            nullable "minute": INTERVAL_MINUTE,
+            nullable "second": INTERVAL_SECOND,
+            nullable "day_to_hour": INTERVAL_DAY_HOUR,
+            nullable "day_to_minute": INTERVAL_DAY_MINUTE,
+            nullable "hour_to_minute": INTERVAL_HOUR_MINUTE,
+            nullable "hour_to_second": INTERVAL_HOUR_SECOND,
+            nullable "minute_to_second": INTERVAL_MINUTE_SECOND,
             nullable "nested": {
                 nullable "inner_ym": INTERVAL_YEAR_MONTH,
             },
@@ -783,7 +816,7 @@ mod tests {
         let top_level_id = visit_schema_impl(&schema, &mut visitor);
 
         assert_eq!(top_level_id, 0);
-        assert_eq!(builder.lists[0].len(), 8);
+        assert_eq!(builder.lists[0].len(), 15);
         assert_eq!(
             builder.lists[0][0],
             VisitedField::new("ym", "interval year to month", true, None)
@@ -802,20 +835,48 @@ mod tests {
         );
         assert_eq!(
             builder.lists[0][4],
-            VisitedField::new("narrow_day", "interval day to second", true, None)
+            VisitedField::new("day", "interval day", true, None)
         );
         assert_eq!(
             builder.lists[0][5],
-            VisitedField::new("narrow_hour_minute", "interval day to second", true, None)
+            VisitedField::new("hour", "interval hour", true, None)
+        );
+        assert_eq!(
+            builder.lists[0][6],
+            VisitedField::new("minute", "interval minute", true, None)
+        );
+        assert_eq!(
+            builder.lists[0][7],
+            VisitedField::new("second", "interval second", true, None)
+        );
+        assert_eq!(
+            builder.lists[0][8],
+            VisitedField::new("day_to_hour", "interval day to hour", true, None)
+        );
+        assert_eq!(
+            builder.lists[0][9],
+            VisitedField::new("day_to_minute", "interval day to minute", true, None)
+        );
+        assert_eq!(
+            builder.lists[0][10],
+            VisitedField::new("hour_to_minute", "interval hour to minute", true, None)
+        );
+        assert_eq!(
+            builder.lists[0][11],
+            VisitedField::new("hour_to_second", "interval hour to second", true, None)
+        );
+        assert_eq!(
+            builder.lists[0][12],
+            VisitedField::new("minute_to_second", "interval minute to second", true, None)
         );
 
-        let nested_child_list_id = builder.lists[0][6].children.unwrap();
+        let nested_child_list_id = builder.lists[0][13].children.unwrap();
         assert_eq!(
             builder.lists[nested_child_list_id][0],
             VisitedField::new("inner_ym", "interval year to month", true, None)
         );
 
-        let array_child_list_id = builder.lists[0][7].children.unwrap();
+        let array_child_list_id = builder.lists[0][14].children.unwrap();
         assert_eq!(
             builder.lists[array_child_list_id][0],
             VisitedField::new("array_element", "interval day to second", false, None)

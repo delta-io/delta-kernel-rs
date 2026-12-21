@@ -476,7 +476,7 @@ mod tests {
         use crate::error::{ExternResult, FFIKernelError};
         use crate::ffi_test_utils::{ok_or_panic, recover_error};
         use crate::tests::get_default_engine;
-        use crate::{FfiIntervalYearToMonthType, kernel_string_slice};
+        use crate::{FfiIntervalDayToSecondType, FfiIntervalYearToMonthType, kernel_string_slice};
 
         #[test]
         fn typed_wrappers_construct_expected_scalars() {
@@ -726,6 +726,45 @@ mod tests {
             // THEN: The stored null preserves the requested qualifier.
             let expected = Scalar::Null(DataType::Primitive(PrimitiveType::IntervalYearMonth(
                 expected_qualifier,
+            )));
+            assert_eq!(unsafe { map.as_ref() }.inner.get(key), Some(&expected));
+
+            unsafe {
+                free_partition_value_map(map);
+                crate::free_engine(engine);
+            }
+        }
+
+        #[rstest]
+        #[case::day(FfiIntervalDayToSecondType::IntervalDay)]
+        #[case::hour(FfiIntervalDayToSecondType::IntervalHour)]
+        #[case::minute(FfiIntervalDayToSecondType::IntervalMinute)]
+        #[case::second(FfiIntervalDayToSecondType::IntervalSecond)]
+        #[case::day_to_hour(FfiIntervalDayToSecondType::IntervalDayToHour)]
+        #[case::day_to_minute(FfiIntervalDayToSecondType::IntervalDayToMinute)]
+        #[case::day_to_second(FfiIntervalDayToSecondType::IntervalDayToSecond)]
+        #[case::hour_to_minute(FfiIntervalDayToSecondType::IntervalHourToMinute)]
+        #[case::hour_to_second(FfiIntervalDayToSecondType::IntervalHourToSecond)]
+        #[case::minute_to_second(FfiIntervalDayToSecondType::IntervalMinuteToSecond)]
+        fn null_interval_day_time_retains_qualifier(#[case] qualifier: FfiIntervalDayToSecondType) {
+            // GIVEN: An empty partition-value map and an engine for decoding names.
+            let engine = get_default_engine("memory:///partition_value_interval_null_test/");
+            let map = partition_value_map_new();
+
+            // WHEN: Insert a typed null for the requested day-time qualifier.
+            let key = "day_time_null";
+            ok_or_panic(unsafe {
+                partition_value_map_insert_null(
+                    map.shallow_copy(),
+                    kernel_string_slice!(key),
+                    FfiTypeDescriptor::IntervalDayTime { qualifier },
+                    engine.shallow_copy(),
+                )
+            });
+
+            // THEN: The stored null preserves the requested qualifier.
+            let expected = Scalar::Null(DataType::Primitive(PrimitiveType::IntervalDayTime(
+                qualifier.into(),
             )));
             assert_eq!(unsafe { map.as_ref() }.inner.get(key), Some(&expected));
 

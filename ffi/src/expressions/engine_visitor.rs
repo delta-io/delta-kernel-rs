@@ -17,8 +17,8 @@ use crate::expressions::{
 };
 use crate::handle::Handle;
 use crate::{
-    FfiIntervalYearToMonthType, FfiTypeDescriptor, KernelStringSlice, SharedSchema,
-    kernel_string_slice,
+    FfiIntervalDayToSecondType, FfiIntervalYearToMonthType, FfiTypeDescriptor, KernelStringSlice,
+    SharedSchema, kernel_string_slice,
 };
 
 type VisitLiteralFn<T> = extern "C" fn(data: *mut c_void, sibling_list_id: usize, value: T);
@@ -27,6 +27,12 @@ type VisitIntervalYearMonthFn = extern "C" fn(
     sibling_list_id: usize,
     value: i32,
     qualifier: FfiIntervalYearToMonthType,
+);
+type VisitIntervalDayTimeFn = extern "C" fn(
+    data: *mut c_void,
+    sibling_list_id: usize,
+    micros: i64,
+    qualifier: FfiIntervalDayToSecondType,
 );
 type VisitUnaryFn = extern "C" fn(data: *mut c_void, sibling_list_id: usize, child_list_id: usize);
 type VisitBinaryFn = extern "C" fn(data: *mut c_void, sibling_list_id: usize, child_list_id: usize);
@@ -122,8 +128,8 @@ pub struct EngineExpressionVisitor {
     pub visit_literal_date: VisitLiteralFn<i32>,
     /// Visit a year-month interval literal as a signed month count with its exact qualifier.
     pub visit_literal_interval_year_month: VisitIntervalYearMonthFn,
-    /// Visit an `interval day to second` literal as a signed microsecond count.
-    pub visit_literal_interval_day_time: VisitLiteralFn<i64>,
+    /// Visit a day-time interval literal as a signed microsecond count with its exact qualifier.
+    pub visit_literal_interval_day_time: VisitIntervalDayTimeFn,
     /// Visit binary data at the `buffer` with length `len` belonging to the list identified by
     /// `sibling_list_id`.
     pub visit_literal_binary:
@@ -667,7 +673,8 @@ fn visit_expression_scalar(
                 visitor,
                 visit_literal_interval_day_time,
                 sibling_list_id,
-                val.micros()
+                val.micros(),
+                (*val.ty()).into()
             )
         }
         Scalar::Struct(struct_data) => {
@@ -880,6 +887,7 @@ mod tests {
         IntervalDayTime {
             sibling_list_id: usize,
             value: i64,
+            qualifier: FfiIntervalDayToSecondType,
         },
         Null {
             sibling_list_id: usize,
@@ -948,11 +956,13 @@ mod tests {
         data: *mut c_void,
         sibling_list_id: usize,
         value: i64,
+        qualifier: FfiIntervalDayToSecondType,
     ) {
         let builder = unsafe { &mut *(data as *mut TestExpressionBuilder) };
         builder.events.push(LiteralEvent::IntervalDayTime {
             sibling_list_id,
             value,
+            qualifier,
         });
     }
 
@@ -1166,15 +1176,99 @@ mod tests {
     )]
     #[case(
         lit(Scalar::interval_day_time(987_654, IntervalDayToSecondType::IntervalDayToSecond).unwrap()),
-        LiteralEvent::IntervalDayTime { sibling_list_id: 0, value: 987_654 }
+        LiteralEvent::IntervalDayTime {
+            sibling_list_id: 0,
+            value: 987_654,
+            qualifier: FfiIntervalDayToSecondType::IntervalDayToSecond,
+        }
     )]
     #[case(
         lit(Scalar::interval_day_time(86_400_000_000, IntervalDayToSecondType::IntervalDay).unwrap()),
-        LiteralEvent::IntervalDayTime { sibling_list_id: 0, value: 86_400_000_000 }
+        LiteralEvent::IntervalDayTime {
+            sibling_list_id: 0,
+            value: 86_400_000_000,
+            qualifier: FfiIntervalDayToSecondType::IntervalDay,
+        }
     )]
     #[case(
         lit(Scalar::interval_day_time(93_780_000_000, IntervalDayToSecondType::IntervalHourToMinute).unwrap()),
-        LiteralEvent::IntervalDayTime { sibling_list_id: 0, value: 93_780_000_000 }
+        LiteralEvent::IntervalDayTime {
+            sibling_list_id: 0,
+            value: 93_780_000_000,
+            qualifier: FfiIntervalDayToSecondType::IntervalHourToMinute,
+        }
+    )]
+    #[case(
+        lit(Scalar::interval_day_time(3_600_000_000, IntervalDayToSecondType::IntervalHour).unwrap()),
+        LiteralEvent::IntervalDayTime {
+            sibling_list_id: 0,
+            value: 3_600_000_000,
+            qualifier: FfiIntervalDayToSecondType::IntervalHour,
+        }
+    )]
+    #[case(
+        lit(Scalar::interval_day_time(60_000_000, IntervalDayToSecondType::IntervalMinute).unwrap()),
+        LiteralEvent::IntervalDayTime {
+            sibling_list_id: 0,
+            value: 60_000_000,
+            qualifier: FfiIntervalDayToSecondType::IntervalMinute,
+        }
+    )]
+    #[case(
+        lit(Scalar::interval_day_time(123_456, IntervalDayToSecondType::IntervalSecond).unwrap()),
+        LiteralEvent::IntervalDayTime {
+            sibling_list_id: 0,
+            value: 123_456,
+            qualifier: FfiIntervalDayToSecondType::IntervalSecond,
+        }
+    )]
+    #[case(
+        lit(Scalar::interval_day_time(90_000_000_000, IntervalDayToSecondType::IntervalDayToHour).unwrap()),
+        LiteralEvent::IntervalDayTime {
+            sibling_list_id: 0,
+            value: 90_000_000_000,
+            qualifier: FfiIntervalDayToSecondType::IntervalDayToHour,
+        }
+    )]
+    #[case(
+        lit(Scalar::interval_day_time(86_460_000_000, IntervalDayToSecondType::IntervalDayToMinute).unwrap()),
+        LiteralEvent::IntervalDayTime {
+            sibling_list_id: 0,
+            value: 86_460_000_000,
+            qualifier: FfiIntervalDayToSecondType::IntervalDayToMinute,
+        }
+    )]
+    #[case(
+        lit(Scalar::interval_day_time(86_400_000_001, IntervalDayToSecondType::IntervalDayToSecond).unwrap()),
+        LiteralEvent::IntervalDayTime {
+            sibling_list_id: 0,
+            value: 86_400_000_001,
+            qualifier: FfiIntervalDayToSecondType::IntervalDayToSecond,
+        }
+    )]
+    #[case(
+        lit(Scalar::interval_day_time(3_660_000_000, IntervalDayToSecondType::IntervalHourToMinute).unwrap()),
+        LiteralEvent::IntervalDayTime {
+            sibling_list_id: 0,
+            value: 3_660_000_000,
+            qualifier: FfiIntervalDayToSecondType::IntervalHourToMinute,
+        }
+    )]
+    #[case(
+        lit(Scalar::interval_day_time(3_600_000_001, IntervalDayToSecondType::IntervalHourToSecond).unwrap()),
+        LiteralEvent::IntervalDayTime {
+            sibling_list_id: 0,
+            value: 3_600_000_001,
+            qualifier: FfiIntervalDayToSecondType::IntervalHourToSecond,
+        }
+    )]
+    #[case(
+        lit(Scalar::interval_day_time(60_000_001, IntervalDayToSecondType::IntervalMinuteToSecond).unwrap()),
+        LiteralEvent::IntervalDayTime {
+            sibling_list_id: 0,
+            value: 60_000_001,
+            qualifier: FfiIntervalDayToSecondType::IntervalMinuteToSecond,
+        }
     )]
     #[case(
         lit(Scalar::interval_year_month(-13, IntervalYearToMonthType::IntervalYearToMonth).unwrap()),
@@ -1202,15 +1296,27 @@ mod tests {
     )]
     #[case(
         lit(Scalar::interval_day_time(-86_400_000_000, IntervalDayToSecondType::IntervalDayToSecond).unwrap()),
-        LiteralEvent::IntervalDayTime { sibling_list_id: 0, value: -86_400_000_000 }
+        LiteralEvent::IntervalDayTime {
+            sibling_list_id: 0,
+            value: -86_400_000_000,
+            qualifier: FfiIntervalDayToSecondType::IntervalDayToSecond,
+        }
     )]
     #[case(
         lit(Scalar::interval_day_time(i64::MIN, IntervalDayToSecondType::IntervalDayToSecond).unwrap()),
-        LiteralEvent::IntervalDayTime { sibling_list_id: 0, value: i64::MIN }
+        LiteralEvent::IntervalDayTime {
+            sibling_list_id: 0,
+            value: i64::MIN,
+            qualifier: FfiIntervalDayToSecondType::IntervalDayToSecond,
+        }
     )]
     #[case(
         lit(Scalar::interval_day_time(i64::MAX, IntervalDayToSecondType::IntervalDayToSecond).unwrap()),
-        LiteralEvent::IntervalDayTime { sibling_list_id: 0, value: i64::MAX }
+        LiteralEvent::IntervalDayTime {
+            sibling_list_id: 0,
+            value: i64::MAX,
+            qualifier: FfiIntervalDayToSecondType::IntervalDayToSecond,
+        }
     )]
     fn visit_expression_uses_interval_literal_callbacks(
         #[case] expression: Expression,
@@ -1260,7 +1366,9 @@ mod tests {
         null_lit(DataType::Primitive(PrimitiveType::interval_day_time(
             IntervalDayToSecondType::IntervalHourToMinute
         ))),
-        FfiTypeDescriptor::IntervalDayTime
+        FfiTypeDescriptor::IntervalDayTime {
+            qualifier: FfiIntervalDayToSecondType::IntervalHourToMinute
+        }
     )]
     #[case::variant(
         null_lit(DataType::unshredded_variant()),

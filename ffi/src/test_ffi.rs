@@ -282,12 +282,61 @@ pub unsafe extern "C" fn get_simple_testing_kernel_expression() -> Handle<Shared
             Scalar::interval_day_time(9_876_543_210, IntervalDayToSecondType::IntervalDayToSecond)
                 .unwrap(),
         ),
+        lit(
+            Scalar::interval_day_time(86_400_000_000, IntervalDayToSecondType::IntervalDay)
+                .unwrap(),
+        ),
+        lit(
+            Scalar::interval_day_time(3_600_000_000, IntervalDayToSecondType::IntervalHour)
+                .unwrap(),
+        ),
+        lit(
+            Scalar::interval_day_time(60_000_000, IntervalDayToSecondType::IntervalMinute).unwrap(),
+        ),
+        lit(Scalar::interval_day_time(123_456, IntervalDayToSecondType::IntervalSecond).unwrap()),
+        lit(
+            Scalar::interval_day_time(90_000_000_000, IntervalDayToSecondType::IntervalDayToHour)
+                .unwrap(),
+        ),
+        lit(Scalar::interval_day_time(
+            86_460_000_000,
+            IntervalDayToSecondType::IntervalDayToMinute,
+        )
+        .unwrap()),
+        lit(Scalar::interval_day_time(
+            86_400_000_001,
+            IntervalDayToSecondType::IntervalDayToSecond,
+        )
+        .unwrap()),
+        lit(Scalar::interval_day_time(
+            3_660_000_000,
+            IntervalDayToSecondType::IntervalHourToMinute,
+        )
+        .unwrap()),
+        lit(Scalar::interval_day_time(
+            3_600_000_001,
+            IntervalDayToSecondType::IntervalHourToSecond,
+        )
+        .unwrap()),
+        lit(
+            Scalar::interval_day_time(60_000_001, IntervalDayToSecondType::IntervalMinuteToSecond)
+                .unwrap(),
+        ),
         null_lit(DataType::INTEGER),
         null_lit(DataType::decimal(10, 5).unwrap()),
         null_lit(DataType::INTERVAL_YEAR),
         null_lit(DataType::INTERVAL_MONTH),
         null_lit(DataType::INTERVAL_YEAR_MONTH),
+        null_lit(DataType::INTERVAL_DAY),
+        null_lit(DataType::INTERVAL_HOUR),
+        null_lit(DataType::INTERVAL_MINUTE),
+        null_lit(DataType::INTERVAL_SECOND),
+        null_lit(DataType::INTERVAL_DAY_HOUR),
+        null_lit(DataType::INTERVAL_DAY_MINUTE),
         null_lit(DataType::INTERVAL_DAY_TIME),
+        null_lit(DataType::INTERVAL_HOUR_MINUTE),
+        null_lit(DataType::INTERVAL_HOUR_SECOND),
+        null_lit(DataType::INTERVAL_MINUTE_SECOND),
         Expr::binary(BinaryExpressionOp::Plus, lit(10), lit(20)),
         Expr::binary(BinaryExpressionOp::Minus, lit(50), lit(30)),
         Expr::binary(BinaryExpressionOp::Multiply, lit(5), lit(6)),
