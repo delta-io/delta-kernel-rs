@@ -296,6 +296,75 @@ class ReviewScopeTest(unittest.TestCase):
                 self.resolve(listing)
         self.get_json.assert_not_called()
 
+    def test_resolve_review_scope_falls_back_only_when_opted_in(self) -> None:
+        body = _stack_body(f"[parent]({PR_URL}/1)")
+        for listing, expected in (
+            (body.replace("  - [**stack/child", "- [**stack/child"), "ambiguous flat"),
+            (body + "\n" + body, "multiple stack entries"),
+            (body.replace(f"{PR_URL}/2)", f"{PR_URL}/20)"), "no entry"),
+            (_stack_body("unlinked parent", PARENT), "no PR link"),
+            ("```\n" + body, "unclosed code fence"),
+        ):
+            with self.subTest(expected=expected):
+                with self.assertRaises(self.module.RecoverableScopeError):
+                    self.module.resolve_review_scope(
+                        _metadata(listing), REPOSITORY, self.get_json, fallback_to_base=False
+                    )
+                with self.assertLogs("review_scope", level="WARNING"):
+                    scope = self.module.resolve_review_scope(
+                        _metadata(listing), REPOSITORY, self.get_json, fallback_to_base=True
+                    )
+                self.assertEqual(scope.base_sha, GITHUB_BASE)
+                self.assertIn(expected, scope.fallback_reason or "")
+        self.get_json.assert_not_called()
+
+        self.responses[f"repos/{REPOSITORY}/compare/{PARENT}...{HEAD}"] = _comparison(
+            FORK, "diverged"
+        )
+        with self.assertLogs("review_scope", level="WARNING"):
+            scope = self.module.resolve_review_scope(
+                _metadata(body), REPOSITORY, self.get_json, fallback_to_base=True
+            )
+        self.assertEqual(scope.base_sha, GITHUB_BASE)
+        self.assertIn("diverged", scope.fallback_reason or "")
+
+        self.responses[f"repos/{REPOSITORY}/compare/{PARENT}...{HEAD}"] = _comparison(PARENT)
+        self.responses[f"repos/{REPOSITORY}/compare/{GITHUB_BASE}...{HEAD}"] = _comparison(
+            ADVANCED, "diverged"
+        )
+        with self.assertLogs("review_scope", level="WARNING"):
+            scope = self.module.resolve_review_scope(
+                _metadata(body), REPOSITORY, self.get_json, fallback_to_base=True
+            )
+        self.assertEqual(scope.base_sha, GITHUB_BASE)
+        self.assertIn("base-branch changes", scope.fallback_reason or "")
+
+    def test_resolve_review_scope_still_fails_on_hard_errors(self) -> None:
+        self.responses[f"repos/{REPOSITORY}/compare/{PARENT}...{HEAD}"] = _comparison(
+            HEAD, "behind"
+        )
+        with self.assertRaisesRegex(ValueError, "no child changes"):
+            self.module.resolve_review_scope(
+                _metadata(_stack_body(f"[parent]({PR_URL}/1)")),
+                REPOSITORY,
+                self.get_json,
+                fallback_to_base=True,
+            )
+        bad_meta = _metadata()
+        bad_meta["head"]["sha"] = "invalid"
+        with self.assertRaisesRegex(ValueError, "invalid"):
+            self.module.resolve_review_scope(
+                bad_meta, REPOSITORY, self.get_json, fallback_to_base=True
+            )
+        failing_api = Mock(side_effect=subprocess.CalledProcessError(1, ["gh", "api"]))
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.module.resolve_review_scope(
+                _metadata(_stack_body(f"[parent]({PR_URL}/1)")),
+                REPOSITORY,
+                failing_api,
+                fallback_to_base=True,
+            )
+
     def test_repository_and_metadata_sha_guards_stop_before_api_calls(self) -> None:
         for repository, field, value in (
             ("../other/repo", "head", HEAD),
