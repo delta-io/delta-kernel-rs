@@ -1692,6 +1692,7 @@ async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint() 
         files,
         target_version,
         retained_hint,
+        ..
     } = LogSegmentFiles::list_with_checkpoint_hint(
         LastCheckpointHint {
             version: v,
@@ -1744,6 +1745,7 @@ async fn missing_checkpoint_at_zero_recovers_without_a_backward_window() {
         files,
         target_version,
         retained_hint,
+        ..
     } = LogSegmentFiles::list_with_checkpoint_hint(
         LastCheckpointHint {
             version: 0,
@@ -1770,6 +1772,38 @@ async fn missing_checkpoint_at_zero_recovers_without_a_backward_window() {
     );
 }
 
+/// Only a missing version at or below the hint becomes `DELTA_MISSING_PART_FILES`, keeping the
+/// original error, including its backtrace wrapper, as the source.
+#[rstest]
+#[case::below_hint(KernelError::MissingVersion(1), true)]
+#[case::at_hint(KernelError::MissingVersion(3), true)]
+#[case::backtraced(KernelError::MissingVersion(1).with_backtrace(), true)]
+#[case::above_hint(KernelError::MissingVersion(4), false)]
+#[case::storage(KernelError::generic("permission denied"), false)]
+#[case::invalid_checkpoint(KernelError::invalid_checkpoint("bad checkpoint"), false)]
+fn missing_hinted_checkpoint_error_classifies_only_missing_replay_base(
+    #[case] error: KernelError,
+    #[case] classified: bool,
+) {
+    let original = error.to_string();
+    match missing_hinted_checkpoint_error(3, error) {
+        Ok(Error::Delta(error)) => {
+            assert!(classified);
+            assert_eq!(error.name(), "DELTA_MISSING_PART_FILES");
+            assert_eq!(error.parameters()[0].value(), "3");
+            let source = std::error::Error::source(&error)
+                .and_then(|e| e.downcast_ref::<KernelError>())
+                .unwrap();
+            assert_eq!(source.to_string(), original);
+        }
+        Err(error) => {
+            assert!(!classified);
+            assert_eq!(error.to_string(), original);
+        }
+        Ok(error) => panic!("unexpected classification {error:?}"),
+    }
+}
+
 /// With no checkpoint or commit at or after the hint, a latest read fails after one listing.
 #[tokio::test]
 async fn latest_recovery_fails_after_one_listing_without_a_commit_at_or_after_the_hint() {
@@ -1790,7 +1824,7 @@ async fn latest_recovery_fails_after_one_listing_without_a_commit_at_or_after_th
         &SnapshotLoadMetricContext::for_test(),
     );
     assert!(
-        matches!(result, Err(e) if matches!(e.without_backtrace(), KernelError::InvalidCheckpoint(message)
+        matches!(result, Err(Error::Kernel(e)) if matches!(e.without_backtrace(), KernelError::InvalidCheckpoint(message)
         if message == "Had a _last_checkpoint hint but didn't find any checkpoints"))
     );
     assert_eq!(counted.call_count(), 1);
@@ -1922,6 +1956,7 @@ async fn last_checkpoint_hint_applies_iff_it_names_the_selected_checkpoint(
         files: listed,
         target_version,
         retained_hint,
+        ..
     } = LogSegmentFiles::list_with_checkpoint_hint(
         hint,
         storage.as_ref(),

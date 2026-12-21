@@ -423,6 +423,18 @@ impl DeltaError {
         )
     }
 
+    /// Reports that the checkpoint at `version` named by `_last_checkpoint` is missing or
+    /// incomplete, and no other checkpoint or commit history can reconstruct the table.
+    ///
+    /// `source` retains the missing-history failure from the recovery attempt.
+    pub fn missing_part_files(version: Version, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaMissingPartFiles,
+            vec![DeltaErrorParameter::new("version", version)],
+            source,
+        )
+    }
+
     /// Reports missing history at `path` needed to reconstruct the last observed commit `version`.
     ///
     /// `path` identifies the first missing commit. Retention values describe the table's configured
@@ -850,6 +862,7 @@ mod tests {
     #[case::truncated_log(|source| DeltaError::truncated_transaction_log(
         "table/_delta_log/00000000000000000001.json", 2, None, None, source
     ))]
+    #[case::missing_part_files(|source| DeltaError::missing_part_files(3, source))]
     #[case::invalid_version(|source| DeltaError::invalid_version(-1, source))]
     #[case::duplicate_partition(|source| DeltaError::duplicate_partition_column("p", source))]
     #[case::domains(|source| DeltaError::domain_metadata_not_supported(
@@ -925,6 +938,29 @@ mod tests {
             ),
         );
         assert!(error.source().is_none());
+    }
+
+    #[test]
+    fn missing_part_files_reports_catalog_metadata() {
+        let error = DeltaError::missing_part_files(3, None);
+        assert_eq!(
+            error.condition(),
+            DeltaErrorCondition::DeltaMissingPartFiles
+        );
+        assert_eq!(error.name(), "DELTA_MISSING_PART_FILES");
+        assert_eq!(error.sql_state(), Some("42KD6"));
+        assert_eq!(
+            error
+                .parameters()
+                .iter()
+                .map(|parameter| (parameter.name(), parameter.value()))
+                .collect::<Vec<_>>(),
+            [("version", "3")],
+        );
+        assert_eq!(
+            error.message(),
+            "Couldn't find all part files of the checkpoint version: 3"
+        );
     }
 
     #[rstest]

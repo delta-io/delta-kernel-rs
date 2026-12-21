@@ -867,11 +867,13 @@ async fn build_snapshot_with_missing_checkpoint_part_from_hint(#[case] target: O
 }
 
 /// Recovery reports the missing version if the commits cannot reach the target from a replay base.
+/// A version at or below the missing hinted checkpoint 3 reports that checkpoint; an empty log has
+/// no commit after the hint to show the checkpoint is missing.
 #[rstest]
 #[case::empty(None, &[], 0, None)]
-#[case::after_checkpoint(Some(1), &[3, 4], 2, Some("DELTA_TRUNCATED_TRANSACTION_LOG"))]
-#[case::interior(None, &[0, 1, 3, 4], 2, Some("DELTA_VERSIONS_NOT_CONTIGUOUS"))]
-#[case::at_hint(Some(1), &[2, 4], 3, Some("DELTA_VERSIONS_NOT_CONTIGUOUS"))]
+#[case::after_checkpoint(Some(1), &[3, 4], 2, Some("DELTA_MISSING_PART_FILES"))]
+#[case::interior(None, &[0, 1, 3, 4], 2, Some("DELTA_MISSING_PART_FILES"))]
+#[case::at_hint(Some(1), &[2, 4], 3, Some("DELTA_MISSING_PART_FILES"))]
 #[case::endpoint(Some(1), &[2, 3], 4, None)]
 #[tokio::test]
 async fn missing_checkpoint_recovery_rejects_incomplete_history(
@@ -900,6 +902,7 @@ async fn missing_checkpoint_recovery_rejects_incomplete_history(
     match (result.unwrap_err(), condition) {
         (Error::Delta(error), Some(condition)) => {
             assert_eq!(error.name(), condition);
+            assert_eq!(error.parameters()[0].value(), "3");
             assert!(
                 matches!(std::error::Error::source(&error).and_then(|e| e.downcast_ref::<KernelError>()), Some(KernelError::MissingVersion(v)) if *v == missing)
             );
@@ -910,6 +913,81 @@ async fn missing_checkpoint_recovery_rejects_incomplete_history(
             );
         }
         (error, expected) => panic!("unexpected error {error:?} for {expected:?}"),
+    }
+}
+
+/// Expected outcome of a snapshot read whose `_last_checkpoint` hint may name a missing checkpoint.
+#[derive(Debug)]
+enum HintRecovery {
+    /// The read succeeds from this checkpoint (or version zero) with these commits.
+    Recovered(Option<Version>, &'static [Version]),
+    /// The read fails with this Delta condition, whose source is `MissingVersion` of this version.
+    Delta(&'static str, Version),
+}
+
+/// Only a terminal failure to replay a version at or below the missing hinted checkpoint 3 is
+/// `DELTA_MISSING_PART_FILES`. Recovery that succeeds, a gap above the hint, and the same gap
+/// without a hint keep their behavior.
+#[rstest]
+#[case::commits_intact(Some(3), &[0, 1, 2, 3, 4], None, HintRecovery::Recovered(None, &[0, 1, 2, 3, 4]))]
+#[case::older_checkpoint_covers_gap(Some(3), &[0, 2, 3, 4], Some(2), HintRecovery::Recovered(Some(2), &[3, 4]))]
+#[case::gap_below_hint(Some(3), &[0, 2, 3, 4], None, HintRecovery::Delta("DELTA_MISSING_PART_FILES", 1))]
+#[case::gap_above_hint(Some(3), &[0, 1, 2, 3, 5], None, HintRecovery::Delta("DELTA_VERSIONS_NOT_CONTIGUOUS", 4))]
+#[case::same_gap_without_hint(None, &[0, 2, 3, 4], None, HintRecovery::Delta("DELTA_VERSIONS_NOT_CONTIGUOUS", 1))]
+#[tokio::test]
+async fn missing_hinted_checkpoint_reports_missing_part_files_only_for_terminal_recovery(
+    #[case] hint: Option<Version>,
+    #[case] commits: &[Version],
+    #[case] checkpoint: Option<Version>,
+    #[case] expected: HintRecovery,
+    #[values(false, true)] pinned: bool,
+) {
+    let tip = *commits.last().unwrap();
+    let paths = commits
+        .iter()
+        .map(|v| delta_path_for_version(*v, "json"))
+        .chain(checkpoint.map(|v| delta_path_for_version(v, "checkpoint.parquet")))
+        .collect_vec();
+    let hint = hint.map(|version| LastCheckpointHint {
+        version,
+        ..Default::default()
+    });
+    let (storage, root) = build_log_with_paths_and_checkpoint(&paths, hint.as_ref()).await;
+    let result = LogSegment::for_snapshot(
+        storage.as_ref(),
+        root,
+        vec![],
+        pinned.then_some(tip),
+        SnapshotLoadMetricContext::for_test(),
+    );
+    match (result, expected) {
+        (Ok(segment), HintRecovery::Recovered(checkpoint, commits)) => {
+            assert_eq!(segment.checkpoint_version, checkpoint);
+            assert_eq!(extract_commit_versions(&segment), commits);
+            assert_eq!(segment.end_version, tip);
+        }
+        (Err(Error::Delta(error)), HintRecovery::Delta(condition, missing)) => {
+            assert_eq!(error.name(), condition);
+            if condition == "DELTA_MISSING_PART_FILES" {
+                assert_eq!(error.sql_state(), Some("42KD6"));
+                assert_eq!(
+                    error
+                        .parameters()
+                        .iter()
+                        .map(|p| (p.name(), p.value()))
+                        .collect_vec(),
+                    [("version", "3")]
+                );
+            }
+            let source = std::error::Error::source(&error)
+                .and_then(|e| e.downcast_ref::<KernelError>())
+                .map(KernelError::without_backtrace);
+            assert!(
+                matches!(source, Some(KernelError::MissingVersion(v)) if *v == missing),
+                "unexpected source {source:?}"
+            );
+        }
+        (result, expected) => panic!("unexpected result {result:?} for {expected:?}"),
     }
 }
 
@@ -6811,7 +6889,8 @@ fn snapshot_missing_endpoint_preserves_kernel_error(
             .collect(),
         ..Default::default()
     };
-    let error = LogSegment::try_new_for_snapshot(files, root, Some(missing + 1), None).unwrap_err();
+    let error =
+        LogSegment::try_new_for_snapshot(files, root, Some(missing + 1), None, None).unwrap_err();
     let Error::Kernel(error) = error else {
         panic!("expected Kernel error")
     };

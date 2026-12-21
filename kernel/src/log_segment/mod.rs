@@ -36,6 +36,7 @@ use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint};
 use crate::log_replay::ActionsBatch;
 #[internal_api]
 use crate::log_segment_files::LogSegmentFiles;
+use crate::log_segment_files::missing_hinted_checkpoint_error;
 use crate::metrics::{
     SnapshotLoadMetricContext, emit_log_segment_load, emit_log_segment_load_failure,
 };
@@ -614,6 +615,7 @@ impl LogSegment {
         end_version: Option<Version>,
         metric_context: &SnapshotLoadMetricContext,
     ) -> Result<Self> {
+        let mut missing_checkpoint_version = None;
         let (listed_files, target_version, checkpoint_hint) = match (checkpoint_hint, end_version) {
             // Cases 1 and 2: list from the hint through the requested version, or to the tip.
             (Some(hint), bound) if bound.is_none_or(|v| hint.version <= v) => {
@@ -625,6 +627,7 @@ impl LogSegment {
                     bound,
                     metric_context,
                 )?;
+                missing_checkpoint_version = listing.missing_checkpoint_version;
                 (
                     listing.files,
                     Some(listing.target_version),
@@ -647,17 +650,28 @@ impl LogSegment {
             ),
         };
 
-        Self::try_new_for_snapshot(listed_files, log_root, target_version, checkpoint_hint)
+        Self::try_new_for_snapshot(
+            listed_files,
+            log_root,
+            target_version,
+            checkpoint_hint,
+            missing_checkpoint_version,
+        )
     }
 
     /// Validates a snapshot's replay files with its selected checkpoint and target version.
     /// Requires original commits for listed snapshots and classifies missing-history errors.
     /// Shared log consumers use `try_new` to retain their Kernel error contracts.
+    ///
+    /// `missing_checkpoint_version` is the version of a `_last_checkpoint` hint whose checkpoint
+    /// was missing when `listed_files` was discovered; see
+    /// [`missing_hinted_checkpoint_error`].
     pub(crate) fn try_new_for_snapshot(
         mut listed_files: LogSegmentFiles,
         log_root: Url,
         target_version: Option<Version>,
         checkpoint_hint: Option<LastCheckpointHint>,
+        missing_checkpoint_version: Option<Version>,
     ) -> Result<Self> {
         // TODO(#3421): Move Delta error classification into the shared constructor when the
         // remaining public APIs and their log-segment callers migrate to `Result`.
@@ -669,6 +683,13 @@ impl LogSegment {
             CommitCoverage::Original,
         )
         .map_err(|error| {
+            let error = match missing_checkpoint_version {
+                Some(hint_version) => match missing_hinted_checkpoint_error(hint_version, error) {
+                    Ok(classified) => return classified,
+                    Err(error) => error,
+                },
+                None => error,
+            };
             let KernelError::MissingVersion(missing) = error.without_backtrace() else {
                 return Error::Kernel(error);
             };

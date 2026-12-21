@@ -22,7 +22,10 @@ use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::metrics::{CheckpointHintOutcome, SnapshotLoadMetricContext};
 use crate::path::LogPathFileType::*;
 use crate::path::{CheckpointInstance, LogPathFileType, ParsedLogPath};
-use crate::{KernelError, KernelResult, KernelResultIterator, StorageHandler, Version};
+use crate::{
+    DeltaError, Error, KernelError, KernelResult, KernelResultIterator, Result, StorageHandler,
+    Version,
+};
 
 #[cfg(test)]
 mod tests;
@@ -280,6 +283,11 @@ pub(crate) struct LastCheckpointHintListing {
     /// Original hint from an ordinary listing. Recovery discards it even if the same checkpoint
     /// filename reappears.
     pub(crate) retained_hint: Option<LastCheckpointHint>,
+    /// Version of a conventional hint whose checkpoint the first listing did not find complete
+    /// although it found commits at or after the hint, so `files` came from searching older
+    /// history. Snapshot validation uses it to report a missing replay base at or below this
+    /// version as a missing hinted checkpoint.
+    pub(crate) missing_checkpoint_version: Option<Version>,
 }
 
 impl LastCheckpointHintListing {
@@ -296,7 +304,27 @@ impl LastCheckpointHintListing {
             files,
             target_version,
             retained_hint: Some(hint),
+            missing_checkpoint_version: None,
         })
+    }
+}
+
+/// Classifies a failure to reconstruct a snapshot after the checkpoint named by
+/// `_last_checkpoint` at `hint_version` was missing or incomplete.
+///
+/// That checkpoint would have been the replay base for every version up to `hint_version`, so a
+/// [`KernelError::MissingVersion`] at or below it becomes `DELTA_MISSING_PART_FILES` with the
+/// original error as its source. A missing version above the hint is unrelated to the checkpoint,
+/// and every other failure is not a missing replay base; both are returned unchanged as `Err`.
+pub(crate) fn missing_hinted_checkpoint_error(
+    hint_version: Version,
+    error: KernelError,
+) -> KernelResult<Error, KernelError> {
+    match error.without_backtrace() {
+        KernelError::MissingVersion(missing) if *missing <= hint_version => Ok(Error::Delta(
+            DeltaError::missing_part_files(hint_version, Some(Box::new(error))),
+        )),
+        _ => Err(error),
     }
 }
 
@@ -693,7 +721,8 @@ impl LogSegmentFiles {
     /// The hint determines where listing starts. If the selected checkpoint differs from the
     /// conventional hint, Kernel uses the selected checkpoint's fields. An AMT hint can supply
     /// a replay base through its manifest commit. If a conventional hint yields no complete
-    /// checkpoint, Kernel needs a target version before it can search older history.
+    /// checkpoint, Kernel needs a target version before it can search older history. A search that
+    /// cannot supply a version at or below the hint fails with `DELTA_MISSING_PART_FILES`.
     #[instrument(name = "log.list", skip_all, fields(enable_call_frame, start = ?Some(checkpoint_metadata.version), end = ?end_version), err)]
     pub(crate) fn list_with_checkpoint_hint(
         checkpoint_metadata: LastCheckpointHint,
@@ -702,7 +731,7 @@ impl LogSegmentFiles {
         log_tail: Vec<ParsedLogPath>,
         end_version: Option<Version>,
         metric_context: &SnapshotLoadMetricContext,
-    ) -> KernelResult<LastCheckpointHintListing> {
+    ) -> Result<LastCheckpointHintListing> {
         let start = checkpoint_metadata.version;
         // Recovery may need catalog commits on either side of the hint.
         let listed_files = Self::list_with_checkpoint_handling(
@@ -718,15 +747,20 @@ impl LogSegmentFiles {
             if listed_files.checkpoint_parts.is_empty() {
                 validate_amt_listing(&listed_files, &checkpoint_metadata, manifest_version)?;
             }
-            return LastCheckpointHintListing::listed(
+            return Ok(LastCheckpointHintListing::listed(
                 listed_files,
                 end_version,
                 checkpoint_metadata,
-            );
+            )?);
         }
 
         let Some(latest_checkpoint) = listed_files.checkpoint_parts.last() else {
             let target = end_version.or_else(|| listed_files.latest_snapshot_version());
+            // Commits at or after the hint show the hinted checkpoint is missing from an existing
+            // log. Without them, the hint may predate a recreated table, so recovery failures keep
+            // their own classification.
+            let missing_checkpoint_version =
+                (!listed_files.ascending_commit_files.is_empty()).then_some(start);
             drop(listed_files);
             let recovered = match target {
                 Some(target_version) => Self::list_checkpoint_windows(
@@ -740,10 +774,17 @@ impl LogSegmentFiles {
                     files,
                     target_version,
                     retained_hint: None,
+                    missing_checkpoint_version,
+                })
+                .map_err(|error| match missing_checkpoint_version {
+                    Some(version) => missing_hinted_checkpoint_error(version, error)
+                        .unwrap_or_else(Error::Kernel),
+                    None => Error::Kernel(error),
                 }),
                 None => Err(KernelError::invalid_checkpoint(
                     "Had a _last_checkpoint hint but didn't find any checkpoints",
-                )),
+                )
+                .into()),
             };
             metric_context.record_checkpoint_hint_outcome(if recovered.is_ok() {
                 CheckpointHintOutcome::Recovered
@@ -775,7 +816,11 @@ impl LogSegmentFiles {
             CheckpointHintOutcome::UsedHint
         };
         metric_context.record_checkpoint_hint_outcome(outcome);
-        LastCheckpointHintListing::listed(listed_files, end_version, checkpoint_metadata)
+        Ok(LastCheckpointHintListing::listed(
+            listed_files,
+            end_version,
+            checkpoint_metadata,
+        )?)
     }
 
     /// Lists files through `end_version` back to the most recent complete checkpoint, version

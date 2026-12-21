@@ -429,6 +429,7 @@ impl Snapshot {
                 log_root,
                 requested_version,
                 None,
+                None,
             )?;
             return Ok(NewSegment::Rebuild(segment));
         }
@@ -502,6 +503,7 @@ impl Snapshot {
             log_root,
             requested_version,
             new_checkpoint_hint,
+            None,
         )?;
 
         Ok(NewSegment::Combined(combined_log_segment))
