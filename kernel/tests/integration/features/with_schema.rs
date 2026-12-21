@@ -298,15 +298,9 @@ async fn with_schema_adds_drops_and_renames_in_one_commit(
             .downcast_ref::<StringArray>()
             .expect("string column");
         full_names.extend(names.iter().map(|n| n.unwrap().to_string()));
-        let id = batch.column_by_name("id").expect("id column");
-        let id = id
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .expect("int column");
-        let s = batch.column_by_name("s").expect("struct column");
-        let s = s.as_any().downcast_ref::<StructArray>().expect("struct");
-        let a = s.column_by_name("a").expect("existing field");
-        let a = a.as_any().downcast_ref::<Int32Array>().expect("int column");
+        let id = test_utils::get_column!(batch, "id", Int32Array);
+        let s = test_utils::get_column!(batch, "s", StructArray);
+        let a = test_utils::get_column!(s, "a", Int32Array);
         assert_eq!(a, id, "`s.a` keeps its values");
         let b = s.column_by_name("b").expect("added field");
         assert_eq!(b.null_count(), batch.num_rows());

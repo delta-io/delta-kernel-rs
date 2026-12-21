@@ -447,7 +447,7 @@ pub(crate) mod adaptive_metadata_fixtures {
         CheckpointAction, ContentRoot, DomainMetadata, LOG_METADATA_SCHEMA, LOG_PROTOCOL_SCHEMA,
         LastManifestCommit, Sidecar,
     };
-    use crate::arrow::array::{Array as _, AsArray as _};
+    use crate::arrow::array::Array as _;
     use crate::committer::FileSystemCommitter;
     use crate::content_tree::ContentTreeNodeEntry;
     use crate::content_tree::test_utils::write_manifest;
@@ -855,11 +855,7 @@ pub(crate) mod adaptive_metadata_fixtures {
             for metadata in scan.scan_metadata(engine).unwrap() {
                 let (data, selection) = metadata.unwrap().scan_files.into_parts();
                 let batch = ArrowEngineData::try_from_engine_data(data).unwrap();
-                let paths = batch
-                    .record_batch()
-                    .column_by_name("path")
-                    .unwrap()
-                    .as_string::<i32>();
+                let paths = test_utils::get_column!(batch.record_batch(), "path", StringArray);
                 let selection: Vec<bool> = (0..paths.len())
                     .map(|row| {
                         selection.get(row).copied().unwrap_or(true)

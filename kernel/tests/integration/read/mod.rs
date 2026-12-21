@@ -11,7 +11,7 @@ use std::vec;
 
 use delta_kernel::actions::deletion_vector::split_vector;
 use delta_kernel::arrow::array::{
-    ArrayRef, AsArray as _, Decimal128Array, Int64Array, ListArray, RecordBatch,
+    ArrayRef, AsArray as _, Decimal128Array, Int64Array, ListArray, RecordBatch, StructArray,
     TimestampMicrosecondArray,
 };
 use delta_kernel::arrow::compute::{concat_batches, filter_record_batch};
@@ -2815,11 +2815,7 @@ async fn read_table_with_void_in_nested_struct() -> Result<(), Box<dyn std::erro
     assert_eq!(batches[0].num_rows(), 2);
 
     // The info struct should have 2 fields: name (string) and v (null)
-    let info_col = batches[0].column_by_name("info").expect("info column");
-    let info_struct = info_col
-        .as_any()
-        .downcast_ref::<delta_kernel::arrow::array::StructArray>()
-        .expect("info should be struct");
+    let info_struct = test_utils::get_column!(batches[0], "info", StructArray);
     assert_eq!(info_struct.num_columns(), 2);
     assert_eq!(info_struct.column_by_name("name").unwrap().len(), 2);
     let v_col = info_struct
@@ -3047,11 +3043,7 @@ async fn read_all_void_struct() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].num_rows(), 3);
 
-    let s_col = batches[0].column_by_name("s").expect("s column");
-    let s_struct = s_col
-        .as_any()
-        .downcast_ref::<delta_kernel::arrow::array::StructArray>()
-        .expect("s should be struct");
+    let s_struct = test_utils::get_column!(batches[0], "s", StructArray);
     assert_eq!(s_struct.num_columns(), 2);
 
     let x_col = s_struct.column_by_name("x").expect("x field");

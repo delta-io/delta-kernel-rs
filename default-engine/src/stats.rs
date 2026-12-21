@@ -933,8 +933,8 @@ fn null_count_only_column_names(
 #[cfg(test)]
 mod tests {
     use delta_kernel::arrow::array::{
-        Array, AsArray, BinaryArray, Decimal128Array, DictionaryArray, Float64Array, Int32Array,
-        Int64Array, ListArray, MapArray, NullArray, RecordBatchOptions, StringArray,
+        Array, AsArray, BinaryArray, BooleanArray, Decimal128Array, DictionaryArray, Float64Array,
+        Int32Array, Int64Array, ListArray, MapArray, NullArray, RecordBatchOptions, StringArray,
     };
     use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
     use delta_kernel::arrow::compute::concat_batches;
@@ -1028,12 +1028,10 @@ mod tests {
         let stats = collect_stats(&batch, &[column_name!("d"), column_name!("s.uri")]).unwrap();
 
         assert_eq!(flat_stat::<Int64Type>(&stats, NULL_COUNT, "d"), 2);
-        let s_null_counts = child_struct(&stats, NULL_COUNT)
-            .column_by_name("s")
-            .unwrap()
-            .as_struct();
-        let uri = s_null_counts.column_by_name("uri").unwrap();
-        assert_eq!(uri.as_primitive::<Int64Type>().value(0), 3);
+        let s_null_counts =
+            test_utils::get_column!(child_struct(&stats, NULL_COUNT), "s", StructArray);
+        let uri = test_utils::get_column!(s_null_counts, "uri", Int64Array);
+        assert_eq!(uri.value(0), 3);
     }
 
     #[test]
@@ -1561,10 +1559,7 @@ mod tests {
 
         // === THEN: map_col has nullCount=1 but no min/max ===
         let null_count = child_struct(&stats, NULL_COUNT);
-        let map_nulls = null_count
-            .column_by_name("map_col")
-            .unwrap()
-            .as_primitive::<Int64Type>();
+        let map_nulls = test_utils::get_column!(null_count, "map_col", Int64Array);
         assert_eq!(map_nulls.value(0), 1);
 
         let min_values = child_struct(&stats, MIN_VALUES);
@@ -1618,10 +1613,7 @@ mod tests {
 
         // === THEN: v has nullCount=1 at the struct level, no recursion, no min/max ===
         let null_count = child_struct(&stats, NULL_COUNT);
-        let v_nulls = null_count
-            .column_by_name("v")
-            .unwrap()
-            .as_primitive::<Int64Type>();
+        let v_nulls = test_utils::get_column!(null_count, "v", Int64Array);
         assert_eq!(v_nulls.value(0), 1);
 
         // v must NOT be recursed into, no nested metadata/value in nullCount
@@ -1833,11 +1825,12 @@ mod tests {
     where
         T: delta_kernel::arrow::datatypes::ArrowPrimitiveType,
     {
-        child_struct(stats, stat_name)
-            .column_by_name(field_name)
-            .unwrap()
-            .as_primitive::<T>()
-            .value(0)
+        test_utils::get_column!(
+            child_struct(stats, stat_name),
+            field_name,
+            PrimitiveArray<T>
+        )
+        .value(0)
     }
 
     /// Reads a string leaf directly under `struct_array`, `None` if the bound is null.
@@ -1877,11 +1870,7 @@ mod tests {
         let merged = acc.finish().unwrap().unwrap();
 
         assert_eq!(
-            merged
-                .column_by_name(NUM_RECORDS)
-                .unwrap()
-                .as_primitive::<Int64Type>()
-                .value(0),
+            test_utils::get_column!(merged, NUM_RECORDS, Int64Array).value(0),
             6
         );
         assert_eq!(flat_stat::<Int64Type>(&merged, NULL_COUNT, "s"), 2);
@@ -1890,13 +1879,7 @@ mod tests {
         let leaf = |section| string_leaf(child_struct(&merged, section), "s");
         assert_eq!(leaf(MIN_VALUES), Some("apple"));
         assert_eq!(leaf(MAX_VALUES), Some("date"));
-        assert!(
-            merged
-                .column_by_name(TIGHT_BOUNDS)
-                .unwrap()
-                .as_boolean()
-                .value(0)
-        );
+        assert!(test_utils::get_column!(merged, TIGHT_BOUNDS, BooleanArray).value(0));
     }
 
     #[test]
@@ -2319,33 +2302,20 @@ mod tests {
             acc.merge(&batch).expect("merge must succeed");
         }
         let merged = acc.finish().expect("finish must succeed");
-        let num_records = merged.as_ref().map(|stats| {
-            stats
-                .column_by_name(NUM_RECORDS)
-                .unwrap()
-                .as_primitive::<Int64Type>()
-                .value(0)
-        });
+        let num_records = merged
+            .as_ref()
+            .map(|stats| test_utils::get_column!(stats, NUM_RECORDS, Int64Array).value(0));
         assert_eq!(num_records, expected_num_records);
 
         let Some(stats) = merged else { return };
         let bound = |section: &str| {
-            let leaf = child_struct(&stats, section)
-                .column_by_name("n")
-                .unwrap()
-                .as_primitive::<Int64Type>();
+            let leaf = test_utils::get_column!(child_struct(&stats, section), "n", Int64Array);
             leaf.is_valid(0).then(|| leaf.value(0))
         };
         assert_eq!(bound(MIN_VALUES), expected_bounds.map(|(min, _)| min));
         assert_eq!(bound(MAX_VALUES), expected_bounds.map(|(_, max)| max));
         assert_eq!(flat_stat::<Int64Type>(&stats, NULL_COUNT, "n"), 0);
-        assert!(
-            stats
-                .column_by_name(TIGHT_BOUNDS)
-                .unwrap()
-                .as_boolean()
-                .value(0)
-        );
+        assert!(test_utils::get_column!(stats, TIGHT_BOUNDS, BooleanArray).value(0));
     }
 
     // Every Arrow string type takes its own arm in `compute_leaf_agg`.

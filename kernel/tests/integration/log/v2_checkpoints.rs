@@ -4,7 +4,7 @@ use std::sync::Arc;
 use delta_kernel::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use delta_kernel::actions::{MAX_VALUES, MIN_VALUES, NUM_RECORDS};
 use delta_kernel::arrow::array::{
-    Array, ArrayRef, AsArray, Int32Array, Int64Array, RecordBatch, RecordBatchReader, StringArray,
+    Array, ArrayRef, Int32Array, Int64Array, RecordBatch, RecordBatchReader, StringArray,
     StructArray,
 };
 use delta_kernel::arrow::datatypes::{
@@ -418,7 +418,7 @@ async fn test_v2_checkpoint_with_sidecars() -> delta_kernel::Result<()> {
     }
 
     // Validate sidecar actions in the main checkpoint
-    let sidecar_col = get_struct_column_from_record_batch(&ckpt_batch, "sidecar");
+    let sidecar_col = test_utils::get_column!(ckpt_batch, "sidecar", StructArray);
     let sidecar_rows = valid_row_indices(sidecar_col, ckpt_batch.num_rows());
     // 1 sidecar for the bulk-remove batch (8 removes) + 4 sidecars for adds (2 each)
     assert_eq!(
@@ -431,7 +431,7 @@ async fn test_v2_checkpoint_with_sidecars() -> delta_kernel::Result<()> {
 
     // Main checkpoint must NOT contain add/remove actions (they live in sidecars)
     for action in ["add", "remove"] {
-        let col = get_struct_column_from_record_batch(&ckpt_batch, action);
+        let col = test_utils::get_column!(ckpt_batch, action, StructArray);
         let rows = valid_row_indices(col, ckpt_batch.num_rows());
         assert!(
             rows.is_empty(),
@@ -452,26 +452,22 @@ async fn test_v2_checkpoint_with_sidecars() -> delta_kernel::Result<()> {
     );
 
     // Validate checkpointMetadata action
-    let ckpt_meta_col = get_struct_column_from_record_batch(&ckpt_batch, "checkpointMetadata");
+    let ckpt_meta_col = test_utils::get_column!(ckpt_batch, "checkpointMetadata", StructArray);
     let ckpt_meta_rows = valid_row_indices(ckpt_meta_col, ckpt_batch.num_rows());
     assert_eq!(
         ckpt_meta_rows.len(),
         1,
         "should have exactly one checkpointMetadata action"
     );
-    let version_col = ckpt_meta_col
-        .column_by_name("version")
-        .expect("checkpointMetadata should have version field");
+    let version_col = test_utils::get_column!(ckpt_meta_col, "version", Int64Array);
     assert_eq!(
-        version_col
-            .as_primitive::<delta_kernel::arrow::datatypes::Int64Type>()
-            .value(ckpt_meta_rows[0]),
+        version_col.value(ckpt_meta_rows[0]),
         version,
         "checkpointMetadata version should match checkpoint version"
     );
 
     // Validate domainMetadata actions: exactly 3 (app.settings, app.feature_flags, app.analytics)
-    let dm_col = get_struct_column_from_record_batch(&ckpt_batch, "domainMetadata");
+    let dm_col = test_utils::get_column!(ckpt_batch, "domainMetadata", StructArray);
     let dm_rows = valid_row_indices(dm_col, ckpt_batch.num_rows());
     assert_eq!(
         dm_rows.len(),
@@ -480,21 +476,15 @@ async fn test_v2_checkpoint_with_sidecars() -> delta_kernel::Result<()> {
     );
 
     // Validate txn actions: exactly 2 after reconciliation (app1@3 and app2@5).
-    let txn_col = get_struct_column_from_record_batch(&ckpt_batch, "txn");
+    let txn_col = test_utils::get_column!(ckpt_batch, "txn", StructArray);
     let txn_rows = valid_row_indices(txn_col, ckpt_batch.num_rows());
     assert_eq!(
         txn_rows.len(),
         2,
         "checkpoint should contain exactly 2 txn actions after reconciliation"
     );
-    let txn_app_id_col = txn_col
-        .column_by_name("appId")
-        .expect("txn should have appId field")
-        .as_string::<i32>();
-    let txn_version_col = txn_col
-        .column_by_name("version")
-        .expect("txn should have version field")
-        .as_primitive::<delta_kernel::arrow::datatypes::Int64Type>();
+    let txn_app_id_col = test_utils::get_column!(txn_col, "appId", StringArray);
+    let txn_version_col = test_utils::get_column!(txn_col, "version", Int64Array);
     let mut txn_pairs: Vec<(String, i64)> = txn_rows
         .iter()
         .map(|&r| {
@@ -613,64 +603,42 @@ async fn test_v2_checkpoint_partition_values_parsed_and_stats() -> delta_kernel:
 
     for sidecar_entry in &sidecar_files {
         let sidecar_batch = read_parquet_file(&sidecar_entry.path());
-        let add_col = get_struct_column_from_record_batch(&sidecar_batch, "add");
+        let add_col = test_utils::get_column!(sidecar_batch, "add", StructArray);
         let add_rows = valid_row_indices(add_col, sidecar_batch.num_rows());
         if add_rows.is_empty() {
             continue;
         }
 
         // `add.stats` is a raw JSON string.
-        let stats_col = add_col
-            .column_by_name("stats")
-            .expect("add should have stats");
+        let stats_col = test_utils::get_column!(add_col, "stats", StringArray);
         for &row in &add_rows {
             assert!(stats_col.is_valid(row), "add.stats should be non-null");
-            all_stats_json.push(stats_col.as_string::<i32>().value(row).to_string());
+            all_stats_json.push(stats_col.value(row).to_string());
         }
 
-        let stats_parsed = get_struct_column_from_struct_array(add_col, "stats_parsed");
+        let stats_parsed = test_utils::get_column!(add_col, "stats_parsed", StructArray);
 
-        let num_records_col = stats_parsed
-            .column_by_name(NUM_RECORDS)
-            .expect("stats_parsed should have numRecords");
+        let num_records_col = test_utils::get_column!(stats_parsed, NUM_RECORDS, Int64Array);
         for &row in &add_rows {
-            all_record_counts.push(
-                num_records_col
-                    .as_primitive::<delta_kernel::arrow::datatypes::Int64Type>()
-                    .value(row),
-            );
+            all_record_counts.push(num_records_col.value(row));
         }
 
-        let min_values = get_struct_column_from_struct_array(stats_parsed, MIN_VALUES);
-        let min_id_col = min_values
-            .column_by_name("id")
-            .expect("minValues should have id");
+        let min_values = test_utils::get_column!(stats_parsed, MIN_VALUES, StructArray);
+        let min_id_col = test_utils::get_column!(min_values, "id", Int64Array);
         for &row in &add_rows {
-            all_min_ids.push(
-                min_id_col
-                    .as_primitive::<delta_kernel::arrow::datatypes::Int64Type>()
-                    .value(row),
-            );
+            all_min_ids.push(min_id_col.value(row));
         }
 
-        let max_values = get_struct_column_from_struct_array(stats_parsed, MAX_VALUES);
-        let max_id_col = max_values
-            .column_by_name("id")
-            .expect("maxValues should have id");
+        let max_values = test_utils::get_column!(stats_parsed, MAX_VALUES, StructArray);
+        let max_id_col = test_utils::get_column!(max_values, "id", Int64Array);
         for &row in &add_rows {
-            all_max_ids.push(
-                max_id_col
-                    .as_primitive::<delta_kernel::arrow::datatypes::Int64Type>()
-                    .value(row),
-            );
+            all_max_ids.push(max_id_col.value(row));
         }
 
-        let pv_parsed = get_struct_column_from_struct_array(add_col, "partitionValues_parsed");
-        let part_key_col = pv_parsed
-            .column_by_name("part_key")
-            .expect("partitionValues_parsed should have part_key field");
+        let pv_parsed = test_utils::get_column!(add_col, "partitionValues_parsed", StructArray);
+        let part_key_col = test_utils::get_column!(pv_parsed, "part_key", StringArray);
         for &row in &add_rows {
-            all_part_values.push(part_key_col.as_string::<i32>().value(row).to_string());
+            all_part_values.push(part_key_col.value(row).to_string());
         }
     }
 
@@ -833,7 +801,7 @@ async fn test_v2_sidecar_checkpoint_with_no_file_actions() -> delta_kernel::Resu
     // Main checkpoint contains no `sidecar` action rows.
     let ckpt_file = load_existing_single_file_checkpoint_path(&table_path, version);
     let ckpt_batch = read_parquet_file(&ckpt_file);
-    let sidecar_col = get_struct_column_from_record_batch(&ckpt_batch, "sidecar");
+    let sidecar_col = test_utils::get_column!(ckpt_batch, "sidecar", StructArray);
     let sidecar_rows = valid_row_indices(sidecar_col, ckpt_batch.num_rows());
     assert!(
         sidecar_rows.is_empty(),
@@ -995,29 +963,9 @@ async fn v2_table_with_domain_metadata_and_txn<E: TaskExecutor>(
     Ok(snapshot)
 }
 
-/// Extracts a named struct column from a `RecordBatch`, panicking if missing or wrong type.
-fn get_struct_column_from_record_batch<'a>(batch: &'a RecordBatch, name: &str) -> &'a StructArray {
-    batch
-        .column_by_name(name)
-        .unwrap_or_else(|| panic!("batch should have column '{name}'"))
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .unwrap_or_else(|| panic!("column '{name}' should be a StructArray"))
-}
-
 /// Returns indices of non-null (valid) rows for a column in a batch.
 fn valid_row_indices(col: &dyn Array, num_rows: usize) -> Vec<usize> {
     (0..num_rows).filter(|&i| col.is_valid(i)).collect()
-}
-
-/// Extracts a named struct sub-column from a `StructArray`, panicking if missing or wrong type.
-fn get_struct_column_from_struct_array<'a>(parent: &'a StructArray, name: &str) -> &'a StructArray {
-    parent
-        .column_by_name(name)
-        .unwrap_or_else(|| panic!("struct should have field '{name}'"))
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .unwrap_or_else(|| panic!("field '{name}' should be a StructArray"))
 }
 
 /// Lists all sidecar parquet files in the `_sidecars` directory.
@@ -1037,15 +985,9 @@ fn assert_sidecar_actions_match_disk(
     table_path: &str,
     engine: &dyn Engine,
 ) {
-    let sidecar_path_col = sidecar_col
-        .column_by_name("path")
-        .expect("sidecar should have path field");
-    let sidecar_size_col = sidecar_col
-        .column_by_name("sizeInBytes")
-        .expect("sidecar should have sizeInBytes field");
-    let sidecar_mtime_col = sidecar_col
-        .column_by_name("modificationTime")
-        .expect("sidecar should have modificationTime field");
+    let sidecar_path_col = test_utils::get_column!(sidecar_col, "path", StringArray);
+    let sidecar_size_col = test_utils::get_column!(sidecar_col, "sizeInBytes", Int64Array);
+    let sidecar_mtime_col = test_utils::get_column!(sidecar_col, "modificationTime", Int64Array);
     let sidecar_tags_col = sidecar_col
         .column_by_name("tags")
         .expect("sidecar should have tags field");
@@ -1055,7 +997,7 @@ fn assert_sidecar_actions_match_disk(
         .unwrap();
 
     for &row in sidecar_rows {
-        let path = sidecar_path_col.as_string::<i32>().value(row);
+        let path = sidecar_path_col.value(row);
         assert!(
             path.ends_with(".parquet"),
             "sidecar path should be a parquet file, got: {path}"
@@ -1067,17 +1009,13 @@ fn assert_sidecar_actions_match_disk(
             .head(&sidecar_url)
             .unwrap_or_else(|e| panic!("sidecar file {path} should exist: {e}"));
 
-        let recorded_size = sidecar_size_col
-            .as_primitive::<delta_kernel::arrow::datatypes::Int64Type>()
-            .value(row);
+        let recorded_size = sidecar_size_col.value(row);
         assert_eq!(
             recorded_size, file_meta.size as i64,
             "sidecar sizeInBytes should match actual file size for {path}"
         );
 
-        let recorded_mtime = sidecar_mtime_col
-            .as_primitive::<delta_kernel::arrow::datatypes::Int64Type>()
-            .value(row);
+        let recorded_mtime = sidecar_mtime_col.value(row);
         assert_eq!(
             recorded_mtime, file_meta.last_modified,
             "sidecar modificationTime should match actual file mtime for {path}"
@@ -1519,7 +1457,7 @@ async fn test_v2_sidecar_preserves_dv_and_row_tracking_on_add() -> delta_kernel:
         list_sidecar_parquet_files(&std::path::Path::new(&table_path).join("_delta_log/_sidecars"));
     assert_eq!(sidecars.len(), 1, "default hint should produce one sidecar");
     let batch = read_parquet_file(&sidecars[0].path());
-    let add = get_struct_column_from_record_batch(&batch, "add");
+    let add = test_utils::get_column!(batch, "add", StructArray);
     let live = valid_row_indices(add, batch.num_rows());
     assert_eq!(live.len(), 1, "expected one live add in sidecar");
     let row = live[0];
