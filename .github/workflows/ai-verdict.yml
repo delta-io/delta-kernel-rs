@@ -2,8 +2,13 @@
 # AI PR Verdict - verifies a completed AI review and resolved feedback, then approves.
 #
 # Post /verdict on a PR to verify the completed AI review of its current head and, if every
-# review thread and request is substantiated, submit a commit-pinned App approval. See
-# "AI PR Verdict" in .github/omnigent/reviewer/README.md.
+# review thread and request is substantiated, submit a commit-pinned App approval. ai-review.yml
+# also calls this workflow automatically when a review finishes with zero Blockers and zero
+# Should Fixes, or on a clean unchanged shortcut (quiet on withhold; PR failure comments are
+# posted only for explicit /verdict or manual dispatch). Pushing a new commit (synchronize) to a
+# PR targeting the default branch automatically dismisses only stale approvals from this App
+# without touching human approvals or triggering a new AI review. See "AI PR Verdict" in
+# .github/omnigent/reviewer/README.md.
 #
 # Required repository secrets:
 #   LLM_API_KEY       Bearer token for the LLM gateway.
@@ -13,7 +18,7 @@
 #   MODEL                 Claude model for the verifier.
 #   FINAL_REVIEW_APP_ID   Client ID of the App that submits the approval.
 # Environment "final-review" (restricted to the default branch):
-#   FINAL_REVIEW_APP_KEY  The App's private key. Only the approve job reads it.
+#   FINAL_REVIEW_APP_KEY  The App's private key. Only approve and dismiss read it.
 # Optional repository variables:
 #   AI_REVIEW_ALLOWLIST  JSON array of trusted GitHub logins allowed to request a verdict.
 #   OMNIGENT_BOT_APP_ID, OMNIGENT_BOT_LOGIN  The named bot that authors AI review comments.
@@ -24,6 +29,24 @@ name: AI PR Verdict
 on:
   issue_comment:
     types: [created]
+  pull_request_target:
+    types: [synchronize]
+  workflow_call:
+    inputs:
+      pr:
+        description: PR number to verify and approve.
+        required: true
+        type: string
+      called_from_review:
+        description: Set to true when invoked automatically after a clean AI review.
+        required: false
+        type: boolean
+        default: false
+      post_failure_comment:
+        description: Post a PR Conversation comment when verification withholds approval.
+        required: false
+        type: boolean
+        default: true
   workflow_dispatch:
     inputs:
       pr:
@@ -45,6 +68,7 @@ jobs:
     timeout-minutes: 5
     if: >-
       !cancelled() && (
+        inputs.called_from_review == true ||
         (
           github.event_name == 'issue_comment' &&
           github.event.issue.pull_request != null &&
@@ -65,6 +89,7 @@ jobs:
       - name: Resolve trigger
         id: trigger
         env:
+          CALLED_FROM_REVIEW: ${{ inputs.called_from_review }}
           COMMENT_BODY: ${{ github.event.comment.body }}
           DISPATCH_PR: ${{ inputs.pr }}
           EVENT_NAME: ${{ github.event_name }}
@@ -74,26 +99,30 @@ jobs:
           set -euo pipefail
 
           skip=false
-          case "$EVENT_NAME" in
-            issue_comment)
-              command="$(grep -E '^[[:space:]]*/verdict([[:space:]]|$)' <<<"$COMMENT_BODY" | head -n1 || true)"
-              if [ -z "$command" ]; then
-                echo "::notice::Comment mentions '/verdict' but not as a command; skipping."
-                skip=true
-              elif ! [[ "$command" =~ ^[[:space:]]*/verdict[[:space:]]*$ ]]; then
-                echo "::error::Use /verdict."
+          if [ "${CALLED_FROM_REVIEW:-false}" = "true" ]; then
+            n="$DISPATCH_PR"
+          else
+            case "$EVENT_NAME" in
+              issue_comment)
+                command="$(grep -E '^[[:space:]]*/verdict([[:space:]]|$)' <<<"$COMMENT_BODY" | head -n1 || true)"
+                if [ -z "$command" ]; then
+                  echo "::notice::Comment mentions '/verdict' but not as a command; skipping."
+                  skip=true
+                elif ! [[ "$command" =~ ^[[:space:]]*/verdict[[:space:]]*$ ]]; then
+                  echo "::error::Use /verdict."
+                  exit 1
+                fi
+                n="$ISSUE_NUMBER"
+                ;;
+              workflow_dispatch)
+                n="$DISPATCH_PR"
+                ;;
+              *)
+                echo "::error::Unexpected event '$EVENT_NAME'."
                 exit 1
-              fi
-              n="$ISSUE_NUMBER"
-              ;;
-            workflow_dispatch)
-              n="$DISPATCH_PR"
-              ;;
-            *)
-              echo "::error::Unexpected event '$EVENT_NAME'."
-              exit 1
-              ;;
-          esac
+                ;;
+            esac
+          fi
 
           if ! [[ "$n" =~ ^[0-9]+$ ]]; then
             echo "::error::Resolved PR number '$n' is not numeric."
@@ -109,7 +138,7 @@ jobs:
 
       - name: Check trigger subject has write access
         id: permission
-        if: steps.trigger.outputs.skip != 'true'
+        if: steps.trigger.outputs.skip != 'true' && inputs.called_from_review != true
         env:
           AUTH_SUBJECT: ${{ github.actor }}
           GH_TOKEN: ${{ github.token }}
@@ -130,11 +159,12 @@ jobs:
         env:
           AUTH_SUBJECT: ${{ github.actor }}
           AI_REVIEW_ALLOWLIST: ${{ vars.AI_REVIEW_ALLOWLIST }}
+          CALLED_FROM_REVIEW: ${{ inputs.called_from_review }}
           EVENT_NAME: ${{ github.event_name }}
           HAS_WRITE: ${{ steps.permission.outputs.has_write }}
         run: |
           set -euo pipefail
-          if [ "$HAS_WRITE" = "true" ]; then
+          if [ "${CALLED_FROM_REVIEW:-false}" = "true" ] || [ "$HAS_WRITE" = "true" ]; then
             echo "allowed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -160,6 +190,7 @@ jobs:
       - name: Acknowledge /verdict command
         continue-on-error: true
         if: >-
+          inputs.called_from_review != true &&
           github.event_name == 'issue_comment' &&
           steps.trigger.outputs.skip != 'true' &&
           steps.access.outputs.allowed == 'true'
@@ -331,6 +362,7 @@ jobs:
     if: >-
       !cancelled() &&
       needs.authorize.outputs.allowed == 'true' &&
+      format('{0}', inputs.post_failure_comment) != 'false' &&
       (needs.verify.result == 'failure' || needs.verify.outputs.withhold_body != '')
     permissions:
       pull-requests: write
@@ -367,8 +399,8 @@ jobs:
           printf '%s' "$body" | jq '{body: .}' \
             | gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/comments" --input - --silent
 
-  # Holds the only job that can read FINAL_REVIEW_APP_KEY. Restrict the "final-review"
-  # Environment to the default branch so no other ref can mint the App token.
+  # Only jobs in the "final-review" Environment (restricted to the default branch) can read
+  # FINAL_REVIEW_APP_KEY.
   approve:
     name: Approve the verified revision
     runs-on: ubuntu-latest
@@ -413,3 +445,83 @@ jobs:
           BASE_SHA: ${{ needs.verify.outputs.base_sha }}
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         run: python3 .github/omnigent/verdict.py approve
+
+  # Read-only pre-check on synchronize so pushes to PRs without a Bot approval never enter the
+  # final-review Environment or touch FINAL_REVIEW_APP_KEY.
+  check-stale-approval:
+    name: Check for stale verdict approval
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      !cancelled() &&
+      inputs.called_from_review != true &&
+      github.event_name == 'pull_request_target' &&
+      github.event.action == 'synchronize' &&
+      vars.FINAL_REVIEW_APP_ID != '' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    concurrency:
+      group: ai-verdict-dismiss-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      has_stale_bot_approval: ${{ steps.check.outputs.has_stale_bot_approval }}
+    steps:
+      - name: Check for stale Bot approval
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          reviews="$(gh api --paginate --slurp "repos/${REPO}/pulls/${PR_NUMBER}/reviews?per_page=100")"
+          live_head="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')"
+          has_stale="$(
+            printf '%s' "$reviews" \
+              | jq -r --arg head "$live_head" \
+                '(add // []) | any(.state == "APPROVED" and (.user.type // "") == "Bot" and (.commit_id // "") != $head)'
+          )"
+          echo "has_stale_bot_approval=${has_stale}" >> "$GITHUB_OUTPUT"
+
+  # Dismisses only stale approvals authored by the verdict App, leaving human approvals intact.
+  dismiss:
+    name: Dismiss stale verdict approval
+    runs-on: ubuntu-latest
+    needs: check-stale-approval
+    timeout-minutes: 5
+    if: >-
+      needs.check-stale-approval.outputs.has_stale_bot_approval == 'true' &&
+      vars.FINAL_REVIEW_APP_ID != '' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    environment: final-review
+    concurrency:
+      group: ai-verdict-dismiss-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out trusted reviewer code
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/omnigent
+          persist-credentials: false
+
+      - name: Resolve the verdict App slug
+        id: final-app
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ vars.FINAL_REVIEW_APP_ID }}
+          private-key: ${{ secrets.FINAL_REVIEW_APP_KEY }}
+          permission-pull-requests: read
+
+      - name: Dismiss stale verdict approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_SLUG: ${{ steps.final-app.outputs.app-slug }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: python3 .github/omnigent/verdict.py dismiss

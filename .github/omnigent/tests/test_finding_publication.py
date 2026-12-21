@@ -217,14 +217,17 @@ class FindingPublicationTest(unittest.TestCase):
 
     def test_metadata_only_reviews_mark_the_main_comment_without_changing_other_markers(self):
         marker = finding_publication._MAIN_MARKER
-        for metadata_only in (False, True):
-            with self.subTest(metadata_only=metadata_only):
+        for metadata_only, meta_hash in (
+                (False, None), (True, None), (False, "a" * 64), (True, "a" * 64)):
+            with self.subTest(metadata_only=metadata_only, metadata_hash=meta_hash):
                 github = FakeGitHub()
-                publish(github, [finding()], metadata_only=metadata_only)
+                publish(github, [finding()], metadata_only=metadata_only, metadata_hash=meta_hash)
                 source = json.loads(marker.search(github.issues[0]["body"])[1])
                 expected = {"head_sha": HEAD_SHA, "run_url": RUN_URL}
                 if metadata_only:
                     expected["metadata_only"] = True
+                if meta_hash:
+                    expected["metadata_hash"] = meta_hash
                 self.assertEqual(source, expected)
 
     def test_out_of_scope_sections_are_stripped_from_a_published_summary(self):

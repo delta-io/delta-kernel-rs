@@ -237,6 +237,10 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
+    outputs:
+      clean_review: >-
+        ${{ steps.context.outputs.unchanged_clean == 'true' ||
+        steps.publish.outputs.clean_review == 'true' }}
     steps:
       - name: Require GATEWAY_HOST for the egress allowlist
         env:
@@ -1020,7 +1024,10 @@ jobs:
 
           sys.path.insert(0, ".github/omnigent")
           from inline_review import inline_prompt_instructions
-          from review_incremental import select_review_diff
+          from review_incremental import (
+              metadata_fingerprint,
+              select_review_diff,
+          )
           from review_history import (
               DEFAULT_TRUSTED_BOT_LOGINS,
               format_review_history,
@@ -1059,6 +1066,7 @@ jobs:
           print(
               f"PR description: {len(pr_description):,} characters after GitStack navigation cleanup."
           )
+          metadata_hash = metadata_fingerprint(pr_metadata.get("title") or "", pr_description)
           full_diff = pathlib.Path("/tmp/pr_diff.txt").read_bytes().decode(
               "utf-8", errors="replace"
           )
@@ -1066,11 +1074,24 @@ jobs:
               metadata=pr_metadata, history=history_document, full_diff=full_diff,
               review_base_sha=review_base_sha, trusted_bot_logins=trusted_bot_logins,
               force_full=os.environ.get("FORCE_FULL_REVIEW") == "true",
+              metadata_hash=metadata_hash,
           )
           print(f"Review scope: {selection.mode} ({selection.reason}) {selection.scope}")
           pathlib.Path("/tmp/review_scope.json").write_text(
               json.dumps({"mode": selection.mode})
           )
+          if github_output := os.environ.get("GITHUB_OUTPUT"):
+              with open(github_output, "a", encoding="utf-8") as output:
+                  print(f"metadata_hash={metadata_hash}", file=output)
+                  if selection.mode == "unchanged":
+                      print("skip_review=true", file=output)
+                      print(f"unchanged_clean={'true' if selection.previous_clean else 'false'}",
+                            file=output)
+                  else:
+                      print("skip_review=false", file=output)
+                      print("unchanged_clean=false", file=output)
+          if selection.mode == "unchanged":
+              sys.exit(0)
           review_scope = (
               "## Review scope\n"
               "This PR is part of a stack. Review defects introduced by this child's changes. "
@@ -1140,7 +1161,9 @@ jobs:
 
       # This GitHub-generated archive is untrusted reference data. Nothing from it may be executed.
       - name: Materialize PR source reference
-        if: steps.creds.outputs.available == 'true'
+        if: >-
+          steps.creds.outputs.available == 'true' &&
+          steps.context.outputs.skip_review != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_REPO: ${{ steps.context.outputs.head_repo }}
@@ -1162,7 +1185,9 @@ jobs:
           rm -f /tmp/pr-source.tar.gz
 
       - name: Run AI review
-        if: steps.creds.outputs.available == 'true'
+        if: >-
+          steps.creds.outputs.available == 'true' &&
+          steps.context.outputs.skip_review != 'true'
         id: run_review
         env:
           REVIEW_METRICS: ${{ runner.temp }}/ai-review.jsonl
@@ -1344,23 +1369,28 @@ jobs:
           private-key: ${{ secrets.OMNIGENT_BOT_APP_KEY }}
 
       - name: Publish review findings and summary
+        id: publish
         if: steps.review.outputs.ready == 'true'
         env:
           REVIEW_BASE_SHA: ${{ steps.context.outputs.review_base_sha }}
           REVIEW_METRICS: ${{ runner.temp }}/ai-review.jsonl
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           HEAD_SHA: ${{ steps.context.outputs.head_sha }}
+          METADATA_HASH: ${{ steps.context.outputs.metadata_hash }}
           PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
           REPO: ${{ github.repository }}
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         run: |
           set -euo pipefail
-          metadata_only=()
+          extra_args=()
           if jq -e '.mode == "metadata_only"' /tmp/review_scope.json > /dev/null; then
-            metadata_only=(--metadata-only)
+            extra_args+=(--metadata-only)
+          fi
+          if [ -n "${METADATA_HASH:-}" ]; then
+            extra_args+=(--metadata-hash "$METADATA_HASH")
           fi
           python3 .github/omnigent/finding_publication.py \
-            "${metadata_only[@]}" \
+            "${extra_args[@]}" \
             --report /tmp/review_report.json \
             --review-base-sha "$REVIEW_BASE_SHA" \
             --github-pr-patch /tmp/github_pr_diff.txt \
@@ -1371,12 +1401,20 @@ jobs:
             --pr-number "$PR_NUMBER" \
             --trusted-bot-logins /tmp/trusted_bot_logins.json \
             --output /tmp/publication_record.json
+          clean_review="$(
+            jq -r '(.complete == true) and ((.errors // []) | length == 0) and (((.findings // []) | map(select(.severity != "Nit")) | length) == 0)' \
+              /tmp/publication_record.json
+          )"
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            echo "clean_review=${clean_review}" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Publish non-blocking PR check
         continue-on-error: true
         if: >-
           always() &&
           steps.creds.outputs.available == 'true' &&
+          steps.context.outputs.skip_review != 'true' &&
           steps.context.outputs.head_sha != ''
         env:
           BOT_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -1456,8 +1494,33 @@ jobs:
               "$PR_NUMBER" "$HEAD_SHA"
           fi
 
+      - name: Notify skipped unchanged review
+        continue-on-error: true
+        if: >-
+          steps.creds.outputs.available == 'true' &&
+          steps.context.outputs.skip_review == 'true' &&
+          steps.context.outputs.unchanged_clean != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.context.outputs.head_sha }}
+          PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
+          REPO: ${{ github.repository }}
+          RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: |
+          set -euo pipefail
+          jq -n --arg sha "${HEAD_SHA:0:8}" --arg url "$RUN_URL" '{body: (
+            "Skipped duplicate AI review: neither code nor PR title/description changed since " +
+            "the previous review for `" + $sha + "`, which did not complete cleanly (open " +
+            "Blocker/Should Fix findings or incomplete publication). Push a fix and run " +
+            "`/review`, or run `/review full` to force a fresh review.\n\n---\n" +
+            "<sub>[Workflow run](" + $url + ")</sub>"
+          )}' | gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/comments" --input - --silent
+
       - name: Summarize AI review inputs
-        if: always() && steps.creds.outputs.available == 'true'
+        if: >-
+          always() &&
+          steps.creds.outputs.available == 'true' &&
+          steps.context.outputs.skip_review != 'true'
         continue-on-error: true
         env:
           REVIEW_METRICS: ${{ runner.temp }}/ai-review.jsonl
@@ -1466,3 +1529,24 @@ jobs:
             echo "::warning::Could not summarize AI review measurements."
             rm -f "$REVIEW_METRICS"
           fi
+
+  # Runs the verdict workflow automatically when a review finishes with zero Blockers and zero
+  # Should Fixes (or on a clean unchanged shortcut). Auto-triggered runs stay quiet on withhold;
+  # explicit /verdict comments post failure notes.
+  verdict:
+    name: Run AI PR Verdict
+    needs: [authorize, review]
+    if: >-
+      vars.FINAL_REVIEW_APP_ID != '' &&
+      needs.review.outputs.clean_review == 'true' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    uses: ./.github/workflows/ai-verdict.yml
+    with:
+      pr: ${{ needs.authorize.outputs.pr_number }}
+      called_from_review: true
+      post_failure_comment: false
+    secrets: inherit

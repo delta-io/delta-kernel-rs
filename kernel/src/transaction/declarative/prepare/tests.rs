@@ -418,6 +418,7 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
         }
     }
     let schema = scan_row_schema_with_parsed_columns(
+        true,
         with_parsed_stats.then(|| schema_ref! { nullable NUM_RECORDS: LONG }),
         None,
     )?;
