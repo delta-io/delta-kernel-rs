@@ -316,6 +316,25 @@ impl DeltaError {
         )
     }
 
+    /// Reports a recorded change of `field_name` that isn't a type widening the protocol allows,
+    /// so the table cannot be read.
+    pub fn unsupported_type_change_in_schema(
+        field_name: &str,
+        from_type: &DataType,
+        to_type: &DataType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaUnsupportedTypeChangeInSchema,
+            vec![
+                DeltaErrorParameter::new("fieldName", field_name),
+                DeltaErrorParameter::new("fromType", from_type),
+                DeltaErrorParameter::new("toType", to_type),
+            ],
+            source,
+        )
+    }
+
     /// Extracts the first underlying [`KernelError`] through Delta errors and diagnostic contexts.
     ///
     /// Success preserves the Kernel error's payload and backtrace, discarding the outer Delta
@@ -863,6 +882,9 @@ mod tests {
     ))]
     #[case::duplicate_schema_field(|source| DeltaError::duplicate_schema_field("a", source))]
     #[case::unsupported_type(|source| DeltaError::unsupported_schema_type("unknown", source))]
+    #[case::unreadable_type_change(|source| DeltaError::unsupported_type_change_in_schema(
+        "a", &DataType::LONG, &DataType::INTEGER, source
+    ))]
     fn constructors_preserve_metadata_with_optional_sources(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
         #[values("none", "kernel", "io")] source_kind: &str,
@@ -895,6 +917,23 @@ mod tests {
             "none" => assert!(error.source().is_none()),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn unsupported_type_change_in_schema_reports_catalog_metadata() {
+        let error = DeltaError::unsupported_type_change_in_schema(
+            "s.x",
+            &DataType::LONG,
+            &DataType::decimal(10, 2).unwrap(),
+            None,
+        );
+        assert_eq!(error.name(), "DELTA_UNSUPPORTED_TYPE_CHANGE_IN_SCHEMA");
+        assert_eq!(error.sql_state(), Some("0AKDC"));
+        assert_eq!(
+            error.message(),
+            "Unable to operate on this table because an unsupported type change was applied. \
+             Field s.x was changed from long to decimal(10,2)."
+        );
     }
 
     #[rstest]
