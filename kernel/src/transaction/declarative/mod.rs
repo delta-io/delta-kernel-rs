@@ -15,13 +15,12 @@ use prepare::CommitBatches;
 use tracing::instrument;
 
 use super::{
-    CommitResult, Declarative, NonfileCommitActions, PostCommitInputs, Transaction, UpdateTable,
-    add_files_schema_with,
+    CommitFileStats, CommitResult, Declarative, NonfileCommitActions, PostCommitInputs,
+    Transaction, UpdateTable, add_files_schema_with,
 };
 #[cfg(doc)]
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::committer::{CommitMetadata, CommitResponse, Committer};
-use crate::crc::FileStatsDelta;
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::plans::{PlanExecutor, PlanExecutorExt as _, RelationRef};
 use crate::scan::log_replay::{
@@ -42,8 +41,9 @@ impl<S> Transaction<S, Declarative> {
     /// for the duration of the transaction (see [`Declarative`]). The engine also reads the table
     /// metadata needed to prepare the commit.
     ///
-    /// When available, the post-commit snapshot retains the committed log without updating CRC
-    /// statistics.
+    /// When available, the post-commit snapshot carries the read snapshot's CRC without advancing
+    /// it. [`CommittedTransaction::incremental_crc_over_committed_actions`] advances it over the
+    /// committed actions on request.
     /// Metadata reads may replay the log when the snapshot cannot answer from cached state.
     /// Deletion-vector updates, adaptive metadata, and connector-supplied `EngineData` commit info
     /// are unsupported.
@@ -89,6 +89,7 @@ impl<S> Transaction<S, Declarative> {
         let CommitBatches {
             actions,
             domain_metadata_changes: dm_changes,
+            commit_actions,
         } = self.assemble_commit_batches(engine, executor, &nonfile)?;
         let NonfileCommitActions {
             commit_version,
@@ -124,7 +125,7 @@ impl<S> Transaction<S, Declarative> {
             post_commit_inputs,
             prepare_duration,
             committer_duration,
-            |txn| txn.compute_file_stats(executor),
+            |_| Ok(CommitFileStats::Deferred(commit_actions)),
         )
     }
 
@@ -169,15 +170,6 @@ impl<S> Transaction<S, Declarative> {
         let commit_response =
             committer.commit_declarative(engine, Box::new(actions.into_iter()), commit_metadata);
         (commit_response, committer_start.elapsed())
-    }
-
-    fn compute_file_stats(
-        &self,
-        _executor: &dyn PlanExecutor,
-    ) -> KernelResult<Option<FileStatsDelta>> {
-        // TODO: Compute declarative file statistics for CRC updates and enable the report field
-        // on the commit span.
-        Ok(None)
     }
 
     /// Performs validation against this transaction's staged file actions by executing a
@@ -343,6 +335,7 @@ mod tests {
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
     use crate::arrow::array::RecordBatch;
     use crate::committer::FileSystemCommitter;
+    use crate::crc::declarative::CrcLimits;
     use crate::engine::DelegatingEngine;
     use crate::engine::arrow_conversion::{TryIntoArrow, TryIntoKernel};
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
@@ -350,12 +343,13 @@ mod tests {
     use crate::engine::sync::plan::SyncPlanExecutor;
     use crate::scan::{PartitionValuesOptions, StatsOptions, scan_row_schema};
     use crate::schema::{ColumnName, DataType, MapType, ToSchema, schema_ref};
-    use crate::transaction::UpdateTableOperation;
+    use crate::snapshot::SnapshotRef;
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
     use crate::transaction::declarative::test_utils::stage_rows;
     use crate::transaction::exec_mode::StagedDataChanges;
     use crate::transaction::test_utils::FailingCommitter;
+    use crate::transaction::{CommittedTransaction, UpdateTableOperation};
     use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
 
     #[rstest]
@@ -1115,6 +1109,200 @@ mod tests {
             committed.post_commit_stats().commits_since_log_compaction,
             expected_compaction_count,
         );
+        Ok(())
+    }
+
+    /// An engine that runs plans on the returned sync executor.
+    fn declarative_engine() -> (DelegatingEngine, Arc<SyncPlanExecutor>) {
+        let executor = Arc::new(SyncPlanExecutor::default());
+        let engine =
+            DelegatingEngine::new(Arc::new(SyncEngine::new())).with_plan_executor(executor.clone());
+        (engine, executor)
+    }
+
+    fn create_declarative_table(
+        tempdir: &tempfile::TempDir,
+        engine: &DelegatingEngine,
+    ) -> Result<CommittedTransaction> {
+        Ok(create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        )
+        .with_execution_mode::<Declarative>()
+        .build(engine)?
+        .commit_declarative(engine, &FileSystemCommitter)?
+        .unwrap_committed())
+    }
+
+    /// Commits `adds` and `removes`, as `(path, size)`, declaratively on `snapshot`.
+    fn commit_files(
+        snapshot: &SnapshotRef,
+        engine: &DelegatingEngine,
+        executor: &SyncPlanExecutor,
+        adds: &[(&str, i64)],
+        removes: &[(&str, i64)],
+    ) -> Result<CommittedTransaction> {
+        let operation = if removes.is_empty() {
+            UpdateTableOperation::Write
+        } else {
+            UpdateTableOperation::Delete
+        };
+        let mut txn = snapshot
+            .clone()
+            .update_table(operation, "test-engine", true)
+            .with_execution_mode::<Declarative>()
+            .build(engine)?;
+        if !adds.is_empty() {
+            let schema = schema_ref! {
+                ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
+                nullable "stats": (txn.stats_schema()?),
+            };
+            let rows = adds.iter().map(|(path, size)| {
+                json!({
+                    "path": path, "partitionValues": {}, "size": size,
+                    "modificationTime": 100, "stats": {"numRecords": 1},
+                })
+            });
+            txn.stage_file_additions_ref(stage_rows(executor, schema, rows)?)?;
+        }
+        if !removes.is_empty() {
+            let rows = removes.iter().map(|(path, size)| {
+                json!({
+                    "path": path, "size": size, "modificationTime": 100,
+                    "fileConstantValues": {"partitionValues": {}},
+                })
+            });
+            txn.stage_file_removals_ref(stage_rows(executor, scan_row_schema(), rows)?)?;
+        }
+        Ok(txn
+            .commit_declarative(engine, &FileSystemCommitter)?
+            .unwrap_committed())
+    }
+
+    /// A declarative commit doesn't run a plan for its CRC: the post-commit snapshot carries the
+    /// read snapshot's CRC unadvanced, and the CRC is computed once, on request, then cached.
+    #[test]
+    fn declarative_commit_computes_its_crc_on_request() -> Result<()> {
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let (engine, executor) = declarative_engine();
+        let created = create_declarative_table(&tempdir, &engine)?;
+        assert!(created.crc().is_none());
+        let post_commit = created.post_commit_snapshot().unwrap().clone();
+        assert!(post_commit.crc_at_version().is_none());
+
+        let limits = CrcLimits::default();
+        let snapshot =
+            created.incremental_crc_over_committed_actions(executor.as_ref(), None, &limits)?;
+        let crc = snapshot.crc_at_version().unwrap();
+        assert_eq!(crc.file_stats().unwrap().num_files(), 0);
+        assert_eq!(created.crc(), Some(crc.as_ref()));
+
+        let committed = commit_files(&post_commit, &engine, &executor, &[("a", 10)], &[])?;
+        let wrong_base =
+            committed.incremental_crc_over_committed_actions(executor.as_ref(), None, &limits);
+        assert_result_error_with_message(wrong_base, "needs the CRC at version 0");
+        let again = created.incremental_crc_over_committed_actions(
+            executor.as_ref(),
+            Some(crc),
+            &limits,
+        )?;
+        assert!(Arc::ptr_eq(&snapshot, &again));
+        Ok(())
+    }
+
+    /// The CRC over the committed actions advances the previous version's and agrees with the full
+    /// CRC of the table.
+    #[test]
+    fn crc_over_committed_actions_matches_the_full_crc() -> Result<()> {
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let (engine, executor) = declarative_engine();
+        let limits = CrcLimits::default();
+        let created = create_declarative_table(&tempdir, &engine)?;
+        let mut snapshot =
+            created.incremental_crc_over_committed_actions(executor.as_ref(), None, &limits)?;
+        for (adds, removes) in [
+            (vec![("a", 10), ("b", 9000)], vec![]),
+            (vec![("c", 70_000)], vec![("a", 10)]),
+        ] {
+            let base = snapshot.crc_at_version().unwrap().clone();
+            let committed = commit_files(&snapshot, &engine, &executor, &adds, &removes)?;
+            snapshot = committed.incremental_crc_over_committed_actions(
+                executor.as_ref(),
+                Some(&base),
+                &limits,
+            )?;
+        }
+        let crc = snapshot.crc_at_version().unwrap();
+        let stats = crc.file_stats().unwrap();
+        assert_eq!((stats.num_files(), stats.table_size_bytes()), (2, 79_000));
+        let reloaded =
+            crate::Snapshot::builder_for(tempdir.path().to_string_lossy()).build(&engine)?;
+        let full = crate::crc::declarative::full_crc(&reloaded, &engine, &limits)?;
+        assert_eq!(crc.file_stats(), full.file_stats());
+        Ok(())
+    }
+
+    /// The plan returns histogram bins: one row per kind and file-size bin and one per kind and
+    /// deleted-record bin.
+    #[test]
+    fn crc_plan_over_committed_actions_returns_histogram_bins() -> Result<()> {
+        use crate::arrow::array::{Array as _, Int64Array};
+        use crate::crc::declarative::{committed_actions_plan, default_size_boundaries};
+
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let (engine, executor) = declarative_engine();
+        let created = create_declarative_table(&tempdir, &engine)?;
+        let snapshot = created.post_commit_snapshot().unwrap().clone();
+        let adds = [("a", 10), ("b", 20), ("c", 9000), ("d", 70_000)];
+        let committed = commit_files(&snapshot, &engine, &executor, &adds, &[])?;
+        let actions = committed.committed_actions.as_ref().unwrap();
+        let plan = committed_actions_plan(
+            actions.actions.as_ref().unwrap(),
+            &default_size_boundaries(),
+        )?;
+        let mut rows = vec![];
+        for batch in executor.execute_plan(plan)?.into_data()? {
+            let batch = batch?.try_into_record_batch()?;
+            let column = |name: &str| {
+                batch
+                    .column_by_name(name)
+                    .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
+                    .cloned()
+                    .unwrap()
+            };
+            let (kind, histogram) = (column("kind"), column("histogram"));
+            rows.extend((0..batch.num_rows()).map(|row| (kind.value(row), histogram.value(row))));
+        }
+        rows.sort();
+        // Three file-size bins and one deleted-record bin (no DVs) for the adds.
+        assert_eq!(rows, vec![(1, 1), (1, 1), (1, 1), (1, 2)]);
+        Ok(())
+    }
+
+    /// An imperative commit advances its CRC while committing, so it has no committed actions to
+    /// aggregate.
+    #[test]
+    fn imperative_commit_has_its_crc_already() -> Result<()> {
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let engine = SyncEngine::new();
+        let committed = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        )
+        .build(&engine)?
+        .commit(&engine, &FileSystemCommitter)?
+        .unwrap_committed();
+        assert!(committed.crc().is_some());
+        let result = committed.incremental_crc_over_committed_actions(
+            &SyncPlanExecutor::default(),
+            None,
+            &CrcLimits::default(),
+        );
+        assert_result_error_with_message(result, "Only a declarative commit");
         Ok(())
     }
 
