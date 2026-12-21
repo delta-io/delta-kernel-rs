@@ -198,8 +198,11 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "storage_handler is already a MeteredStorageHandler")]
-    fn new_panics_when_inner_storage_already_metered() {
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "storage_handler is already a MeteredStorageHandler")
+    )]
+    fn new_double_metered_storage_panics_only_in_debug() {
         let inner = stub_engine();
         let metered = Arc::new(MeteredStorageHandler::new(inner.storage_handler()));
         let engine = DelegatingEngine::new(Arc::new(inner)).with_storage_handler(metered);
@@ -207,8 +210,11 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "json_handler is already a MeteredJsonHandler")]
-    fn new_panics_when_inner_json_already_metered() {
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "json_handler is already a MeteredJsonHandler")
+    )]
+    fn new_double_metered_json_panics_only_in_debug() {
         let inner = stub_engine();
         let metered = Arc::new(MeteredJsonHandler::new(inner.json_handler()));
         let engine = DelegatingEngine::new(Arc::new(inner)).with_json_handler(metered);
@@ -216,8 +222,11 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "parquet_handler is already a MeteredParquetHandler")]
-    fn new_panics_when_inner_parquet_already_metered() {
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "parquet_handler is already a MeteredParquetHandler")
+    )]
+    fn new_double_metered_parquet_panics_only_in_debug() {
         let inner = stub_engine();
         let metered = Arc::new(MeteredParquetHandler::new(inner.parquet_handler()));
         let engine = DelegatingEngine::new(Arc::new(inner)).with_parquet_handler(metered);

@@ -8,6 +8,7 @@ On a fresh run, the workflow must preserve the native test configuration and att
 even after a failure. The required format job must run the verifier tests.
 """
 
+import shlex
 import unittest
 from pathlib import Path
 
@@ -96,6 +97,8 @@ class WorkflowTest(unittest.TestCase):
             ('test', 'all-features tests'): FRESH + " && matrix.config == 'all-features'",
             ('test', 'no-declarative-plans tests'):
                 FRESH + " && matrix.config == 'no-declarative-plans'",
+            ('test', 'Tests without debug assertions'):
+                FRESH + " && matrix.config == 'all-features' && matrix.os == 'ubuntu-latest'",
             ('test', 'Upload test timings and runner information'): 'always() && ' + FRESH,
             ('miri', 'Upload Miri timings and runner information'): 'always() && ' + FRESH,
         }
@@ -110,6 +113,27 @@ class WorkflowTest(unittest.TestCase):
                     condition = conditions.pop(key, FRESH)
                     self.assertEqual(step.get('if'), '${{ ' + condition + ' }}')
         self.assertFalse(conditions, f'Missing validation steps: {list(conditions)}')
+
+    def test_workspace_tests_cover_both_debug_assertion_modes(self):
+        # GIVEN: The native suite tests Cargo's default debug profile.
+        steps = {step.get('name'): step for step in JOBS['test']['steps']}
+        debug_run = steps['all-features tests']['run']
+        self.assertNotIn('debug-assertions=false', debug_run)
+        debug = shlex.split(next(line for line in debug_run.splitlines()
+                                 if line.startswith('cargo nextest run ')))
+
+        # WHEN: A full workspace run disables debug assertions for the test profile.
+        non_debug = steps['Tests without debug assertions']
+        self.assertEqual(non_debug['env']['CARGO_PROFILE_TEST_DEBUG_ASSERTIONS'], 'false')
+        command = shlex.split(non_debug['run'])
+
+        # THEN: Both runs select the same suite, with separate nextest reports.
+        profile = command.index('--profile')
+        self.assertEqual(command.pop(profile + 1), 'no-debug-assertions')
+        command.pop(profile)
+        self.assertEqual(command, debug)
+        upload = steps['Upload test timings and runner information']
+        self.assertIn('target/nextest/*/junit.xml', upload['with']['path'])
 
     def test_only_all_features_uses_the_ffi_path_filter(self):
         job = JOBS['test']
