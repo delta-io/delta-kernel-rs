@@ -134,12 +134,16 @@ impl<S> Transaction<S, Declarative> {
     /// The schema must match [`Transaction::add_files_schema`], including its rules for optional
     /// `tags` and `clusteringProvider` columns. [`Transaction::stats_schema`] must be a subset of
     /// the relation's `stats` schema. At each nesting level, required fields must match by
-    /// physical name, type, nullability and metadata. The commit serializes the full input
-    /// statistics, including extra fields. Schema errors leave the staged
-    /// relations unchanged. Field order is ignored, including within nested structs.
+    /// physical name, type, nullability and metadata. Field order is ignored.
+    ///
+    /// The commit serializes the full input statistics, including extra top-level fields such as
+    /// `statsWithCollation`. Extra per-column statistics must use physical column names. Entries
+    /// in `minValues` and `maxValues` must be valid bounds for the column or null. Entries in
+    /// `nullCount` must be valid null counts for the column.
+    ///
     /// All add relations staged in a transaction must have identical schemas, including optional
     /// columns and the structure of `stats`. The `partitionValues` keys of each row must match
-    /// the table's physical partition column names.
+    /// the table's physical partition column names. Schema errors leave staged relations unchanged.
     ///
     /// Staging does not execute the relation or validate its rows. See [`Declarative`] for
     /// relation lifetime requirements.
@@ -148,7 +152,7 @@ impl<S> Transaction<S, Declarative> {
         let expected_stats = self.stats_schema()?;
         let input_stats = struct_column_schema(actual, STATS_NAME)?
             .ok_or_else(|| KernelError::schema("Unexpected staged schema: missing stats"))?;
-        if !stats_schema_is_subset(&expected_stats, &input_stats) {
+        if !expected_stats.is_subset_of(&input_stats) {
             return Err(KernelError::schema(format!(
                 "Unexpected staged schema: expected stats {expected_stats:?} \
                  to be a subset of {input_stats:?}"
@@ -163,7 +167,17 @@ impl<S> Transaction<S, Declarative> {
                 actual.contains(CLUSTERING_PROVIDER_NAME),
             ))?;
         validate_staged_schema(actual, &expected)?;
-        self.staged_data_changes.add_files.push(add_metadata);
+
+        // Commit assembly unions the full input statistics, including any extra fields.
+        let adds = &mut self.staged_data_changes.add_files;
+        if let Some(first) = adds.first()
+            && first.schema().field(STATS_NAME) != actual.field(STATS_NAME)
+        {
+            return Err(KernelError::schema(
+                "Unexpected staged schema; stats schema differs from the first staged add",
+            ));
+        }
+        adds.push(add_metadata);
         Ok(())
     }
 
@@ -318,22 +332,6 @@ impl Transaction<UpdateTable, Declarative> {
     }
 }
 
-fn stats_schema_is_subset(expected: &StructType, input: &StructType) -> bool {
-    expected.fields().all(|field| {
-        let Some(provided) = input.field(field.name()) else {
-            return false;
-        };
-        match (field.data_type(), provided.data_type()) {
-            (DataType::Struct(expected), DataType::Struct(input)) => {
-                field.is_nullable() == provided.is_nullable()
-                    && field.metadata() == provided.metadata()
-                    && stats_schema_is_subset(expected, input)
-            }
-            _ => field == provided,
-        }
-    })
-}
-
 fn validate_staged_schema(actual: &StructType, expected: &StructType) -> KernelResult<()> {
     if actual != expected {
         return Err(KernelError::schema(format!(
@@ -360,6 +358,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
+    use ::test_utils::read_actions_from_commit;
     use rstest::rstest;
     use serde_json::json;
 
@@ -383,136 +382,152 @@ mod tests {
     use crate::transaction::test_utils::FailingCommitter;
     use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
 
+    const EXACT_MISMATCH: Option<&str> = Some("Unexpected staged schema; expected StructType");
+    const NOT_SUBSET: Option<&str> = Some("to be a subset of");
+
     #[rstest]
-    #[case::add_schema(true, SchemaStructPatchBuilder::new(), true)]
-    #[case::remove_schema(false, SchemaStructPatchBuilder::new(), true)]
+    #[case::add_schema(true, SchemaStructPatchBuilder::new(), None)]
+    #[case::remove_schema(false, SchemaStructPatchBuilder::new(), None)]
     #[case::add_without_optional_columns(true,
-        SchemaStructPatchBuilder::new().drop(TAGS_NAME).drop(CLUSTERING_PROVIDER_NAME), true)]
+        SchemaStructPatchBuilder::new().drop(TAGS_NAME).drop(CLUSTERING_PROVIDER_NAME), None)]
     #[case::add_with_only_tags(true,
-        SchemaStructPatchBuilder::new().drop(CLUSTERING_PROVIDER_NAME), true)]
+        SchemaStructPatchBuilder::new().drop(CLUSTERING_PROVIDER_NAME), None)]
     #[case::add_with_only_clustering_provider(true,
-        SchemaStructPatchBuilder::new().drop(TAGS_NAME), true)]
+        SchemaStructPatchBuilder::new().drop(TAGS_NAME), None)]
     #[case::add_reordered(true, SchemaStructPatchBuilder::new()
-        .drop("path").append(StructField::not_null("path", DataType::STRING)), true)]
+        .drop("path").append(StructField::not_null("path", DataType::STRING)), None)]
     #[case::remove_reordered(false, SchemaStructPatchBuilder::new()
-        .drop("path").append(StructField::nullable("path", DataType::STRING)), true)]
+        .drop("path").append(StructField::nullable("path", DataType::STRING)), None)]
     #[case::add_reordered_stats(true, SchemaStructPatchBuilder::new()
         .drop_at(["stats"], "numRecords")
-        .append_at(["stats"], StructField::nullable("numRecords", DataType::LONG)), true)]
+        .append_at(["stats"], StructField::nullable("numRecords", DataType::LONG)), None)]
     #[case::remove_reordered_nested_fields(false, SchemaStructPatchBuilder::new()
         .drop_at(["fileConstantValues"], "baseRowId")
-        .append_at(["fileConstantValues"], StructField::nullable("baseRowId", DataType::LONG)), true)]
+        .append_at(["fileConstantValues"], StructField::nullable("baseRowId", DataType::LONG)),
+        None)]
     #[case::remove_with_parsed_stats(false, SchemaStructPatchBuilder::new()
         .append(StructField::nullable(STATS_PARSED_NAME,
-            schema_ref! { nullable "numRecords": LONG })), true)]
+            schema_ref! { nullable "numRecords": LONG })), None)]
     #[case::remove_with_parsed_partitions(false, SchemaStructPatchBuilder::new()
         .append(StructField::nullable(PARTITION_VALUES_PARSED_NAME,
-            schema_ref! { nullable "part": INTEGER })), true)]
+            schema_ref! { nullable "part": INTEGER })), None)]
     #[case::remove_with_both_parsed_columns(false, SchemaStructPatchBuilder::new()
         .append(StructField::nullable(STATS_PARSED_NAME,
             schema_ref! { nullable "numRecords": LONG }))
         .append(StructField::nullable(PARTITION_VALUES_PARSED_NAME,
-            schema_ref! { nullable "part": INTEGER })), true)]
+            schema_ref! { nullable "part": INTEGER })), None)]
     #[case::remove_nonstruct_parsed_stats(false, SchemaStructPatchBuilder::new()
-        .append(StructField::nullable(STATS_PARSED_NAME, DataType::STRING)), false)]
+        .append(StructField::nullable(STATS_PARSED_NAME, DataType::STRING)),
+        Some("expected stats_parsed to be a struct"))]
     #[case::remove_nonstruct_parsed_partitions(false, SchemaStructPatchBuilder::new()
-        .append(StructField::nullable(PARTITION_VALUES_PARSED_NAME, DataType::STRING)), false)]
+        .append(StructField::nullable(PARTITION_VALUES_PARSED_NAME, DataType::STRING)),
+        Some("expected partitionValues_parsed to be a struct"))]
     #[case::remove_nonnullable_parsed_stats(false, SchemaStructPatchBuilder::new()
         .append(StructField::not_null(STATS_PARSED_NAME,
-            schema_ref! { nullable "numRecords": LONG })), false)]
+            schema_ref! { nullable "numRecords": LONG })), EXACT_MISMATCH)]
     #[case::remove_nonnullable_parsed_partitions(false, SchemaStructPatchBuilder::new()
         .append(StructField::not_null(PARTITION_VALUES_PARSED_NAME,
-            schema_ref! { nullable "part": INTEGER })), false)]
+            schema_ref! { nullable "part": INTEGER })), EXACT_MISMATCH)]
     #[case::remove_parsed_stats_metadata(false, SchemaStructPatchBuilder::new()
         .append(StructField::nullable(STATS_PARSED_NAME,
-            schema_ref! { nullable "numRecords": LONG }).with_metadata([("test", "value")])), false)]
+            schema_ref! { nullable "numRecords": LONG }).with_metadata([("test", "value")])),
+        EXACT_MISMATCH)]
     #[case::remove_parsed_partitions_metadata(false, SchemaStructPatchBuilder::new()
         .append(StructField::nullable(PARTITION_VALUES_PARSED_NAME,
-            schema_ref! { nullable "part": INTEGER }).with_metadata([("test", "value")])), false)]
+            schema_ref! { nullable "part": INTEGER }).with_metadata([("test", "value")])),
+        EXACT_MISMATCH)]
     #[case::remove_parsed_stats_with_missing_path(false, SchemaStructPatchBuilder::new()
         .drop("path").append(StructField::nullable(STATS_PARSED_NAME,
-            schema_ref! { nullable "numRecords": LONG })), false)]
+            schema_ref! { nullable "numRecords": LONG })), EXACT_MISMATCH)]
     #[case::add_reordered_with_extra_column(true, SchemaStructPatchBuilder::new()
         .drop("path").append(StructField::not_null("path", DataType::STRING))
-        .prepend(StructField::nullable("extra", DataType::BOOLEAN)), false)]
+        .prepend(StructField::nullable("extra", DataType::BOOLEAN)), EXACT_MISMATCH)]
     #[case::remove_reordered_with_extra_column(false, SchemaStructPatchBuilder::new()
         .drop("path").append(StructField::nullable("path", DataType::STRING))
-        .prepend(StructField::nullable("extra", DataType::BOOLEAN)), false)]
+        .prepend(StructField::nullable("extra", DataType::BOOLEAN)), EXACT_MISMATCH)]
     #[case::add_nullable_path(true, SchemaStructPatchBuilder::new()
-        .replace("path", StructField::nullable("path", DataType::STRING)), false)]
+        .replace("path", StructField::nullable("path", DataType::STRING)), EXACT_MISMATCH)]
     #[case::remove_nonnullable_size(false, SchemaStructPatchBuilder::new()
-        .replace("size", StructField::not_null("size", DataType::LONG)), false)]
+        .replace("size", StructField::not_null("size", DataType::LONG)), EXACT_MISMATCH)]
     #[case::add_nonnullable_map_values(true, SchemaStructPatchBuilder::new().replace(
         "partitionValues", StructField::not_null("partitionValues", MapType::new(
-            DataType::STRING, DataType::STRING, false))), false)]
+            DataType::STRING, DataType::STRING, false))), EXACT_MISMATCH)]
     #[case::add_field_metadata(true, SchemaStructPatchBuilder::new().replace(
         "path", StructField::not_null("path", DataType::STRING)
-            .with_metadata([("test", "value")])), false)]
+            .with_metadata([("test", "value")])), EXACT_MISMATCH)]
     #[case::remove_field_metadata(false, SchemaStructPatchBuilder::new().replace(
         "size", StructField::nullable("size", DataType::LONG)
-            .with_metadata([("test", "value")])), false)]
+            .with_metadata([("test", "value")])), EXACT_MISMATCH)]
     #[case::add_extra_stats(true, SchemaStructPatchBuilder::new()
-        .append_at(["stats"], StructField::nullable("extra", DataType::BOOLEAN)), true)]
+        .append_at(["stats"], StructField::nullable("extra", DataType::BOOLEAN)), None)]
     #[case::add_extra_bounds(true, SchemaStructPatchBuilder::new()
         .append_at(["stats", "minValues"], StructField::nullable("flag", DataType::BOOLEAN))
-        .append_at(["stats", "maxValues"], StructField::nullable("flag", DataType::BOOLEAN)), true)]
+        .append_at(["stats", "maxValues"], StructField::nullable("flag", DataType::BOOLEAN)), None)]
     #[case::add_extra_bound_instead_of_required_bound(true, SchemaStructPatchBuilder::new()
         .drop_at(["stats", "minValues"], "physical.id")
-        .append_at(["stats", "minValues"], StructField::nullable("other", DataType::LONG)), false)]
+        .append_at(["stats", "minValues"], StructField::nullable("other", DataType::LONG)),
+        NOT_SUBSET)]
     #[case::add_nested_stats_metadata(true, SchemaStructPatchBuilder::new()
         .replace_at(["stats"], "minValues", StructField::nullable(
             "minValues", schema_ref! { nullable "physical.id": LONG }
-        ).with_metadata([("test", "value")])), false)]
+        ).with_metadata([("test", "value")])), NOT_SUBSET)]
+    #[case::add_nonnullable_nested_stats(true, SchemaStructPatchBuilder::new()
+        .replace_at(["stats"], "minValues", StructField::not_null(
+            "minValues", schema_ref! { nullable "physical.id": LONG }
+        )), NOT_SUBSET)]
     #[case::add_nonnullable_stats_count(true, SchemaStructPatchBuilder::new().replace_at(
-        ["stats"], "numRecords", StructField::not_null("numRecords", DataType::LONG)), false)]
-    #[case::add_missing_path(true, SchemaStructPatchBuilder::new().drop("path"), false)]
+        ["stats"], "numRecords", StructField::not_null("numRecords", DataType::LONG)), NOT_SUBSET)]
+    #[case::add_missing_path(true, SchemaStructPatchBuilder::new().drop("path"), EXACT_MISMATCH)]
     #[case::add_missing_partitions(true, SchemaStructPatchBuilder::new().drop("partitionValues"),
-        false)]
-    #[case::add_missing_stats(true, SchemaStructPatchBuilder::new().drop("stats"), false)]
+        EXACT_MISMATCH)]
+    #[case::add_missing_stats(true, SchemaStructPatchBuilder::new().drop("stats"),
+        Some("missing stats"))]
     #[case::add_missing_record_count(true,
-        SchemaStructPatchBuilder::new().drop_at(["stats"], "numRecords"), false)]
+        SchemaStructPatchBuilder::new().drop_at(["stats"], "numRecords"), NOT_SUBSET)]
     #[case::add_missing_column_stats(true,
         SchemaStructPatchBuilder::new().drop_at(["stats", "minValues"], "physical.id"),
-        false)]
+        NOT_SUBSET)]
     #[case::add_wrong_size_type(true, SchemaStructPatchBuilder::new()
-        .replace("size", StructField::nullable("size", DataType::INTEGER)), false)]
+        .replace("size", StructField::nullable("size", DataType::INTEGER)), EXACT_MISMATCH)]
     #[case::add_json_stats(true, SchemaStructPatchBuilder::new()
-        .replace("stats", StructField::nullable("stats", DataType::STRING)), false)]
+        .replace("stats", StructField::nullable("stats", DataType::STRING)),
+        Some("expected stats to be a struct"))]
     #[case::add_wrong_record_count_type(true, SchemaStructPatchBuilder::new().replace_at(
         ["stats"], "numRecords", StructField::nullable("numRecords", DataType::STRING)),
-        false)]
+        NOT_SUBSET)]
     #[case::add_wrong_column_stats_type(true, SchemaStructPatchBuilder::new().replace_at(
         ["stats", "minValues"], "physical.id",
         StructField::nullable("physical.id", DataType::INTEGER)),
-        false)]
+        NOT_SUBSET)]
     #[case::add_wrong_partition_key_type(true, SchemaStructPatchBuilder::new().replace(
         "partitionValues", StructField::nullable("partitionValues", MapType::new(
-            DataType::INTEGER, DataType::STRING, true))), false)]
+            DataType::INTEGER, DataType::STRING, true))), EXACT_MISMATCH)]
     #[case::add_wrong_tags_type(true, SchemaStructPatchBuilder::new().replace(
         "tags", StructField::nullable("tags",
             MapType::new(DataType::STRING, DataType::LONG, true))),
-        false)]
+        EXACT_MISMATCH)]
     #[case::add_wrong_clustering_provider_type(true, SchemaStructPatchBuilder::new()
         .replace("clusteringProvider", StructField::nullable("clusteringProvider", DataType::LONG)),
-        false)]
-    #[case::remove_missing_path(false, SchemaStructPatchBuilder::new().drop("path"), false)]
+        EXACT_MISMATCH)]
+    #[case::remove_missing_path(false, SchemaStructPatchBuilder::new().drop("path"),
+        EXACT_MISMATCH)]
     #[case::remove_missing_nullable_column(false, SchemaStructPatchBuilder::new().drop("stats"),
-        false)]
+        EXACT_MISMATCH)]
     #[case::remove_missing_nested_field(false,
         SchemaStructPatchBuilder::new().drop_at(["fileConstantValues"], "partitionValues"),
-        false)]
+        EXACT_MISMATCH)]
     #[case::remove_wrong_stats_type(false, SchemaStructPatchBuilder::new()
-        .replace("stats", StructField::nullable("stats", DataType::LONG)), false)]
+        .replace("stats", StructField::nullable("stats", DataType::LONG)), EXACT_MISMATCH)]
     #[case::remove_wrong_row_id_type(false, SchemaStructPatchBuilder::new().replace_at(
         ["fileConstantValues"], "baseRowId", StructField::nullable("baseRowId", DataType::STRING)),
-        false)]
+        EXACT_MISMATCH)]
     #[case::remove_wrong_deletion_vector_type(false, SchemaStructPatchBuilder::new().replace_at(
         ["deletionVector"], "storageType", StructField::nullable("storageType", DataType::LONG)),
-        false)]
+        EXACT_MISMATCH)]
     fn validates_relation_schema_before_staging(
         #[case] is_add: bool,
         #[case] patch: SchemaStructPatchBuilder,
-        #[case] is_valid: bool,
+        #[case] expected_error: Option<&str>,
     ) -> Result<()> {
         // GIVEN: A transaction and a candidate schema, with an existing ref for rejection cases.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
@@ -539,7 +554,7 @@ mod tests {
         } else {
             scan_row_schema()
         };
-        if !is_valid {
+        if expected_error.is_some() {
             let existing = RelationRef::new("existing", schema.clone());
             if is_add {
                 txn.stage_file_additions_ref(existing)?;
@@ -557,11 +572,13 @@ mod tests {
         };
 
         // THEN: Valid schemas are accepted and rejected refs leave the existing staging unchanged.
-        if is_valid {
-            result?;
+        let expected_id = if let Some(message) = expected_error {
+            assert_result_error_with_message(result, message);
+            "existing"
         } else {
-            assert_result_error_with_message(result, "Unexpected staged schema");
-        }
+            result?;
+            "candidate"
+        };
         let (staged, other) = if is_add {
             (
                 &txn.staged_data_changes.add_files,
@@ -574,11 +591,45 @@ mod tests {
             )
         };
         assert_eq!(staged.len(), 1);
-        assert_eq!(
-            staged[0].id(),
-            if !is_valid { "existing" } else { "candidate" }
-        );
+        assert_eq!(staged[0].id(), expected_id);
         assert!(other.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn staged_adds_must_share_the_same_extended_stats_schema() -> Result<()> {
+        // GIVEN: Both relations extend the required stats with a different field.
+        let engine = SyncEngine::in_memory();
+        let mut txn = create_table(
+            "memory:///t",
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        )
+        .with_execution_mode::<Declarative>()
+        .build(&engine)?;
+        let stats = txn.stats_schema()?;
+        let add_schema = |extra: &str| {
+            schema_ref! {
+                ..(txn.add_files_schema().fields().filter(|field| field.name() != STATS_NAME)),
+                nullable "stats": { ..(stats.fields()), nullable (extra): LONG },
+            }
+        };
+        let first = add_schema("extra");
+        let other = add_schema("other");
+        txn.stage_file_additions_ref(RelationRef::new("first", first.clone()))?;
+
+        // WHEN: The second relation conflicts with the first at staging time.
+        assert_result_error_with_message(
+            txn.stage_file_additions_ref(RelationRef::new("other", other)),
+            "stats schema differs from the first staged add",
+        );
+
+        // THEN: The first relation remains staged and a matching relation can still be added.
+        let staged = &txn.staged_data_changes.add_files;
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].id(), "first");
+        txn.stage_file_additions_ref(RelationRef::new("matching", first))?;
         Ok(())
     }
 
@@ -1036,6 +1087,65 @@ mod tests {
             assert!(message.contains("same.parquet"), "{message}");
             assert!(!commit_path.exists());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn serializes_extra_statistics_and_column_bounds() -> Result<()> {
+        // GIVEN: The table indexes only id, but the connector also collects bounds for other.
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let table_url = url::Url::from_directory_path(tempdir.path()).unwrap();
+        let executor = Arc::new(SyncPlanExecutor::default());
+        let engine =
+            DelegatingEngine::new(Arc::new(SyncEngine::new())).with_plan_executor(executor.clone());
+        let mut txn = create_table(
+            table_url.as_str(),
+            schema_ref! { nullable "id": LONG, nullable "other": LONG },
+            "test-engine",
+            true,
+        )
+        .with_table_properties([("delta.dataSkippingNumIndexedCols", "1")])
+        .with_execution_mode::<Declarative>()
+        .build(&engine)?;
+
+        let stats_schema = SchemaStructPatchBuilder::new()
+            .prepend(StructField::nullable("extra", DataType::LONG))
+            .prepend_at(
+                ["minValues"],
+                StructField::nullable("other", DataType::LONG),
+            )
+            .prepend_at(
+                ["maxValues"],
+                StructField::nullable("other", DataType::LONG),
+            )
+            .build(txn.stats_schema()?.as_ref())?;
+        let schema = schema_ref! {
+            ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
+            nullable "stats": (stats_schema),
+        };
+        let stats = json!({
+            "numRecords": 3,
+            "nullCount": {"id": 0},
+            "minValues": {"id": 1, "other": 10},
+            "maxValues": {"id": 5, "other": 20},
+            "extra": 42,
+        });
+        let row = json!({
+            "path": "part.parquet", "partitionValues": {}, "size": 10, "modificationTime": 100,
+            "stats": stats,
+        });
+
+        // WHEN: The connector commits an add with extra top-level and per-column statistics.
+        txn.stage_file_additions_ref(stage_rows(&executor, schema, [row])?)?;
+        txn.commit_declarative(&engine, &FileSystemCommitter)?
+            .unwrap_committed();
+
+        // THEN: The log retains every statistic under its original name.
+        let adds = read_actions_from_commit(&table_url, 0, "add").unwrap();
+        assert_eq!(adds.len(), 1);
+        let actual: serde_json::Value =
+            serde_json::from_str(adds[0]["stats"].as_str().unwrap()).map_err(KernelError::from)?;
+        assert_eq!(actual, stats);
         Ok(())
     }
 
