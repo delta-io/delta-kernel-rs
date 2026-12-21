@@ -744,6 +744,9 @@ hidden bot identifiers are omitted from this example.
 
 **🛑 2 Blockers · 🔧 1 Should Fix · 💡 2 Nits**
 
+<!-- Optional: present only when newer base-branch commits overlap the PR diff (or hit GitHub's 300-file Compare cap) -->
+**Note (stale base):** This PR is 7 commits behind `main` (`<short SHA>`), ...
+
 <details><summary>Overall assessment</summary>
 
 <one paragraph giving an overall assessment without repeating finding details>

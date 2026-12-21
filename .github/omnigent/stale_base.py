@@ -11,12 +11,18 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from inline_review import diff_sections
+from review_guidance import parse_patch_paths
 
 _REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
 _REF_RE = re.compile(r"[A-Za-z0-9._/-]{1,100}")
+_COMPARE_JQ_FILTER = "{status, ahead_by, files: [.files[]? | {filename, previous_filename}]}"
+COMPARE_FILES_CAP = 300
 MAX_LISTED_FILES = 5
+
+
+def _base_label(base_ref: str) -> str:
+    return f"`{base_ref}`" if _REF_RE.fullmatch(base_ref) else "the base branch"
 
 
 def format_stale_base_warning(
@@ -25,28 +31,43 @@ def format_stale_base_warning(
     base_ref: str,
     base_sha: str,
     overlapping_files: list[str],
+    truncated: bool = False,
 ) -> str:
-    """Format a concise Markdown warning for overlapping base-branch changes."""
-    if ahead_by < 1 or not overlapping_files:
+    """Format a concise Markdown warning for overlapping or truncated base-branch changes."""
+    if ahead_by < 1:
         return ""
-    label = f"`{base_ref}`" if _REF_RE.fullmatch(base_ref) else "the base branch"
+    label = _base_label(base_ref)
     commit_word = "commit" if ahead_by == 1 else "commits"
     safe_files = [
         re.sub(r"[\x00-\x1f\x7f`]", "", path) for path in overlapping_files if path.strip()
     ]
     if not safe_files:
-        return ""
+        if not truncated:
+            return ""
+        return (
+            f"**Note (stale base):** This PR is {ahead_by} {commit_word} behind {label} "
+            f"(`{base_sha[:8]}`), and {label} modified {COMPARE_FILES_CAP}+ files since this "
+            "branch forked (GitHub's Compare file limit), so file overlap may be incomplete. "
+            f"Rebase onto {label} and run `/review` to check for semantic interactions with "
+            f"latest {label}."
+        )
     shown = [f"`{path}`" for path in safe_files[:MAX_LISTED_FILES]]
     remaining = len(safe_files) - len(shown)
     listed = ", ".join(shown)
     if remaining:
         listed += f", and {remaining} more"
     file_phrase = "an overlapping file" if len(safe_files) == 1 else "overlapping files"
+    trunc_note = (
+        f" (base diff hit GitHub's {COMPARE_FILES_CAP}-file Compare cap, so overlap may be "
+        "incomplete)"
+        if truncated
+        else ""
+    )
     return (
         f"**Note (stale base):** This PR is {ahead_by} {commit_word} behind {label} "
         f"(`{base_sha[:8]}`), and {label} has modified {file_phrase} since this branch forked: "
-        f"{listed}. Rebase onto {label} and run `/review` to check for semantic interactions "
-        f"with latest {label}."
+        f"{listed}{trunc_note}. Rebase onto {label} and run `/review` to check for semantic "
+        f"interactions with latest {label}."
     )
 
 
@@ -59,13 +80,18 @@ def detect_stale_base_overlap(
     """Return a Markdown warning if the PR's base branch modified files touched by ``pr_diff``.
 
     Uses GitHub's three-dot compare ``head_sha...base_sha`` so ``ahead_by`` and ``files`` reflect
-    commits added to the base branch since the PR's merge base. Returns an empty string when the
-    PR is up to date, has no changed files, or has no file overlap with newer base commits.
+    commits added to the base branch since the PR's merge base (subject to GitHub's 300-file
+    Compare response cap; when 300+ files are returned, a warning is logged and a reduced note is
+    emitted even if no overlap appears in the returned subset).
     """
     if _REPO_RE.fullmatch(repository) is None:
         raise ValueError("invalid repository")
-    base = metadata.get("base") or {}
-    head = metadata.get("head") or {}
+    if not isinstance(metadata, dict):
+        raise ValueError("metadata must be a JSON object")
+    base = metadata.get("base")
+    head = metadata.get("head")
+    if not isinstance(base, dict) or not isinstance(head, dict):
+        raise ValueError("metadata base and head must be JSON objects")
     base_sha = base.get("sha")
     head_sha = head.get("sha")
     if not isinstance(base_sha, str) or _SHA_RE.fullmatch(base_sha) is None:
@@ -73,11 +99,15 @@ def detect_stale_base_overlap(
     if not isinstance(head_sha, str) or _SHA_RE.fullmatch(head_sha) is None:
         raise ValueError("invalid head SHA")
 
-    pr_files = set(diff_sections(pr_diff))
+    pr_files = {
+        path for old, new in parse_patch_paths(pr_diff) for path in (old, new) if path
+    }
     if not pr_files:
         return ""
 
     comparison = get_json(f"repos/{repository}/compare/{head_sha}...{base_sha}")
+    if not isinstance(comparison, dict):
+        raise ValueError("comparison response must be a JSON object")
     status = comparison.get("status")
     ahead_by = comparison.get("ahead_by", 0)
     if (
@@ -88,8 +118,20 @@ def detect_stale_base_overlap(
     ):
         return ""
 
+    raw_files = comparison.get("files") or []
+    if not isinstance(raw_files, list):
+        raise ValueError("comparison files must be a list")
+    truncated = len(raw_files) >= COMPARE_FILES_CAP
+    if truncated:
+        print(
+            f"::warning::Base-branch comparison returned {len(raw_files)} files "
+            f"(GitHub's {COMPARE_FILES_CAP}-file Compare cap); stale-base overlap may be "
+            "incomplete.",
+            file=sys.stderr,
+        )
+
     base_files: set[str] = set()
-    for entry in comparison.get("files") or []:
+    for entry in raw_files:
         if not isinstance(entry, dict):
             continue
         for field in ("filename", "previous_filename"):
@@ -98,7 +140,7 @@ def detect_stale_base_overlap(
                 base_files.add(value)
 
     overlapping = sorted(pr_files & base_files)
-    if not overlapping:
+    if not overlapping and not truncated:
         return ""
 
     base_ref = base.get("ref") if isinstance(base.get("ref"), str) else ""
@@ -107,12 +149,14 @@ def detect_stale_base_overlap(
         base_ref=base_ref,
         base_sha=base_sha,
         overlapping_files=overlapping,
+        truncated=truncated,
     )
 
 
 def _github_json(endpoint: str) -> dict[str, Any]:
-    jq_filter = "{status, ahead_by, files: [.files[]? | {filename, previous_filename}]}"
-    output = subprocess.check_output(["gh", "api", endpoint, "--jq", jq_filter], text=True)
+    output = subprocess.check_output(
+        ["gh", "api", endpoint, "--jq", _COMPARE_JQ_FILTER], text=True
+    )
     return json.loads(output)
 
 
