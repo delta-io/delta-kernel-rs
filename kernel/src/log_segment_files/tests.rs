@@ -1692,6 +1692,7 @@ async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint() 
         files,
         target_version,
         retained_hint,
+        ..
     } = LogSegmentFiles::list_with_checkpoint_hint(
         LastCheckpointHint {
             version: v,
@@ -1744,6 +1745,7 @@ async fn missing_checkpoint_at_zero_recovers_without_a_backward_window() {
         files,
         target_version,
         retained_hint,
+        ..
     } = LogSegmentFiles::list_with_checkpoint_hint(
         LastCheckpointHint {
             version: 0,
@@ -1770,6 +1772,90 @@ async fn missing_checkpoint_at_zero_recovers_without_a_backward_window() {
     );
 }
 
+/// Only a missing version at or below the hint becomes `DELTA_MISSING_PART_FILES`, keeping the
+/// original error, including its backtrace wrapper, as the source.
+#[rstest]
+#[case::below_hint(KernelError::MissingVersion(1), true)]
+#[case::at_hint(KernelError::MissingVersion(3), true)]
+#[case::backtraced(KernelError::MissingVersion(1).with_backtrace(), true)]
+#[case::above_hint(KernelError::MissingVersion(4), false)]
+#[case::storage(KernelError::generic("permission denied"), false)]
+#[case::invalid_checkpoint(KernelError::invalid_checkpoint("bad checkpoint"), false)]
+fn missing_hinted_checkpoint_error_classifies_only_missing_replay_base(
+    #[case] error: KernelError,
+    #[case] classified: bool,
+) {
+    // GIVEN: a failure from rebuilding a snapshot whose hinted checkpoint 3 was missing.
+    let original = error.to_string();
+
+    // WHEN: classifying it.
+    let result = missing_hinted_checkpoint_error(3, error);
+
+    // THEN: only a missing replay base is classified, and the original error is preserved.
+    match result {
+        Ok(Error::Delta(error)) => {
+            assert!(classified);
+            assert_eq!(error.name(), "DELTA_MISSING_PART_FILES");
+            assert_eq!(error.parameters()[0].value(), "3");
+            let source = std::error::Error::source(&error)
+                .and_then(|e| e.downcast_ref::<KernelError>())
+                .unwrap();
+            assert_eq!(source.to_string(), original);
+        }
+        Err(error) => {
+            assert!(!classified);
+            assert_eq!(error.to_string(), original);
+        }
+        Ok(error) => panic!("unexpected classification {error:?}"),
+    }
+}
+
+/// When the log disappears after the first listing found commits at or after a missing hinted
+/// checkpoint, the recovery search itself fails and reports `DELTA_MISSING_PART_FILES`.
+#[tokio::test]
+async fn hint_recovery_search_failure_reports_missing_part_files() {
+    // GIVEN: the first listing sees commit 4 after the missing checkpoint 3; later listings see
+    // an empty log.
+    let (first, root) = create_storage(vec![(4, Commit, CommitSource::Filesystem)]).await;
+    let mut storage = CountingStorageHandler::new(first);
+    storage.subsequent = Some(create_storage(vec![]).await.0);
+
+    // WHEN: listing with the hint.
+    let result = LogSegmentFiles::list_with_checkpoint_hint(
+        LastCheckpointHint {
+            version: 3,
+            ..Default::default()
+        },
+        &storage,
+        &root,
+        /* log_tail */ vec![],
+        /* end_version */ None,
+        &SnapshotLoadMetricContext::for_test(),
+    );
+
+    // THEN: the search failure is classified with the hint version and keeps its native source.
+    // An empty recovery listing reports that version 0 cannot be reconstructed.
+    let Err(Error::Delta(error)) = result else {
+        panic!("expected DELTA_MISSING_PART_FILES");
+    };
+    assert_eq!(error.name(), "DELTA_MISSING_PART_FILES");
+    assert_eq!(
+        error
+            .parameters()
+            .iter()
+            .map(|p| (p.name(), p.value()))
+            .collect::<Vec<_>>(),
+        [("version", "3")]
+    );
+    let source = std::error::Error::source(&error)
+        .and_then(|e| e.downcast_ref::<KernelError>())
+        .map(KernelError::without_backtrace);
+    assert!(
+        matches!(source, Some(KernelError::MissingVersion(0))),
+        "unexpected source {source:?}"
+    );
+}
+
 /// With no checkpoint or commit at or after the hint, a latest read fails after one listing.
 #[tokio::test]
 async fn latest_recovery_fails_after_one_listing_without_a_commit_at_or_after_the_hint() {
@@ -1790,7 +1876,7 @@ async fn latest_recovery_fails_after_one_listing_without_a_commit_at_or_after_th
         &SnapshotLoadMetricContext::for_test(),
     );
     assert!(
-        matches!(result, Err(e) if matches!(e.without_backtrace(), KernelError::InvalidCheckpoint(message)
+        matches!(result, Err(Error::Kernel(e)) if matches!(e.without_backtrace(), KernelError::InvalidCheckpoint(message)
         if message == "Had a _last_checkpoint hint but didn't find any checkpoints"))
     );
     assert_eq!(counted.call_count(), 1);
@@ -1922,6 +2008,7 @@ async fn last_checkpoint_hint_applies_iff_it_names_the_selected_checkpoint(
         files: listed,
         target_version,
         retained_hint,
+        ..
     } = LogSegmentFiles::list_with_checkpoint_hint(
         hint,
         storage.as_ref(),
