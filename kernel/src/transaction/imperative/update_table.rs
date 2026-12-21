@@ -610,7 +610,6 @@ impl FilteredRowVisitor for DvUpdateDeletionVectorVisitor<'_> {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-
     use serde_json::json;
 
     use super::*;
