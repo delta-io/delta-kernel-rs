@@ -15,17 +15,22 @@ mod row_tracking;
 mod timestamp_ntz;
 mod variant;
 
+use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::sync::Arc;
 use std::time::Duration;
 
+use delta_kernel::arrow::array::{ArrayRef, Int32Array, StringArray};
+use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
+use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::schema::{
     ColumnMetadataKey, DataType, MetadataValue, StructField, StructType, schema_ref,
 };
 use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::{
-    TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
+    ColumnMappingMode, TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION,
+    TableFeature,
 };
 use delta_kernel::table_properties::{
     ParquetCompressionCodec, ParseIntervalError, TableProperties,
@@ -37,8 +42,8 @@ use delta_kernel::{Error, KernelError, KernelResult};
 use rstest::rstest;
 use serde_json::Value;
 use test_utils::{
-    assert_result_error_with_message, create_table_and_load_snapshot, test_table_setup,
-    test_table_setup_mt,
+    assert_result_error_with_message, create_table_and_load_snapshot, test_read, test_table_setup,
+    test_table_setup_mt, write_batch_to_table,
 };
 
 /// Helper to create a simple two-column schema for tests.
@@ -681,6 +686,13 @@ async fn test_create_table_txn_debug() -> delta_kernel::Result<()> {
 )]
 #[case("v2Checkpoint", TableFeature::V2Checkpoint, true, true, false)]
 #[case("variantType", TableFeature::VariantType, true, true, false)]
+#[case(
+    "timestampNtz",
+    TableFeature::TimestampWithoutTimezone,
+    true,
+    true,
+    false
+)]
 // ReaderWriter features (EnabledIf -- feature signal alone does not enable)
 #[case("variantShredding", TableFeature::VariantShredding, true, false, false)]
 #[case("deletionVectors", TableFeature::DeletionVectors, true, false, false)]
@@ -746,6 +758,63 @@ fn test_create_table_with_feature_signal(
         );
     }
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_create_table_with_iceberg_compat_v2_signal_alone_supports_it_without_enabling_it()
+-> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+
+    // WHEN: a table is created with only the IcebergCompatV2 support signal
+    create_table(&table_path, simple_schema()?, "Test/1.0", true)
+        .with_table_properties([("delta.feature.icebergCompatV2", "supported")])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    // THEN: the reloaded table supports IcebergCompatV2 and column mapping, enables neither, and
+    // has no mapping mode, physical names or IDs
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let table_config = snapshot.table_configuration();
+    assert!(table_config.is_feature_supported(&TableFeature::IcebergCompatV2));
+    assert!(table_config.is_feature_supported(&TableFeature::ColumnMapping));
+    // Readers must see column mapping too, so it is listed on both sides.
+    let protocol = table_config.protocol();
+    for features in [protocol.reader_features(), protocol.writer_features()] {
+        assert!(features.is_some_and(|f| f.contains(&TableFeature::ColumnMapping)));
+    }
+    assert!(!table_config.is_feature_enabled(&TableFeature::IcebergCompatV2));
+    assert!(!table_config.is_feature_enabled(&TableFeature::ColumnMapping));
+    assert_eq!(table_config.column_mapping_mode(), ColumnMappingMode::None);
+    assert!(
+        table_config
+            .table_properties()
+            .column_mapping_max_column_id
+            .is_none()
+    );
+    for field in snapshot.schema().fields() {
+        for key in [
+            ColumnMetadataKey::ColumnMappingId,
+            ColumnMetadataKey::ColumnMappingPhysicalName,
+        ] {
+            assert!(!field.metadata().contains_key(key.as_ref()), "{field:?}");
+        }
+    }
+
+    // AND: appending a data file to the reloaded table commits and reads back
+    let data = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef),
+        (
+            "value",
+            Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
+        ),
+    ])
+    .map_err(KernelError::from)?;
+    let snapshot =
+        write_batch_to_table(&snapshot, engine.as_ref(), data.clone(), HashMap::new()).await?;
+    assert_eq!(snapshot.version(), 1);
+    test_read(&ArrowEngineData::new(data), snapshot.table_root(), engine)?;
     Ok(())
 }
 

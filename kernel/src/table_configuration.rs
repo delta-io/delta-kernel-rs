@@ -37,13 +37,11 @@ use crate::table_features::V4_VALIDATOR;
 #[cfg(feature = "geo-type-in-dev")]
 use crate::table_features::validate_geospatial_feature_support;
 use crate::table_features::{
-    ColumnMappingMode, EnablementCheck, FeatureRequirement, FeatureType,
-    IcebergCompatValidationContext, KernelSupport, LEGACY_WRITER_FEATURES,
-    MAX_VALID_WRITER_VERSION, MIN_VALID_RW_VERSION, Operation, TABLE_FEATURES_MIN_READER_VERSION,
-    TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature, V2_VALIDATOR, V3_VALIDATOR,
-    check_reader_version_range, column_mapping_mode, extract_enabled_reader_features,
-    get_any_level_column_physical_name, snapshot_load_only, validate_iceberg_compat_if_needed,
-    validate_timestamp_ntz_feature_support,
+    ColumnMappingMode, EnablementCheck, FeatureLevel, FeatureRequirement,
+    IcebergCompatValidationContext, KernelSupport, MAX_VALID_WRITER_VERSION, MIN_VALID_RW_VERSION,
+    Operation, TableFeature, V2_VALIDATOR, V3_VALIDATOR, check_reader_version_range,
+    column_mapping_mode, get_any_level_column_physical_name, snapshot_load_only,
+    validate_iceberg_compat_if_needed, validate_timestamp_ntz_feature_support,
 };
 use crate::table_properties::{COLUMN_MAPPING_MODE, TableProperties};
 use crate::transforms::SchemaTransform as _;
@@ -968,10 +966,10 @@ impl TableConfiguration {
 
     /// Returns whether the protocol declares stable or preview collation support.
     pub(crate) fn has_collations_feature(&self) -> bool {
-        self.protocol.has_table_feature(&TableFeature::Collations)
+        self.protocol.supports_feature(&TableFeature::Collations)
             || self
                 .protocol
-                .has_table_feature(&TableFeature::CollationsPreview)
+                .supports_feature(&TableFeature::CollationsPreview)
     }
 
     /// Returns `true` if the schema has generation expressions.
@@ -1119,8 +1117,20 @@ impl TableConfiguration {
 
     /// Validates that all feature requirements for a given feature are satisfied.
     fn validate_feature_requirements(&self, feature: &TableFeature) -> Result<()> {
-        for req in feature.info().feature_requirements {
+        let level = if self.is_feature_enabled(feature) {
+            FeatureLevel::Enabled
+        } else {
+            FeatureLevel::Supported
+        };
+        let info = feature.info();
+        for req in info.direct_requirements(level) {
             match req {
+                // An enabled feature that also needs `dep` enabled reports that stronger rule.
+                FeatureRequirement::Supported(dep)
+                    if level == FeatureLevel::Enabled
+                        && info.requirements_when_enabled.iter().any(
+                            |rule| matches!(rule, FeatureRequirement::Enabled(d) if d == dep),
+                        ) => {}
                 FeatureRequirement::Supported(dep) => {
                     require!(
                         self.is_feature_supported(dep),
@@ -1198,37 +1208,6 @@ impl TableConfiguration {
         self.validate_feature_requirements(feature)
     }
 
-    /// Returns all reader features enabled for this table based on protocol version.
-    /// For table features protocol (v3), returns the explicit reader_features list.
-    /// For legacy protocol (v1-2), infers features from the version number.
-    fn get_enabled_reader_features(&self) -> Vec<TableFeature> {
-        extract_enabled_reader_features(&self.protocol)
-    }
-
-    /// Returns all writer features enabled for this table based on protocol version.
-    /// For table features protocol (v7), returns the explicit writer_features list.
-    /// For legacy protocol (v1-6), infers features from the version number.
-    fn get_enabled_writer_features(&self) -> Vec<TableFeature> {
-        match self.protocol.min_writer_version() {
-            TABLE_FEATURES_MIN_WRITER_VERSION => {
-                // Table features writer: use explicit writer_features list
-                self.protocol
-                    .writer_features()
-                    .map(|f| f.to_vec())
-                    .unwrap_or_default()
-            }
-            v if (1..=6).contains(&v) => {
-                // Legacy writer: infer features from version
-                LEGACY_WRITER_FEATURES
-                    .iter()
-                    .filter(|f| f.is_valid_for_legacy_writer(v))
-                    .cloned()
-                    .collect()
-            }
-            _ => Vec::new(),
-        }
-    }
-
     /// Returns `Ok` if the kernel supports the given operation on this table. This checks that
     /// the protocol's features are all supported for the requested operation type.
     ///
@@ -1254,9 +1233,10 @@ impl TableConfiguration {
     /// log maintenance call this because they don't go through the scan and write checks.
     pub(crate) fn ensure_no_load_only_features(&self) -> KernelResult<()> {
         let mut features = self
-            .get_enabled_writer_features()
+            .protocol
+            .supported_writer_features()
             .into_iter()
-            .chain(self.get_enabled_reader_features());
+            .chain(self.protocol.supported_reader_features());
         match features.find(TableFeature::is_load_only) {
             Some(feature) => Err(KernelError::unsupported(format!(
                 "Feature '{feature}' is not supported"
@@ -1270,7 +1250,7 @@ impl TableConfiguration {
         check_reader_version_range(&self.protocol)?;
 
         // Check all enabled reader features have kernel support
-        for feature in self.get_enabled_reader_features() {
+        for feature in self.protocol.supported_reader_features() {
             self.check_feature_support(&feature, operation)?;
         }
 
@@ -1296,10 +1276,9 @@ impl TableConfiguration {
             ))));
         }
 
-        // Check all enabled writer features have kernel support
-        // TODO(#3769): This validates requirements of supported-but-not-enabled features too,
-        // which is stricter than the protocol.
-        for feature in self.get_enabled_writer_features() {
+        // TODO(#3769): Move enablement-only requirements from `requirements_when_supported` to
+        // `requirements_when_enabled`.
+        for feature in self.protocol.supported_writer_features() {
             self.check_feature_support(&feature, Operation::Write)?;
         }
 
@@ -1389,71 +1368,11 @@ impl TableConfiguration {
         self.is_feature_supported(&TableFeature::RowTracking) && !self.is_row_tracking_suspended()
     }
 
-    /// Returns true if the protocol uses legacy reader version (< 3)
-    #[allow(dead_code)]
-    fn is_legacy_reader_version(&self) -> bool {
-        self.protocol.min_reader_version() < TABLE_FEATURES_MIN_READER_VERSION
-    }
-
-    /// Returns true if the protocol uses legacy writer version (< 7)
-    #[allow(dead_code)]
-    fn is_legacy_writer_version(&self) -> bool {
-        self.protocol.min_writer_version() < TABLE_FEATURES_MIN_WRITER_VERSION
-    }
-
-    /// Helper to check if a feature is present in a feature list.
-    fn has_feature(features: Option<&[TableFeature]>, feature: &TableFeature) -> bool {
-        features
-            .map(|features| features.contains(feature))
-            .unwrap_or(false)
-    }
-
-    /// Helper method to check if a feature is supported.
-    /// This checks protocol versions and feature lists but does NOT check enablement properties.
+    /// Returns whether the protocol supports `feature`, by version or by name. Does not check
+    /// enablement properties.
     #[internal_api]
     pub(crate) fn is_feature_supported(&self, feature: &TableFeature) -> bool {
-        let info = feature.info();
-        let min_legacy_version = info.min_legacy_version.as_ref();
-        let min_reader_version =
-            min_legacy_version.map_or(TABLE_FEATURES_MIN_READER_VERSION, |v| v.reader);
-        let min_writer_version =
-            min_legacy_version.map_or(TABLE_FEATURES_MIN_WRITER_VERSION, |v| v.writer);
-        match info.feature_type {
-            FeatureType::WriterOnly => {
-                if self.is_legacy_writer_version() {
-                    // Legacy writer: protocol writer version meets minimum requirement
-                    self.protocol.min_writer_version() >= min_writer_version
-                } else {
-                    // Table features writer: feature is in writer_features list
-                    Self::has_feature(self.protocol.writer_features(), feature)
-                }
-            }
-            FeatureType::ReaderWriter => {
-                let reader_supported = if self.is_legacy_reader_version() {
-                    // Legacy reader: protocol reader version meets minimum requirement
-                    self.protocol.min_reader_version() >= min_reader_version
-                } else {
-                    // Reader-supported if the feature is in reader_features, or it is a legacy
-                    // ReaderWriter feature (only ColumnMapping) whose minimum reader version is
-                    // met. The second case stays compatible with tables a past delta-spark bug
-                    // created with ReaderWriter features in writerFeatures only, absent from
-                    // readerFeatures.
-                    Self::has_feature(self.protocol.reader_features(), feature)
-                        || feature.is_valid_for_legacy_reader(self.protocol.min_reader_version())
-                };
-
-                let writer_supported = if self.is_legacy_writer_version() {
-                    // Legacy writer: protocol writer version meets minimum requirement
-                    self.protocol.min_writer_version() >= min_writer_version
-                } else {
-                    // Table features writer: feature is in writer_features list
-                    Self::has_feature(self.protocol.writer_features(), feature)
-                };
-
-                reader_supported && writer_supported
-            }
-            FeatureType::Unknown => Self::has_feature(self.protocol.writer_features(), feature),
-        }
+        self.protocol.supports_feature(feature)
     }
 
     /// Generic method to check if a feature is enabled.
@@ -4284,7 +4203,8 @@ mod test {
         }
     }
 
-    // `validate_feature_requirements` reads only `feature_requirements`, which is compiled
+    // `validate_feature_requirements` reads only the `requirements_when_supported` and
+    // `requirements_when_enabled` rules, which are compiled
     // regardless of the `adaptive-metadata-in-dev` gate, so these cases run in the default build.
     // See the adaptiveMetadata RFC (delta-io/delta#6978) for the enablement rules being checked.
     #[rstest]
@@ -4696,11 +4616,18 @@ mod test {
             TableFeature::IcebergCompatV3 => ENABLE_ICEBERG_COMPAT_V3,
             ref other => panic!("unexpected feature in iceberg-compat exclusion test: {other:?}"),
         };
-        // V3 also requires Column mapping and RowTracking enabled; enable them unconditionally so
-        // V3 cases reach the mutual-exclusion check.
+        // Exclusions apply to an enabled feature. V3 also requires Column mapping and RowTracking
+        // enabled; enable them unconditionally so V3 cases reach the mutual-exclusion check.
+        let enable_property = match feature_to_enable {
+            TableFeature::IcebergCompatV1 => ENABLE_ICEBERG_COMPAT_V1,
+            TableFeature::IcebergCompatV2 => ENABLE_ICEBERG_COMPAT_V2,
+            TableFeature::IcebergCompatV3 => ENABLE_ICEBERG_COMPAT_V3,
+            ref other => panic!("unexpected feature in iceberg-compat exclusion test: {other:?}"),
+        };
         let config = MockTableConfigurationBuilder::new()
             .with_schema(test_schema_flat_with_column_mapping())
             .with_properties([
+                (enable_property, "true"),
                 (conflicting_enable_property, "true"),
                 (ENABLE_ROW_TRACKING, "true"),
             ])
@@ -4724,7 +4651,8 @@ mod test {
         );
     }
 
-    // V2's feature_requirements: ColumnMapping enabled, and V1/V3/DeletionVectors not enabled.
+    // Supported V2 needs columnMapping support. Enabled V2 also needs columnMapping enabled and
+    // V1/V3/DeletionVectors not enabled.
     #[rstest]
     #[case::column_mapping_not_supported(
         &[(ENABLE_ICEBERG_COMPAT_V2, "true")],
@@ -4732,6 +4660,24 @@ mod test {
         vec![],
         vec![TableFeature::IcebergCompatV2],
         Some("requires 'columnMapping' to be enabled"),
+    )]
+    #[case::disabled_without_column_mapping_support(
+        &[],
+        None,
+        vec![],
+        vec![TableFeature::IcebergCompatV2],
+        Some("requires 'columnMapping' to be supported"),
+    )]
+    #[case::disabled_v2_allows_enabled_deletion_vectors_with_mapping_disabled(
+        &[(ENABLE_DELETION_VECTORS, "true")],
+        None,
+        vec![TableFeature::ColumnMapping, TableFeature::DeletionVectors],
+        vec![
+            TableFeature::IcebergCompatV2,
+            TableFeature::ColumnMapping,
+            TableFeature::DeletionVectors,
+        ],
+        None,
     )]
     #[case::column_mapping_mode_none(
         &[(ENABLE_ICEBERG_COMPAT_V2, "true")],
@@ -4833,10 +4779,8 @@ mod test {
         assert_result_error_with_message(result, "does not support type");
     }
 
-    /// IcebergCompatV2 implies partition-column materialization and the `numRecords` stat
-    /// requirement, matching V3.
     #[test]
-    fn test_iceberg_compat_v2_implies_materialization_and_num_records() {
+    fn test_enabled_iceberg_compat_v2_requires_materialization_and_num_records() {
         let v2 = MockTableConfigurationBuilder::new()
             .with_schema(test_schema_flat_with_column_mapping())
             .with_properties([(ENABLE_ICEBERG_COMPAT_V2, "true")])

@@ -1380,15 +1380,12 @@ mod tests {
         // features), v2's metadata, v2's ICT.
         assert_eq!(crc.version, 2);
         assert_eq!(crc.protocol.min_writer_version(), 7);
-        assert!(crc.protocol.has_table_feature(&TableFeature::RowTracking));
+        assert!(crc.protocol.supports_feature(&TableFeature::RowTracking));
         assert!(
             crc.protocol
-                .has_table_feature(&TableFeature::InCommitTimestamp)
+                .supports_feature(&TableFeature::InCommitTimestamp)
         );
-        assert!(
-            crc.protocol
-                .has_table_feature(&TableFeature::DomainMetadata)
-        );
+        assert!(crc.protocol.supports_feature(&TableFeature::DomainMetadata));
         assert_eq!(crc.metadata.id(), "id-2");
         assert_eq!(crc.in_commit_timestamp_opt, Some(9999));
 
