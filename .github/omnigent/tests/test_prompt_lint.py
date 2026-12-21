@@ -56,9 +56,9 @@ class PromptLintTest(unittest.TestCase):
         return files
 
     def test_extract_repo_paths_detects_missing_paths_and_skips_fences(self) -> None:
-        # GIVEN: sample prompt text with a valid path, a path:line ref, a missing path, and a fence.
+        # GIVEN: sample text with valid, line-suffixed, trailing-slash, wildcard, missing, fenced.
         sample = (
-            "Read `AGENTS.md` and `kernel/src/error.rs:10-20`.\n"
+            "Read `AGENTS.md`, `kernel/tests/`, `kernel/src/*.rs`, and `kernel/src/error.rs:10-20`.\n"
             "Missing `kernel/src/does_not_exist.rs`.\n"
             "```text\n`kernel/src/fenced_example.rs`\n```\n"
         )
@@ -66,10 +66,10 @@ class PromptLintTest(unittest.TestCase):
         # WHEN: extracting repository paths outside fenced code blocks.
         extracted = _extract_repo_paths(sample)
 
-        # THEN: unfenced paths (with line suffixes stripped) are returned and fenced ones skipped.
+        # THEN: unfenced non-wildcard paths (normalized) are returned and fenced/wildcard skipped.
         self.assertEqual(
             extracted,
-            ["AGENTS.md", "kernel/src/error.rs", "kernel/src/does_not_exist.rs"],
+            ["AGENTS.md", "kernel/tests", "kernel/src/error.rs", "kernel/src/does_not_exist.rs"],
         )
 
     def test_all_reviewer_symlinks_resolve_inside_repo(self) -> None:
@@ -86,19 +86,15 @@ class PromptLintTest(unittest.TestCase):
                 self.assertTrue(resolved.is_file() or resolved.is_dir())
                 self.assertTrue(resolved.is_relative_to(REPO_ROOT))
 
-    def test_all_prompt_placeholders_resolve_to_shared_blocks(self) -> None:
-        known_shared = {path.stem for path in SHARED_DIR.glob("*.md")}
-        self.assertTrue(known_shared)
+    def test_all_prompts_expand_cleanly_with_prepare_reviewer(self) -> None:
+        expanded_any = False
         for prompt_path in self._prompt_files():
             text = prompt_path.read_text(encoding="utf-8")
-            for _, line, fence in markdown_lines(text):
-                if fence is not None:
-                    continue
-                match = prepare_reviewer._PLACEHOLDER_LINE.match(line.rstrip("\r\n"))
-                if match is not None:
-                    name = match.group(1)
-                    with self.subTest(prompt=prompt_path.name, placeholder=name):
-                        self.assertIn(name, known_shared)
+            with self.subTest(prompt=prompt_path.name):
+                expanded = prepare_reviewer.expand_instructions(text, SHARED_DIR)
+                if expanded != text:
+                    expanded_any = True
+        self.assertTrue(expanded_any)
 
     def test_read_only_ci_prompts_omit_forbidden_tokens(self) -> None:
         for prompt_path in self._prompt_files():
@@ -108,14 +104,18 @@ class PromptLintTest(unittest.TestCase):
                     self.assertNotIn(token, text)
 
     def test_backtick_repo_paths_in_reviewer_prompts_exist(self) -> None:
+        extracted_by_file: dict[str, list[str]] = {}
         for prompt_path in self._prompt_files():
             text = prompt_path.read_text(encoding="utf-8")
-            for rel in _extract_repo_paths(text):
+            paths = _extract_repo_paths(text)
+            extracted_by_file[prompt_path.name] = paths
+            for rel in paths:
                 with self.subTest(prompt=prompt_path.name, path=rel):
                     self.assertTrue(
                         (REPO_ROOT / rel).exists(),
                         f"{prompt_path.relative_to(REPO_ROOT)} references missing path `{rel}`",
                     )
+        self.assertIn("AGENTS/testing.md", extracted_by_file.get("test-coverage-reviewer.md", []))
 
 
 if __name__ == "__main__":
