@@ -18,6 +18,8 @@ use delta_kernel::kernel_predicates::{
 use delta_kernel::schema::{
     ArrayType, DataType, IntervalDayToSecondType, IntervalYearToMonthType, MapType, schema_ref,
 };
+#[cfg(feature = "float16-in-dev")]
+use half::f16;
 
 use crate::expressions::{SharedExpression, SharedPredicate};
 use crate::handle::Handle;
@@ -133,6 +135,10 @@ pub unsafe extern "C" fn get_testing_kernel_expression() -> Handle<SharedExpress
         col!("col"),
         lit(i8::MAX),
         lit(i8::MIN),
+        #[cfg(feature = "float16-in-dev")]
+        lit(f16::MAX),
+        #[cfg(feature = "float16-in-dev")]
+        lit(f16::MIN),
         lit(f32::MAX),
         lit(f32::MIN),
         lit(f64::MAX),
@@ -267,6 +273,8 @@ pub unsafe extern "C" fn get_simple_testing_kernel_expression() -> Handle<Shared
         lit(42i32),
         lit(100i64),
         lit(2.5f64), // Using 2.5 to avoid clippy::approx_constant warning
+        #[cfg(feature = "float16-in-dev")]
+        lit(f16::from_f32(2.5)),
         lit(true),
         lit(false),
         lit("test string"),
@@ -284,6 +292,8 @@ pub unsafe extern "C" fn get_simple_testing_kernel_expression() -> Handle<Shared
         null_lit(DataType::decimal(10, 5).unwrap()),
         null_lit(DataType::INTERVAL_YEAR_MONTH),
         null_lit(DataType::INTERVAL_DAY_TIME),
+        #[cfg(feature = "float16-in-dev")]
+        null_lit(DataType::FLOAT16),
         Expr::binary(BinaryExpressionOp::Plus, lit(10), lit(20)),
         Expr::binary(BinaryExpressionOp::Minus, lit(50), lit(30)),
         Expr::binary(BinaryExpressionOp::Multiply, lit(5), lit(6)),

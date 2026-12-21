@@ -115,6 +115,8 @@ pub(crate) fn ensure_supported(field: &StructField) -> KernelResult<()> {
         | &DataType::STRING
         | &DataType::BINARY
         | &DataType::DATE => true,
+        #[cfg(feature = "float16-in-dev")]
+        &DataType::FLOAT16 => true,
         DataType::Array(array) => {
             array.element_type() == &DataType::STRING && !array.contains_null()
         }
@@ -165,6 +167,8 @@ fn read_scalar<'a>(
         &DataType::SHORT => getter.get_short(row, name)?.map(Scalar::Short),
         &DataType::INTEGER => getter.get_int(row, name)?.map(Scalar::Integer),
         &DataType::LONG => getter.get_long(row, name)?.map(Scalar::Long),
+        #[cfg(feature = "float16-in-dev")]
+        &DataType::FLOAT16 => getter.get_float16(row, name)?.map(Scalar::Float16),
         &DataType::FLOAT => getter.get_float(row, name)?.map(Scalar::Float),
         &DataType::DOUBLE => getter.get_double(row, name)?.map(Scalar::Double),
         &DataType::DATE => getter.get_date(row, name)?.map(Scalar::Date),
@@ -216,8 +220,13 @@ fn read_scalar<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "float16-in-dev")]
+    use half::f16;
+
     use super::*;
     use crate::arrow::array::Date32Array;
+    #[cfg(feature = "float16-in-dev")]
+    use crate::arrow::array::Float16Array;
 
     #[test]
     fn dates_preserve_values_and_nulls() -> KernelResult<()> {
@@ -232,6 +241,25 @@ mod tests {
                 Scalar::Date(-1),
                 Scalar::Date(0),
                 Scalar::Null(DataType::DATE)
+            ]
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "float16-in-dev")]
+    #[test]
+    fn float16_preserves_values_and_nulls() -> KernelResult<()> {
+        let values = Float16Array::from(vec![Some(f16::from_f32(-1.5)), Some(f16::ZERO), None]);
+        let field = StructField::nullable("value", DataType::FLOAT16);
+        ensure_supported(&field)?;
+        assert_eq!(
+            (0..values.len())
+                .map(|row| read_scalar(&values, row, &field))
+                .collect::<KernelResult<Vec<_>>>()?,
+            vec![
+                Scalar::Float16(f16::from_f32(-1.5)),
+                Scalar::Float16(f16::ZERO),
+                Scalar::Null(DataType::FLOAT16),
             ]
         );
         Ok(())

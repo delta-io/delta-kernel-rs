@@ -1684,6 +1684,8 @@ fn evaluator_accepts_round_trippable_arrow_representations() {
         DataType::Int8,
         DataType::UInt8,
         DataType::Null,
+        #[cfg(feature = "float16-in-dev")]
+        DataType::Float16,
         DataType::Float32,
         DataType::Float64,
         DataType::Boolean,
@@ -1748,6 +1750,26 @@ fn assert_top_level_type_compatible(expected_type: KernelDataType, data_type: Da
 #[case::container_and_primitive(empty_struct_type(), DataType::Int32)]
 #[case::different_container_kinds(kernel_int_array_type(), arrow_int_string_map_type())]
 fn evaluator_rejects_incompatible_top_level_container_types(
+    #[case] expected_type: KernelDataType,
+    #[case] data_type: DataType,
+) {
+    let expected_schema =
+        Arc::new(StructType::try_new([StructField::nullable("value", expected_type)]).unwrap());
+    let data_schema = Schema::new(vec![Field::new("value", data_type, true)]);
+
+    assert_result_error_with_message(
+        validate_data_schema_top_level(&expected_schema, &data_schema),
+        "Expected schema type for 'value' does not match the data schema type",
+    );
+}
+
+#[cfg(feature = "float16-in-dev")]
+#[rstest]
+#[case::float16_from_float32(KernelDataType::FLOAT16, DataType::Float32)]
+#[case::float16_from_float64(KernelDataType::FLOAT16, DataType::Float64)]
+#[case::float16_from_int16(KernelDataType::FLOAT16, DataType::Int16)]
+#[case::float_from_float16(KernelDataType::FLOAT, DataType::Float16)]
+fn evaluator_rejects_incompatible_float16_types(
     #[case] expected_type: KernelDataType,
     #[case] data_type: DataType,
 ) {

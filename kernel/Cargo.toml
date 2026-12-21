@@ -44,6 +44,7 @@ chrono-tz = { version = "0.10.4", optional = true }
 crc = "3.2.2"
 derive_more = { version = "~2.1", default-features = false, features = ["constructor", "deref", "from"] }
 futures = { version = "0.3", optional = true }
+half = { version = "2.7.1", features = ["serde"], optional = true }
 indexmap = "2.10.0"
 itertools = "0.14"
 percent-encoding = "2"
@@ -139,6 +140,10 @@ adaptive-metadata-in-dev = []
 # Experimental, temporary, test-only feature flag guarding the in-progress geospatial
 # (geometry/geography) type work. TODO(#2949): remove once full geo support ships.
 geo-type-in-dev = []
+# Experimental float16 primitive type and `float16-dev` table feature.
+# Enabling this maps Arrow `Float16` columns to `DataType::FLOAT16` instead of rejecting them,
+# so tables created from such schemas require the `float16-dev` table feature.
+float16-in-dev = ["dep:half", "test_utils/float16-in-dev"]
 # Enables experimental user-defined schema types.
 udt-in-dev = []
 # Enables shared Arrow-based engine support modules (arrow_data, arrow_expression,

@@ -73,6 +73,9 @@ impl_to_data_type!(
     (bool, DataType::BOOLEAN)
 );
 
+#[cfg(feature = "float16-in-dev")]
+impl_to_data_type!((half::f16, DataType::FLOAT16));
+
 // ToDataType impl for non-nullable array types
 impl<T: ToDataType> ToDataType for Vec<T> {
     fn to_data_type() -> DataType {

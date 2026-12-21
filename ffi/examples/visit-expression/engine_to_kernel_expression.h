@@ -29,6 +29,16 @@ uintptr_t convert_engine_to_kernel_literal(
       return visit_expression_literal_short(state, lit->value.short_data);
     case Byte:
       return visit_expression_literal_byte(state, lit->value.byte_data);
+    case Float16: {
+      ExternResultusize result =
+          visit_expression_literal_float16(state, lit->value.float16_bits, &error_allocators);
+      if (result.tag == Errusize) {
+        print_error("visit_expression_literal_float16 failed", (Error*)result.err);
+        free_error((Error*)result.err);
+        abort();
+      }
+      return result.ok;
+    }
     case Float:
       return visit_expression_literal_float(state, lit->value.float_data);
     case Double:

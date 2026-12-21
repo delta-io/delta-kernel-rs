@@ -7,6 +7,7 @@ option(
   GEO_TYPE_IN_DEV
   "Register the geometry/geography schema test. Requires delta_kernel_ffi built with --features geo-type-in-dev."
   OFF)
+option(FLOAT16_IN_DEV "Register the float16 projection test. Requires delta_kernel_ffi built with --features float16-in-dev." OFF)
 add_executable(read_table read_table.c arrow.c ../common/kernel_utils.c)
 target_compile_definitions(read_table PUBLIC DEFINE_DEFAULT_ENGINE_BASE)
 target_include_directories(read_table PUBLIC 
@@ -68,6 +69,10 @@ add_test(NAME commit_range_commit_files_basic_partitioned
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/read-table-testing/run_commit_range_commit_files_test.sh"
   "${CMAKE_CURRENT_SOURCE_DIR}/../../../acceptance/workloads/reads_oss_partitioned/delta/"
   "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/read-table-testing/expected-data/commit-range-commit-files-basic-partitioned.expected")
+# Projecting a float16 column sends it back through the engine-to-kernel schema visitor.
+if(FLOAT16_IN_DEV)
+  add_test(NAME read_projected_float16 COMMAND ${TestRunner} ${KernelTestPath}/float16/ ${ExpectedPath}/float16-cols.expected -cid,f16)
+endif()
 if(GEO_TYPE_IN_DEV)
   target_compile_definitions(read_table PUBLIC DEFINE_GEO_TYPE_IN_DEV)
   add_test(NAME read_and_print_geo COMMAND ${TestRunner} ${KernelTestPath}/table-with-geo/ ${ExpectedPath}/table-with-geo.expected)

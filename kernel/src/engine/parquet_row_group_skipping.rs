@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Days};
 use delta_kernel_derive::internal_api;
+#[cfg(feature = "float16-in-dev")]
+use half::f16;
 use tracing::trace;
 
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
@@ -196,6 +198,24 @@ fn extract_min_scalar(data_type: &DataType, column: &ColumnChunkMetaData) -> Opt
         (PrimitiveType::Short, _) => return None,
         (PrimitiveType::Byte, Statistics::Int32(s)) => (*s.min_opt()? as i8).into(),
         (PrimitiveType::Byte, _) => return None,
+        // Deprecated min/max fields were ordered by raw bytes, which is wrong for IEEE half
+        // floats, and an unannotated FLBA(2) column holds no float16 ordering at all. Parquet
+        // footer min/max also omit NaNs, while Arrow uses total ordering, so bounds are only safe
+        // when the footer proves zero NaNs.
+        #[cfg(feature = "float16-in-dev")]
+        (PrimitiveType::Float16, s)
+            if s.is_min_max_deprecated()
+                || !has_zero_nans(s)
+                || column.column_descr().logical_type_ref() != Some(&LogicalType::Float16) =>
+        {
+            return None;
+        }
+        #[cfg(feature = "float16-in-dev")]
+        (PrimitiveType::Float16, Statistics::FixedLenByteArray(b)) => {
+            float16_from_bytes(b.min_bytes_opt())?
+        }
+        #[cfg(feature = "float16-in-dev")]
+        (PrimitiveType::Float16, _) => return None,
         (PrimitiveType::Float, Statistics::Float(s)) => s.min_opt()?.into(),
         (PrimitiveType::Float, _) => return None,
         (PrimitiveType::Double, Statistics::Double(s)) => s.min_opt()?.into(),
@@ -251,6 +271,24 @@ fn extract_max_scalar(data_type: &DataType, column: &ColumnChunkMetaData) -> Opt
         (PrimitiveType::Short, _) => return None,
         (PrimitiveType::Byte, Statistics::Int32(s)) => (*s.max_opt()? as i8).into(),
         (PrimitiveType::Byte, _) => return None,
+        // Deprecated min/max fields were ordered by raw bytes, which is wrong for IEEE half
+        // floats, and an unannotated FLBA(2) column holds no float16 ordering at all. Parquet
+        // footer min/max also omit NaNs, while Arrow uses total ordering, so bounds are only safe
+        // when the footer proves zero NaNs.
+        #[cfg(feature = "float16-in-dev")]
+        (PrimitiveType::Float16, s)
+            if s.is_min_max_deprecated()
+                || !has_zero_nans(s)
+                || column.column_descr().logical_type_ref() != Some(&LogicalType::Float16) =>
+        {
+            return None;
+        }
+        #[cfg(feature = "float16-in-dev")]
+        (PrimitiveType::Float16, Statistics::FixedLenByteArray(b)) => {
+            float16_from_bytes(b.max_bytes_opt())?
+        }
+        #[cfg(feature = "float16-in-dev")]
+        (PrimitiveType::Float16, _) => return None,
         (PrimitiveType::Float, Statistics::Float(s)) => s.max_opt()?.into(),
         (PrimitiveType::Float, _) => return None,
         (PrimitiveType::Double, Statistics::Double(s)) => s.max_opt()?.into(),
@@ -618,6 +656,29 @@ fn extract_max_i64(stats: &Statistics) -> Option<i64> {
         Statistics::Int64(s) => Some(*s.max_opt()?),
         Statistics::Int32(s) => Some(i64::from(*s.max_opt()?)),
         _ => None,
+    }
+}
+
+#[cfg(feature = "float16-in-dev")]
+fn float16_from_bytes(bytes: Option<&[u8]>) -> Option<Scalar> {
+    let bytes: [u8; 2] = bytes?.try_into().ok()?;
+    Some(Scalar::Float16(f16::from_le_bytes(bytes)))
+}
+
+/// Returns whether footer statistics prove that the column chunk contains zero NaN values.
+///
+/// Parquet `nan_count` requires `parquet` 60 (`arrow-60`); under older versions the count is
+/// unavailable, so NaN absence cannot be established.
+#[cfg(feature = "float16-in-dev")]
+fn has_zero_nans(stats: &Statistics) -> bool {
+    #[cfg(feature = "arrow-60")]
+    {
+        stats.nan_count_opt() == Some(0)
+    }
+    #[cfg(not(feature = "arrow-60"))]
+    {
+        let _ = stats;
+        false
     }
 }
 
