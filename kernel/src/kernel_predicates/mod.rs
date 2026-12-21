@@ -443,10 +443,8 @@ pub trait KernelPredicateEvaluator {
     ///
     /// To prevent wrong data skipping, the predicate evaluator always returns NULL for a NULL check
     /// over anything except for literals and columns with known values. So we must push the NULL
-    /// check down through supported operations (AND, null-intolerant comparisons like `<`, `!=`,
-    /// etc, and `[NOT] IN` over a nonempty literal list, since a NULL column satisfies neither
-    /// form; empty lists don't qualify because `NULL NOT IN []` is true) until it reaches columns
-    /// and literals where it can do some good, e.g.:
+    /// check down through supported operations (listed below) until it reaches columns and
+    /// literals where it can do some good, e.g.:
     ///
     /// ```text
     /// WHERE a < 10 AND (b < 20 OR c < 30)
@@ -475,6 +473,14 @@ pub trait KernelPredicateEvaluator {
     ///   (a IS NOT NULL AND 10 IS NOT NULL AND a < 10) AND
     ///   (b < 20 OR c < 30)
     /// ```
+    ///
+    /// The push-down supports these operations:
+    ///
+    /// - AND, which pushes the NULL check into each of its children.
+    /// - Null-intolerant comparisons like `<`, `!=`, etc, which NULL-check both operands.
+    /// - `<col> [NOT] IN <list>` over a nonempty literal list, which NULL-checks the column. A NULL
+    ///   column satisfies neither `IN` nor `NOT IN` for such a list. An empty list does not
+    ///   qualify, because `NULL NOT IN []` is TRUE.
     ///
     /// Any time the push-down reaches an operator that does not support push-down (such as OR), we
     /// simply drop the NULL check. This way, the top-level NULL check only applies to
