@@ -1,4 +1,4 @@
-"""Verify a completed AI review and its feedback, then approve the PR as a GitHub App."""
+"""Verify a completed AI review and its feedback, approve as a GitHub App, or dismiss stale stamps."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from finding_publication import GitHub, strip_out_of_scope_sections
+from finding_publication import GitHub, PublicationError, strip_out_of_scope_sections
 from review_history import DEFAULT_TRUSTED_BOT_LOGINS
 from review_publish import BOT_MARKER, REVISION_MARKER
 from review_scope import declared_parent_number
@@ -634,36 +634,168 @@ def verify(repo, number, head, base):
     return {"fingerprint": result}
 
 
+def _is_verdict_bot_approval(state, author, author_type, login):
+    """Return True when a review is an active APPROVED review by the verdict App bot."""
+    return state == "APPROVED" and author_type == "Bot" and author == login
+
+
+def _list_verdict_approvals(github, repo, number, login):
+    """Return active APPROVED reviews authored by the verdict App bot on this PR."""
+    return [
+        review
+        for page in github.pages(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
+        for review in page
+        if _is_verdict_bot_approval(
+            review.get("state"), (review.get("user") or {}).get("login"),
+            (review.get("user") or {}).get("type"), login,
+        )
+    ]
+
+
+def _dismiss_review(github, repo, number, review_id, message):
+    """Dismiss a single PR review by ID."""
+    github.write(
+        "PUT", f"repos/{repo}/pulls/{number}/reviews/{review_id}/dismissals",
+        {"message": message},
+    )
+
+
 def approve(repo, number, head, base):
     """Submit the App's approval if the discussion is unchanged since verification.
 
-    Exits non-zero if the PR or its discussion changed, so the job fails visibly.
+    Rechecks the live PR head after posting (and on ambiguous POST errors) and self-dismisses any
+    approval created for `head` if the head moved or cannot be confirmed. Exits non-zero if the PR
+    or its discussion changed, so the job fails visibly.
     """
     print(f"Rechecking PR #{number} ({head[:8]}) before approving.")
     discussion = snapshot(repo, number, head, base)
     if discussion is None or fingerprint(discussion) != os.environ["VERIFIED_DISCUSSION"]:
         sys.exit("Approval failed: the PR or its discussion changed during verification.")
     login = os.environ["APP_SLUG"] + "[bot]"
-    if any(c["id"].startswith("review-") and c["author"] == login and
-           c.get("state") == "APPROVED" and c.get("commit_id") == head
+    if any(c["id"].startswith("review-")
+           and _is_verdict_bot_approval(c.get("state"), c.get("author"), c.get("author_type"),
+                                        login)
+           and c.get("commit_id") == head
            for c in discussion["comments"]):
         print(f"Already approved at {head[:8]}; skipping duplicate review.")
         return
-    GitHub().write("POST", f"repos/{repo}/pulls/{number}/reviews", {
-        "event": "APPROVE", "commit_id": head,
-        "body": f"Verified the resolved review feedback against `{head}`. "
-                f"[AI PR Verdict]({os.environ['RUN_URL']}).",
-    })
-    print(f"Posted App approval for {head[:8]}.")
+    github = GitHub()
+    post_error = None
+    posted = None
+    try:
+        posted = github.write("POST", f"repos/{repo}/pulls/{number}/reviews", {
+            "event": "APPROVE", "commit_id": head,
+            "body": f"Verified the resolved review feedback against `{head}`. "
+                    f"[AI PR Verdict]({os.environ['RUN_URL']}).",
+        })
+        print(f"Posted App approval for {head[:8]}.")
+    except PublicationError as error:
+        if not error.ambiguous:
+            print(f"Approval POST rejected for {head[:8]}: {error}")
+            raise
+        post_error = error
+        print(f"Approval POST failed ambiguously for {head[:8]}: {error}")
+
+    try:
+        live_head = (github.read(f"repos/{repo}/pulls/{number}").get("head") or {}).get("sha")
+    except PublicationError as error:
+        print(f"Could not recheck live PR head after posting approval: {error}")
+        live_head = None
+
+    if live_head != head:
+        ids = []
+        unresolved = False
+        if isinstance(posted, dict) and posted.get("id") is not None:
+            ids.append(posted["id"])
+        else:
+            try:
+                ids = [r["id"] for r in _list_verdict_approvals(github, repo, number, login)
+                       if r.get("commit_id") == head and r.get("id") is not None]
+                if not ids:
+                    unresolved = True
+            except PublicationError as error:
+                print(f"Could not list reviews for self-dismissal: {error}")
+                unresolved = True
+        message = (f"Dismissed stale verdict approval because live PR head could not be "
+                   f"confirmed as `{head[:8]}`.")
+        for review_id in ids:
+            try:
+                _dismiss_review(github, repo, number, review_id, message)
+            except PublicationError as error:
+                print(f"Could not self-dismiss review {review_id}: {error}")
+                unresolved = True
+        if unresolved:
+            detail = (f"Approval failed: PR head changed or could not be confirmed after posting; "
+                      f"approval for {head[:8]} may still be active; dismiss it manually.")
+            if post_error is not None:
+                raise RuntimeError(detail) from post_error
+            sys.exit(detail)
+        if post_error is not None:
+            raise post_error
+        sys.exit("Approval failed: the PR head changed or could not be rechecked after posting.")
+    if post_error is not None:
+        raise post_error
+
+
+def dismiss(repo, number):
+    """Dismiss stale APPROVED reviews authored by the verdict App after a PR head update.
+
+    Lists candidate approvals before reading the live PR head, and rechecks PR state and head
+    before each dismissal PUT so force-pushing back to an already-approved commit between
+    dismissals stops that approval from being dismissed (the final read-then-PUT window cannot be
+    closed atomically over REST). Leaves human and other bot approvals untouched.
+    """
+    app_slug = os.environ["APP_SLUG"].strip()
+    if not app_slug:
+        raise ValueError("APP_SLUG must be non-empty")
+    github = GitHub()
+    login = f"{app_slug}[bot]"
+    candidates = _list_verdict_approvals(github, repo, number, login)
+    pr = github.read(f"repos/{repo}/pulls/{number}")
+    if pr["state"] != "open":
+        print(f"PR #{number} is not open; skipping dismissal.")
+        return 0
+    live_head = pr["head"]["sha"]
+    dismissed = 0
+    failures = []
+    for index, review in enumerate(candidates):
+        if index > 0:
+            pr = github.read(f"repos/{repo}/pulls/{number}")
+            if pr["state"] != "open":
+                print(f"PR #{number} closed during dismissal; stopping.")
+                break
+            live_head = pr["head"]["sha"]
+        if review.get("commit_id") != live_head:
+            try:
+                _dismiss_review(
+                    github, repo, number, review["id"],
+                    f"Dismissed stale verdict approval after PR updated to `{live_head[:8]}`.",
+                )
+                dismissed += 1
+            except PublicationError as error:
+                print(f"Failed to dismiss review {review['id']}: {error}")
+                failures.append(f"{review['id']} ({error})")
+    if failures:
+        raise RuntimeError("Failed to dismiss stale verdict reviews: " + "; ".join(failures))
+    if dismissed:
+        plural = "" if dismissed == 1 else "s"
+        print(f"Dismissed {dismissed} stale approval{plural} from {login} for PR #{number} "
+              f"(head {live_head[:8]}).")
+    else:
+        print(f"No stale approvals from {login} found for PR #{number} (head {live_head[:8]}).")
+    return dismissed
 
 
 def main():
-    """Verify a fresh review or publish its approval after rechecking the same inputs."""
+    """Verify a fresh review, publish its approval, or dismiss stale bot approvals."""
     mode = sys.argv[1] if len(sys.argv) > 1 else None
-    if mode not in ("verify", "approve"):
-        raise ValueError("expected verify or approve")
-    repo, number, head, base = (
-        os.environ[k] for k in ("REPO", "PR_NUMBER", "HEAD_SHA", "BASE_SHA"))
+    if mode not in ("verify", "approve", "dismiss"):
+        raise ValueError("expected verify, approve or dismiss")
+    repo, number = os.environ["REPO"], os.environ["PR_NUMBER"]
+    if mode == "dismiss":
+        dismiss(repo, number)
+        return
+    head, base = os.environ["HEAD_SHA"], os.environ["BASE_SHA"]
     if mode == "approve":
         approve(repo, number, head, base)
         return

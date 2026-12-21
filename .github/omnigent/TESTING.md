@@ -1,5 +1,6 @@
 # Testing Omnigent before merge
 
+Use the [reviewer authoring guide](AGENTS.md) to identify which behavior to test.
 Test reviewer changes with a manual `workflow_dispatch` run. Normal PR and `/review` events use
 the default branch's reviewer, so they do not exercise unmerged changes. See the
 [reviewer README](reviewer/README.md) for architecture, input limits and output destinations.

@@ -576,7 +576,13 @@ fn try_new_update_table<MODE: ExecutionMode>(
                     &read_snapshot.table_configuration().logical_schema(),
                     &evolved.logical_schema(),
                 );
-            evolved
+            if has_target_schema_changes {
+                evolved
+            } else {
+                // Schema evolution can rewrite metadata even when the logical schema is unchanged.
+                // Preserve the stored values when no schema change will be committed.
+                effective_table_config
+            }
         }
         None => effective_table_config,
     };
@@ -762,7 +768,9 @@ mod tests {
 
     use rstest::rstest;
     use rstest_reuse::{apply, template};
+    use serde_json::json;
     use tempfile::TempDir;
+    use test_utils::add_commit;
 
     use crate::arrow::array::{ArrayRef, Int32Array, StringArray};
     use crate::arrow::datatypes::Schema as ArrowSchema;
@@ -774,6 +782,7 @@ mod tests {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     use crate::expressions::ColumnName;
     use crate::expressions::column_name;
+    use crate::object_store::memory::InMemory;
     use crate::schema::{DataType, StructField, schema_ref};
     use crate::snapshot::Snapshot;
     use crate::table_features::TableFeature;
@@ -1018,6 +1027,91 @@ mod tests {
             matches!(&error, Error::Kernel(KernelError::InvalidTransactionState(message))
             if message == &format!("custom operation name '{operation}' is reserved"))
         );
+        Ok(())
+    }
+
+    #[apply(test_all_txn_modes)]
+    #[case::write(UpdateTableOperation::Write, false)]
+    #[case::alter(UpdateTableOperation::AlterTable, true)]
+    #[tokio::test]
+    async fn unchanged_target_schema_preserves_metadata_unless_altering(
+        helper: impl TransactionTestHelper,
+        #[case] operation: UpdateTableOperation,
+        #[case] expect_metadata: bool,
+        #[values(1, 2)] stored_max_column_id: i64,
+    ) -> Result<()> {
+        // GIVEN: A column-mapped table has noncanonical schema JSON and a current or stale max ID.
+        let store = Arc::new(InMemory::new());
+        let engine = SyncEngine::new_with_store(store.clone());
+        let state = helper.new_state(Some(store.clone()));
+        let table_root = "memory:///";
+        let schema_string = r#"{
+            "type": "struct", "fields": [{
+                "name": "id", "type": "long", "nullable": true,
+                "metadata": {"delta.columnMapping.id": 2,
+                             "delta.columnMapping.physicalName": "col-id"}
+            }]
+        }"#;
+        add_commit(
+            table_root,
+            store.as_ref(),
+            0,
+            format!(
+                "{}\n{}\n{}",
+                // Explicit features avoid the legacy protocol's implicit CHECK-constraint support.
+                json!({"protocol": {
+                    "minReaderVersion": 3, "minWriterVersion": 7,
+                    "readerFeatures": ["columnMapping"],
+                    "writerFeatures": ["columnMapping"],
+                }}),
+                json!({"metaData": {
+                    "id": "test-table", "format": {"provider": "parquet", "options": {}},
+                    "schemaString": schema_string, "partitionColumns": [], "createdTime": 0,
+                    "configuration": {
+                        "delta.columnMapping.mode": "name",
+                        "delta.columnMapping.maxColumnId": stored_max_column_id.to_string(),
+                    },
+                }}),
+                json!({"commitInfo": {"operation": "CREATE TABLE"}}),
+            ),
+        )
+        .await
+        .unwrap();
+        let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
+        let (_, snapshot) = snapshot.write_checksum(&engine)?;
+        assert!(snapshot.crc_at_version().is_some());
+
+        // WHEN: A transaction requests the identical logical schema.
+        let transaction = helper.build_txn(
+            snapshot
+                .clone()
+                .update_table(operation, "test-engine", !expect_metadata)
+                .with_schema(snapshot.schema()),
+            &engine,
+        )?;
+        assert_eq!(transaction.should_emit_metadata, expect_metadata);
+        let post = helper.commit_and_reload(transaction, &engine, &FileSystemCommitter, &state)?;
+
+        // THEN: Both commit modes agree with a reload; only ALTER rewrites the stored metadata.
+        assert_eq!(post.version(), 1);
+        if expect_metadata {
+            assert_ne!(
+                post.table_configuration().metadata(),
+                snapshot.table_configuration().metadata()
+            );
+            assert_eq!(
+                post.table_properties().column_mapping_max_column_id,
+                Some(2)
+            );
+        } else {
+            assert_eq!(
+                post.table_configuration().metadata(),
+                snapshot.table_configuration().metadata()
+            );
+        }
+        if let Some(crc) = post.crc_at_version() {
+            assert_eq!(&crc.metadata, post.table_configuration().metadata());
+        }
         Ok(())
     }
 

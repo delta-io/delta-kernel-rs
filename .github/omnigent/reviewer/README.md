@@ -3,6 +3,7 @@
 [`ai-review.yml`](../../workflows/ai-review.yml) runs an orchestrator model and specialist review
 models. Python prepares their inputs and output requests; workflow steps create GitHub comments
 and Checks. This document defines those responsibilities and the text exchanged.
+For changes to the reviewer, see the [authoring guide](../AGENTS.md).
 Contributor disclosures belong in [`AI_POLICY.md`](../../../AI_POLICY.md).
 
 ## Request a review
@@ -124,22 +125,34 @@ GitHub App (for example, `delta-kernel-final-review`) with webhooks disabled and
 Read and write**, installed on this repository. Set the Actions variable `FINAL_REVIEW_APP_ID` to
 the App's **client ID**. Create the GitHub Environment `final-review`, restrict its deployment
 branches to the default branch, and store the App's PEM private key there as
-`FINAL_REVIEW_APP_KEY`. Only the `approve` job runs in that Environment. The workflow reuses the AI
-gateway configuration and `AI_REVIEW_ALLOWLIST`. Enable stale approval dismissal in branch
-protection if a new push should invalidate approvals (this repository does not enforce this as it
-breaks the "approval with nits" workflow); code-owner review is still required.
+`FINAL_REVIEW_APP_KEY`. Only the `approve` and `dismiss` jobs run in that Environment. The
+workflow reuses the AI gateway configuration and `AI_REVIEW_ALLOWLIST`. Pushing a new commit
+(`synchronize`) to a PR targeting the default branch automatically dismisses stale approvals from
+this App while leaving human approvals intact (preserving this repository's "approval with nits"
+workflow without enabling global stale approval dismissal in branch protection; if branch
+protection restricts review dismissal, both `github-actions[bot]` and the verdict App must be
+permitted to dismiss). PRs
+targeting non-default branches can still be approved by `/verdict`, but do not get automatic
+push-time dismissal. Code-owner review is still required.
 
 Post `/verdict` on its own line (requires write-or-higher permission or an allowlist entry), or
 dispatch the workflow with `pr` (requires write-or-higher permission). Both fail at once if
-`FINAL_REVIEW_APP_ID` is unset. Run `/review` first if the current head has no completed review. A
-`/verdict` comment runs from the default branch, so it works for PRs that target other branches; a
-manual dispatch must itself run on the default branch.
+`FINAL_REVIEW_APP_ID` is unset. `ai-review.yml` also calls `ai-verdict.yml` automatically whenever
+a review completes with zero Blockers and zero Should Fixes (including incremental,
+`metadata_only`, and `unchanged` reviews); auto-triggered runs stay quiet on withhold and log
+reasons in Actions, while explicit `/verdict` comments and manual dispatches post a PR
+Conversation comment. When neither code nor PR title/description changed since the last completed
+review (`unchanged`), `/review` skips running Omnigent completely and hands straight off to
+`ai-verdict.yml` if the prior review had zero Blockers and zero Should Fixes. Run `/review` first
+if the current head has no completed review. A `/verdict` comment runs from the default branch, so
+it works for PRs that target other branches; a manual dispatch must itself run on the default
+branch.
 
 ```mermaid
 flowchart TD
-    A["/verdict comment or workflow_dispatch"] --> B["authorize: permission or allowlist, App configured"]
+    A["/verdict, workflow_dispatch, or clean ai-review.yml (0 Blockers, 0 Should Fix)"] --> B["authorize: permission/allowlist or caller, App configured"]
     B --> C["verify (read-only): open non-draft PR with completed AI review on head and base?"]
-    C -->|"no, stacked, or open Blockers / Should Fixes"| R["report: post Not Approved comment"]
+    C -->|"no, stacked, or open Blockers / Should Fixes"| R["report: post Not Approved comment (skipped on auto-run)"]
     C -->|yes| D["All review threads resolved?"]
     D -->|no| R
     D -->|yes| E["Tool-free claude -p checks every feedback entry against patch, source, title, description"]
@@ -147,6 +160,9 @@ flowchart TD
     E -->|verified| F["approve (environment final-review): recheck PR and discussion"]
     F -->|changed| G["Job fails"]
     F -->|unchanged| H["App APPROVE pinned to head commit"]
+    P["New commit pushed (synchronize)"] --> Q["check-stale-approval (read-only): any stale Bot APPROVE?"]
+    Q -->|no| S["Skip dismiss"]
+    Q -->|yes| T["dismiss (environment final-review): dismiss only this App's stale APPROVE"]
 ```
 
 | Job | Token and secrets | Responsibility |
@@ -155,6 +171,8 @@ flowchart TD
 | `verify` | Read-only `GITHUB_TOKEN`, gateway key | Run the checks below and emit a fingerprint or a failure comment. |
 | `report` | `pull-requests: write`, no secrets, no checkout | Post the Not Approved Conversation comment. |
 | `approve` | `final-review` Environment App key | Recheck, then submit the approval. |
+| `check-stale-approval` | Read-only `GITHUB_TOKEN`, no secrets | Check on `synchronize` whether any Bot has a stale approval. |
+| `dismiss` | `final-review` Environment App slug + `pull-requests: write` | Dismiss only this App's stale approvals on new commits. |
 
 The `verify` job requires the newest trusted AI review comment for the PR's current head, full
 or incremental, to be complete with zero Blockers and zero Should Fixes; Nits do not block, but
@@ -184,13 +202,14 @@ The model still judges whether a comment asks for any fix (`no_request`), whethe
 conversation or review comment asks for a code change or a metadata change, and whether quoted
 code substantively satisfies a request. Conversation comments and review bodies have no
 thread-resolution state, so these judgments are what clear them. Human `CHANGES_REQUESTED`
-reviews and code-owner approvals remain enforced by branch protection. The `approve` job
-rechecks the title, description, discussion and commit, then submits an approval pinned to that
-SHA. Concurrent approvals for one PR are serialized.
+reviews and code-owner approvals remain enforced by branch protection. The `approve` job rechecks the title, description, discussion and commit, submits an approval
+pinned to that SHA, and re-reads the live PR head (self-dismissing the approval and failing the job
+if the head moved or cannot be confirmed). Concurrent approvals for one PR are serialized.
 
 When `verify` withholds approval, `report` posts a comment with the reason and links to each open
 thread or unsubstantiated comment; trusted bot comments of this kind are ignored by later runs.
-An App approval is a point-in-time assessment: a later failed `/verdict` says so in its comment
+An App approval is a point-in-time assessment: pushing a new commit dismisses stale App approvals
+on default-branch PRs, whereas a later failed `/verdict` on the same commit says so in its comment
 but does not revoke an earlier approval, so check the latest discussion before merging.
 After fixing what the comment lists, post `/verdict` again. Changed code needs a fresh
 `/review` first.
@@ -221,7 +240,7 @@ task message.
 | Task message | The initial run-specific message delivered to a model session. | That Docs assignment plus PR metadata, reviewed SHA, description after GitStack cleanup, earlier AI review text and the patches for Docs. |
 | Shared PR task text | Text appended to each subagent assignment: optional review-range instructions, earlier AI review text, PR metadata, description after GitStack cleanup and the selected code patch, if any. | Python writes it to `/tmp/child_task_pr_data.md`. |
 | Child task body (implementation term) | Text appended after an assignment: shared PR task text, plus the role-specific sections in the [recipient table](#how-a-subagent-task-message-is-assembled). | The `append_child_task_body()` hook and its error messages use this term. |
-| Response format instructions | Requirements for the response's run-specific start/end markers and final-finding JSON with optional locations. | The workflow's `output_contract` variable contains these instructions. |
+| Response format instructions | The run-specific markers and the required fields of one JSON report. | The workflow's `output_contract` variable contains these instructions. |
 | Trusted project guidance | Project rules selected from the trusted workflow revision. | Root `AGENTS.md` and scoped guide paths, appended inside the two maintainer task messages. |
 | Tool definition | A callable tool's name, parameters and usage description supplied to a model. | `read_source_file(repository, path, start_line=1, line_count=400)`. |
 | Tool call | A model's request to execute a tool with particular arguments. | Read line 6 of `integration-tests/Cargo.toml` from `repository="pr"`. |
@@ -231,7 +250,7 @@ task message.
 | Checker decision | The Checker's judgment of one supplied candidate finding. | `CONFIRMED`, `DISPROVED`, `NITPICK` or `CONTESTED`. |
 | Checker result | The Checker subagent's completed report of decisions, evidence and assessments of proposed fixes. | For each supplied candidate finding, `disprove-reviewer` returns a decision, its supporting evidence and an assessment of the proposed fix. |
 | Final finding | A problem included in the orchestrator report, with a severity and run-local ID. | The documentation correction after the orchestrator selects it. |
-| Orchestrator report | The Markdown findings and summary returned by the orchestrator, before the workflow formats GitHub comments. | The final findings selected from the reviewer results and checker result, followed by a summary. |
+| Orchestrator report | One validated JSON object from the orchestrator. | An assessment, in-scope findings and separate out-of-scope notes. |
 
 Omnigent can deliver a Reviewer result or Checker result inside a tool-result message. A
 `read_source_file` tool result contains source evidence.
@@ -292,8 +311,8 @@ assignment and whether the results meet the requirements for the selected mode.
 Code reviews involving errors or public fallible APIs include
 [`error-validity-reviewer`](../../../.agents/skills/delta-kernel-review/references/error-validity-reviewer.md).
 Docs can count toward the code-review quorum. Disprove never counts. If Docs remains unavailable
-but other roles meet quorum, the Summary discloses the missed PR text check. In `metadata_only`,
-Docs failure after retry always leaves the review incomplete. The Summary describes the limited
+but other roles meet quorum, the assessment discloses the missed PR text check. In `metadata_only`,
+Docs failure after retry always leaves the review incomplete. The assessment describes the limited
 scope on success.
 
 An explicit result with no findings can count. Missing essential input or unusable output
@@ -346,6 +365,19 @@ Reviewer or Checker subagent's completed report to the orchestrator.
 | Reviewed PR head    | | Delta source        | | Trusted Markdown    | | PR change patch     |
 +---------------------+ +---------------------+ +---------------------+ +---------------------+
 ```
+
+Search for a symbol or heading, then request the smallest range that answers the question.
+Searching a source file over 2,000,000 bytes returns an error. Directory searches report
+the number of oversized files skipped, even if the remaining files had no matches.
+A `Next line` cursor means more lines are available. Continue if the evidence spans pages.
+Maintainers must still read each applicable guide through `End of file` and disclose gaps.
+
+The Actions summary counts calls and returned characters by tool and repository, separately
+from initial task sizes. A cursor after the requested lines is normal. Hitting a result,
+scan or output limit is recorded separately. Totals include errors and retries. The reader
+process lacks session identity, so two calls for the same range could be independent reviews.
+The measurements omit queries, source text and requested paths. Only trusted guide discovery
+supplies names in the guidance summary.
 
 To check a deleted line outside the update, search `repository="patch"` for the old text and
 read the hunk at `path="pr_diff.txt"`. Line numbers in this file refer to the effective PR patch.
@@ -483,7 +515,8 @@ The first match determines the review mode.
 | /review full or manual full override? ----------------> full (explicit_full)                |
 | No trusted completed review? -------------------------> full (no_baseline)                  |
 | Different base? --------------------------------------> full (base_changed)                 |
-| Same head? -------------------------------------------> metadata_only (unchanged_revision)  |
+| Same head and same title/description hash? -----------> unchanged (skip Omnigent)           |
+| Same head (title/description changed or no hash)? ----> metadata_only (unchanged_revision)  |
 +---------------------------------------------------------------------------------------------+
                                                | same base, new head
                                                v
@@ -493,8 +526,9 @@ The first match determines the review mode.
 | Unverified ancestry, merge or incomplete comparison? -> full                                |
 | Missing file metadata or more than 20 files? ---------> full                                |
 | Dependency, wire format, rename or removal? ----------> full                                |
-| More than 200 additions and deletions combined? ------> full                                |
-| Changed text looks like a Rust declaration? ----------> full (rust_declaration)             |
+| Ambiguous paths or inconsistent or partial hunks? ----> full (ambiguous_diff)               |
+| More than 200 additions and deletions combined? ------> full (line_limit)                   |
+| Changed .rs line looks like a declaration? -----------> full (rust_declaration)             |
 +---------------------------------------------------------------------------------------------+
                                                | no full-review condition matched
                                                v
@@ -507,10 +541,23 @@ The first match determines the review mode.
 
 A comparison at GitHub's 300-file limit or missing a patch for changed files is incomplete.
 Dependency and wire-format checks cover `Cargo.toml`, `Cargo.lock` and `.proto`.
-`major_change_reason()` scans added and removed text in every file for Rust visibility, traits,
-implementations, functions, fields, parameters and return types. A README line starting with
-`Note:` or a Rust call starting with `Self::run()` can look like a field declaration, so even
-that one-line change triggers `full`.
+The selector checks the file list against the patch headers. For each file, it compares the
+parsed hunks with any counts GitHub supplies for additions, deletions and total changes. A
+mismatch triggers a full review. Only changed lines in `.rs` files are checked for declarations,
+including private functions and tests. The Actions summary shows the first deciding reason,
+the update size when known and the kind of declaration that triggered a full review.
+
+Assuming all other eligibility checks pass, adding or removing one line has these effects.
+
+| Changed line | File | Decision |
+|---|---|---|
+| `Note: updates are small.` | `README.md` | Incremental. Documentation labels do not declare Rust fields. |
+| `Self::do_work()?;` | `lib.rs` | Incremental. The double colon separates path segments. |
+| `field: crate::Type,` | `lib.rs` | Full. A single colon introduces a field or parameter type. |
+| `fn check_input() {` | `tests.rs` | Full. A private signature can affect other callers. |
+
+The declaration check is a heuristic. Use `/review full` to request a full review for any
+of these examples or when a redesign changes behavior without changing a signature.
 
 ```text
 E -------- A -------- B -------- C -------- D
@@ -562,6 +609,12 @@ discussions.
 In [step 4](#from-request-to-publication), the workflow publishes the review on GitHub.
 The main Conversation comment records which revision the next review can use. The workflow
 can still post a neutral Check if comment publication fails.
+
+The [report contract and validator](../inline_review.py) require a single JSON object between
+the run's markers. The orchestrator writes the assessment and each finding once. Python
+renders the assessment, individual discussions and Check from these records. It never
+interprets a heading in a finding's Markdown body as a new finding. A malformed record
+invalidates the report before publication. The workflow supplies revision IDs and links.
 
 ```text
              +-------------------------------------------------------------------+
@@ -637,20 +690,20 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 
 | Runner file | Writer | Consumer and purpose |
 | --- | --- | --- |
-| `$RUNNER_TEMP/ai-review.jsonl` | Preparation, dispatch and validation | [Actions summary](../review_metrics.py) reports sizes, attempts and reported failures, then deletes the file. |
+| `$RUNNER_TEMP/ai-review.jsonl` | Preparation through publication | [Actions summary](../review_metrics.py) reports input sizes, attempts, validated output length, finding counts, Check length and publication status, then deletes the file. |
 | `/tmp/pr_meta.json` | GitHub fetch step | Task builder and range resolver read original metadata/description and commit identities. |
 | `/tmp/pr_history.json` | History fetch step | The selector checks completion markers. The formatter prepares untrusted history for all tasks. |
 | `/tmp/pr_diff.txt` | Selected-range fetch | Full PR patch for tasks, Docs verification, bounded hunk lookup and placement checks. |
 | `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison. `ai-verdict.yml` also fetches it for the verifier. |
-| `/tmp/review_scope.json` | Task builder | Dispatch and publication read the review mode. |
+| `/tmp/review_scope.json` | Task builder | Dispatch, validation and publication read the review mode. |
 | `/tmp/orchestrator_task.md` | Task builder | Python loads the initial task text and invokes Omnigent in-process. |
 | `/tmp/child_task_pr_data.md` | Task builder | Dispatch hook appends shared PR task text to subagent assignments. |
 | `/tmp/child_task_root_guidance.md` | Task builder | Dispatch hook adds root text and the scoped list for the two maintainer roles. |
 | `/tmp/review_raw_output.txt` | Model-run step | Validation step extracts the marked orchestrator report. |
-| `/tmp/review_output.txt` | Validation step | Publication reads the extracted orchestrator report; the Check Run uses it if the prepared check summary is unavailable. |
-| `/tmp/inline_findings.json` | Validation step | Publication code reads final findings and optional locations. |
+| `/tmp/review_report.json` | Validation step | Publication reads the validated report with any distinct stack range and adjusted deletion coordinates. |
+| `/tmp/review_output.txt` | Validation step | The Check reads the validated Markdown even if comment publication fails. |
 | `/tmp/publication_record.json` | Publication step | Records final findings, confirmed comment URLs and posting errors. |
-| `/tmp/check-summary.txt` | Publication step or range resolver; Check step supplies a generic fallback | Check Run and, for unavailable reviews, the Conversation comment read the review or failure reason. |
+| `/tmp/check-summary.txt` | Range resolver or Check step | The unavailable Check and Conversation comment use the failure reason or a generic fallback. |
 
 ### Finding comments and confirmed comment URLs
 
@@ -660,7 +713,12 @@ Each other finding gets a separate PR Conversation comment, including PR-wide co
 locations GitHub rejects. In `metadata_only`, even a finding that cites a changed line concerns
 the PR text and goes in Conversation. LEFT-side findings use Conversation when the file's two diff
 sections differ. An incremental LEFT line is relative to the previous reviewed head, so it
-always goes in Conversation. The workflow does not limit the number of inline finding comments.
+always goes in Conversation. The publisher keeps the previous path and line in the discussion
+fingerprint so identical claims on different deleted lines stay distinct. If a later code review
+repeats a finding without a location, the publisher prefers an exact fingerprint match. It can
+also reuse a single previous deletion discussion with the same severity and canonical finding text.
+The Check and Conversation comments label the evidence location when available. Inline comments
+use GitHub's own location. The workflow does not limit the number of inline finding comments.
 
 `finding_publication.py` checks earlier bot comments before posting another copy of a finding.
 An explicitly rejected inline write can fall back to a Conversation comment. A write whose
@@ -670,9 +728,9 @@ A comment URL establishes delivery, not correctness. Unconfirmed writes produce 
 posting error instead of a successful count.
 
 The command writes finding IDs, severities, reviewed SHA, comment URLs and posting errors to
-`/tmp/publication_record.json`. The workflow uses that file to build the Check Run report.
-The Check Run includes all final findings. Posting errors appear in the workflow log and main
-comment; the Check Run does not add a separate comment-delivery summary.
+`/tmp/publication_record.json`. The Check Run includes all final findings from the validated
+report. Posting errors appear in the workflow log and main comment. The Check Run omits the
+comment-delivery summary.
 
 ### Main AI review comment format
 
@@ -707,8 +765,7 @@ hidden bot identifiers are omitted from this example.
 `Key findings` links every final Blocker and Should Fix finding, including reused comments.
 It is absent when there are none. Nits count in the headline and have individual comments, but
 no rows in that disclosure. All disclosures start closed. A posting failure can replace the
-count line with `Finding counts unavailable.` and adds an explanation. The Check Run includes
-all final findings, including findings supplied only in structured model output.
+count line with `Finding counts unavailable.` and adds an explanation.
 
 ### Individual finding comment format
 
@@ -732,8 +789,8 @@ Rule: rule_01
 ```
 
 Rule-based findings end with one citation such as `Rule: rule_01`, identifying the primary applicable
-rule. General findings omit it. The citation stays in the Markdown finding and JSON `body`; the JSON
-fields remain unchanged. Citations do not set severity, bypass checking, or establish
+rule. General findings omit it. Python preserves the citation from the finding `body` when rendering
+Markdown. Citations do not set severity, bypass checking, or establish
 that other rules passed. They are model-supplied references, without validation against a rule
 or its revision. Finding comparison ignores one trailing `Rule: rule_NN` line outside fenced
 code, after removing attribution and publication footers. Adding, changing, or removing that
@@ -916,6 +973,11 @@ and the directories they govern. [Discovery](../review_guidance.py) checks `AGEN
 Symlinks and standalone `@AGENTS.md` redirects share the target's text and retain each scope.
 The root must be nonempty UTF-8. A broken nested guide produces a coverage gap.
 
+For reviewer changes, `.github/omnigent/AGENTS.md` applies directly under that directory.
+The [conditional pointer](../../../.agents/AGENTS.md) also selects it for changes to review
+rules or the review skill. Each maintainer reads the same trusted guide once across these
+scopes. Author test procedures are for contributors. Reviewer sessions never run them.
+
 Only the selected code range determines this list. For example, if a PR changes both `ffi/`
 and `unified-kernel/native-ffi/` but the update changes only the latter, each maintainer gets
 the Unified Kernel and native FFI guides. A full review also includes `ffi/AGENTS.md`.
@@ -964,8 +1026,9 @@ validation, follow the [pre-merge testing guide](../TESTING.md).
 
 Reviews keep existing defects and unrelated suggestions in an "Out of scope / existing issues"
 section. These findings retain their evidence, severity and attribution but do not count as required
-PR fixes. They appear in the main review body and Checks, with separate IDs and counts, and are
-excluded from individual finding comments.
+PR fixes. The main review comment and the Check list each note with its `OutOfScope` ID and
+severity. The Actions job summary reports the total. The headline counts and individual finding
+comments cover only in-scope findings.
 Adding a caller does not by itself make an existing helper bug a required fix. Reviewers must
 identify misuse or a concrete regression in the changed integration; a helper fix may land
 separately as a prerequisite. The Checker validates each correctness claim and its scope separately,
@@ -980,17 +1043,15 @@ these ratings or learn from them. The footer is excluded from exact finding dedu
 
 ## Tools
 
-Omnigent registers its built-in tool groups on every agent unless the agent's config opts out.
-Each reviewer config sets `tool_groups.projects: false`, and the workflow sets
-`OMNIGENT_FEATURES: "-peer_session_messaging"`. Together they remove the tools that organize
-sessions into projects and the tool that sends a message to another session.
+Each [reviewer config](config.yaml) disables projects, scheduled tasks, agent discovery,
+comments and policy management. The workflow also disables peer session messaging.
+Reviewers can still use the bounded source tools. The orchestrator keeps its restricted
+dispatch roster, asynchronous inbox, history access and timers. The configured dispatch
+and result policies still run without the policy management tools.
 
-The reviewers read untrusted PR text and do not use these tools. Two of them let one agent act
-on another: `sys_session_message` puts a message into another agent's session, and
-`sys_session_update` can archive another agent's session, which stops it.
-
-A new reviewer config needs the same `tool_groups` block. The "Validate AI reviewer runtime"
-step in `ai-review.yml` owns the list of removed tools and fails when one is exposed.
+Use the same `tool_groups` settings for new roles. The workflow's "Validate AI reviewer runtime"
+step checks the registered tool names and dispatch schema, then calls the deployed source tools
+with synthetic inputs. Those calls use a separate measurements file.
 
 ## Dependencies
 
