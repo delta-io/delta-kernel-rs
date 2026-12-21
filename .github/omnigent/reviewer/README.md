@@ -819,7 +819,7 @@ and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` s
 |---|---|---|
 | `${project_guidance}` | Where project rules live, which sources are untrusted, and the limits on convention-only findings | Every subagent |
 | `${review_rules}` | Finding scope, known issues and review history | All roles |
-| `${applying_rules}` | Rule interpretation and citations | Protocol and both maintainer reviewers |
+| `${applying_rules}` | Rule interpretation and citations | Each role that owns numbered rules |
 | `${reviewer_result}` | Final JSON response with findings and coverage gaps | Every first-pass reviewer |
 | `${pr_description}` | PR description accuracy | `docs-reviewer` |
 | `${maintainer}` | The maintainer role and review criteria | Both maintainer reviewers |

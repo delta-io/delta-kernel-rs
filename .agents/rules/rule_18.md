@@ -6,7 +6,9 @@ tests for changes affecting data files, stats, or reads.
 
 **Question:** Do the tests assert the wire encoding, C ABI entry point, or data-path contract that
 external readers or connectors depend on, rather than only testing an internal Rust round trip or
-empty metadata transaction?
+empty metadata transaction? For FFI exports under `ffi/src/`, does a test invoke the actual C entry
+point (not only the underlying Rust helper) and assert distinct field values or callbacks rather
+than merely checking `Ok` or non-null?
 
 **A finding must show:** The concrete boundary behavior left unverified by the PR's tests and a
 failure mode that could slip past the existing assertions.
@@ -22,4 +24,6 @@ under test, or trivial getters/formatting helpers.
 
 **Correct:** Assert the serialized JSON object omits the `checksum` key.
 
-**Basis:** `AGENTS/testing.md` and Delta protocol serialization rules (`rule_07`).
+**Basis:** [Testing guide](../../AGENTS/testing.md), `rule_07`, and Delta protocol
+[Last Checkpoint File Schema](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#last-checkpoint-file-schema)
+and [JSON checksum](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#last-checkpoint-file-schema).
