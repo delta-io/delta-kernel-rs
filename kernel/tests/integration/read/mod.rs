@@ -11,14 +11,15 @@ use std::vec;
 
 use delta_kernel::actions::deletion_vector::split_vector;
 use delta_kernel::arrow::array::{
-    ArrayRef, AsArray as _, Decimal128Array, Int64Array, ListArray, RecordBatch,
+    ArrayRef, AsArray as _, BooleanArray, Decimal128Array, Int64Array, ListArray, RecordBatch,
     TimestampMicrosecondArray,
 };
 use delta_kernel::arrow::compute::{concat_batches, filter_record_batch};
 use delta_kernel::arrow::datatypes::{
-    DataType as ArrowDataType, Field as ArrowField, Int32Type, Int64Type, Schema as ArrowSchema,
-    TimeUnit,
+    DataType as ArrowDataType, Field as ArrowField, Float64Type, Int32Type, Int64Type,
+    Schema as ArrowSchema, TimeUnit, TimestampMicrosecondType,
 };
+use delta_kernel::arrow::json::{LineDelimitedWriter, ReaderBuilder as JsonReaderBuilder};
 use delta_kernel::engine::arrow_conversion::TryFromKernel as _;
 use delta_kernel::engine::arrow_data::EngineDataArrowExt as _;
 use delta_kernel::expressions::{
@@ -28,10 +29,12 @@ use delta_kernel::log_segment::LogSegment;
 use delta_kernel::object_store::ObjectStoreExt as _;
 use delta_kernel::object_store::memory::InMemory;
 use delta_kernel::object_store::path::Path;
+use delta_kernel::parquet::arrow::ArrowWriter;
+use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use delta_kernel::parquet::file::properties::{EnabledStatistics, WriterProperties};
 use delta_kernel::path::ParsedLogPath;
 use delta_kernel::scan::state::{ScanFile, transform_to_logical};
-use delta_kernel::scan::{Scan, StatsOptions};
+use delta_kernel::scan::{PartitionValuesOptions, Scan, StatsOptions};
 use delta_kernel::schema::{DataType, MetadataColumnSpec, Schema, StructField, schema_ref};
 use delta_kernel::{Engine, FileMeta, Snapshot};
 use itertools::Itertools;
@@ -42,6 +45,8 @@ use test_utils::{
     record_batch_to_bytes_with_props,
 };
 use url::Url;
+
+use crate::common::read_utils::collect_scan_paths;
 
 const PARQUET_FILE1: &str = "part-00000-a72b1fb3-f2df-41fe-a8f0-e65b746382dd-c000.snappy.parquet";
 const PARQUET_FILE2: &str = "part-00001-c506e79a-0bf8-4e2b-a42b-9731b2e490ae-c000.snappy.parquet";
@@ -1573,6 +1578,68 @@ fn timestamp_ntz() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The `type-widening` table records `byte -> decimal(4,1)` and `short -> decimal(6,1)`, which a
+/// `typeWidening-preview` writer allowed but readers reject, so it fails to load.
+#[test]
+fn type_widening_table_with_narrow_preview_decimals_fails_to_load() {
+    // GIVEN: the `type-widening` golden table, whose `byte_decimal` column records
+    // `byte -> decimal(4,1)`.
+    let path = std::fs::canonicalize("./tests/data/type-widening/").unwrap();
+    let url = Url::from_directory_path(path).unwrap();
+    let engine = test_utils::create_default_engine(&url).unwrap();
+    // WHEN: a snapshot and a change data feed of the table are loaded.
+    let snapshot = Snapshot::builder_for(url.clone()).build(engine.as_ref());
+    let change_feed =
+        delta_kernel::table_changes::TableChanges::try_new(url, engine.as_ref(), 0, None);
+    // THEN: both fail with DELTA_UNSUPPORTED_TYPE_CHANGE_IN_SCHEMA for the first such column.
+    for result in [snapshot.map(|_| ()), change_feed.map(|_| ())] {
+        let Err(delta_kernel::Error::Delta(error)) = result else {
+            panic!("expected a Delta error, got {result:?}");
+        };
+        assert_eq!(
+            error.condition(),
+            delta_kernel::DeltaErrorCondition::DeltaUnsupportedTypeChangeInSchema
+        );
+        assert_eq!(error.parameters()[0].value(), "byte_decimal");
+    }
+}
+
+/// A copy of the `type-widening` table without `byte_decimal` and `short_decimal`, so its other
+/// widenings can be read.
+fn type_widening_table_without_narrow_decimals() -> tempfile::TempDir {
+    let table = tempfile::tempdir().unwrap();
+    test_utils::copy_directory(
+        std::path::Path::new("./tests/data/type-widening/"),
+        table.path(),
+    )
+    .unwrap();
+    for entry in std::fs::read_dir(table.path().join("_delta_log")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let commit: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let mut action: serde_json::Value = serde_json::from_str(line).unwrap();
+                if let Some(schema_string) = action.pointer_mut("/metaData/schemaString") {
+                    let mut schema: serde_json::Value =
+                        serde_json::from_str(schema_string.as_str().unwrap()).unwrap();
+                    let fields = schema["fields"].as_array_mut().unwrap();
+                    fields.retain(|field| {
+                        field["name"] != "byte_decimal" && field["name"] != "short_decimal"
+                    });
+                    *schema_string = serde_json::Value::String(schema.to_string());
+                }
+                action.to_string()
+            })
+            .collect();
+        std::fs::write(&path, commit.join("\n")).unwrap();
+    }
+    table
+}
+
 #[test]
 fn type_widening_basic() -> Result<(), Box<dyn std::error::Error>> {
     let expected = vec![
@@ -1593,7 +1660,8 @@ fn type_widening_basic() -> Result<(), Box<dyn std::error::Error>> {
         "date_timestamp_ntz",
     ]);
 
-    read_table_data_str("./tests/data/type-widening/", select_cols, None, expected)
+    let table = type_widening_table_without_narrow_decimals();
+    read_table_data_str(table.path().to_str().unwrap(), select_cols, None, expected)
 }
 
 #[tokio::test]
@@ -1693,31 +1761,359 @@ async fn array_element_type_widening_reads_older_files() -> Result<(), Box<dyn s
     Ok(())
 }
 
+/// A partition value keeps the string written at its column's type when the file was added. After
+/// the column widens, the value reads at the new type, in the scan and in partition pruning, with
+/// no checkpoint, a checkpoint before the widening, one after it, or both.
+#[rstest::rstest]
+#[case::integer_long("integer", "long", "5", Scalar::Long(5))]
+#[case::float_double("float", "double", "0.1", Scalar::Double(0.1))]
+#[case::integer_double("integer", "double", "5", Scalar::Double(5.0))]
+#[case::date_timestamp_ntz(
+    "date",
+    "timestamp_ntz",
+    "1971-07-22",
+    Scalar::TimestampNtz(48_988_800_000_000)
+)]
+#[case::decimal_decimal(
+    "decimal(5,2)",
+    "decimal(7,3)",
+    "-1.50",
+    Scalar::decimal(-1_500, 7, 3).unwrap()
+)]
+#[case::integer_decimal(
+    "integer",
+    "decimal(12,2)",
+    "5",
+    Scalar::decimal(500, 12, 2).unwrap()
+)]
+#[case::long_decimal(
+    "long",
+    "decimal(22,2)",
+    "-9223372036854775808",
+    Scalar::decimal(-922_337_203_685_477_580_800_i128, 22, 2).unwrap()
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn partition_values_written_before_a_widening_read_as_the_new_type(
+    #[case] from_type: &str,
+    #[case] to_type: &str,
+    #[case] raw_value: &str,
+    #[case] expected: Scalar,
+    #[values(&[], &[0], &[1], &[0, 1])] checkpoint_versions: &[u64],
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a table partitioned by `p`. Version 0 adds `old.parquet` with `p` = `raw_value`,
+    // written at `from_type`. Version 1 widens `p` to `to_type` and adds `new.parquet` with a
+    // null `p`. A checkpoint at version 0 stores the parsed `p` at `from_type`; one at version 1
+    // stores both files' `p` at `to_type`, from the strings or from the version 0 checkpoint.
+    let table = tempfile::tempdir()?;
+    let url = Url::from_directory_path(table.path()).unwrap();
+    let engine = test_utils::create_default_engine_mt_executor(&url)?;
+    let store = delta_kernel::object_store::local::LocalFileSystem::new();
+    for (file_name, v) in [("old.parquet", 1), ("new.parquet", 2)] {
+        let batch =
+            RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from(vec![v])) as ArrayRef)])?;
+        std::fs::write(table.path().join(file_name), record_batch_to_bytes(&batch))?;
+    }
+    let metadata = |p_type: &str, p_metadata: serde_json::Value| {
+        let schema = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {"name": "v", "type": "long", "nullable": true, "metadata": {}},
+                {"name": "p", "type": p_type, "nullable": true, "metadata": p_metadata},
+            ],
+        });
+        serde_json::json!({
+            "metaData": {
+                "id": "partition-widen",
+                "format": {"provider": "parquet", "options": {}},
+                "schemaString": schema.to_string(),
+                "partitionColumns": ["p"],
+                "configuration": {
+                    "delta.enableTypeWidening": "true",
+                    "delta.checkpoint.writeStatsAsStruct": "true",
+                },
+            },
+        })
+    };
+    let add = |file_name: &str, p: Option<&str>| {
+        let size = std::fs::metadata(table.path().join(file_name))
+            .unwrap()
+            .len();
+        serde_json::json!({
+            "add": {
+                "path": file_name,
+                "partitionValues": {"p": p},
+                "size": size,
+                "modificationTime": 1000,
+                "dataChange": true,
+            },
+        })
+    };
+    let protocol = serde_json::json!({
+        "protocol": {
+            "minReaderVersion": 3,
+            "minWriterVersion": 7,
+            "readerFeatures": ["typeWidening", "timestampNtz"],
+            "writerFeatures": ["typeWidening", "timestampNtz"],
+        },
+    });
+    let checkpoint_if_at = |version: u64| -> delta_kernel::Result<()> {
+        if checkpoint_versions.contains(&version) {
+            let snapshot = Snapshot::builder_for(url.clone()).build(engine.as_ref())?;
+            snapshot.checkpoint(engine.as_ref(), None)?;
+        }
+        Ok(())
+    };
+
+    let commit = format!(
+        "{protocol}\n{}\n{}",
+        metadata(from_type, serde_json::json!({})),
+        add("old.parquet", Some(raw_value)),
+    );
+    add_commit(url.as_str(), &store, 0, commit).await?;
+    checkpoint_if_at(0)?;
+    let type_changes = serde_json::json!({
+        "delta.typeChanges": [{"fromType": from_type, "toType": to_type}],
+    });
+    let commit = format!(
+        "{}\n{}",
+        metadata(to_type, type_changes),
+        add("new.parquet", None)
+    );
+    add_commit(url.as_str(), &store, 1, commit).await?;
+    checkpoint_if_at(1)?;
+
+    // WHEN: one scan filters on `p = expected`, the old value read at the new type, and another
+    // on `p < expected`.
+    let snapshot = Snapshot::builder_for(url.clone()).build(engine.as_ref())?;
+    let scan = |predicate: Pred| {
+        snapshot
+            .clone()
+            .scan_builder()
+            .with_predicate(Arc::new(predicate))
+            .build()
+    };
+    let p = || Expr::column(["p"]);
+    let equal = scan(Pred::eq(p(), expected.clone()))?;
+    let less = scan(Pred::lt(p(), expected.clone()))?;
+
+    // THEN: partition pruning keeps only `old.parquet` for `p = expected` and prunes it for
+    // `p < expected`, and the scan reads its `p` as `expected`.
+    assert_eq!(
+        collect_scan_paths(&equal, engine.as_ref())?,
+        ["old.parquet"]
+    );
+    let batches = read_scan(&equal, engine.clone())?;
+    assert_eq!(batches.len(), 1);
+    let values = batches[0].column_by_name("p").unwrap();
+    assert_eq!(values.as_ref(), expected.to_array(1)?.as_ref());
+    assert!(collect_scan_paths(&less, engine.as_ref())?.is_empty());
+    Ok(())
+}
+
+/// A checkpoint written after a widening rebuilds the widened columns' parsed partition values
+/// from their strings when the earlier checkpoint's types can't back them, without reading those
+/// values, and keeps the earlier parsed values of the other partition columns. Those can't be
+/// rebuilt from the strings: a timestamp without an offset was parsed in the earlier writer's
+/// session time zone. Without `writeStatsAsStruct`, the checkpoint stores no parsed values and
+/// reads none.
+#[rstest::rstest]
+#[case::imperative(false, true)]
+#[cfg_attr(feature = "declarative-plans", case::declarative(true, true))]
+#[case::imperative_without_struct_stats(false, false)]
+#[cfg_attr(
+    feature = "declarative-plans",
+    case::declarative_without_struct_stats(true, false)
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoint_after_a_widening_keeps_other_parsed_partition_values(
+    #[case] declarative: bool,
+    #[case] write_stats_as_struct: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a table partitioned by the float `f`, the date `d` and the timestamp `ts`, with one
+    // file whose `f` is "0.1", `d` is "1970-01-02" and `ts` is "1970-01-01 00:00:00". Its
+    // checkpoint stores the parsed `d` as a plain INT32, and the parsed `ts` as 08:00 UTC, as a
+    // Delta Spark writer in the America/Los_Angeles session time zone does. Then `f` widens to
+    // double and `d` to timestamp_ntz, and `writeStatsAsStruct` becomes `write_stats_as_struct`.
+    let table = tempfile::tempdir()?;
+    let url = Url::from_directory_path(table.path()).unwrap();
+    let engine = test_utils::create_default_engine_mt_executor(&url)?;
+    let store = delta_kernel::object_store::local::LocalFileSystem::new();
+    let metadata = |widened: bool| {
+        let type_changes = |from: &str, to: &str| match widened {
+            true => serde_json::json!({"delta.typeChanges": [{"fromType": from, "toType": to}]}),
+            false => serde_json::json!({}),
+        };
+        let (f_type, d_type) = match widened {
+            true => ("double", "timestamp_ntz"),
+            false => ("float", "date"),
+        };
+        let schema = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {"name": "v", "type": "long", "nullable": true, "metadata": {}},
+                {"name": "f", "type": f_type, "nullable": true,
+                 "metadata": type_changes("float", "double")},
+                {"name": "d", "type": d_type, "nullable": true,
+                 "metadata": type_changes("date", "timestamp_ntz")},
+                {"name": "ts", "type": "timestamp", "nullable": true, "metadata": {}},
+            ],
+        });
+        serde_json::json!({"metaData": {
+            "id": "keep-parsed-partitions",
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": schema.to_string(),
+            "partitionColumns": ["f", "d", "ts"],
+            "configuration": {
+                "delta.enableTypeWidening": "true",
+                "delta.checkpoint.writeStatsAsStruct":
+                    (write_stats_as_struct || !widened).to_string(),
+            },
+        }})
+    };
+    let protocol = serde_json::json!({"protocol": {
+        "minReaderVersion": 3,
+        "minWriterVersion": 7,
+        "readerFeatures": ["typeWidening", "timestampNtz"],
+        "writerFeatures": ["typeWidening", "timestampNtz"],
+    }});
+    let add = serde_json::json!({"add": {
+        "path": "file.parquet",
+        "partitionValues": {"f": "0.1", "d": "1970-01-02", "ts": "1970-01-01 00:00:00"},
+        "size": 1,
+        "modificationTime": 1000,
+        "dataChange": true,
+    }});
+    let commit = format!("{protocol}\n{}\n{add}", metadata(false));
+    add_commit(url.as_str(), &store, 0, commit).await?;
+    let snapshot = Snapshot::builder_for(url.clone()).build(engine.as_ref())?;
+    snapshot.checkpoint(engine.as_ref(), None)?;
+    let log = table.path().join("_delta_log");
+    let checkpoint = log.join("00000000000000000000.checkpoint.parquet");
+    let reader = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&checkpoint)?)?;
+    let schema = reader.schema().clone();
+    let batches = reader.build()?.collect::<Result<Vec<_>, _>>()?;
+    let mut json = LineDelimitedWriter::new(Vec::new());
+    json.write_batches(&batches.iter().collect::<Vec<_>>())?;
+    json.finish()?;
+    let mut json = String::from_utf8(json.into_inner())?;
+    let (utc_midnight, los_angeles_midnight) = (
+        r#""ts":"1970-01-01T00:00:00Z""#,
+        r#""ts":"1970-01-01T08:00:00Z""#,
+    );
+    assert!(json.contains(utc_midnight), "{json}");
+    json = json.replace(utc_midnight, los_angeles_midnight);
+    // The parsed `d` follows the `partitionValues` entry that has the same text.
+    let parsed_date = json.rfind(r#""d":"1970-01-02""#).unwrap();
+    json.replace_range(parsed_date..parsed_date + 16, r#""d":1"#);
+    let retype =
+        |field: &ArrowField, name: &str, retype_child: &dyn Fn(&ArrowField) -> ArrowField| {
+            let ArrowDataType::Struct(children) = field.data_type() else {
+                return field.clone();
+            };
+            let children = children.iter().map(|child| match child.name() == name {
+                true => Arc::new(retype_child(child)),
+                false => Arc::clone(child),
+            });
+            field
+                .clone()
+                .with_data_type(ArrowDataType::Struct(children.collect()))
+        };
+    let int32_date = |field: &ArrowField| {
+        retype(field, "partitionValues_parsed", &|parsed| {
+            retype(parsed, "d", &|d| {
+                d.clone().with_data_type(ArrowDataType::Int32)
+            })
+        })
+    };
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| match field.name() == "add" {
+            true => Arc::new(int32_date(field)),
+            false => Arc::clone(field),
+        });
+    let schema = Arc::new(ArrowSchema::new_with_metadata(
+        fields.collect::<Vec<_>>(),
+        schema.metadata().clone(),
+    ));
+    let batches = JsonReaderBuilder::new(schema.clone())
+        .build(json.as_bytes())?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut writer = ArrowWriter::try_new(std::fs::File::create(&checkpoint)?, schema, None)?;
+    for batch in &batches {
+        writer.write(batch)?;
+    }
+    writer.close()?;
+    std::fs::remove_file(log.join("_last_checkpoint"))?;
+    add_commit(url.as_str(), &store, 1, metadata(true).to_string()).await?;
+
+    // WHEN: a checkpoint is written after the widening, by the imperative or the declarative
+    // checkpoint writer.
+    let snapshot = Snapshot::builder_for(url.clone()).build(engine.as_ref())?;
+    #[cfg(feature = "declarative-plans")]
+    if declarative {
+        let engine = delta_kernel::engine::sync::SyncEngine::new();
+        let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
+        writer.write_declarative_checkpoint(&engine)?;
+    }
+    if !declarative {
+        snapshot.checkpoint(engine.as_ref(), None)?;
+    }
+
+    // THEN: `f` reads as the double 0.1 and `d` as midnight 1970-01-02. `ts` keeps the parsed
+    // 08:00 UTC when the new checkpoint stores parsed values; otherwise it reads as its string
+    // parsed as UTC.
+    let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
+    let scan = snapshot
+        .scan_builder()
+        .with_partition_values(PartitionValuesOptions::with_struct())
+        .build()?;
+    let mut parsed = Vec::new();
+    for scan_metadata in scan.scan_metadata(engine.as_ref())? {
+        let (data, selection) = scan_metadata?.scan_files.into_parts();
+        let batch = data.try_into_record_batch()?;
+        let batch = filter_record_batch(&batch, &BooleanArray::from(selection))?;
+        let values = batch.column_by_name("partitionValues_parsed").unwrap();
+        let values = values.as_struct();
+        let column = |name: &str| Arc::clone(values.column_by_name(name).unwrap());
+        let (f, d, ts) = (column("f"), column("d"), column("ts"));
+        let f = f.as_primitive::<Float64Type>();
+        let d = d.as_primitive::<TimestampMicrosecondType>();
+        let ts = ts.as_primitive::<TimestampMicrosecondType>();
+        let row = |row| (f.value(row), d.value(row), ts.value(row));
+        parsed.extend((0..batch.num_rows()).map(row));
+    }
+    let ts = if write_stats_as_struct {
+        8 * 3_600_000_000
+    } else {
+        0
+    };
+    assert_eq!(parsed, [(0.1, 86_400_000_000, ts)]);
+    Ok(())
+}
+
 #[test]
 fn type_widening_decimal() -> Result<(), Box<dyn std::error::Error>> {
     let expected = vec![
-        "+----------------------------+-------------------------------+--------------+---------------+--------------+----------------------+",
-        "| decimal_decimal_same_scale | decimal_decimal_greater_scale | byte_decimal | short_decimal | int_decimal  | long_decimal         |",
-        "+----------------------------+-------------------------------+--------------+---------------+--------------+----------------------+",
-        "| 123.45                     | 67.89000                      | 1.0          | 2.0           | 3.0          | 4.0                  |",
-        "| 12345678901234.56          | 12345678901.23456             | 123.4        | 12345.6       | 1234567890.1 | 123456789012345678.9 |",
-        "+----------------------------+-------------------------------+--------------+---------------+--------------+----------------------+",
+        "+----------------------------+-------------------------------+--------------+----------------------+",
+        "| decimal_decimal_same_scale | decimal_decimal_greater_scale | int_decimal  | long_decimal         |",
+        "+----------------------------+-------------------------------+--------------+----------------------+",
+        "| 123.45                     | 67.89000                      | 3.0          | 4.0                  |",
+        "| 12345678901234.56          | 12345678901.23456             | 1234567890.1 | 123456789012345678.9 |",
+        "+----------------------------+-------------------------------+--------------+----------------------+",
     ];
     let select_cols: Option<&[&str]> = Some(&[
         "decimal_decimal_same_scale",
         "decimal_decimal_greater_scale",
-        "byte_decimal",
-        "short_decimal",
         "int_decimal",
         "long_decimal",
     ]);
-    read_table_data_str("./tests/data/type-widening/", select_cols, None, expected)
+    let table = type_widening_table_without_narrow_decimals();
+    read_table_data_str(table.path().to_str().unwrap(), select_cols, None, expected)
 }
 
 #[rstest::rstest]
 #[case::decimal_greater_scale("decimal_decimal_greater_scale", 6_789_000, 20, 5)]
-#[case::byte_decimal("byte_decimal", 10, 4, 1)]
-#[case::short_decimal("short_decimal", 20, 6, 1)]
 #[case::int_decimal("int_decimal", 30, 11, 1)]
 #[case::long_decimal("long_decimal", 40, 21, 1)]
 fn type_widening_decimal_predicate_keeps_older_scale_file(
@@ -1727,8 +2123,8 @@ fn type_widening_decimal_predicate_keeps_older_scale_file(
     #[case] scale: u8,
     #[values(false, true)] use_scan_metadata: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::fs::canonicalize("./tests/data/type-widening/")?;
-    let url = Url::from_directory_path(path).unwrap();
+    let table = type_widening_table_without_narrow_decimals();
+    let url = Url::from_directory_path(table.path()).unwrap();
     let engine = test_utils::create_default_engine(&url)?;
     let snapshot = Snapshot::builder_for(url.clone()).build(engine.as_ref())?;
     let field = snapshot.schema().field(column).unwrap().clone();
@@ -1752,6 +2148,134 @@ fn type_widening_decimal_predicate_keeps_older_scale_file(
     let expected = RecordBatch::try_from_iter([(column, Arc::new(expected_array) as ArrayRef)])?;
     let actual = concat_batches(&expected.schema(), &batches)?;
     assert_eq!(actual, expected);
+    Ok(())
+}
+
+/// A checkpoint written before a column was widened keeps the column's statistics at the old
+/// type. Data skipping still uses them after the widening. `bounds` are the file's minimum and
+/// maximum at the new type; Kernel widens a timestamp maximum by 999us for millisecond-truncated
+/// statistics.
+#[rstest::rstest]
+#[case::integer_to_double(
+    "integer",
+    DataType::DOUBLE,
+    (10.into(), 20.into()),
+    (Scalar::Double(10.0), Scalar::Double(20.0))
+)]
+#[case::decimal_scale_increase(
+    "decimal(5,2)",
+    DataType::decimal(7, 3).unwrap(),
+    (1.5.into(), 2.5.into()),
+    (Scalar::decimal(1_500, 7, 3).unwrap(), Scalar::decimal(2_500, 7, 3).unwrap())
+)]
+#[case::integer_to_decimal(
+    "integer",
+    DataType::decimal(12, 2).unwrap(),
+    (10.into(), 20.into()),
+    (Scalar::decimal(1_000, 12, 2).unwrap(), Scalar::decimal(2_000, 12, 2).unwrap())
+)]
+#[case::date_to_timestamp_ntz(
+    "date",
+    DataType::TIMESTAMP_NTZ,
+    ("2024-01-10".into(), "2024-01-20".into()),
+    (
+        Scalar::TimestampNtz(1_704_844_800_000_000),
+        Scalar::TimestampNtz(1_705_708_800_000_000 + 999)
+    )
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoint_stats_written_before_a_type_widening_skip_files(
+    #[case] from_type: &str,
+    #[case] to_type: DataType,
+    #[case] stats_bounds: (serde_json::Value, serde_json::Value),
+    #[case] bounds: (Scalar, Scalar),
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a table whose column `x` has the old type, with one file whose minimum and maximum
+    // statistics are at that type, and a checkpoint of it. The checkpoint keeps statistics only
+    // as `stats_parsed` structs (`writeStatsAsJson` is off), so no JSON statistics can stand in.
+    let table = tempfile::tempdir()?;
+    let log_dir = table.path().join("_delta_log");
+    std::fs::create_dir(&log_dir)?;
+    let write_commit = |version: u64, actions: &[serde_json::Value]| {
+        let commit = actions.iter().map(|action| action.to_string()).join("\n");
+        std::fs::write(log_dir.join(format!("{version:020}.json")), commit)
+    };
+    let metadata = |data_type: serde_json::Value, field_metadata: serde_json::Value| {
+        let schema = serde_json::json!({"type": "struct", "fields": [
+            {"name": "x", "type": data_type, "nullable": true, "metadata": field_metadata},
+        ]});
+        serde_json::json!({"metaData": {
+            "id": "checkpoint-stats-widening",
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": schema.to_string(),
+            "partitionColumns": [],
+            "configuration": {
+                "delta.enableTypeWidening": "true",
+                "delta.checkpoint.writeStatsAsJson": "false",
+                "delta.checkpoint.writeStatsAsStruct": "true",
+            },
+        }})
+    };
+    let protocol = serde_json::json!({"protocol": {
+        "minReaderVersion": 3,
+        "minWriterVersion": 7,
+        "readerFeatures": ["typeWidening", "timestampNtz"],
+        "writerFeatures": ["typeWidening", "timestampNtz"],
+    }});
+    let stats = serde_json::json!({
+        "numRecords": 1,
+        "minValues": {"x": stats_bounds.0},
+        "maxValues": {"x": stats_bounds.1},
+        "nullCount": {"x": 0},
+    });
+    let add = serde_json::json!({"add": {
+        "path": "part-00000.parquet",
+        "partitionValues": {},
+        "size": 1000,
+        "modificationTime": 1000,
+        "dataChange": true,
+        "stats": stats.to_string(),
+    }});
+    write_commit(
+        0,
+        &[protocol, metadata(from_type.into(), serde_json::json!({}))],
+    )?;
+    write_commit(1, &[add])?;
+    let url = Url::from_directory_path(table.path()).unwrap();
+    let engine = test_utils::create_default_engine_mt_executor(&url)?;
+    Snapshot::builder_for(url.clone())
+        .build(engine.as_ref())?
+        .checkpoint(engine.as_ref(), None)?;
+
+    // WHEN: a later commit widens `x` to the new type and records the change in
+    // `delta.typeChanges`, while the checkpoint's statistics stay at the old type.
+    let to_type_name = serde_json::to_value(&to_type)?;
+    let type_changes = serde_json::json!({"delta.typeChanges": [
+        {"fromType": from_type, "toType": to_type_name},
+    ]});
+    write_commit(2, &[metadata(to_type_name, type_changes)])?;
+
+    // THEN: filters at the new type still use the old-type statistics. A filter beyond either
+    // bound prunes the file, and one that includes the bound keeps it.
+    let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
+    let selected_files = |predicate: Pred| -> Result<usize, Box<dyn std::error::Error>> {
+        let scan = snapshot
+            .clone()
+            .scan_builder()
+            .with_predicate(Some(Arc::new(predicate)))
+            .build()?;
+        let mut files = vec![];
+        for scan_metadata in scan.scan_metadata(engine.as_ref())? {
+            files = scan_metadata?.visit_scan_files(files, scan_metadata_callback)?;
+        }
+        Ok(files.len())
+    };
+    let x = || Expr::column(["x"]);
+    let (min, max) = bounds;
+    assert_eq!(selected_files(Pred::lt(x(), lit(min.clone())))?, 0);
+    assert_eq!(selected_files(Pred::le(x(), lit(min)))?, 1);
+    assert_eq!(selected_files(Pred::gt(x(), lit(max.clone())))?, 0);
+    assert_eq!(selected_files(Pred::ge(x(), lit(max)))?, 1);
     Ok(())
 }
 

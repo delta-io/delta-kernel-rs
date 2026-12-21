@@ -5,6 +5,7 @@ use super::{VERSION, sources};
 use crate::action_reconciliation::file_metadata::{
     PARTITION_VALUES_FIELD as PARTITION_VALUES,
     PARTITION_VALUES_PARSED_FIELD as PARTITION_VALUES_PARSED, STATS_FIELD as STATS,
+    insert_partition_values_rebuilt, rebuild_partition_values_fields,
 };
 use crate::actions::{
     ADD_FIELD, ADD_NAME, ADD_SCHEMA, Add, NUM_RECORDS, REMOVE_NAME, STATS_PARSED,
@@ -41,6 +42,7 @@ pub(crate) struct MetadataPlanner<'a> {
     pub(crate) segment: &'a LogSegment,
     use_compactions: bool,
     prefer_reading_json_over_structured_stats: bool,
+    keep_compatible_partition_fields: bool,
     pub(crate) actions: ActionSet,
     pub(crate) checkpoint_info: Option<Arc<CheckpointInfo>>,
     pub(crate) stats: StatsOptions,
@@ -69,6 +71,7 @@ impl<'a> MetadataPlanner<'a> {
             segment,
             use_compactions,
             prefer_reading_json_over_structured_stats: false,
+            keep_compatible_partition_fields: false,
             actions,
             checkpoint_info: None,
             stats: StatsOptions::none(),
@@ -109,6 +112,15 @@ impl<'a> MetadataPlanner<'a> {
     /// Prefers the source JSON column over structured stats, including rows where JSON is NULL.
     pub(crate) fn with_prefer_reading_json_over_structured_stats(mut self) -> Self {
         self.prefer_reading_json_over_structured_stats = true;
+        self
+    }
+
+    /// Keeps the compatible fields of a source's native `add.partitionValues_parsed` and parses
+    /// only the others from `partitionValues`, instead of parsing every field when one is
+    /// incompatible. Checkpoint writes use it to keep parsed values they can't recompute, such
+    /// as offset-less timestamps an earlier writer parsed in its session time zone.
+    pub(crate) fn with_keep_compatible_partition_fields(mut self) -> Self {
+        self.keep_compatible_partition_fields = true;
         self
     }
 
@@ -268,7 +280,7 @@ impl<'a> MetadataPlanner<'a> {
         checkpoint_info: Option<&CheckpointInfo>,
         read_source: impl FnOnce(SchemaRef) -> KernelResult<PlanBuilder>,
     ) -> KernelResult<PlanBuilder> {
-        let (read_schema, current_stats_kind, has_struct_partitions) =
+        let (read_schema, current_stats_kind, partitions_to_rebuild) =
             self.read_schema(source, checkpoint_info)?;
         let (key_field, key_expr) = self.actions.key(source)?;
         let plan = read_source(read_schema)?
@@ -286,7 +298,7 @@ impl<'a> MetadataPlanner<'a> {
             return Ok(plan);
         }
         let (plan, current_stats_kind) =
-            self.prepare_metadata(plan, current_stats_kind, has_struct_partitions)?;
+            self.prepare_metadata(plan, current_stats_kind, partitions_to_rebuild)?;
         let plan = plan.try_fold_with(self.stats_filter.as_ref(), |plan, predicate| {
             plan.filter(Predicate::or(col!(ADD_NAME).is_null(), predicate.clone()))
         })?;
@@ -297,13 +309,14 @@ impl<'a> MetadataPlanner<'a> {
     ///
     /// # Returns
     ///
-    /// `(read_schema, stats_kind, has_struct_partitions)`: the requested read schema, its stats
-    /// representation, and whether the schema includes native `add.partitionValues_parsed`.
+    /// `(read_schema, stats_kind, partitions_to_rebuild)`: the requested read schema, its stats
+    /// representation, and, if the schema includes native `add.partitionValues_parsed`, the
+    /// partition fields it leaves out because their native values have incompatible types.
     fn read_schema(
         &self,
         source: ActionSource,
         checkpoint_info: Option<&CheckpointInfo>,
-    ) -> KernelResult<(SchemaRef, StatsKind, bool)> {
+    ) -> KernelResult<(SchemaRef, StatsKind, Option<Vec<String>>)> {
         let selected = self.actions.schema(source)?;
         let action_patch =
             SchemaStructPatchBuilder::new().append(StructField::nullable(VERSION, DataType::LONG));
@@ -313,7 +326,7 @@ impl<'a> MetadataPlanner<'a> {
             return Ok((
                 Arc::new(action_patch.build(&selected)?),
                 StatsKind::None,
-                false,
+                None,
             ));
         }
         let file_schema = checkpoint_info
@@ -381,22 +394,32 @@ impl<'a> MetadataPlanner<'a> {
 
         // Decide what kind of partition values to read from the file by transforming `ADD_SCHEMA`
         // based on `file_schema` and `parsed_partition_schema`.
-        let (add_patch, has_struct_partitions) = match (
+        // Incompatible native fields aren't read, so the reader never casts them.
+        let (add_patch, partitions_to_rebuild) = match (
             self.parsed_partition_schema.as_ref(),
             get_type_of(PARTITION_VALUES_PARSED),
         ) {
-            (Some(required), Some(DataType::Struct(native)))
-                if LogSegment::structs_have_compatible_types(
-                    native,
-                    required,
-                    PARTITION_VALUES_PARSED,
-                    CheckpointFieldKind::PartitionValues,
-                ) =>
-            {
-                let field = StructField::nullable(PARTITION_VALUES_PARSED, required.clone());
-                (patch.insert_after(PARTITION_VALUES, field), true)
+            (Some(required), Some(DataType::Struct(native))) => {
+                let (kept, rebuilt): (Vec<_>, Vec<_>) = required.fields().partition(|field| {
+                    LogSegment::structs_have_compatible_types(
+                        native,
+                        &StructType::new_unchecked([StructField::clone(field)]),
+                        PARTITION_VALUES_PARSED,
+                        CheckpointFieldKind::PartitionValues,
+                    )
+                });
+                if kept.is_empty()
+                    || (!rebuilt.is_empty() && !self.keep_compatible_partition_fields)
+                {
+                    (patch, None)
+                } else {
+                    let kept = StructType::new_unchecked(kept.into_iter().cloned());
+                    let field = StructField::nullable(PARTITION_VALUES_PARSED, kept);
+                    let rebuilt = rebuilt.iter().map(|field| field.name().clone()).collect();
+                    (patch.insert_after(PARTITION_VALUES, field), Some(rebuilt))
+                }
             }
-            _ => (patch, false),
+            _ => (patch, None),
         };
 
         let read_schema = action_patch
@@ -405,7 +428,7 @@ impl<'a> MetadataPlanner<'a> {
                 StructField::nullable(ADD_NAME, add_patch.build(&ADD_SCHEMA)?),
             )
             .build(&selected)?;
-        Ok((Arc::new(read_schema), stats_kind, has_struct_partitions))
+        Ok((Arc::new(read_schema), stats_kind, partitions_to_rebuild))
     }
 
     /// Adds structured metadata needed by the stats filter or requested output when the source
@@ -413,13 +436,14 @@ impl<'a> MetadataPlanner<'a> {
     ///
     /// * JSON stats are parsed with `stats_schema`, retaining JSON when requested alongside them.
     /// * `add.partitionValues_parsed` is inserted when parsed partition values is not already
-    ///   present; the string map remains.
+    ///   present, and its `partitions_to_rebuild` fields are parsed when it is; the string map
+    ///   remains.
     /// * Dataskipping adds top-level `is_add`
     fn prepare_metadata(
         &self,
         plan: PlanBuilder,
         mut stats: StatsKind,
-        has_struct_partitions: bool,
+        partitions_to_rebuild: Option<Vec<String>>,
     ) -> KernelResult<(PlanBuilder, StatsKind)> {
         let parse_for_filter = self.stats_filter.is_some();
         let should_parse_stats =
@@ -428,7 +452,12 @@ impl<'a> MetadataPlanner<'a> {
         let partition_schema_to_parse = self
             .parsed_partition_schema
             .as_ref()
-            .filter(|_| !has_struct_partitions);
+            .filter(|_| partitions_to_rebuild.is_none());
+        let partitions_to_rebuild = self
+            .parsed_partition_schema
+            .as_ref()
+            .zip(partitions_to_rebuild.filter(|fields| !fields.is_empty()));
+        let options = || map_to_struct_options(self.partitions.timestamp_timezone.as_deref());
         let plan = plan.project_patch(|patch| {
             patch
                 .fold_with(stats_schema_to_parse, |patch, schema| {
@@ -445,17 +474,23 @@ impl<'a> MetadataPlanner<'a> {
                 })
                 .fold_with(partition_schema_to_parse, |patch, schema| {
                     let field = StructField::nullable(PARTITION_VALUES_PARSED, schema.clone());
-                    let expr = Expr::map_to_struct(
-                        col!(ADD_NAME, PARTITION_VALUES),
-                        map_to_struct_options(self.partitions.timestamp_timezone.as_deref()),
-                    );
+                    let expr = Expr::map_to_struct(col!(ADD_NAME, PARTITION_VALUES), options());
                     patch.insert_after_at([ADD_NAME], PARTITION_VALUES, field, expr)
+                })
+                .fold_with(partitions_to_rebuild.as_ref(), |patch, (schema, _)| {
+                    insert_partition_values_rebuilt(patch, schema, options())
                 })
                 .fold_with(parse_for_filter.then_some(()), |patch, _| {
                     let field = StructField::not_null(IS_ADD, DataType::BOOLEAN);
                     patch.append(field, expr!(is_not_null(col("add.path"))))
                 })
         })?;
+        let plan = match &partitions_to_rebuild {
+            Some((schema, rebuilt)) => {
+                plan.project_patch(|patch| rebuild_partition_values_fields(patch, schema, rebuilt))?
+            }
+            None => plan,
+        };
         Ok((plan, stats))
     }
 

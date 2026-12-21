@@ -12,9 +12,11 @@ use crate::schema::compare::schemas_identical;
 use crate::schema::{SchemaRef, StructField};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::table_features::V4_VALIDATOR;
 use crate::table_features::{
-    IcebergCompatValidationContext, Operation, TableFeature, V2_VALIDATOR, V3_VALIDATOR,
-    validate_iceberg_compat_if_needed,
+    IcebergCompatValidationContext, Operation, StagedTypeChange, TableFeature, V2_VALIDATOR,
+    V3_VALIDATOR, validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
     DELTA_PROPERTY_PREFIX, canonicalize_property_batch_for_update, is_delta_property_key,
@@ -394,6 +396,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Schema changes are rejected when `icebergCompatV2`, `icebergCompatV3`, or
     /// `allowColumnDefaults` is enabled, or when the table has generated columns. This applies to
     /// standalone ALTER TABLE transactions and schema evolution during data-changing writes.
+    /// Tables with `icebergCompatV2` or `icebergCompatV3` accept schema changes that only change
+    /// column types, limited to the widenings Iceberg allows.
     pub fn build(self, engine: &dyn Engine) -> Result<Transaction<UpdateTable, MODE>> {
         let properties_added = self.validate()?;
         let transaction = try_new_update_table(self, engine, properties_added)?;
@@ -553,19 +557,25 @@ fn try_new_update_table<MODE: ExecutionMode>(
         &V3_VALIDATOR,
         IcebergCompatValidationContext::Write,
     )?;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    validate_iceberg_compat_if_needed(
+        &effective_table_config,
+        &V4_VALIDATOR,
+        IcebergCompatValidationContext::Write,
+    )?;
 
     let is_alter = operation == UpdateTableOperation::AlterTable;
     let has_incremental_schema_changes = schema_changes.is_some();
-    let effective_table_config = match schema_changes {
+    let (effective_table_config, staged_type_changes) = match schema_changes {
         Some(changes) => apply_schema_changes(effective_table_config, changes)?,
-        None => effective_table_config,
+        None => (effective_table_config, Vec::new()),
     };
     // ALTER TABLE always emits Metadata. A data operation emits it only if the schema or the
     // configuration changes.
     let mut has_target_schema_changes = false;
     let effective_table_config = match target_schema {
         Some(schema) => {
-            validate_schema_change_supported(&effective_table_config)?;
+            validate_schema_change_supported(&effective_table_config, false)?;
             let evolved = evolve_to_target_schema(
                 &effective_table_config,
                 &schema,
@@ -624,6 +634,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
         user_domain_removals: domain_metadata_removals,
         is_blind_append,
         physical_clustering_columns: clustering_columns,
+        staged_type_changes,
         ..Transaction::new(
             common_state,
             effective_table_config,
@@ -637,15 +648,23 @@ fn try_new_update_table<MODE: ExecutionMode>(
 fn apply_schema_changes(
     table_config: TableConfiguration,
     changes: Vec<SchemaOperation>,
-) -> Result<TableConfiguration> {
-    validate_schema_change_supported(&table_config)?;
+) -> Result<(TableConfiguration, Vec<StagedTypeChange>)> {
+    let only_type_changes =
+        (changes.iter()).all(|change| matches!(change, SchemaOperation::ChangeType { .. }));
+    validate_schema_change_supported(&table_config, only_type_changes)?;
     evolve_table_config(&table_config, changes)
 }
 
-fn validate_schema_change_supported(table_config: &TableConfiguration) -> Result<()> {
+/// Rejects schema changes on tables whose features Kernel cannot evolve yet. IcebergCompat tables
+/// allow type changes, which keep the fields and their IDs; the changes must be ones Iceberg
+/// allows.
+fn validate_schema_change_supported(
+    table_config: &TableConfiguration,
+    only_type_changes: bool,
+) -> Result<()> {
     let unsupported_iceberg_compat = [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
         .into_iter()
-        .find(|feature| table_config.is_feature_enabled(feature));
+        .find(|feature| !only_type_changes && table_config.is_feature_enabled(feature));
     if let Some(feature) = unsupported_iceberg_compat {
         return Err(Error::Kernel(KernelError::unsupported(format!(
             "Schema changes are not yet supported on tables with {feature} enabled"

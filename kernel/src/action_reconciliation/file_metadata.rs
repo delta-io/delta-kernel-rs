@@ -17,7 +17,7 @@ use std::sync::{Arc, LazyLock};
 
 use crate::actions::{ADD_NAME, STATS_PARSED as STATS_PARSED_FIELD};
 use crate::expressions::{
-    Expression, ExpressionRef, MapToStructOptions, UnaryExpressionOp, col, column_name,
+    Expression, ExpressionRef, MapToStructOptions, Predicate, UnaryExpressionOp, col, column_name,
 };
 use crate::schema::{DataType, SchemaRef, SchemaStructPatchBuilder, StructField, StructType};
 use crate::struct_patch::ProjectionStructPatchBuilder;
@@ -28,6 +28,9 @@ use crate::{KernelError, KernelResult};
 pub(crate) const STATS_FIELD: &str = "stats";
 pub(crate) const PARTITION_VALUES_FIELD: &str = "partitionValues";
 pub(crate) const PARTITION_VALUES_PARSED_FIELD: &str = "partitionValues_parsed";
+/// A transient column holding `MAP_TO_STRUCT(partitionValues)` while a checkpoint rebuilds the
+/// `partitionValues_parsed` fields it can't keep.
+const PARTITION_VALUES_REBUILT_FIELD: &str = "partitionValues_rebuilt";
 
 /// Configuration for stats transformation based on table properties.
 #[derive(Debug, Clone, Copy)]
@@ -82,12 +85,18 @@ impl StatsTransformConfig {
 /// * `partition_schema` - The physical partition schema for `partitionValues_parsed`. `None` for
 ///   non-partitioned tables.
 ///
+/// * `rebuilt_partition_fields` - Partition fields whose `partitionValues_parsed` values from an
+///   earlier checkpoint can't be kept. When not empty, `read_schema` must come from
+///   [`build_partition_values_rebuild`] and its `partitionValues_parsed` must hold only the other
+///   fields, if any; these fields come from `partitionValues`.
+///
 /// [`expected_stats_schema`]: crate::scan::data_skipping::stats_schema::expected_stats_schema
 pub(crate) fn build_checkpoint_transform(
     config: &StatsTransformConfig,
     read_schema: &StructType,
     stats_schema: &SchemaRef,
     partition_schema: Option<&SchemaRef>,
+    rebuilt_partition_fields: &[String],
 ) -> KernelResult<(SchemaRef, ExpressionRef)> {
     let mut patch_builder = ProjectionStructPatchBuilder::new(read_schema);
 
@@ -126,8 +135,14 @@ pub(crate) fn build_checkpoint_transform(
     }
 
     // Handle partitionValues_parsed field (only for partitioned tables)
-    if partition_schema.is_some() {
-        if config.write_stats_as_struct {
+    if let Some(partition_schema) = partition_schema {
+        if config.write_stats_as_struct && !rebuilt_partition_fields.is_empty() {
+            patch_builder = rebuild_partition_values_fields(
+                patch_builder,
+                partition_schema,
+                rebuilt_partition_fields,
+            );
+        } else if config.write_stats_as_struct {
             let pv_parsed_expr = build_partition_values_parsed_expr();
             patch_builder = patch_builder.replace_expr_at(
                 [ADD_NAME],
@@ -135,12 +150,51 @@ pub(crate) fn build_checkpoint_transform(
                 pv_parsed_expr,
             );
         } else {
-            // Drop partitionValues_parsed since it was added to read schema
-            patch_builder = patch_builder.drop_at([ADD_NAME], PARTITION_VALUES_PARSED_FIELD);
+            // Drop partitionValues_parsed if it was added to read schema
+            patch_builder =
+                patch_builder.drop_if_exists_at([ADD_NAME], PARTITION_VALUES_PARSED_FIELD);
         }
     }
 
     patch_builder.build()
+}
+
+/// Adds `add.partitionValues_rebuilt = MAP_TO_STRUCT(partitionValues)` to `read_schema`, so
+/// [`build_checkpoint_transform`] can rebuild some `partitionValues_parsed` fields and keep the
+/// others. Returns the extended schema and the transform that produces it.
+pub(crate) fn build_partition_values_rebuild(
+    read_schema: &StructType,
+    partition_schema: &StructType,
+) -> KernelResult<(SchemaRef, ExpressionRef)> {
+    let patch = ProjectionStructPatchBuilder::new(read_schema);
+    insert_partition_values_rebuilt(patch, partition_schema, MapToStructOptions::default()).build()
+}
+
+/// Inserts `add.partitionValues_rebuilt = MAP_TO_STRUCT(partitionValues)` after
+/// `add.partitionValues`, for [`rebuild_partition_values_fields`] in a later projection.
+pub(crate) fn insert_partition_values_rebuilt<'a>(
+    patch: ProjectionStructPatchBuilder<'a>,
+    partition_schema: &StructType,
+    options: MapToStructOptions,
+) -> ProjectionStructPatchBuilder<'a> {
+    let field = StructField::nullable(PARTITION_VALUES_REBUILT_FIELD, partition_schema.clone());
+    let expr = Expression::map_to_struct(col!(ADD_NAME, PARTITION_VALUES_FIELD), options);
+    patch.insert_after_at([ADD_NAME], PARTITION_VALUES_FIELD, field, expr)
+}
+
+/// Replaces `add.partitionValues_rebuilt` with `add.partitionValues_parsed`, built field by field:
+/// each field in `rebuilt` comes from `partitionValues_rebuilt`, and every other field prefers the
+/// existing `partitionValues_parsed` value, which then must hold every other field.
+pub(crate) fn rebuild_partition_values_fields<'a>(
+    patch: ProjectionStructPatchBuilder<'a>,
+    partition_schema: &StructType,
+    rebuilt: &[String],
+) -> ProjectionStructPatchBuilder<'a> {
+    let field = StructField::nullable(PARTITION_VALUES_PARSED_FIELD, partition_schema.clone());
+    let expr = build_partially_rebuilt_partition_values_expr(partition_schema, rebuilt);
+    patch
+        .drop_if_exists_at([ADD_NAME], PARTITION_VALUES_PARSED_FIELD)
+        .replace_at([ADD_NAME], PARTITION_VALUES_REBUILT_FIELD, field, expr)
 }
 
 /// Builds a read schema that includes `stats_parsed` and optionally `partitionValues_parsed`
@@ -235,6 +289,26 @@ fn build_partition_values_parsed_expr() -> ExpressionRef {
             MapToStructOptions::default(),
         ),
     ]))
+}
+
+fn build_partially_rebuilt_partition_values_expr(
+    partition_schema: &StructType,
+    rebuilt: &[String],
+) -> ExpressionRef {
+    let fields = partition_schema.fields().map(|field| {
+        let name = field.name().as_str();
+        let rebuilt_value = Expression::column([ADD_NAME, PARTITION_VALUES_REBUILT_FIELD, name]);
+        if rebuilt.iter().any(|rebuilt| rebuilt == name) {
+            return rebuilt_value;
+        }
+        Expression::coalesce([
+            Expression::column([ADD_NAME, PARTITION_VALUES_PARSED_FIELD, name]),
+            rebuilt_value,
+        ])
+    });
+    let rebuilt_struct = col!(ADD_NAME, PARTITION_VALUES_REBUILT_FIELD);
+    let not_null = Expression::from_pred(Predicate::is_not_null(rebuilt_struct));
+    Arc::new(Expression::struct_with_nullability_from(fields, not_null))
 }
 
 /// Static expression: `stats = COALESCE(stats, ToJson(stats_parsed))`
@@ -384,7 +458,7 @@ mod tests {
             partition_schema.map(AsRef::as_ref),
         )
         .expect("build checkpoint read schema should produce a valid schema");
-        super::build_checkpoint_transform(config, &read_schema, stats_schema, partition_schema)
+        super::build_checkpoint_transform(config, &read_schema, stats_schema, partition_schema, &[])
             .expect("build checkpoint transform should produce a valid schema and expression")
     }
 

@@ -2149,6 +2149,33 @@ impl LogSegment {
         true
     }
 
+    /// Returns the `partition_schema` fields whose `add.partitionValues_parsed` values in this
+    /// segment's checkpoint have types [`Self::structs_have_compatible_types`] rejects, such as
+    /// `float` values written before the column widened to `double`. A checkpoint writer rebuilds
+    /// those fields from `partitionValues` and keeps the others.
+    pub(crate) fn checkpoint_partition_fields_to_rebuild(
+        &self,
+        engine: &dyn Engine,
+        partition_schema: &StructType,
+    ) -> KernelResult<Vec<String>> {
+        let (file_schema, _) = self.get_file_actions_schema_and_sidecars(engine)?;
+        let parsed = file_schema
+            .as_deref()
+            .and_then(|schema| Self::get_field_from_add(schema, "partitionValues_parsed"));
+        let Some(DataType::Struct(parsed)) = parsed.map(StructField::data_type) else {
+            return Ok(Vec::new());
+        };
+        let rejected = partition_schema.fields().filter(|field| {
+            !Self::structs_have_compatible_types(
+                parsed,
+                &StructType::new_unchecked([StructField::clone(field)]),
+                "partitionValues_parsed",
+                CheckpointFieldKind::PartitionValues,
+            )
+        });
+        Ok(rejected.map(|field| field.name().clone()).collect())
+    }
+
     /// Checks if a checkpoint schema contains a usable `add.partitionValues_parsed` field.
     ///
     /// Validates that:

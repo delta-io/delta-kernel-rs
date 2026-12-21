@@ -250,7 +250,7 @@ pub(crate) fn parse_partition_value_raw(
         (Some(v), Some(primitive)) if v.is_empty() => Ok(primitive
             .empty_string_partition_cast()
             .unwrap_or_else(|| Scalar::Null(data_type.clone()))),
-        (Some(v), Some(primitive)) => primitive.parse_scalar(v),
+        (Some(v), Some(primitive)) => primitive.parse_partition_value(v),
         (Some(_), None) => Err(KernelError::generic(format!(
             "Unexpected partition column type: {data_type:?}"
         ))),
