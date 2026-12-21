@@ -145,7 +145,7 @@
 
 use std::future::poll_fn;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 use delta_kernel_derive::{internal_api, pub_macro};
@@ -410,7 +410,7 @@ macro_rules! static_workflow {
 ///
 /// let mut coroutine = coroutine!(Request, async move |channel| {
 ///     let length = channel.exchange("delta".to_owned(), Request::Length).await?;
-///     channel.yield_item(length).await?;
+///     channel.yield_item(length).await;
 ///     Ok(length * 2)
 /// });
 ///
@@ -446,7 +446,10 @@ macro_rules! coroutine {
 /// enum Request {}
 ///
 /// fn borrow<'a>(value: &'a str) {
-///     let _coroutine = static_coroutine!(Request, |channel| channel.yield_item(value));
+///     let _coroutine = static_coroutine!(Request, async move |channel| {
+///         channel.yield_item(value).await;
+///         Ok(())
+///     });
 /// }
 /// ```
 #[internal_api]
@@ -517,6 +520,21 @@ macro_rules! drive_workflow_async {
 /// Create a task context backed by a no-op waker.
 pub(crate) fn noop_context() -> Context<'static> {
     Context::from_waker(Waker::noop())
+}
+
+/// Locks a coroutine-internal mutex, recovering the inner guard if poisoned.
+///
+/// Coroutine mutexes only guard tiny state or queue updates with no caller code, executor
+/// callbacks, or generic `Drop` implementations under the lock, so poisoning is unreachable in
+/// practice; in debug builds it triggers a `debug_assert!`.
+fn lock_unpoisoned<'a, T>(mutex: &'a Mutex<T>, name: &str) -> MutexGuard<'a, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            debug_assert!(false, "{name} mutex poisoned");
+            poisoned.into_inner()
+        }
+    }
 }
 
 #[doc(inline)]

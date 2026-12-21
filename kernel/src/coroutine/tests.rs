@@ -61,7 +61,8 @@ async fn async_generator_resumes_after_cross_task_reply() {
             .exchange((location, None), Request::ReadSmallFile)
             .await?
             .ok_or_else(|| KernelError::generic("empty read"))?;
-        channel.yield_item(bytes.len()).await
+        channel.yield_item(bytes.len()).await;
+        Ok(())
     });
     let CoroutineStep::Request(Request::ReadSmallFile(_file, reply)) =
         generator.advance().await.unwrap()
@@ -93,9 +94,7 @@ fn selectively_polled_yields_resume_after_delivery(#[case] count: u32) {
         for item in 0..count {
             children.push(channel.yield_item(item));
         }
-        while let Some(result) = children.next().await {
-            result?;
-        }
+        while children.next().await.is_some() {}
         Ok(())
     });
 
@@ -124,9 +123,7 @@ fn concurrent_yields_are_drained_before_generator_resumes() {
     let resumed = Arc::new(AtomicBool::new(false));
     let generator_resumed = Arc::clone(&resumed);
     let mut generator = static_coroutine!(Request, async move |channel| {
-        let (first, second) = join(channel.yield_item(1), channel.yield_item(2)).await;
-        first?;
-        second?;
+        join(channel.yield_item(1), channel.yield_item(2)).await;
         generator_resumed.store(true, Ordering::Relaxed);
         Ok(3)
     });
@@ -193,7 +190,7 @@ fn parent_intercepts_child_items_while_child_io_reaches_connector() {
                     .exchange((location, None), Request::ReadSmallFile)
                     .await?
                     .ok_or_else(|| KernelError::generic("empty read"))?;
-                channel.yield_item(item).await?;
+                channel.yield_item(item).await;
             }
             Ok(())
         });
@@ -244,8 +241,9 @@ fn join_style_inner_requests_surface_before_any_reply() {
         let (first, second) = join(first, second).await;
         first?;
         second?;
-        channel.yield_item(0).await?;
-        channel.yield_item(1).await
+        channel.yield_item(0).await;
+        channel.yield_item(1).await;
+        Ok(())
     });
     let mut workflow = workflow!(Request, async move |channel| {
         let mut view = source.bind(channel);
@@ -293,7 +291,8 @@ fn generator_fn_erasure_preserves_requests_and_items() {
             )
             .await?
             .ok_or_else(|| KernelError::generic("empty read"))?;
-        channel.yield_item(bytes.len()).await
+        channel.yield_item(bytes.len()).await;
+        Ok(())
     });
     let mut generator = Coroutine::from_generator(items);
 
@@ -326,7 +325,7 @@ fn channel_taking_generator_supports_static_and_borrowed_state() {
         generator!(channel, async move |channel| {
             channel
                 .yield_item(format!("{} item", prefix.borrow()))
-                .await?;
+                .await;
             assert!(!prefix.borrow().is_empty());
             Ok(())
         })

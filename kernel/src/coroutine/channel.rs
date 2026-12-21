@@ -60,11 +60,12 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 
 use delta_kernel_derive::internal_api;
 
+use super::lock_unpoisoned;
 use crate::utils::PhantomType;
 use crate::{KernelError, KernelResult};
 
@@ -95,30 +96,17 @@ impl<P: 'static> Default for Channel<P> {
 impl<P: 'static> Channel<P> {
     /// Push a new outbound [`Exchange`] just before suspending.
     fn push(&self, request: Weak<dyn Accept<P>>) {
-        if let Some(mut requests) = self.try_lock() {
-            requests.push_back(request);
-        }
+        lock_unpoisoned(&self.0, "coroutine channel").push_back(request);
     }
 
     /// Pop the oldest outbound [`Exchange`] after the poll stack unwinds.
     pub(crate) fn pop(&self) -> Option<P> {
         loop {
-            let request = self.try_lock()?.pop_front()?;
+            let request = lock_unpoisoned(&self.0, "coroutine channel").pop_front()?;
             if let Some(request) = request.upgrade().and_then(Accept::accept) {
                 return Some(request);
             }
         }
-    }
-
-    /// Lock the mutex and return the resulting guard.
-    ///
-    /// Channels are never accessed concurrently, so the mutex should always be free; a held or
-    /// poisoned mutex produces `None` and effectively disables the channel.
-    fn try_lock(&self) -> Option<MutexGuard<'_, VecDeque<Weak<dyn Accept<P>>>>> {
-        self.0.try_lock().ok().or_else(|| {
-            debug_assert!(false, "channel mutex already held or poisoned");
-            None
-        })
     }
 }
 
@@ -263,9 +251,8 @@ impl<Out, In, Make, P> Exchange<Out, In, Make, P> {
 
 impl<P, Out: Send, In: Send, Make: Send> Complete<In> for Mutex<Exchange<Out, In, Make, P>> {
     fn complete(&self, result: KernelResult<In>) {
-        if let Some(mut exchange) = lock_exchange(self)
-            && matches!(exchange.state, ExchangeState::Waiting)
-        {
+        let mut exchange = lock_unpoisoned(self, "coroutine exchange");
+        if matches!(exchange.state, ExchangeState::Waiting) {
             exchange.state = ExchangeState::Inbound(result);
             let waker = exchange.waker.take();
             drop(exchange);
@@ -284,7 +271,7 @@ where
     P: 'static,
 {
     fn accept(self: Arc<Self>) -> Option<P> {
-        let mut exchange = lock_exchange(&self)?;
+        let mut exchange = lock_unpoisoned(&self, "coroutine exchange");
         match std::mem::replace(&mut exchange.state, ExchangeState::Waiting) {
             ExchangeState::Outbound(outbound, make_request) => {
                 drop(exchange);
@@ -323,9 +310,7 @@ where
         // Cloning and dropping a Waker may invoke arbitrary executor code, so we clone it before
         // acquiring the lock; `let _waker = ...` keeps it alive until after we release the lock.
         let waker = context.waker().clone();
-        let Some(mut exchange) = lock_exchange(&self.exchange) else {
-            return Poll::Pending;
-        };
+        let mut exchange = lock_unpoisoned(&self.exchange, "coroutine exchange");
         let _waker = exchange.waker.replace(waker);
         match std::mem::replace(&mut exchange.state, ExchangeState::Waiting) {
             ExchangeState::Outbound(outbound, make_request) => {
@@ -351,17 +336,6 @@ where
             }
         }
     }
-}
-
-/// Locks an [`Exchange`], returning `None` if the mutex is poisoned.
-///
-/// Kernel never runs connector code while it holds an exchange lock, so the poisoned case is
-/// unreachable in practice.
-fn lock_exchange<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
-    mutex.lock().ok().or_else(|| {
-        debug_assert!(false, "coroutine exchange mutex was poisoned");
-        None
-    })
 }
 
 #[cfg(test)]

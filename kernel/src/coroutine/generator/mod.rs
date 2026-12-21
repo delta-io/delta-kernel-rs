@@ -38,13 +38,15 @@
 //!     let bytes = channel
 //!         .exchange("a.txt".to_owned(), Request::ReadFile)
 //!         .await?;
-//!     channel.yield_item(bytes).await
+//!     channel.yield_item(bytes).await;
+//!     Ok(())
 //! });
 //!
 //! let mut coroutine = coroutine!(Request, async move |channel| {
 //!     let mut child = child.bind(&channel);
 //!     let bytes = child.next().await?.expect("child item");
-//!     channel.yield_item(bytes.len()).await
+//!     channel.yield_item(bytes.len()).await;
+//!     Ok(())
 //! });
 //!
 //! // The child's read reaches the connector.
@@ -68,14 +70,14 @@ use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::ops::{AsyncFnOnce, Deref};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker, ready};
 
 use delta_kernel_derive::internal_api;
 use tracing::{Instrument as _, Span, error};
 
 use super::witness::invoke_witness;
-use super::{Channel, KernelFuture};
+use super::{Channel, KernelFuture, lock_unpoisoned};
 use crate::utils::PhantomType;
 use crate::{KernelError, KernelResult};
 
@@ -278,8 +280,8 @@ impl<'a, Y: Send + 'a, O> GeneratorBody<'a, Y, O> {
     /// Returns the next queued yield. Once no yields remain, returns the terminal result if the
     /// body has finished.
     fn take_ready_step(&mut self) -> Option<KernelResult<GeneratorStep<Y, O>>> {
-        if let Some(result) = self.yields.pop().transpose() {
-            return Some(result.map(GeneratorStep::Yield));
+        if let Some(item) = self.yields.pop() {
+            return Some(Ok(GeneratorStep::Yield(item)));
         }
         Some(self.terminal.take()?.map(GeneratorStep::Done))
     }
@@ -332,7 +334,7 @@ impl<'a, Y: Send + 'a, O: Send + 'static> BoundGenerator for GeneratorBody<'a, Y
 /// fn lengths<'a>(channel: &'a Channel<Request>, value: &'a str) -> GeneratorBody<'a, usize> {
 ///     generator!(channel, async move |channel| {
 ///         for word in value.split_whitespace() {
-///             channel.yield_item(word.len()).await?;
+///             channel.yield_item(word.len()).await;
 ///         }
 ///         Ok(())
 ///     })
@@ -370,7 +372,10 @@ macro_rules! generator {
 /// enum Request {}
 ///
 /// fn lengths(value: String) -> impl Generator<Request, Item = usize, Output = ()> {
-///     generator_fn!(async move |channel| channel.yield_item(value.len()).await)
+///     generator_fn!(async move |channel| {
+///         channel.yield_item(value.len()).await;
+///         Ok(())
+///     })
 /// }
 ///
 /// let generator = lengths(String::from("delta"));
@@ -502,24 +507,18 @@ impl<Y> Default for YieldQueue<Y> {
 }
 
 impl<Y> YieldQueue<Y> {
-    fn push(&self, item: Y, waker: Waker) -> KernelResult<()> {
-        self.lock()?.push_back((item, waker));
-        Ok(())
+    fn push(&self, item: Y, waker: Waker) {
+        lock_unpoisoned(&self.0, "generator yield queue").push_back((item, waker));
     }
 
-    fn pop(&self) -> KernelResult<Option<Y>> {
-        let entry = self.lock()?.pop_front();
+    fn pop(&self) -> Option<Y> {
+        let mut queue = lock_unpoisoned(&self.0, "generator yield queue");
+        let entry = queue.pop_front();
         // A waker can invoke executor code, so release the queue lock before calling it.
-        Ok(entry.map(|(item, waker)| {
-            waker.wake();
-            item
-        }))
-    }
-
-    fn lock(&self) -> KernelResult<MutexGuard<'_, VecDeque<(Y, Waker)>>> {
-        self.0
-            .lock()
-            .map_err(|_| KernelError::internal_error("generator yield queue lock poisoned"))
+        drop(queue);
+        let (item, waker) = entry?;
+        waker.wake();
+        Some(item)
     }
 }
 
@@ -533,16 +532,14 @@ impl<'a, P: Send + 'static, Y: Send> GeneratorChannel<'a, P, Y> {
     /// Taking the item wakes the future. If the driver polls the future before taking the item,
     /// the item remains queued for delivery.
     #[internal_api]
-    pub(crate) async fn yield_item(&self, item: Y) -> KernelResult<()> {
+    pub(crate) async fn yield_item(&self, item: Y) {
         let mut item = Some(item);
         poll_fn(|context| {
             let Some(item) = item.take() else {
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(());
             };
-            match self.yields.push(item, context.waker().clone()) {
-                Ok(()) => Poll::Pending,
-                Err(err) => Poll::Ready(Err(err)),
-            }
+            self.yields.push(item, context.waker().clone());
+            Poll::Pending
         })
         .await
     }
