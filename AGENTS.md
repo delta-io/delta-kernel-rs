@@ -50,6 +50,11 @@ Use crate manifests for package and feature inventories, and the Delta protocol 
 rules. An explanation involving several APIs can still belong in module or type rustdoc; neither
 the number of APIs nor the length alone determines its home.
 
+The [operation support matrix](docs/operation-support.md) owns the connector-facing overview of
+table-feature compatibility. When changing feature support, operation restrictions, or connector
+obligations, update its affected cells and caveats in the same PR. Review operation-specific checks
+as well as the feature registry; a feature's generic support marker is not the whole contract.
+
 For example, document how to use `Snapshot::checkpoint` and its caller requirements in the method's
 rustdoc. Explain how the checkpoint APIs work together in module docs. Use the guide for a
 connector's maintenance workflow, including scheduling and operational choices, with links to the

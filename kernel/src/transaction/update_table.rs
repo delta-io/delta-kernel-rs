@@ -54,8 +54,9 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
     /// The Delta protocol specifies this preservation as a SHOULD requirement. Kernel requires it
     /// for compatibility.
     ///
-    /// This acknowledgment is required before committing Remove actions or deletion-vector updates
-    /// on tables with Row Tracking enabled.
+    /// This acknowledgment is required before committing file additions, Remove actions, or
+    /// deletion-vector updates on existing tables with Row Tracking enabled, including append-only
+    /// transactions.
     ///
     /// [Row Tracking]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#row-tracking
     pub fn ack_row_tracking_preservation(&mut self) {
