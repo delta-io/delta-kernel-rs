@@ -16,8 +16,8 @@
 //!   reads each commit's operation, and an anti join drops the file actions its file statistics
 //!   policy skips before the file statistics aggregate, which has no version. Kernel keeps the
 //!   newest `txn` and `domainMetadata` per key. As in Delta, the incremental CRC omits
-//!   `setTransactions` when the table sets `delta.setTransactionRetentionDuration`, since a later
-//!   change of the duration would make an expiry-filtered list wrong.
+//!   `setTransactions` when the base or the target sets `delta.setTransactionRetentionDuration`,
+//!   since a later change of the duration would make an expiry-filtered list wrong.
 //!
 //! `setTransactions` and `domainMetadata` are written only within [`CrcLimits`], as Delta does.
 //! [`full_crc_plan`] and [`incremental_crc_plan`] return the

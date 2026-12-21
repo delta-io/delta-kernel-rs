@@ -50,7 +50,7 @@ pub(crate) use writer::try_write_crc_file;
 use crate::actions::LastManifestCommit;
 use crate::actions::{Add, DomainMetadata, Metadata, Protocol, SetTransaction};
 use crate::table_features::TableFeature;
-use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
+use crate::table_properties::{ENABLE_IN_COMMIT_TIMESTAMPS, SET_TRANSACTION_RETENTION_DURATION};
 use crate::{KernelError, KernelResult, Version};
 
 // ============================================================================
@@ -652,6 +652,21 @@ fn tracks_dv_stats(protocol: &Protocol, metadata: &Metadata) -> bool {
         && metadata
             .parse_table_properties()
             .is_ok_and(|properties| properties.enable_deletion_vectors == Some(true))
+}
+
+/// Whether `metadata` sets a transaction retention duration, so a CRC omits `setTransactions` as
+/// in Delta. A value Kernel can't parse counts too, since Spark accepts forms Kernel rejects.
+fn retains_set_transactions(metadata: &Metadata) -> bool {
+    metadata
+        .configuration()
+        .contains_key(SET_TRANSACTION_RETENTION_DURATION)
+}
+
+/// Whether the table may still hold deletion vectors. Delta keeps advancing DV statistics of a
+/// table that disables deletion vectors, since its existing files keep theirs.
+fn deletion_vectors_readable(protocol: &Protocol, metadata: &Metadata) -> bool {
+    protocol.has_table_feature(&TableFeature::DeletionVectors)
+        && metadata.format_provider() == "parquet"
 }
 
 fn validate_sum(name: &str, values: &[i64], expected: i64) -> KernelResult<()> {

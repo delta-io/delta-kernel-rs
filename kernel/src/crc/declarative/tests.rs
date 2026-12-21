@@ -1030,6 +1030,32 @@ fn incremental_advances_dv_statistics() {
     assert_eq!(incremental["numDeletedRecordsOpt"], json!(15));
 }
 
+/// Disabling deletion vectors keeps the DV statistics of the base advancing, as in Delta, since
+/// the table's existing files keep their deletion vectors.
+#[test]
+fn incremental_advances_dv_statistics_after_disabling_deletion_vectors() {
+    let engine = engine();
+    let table = Table::new(
+        PROTOCOL_DV,
+        &[add_with_dv("a", 10, 3), add_with_dv("b", 20, 4)],
+    );
+    write_full_crc(&table.snapshot(), engine.as_ref()).unwrap();
+    table.commit(
+        1,
+        &commit(
+            "SET TBLPROPERTIES",
+            &[metadata(r#"{"delta.enableDeletionVectors":"false"}"#)],
+        ),
+    );
+    table.commit(
+        2,
+        &commit("DELETE", &[remove_with_dv("a", 10, 3), add("a2", 8)]),
+    );
+    let incremental = incremental_crc(&table, 0).unwrap();
+    assert_eq!(incremental["numDeletionVectorsOpt"], json!(1));
+    assert_eq!(incremental["numDeletedRecordsOpt"], json!(4));
+}
+
 /// A tail add with a missing or negative size, a remove with a negative size, and a DV with a
 /// negative or missing cardinality fail the incremental CRC instead of advancing the base.
 #[rstest]
@@ -1301,6 +1327,37 @@ fn full_crc_drops_expired_transactions() {
     assert_eq!(
         app_ids(&log_replay),
         ["expired", "expired-newest", "fresh", "no-timestamp"]
+    );
+}
+
+/// As in Delta, the incremental CRC also omits `setTransactions` for a retention duration that
+/// Spark accepts but Kernel can't parse, such as one without the `interval` keyword, and for one
+/// that only the base sets.
+#[rstest]
+#[case::unparsed_at_target("{}", r#"{"delta.setTransactionRetentionDuration":"30 days"}"#)]
+#[case::only_at_base(RETAIN_TXNS_ONE_DAY, "{}")]
+fn incremental_omits_transactions_with_unparsed_or_base_retention(
+    #[case] base_configuration: &str,
+    #[case] target_configuration: &str,
+) {
+    let table = Table::from_commits(&[&format!(
+        "{PROTOCOL_V1}\n{}",
+        commit(
+            "WRITE",
+            &[metadata(base_configuration), add("a", 10), txn("app", 1)]
+        )
+    )]);
+    write_full_crc(&table.snapshot(), engine().as_ref()).unwrap();
+    table.commit(
+        1,
+        &commit(
+            "SET TBLPROPERTIES",
+            &[metadata(target_configuration), txn("app", 2)],
+        ),
+    );
+    assert_eq!(
+        incremental_crc(&table, 0).unwrap().get("setTransactions"),
+        None
     );
 }
 

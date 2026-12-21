@@ -33,7 +33,7 @@ use crate::actions::{
     SET_TRANSACTION_FIELD, SET_TRANSACTION_NAME,
 };
 use crate::crc::file_stats::{FileStatsPolicy, IGNORE_ADDS_OPERATIONS, IGNORE_REMOVES_OPERATIONS};
-use crate::crc::{Crc, CrcDelta, tracks_dv_stats};
+use crate::crc::{Crc, CrcDelta, deletion_vectors_readable, retains_set_transactions};
 use crate::expressions::{Expression as Expr, Predicate, Scalar, col, column_name, lit, null_lit};
 use crate::path::ParsedLogPath;
 use crate::plans::ir::nodes::{Agg, ScanFile};
@@ -252,10 +252,9 @@ fn into_crc_delta(
     if !tracks_base_dv_stats(base, &target) {
         file_stats.deletion_vector_stats = None;
     }
-    let retains_txns = target
-        .metadata
-        .parse_table_properties()
-        .is_ok_and(|properties| properties.set_transaction_retention_duration.is_some());
+    // As in Delta, a retention duration at the base or the target stops tracking transactions.
+    let retains_txns =
+        retains_set_transactions(&base.metadata) || retains_set_transactions(&target.metadata);
     let set_transactions = newest_per_key(txns, |txn| txn.app_id.clone()).filter(|_| !retains_txns);
     let domain_metadata = newest_per_key(domains, |domain| domain.domain().to_owned());
     Ok(CrcDelta {
@@ -358,10 +357,10 @@ fn is_one_of(value: &Expr, options: &[&str]) -> Predicate {
     Predicate::or_from(options.iter().map(|option| value.clone().eq(lit(*option))))
 }
 
-/// Whether the delta advances DV statistics: when the table tracks them at `target` and `base`
-/// has any of them for [`Crc::apply`] to advance.
+/// Whether the delta advances DV statistics: when the table can hold deletion vectors at `target`
+/// and `base` has any DV statistics for [`Crc::apply`] to advance.
 pub(super) fn tracks_base_dv_stats(base: &Crc, target: &CrcTarget) -> bool {
-    tracks_dv_stats(&target.protocol, &target.metadata)
+    deletion_vectors_readable(&target.protocol, &target.metadata)
         && (base.num_deletion_vectors_opt.is_some()
             || base.num_deleted_records_opt.is_some()
             || base.deleted_record_counts_histogram_opt.is_some())
