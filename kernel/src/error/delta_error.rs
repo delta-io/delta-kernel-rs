@@ -942,7 +942,7 @@ mod tests {
 
     #[test]
     fn missing_part_files_reports_catalog_metadata() {
-        let error = DeltaError::missing_part_files(3, None);
+        let error = DeltaError::missing_part_files(3, /* source */ None);
         assert_eq!(
             error.condition(),
             DeltaErrorCondition::DeltaMissingPartFiles

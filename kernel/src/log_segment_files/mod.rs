@@ -316,7 +316,7 @@ impl LastCheckpointHintListing {
 /// [`KernelError::MissingVersion`] at or below it means the replay base is gone; it becomes
 /// `DELTA_MISSING_PART_FILES` with the original error as its source. A missing version above the
 /// hint is unrelated to the checkpoint, and every other failure is not a missing replay base; both
-/// are returned unchanged as `Err`.
+/// are returned unchanged as `Err`. Both outcomes are errors: `Ok` carries the classified error.
 pub(crate) fn missing_hinted_checkpoint_error(
     hint_version: Version,
     error: KernelError,
@@ -724,8 +724,8 @@ impl LogSegmentFiles {
     /// a replay base through its manifest commit. If a conventional hint yields no complete
     /// checkpoint, Kernel needs a target version before it can search older history. When the first
     /// listing also found commits at or after the hint, the result records the hint version in
-    /// `missing_checkpoint_version`; a missing version at or below it is then reported as
-    /// `DELTA_MISSING_PART_FILES`, either by this recovery search or by snapshot validation.
+    /// `missing_checkpoint_version`. If this recovery search or snapshot validation then reports a
+    /// missing version at or below it, the failure becomes `DELTA_MISSING_PART_FILES`.
     #[instrument(name = "log.list", skip_all, fields(enable_call_frame, start = ?Some(checkpoint_metadata.version), end = ?end_version), err)]
     pub(crate) fn list_with_checkpoint_hint(
         checkpoint_metadata: LastCheckpointHint,

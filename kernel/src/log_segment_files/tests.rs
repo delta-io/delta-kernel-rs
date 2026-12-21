@@ -1785,8 +1785,14 @@ fn missing_hinted_checkpoint_error_classifies_only_missing_replay_base(
     #[case] error: KernelError,
     #[case] classified: bool,
 ) {
+    // GIVEN: a failure from rebuilding a snapshot whose hinted checkpoint 3 was missing.
     let original = error.to_string();
-    match missing_hinted_checkpoint_error(3, error) {
+
+    // WHEN: classifying it.
+    let result = missing_hinted_checkpoint_error(3, error);
+
+    // THEN: only a missing replay base is classified, and the original error is preserved.
+    match result {
         Ok(Error::Delta(error)) => {
             assert!(classified);
             assert_eq!(error.name(), "DELTA_MISSING_PART_FILES");
@@ -1822,22 +1828,30 @@ async fn hint_recovery_search_failure_reports_missing_part_files() {
         },
         &storage,
         &root,
-        vec![],
-        None,
+        /* log_tail */ vec![],
+        /* end_version */ None,
         &SnapshotLoadMetricContext::for_test(),
     );
 
     // THEN: the search failure is classified with the hint version and keeps its native source.
+    // An empty recovery listing reports that version 0 cannot be reconstructed.
     let Err(Error::Delta(error)) = result else {
         panic!("expected DELTA_MISSING_PART_FILES");
     };
     assert_eq!(error.name(), "DELTA_MISSING_PART_FILES");
-    assert_eq!(error.parameters()[0].value(), "3");
+    assert_eq!(
+        error
+            .parameters()
+            .iter()
+            .map(|p| (p.name(), p.value()))
+            .collect::<Vec<_>>(),
+        [("version", "3")]
+    );
     let source = std::error::Error::source(&error)
         .and_then(|e| e.downcast_ref::<KernelError>())
         .map(KernelError::without_backtrace);
     assert!(
-        matches!(source, Some(KernelError::MissingVersion(_))),
+        matches!(source, Some(KernelError::MissingVersion(0))),
         "unexpected source {source:?}"
     );
 }
