@@ -625,3 +625,37 @@ impl Committer for FailFirstThenConflict {
         Ok(())
     }
 }
+
+/// Writes the commit, then reports a conflict at that version. A resent request gets this reply
+/// when the first request landed.
+pub struct LandedThenConflict;
+
+impl Committer for LandedThenConflict {
+    fn commit(
+        &self,
+        engine: &dyn Engine,
+        actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        let version = commit_metadata.version();
+        FileSystemCommitter::new().commit(engine, actions, commit_metadata)?;
+        Ok(CommitResponse::Conflict { version })
+    }
+
+    fn get_winning_commits(
+        &self,
+        engine: &dyn Engine,
+        table_root: &Url,
+        conflict_version: Version,
+    ) -> delta_kernel::Result<WinningCommits> {
+        FileSystemCommitter::new().get_winning_commits(engine, table_root, conflict_version)
+    }
+
+    fn is_catalog_committer(&self) -> bool {
+        false
+    }
+
+    fn publish(&self, _engine: &dyn Engine, _metadata: PublishMetadata) -> KernelResult<()> {
+        Ok(())
+    }
+}
