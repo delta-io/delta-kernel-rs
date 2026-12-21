@@ -4,6 +4,10 @@
 //! [`ConflictView`]. The connector reads the winners and decides whether to start a next attempt.
 
 mod view;
+#[cfg(feature = "declarative-plans")]
+mod winner_facts;
+#[cfg(feature = "declarative-plans")]
+mod winner_plan;
 
 #[cfg(test)]
 mod test_utils;
@@ -12,3 +16,5 @@ mod test_utils;
 mod tests;
 
 pub use view::ConflictView;
+#[cfg(feature = "declarative-plans")]
+pub use winner_facts::{WinnerFacts, winner_facts_columns};
