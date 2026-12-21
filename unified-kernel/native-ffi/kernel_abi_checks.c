@@ -239,6 +239,13 @@ ASSERT_ENUM_VALUE(InvalidIntervalError, 56);
 ASSERT_ENUM_VALUE(UnsupportedFileUriError, 57);
 ASSERT_ENUM_VALUE(UnsupportedReferencedFilePathError, 58);
 ASSERT_ENUM_VALUE(OriginalCommitsUnavailable, 59);
+ASSERT_ENUM_VALUE(StatsValidationError, 60);
+ASSERT_ENUM_VALUE(CatalogError, 61);
+ASSERT_ENUM_VALUE(CommitVersionGap, 62);
+ASSERT_ENUM_VALUE(FfiTypeDescriptorDecimal, 12);
+ASSERT_ENUM_VALUE(FfiTypeDescriptorNonPrimitive, 15);
+ASSERT_SIGNATURE(commit_range_builder_into_commit_files,
+                 ExternResultHandleSharedCommitFilesIterator (*)(HandleExclusiveCommitRangeBuilder));
 
 _Static_assert(sizeof(DeltaAction) == 4, "DeltaAction width changed");
 ASSERT_ENUM_VALUE(AddAction, 0);
@@ -256,10 +263,11 @@ ASSERT_LAYOUT(ErrorAllocators, 24, 8);
 ASSERT_OFFSET(ErrorAllocators, context, 0);
 ASSERT_OFFSET(ErrorAllocators, allocate_kernel_error, 8);
 ASSERT_OFFSET(ErrorAllocators, allocate_delta_error, 16);
-ASSERT_LAYOUT(KernelErrorInfo, 40, 8);
+ASSERT_LAYOUT(KernelErrorInfo, 56, 8);
 ASSERT_OFFSET(KernelErrorInfo, code, 0);
 ASSERT_OFFSET(KernelErrorInfo, message, 8);
 ASSERT_OFFSET(KernelErrorInfo, sources, 24);
+ASSERT_OFFSET(KernelErrorInfo, parameters, 40);
 ASSERT_LAYOUT(DeltaErrorInfo, 112, 8);
 ASSERT_OFFSET(DeltaErrorInfo, condition, 0);
 ASSERT_OFFSET(DeltaErrorInfo, sql_state, 16);

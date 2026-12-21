@@ -11,6 +11,8 @@ public final class KernelErrorInfo extends Struct {
     public final KernelStringSlice message = inner(new KernelStringSlice(getRuntime()));
     public final FfiSliceKernelStringSlice sources =
         inner(new FfiSliceKernelStringSlice(getRuntime()));
+    public final FfiSliceFfiStringMapEntry parameters =
+        inner(new FfiSliceFfiStringMapEntry(getRuntime()));
 
     private final Unsigned64 _alignment = new Unsigned64(new Offset(0));
 

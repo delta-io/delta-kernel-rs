@@ -9,7 +9,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import delta.io.unified.exceptions.CommitVersionGapException;
 import delta.io.unified.exceptions.DeltaException;
+import delta.io.unified.exceptions.KernelError;
 import delta.io.unified.exceptions.RustException;
 import delta.io.unified.exceptions.RustException.Diagnostics;
 import delta.io.unified.exceptions.RustKernelException;
@@ -17,6 +19,7 @@ import delta.io.unified.internal.ffi.bindings.AllocateDeltaErrorFn;
 import delta.io.unified.internal.ffi.bindings.AllocateKernelErrorFn;
 import delta.io.unified.internal.ffi.bindings.DeltaErrorInfo;
 import delta.io.unified.internal.ffi.bindings.ErrorAllocators;
+import delta.io.unified.internal.ffi.bindings.FfiSliceFfiStringMapEntry;
 import delta.io.unified.internal.ffi.bindings.FfiSliceKernelStringSlice;
 import delta.io.unified.internal.ffi.bindings.FfiStringMapEntry;
 import delta.io.unified.internal.ffi.bindings.FfiScope;
@@ -43,7 +46,7 @@ public final class ErrorCallback {
     private static final int MAX_ERROR_STRING_BYTES = 64 * 1024;
     /** Maximum source messages copied, including the root cause. */
     private static final int MAX_SOURCE_MESSAGES = 64;
-    private static final int MAX_DELTA_ERROR_PARAMETERS = 1024;
+    private static final int MAX_ERROR_PARAMETERS = 1024;
 
     private final FfiScope scope;
     private final Runtime runtime;
@@ -84,8 +87,11 @@ public final class ErrorCallback {
         try {
             KernelErrorInfo info = new KernelErrorInfo(runtime);
             info.useMemory(infoPointer);
+            int code = info.code.get();
+            Map<String, String> parameters = code == KernelError.CommitVersionGap.discriminant()
+                ? readParameters(info.parameters) : Map.of();
             return record(new CapturedKernelError(
-                info.code.get(), read(info.message), readDiagnostics(info.sources, null)));
+                code, read(info.message), readDiagnostics(info.sources, null), parameters));
         } catch (Throwable failure) {
             return failedCapture(failure);
         }
@@ -96,20 +102,24 @@ public final class ErrorCallback {
         try {
             DeltaErrorInfo info = new DeltaErrorInfo(runtime);
             info.useMemory(infoPointer);
-            Map<String, String> parameters = new LinkedHashMap<>();
-            long count = info.parameters.len.get();
-            if (count < 0 || count > MAX_DELTA_ERROR_PARAMETERS) {
-                throw new IllegalArgumentException("Invalid Delta error parameter count: " + count);
-            }
-            FfiConverterUtils.readArray(info.parameters.ptr.get(), count,
-                () -> new FfiStringMapEntry(runtime),
-                entry -> parameters.put(read(entry.key), read(entry.value)));
+            Map<String, String> parameters = readParameters(info.parameters);
             return record(new CapturedDeltaError(
                 read(info.condition), readOptional(info.sql_state), parameters, read(info.message),
                 readDiagnostics(info.sources, readBacktrace(info.backtrace))));
         } catch (Throwable failure) {
             return failedCapture(failure);
         }
+    }
+
+    private Map<String, String> readParameters(FfiSliceFfiStringMapEntry fields) {
+        long count = fields.len.get();
+        if (count < 0 || count > MAX_ERROR_PARAMETERS) {
+            throw new IllegalArgumentException("Invalid error parameter count: " + count);
+        }
+        Map<String, String> parameters = new LinkedHashMap<>();
+        FfiConverterUtils.readArray(fields.ptr.get(), count, () -> new FfiStringMapEntry(runtime),
+            entry -> parameters.put(read(entry.key), read(entry.value)));
+        return parameters;
     }
 
     private String read(KernelStringSlice value) {
@@ -180,7 +190,7 @@ public final class ErrorCallback {
             pendingError.set(new CapturedKernelError(
                 RustKernelException.UNKNOWN_ETYPE,
                 "<error allocation upcall failed: " + failure + ">",
-                new Diagnostics(List.of(), null, 0)));
+                new Diagnostics(List.of(), null, 0), Map.of()));
         }
         return null;
     }
@@ -235,10 +245,20 @@ public final class ErrorCallback {
         RustException toException(String operation);
     }
 
-    private record CapturedKernelError(int etype, String message, Diagnostics diagnostics)
+    private record CapturedKernelError(
+            int etype, String message, Diagnostics diagnostics, Map<String, String> parameters)
             implements CapturedError {
         @Override
         public RustKernelException toException(String operation) {
+            if (etype == KernelError.CommitVersionGap.discriminant()) {
+                try {
+                    return new CommitVersionGapException(operation, message, diagnostics,
+                        Long.parseUnsignedLong(parameters.get("expected")),
+                        Long.parseUnsignedLong(parameters.get("observed")));
+                } catch (NumberFormatException ignored) {
+                    // Keep the original diagnostic if a connector supplied incomplete parameters.
+                }
+            }
             return new RustKernelException(operation, etype, message, diagnostics);
         }
     }

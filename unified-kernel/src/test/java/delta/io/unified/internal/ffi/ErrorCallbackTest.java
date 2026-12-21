@@ -29,6 +29,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import delta.io.unified.exceptions.KernelError;
 import delta.io.unified.exceptions.RustKernelException;
 import delta.io.unified.internal.ffi.bindings.ExternResultUsize;
 import delta.io.unified.internal.ffi.bindings.FfiScope;
@@ -51,6 +52,8 @@ class ErrorCallbackTest {
         info.message.len.set(length);
         info.sources.ptr.set((Pointer) null);
         info.sources.len.set(0);
+        info.parameters.ptr.set((Pointer) null);
+        info.parameters.len.set(0);
         return callback.captureKernel(Struct.getMemory(info));
     }
 
@@ -59,6 +62,21 @@ class ErrorCallbackTest {
         Pointer p = jnr.ffi.Memory.allocateDirect(runtime, bytes.length);
         p.put(0, bytes, 0, bytes.length);
         return p;
+    }
+
+    @Test
+    void gapWithoutParametersKeepsItsDiagnostic() {
+        Runtime runtime = FfiRuntime.runtime();
+        String message = "Expected commit version 2, but the next available commit is 4.";
+        try (FfiScope scope = FfiScope.confined(runtime)) {
+            ErrorCallback callback = new ErrorCallback(scope, runtime);
+            var text = scope.allocUtf8(message);
+            captureKernel(callback, KernelError.CommitVersionGap.discriminant(),
+                text.pointer(), text.size());
+            var error = callback.toException("commit_range_commit_files_next");
+            assertEquals(RustKernelException.class, error.getClass());
+            assertEquals(message, error.getMessage());
+        }
     }
 
     @Test

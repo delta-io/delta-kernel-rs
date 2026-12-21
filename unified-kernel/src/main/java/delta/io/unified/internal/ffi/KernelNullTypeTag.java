@@ -2,7 +2,7 @@ package delta.io.unified.internal.ffi;
 
 import delta.io.unified.schema.DataType;
 
-/** Decodes kernel-rs {@code NullTypeTag}. */
+/** Decodes kernel-rs {@code FfiTypeDescriptor} tags. */
 public final class KernelNullTypeTag {
     private KernelNullTypeTag() {}
 
@@ -23,7 +23,7 @@ public final class KernelNullTypeTag {
             case 12 -> new DataType.Decimal(precision, scale);
             case 13 -> DataType.Primitive.INTERVAL_YEAR_MONTH;
             case 14 -> DataType.Primitive.INTERVAL_DAY_TIME;
-            case 255 -> throw new UnsupportedOperationException(
+            case 15 -> throw new UnsupportedOperationException(
                 "A non-primitive type requires the full kernel schema");
             default -> throw new IllegalStateException("Unknown kernel type tag: " + tag);
         };

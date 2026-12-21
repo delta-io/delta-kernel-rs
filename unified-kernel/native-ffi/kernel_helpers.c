@@ -434,11 +434,13 @@ typedef struct {
 } ClusteringTrampolineCtx;
 
 static void kernel_clustering_column_trampoline(void* ctx, KernelStringSlice logical_column,
-                                                KernelStringSlice physical_column, uint8_t type_tag,
-                                                uint8_t precision, uint8_t scale) {
+                                                KernelStringSlice physical_column,
+                                                FfiTypeDescriptor type) {
+  uint8_t precision = type.tag == FfiTypeDescriptorDecimal ? type.decimal.precision : 0;
+  uint8_t scale = type.tag == FfiTypeDescriptorDecimal ? type.decimal.scale : 0;
   ClusteringTrampolineCtx* trampoline = (ClusteringTrampolineCtx*)ctx;
   trampoline->kernel_cb(trampoline->kernel_ctx, logical_column.ptr, logical_column.len,
-                        physical_column.ptr, physical_column.len, type_tag, precision, scale);
+                        physical_column.ptr, physical_column.len, (uint8_t)type.tag, precision, scale);
 }
 
 void kernel_visit_clustering_columns(void* snapshot, void* engine, void* kernel_ctx,
@@ -1178,7 +1180,13 @@ void kernel_visit_expression_literal_null(struct KernelExpressionVisitorState* s
                                           uint8_t type_tag, uint8_t precision, uint8_t scale,
                                           const ErrorAllocators* alloc_err,
                                           ExternResultusize* out) {
-  *out = visit_expression_literal_null(state, type_tag, precision, scale, alloc_err);
+  FfiTypeDescriptor type = {.tag = type_tag <= FfiTypeDescriptorNonPrimitive
+                                     ? (FfiTypeDescriptor_Tag)type_tag
+                                     : FfiTypeDescriptorNonPrimitive};
+  if (type.tag == FfiTypeDescriptorDecimal) {
+    type.decimal = (FfiTypeDescriptorDecimal_Body){.precision = precision, .scale = scale};
+  }
+  *out = visit_expression_literal_null(state, type, alloc_err);
 }
 
 /* === visit_predicate_{and,or} via synthesized EngineIterator ============== */
@@ -1500,9 +1508,10 @@ void kernel_commit_range_commits_next(void* iter, void* context, CommitActionVis
   *out = commit_range_commits_next(iter, context, visitor);
 }
 
-void kernel_commit_range_commit_files(void* commit_range, void* engine,
-                                      ExternResultHandleSharedCommitFilesIterator* out) {
-  *out = commit_range_commit_files(commit_range, engine);
+/* Consumes builder on success and error; on success the caller owns the iterator. */
+void kernel_commit_range_builder_into_commit_files(HandleExclusiveCommitRangeBuilder builder,
+                                                   ExternResultHandleSharedCommitFilesIterator* out) {
+  *out = commit_range_builder_into_commit_files(builder);
 }
 
 void kernel_commit_range_commit_files_next(void* iter, void* context, CommitFileVisitorFn visitor,
