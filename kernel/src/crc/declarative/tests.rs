@@ -955,6 +955,57 @@ fn incremental_does_not_recover_a_field_the_base_lacks(#[case] field: &str) {
     assert!(full_crc(&table).unwrap().get(field).is_some());
 }
 
+/// The base CRC at `base_version` as written.
+fn read_base_crc(table: &Table, base_version: Version) -> Crc {
+    Crc::try_from_json_bytes(
+        &fs::read(table.crc_path(base_version)).unwrap(),
+        base_version,
+    )
+    .unwrap()
+}
+
+/// The incremental CRC of the latest version from the CRC file at `base_version`, unwritten.
+fn incremental_crc_unwritten(table: &Table, base_version: Version) -> crate::KernelResult<Crc> {
+    let base = read_base_crc(table, base_version);
+    super::incremental_crc(
+        &table.snapshot(),
+        engine().as_ref(),
+        &base,
+        &CrcLimits::default(),
+    )
+}
+
+/// In-commit timestamps increase with every commit, so a base CRC whose timestamp isn't before the
+/// target's, here one corrupted to a later time, fails the incremental CRC.
+#[test]
+fn incremental_rejects_a_base_with_a_later_in_commit_timestamp() {
+    let with_ict = |timestamp: i64, actions: &[String]| {
+        commit_file(
+            format!(
+                r#"{{"commitInfo":{{"inCommitTimestamp":{timestamp},"timestamp":{timestamp},"operation":"WRITE"}}}}"#
+            ),
+            actions,
+        )
+    };
+    let table = Table::from_commits(&[&with_ict(
+        1_700_000_000_000,
+        &[
+            PROTOCOL_ICT.to_owned(),
+            metadata(r#"{"delta.enableInCommitTimestamps":"true"}"#),
+            add("a", 10),
+        ],
+    )]);
+    write_full_crc(&table.snapshot(), engine().as_ref()).unwrap();
+    table.commit(1, &with_ict(1_700_000_005_000, &[add("b", 20)]));
+    let mut base: Value = serde_json::from_slice(&fs::read(table.crc_path(0)).unwrap()).unwrap();
+    base["inCommitTimestampOpt"] = json!(1_700_000_005_000i64);
+    fs::write(table.crc_path(0), base.to_string()).unwrap();
+    let error = incremental_crc_unwritten(&table, 0)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("is not before"), "{error}");
+}
+
 /// The incremental CRC refuses a base CRC older than the checkpoint, whose tail the log segment
 /// does not list.
 #[test]

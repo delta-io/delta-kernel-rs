@@ -95,6 +95,15 @@ pub(crate) fn build_crc(
         _ => {}
     }
     let delta = committed.delta.clone();
+    if let (Some(base_ict), Some(ict)) = (
+        base.and_then(|base| base.in_commit_timestamp_opt),
+        delta.in_commit_timestamp,
+    ) && ict <= base_ict
+    {
+        return Err(KernelError::generic(format!(
+            "the base CRC's inCommitTimestamp {base_ict} is not before {ict} at version {version}"
+        )));
+    }
     let boundaries = base.map_or_else(default_size_boundaries, size_boundaries);
     let rows = match &committed.actions {
         Some(actions) => plan_result::execute(executor, plan(actions, &boundaries)?, limits)?,

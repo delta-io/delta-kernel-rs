@@ -178,12 +178,29 @@ pub(crate) fn build_crc(
             target.version
         )));
     }
+    check_timestamp_order(base, &target)?;
     let rows = plan_result::execute(executor, plan(base, commits, limits)?, limits)?;
     let version = target.version;
     let delta = into_crc_delta(rows, base, target)?;
     let mut crc = base.clone().apply(delta, version);
     limits.apply(&mut crc);
     Ok(crc)
+}
+
+/// Each commit's in-commit timestamp is later than the previous one's, so a base that isn't
+/// earlier than the target belongs to another history or is corrupt.
+pub(super) fn check_timestamp_order(base: &Crc, target: &CrcTarget) -> KernelResult<()> {
+    if let (Some(base_ict), Some(target_ict)) =
+        (base.in_commit_timestamp_opt, target.in_commit_timestamp)
+        && target_ict <= base_ict
+    {
+        return Err(KernelError::generic(format!(
+            "the base CRC's inCommitTimestamp {base_ict} at version {} is not before {target_ict} \
+             at version {}",
+            base.version, target.version
+        )));
+    }
+    Ok(())
 }
 
 /// The [`CrcDelta`] of the commits after `base`, ending at `target`.
