@@ -593,15 +593,20 @@ mod tests {
 
     #[test]
     fn protocol_error_categories_do_not_overlap() {
-        let invalid_version = KernelError::unsupported("Unsupported minimum reader version 4");
-        assert!(expected_error_matches(
-            &expected_error("DELTA_INVALID_PROTOCOL_VERSION"),
-            &invalid_version
-        ));
-        assert!(!expected_error_matches(
-            &expected_error("DELTA_UNSUPPORTED_FEATURES_FOR_READ"),
-            &invalid_version
-        ));
+        for message in [
+            "Unsupported minimum reader version 4",
+            "Unsupported minimum reader version 4 (table minimum writer version 2)",
+        ] {
+            let invalid_version = KernelError::unsupported(message);
+            assert!(expected_error_matches(
+                &expected_error("DELTA_INVALID_PROTOCOL_VERSION"),
+                &invalid_version
+            ));
+            assert!(!expected_error_matches(
+                &expected_error("DELTA_UNSUPPORTED_FEATURES_FOR_READ"),
+                &invalid_version
+            ));
+        }
 
         let unsupported_feature = KernelError::unsupported("Feature 'future' is not supported");
         assert!(expected_error_matches(

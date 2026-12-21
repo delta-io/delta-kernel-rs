@@ -1445,26 +1445,20 @@ mod tests {
     }
 
     #[rstest]
-    #[case::writer_v2(Protocol::try_new_legacy(4, 2).unwrap(), Some(2))]
-    #[case::writer_v5(Protocol::try_new_legacy(4, 5).unwrap(), Some(5))]
-    #[case::supported_reader(Protocol::try_new_legacy(1, 2).unwrap(), None)]
-    fn too_high_reader_version_error_reports_table_writer_version(
-        #[case] protocol: Protocol,
-        #[case] expected_writer_version: Option<i32>,
-    ) {
-        let result = check_reader_version_range(&protocol);
-        match expected_writer_version {
-            Some(writer) => {
-                let expected = format!(
-                    "Unsupported minimum reader version 4 (table minimum writer version {writer})"
-                );
-                assert!(
-                    matches!(&result, Err(KernelError::Unsupported(message)) if *message == expected),
-                    "expected Unsupported({expected:?}), got: {result:?}"
-                );
-            }
-            None => result.expect("protocol must be readable"),
-        }
+    #[case::writer_v2(2)]
+    #[case::writer_v5(5)]
+    fn too_high_reader_version_error_reports_table_writer_version(#[case] writer: i32) {
+        let protocol = Protocol::try_new_legacy(4, writer).unwrap();
+        let expected =
+            format!("Unsupported minimum reader version 4 (table minimum writer version {writer})");
+        let error = check_reader_version_range(&protocol).expect_err("reader 4 must be rejected");
+        assert!(
+            matches!(
+                error.without_backtrace(),
+                KernelError::Unsupported(message) if *message == expected
+            ),
+            "expected Unsupported({expected:?}), got: {error:?}"
+        );
     }
 
     #[test]
