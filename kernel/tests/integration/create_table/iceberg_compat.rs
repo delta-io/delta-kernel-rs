@@ -1,6 +1,5 @@
 //! IcebergCompat integration tests for the CreateTable API.
 
-use delta_kernel::KernelResult;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, StructField, schema, schema_ref,
@@ -8,9 +7,10 @@ use delta_kernel::schema::{
 use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::{ColumnMappingMode, TableFeature};
 use delta_kernel::transaction::create_table::create_table;
+use delta_kernel::{DeltaErrorCondition, KernelResult};
 use rstest::rstest;
 use serde_json::json;
-use test_utils::{assert_result_error_with_message, test_table_setup};
+use test_utils::{assert_result_delta_error, assert_result_error_with_message, test_table_setup};
 
 /// V3 create-table negative paths: enabling V3 alongside an incompatible property must fail at
 /// `.build(...)` with a clear error.
@@ -199,17 +199,15 @@ fn v2_create_table_enables_column_mapping_and_nested_ids() -> delta_kernel::Resu
 fn v2_create_table_rejects_active_deletion_vectors() -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    let err = create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
+    let result = create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
         .with_table_properties([
             ("delta.enableIcebergCompatV2", "true"),
             ("delta.enableDeletionVectors", "true"),
         ])
-        .build(engine.as_ref())
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("IcebergCompatV2") && err.contains("delta.enableDeletionVectors"),
-        "expected V2/deletion-vector conflict, got: {err}",
+        .build(engine.as_ref());
+    assert_result_delta_error(
+        result,
+        DeltaErrorCondition::DeltaIcebergCompatViolationDeletionVectorsShouldBeDisabled,
     );
     Ok(())
 }
