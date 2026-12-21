@@ -41,8 +41,8 @@ This driver returns one batch per page.
 # use delta_kernel::committer::{CommitMetadata, CommitResponse, FileSystemCommitter};
 # use delta_kernel::coroutine::kernel::{PlanRequest, Request};
 # use delta_kernel::coroutine::{Cursor, Page, PageRequest, drive_workflow};
-# use delta_kernel::plans::{Operation, Plan, RelationRef};
-# use delta_kernel::{FileDataReadResultIterator, KernelError, KernelResult};
+# use delta_kernel::plans::{Plan, RelationRef};
+# use delta_kernel::{FileDataReadResultIterator, KernelResult};
 fn commit(
     actions: Vec<RelationRef>,
     metadata: CommitMetadata,
@@ -52,11 +52,8 @@ fn commit(
     let response = drive_workflow!(workflow, |request| {
         let Request::ExecutePlan(PlanRequest::Query(request)) = request;
         match request {
-            PageRequest::Prepare(Operation::QueryPlan(plan), reply) => {
+            PageRequest::Prepare(plan, reply) => {
                 reply.send(execute(plan).map(Cursor::new));
-            }
-            PageRequest::Prepare(Operation::IoOperation(_), reply) => {
-                reply.send(Err(KernelError::unsupported("expected a query plan")));
             }
             PageRequest::Next(cursor, reply) => {
                 let page = cursor.into_inner::<FileDataReadResultIterator>().map(|mut batches| {

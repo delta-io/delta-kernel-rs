@@ -28,7 +28,7 @@ use crate::expressions::TryFromStructRows;
 #[cfg(feature = "declarative-plans")]
 use crate::expressions::struct_rows::decode_batch;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{Operation, Plan, validate_result_schema};
+use crate::plans::{Plan, validate_result_schema};
 
 #[cfg(feature = "internal-api")]
 pub mod channel;
@@ -59,7 +59,7 @@ pub(crate) async fn execute_query_plan_into<T: TryFromStructRows>(
     plan: Plan,
 ) -> KernelResult<T> {
     validate_result_schema::<T>(&plan)?;
-    let mut next = Some(channel.prepare_paged(Operation::QueryPlan(plan)).await?);
+    let mut next = Some(channel.prepare_paged(plan).await?);
     let mut state = T::new_state();
     while let Some(cursor) = next {
         let page = channel.next_page(cursor).await?;

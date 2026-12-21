@@ -63,7 +63,7 @@
 //!
 //! ```no_run
 //! use delta_kernel::{EngineData, KernelResult};
-//! use delta_kernel::coroutine::kernel::request::PlanOperation;
+//! use delta_kernel::coroutine::kernel::request::QueryPlan;
 //! use delta_kernel::coroutine::kernel::{PlanRequest, Request, Workflow};
 //! use delta_kernel::coroutine::{Cursor, Page, PageRequest, drive_workflow_async};
 //!
@@ -71,7 +71,7 @@
 //!
 //! struct Query; // Replace with the connector's query state.
 //!
-//! async fn start_query(_operation: PlanOperation) -> KernelResult<Query> {
+//! async fn start_query(_plan: QueryPlan) -> KernelResult<Query> {
 //!     todo!("start a query without fetching its first batch")
 //! }
 //!

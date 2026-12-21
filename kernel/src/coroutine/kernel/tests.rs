@@ -9,7 +9,7 @@ use url::Url;
 use super::*;
 use crate::coroutine::{Cursor, Page, PageRequest};
 use crate::engine::sync::SyncEngine;
-use crate::plans::{PlanBuilder, PlanExecutor, PlanResult};
+use crate::plans::{Operation, PlanBuilder, PlanExecutor, PlanResult};
 use crate::schema::{ToSchema, schema_ref};
 use crate::unit_test_utils::assert_result_error_with_message;
 use crate::{Engine, EngineData, FileMeta};
@@ -101,10 +101,7 @@ fn plan_driver_delivers_cancellation_and_abandons_workflow(
     let workflow: StaticWorkflow<()> = static_workflow!({
         let observed = observed.clone();
         async move |channel: &Channel| {
-            let result = match channel
-                .prepare_paged(Operation::QueryPlan(plan.clone()))
-                .await
-            {
+            let result = match channel.prepare_paged(plan.clone()).await {
                 Ok(cursor) => {
                     assert!(!cancel_on_prepare);
                     channel.next_page(cursor).await.map(drop)
@@ -121,7 +118,7 @@ fn plan_driver_delivers_cancellation_and_abandons_workflow(
             observed.store(true, Ordering::Relaxed);
 
             if request_more {
-                let _ = channel.prepare_paged(Operation::QueryPlan(plan)).await;
+                let _ = channel.prepare_paged(plan).await;
                 panic!("workflow resumed after its cleanup poll");
             }
             Ok(())
@@ -188,7 +185,7 @@ fn typed_query_reads_empty_live_page_and_final_payload() -> KernelResult<()> {
     // GIVEN: a typed query whose connector controls the page boundaries.
     let mut workflow = file_meta_query()?;
     let WorkflowStep::Request(Request::ExecutePlan(PlanRequest::Query(PageRequest::Prepare(
-        Operation::QueryPlan(_),
+        _plan,
         reply,
     )))) = workflow.try_advance()?
     else {

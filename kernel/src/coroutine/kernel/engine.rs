@@ -11,7 +11,7 @@ use super::{PlanRequest, Request, Workflow, WorkflowStep};
 #[cfg(feature = "declarative-plans")]
 use crate::coroutine::{Cursor, Page, PageRequest, PagedOperation, Reply};
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{Operation, PlanExecutor, PlanResult};
+use crate::plans::{Plan, PlanExecutor, PlanResult};
 #[cfg(feature = "declarative-plans")]
 use crate::{
     EngineData, FileDataReadResultIterator, KernelError, KernelResult, KernelResultIterator,
@@ -98,19 +98,14 @@ fn drive_connector<O, E: From<KernelError>>(
 }
 
 #[cfg(feature = "declarative-plans")]
-impl EnginePagination<Operation> for PlanExecutorConnector<'_> {
+impl EnginePagination<Plan> for PlanExecutorConnector<'_> {
     type State = FileDataReadResultIterator;
 
-    fn prepare(&self, operation: Operation) -> KernelResult<Self::State> {
-        match operation {
-            Operation::QueryPlan(plan) => self.0.execute_plan(plan).and_then(PlanResult::into_data),
-            Operation::IoOperation(_) => Err(KernelError::unsupported(
-                "Only query plans can execute through a paged plan request",
-            )),
-        }
+    fn prepare(&self, plan: Plan) -> KernelResult<Self::State> {
+        self.0.execute_plan(plan).and_then(PlanResult::into_data)
     }
 
-    fn next(&self, state: Self::State) -> KernelResult<Page<Operation>> {
+    fn next(&self, state: Self::State) -> KernelResult<Page<Plan>> {
         next_engine_data(state)
     }
 }

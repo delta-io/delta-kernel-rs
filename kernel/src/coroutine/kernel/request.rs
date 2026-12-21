@@ -6,7 +6,7 @@ use derive_more::From;
 
 use crate::coroutine::{PageRequest, PagedOperation};
 #[cfg(feature = "declarative-plans")]
-pub use crate::plans::Operation as PlanOperation;
+pub use crate::plans::Plan as QueryPlan;
 use crate::{EngineData, KernelResult};
 
 /// Operations Kernel can request from a connector.
@@ -20,25 +20,25 @@ pub enum Request {
 pub enum PlanRequest {
     /// Executes a query plan in connector-selected pages.
     ///
-    /// `Prepare` supplies a `PlanOperation::QueryPlan`. Keep its execution state in the cursor.
-    /// On `Next`, return zero or more result batches in query order. Each successful batch must
-    /// match the plan's result schema. Set `Page::next` to `None` on the last page.
-    Query(PageRequest<PlanOperation>),
+    /// `Prepare` supplies a [`QueryPlan`]. Keep its execution state in the cursor. On `Next`,
+    /// return zero or more result batches in query order. Each successful batch must match the
+    /// plan's result schema. Set `Page::next` to `None` on the last page.
+    Query(PageRequest<QueryPlan>),
 }
 
-impl From<PageRequest<PlanOperation>> for Request {
-    fn from(request: PageRequest<PlanOperation>) -> Self {
+impl From<PageRequest<QueryPlan>> for Request {
+    fn from(request: PageRequest<QueryPlan>) -> Self {
         Self::ExecutePlan(PlanRequest::Query(request))
     }
 }
 
-impl PagedOperation for PlanOperation {
+impl PagedOperation for QueryPlan {
     type Page = Vec<KernelResult<Box<dyn EngineData>>>;
 }
 
-/// Uninhabited plan operation used when declarative plans are disabled.
+/// Uninhabited query plan used when declarative plans are disabled.
 ///
 /// The placeholder keeps the shape of the request vocabulary independent of Cargo feature
 /// unification.
 #[cfg(not(feature = "declarative-plans"))]
-pub enum PlanOperation {}
+pub enum QueryPlan {}
