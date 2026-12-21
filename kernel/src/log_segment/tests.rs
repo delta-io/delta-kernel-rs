@@ -926,40 +926,66 @@ enum HintRecovery {
 }
 
 /// Only a terminal failure to replay a version at or below the missing hinted checkpoint 3 is
-/// `DELTA_MISSING_PART_FILES`. Recovery that succeeds, a gap above the hint, and the same gap
-/// without a hint keep their behavior.
+/// `DELTA_MISSING_PART_FILES`. The hinted checkpoint is either absent or an incomplete multi-part
+/// checkpoint (`hint_parts`), and commits at or after it may come from the catalog log tail
+/// (`staged`). Recovery that succeeds, a gap above the hint, and the same gap without a hint keep
+/// their behavior.
 #[rstest]
-#[case::commits_intact(Some(3), &[0, 1, 2, 3, 4], None, HintRecovery::Recovered(None, &[0, 1, 2, 3, 4]))]
-#[case::older_checkpoint_covers_gap(Some(3), &[0, 2, 3, 4], Some(2), HintRecovery::Recovered(Some(2), &[3, 4]))]
-#[case::gap_below_hint(Some(3), &[0, 2, 3, 4], None, HintRecovery::Delta("DELTA_MISSING_PART_FILES", 1))]
-#[case::gap_above_hint(Some(3), &[0, 1, 2, 3, 5], None, HintRecovery::Delta("DELTA_VERSIONS_NOT_CONTIGUOUS", 4))]
-#[case::same_gap_without_hint(None, &[0, 2, 3, 4], None, HintRecovery::Delta("DELTA_VERSIONS_NOT_CONTIGUOUS", 1))]
+#[case::commits_intact(Some(3), None, &[0, 1, 2, 3, 4], &[], None, HintRecovery::Recovered(None, &[0, 1, 2, 3, 4]))]
+#[case::older_checkpoint_covers_gap(Some(3), None, &[0, 2, 3, 4], &[], Some(2), HintRecovery::Recovered(Some(2), &[3, 4]))]
+#[case::gap_below_hint(Some(3), None, &[0, 2, 3, 4], &[], None, HintRecovery::Delta("DELTA_MISSING_PART_FILES", 1))]
+#[case::incomplete_multipart_hint(Some(3), Some(3), &[0, 2, 3, 4], &[], None, HintRecovery::Delta("DELTA_MISSING_PART_FILES", 1))]
+#[case::catalog_commits_after_hint(Some(3), None, &[0, 2], &[3, 4], None, HintRecovery::Delta("DELTA_MISSING_PART_FILES", 1))]
+#[case::gap_above_hint(Some(3), None, &[0, 1, 2, 3, 5], &[], None, HintRecovery::Delta("DELTA_VERSIONS_NOT_CONTIGUOUS", 4))]
+#[case::same_gap_without_hint(None, None, &[0, 2, 3, 4], &[], None, HintRecovery::Delta("DELTA_VERSIONS_NOT_CONTIGUOUS", 1))]
 #[tokio::test]
 async fn missing_hinted_checkpoint_reports_missing_part_files_only_for_terminal_recovery(
     #[case] hint: Option<Version>,
+    #[case] hint_parts: Option<usize>,
     #[case] commits: &[Version],
+    #[case] staged: &[Version],
     #[case] checkpoint: Option<Version>,
     #[case] expected: HintRecovery,
     #[values(false, true)] pinned: bool,
 ) {
-    let tip = *commits.last().unwrap();
+    // GIVEN: published commits, an optional older checkpoint, and at a multi-part hint every part
+    // but part 2, plus staged catalog commits.
+    let tip = *commits.iter().chain(staged).max().unwrap();
+    let partial_parts = hint
+        .zip(hint_parts)
+        .into_iter()
+        .flat_map(|(version, parts)| {
+            [1, parts]
+                .map(|part| delta_path_for_multipart_checkpoint(version, part as u32, parts as u32))
+        });
     let paths = commits
         .iter()
         .map(|v| delta_path_for_version(*v, "json"))
         .chain(checkpoint.map(|v| delta_path_for_version(v, "checkpoint.parquet")))
+        .chain(partial_parts)
         .collect_vec();
     let hint = hint.map(|version| LastCheckpointHint {
         version,
+        parts: hint_parts,
         ..Default::default()
     });
     let (storage, root) = build_log_with_paths_and_checkpoint(&paths, hint.as_ref()).await;
+    let log_tail = staged
+        .iter()
+        .map(|v| create_log_path(&format!("memory:///{}", staged_commit_path_for_version(*v))))
+        .collect_vec();
+
+    // WHEN: building a fresh snapshot segment at the tip or at latest.
     let result = LogSegment::for_snapshot(
         storage.as_ref(),
         root,
-        vec![],
+        log_tail,
         pinned.then_some(tip),
         SnapshotLoadMetricContext::for_test(),
     );
+
+    // THEN: recovery returns the expected segment, or fails with the expected condition whose
+    // source is the native missing version.
     match (result, expected) {
         (Ok(segment), HintRecovery::Recovered(checkpoint, commits)) => {
             assert_eq!(segment.checkpoint_version, checkpoint);
@@ -6889,8 +6915,14 @@ fn snapshot_missing_endpoint_preserves_kernel_error(
             .collect(),
         ..Default::default()
     };
-    let error =
-        LogSegment::try_new_for_snapshot(files, root, Some(missing + 1), None, None).unwrap_err();
+    let error = LogSegment::try_new_for_snapshot(
+        files,
+        root,
+        Some(missing + 1),
+        /* checkpoint_hint */ None,
+        /* missing_checkpoint_version */ None,
+    )
+    .unwrap_err();
     let Error::Kernel(error) = error else {
         panic!("expected Kernel error")
     };

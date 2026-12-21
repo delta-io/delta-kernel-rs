@@ -428,8 +428,8 @@ impl Snapshot {
                 new_listed_files,
                 log_root,
                 requested_version,
-                None,
-                None,
+                /* checkpoint_hint */ None,
+                /* missing_checkpoint_version */ None,
             )?;
             return Ok(NewSegment::Rebuild(segment));
         }
@@ -503,7 +503,7 @@ impl Snapshot {
             log_root,
             requested_version,
             new_checkpoint_hint,
-            None,
+            /* missing_checkpoint_version */ None,
         )?;
 
         Ok(NewSegment::Combined(combined_log_segment))

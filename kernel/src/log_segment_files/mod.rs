@@ -312,10 +312,11 @@ impl LastCheckpointHintListing {
 /// Classifies a failure to reconstruct a snapshot after the checkpoint named by
 /// `_last_checkpoint` at `hint_version` was missing or incomplete.
 ///
-/// That checkpoint would have been the replay base for every version up to `hint_version`, so a
-/// [`KernelError::MissingVersion`] at or below it becomes `DELTA_MISSING_PART_FILES` with the
-/// original error as its source. A missing version above the hint is unrelated to the checkpoint,
-/// and every other failure is not a missing replay base; both are returned unchanged as `Err`.
+/// That checkpoint replaces the commit history through `hint_version`, so a
+/// [`KernelError::MissingVersion`] at or below it means the replay base is gone; it becomes
+/// `DELTA_MISSING_PART_FILES` with the original error as its source. A missing version above the
+/// hint is unrelated to the checkpoint, and every other failure is not a missing replay base; both
+/// are returned unchanged as `Err`.
 pub(crate) fn missing_hinted_checkpoint_error(
     hint_version: Version,
     error: KernelError,
@@ -721,8 +722,10 @@ impl LogSegmentFiles {
     /// The hint determines where listing starts. If the selected checkpoint differs from the
     /// conventional hint, Kernel uses the selected checkpoint's fields. An AMT hint can supply
     /// a replay base through its manifest commit. If a conventional hint yields no complete
-    /// checkpoint, Kernel needs a target version before it can search older history. A search that
-    /// cannot supply a version at or below the hint fails with `DELTA_MISSING_PART_FILES`.
+    /// checkpoint, Kernel needs a target version before it can search older history. When the first
+    /// listing also found commits at or after the hint, the result records the hint version in
+    /// `missing_checkpoint_version`; a missing version at or below it is then reported as
+    /// `DELTA_MISSING_PART_FILES`, either by this recovery search or by snapshot validation.
     #[instrument(name = "log.list", skip_all, fields(enable_call_frame, start = ?Some(checkpoint_metadata.version), end = ?end_version), err)]
     pub(crate) fn list_with_checkpoint_hint(
         checkpoint_metadata: LastCheckpointHint,
@@ -756,9 +759,9 @@ impl LogSegmentFiles {
 
         let Some(latest_checkpoint) = listed_files.checkpoint_parts.last() else {
             let target = end_version.or_else(|| listed_files.latest_snapshot_version());
-            // Commits at or after the hint show the hinted checkpoint is missing from an existing
-            // log. Without them, the hint may predate a recreated table, so recovery failures keep
-            // their own classification.
+            // Commits at or after the hint, published or from the catalog log tail, show the hinted
+            // checkpoint is missing from an existing log. Without them, the hint may predate a
+            // recreated table, so recovery failures keep their own classification.
             let missing_checkpoint_version =
                 (!listed_files.ascending_commit_files.is_empty()).then_some(start);
             drop(listed_files);
