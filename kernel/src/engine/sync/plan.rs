@@ -48,7 +48,7 @@ use crate::plans::ir::nodes::{
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
-use crate::schema::compare::fields_equal_ignoring_metadata;
+use crate::schema::compare::{fields_equal_ignoring_metadata, schemas_identical};
 use crate::schema::{ArrayType, DataType, SchemaRef, StructField, StructType};
 use crate::table_properties::ParquetCompressionCodec;
 use crate::{
@@ -626,8 +626,7 @@ impl SyncPlanExecutor {
                 relation_ref.id()
             ))
         })?;
-        // TODO(#3485): schema equality currently does not consider field order.
-        if &retained.schema != relation_ref.schema() {
+        if !schemas_identical(&retained.schema, relation_ref.schema()) {
             return Err(KernelError::generic(format!(
                 "RelationSource schema does not match retained relation id {}",
                 relation_ref.id()
@@ -3106,21 +3105,51 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn executor_rejects_relation_ref_with_wrong_schema() -> KernelResult<()> {
+    #[rstest]
+    #[case::different_name(schema_ref! {
+        nullable "other": LONG,
+        nullable "nested": { nullable "x": LONG, nullable "y": LONG },
+    })]
+    #[case::reordered_root(schema_ref! {
+        nullable "nested": { nullable "x": LONG, nullable "y": LONG },
+        nullable "id": LONG,
+    })]
+    #[case::reordered_nested(schema_ref! {
+        nullable "id": LONG,
+        nullable "nested": { nullable "y": LONG, nullable "x": LONG },
+    })]
+    fn executor_rejects_relation_ref_with_wrong_schema(
+        #[case] wrong_schema: SchemaRef,
+        #[values(false, true)] empty: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: a retained nested relation, either empty or containing distinguishable values.
         let executor = SyncPlanExecutor::default();
-        let schema = schema_ref! { nullable "id": LONG };
-        let retained = executor.execute_and_retain(
-            "wrong-schema",
-            PlanBuilder::values(schema, vec![vec![1i64.into()]])?.build()?,
-        )?;
-        let wrong_schema = schema_ref! { nullable "other": LONG };
+        let nested_schema = schema_ref! { nullable "x": LONG, nullable "y": LONG };
+        let schema =
+            schema_ref! { nullable "id": LONG, nullable "nested": (nested_schema.clone()) };
+        let rows = if empty {
+            vec![]
+        } else {
+            vec![vec![
+                1i64.into(),
+                Scalar::Struct(StructData::try_new(
+                    nested_schema,
+                    vec![2i64.into(), 3i64.into()],
+                )?),
+            ]]
+        };
+        let retained = executor
+            .execute_and_retain("wrong-schema", PlanBuilder::values(schema, rows)?.build()?)?;
+
+        // WHEN: a handle advertises different names or field order for that relation.
         let query =
             PlanBuilder::relation_source(RelationRef::new(retained.id(), wrong_schema)).build()?;
         let error = executor
             .execute_op(Operation::QueryPlan(query))
             .err()
             .expect("a relation ref with the wrong schema must fail");
+
+        // THEN: the executor rejects the mismatch, including when no rows are retained.
         assert!(error.to_string().contains("schema does not match"));
         Ok(())
     }
