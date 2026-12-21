@@ -695,12 +695,7 @@ async fn test_append_scan_back_and_incremental_read() -> Result<(), TestError> {
     let mut ids: Vec<i32> = v1_batches
         .iter()
         .flat_map(|b| {
-            let col = b
-                .column_by_name("id")
-                .expect("id column")
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .expect("id is int32");
+            let col = test_utils::get_column!(b, "id", Int32Array);
             col.values().to_vec()
         })
         .collect();

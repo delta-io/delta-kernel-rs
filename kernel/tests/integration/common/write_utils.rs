@@ -360,24 +360,11 @@ pub fn assert_column_mapping_mode(snapshot: &Snapshot, cm_mode: &str) -> ColumnM
 /// Resolve a nested column inside a [`StructArray`] by walking the given field-name path,
 /// and downcast the leaf to the requested array type.
 pub fn resolve_struct_field<'a, T: 'static>(root: &'a StructArray, path: &[String]) -> &'a T {
-    assert!(!path.is_empty(), "path must be non-empty");
-    let mut current: &StructArray = root;
-    for (i, name) in path.iter().enumerate() {
-        let col = current
-            .column_by_name(name)
-            .unwrap_or_else(|| panic!("missing field: {name}"));
-        if i == path.len() - 1 {
-            return col
-                .as_any()
-                .downcast_ref::<T>()
-                .expect("leaf array type mismatch");
-        }
-        current = col
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap_or_else(|| panic!("expected StructArray at field: {name}"));
-    }
-    unreachable!()
+    let (leaf, ancestors) = path.split_last().expect("path must be non-empty");
+    let parent = ancestors.iter().fold(root, |parent, name| {
+        test_utils::get_column!(parent, name, StructArray)
+    });
+    test_utils::get_column!(parent, leaf, T)
 }
 
 /// Navigate into a nested JSON value by following a sequence of object keys.

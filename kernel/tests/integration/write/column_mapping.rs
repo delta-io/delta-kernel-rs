@@ -10,7 +10,7 @@ use delta_kernel::arrow::array::{
 use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
-use delta_kernel::engine::arrow_data::ArrowEngineData;
+use delta_kernel::engine::arrow_data::EngineDataArrowExt as _;
 use delta_kernel::expressions::{ColumnName, Scalar, column_name};
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::object_store::path::Path;
@@ -25,8 +25,8 @@ use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadEx
 use test_utils::{
     add_commit, assert_partition_values, assert_schema_has_field,
     column_mapping_fixtures as fixtures, copy_directory, create_table_and_load_snapshot,
-    engine_store_setup, nested_batches, nested_schema, read_actions_from_commit, read_add_infos,
-    read_scan, remove_all_and_get_remove_actions, resolve_field, test_table_setup,
+    engine_store_setup, into_record_batch, nested_batches, nested_schema, read_actions_from_commit,
+    read_add_infos, read_scan, remove_all_and_get_remove_actions, resolve_field, test_table_setup,
     write_batch_to_table,
 };
 use url::Url;
@@ -145,9 +145,7 @@ async fn test_column_mapping_write(
         let mut stats_rows: Vec<(i64, i64, String, String)> = Vec::new();
         for sm in scan_metadata_results {
             let (data, sel) = sm.scan_files.into_parts();
-            let batch: RecordBatch = ArrowEngineData::try_from_engine_data(data)?.into();
-
-            let batch_struct = StructArray::from(batch.clone());
+            let batch_struct = StructArray::from(data.try_into_record_batch()?);
             let stats_parsed: &StructArray =
                 resolve_struct_field(&batch_struct, &["stats_parsed".into()]);
 
@@ -166,7 +164,7 @@ async fn test_column_mapping_write(
             let max_st: &StringArray =
                 resolve_struct_field(&batch_struct, &max_path(&street_physical));
 
-            for (i, &selected) in sel.iter().enumerate().take(batch.num_rows()) {
+            for (i, &selected) in sel.iter().enumerate().take(batch_struct.len()) {
                 if selected && !stats_parsed.is_null(i) {
                     stats_rows.push((
                         min_row_num.value(i),
@@ -241,11 +239,7 @@ async fn test_column_mapping_write(
         let scan = post_ckpt_snapshot.scan_builder().build()?;
         let batches: Vec<RecordBatch> = scan
             .execute(engine.clone())?
-            .map(|r| {
-                let data = r.unwrap();
-                let arrow = ArrowEngineData::try_from_engine_data(data).unwrap();
-                arrow.record_batch().clone()
-            })
+            .map(|result| into_record_batch(result.unwrap()))
             .collect();
 
         let result_schema = batches[0].schema();

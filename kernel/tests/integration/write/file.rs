@@ -9,7 +9,7 @@ use delta_kernel::arrow::array::{
 };
 use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
 use delta_kernel::arrow::datatypes::{
-    DataType as ArrowDataType, Field as ArrowField, Int64Type, Schema as ArrowSchema,
+    DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
 };
 use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
@@ -926,14 +926,8 @@ async fn test_write_and_read_bytes_of_referenced_files() -> Result<(), Box<dyn s
     let batches = read_scan(&scan, engine.clone())?;
     let read = batches[0].column_by_name("c").unwrap().as_struct();
     let uris = read.column_by_name("uri").unwrap().as_string::<i32>();
-    let offsets = read
-        .column_by_name("offset")
-        .unwrap()
-        .as_primitive::<Int64Type>();
-    let sizes = read
-        .column_by_name("size")
-        .unwrap()
-        .as_primitive::<Int64Type>();
+    let offsets = test_utils::get_column!(read, "offset", Int64Array);
+    let sizes = test_utils::get_column!(read, "size", Int64Array);
     let mut bytes = Vec::new();
     for row in 0..read.len() {
         let location = resolve_file_uri(scan.table_root(), uris.value(row))?;

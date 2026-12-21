@@ -14,7 +14,7 @@ use delta_kernel::arrow::array::{
 };
 use delta_kernel::arrow::compute::concat_batches;
 use delta_kernel::arrow::datatypes::{
-    DataType as ArrowDataType, Field as ArrowField, Int64Type, Schema as ArrowSchema,
+    DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
 };
 use delta_kernel::arrow::error::ArrowError;
 use delta_kernel::committer::FileSystemCommitter;
@@ -2939,10 +2939,7 @@ fn batch_with_invalid_row_tracking_meta(
 }
 
 fn selected_file_paths(batch: &RecordBatch, selection_vector: &[bool]) -> Vec<String> {
-    batch
-        .column_by_name("path")
-        .unwrap()
-        .as_string::<i32>()
+    test_utils::get_column!(batch, "path", StringArray)
         .iter()
         .enumerate()
         .filter(|(row, _)| selection_vector.get(*row).copied().unwrap_or(true))
@@ -2951,22 +2948,10 @@ fn selected_file_paths(batch: &RecordBatch, selection_vector: &[bool]) -> Vec<St
 }
 
 fn row_tracking_file_metadata(batch: &RecordBatch) -> HashMap<String, AddActionRowTracking> {
-    let constants = batch
-        .column_by_name("fileConstantValues")
-        .unwrap()
-        .as_struct();
-    let base_row_ids = constants
-        .column_by_name("baseRowId")
-        .unwrap()
-        .as_primitive::<Int64Type>();
-    let versions = constants
-        .column_by_name("defaultRowCommitVersion")
-        .unwrap()
-        .as_primitive::<Int64Type>();
-    batch
-        .column_by_name("path")
-        .unwrap()
-        .as_string::<i32>()
+    let constants = test_utils::get_column!(batch, "fileConstantValues", StructArray);
+    let base_row_ids = test_utils::get_column!(constants, "baseRowId", Int64Array);
+    let versions = test_utils::get_column!(constants, "defaultRowCommitVersion", Int64Array);
+    test_utils::get_column!(batch, "path", StringArray)
         .iter()
         .zip(base_row_ids.iter())
         .zip(versions.iter())

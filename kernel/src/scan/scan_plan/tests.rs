@@ -82,12 +82,7 @@ fn imperative_metadata(scan: Scan, engine: &dyn Engine) -> Result<Vec<RecordBatc
         if batch.num_rows() == 0 {
             continue;
         }
-        let constants = batch
-            .column_by_name("fileConstantValues")
-            .expect("file constants")
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .expect("file constants struct");
+        let constants = test_utils::get_column!(batch, "fileConstantValues", StructArray);
         batches.push(normalized_metadata_batch(
             |name| {
                 batch
@@ -128,12 +123,7 @@ pub(super) fn declarative_metadata(
         if batch.num_rows() == 0 {
             continue;
         }
-        let add = batch
-            .column_by_name(ADD_NAME)
-            .expect("add column")
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .expect("add struct");
+        let add = test_utils::get_column!(batch, ADD_NAME, StructArray);
         projected.push(normalized_metadata_batch(
             |name| {
                 add.column_by_name(name)
@@ -602,12 +592,7 @@ fn declarative_metadata_has_exact_leaf_schema_across_output_options(
 
         if json_requested {
             for batch in &actual {
-                let add = batch
-                    .column_by_name(ADD_NAME)
-                    .expect("add column")
-                    .as_any()
-                    .downcast_ref::<StructArray>()
-                    .expect("add struct");
+                let add = test_utils::get_column!(batch, ADD_NAME, StructArray);
                 let stats = add
                     .column_by_name(STATS)
                     .expect("requested JSON stats")
@@ -1209,24 +1194,14 @@ fn declarative_metadata_partition_is_null_keeps_null_partition() -> Result<()> {
 
     assert_eq!(metadata_row_count(&actual), 1, "{formatted}");
     let batch = actual.first().expect("null partition metadata");
-    let path = batch
-        .column_by_name("path")
-        .expect("add.path")
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("add.path string");
+    let path = test_utils::get_column!(batch, "path", StringArray);
     assert_eq!(
         path.value(0),
         "tsNtzPartition=__HIVE_DEFAULT_PARTITION__/\
          part-00001-53fd3b3b-7773-459a-921c-bb64bf0bbd03.c000.snappy.parquet",
         "{formatted}"
     );
-    let partitions = batch
-        .column_by_name(PARTITION_VALUES_PARSED)
-        .expect("add.partitionValues_parsed")
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .expect("add.partitionValues_parsed struct");
+    let partitions = test_utils::get_column!(batch, PARTITION_VALUES_PARSED, StructArray);
     assert!(
         partitions
             .column_by_name("tsNtzPartition")
@@ -1258,12 +1233,7 @@ fn declarative_metadata_reconstructs_well_formed_stats_and_partitions() -> Resul
     let mut projected = vec![];
     for batch in batches {
         let batch = batch?.try_into_record_batch()?;
-        let add = batch
-            .column_by_name(ADD_NAME)
-            .expect("add column")
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .expect("add struct");
+        let add = test_utils::get_column!(batch, ADD_NAME, StructArray);
         projected.push(
             RecordBatch::try_from_iter([
                 (
@@ -1451,12 +1421,7 @@ fn declarative_metadata_pruning_keeps_remove_for_checkpoint_reconciliation() -> 
         .to_string();
 
     assert_eq!(metadata_row_count(&actual), 1, "{formatted}");
-    let path = actual[0]
-        .column_by_name("path")
-        .expect("add.path")
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("add.path string");
+    let path = test_utils::get_column!(actual[0], "path", StringArray);
     assert_eq!(
         path.value(0),
         "part-00000-70b1dcdf-0236-4f63-a072-124cdbafd8a0-c000.snappy.parquet",

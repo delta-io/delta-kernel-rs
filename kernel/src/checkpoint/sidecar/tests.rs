@@ -8,7 +8,9 @@ use crate::action_reconciliation::{
     ActionReconciliationIterator, ActionReconciliationIteratorState,
 };
 use crate::actions::{ADD_NAME, Add, MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS};
-use crate::arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StructArray};
+use crate::arrow::array::{
+    Array, ArrayRef, AsArray, PrimitiveArray, RecordBatch, StringArray, StructArray,
+};
 use crate::arrow::datatypes::{ArrowPrimitiveType, Int32Type, Int64Type};
 use crate::checkpoint::CheckpointWriter;
 use crate::checkpoint::sidecar::{SidecarSplitter, SingleSidecarDataIterator};
@@ -163,18 +165,12 @@ fn struct_field_value<T: ArrowPrimitiveType>(
     field: &str,
     row: usize,
 ) -> T::Native {
-    s.column_by_name(field)
-        .unwrap_or_else(|| panic!("missing field '{field}'"))
-        .as_primitive::<T>()
-        .value(row)
+    test_utils::get_column!(s, field, PrimitiveArray<T>).value(row)
 }
 
 /// Extract a string value from a named field of a [`StructArray`] at the given row.
 fn struct_field_string<'a>(s: &'a StructArray, field: &str, row: usize) -> &'a str {
-    s.column_by_name(field)
-        .unwrap_or_else(|| panic!("missing field '{field}'"))
-        .as_string::<i32>()
-        .value(row)
+    test_utils::get_column!(s, field, StringArray).value(row)
 }
 
 /// Inspects non-file-action batches and verifies:
@@ -590,24 +586,17 @@ async fn test_generate_sidecars_stats_and_partition_values() -> Result<()> {
     // Validate the actual values.
     let mut found_add = false;
     for rb in &all_batches {
-        let add_col = rb.column_by_name("add").unwrap();
-        let add_struct = add_col.as_struct();
+        let add_struct = test_utils::get_column!(rb, "add", StructArray);
         for row in 0..rb.num_rows() {
-            if !add_col.is_valid(row) {
+            if !add_struct.is_valid(row) {
                 continue;
             }
             found_add = true;
 
-            let pv = add_struct
-                .column_by_name("partitionValues_parsed")
-                .unwrap()
-                .as_struct();
+            let pv = test_utils::get_column!(add_struct, "partitionValues_parsed", StructArray);
             assert_eq!(struct_field_string(pv, "category", row), "books");
 
-            let stats = add_struct
-                .column_by_name("stats_parsed")
-                .unwrap()
-                .as_struct();
+            let stats = test_utils::get_column!(add_struct, "stats_parsed", StructArray);
             assert_eq!(struct_field_value::<Int64Type>(stats, NUM_RECORDS, row), 42);
             let min_vals = stats.column_by_name(MIN_VALUES).unwrap().as_struct();
             assert_eq!(struct_field_value::<Int64Type>(min_vals, "id", row), 1);

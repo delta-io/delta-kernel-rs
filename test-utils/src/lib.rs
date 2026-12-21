@@ -213,9 +213,7 @@ use delta_kernel::arrow::array::{
 };
 use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
 use delta_kernel::arrow::compute::concat;
-use delta_kernel::arrow::datatypes::{
-    DataType as ArrowDataType, Field, Int64Type, Schema as ArrowSchema,
-};
+use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 use delta_kernel::arrow::error::ArrowError;
 use delta_kernel::arrow::util::pretty::pretty_format_batches;
 use delta_kernel::committer::{
@@ -542,12 +540,10 @@ pub async fn add_staged_commit(
     Ok(table_path)
 }
 
-/// Try to convert an `EngineData` into a `RecordBatch`. Panics if not using `ArrowEngineData` from
-/// the default module
+/// Converts an owned Arrow `EngineData` into a `RecordBatch`, panicking on other data types.
+#[track_caller]
 pub fn into_record_batch(engine_data: Box<dyn EngineData>) -> RecordBatch {
-    ArrowEngineData::try_from_engine_data(engine_data)
-        .unwrap()
-        .into()
+    engine_data.try_into_record_batch().unwrap()
 }
 
 /// A modification to an add-file batch's `partitionValues` keys.
@@ -1650,9 +1646,7 @@ pub fn collect_row_ids(batches: &[RecordBatch]) -> Vec<i64> {
     batches
         .iter()
         .flat_map(|b| {
-            b.column_by_name("row_id")
-                .expect("row_id column not found in batch")
-                .as_primitive::<Int64Type>()
+            crate::get_column!(b, "row_id", Int64Array)
                 .values()
                 .to_vec()
         })
@@ -2045,8 +2039,7 @@ pub fn read_add_infos(snapshot: &Snapshot, engine: &impl Engine) -> KernelResult
     let mut actions = Vec::new();
     for batch_result in batches {
         let actions_batch = batch_result?;
-        let engine_data = ArrowEngineData::try_from_engine_data(actions_batch.actions)?;
-        let record_batch = engine_data.record_batch();
+        let record_batch = actions_batch.actions.try_into_record_batch()?;
         let add_struct = match record_batch.schema().index_of("add").ok().and_then(|idx| {
             record_batch
                 .column(idx)

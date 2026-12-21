@@ -570,9 +570,8 @@ mod tests {
     use super::*;
     use crate::actions::Protocol;
     use crate::arrow::array::StringArray;
-    use crate::arrow::record_batch::RecordBatch;
     use crate::commit_range::CommitRange;
-    use crate::engine::arrow_data::ArrowEngineData;
+    use crate::engine::arrow_data::EngineDataArrowExt as _;
     use crate::engine::sync::SyncEngine;
     use crate::metrics::{
         LogSegmentLoadSuccess, LogSegmentLoadType, MetricEvent, MetricId,
@@ -1627,8 +1626,7 @@ mod tests {
                 crate::actions::get_commit_schema().clone(),
             )
             .unwrap();
-        let checkpoint = ArrowEngineData::try_from_engine_data(parsed).unwrap();
-        let checkpoint: RecordBatch = checkpoint.into();
+        let checkpoint = parsed.try_into_record_batch().unwrap();
 
         // Write the record batch to a Parquet file
         let mut buffer = vec![];

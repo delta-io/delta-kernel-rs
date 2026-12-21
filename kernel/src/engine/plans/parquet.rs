@@ -86,7 +86,7 @@ mod tests {
     use super::PlanBasedParquetHandler;
     use crate::arrow::array::{Array, Int64Array, RecordBatch};
     use crate::engine::arrow_conversion::TryIntoKernel as _;
-    use crate::engine::arrow_data::ArrowEngineData;
+    use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::SyncPlanExecutor;
     use crate::parquet::arrow::arrow_writer::ArrowWriter;
@@ -169,11 +169,7 @@ mod tests {
         let batches: Vec<RecordBatch> = make_handler()
             .read_parquet_files(&[file_meta], schema, None)
             .unwrap()
-            .map(|r| {
-                ArrowEngineData::try_from_engine_data(r.unwrap())
-                    .unwrap()
-                    .into()
-            })
+            .map(|result| result.try_into_record_batch().unwrap())
             .collect();
 
         assert_eq!(batches.len(), 1);

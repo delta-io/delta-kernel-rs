@@ -12,25 +12,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use delta_kernel::arrow::array::{RecordBatch, StringArray};
 use delta_kernel::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
-use delta_kernel::engine::arrow_data::ArrowEngineData;
+use delta_kernel::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
 use delta_kernel::{EngineData, KernelError, KernelResult};
 
 /// Convert an `EngineData` into a `RecordBatch`. Panics if the underlying engine data is not
 /// `ArrowEngineData`.
+#[track_caller]
 pub fn into_record_batch(engine_data: Box<dyn EngineData>) -> RecordBatch {
-    ArrowEngineData::try_from_engine_data(engine_data)
-        .unwrap()
-        .into()
-}
-
-/// `?`-friendly variant of [`into_record_batch`] for use inside iterators that yield
-/// `KernelResult<Box<dyn EngineData>>`.
-pub fn try_into_record_batch(
-    engine_data: KernelResult<Box<dyn EngineData>>,
-) -> KernelResult<RecordBatch> {
-    engine_data
-        .and_then(ArrowEngineData::try_from_engine_data)
-        .map(Into::into)
+    engine_data.try_into_record_batch().unwrap()
 }
 
 /// Wrap a `StringArray` into the single-column `EngineData` shape expected by `parse_json`.

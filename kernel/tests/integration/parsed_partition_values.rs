@@ -11,7 +11,6 @@ use delta_kernel::arrow::array::{
 use delta_kernel::arrow::compute::filter_record_batch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
-use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ColumnName, Expression, Predicate, Scalar, expr};
 #[cfg(feature = "declarative-plans")]
 use delta_kernel::metrics::{MetricEvent, ReplayBase, ScanPlanOutcome};
@@ -36,7 +35,7 @@ use test_utils::table_builder::{
 use test_utils::{
     CountingReporter, add_commit, assert_result_error_with_message,
     create_default_engine_mt_executor, get_column, install_thread_local_metrics_reporter,
-    test_context, test_table_setup_mt,
+    into_record_batch, test_context, test_table_setup_mt,
 };
 use url::Url;
 
@@ -108,9 +107,7 @@ fn scan_metadata_emits_partition_values_parsed_across_column_mapping(
     let mut file_count = 0;
     for scan_metadata in scan_metadata_results {
         let (underlying_data, selection_vector) = scan_metadata.scan_files.into_parts();
-        let batch: RecordBatch = ArrowEngineData::try_from_engine_data(underlying_data)
-            .unwrap()
-            .into();
+        let batch = into_record_batch(underlying_data);
         let filtered_batch =
             filter_record_batch(&batch, &BooleanArray::from(selection_vector)).unwrap();
         if filtered_batch.num_rows() == 0 {
@@ -162,7 +159,7 @@ fn batch_partition_values_sources<E: std::fmt::Debug>(
         let metadata = metadata.unwrap();
         let source = metadata.partition_values_source();
         let (data, selection) = metadata.scan_files.into_parts();
-        let batch: RecordBatch = ArrowEngineData::try_from_engine_data(data).unwrap().into();
+        let batch = into_record_batch(data);
         let batch = filter_record_batch(&batch, &BooleanArray::from(selection)).unwrap();
         if batch.num_rows() > 0 {
             let has_column = batch.column_by_name("partitionValues_parsed").is_some();
@@ -408,7 +405,7 @@ async fn parsed_partition_values_read_foreign_empty_string(
     let mut asserted_rows = 0;
     for scan_metadata in scan.scan_metadata(engine.as_ref()).unwrap() {
         let (data, selection) = scan_metadata.unwrap().scan_files.into_parts();
-        let batch: RecordBatch = ArrowEngineData::try_from_engine_data(data).unwrap().into();
+        let batch = into_record_batch(data);
         let batch = filter_record_batch(&batch, &BooleanArray::from(selection)).unwrap();
         let pv = get_column!(batch, "partitionValues_parsed", StructArray);
 
@@ -640,7 +637,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
         }
         let source = metadata.partition_values_source();
         let (data, selection) = metadata.scan_files.into_parts();
-        let batch: RecordBatch = ArrowEngineData::try_from_engine_data(data).unwrap().into();
+        let batch = into_record_batch(data);
         let batch = filter_record_batch(&batch, &BooleanArray::from(selection)).unwrap();
         if batch.num_rows() == 0 {
             continue;
@@ -860,7 +857,7 @@ async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
     let mut actual = Vec::new();
     for metadata in scan.scan_metadata(engine.as_ref()).unwrap() {
         let (data, selection) = metadata.unwrap().scan_files.into_parts();
-        let batch: RecordBatch = ArrowEngineData::try_from_engine_data(data).unwrap().into();
+        let batch = into_record_batch(data);
         let batch = filter_record_batch(&batch, &BooleanArray::from(selection)).unwrap();
         let paths = get_column!(batch, "path", StringArray);
         let timestamps = parsed_struct_on_scan.then(|| {

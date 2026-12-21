@@ -7,10 +7,9 @@ use std::sync::Arc;
 
 use delta_kernel::actions::deletion_vector_writer::KernelDeletionVector;
 use delta_kernel::actions::{NUM_RECORDS, TIGHT_BOUNDS};
-use delta_kernel::arrow::array::{BooleanArray, Int64Array, StructArray};
-use delta_kernel::arrow::record_batch::RecordBatch;
+use delta_kernel::arrow::array::{Array, BooleanArray, Int64Array, StructArray};
 use delta_kernel::committer::FileSystemCommitter;
-use delta_kernel::engine::arrow_data::ArrowEngineData;
+use delta_kernel::engine::arrow_data::EngineDataArrowExt as _;
 use delta_kernel::object_store::ObjectStoreExt as _;
 use delta_kernel::scan::StatsOptions;
 use delta_kernel::schema::schema_ref;
@@ -571,13 +570,12 @@ async fn test_dv_update_stats_tight_bound(
     let mut checked_stats_parsed = false;
     for scan_metadata in scan.scan_metadata(engine.as_ref())? {
         let (data, selection_vector) = scan_metadata?.scan_files.into_parts();
-        let batch: RecordBatch = ArrowEngineData::try_from_engine_data(data)?.into();
-        let batch_struct = StructArray::from(batch.clone());
+        let batch_struct = StructArray::from(data.try_into_record_batch()?);
         let tight_bounds: &BooleanArray =
             resolve_struct_field(&batch_struct, &["stats_parsed".into(), TIGHT_BOUNDS.into()]);
         let num_records: &Int64Array =
             resolve_struct_field(&batch_struct, &["stats_parsed".into(), NUM_RECORDS.into()]);
-        for (i, &selected) in selection_vector.iter().enumerate().take(batch.num_rows()) {
+        for (i, &selected) in selection_vector.iter().enumerate().take(batch_struct.len()) {
             if !selected {
                 continue;
             }
