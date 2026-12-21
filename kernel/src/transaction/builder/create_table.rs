@@ -55,7 +55,7 @@ use crate::transaction::create_table::CreateTableTransaction;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::{CommitOperation, CreateTable, ExecutionMode, Imperative, Transaction};
 use crate::utils::{current_time_ms, try_parse_uri};
-use crate::{DeltaError, Engine, Error, KernelError, KernelResult, Result, StorageHandler};
+use crate::{DeltaError, Engine, KernelError, KernelResult, Result, StorageHandler};
 
 const PARTITIONED_BY_OPERATION: &str = "PARTITIONED BY";
 
@@ -631,14 +631,15 @@ fn maybe_enable_iceberg_compat_v2_dependencies(
             let source = KernelError::generic(format!(
                 "IcebergCompatV2 cannot be enabled together with '{key}'"
             ));
-            if key == ENABLE_DELETION_VECTORS {
-                return Err(Error::Kernel(source));
-            }
-            return Err(DeltaError::iceberg_compat_versions_mutually_exclusive(
-                2,
-                Some(Box::new(source)),
-            )
-            .into());
+            let error = if key == ENABLE_DELETION_VECTORS {
+                DeltaError::iceberg_compat_deletion_vectors_should_be_disabled(
+                    2,
+                    Some(Box::new(source)),
+                )
+            } else {
+                DeltaError::iceberg_compat_versions_mutually_exclusive(2, Some(Box::new(source)))
+            };
+            return Err(error.into());
         }
     }
 
@@ -3244,8 +3245,8 @@ mod tests {
     #[case::deletion_vectors_enabled(
         &[(ENABLE_DELETION_VECTORS, "true")],
         "delta.enableDeletionVectors",
-        None,
-        &[],
+        Some("DELTA_ICEBERG_COMPAT_VIOLATION.DELETION_VECTORS_SHOULD_BE_DISABLED"),
+        &[("version", "2")],
     )]
     fn test_v2_dependencies_rejects_invalid_combinations(
         #[case] extra_props: &[(&str, &str)],

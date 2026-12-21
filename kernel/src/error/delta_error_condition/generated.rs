@@ -48,6 +48,8 @@ pub enum DeltaErrorCondition {
     DeltaDuplicateDomainMetadataInternalError,
     /// `DELTA_FAILED_CAST_PARTITION_VALUE` (SQLSTATE `22018`).
     DeltaFailedCastPartitionValue,
+    /// `DELTA_ICEBERG_COMPAT_VIOLATION.DELETION_VECTORS_SHOULD_BE_DISABLED` (SQLSTATE `KD00E`).
+    DeltaIcebergCompatViolationDeletionVectorsShouldBeDisabled,
     /// `DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE` (SQLSTATE `KD00E`).
     DeltaIcebergCompatViolationUnsupportedDataType,
     /// `DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_TYPE_WIDENING` (SQLSTATE `KD00E`).
@@ -198,6 +200,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("22018"),
                 parameter_names: &["value", "dataType"],
                 message_template: "Failed to cast partition value `<value>` to <dataType>",
+            },
+            Self::DeltaIcebergCompatViolationDeletionVectorsShouldBeDisabled => ConditionMetadata {
+                name: "DELTA_ICEBERG_COMPAT_VIOLATION.DELETION_VECTORS_SHOULD_BE_DISABLED",
+                sql_state: Some("KD00E"),
+                parameter_names: &["version"],
+                message_template: "The validation of IcebergCompatV<version> has failed. IcebergCompatV<version> requires Deletion Vectors to be disabled on the table first. Then run REORG PURGE command to purge the Deletion Vectors on the table.",
             },
             Self::DeltaIcebergCompatViolationUnsupportedDataType => ConditionMetadata {
                 name: "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE",

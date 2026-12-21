@@ -286,6 +286,18 @@ impl DeltaError {
         )
     }
 
+    /// Reports deletion vectors enabled with an Iceberg compatibility version that forbids them.
+    pub fn iceberg_compat_deletion_vectors_should_be_disabled(
+        version: u8,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaIcebergCompatViolationDeletionVectorsShouldBeDisabled,
+            vec![DeltaErrorParameter::new("version", version)],
+            source,
+        )
+    }
+
     /// Reports an explicit table property incompatible with an Iceberg compatibility version.
     pub fn iceberg_compat_wrong_required_table_property(
         version: u8,
@@ -1071,6 +1083,17 @@ mod tests {
             "IcebergCompat versions that are not needed.",
         ),
     )]
+    #[case::iceberg_deletion_vectors(
+        |source| DeltaError::iceberg_compat_deletion_vectors_should_be_disabled(2, source),
+        "DELTA_ICEBERG_COMPAT_VIOLATION.DELETION_VECTORS_SHOULD_BE_DISABLED",
+        "KD00E",
+        &[("version", "2")],
+        concat!(
+            "The validation of IcebergCompatV2 has failed. IcebergCompatV2 requires Deletion ",
+            "Vectors to be disabled on the table first. Then run REORG PURGE command to purge ",
+            "the Deletion Vectors on the table.",
+        ),
+    )]
     #[case::iceberg_property(
         |source| DeltaError::iceberg_compat_wrong_required_table_property(
             3,
@@ -1191,6 +1214,9 @@ mod tests {
     )]
     #[case::iceberg_versions(
         |source| DeltaError::iceberg_compat_versions_mutually_exclusive(2, source),
+    )]
+    #[case::iceberg_deletion_vectors(
+        |source| DeltaError::iceberg_compat_deletion_vectors_should_be_disabled(2, source),
     )]
     #[case::iceberg_property(
         |source| DeltaError::iceberg_compat_wrong_required_table_property(
