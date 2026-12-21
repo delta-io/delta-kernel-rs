@@ -50,6 +50,9 @@ use crate::expressions::{
 use crate::plans::ir::nodes::{Agg, Aggregate, AggregateBuilder};
 use crate::plans::{Plan, PlanBuilder, RelationRef};
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
+use crate::scan::log_replay::{
+    BASE_ROW_ID_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME, FILE_CONSTANT_VALUES_NAME,
+};
 use crate::schema::compare::SchemaComparison;
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
 use crate::struct_patch::{StructPatchBuilder, project_struct_preserving_nulls};
@@ -334,6 +337,13 @@ fn project_action(relation: &RelationRef, input: &StructType, output: &StructTyp
     Expression::struct_from(output.fields().map(|field| {
         if input.contains(field.name()) {
             project_field(relation, field)
+        } else if matches!(
+            field.name().as_str(),
+            BASE_ROW_ID_NAME | DEFAULT_ROW_COMMIT_VERSION_NAME
+        ) && relation.schema().contains(FILE_CONSTANT_VALUES_NAME)
+        {
+            // Staged removals carry row-tracking fields inside the scan's fileConstantValues.
+            Expression::column([FILE_CONSTANT_VALUES_NAME, field.name()])
         } else {
             null_lit(field.data_type().clone())
         }

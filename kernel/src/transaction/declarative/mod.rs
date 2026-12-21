@@ -325,7 +325,11 @@ impl<S> Transaction<S, Declarative> {
     fn file_action_checks(&self) -> KernelResult<CheckList> {
         let mut checks: CheckList = vec![
             Box::new(AddFileFieldsCheck),
-            Box::new(RemoveFileFieldsCheck),
+            Box::new(RemoveFileFieldsCheck {
+                validate_row_tracking: self
+                    .effective_table_config
+                    .is_feature_enabled(&TableFeature::RowTracking),
+            }),
             Box::new(PartitionValuesCheck::new(
                 self.effective_table_config.physical_partition_columns(),
             )?),
@@ -401,6 +405,8 @@ impl Transaction<UpdateTable, Declarative> {
     /// structs. Schema errors leave the staged relations unchanged.
     /// The relation must contain only the rows selected for removal. Staging does not execute
     /// the relation or validate its rows. See [`Declarative`] for relation lifetime requirements.
+    /// When row tracking is enabled, commit requires non-null, non-negative `baseRowId` and
+    /// `defaultRowCommitVersion` in each row's `fileConstantValues`.
     pub fn stage_file_removals_ref(&mut self, remove_metadata: RelationRef) -> KernelResult<()> {
         let actual = remove_metadata.schema();
         let expected = scan_row_schema_with_parsed_columns(
@@ -1230,6 +1236,67 @@ mod tests {
             let message = error.to_string();
             let expected = "for 'file' sets clusteringProvider";
             assert!(message.contains(expected), "{message}");
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::zero(Some(0), Some(0), None)]
+    #[case::positive(Some(42), Some(3), None)]
+    #[case::missing_base(None, Some(3), Some("missing required row-tracking field 'baseRowId'"))]
+    #[case::missing_version(
+        Some(42),
+        None,
+        Some("missing required row-tracking field 'defaultRowCommitVersion'")
+    )]
+    #[case::negative_base(Some(-1), Some(3), Some("negative row-tracking field 'baseRowId': -1"))]
+    #[case::negative_version(
+        Some(42),
+        Some(-2),
+        Some("negative row-tracking field 'defaultRowCommitVersion': -2")
+    )]
+    fn remove_row_tracking_fields(
+        #[case] base_row_id: Option<i64>,
+        #[case] default_row_commit_version: Option<i64>,
+        #[case] error_when_enabled: Option<&str>,
+        #[values(false, true)] enabled: bool,
+    ) -> Result<()> {
+        // GIVEN: a scan row staged for removal on a table that supports row tracking.
+        let engine = SyncEngine::in_memory();
+        let property = if enabled {
+            ("delta.enableRowTracking", "true")
+        } else {
+            ("delta.feature.rowTracking", "supported")
+        };
+        let schema = schema_ref! { nullable "id": LONG };
+        let data_change = true;
+        let snapshot = create_table("memory:///", schema, "test-engine", data_change)
+            .with_table_properties([property])
+            .build(&engine)?
+            .commit(&engine, &FileSystemCommitter)?
+            .unwrap_post_commit_snapshot();
+        let mut txn = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", data_change)
+            .with_execution_mode::<Declarative>()
+            .build(&engine)?;
+        let executor = SyncPlanExecutor::default();
+        let row = json!({
+            "path": "part.parquet", "size": 1,
+            "fileConstantValues": {
+                "baseRowId": base_row_id,
+                "defaultRowCommitVersion": default_row_commit_version,
+            },
+        });
+        txn.stage_file_removals_ref(stage_rows(&executor, scan_row_schema(), [row])?)?;
+
+        // WHEN: the transaction executes its pre-commit plan.
+        let result = txn.validate_file_actions(&executor, txn.stats_schema()?.as_ref(), None);
+
+        // THEN: only enabled tables require both values to be present and non-negative.
+        if let Some(message) = error_when_enabled.filter(|_| enabled) {
+            assert_result_error_with_message(result, message);
+        } else {
+            result?;
         }
         Ok(())
     }

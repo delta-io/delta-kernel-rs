@@ -5,6 +5,7 @@ use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorSt
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use crate::expressions::{ColumnName, Expression, Predicate, col, column_name, lit, null_lit};
 use crate::plans::ir::nodes::{Agg, Aggregate, AggregateBuilder};
+use crate::row_tracking::validate_row_tracking_metadata;
 use crate::schema::{DataType, SchemaRef};
 use crate::transaction::stats_verifier::{self, column_types_for};
 use crate::utils::require;
@@ -87,16 +88,19 @@ impl StagedDataCheck for AddFileFieldsCheck {
     }
 }
 
-/// Requires every staged remove to have a nonempty path and a non-negative size.
-/// The materialized error contains `path` and `size` from a failing row, including nulls for
-/// missing fields.
-pub(in crate::transaction::declarative) struct RemoveFileFieldsCheck;
+/// Checks each removal's path and size, and its row IDs when row tracking is enabled.
+#[derive(Default)]
+pub(in crate::transaction::declarative) struct RemoveFileFieldsCheck {
+    pub(in crate::transaction::declarative) validate_row_tracking: bool,
+}
 
 /// The file fields retained when a remove fails validation.
 #[derive(ToSchema, TryFromStructData)]
 pub(in crate::transaction::declarative) struct RemoveFileFieldsError {
     path: Option<String>,
     size: Option<i64>,
+    base_row_id: Option<i64>,
+    default_row_commit_version: Option<i64>,
 }
 
 impl StagedDataCheck for RemoveFileFieldsCheck {
@@ -109,6 +113,17 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
     }
 
     fn project_error(&self) -> Expression {
+        let base = col!("remove.baseRowId");
+        let version = col!("remove.defaultRowCommitVersion");
+        let invalid_tracking = if self.validate_row_tracking {
+            // DV replacements validate the same scan metadata on the paired Add.
+            Predicate::and(
+                col!("replacedDv").is_null(),
+                invalid_row_tracking(base.clone(), version.clone()),
+            )
+        } else {
+            Predicate::FALSE
+        };
         let is_failed = Predicate::and(
             Predicate::is_not_null(col!("remove")),
             Predicate::or_from([
@@ -116,10 +131,11 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
                 Predicate::eq(col!("remove.path"), lit("")),
                 Predicate::is_null(col!("remove.size")),
                 Predicate::lt(col!("remove.size"), lit(0i64)),
+                invalid_tracking,
             ]),
         );
         Expression::struct_with_nullability_from(
-            [col!("remove.path"), col!("remove.size")],
+            [col!("remove.path"), col!("remove.size"), base, version],
             Expression::from(is_failed),
         )
     }
@@ -146,7 +162,9 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
                 "RemoveFile {context} has negative size {size}; size must be non-negative"
             )));
         }
-        Err(invalid_summary("Field sample satisfies its check"))
+        validate_row_tracking_metadata(path, sample.base_row_id, sample.default_row_commit_version)
+            .err()
+            .ok_or_else(|| invalid_summary("Field sample satisfies its check"))
     }
 }
 
@@ -728,11 +746,8 @@ impl StagedDataCheck for DvRowTrackingCheck {
     //   add.defaultRowCommitVersion IS NULL OR add.defaultRowCommitVersion < 0
     // )
     fn project_error(&self) -> Expression {
-        let invalid = Predicate::or_from(
-            [col!("add.baseRowId"), col!("add.defaultRowCommitVersion")]
-                .into_iter()
-                .flat_map(|value| [value.clone().is_null(), value.lt(lit(0i64))]),
-        );
+        let invalid =
+            invalid_row_tracking(col!("add.baseRowId"), col!("add.defaultRowCommitVersion"));
         Expression::struct_with_nullability_from(
             [col!("path")],
             Expression::from(Predicate::and(is_dv_update_add(), invalid)),
@@ -770,6 +785,17 @@ impl DynStagedDataCheck for ComputeNumDvUpdates {
     fn error(&self, _: &CheckResults) -> KernelResult<Option<KernelError>> {
         Ok(None)
     }
+}
+
+fn invalid_row_tracking(
+    base_row_id: Expression,
+    default_row_commit_version: Expression,
+) -> Predicate {
+    Predicate::or_from(
+        [base_row_id, default_row_commit_version]
+            .into_iter()
+            .flat_map(|value| [value.clone().is_null(), value.lt(lit(0i64))]),
+    )
 }
 
 fn is_dv_update_add() -> Predicate {

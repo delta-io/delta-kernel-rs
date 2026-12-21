@@ -107,7 +107,7 @@ fn remove_file_fields(
     #[case] error: Option<&str>,
 ) -> KernelResult<()> {
     assert_result(
-        run_checks(vec![Box::new(RemoveFileFieldsCheck)], actions),
+        run_checks(vec![Box::new(RemoveFileFieldsCheck::default())], actions),
         error,
     )
 }
@@ -725,7 +725,7 @@ fn rejects_missing_or_mistyped_input_columns(
     let source = RelationRef::new("invalid", Arc::new(patch.build(&schema)?));
     let checks: CheckList = vec![
         Box::new(AddFileFieldsCheck),
-        Box::new(RemoveFileFieldsCheck),
+        Box::new(RemoveFileFieldsCheck::default()),
     ];
     let (adds, removes) = if is_add {
         (vec![source], vec![])
@@ -742,7 +742,7 @@ fn empty_inputs(#[values(false, true)] with_source: bool) -> KernelResult<()> {
     let executor = SyncPlanExecutor::default();
     let checks: CheckList = vec![
         Box::new(AddFileFieldsCheck),
-        Box::new(RemoveFileFieldsCheck),
+        Box::new(RemoveFileFieldsCheck::default()),
     ];
     let sources = if with_source {
         let schema = fields_input(None, None, None)?.build()?.schema;
@@ -833,7 +833,7 @@ fn check_priority_follows_check_list(
 ) -> KernelResult<()> {
     let mut checks: CheckList = vec![
         Box::new(AddFileFieldsCheck),
-        Box::new(RemoveFileFieldsCheck),
+        Box::new(RemoveFileFieldsCheck::default()),
     ];
     if reverse {
         checks.reverse();
@@ -1137,7 +1137,7 @@ fn invalid_dv_diagnostic_can_fail_before_row_checks(
     };
     let checks: CheckList = vec![
         Box::new(AddFileFieldsCheck),
-        Box::new(RemoveFileFieldsCheck),
+        Box::new(RemoveFileFieldsCheck::default()),
         Box::new(DeletionVectorFieldsCheck),
         Box::new(FileActionUniquenessCheck),
     ];
@@ -1257,7 +1257,7 @@ fn missing_path_is_reported_before_invalid_dv() -> KernelResult<()> {
         [json!({"size": 1, "deletionVector": dv("i", "inline", Some(0))})],
     )?];
     let checks: CheckList = vec![
-        Box::new(RemoveFileFieldsCheck),
+        Box::new(RemoveFileFieldsCheck::default()),
         Box::new(DeletionVectorFieldsCheck),
         Box::new(FileActionUniquenessCheck),
     ];

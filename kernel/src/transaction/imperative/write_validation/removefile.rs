@@ -6,13 +6,13 @@ use std::sync::LazyLock;
 use super::utils::{
     DELETION_VECTOR_NAME, OFFSET_NAME, PATH_OR_INLINE_DV_NAME, STORAGE_TYPE_NAME,
     columns_and_types_from_schema, dv_id_at, validate_required_field_exist,
-    validate_row_tracking_metadata,
 };
 use super::{
     FileActionUniquenessValidator, RowTrackingEnablement, StagedDataValidator, Validation,
 };
 use crate::engine_data::{FilteredEngineData, GetData, TypedGetData as _};
 use crate::expressions::column_name;
+use crate::row_tracking::validate_row_tracking_metadata;
 use crate::scan::log_replay::{
     BASE_ROW_ID_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME, FILE_CONSTANT_VALUES_NAME, PATH_NAME,
     SIZE_NAME,
