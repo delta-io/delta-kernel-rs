@@ -129,16 +129,33 @@ jobs:
               if [ -z "$command" ]; then
                 echo "::notice::Comment mentions '/review' but not as a command; skipping."
                 skip=true
-              elif [[ "$command" =~ ^[[:space:]]*/review[[:space:]]+full[[:space:]]+ignore-stack[[:space:]]*$ ]]; then
-                full_review=true
-                ignore_stack_scope=true
-              elif [[ "$command" =~ ^[[:space:]]*/review[[:space:]]+ignore-stack[[:space:]]*$ ]]; then
-                ignore_stack_scope=true
-              elif [[ "$command" =~ ^[[:space:]]*/review[[:space:]]+full[[:space:]]*$ ]]; then
-                full_review=true
-              elif ! [[ "$command" =~ ^[[:space:]]*/review[[:space:]]*$ ]]; then
-                echo "::error::Use /review, /review full, /review ignore-stack, or /review full ignore-stack."
-                exit 1
+              else
+                read -ra tokens <<<"$command"
+                seen_opts=""
+                for opt in "${tokens[@]:1}"; do
+                  case "$opt" in
+                    full)
+                      if [[ " $seen_opts " == *" full "* ]]; then
+                        echo "::error::Use /review with optional flags: full, ignore-stack."
+                        exit 1
+                      fi
+                      full_review=true
+                      seen_opts="$seen_opts full"
+                      ;;
+                    ignore-stack)
+                      if [[ " $seen_opts " == *" ignore-stack "* ]]; then
+                        echo "::error::Use /review with optional flags: full, ignore-stack."
+                        exit 1
+                      fi
+                      ignore_stack_scope=true
+                      seen_opts="$seen_opts ignore-stack"
+                      ;;
+                    *)
+                      echo "::error::Use /review with optional flags: full, ignore-stack."
+                      exit 1
+                      ;;
+                  esac
+                done
               fi
               n="$ISSUE_NUMBER"
               ;;
@@ -1033,11 +1050,19 @@ jobs:
           if [ "${IGNORE_STACK_SCOPE:-false}" = "true" ]; then
             scope_args+=(--fallback-to-base)
           fi
-          if ! review_base_sha="$(python3 .github/omnigent/review_scope.py \
-            "${scope_args[@]}" 2>/tmp/review-scope.log)"; then
+          set +e
+          review_base_sha="$(python3 .github/omnigent/review_scope.py \
+            "${scope_args[@]}" 2>/tmp/review-scope.log)"
+          scope_status=$?
+          set -e
+          if [ "$scope_status" -ne 0 ]; then
             cat /tmp/review-scope.log
             cp /tmp/review-scope.log /tmp/check-summary.txt
-            echo "::error::Cannot select the PR review scope. Refresh the stack description or synchronize the stack (or opt in with /review ignore-stack); see diagnostics above."
+            if [ "$scope_status" -eq 2 ] && [ "${IGNORE_STACK_SCOPE:-false}" != "true" ]; then
+              echo "::error::Cannot select the PR review scope. Refresh the stack description or synchronize the stack (or opt in with /review ignore-stack); see diagnostics above."
+            else
+              echo "::error::Cannot select the PR review scope; see diagnostics above."
+            fi
             exit 1
           fi
           cat /tmp/review-scope.log
@@ -1151,7 +1176,9 @@ jobs:
                   "## Review scope\n"
                   f"Stack scope could not be resolved ({scope_fallback}). "
                   "The diff base fell back to the GitHub base instead of the stack parent; "
-                  "commits from unmerged ancestor PRs may appear in the base diff.\n\n"
+                  "commits from unmerged ancestor PRs may appear in the PR diff. "
+                  "Attribute a finding to this PR only when its own commits introduce or worsen "
+                  "it, and mark uncertain attribution as uncertain.\n\n"
               )
           elif review_base_sha != pr_metadata["base"]["sha"]:
               review_scope = (

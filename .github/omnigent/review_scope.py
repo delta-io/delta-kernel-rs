@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
@@ -204,8 +205,7 @@ def _parent_number(parent_entry: str, repository: str) -> str:
     )
     if link is None:
         raise RecoverableScopeError(
-            "Couldn't isolate this PR's changes: stack parent has no PR link. "
-            "Refresh the stack description to link the parent PR, then run /review."
+            "stack parent has no PR link; refresh the stack description"
         )
     return link[1]
 
@@ -291,6 +291,13 @@ def _main() -> None:
             _github_json,
             fallback_to_base=args.fallback_to_base,
         )
+    except RecoverableScopeError as error:
+        print(
+            f"Couldn't isolate this PR's changes: {error}. "
+            "Refresh the stack description or sync the stack, then run /review.",
+            file=sys.stderr,
+        )
+        raise SystemExit(2) from error
     except (KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
         raise SystemExit(f"Cannot resolve PR review scope: {error}") from error
     if args.fallback_output is not None:

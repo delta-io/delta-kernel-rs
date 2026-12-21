@@ -501,6 +501,192 @@ class ReviewScopeTest(unittest.TestCase):
                         dict(review, assessment=prefix + review["assessment"], findings=[expected]),
                     )
 
+    def test_cli_fallback_flags_and_distinct_exit_codes(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            unlinked = root / "unlinked.json"
+            ordinary = root / "ordinary.json"
+            fallback_out = root / "fallback.txt"
+            unlinked.write_text(json.dumps(_metadata(_stack_body("unlinked parent", PARENT))))
+            ordinary.write_text(json.dumps(_metadata("")))
+
+            # Recoverable without --fallback-to-base exits 2 with user-facing advice.
+            stderr = io.StringIO()
+            with patch.object(
+                sys, "argv", ["review_scope.py", "--metadata", str(unlinked), "--repository", REPOSITORY]
+            ), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as exc:
+                self.module._main()
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn("Couldn't isolate this PR's changes", stderr.getvalue())
+
+            # Recoverable with --fallback-to-base prints GitHub base and writes fallback reason.
+            stdout = io.StringIO()
+            with patch.object(
+                sys, "argv", [
+                    "review_scope.py", "--metadata", str(unlinked), "--repository", REPOSITORY,
+                    "--fallback-to-base", "--fallback-output", str(fallback_out),
+                ]
+            ), contextlib.redirect_stdout(stdout):
+                self.module._main()
+            self.assertEqual(stdout.getvalue().strip(), GITHUB_BASE)
+            self.assertIn("no PR link", fallback_out.read_text())
+
+            # Ordinary PR with --fallback-output writes an empty file.
+            stdout = io.StringIO()
+            with patch.object(
+                sys, "argv", [
+                    "review_scope.py", "--metadata", str(ordinary), "--repository", REPOSITORY,
+                    "--fallback-output", str(fallback_out),
+                ]
+            ), contextlib.redirect_stdout(stdout):
+                self.module._main()
+            self.assertEqual(stdout.getvalue().strip(), GITHUB_BASE)
+            self.assertEqual(fallback_out.read_text(), "")
+
+    def test_workflow_opt_in_fallback_and_validated_assessment_notice(self) -> None:
+        # GIVEN: An unlinked-parent stacked PR run through context (opt-in) and validate steps.
+        repo_root = Path(__file__).resolve().parents[3]
+        workflow = yaml.safe_load((repo_root / ".github/workflows/ai-review.yml").read_text())
+        context_step = next(
+            step for job in workflow["jobs"].values() for step in job["steps"]
+            if step.get("id") == "context"
+        )
+        validate_step = next(
+            step for job in workflow["jobs"].values() for step in job["steps"]
+            if step.get("name") == "Validate review output"
+        )
+        context_script = "read -r base_sha" + context_step["run"].split("read -r base_sha", 1)[1]
+        validate_script = validate_step["run"].rsplit("python3 - <<'PYEOF'\n", 1)[1].split("\nPYEOF", 1)[0]
+
+        for mode_case, has_history in (("full", False), ("incremental", True)):
+            with self.subTest(mode=mode_case), tempfile.TemporaryDirectory() as directory:
+                temp = Path(directory)
+                guidance = temp / "guidance"
+                guidance.mkdir()
+                (guidance / "AGENTS.md").write_text("Test project rules.\n")
+                (temp / "pr_meta.json").write_text(
+                    json.dumps(_metadata(_stack_body("unlinked parent", PARENT)))
+                )
+                baseline = "9" * 40
+                history = {"data": {"repository": {"pullRequest": {"reviews": {"nodes": [{
+                    "author": {"login": "github-actions", "__typename": "Bot"},
+                    "body": "<!-- ai-review-bot -->\nPrior finding.\n"
+                            f"<!-- ai-review-revision base={GITHUB_BASE} head={baseline} -->",
+                    "commit": {"oid": baseline}, "submittedAt": "2026-11-13T00:00:00Z",
+                }]}}}}} if has_history else {}
+                (temp / "pr_history.json").write_text(json.dumps(history))
+                (temp / "github-output").touch()
+                (temp / "python3").symlink_to(sys.executable)
+                gh = temp / "gh"
+                gh.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json, sys\n"
+                    "if 'Accept: application/vnd.github+json' in sys.argv:\n"
+                    "    print(json.dumps(dict(status='ahead',\n"
+                    f"        base_commit=dict(sha={baseline!r}),\n"
+                    f"        merge_base_commit=dict(sha={baseline!r}),\n"
+                    "        files=[dict(filename='kernel/src/a.rs', status='modified')],\n"
+                    f"        total_commits=1, commits=[dict(sha={HEAD!r}, parents=[dict(sha={baseline!r})])])))\n"
+                    "    raise SystemExit(0)\n"
+                    "print('diff --git a/kernel/src/a.rs b/kernel/src/a.rs\\n"
+                    "--- a/kernel/src/a.rs\\n+++ b/kernel/src/a.rs\\n@@ -1 +1 @@\\n-old\\n+new')\n"
+                )
+                gh.chmod(0o700)
+
+                # WHEN: context step runs with IGNORE_STACK_SCOPE=true.
+                ctx = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", context_script.replace("/tmp/", f"{temp}/")],
+                    cwd=repo_root,
+                    env={
+                        **os.environ,
+                        "PATH": f"{temp}:{os.environ['PATH']}",
+                        "IGNORE_STACK_SCOPE": "true",
+                        "FORCE_FULL_REVIEW": "false",
+                        "GITHUB_OUTPUT": str(temp / "github-output"),
+                        "GUIDANCE_SOURCE_ROOT": str(guidance),
+                        "GITHUB_SHA": GITHUB_BASE,
+                        "REPO": REPOSITORY,
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+
+                # THEN: fallback succeeds, warns, records fallback_reason, and adds prompt block.
+                self.assertEqual(ctx.returncode, 0, ctx.stderr + ctx.stdout)
+                self.assertIn("::warning::Stack scope fallback:", ctx.stdout)
+                self.assertIn(f"review_base_sha={GITHUB_BASE}\n", (temp / "github-output").read_text())
+                scope_json = json.loads((temp / "review_scope.json").read_text())
+                self.assertEqual(scope_json["mode"], mode_case)
+                self.assertIn("no PR link", scope_json["fallback_reason"])
+                for task_name in ("orchestrator_task.md", "child_task_pr_data.md"):
+                    task_text = (temp / task_name).read_text()
+                    self.assertIn("Stack scope could not be resolved", task_text)
+                    self.assertIn("mark uncertain attribution as uncertain", task_text)
+
+                # AND WHEN: validate step runs with that review_scope.json.
+                marker = "3" * 32
+                raw_report = {"assessment": "Clean change.", "findings": [], "out_of_scope": []}
+                (temp / "review_raw_output.txt").write_text(
+                    f"<!-- AI_REVIEW_START_{marker} -->\n{json.dumps(raw_report)}\n"
+                    f"<!-- AI_REVIEW_END_{marker} -->\n"
+                )
+                val = subprocess.run(
+                    [sys.executable, "-c", validate_script.replace("/tmp/", f"{temp}/")],
+                    cwd=repo_root,
+                    env={
+                        **os.environ,
+                        "REVIEW_MARKER": marker,
+                        "REVIEW_BASE_SHA": GITHUB_BASE,
+                        "GITHUB_BASE_SHA": GITHUB_BASE,
+                        "HEAD_SHA": HEAD,
+                        "REPO": REPOSITORY,
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(val.returncode, 0, val.stderr + val.stdout)
+                validated = json.loads((temp / "review_report.json").read_text())
+                self.assertTrue(
+                    validated["assessment"].startswith("Note: Could not scope review to stack parent")
+                )
+                self.assertIn(f"(review mode: {mode_case})", validated["assessment"])
+                self.assertTrue(validated["assessment"].endswith("Clean change."))
+
+        # AND: a hard failure (empty child diff) does NOT suggest /review ignore-stack.
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            (temp / "pr_meta.json").write_text(
+                json.dumps(_metadata(_stack_body(f"[parent]({PR_URL}/1)", PARENT)))
+            )
+            (temp / "github-output").touch()
+            (temp / "python3").symlink_to(sys.executable)
+            hard_responses = dict(self.responses)
+            hard_responses[f"repos/{REPOSITORY}/compare/{PARENT}...{HEAD}"] = _comparison(HEAD, "behind")
+            gh = temp / "gh"
+            gh.write_text(
+                f"#!{sys.executable}\nimport json, sys\n"
+                f"print(json.dumps({hard_responses!r}[sys.argv[2]]))\n"
+            )
+            gh.chmod(0o700)
+            hard = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", context_script.replace("/tmp/", f"{temp}/")],
+                cwd=repo_root,
+                env={
+                    **os.environ,
+                    "PATH": f"{temp}:{os.environ['PATH']}",
+                    "IGNORE_STACK_SCOPE": "false",
+                    "GITHUB_OUTPUT": str(temp / "github-output"),
+                    "REPO": REPOSITORY,
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(hard.returncode, 0)
+            self.assertNotIn("ignore-stack", hard.stdout)
+
     def test_workflow_distinguishes_empty_partial_and_failed_history(self) -> None:
         # GIVEN: Even a failed GraphQL request can return part of a trusted review.
         repo_root = Path(__file__).resolve().parents[3]

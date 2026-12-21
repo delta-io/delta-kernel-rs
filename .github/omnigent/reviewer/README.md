@@ -11,14 +11,16 @@ Contributor disclosures belong in [`AI_POLICY.md`](../../../AI_POLICY.md).
 Post `/review` on a PR, on its own line. It posts findings on changed lines where possible.
 If the last completed review covered B and the head is D, an eligible update reviews B...D.
 Docs also checks the PR text against the full change. The same base and head need only that
-text check. Use `/review full` to force a full code review, even at the same head. See
+text check. Use `/review full` to force a full code review, even at the same head. For a stacked PR
+whose stack metadata or ancestry cannot be resolved, add `ignore-stack` (`/review ignore-stack` or
+`/review full ignore-stack`) to explicitly opt in to reviewing against the GitHub base. See
 [Repeat reviews](#repeat-reviews) for automatic fallbacks.
 
 Automatic reviews run inline when a non-draft PR is opened, reopened or marked ready for review.
 Pushes do not request another review. Comment commands require write-or-higher permission or an
 `AI_REVIEW_ALLOWLIST` entry. In the Actions "AI PR Review" workflow, users with write-or-higher
-permission can also dispatch a run with `pr` and `full_review` (default `false`). Unknown comment
-options fail the run.
+permission can also dispatch a run with `pr`, `full_review` (default `false`), and
+`ignore_stack_scope` (default `false`). Unknown comment options fail the run.
 
 ## From request to publication
 
@@ -488,10 +490,14 @@ coincide.
 PR authors using git stack must keep the generated stack list and immediate-parent PR link up
 to date. Parent and child PRs must belong to the same repository; the declared parent may already
 be merged. Head branches can live in forks. An unmerged parent's current head must be an ancestor
-of the child. Otherwise the workflow
-stops model review and creates a neutral Check Run explaining the boundary problem. Follow that
-check's instructions to refresh the description or synchronize the stack, then retry.
-[`resolve_review_base`](../review_scope.py) selects the boundary and logs its decision.
+of the child. By default, when stack metadata or ancestry cannot be resolved, the workflow stops
+model review and creates a neutral Check Run explaining how to refresh the description or
+synchronize the stack. A reviewer can explicitly opt in to falling back to the GitHub base via
+`/review ignore-stack` (or `/review full ignore-stack`, or `workflow_dispatch` with
+`ignore_stack_scope=true`); unmerged parent changes may then appear in the reviewed diff, and a
+warning note is added to the prompt and published assessment. Empty child diffs, invalid metadata,
+and API errors always fail closed. [`resolve_review_scope`](../review_scope.py) selects the
+boundary and logs its decision.
 
 The workflow selects a code patch separately for each review mode. Neither a fetched patch nor
 a model's successful return proves every changed line was examined.
@@ -695,7 +701,8 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 | `/tmp/pr_history.json` | History fetch step | The selector checks completion markers. The formatter prepares untrusted history for all tasks. |
 | `/tmp/pr_diff.txt` | Selected-range fetch | Full PR patch for tasks, Docs verification, bounded hunk lookup and placement checks. |
 | `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison. `ai-verdict.yml` also fetches it for the verifier. |
-| `/tmp/review_scope.json` | Task builder | Dispatch, validation and publication read the review mode. |
+| `/tmp/review-scope-fallback.txt` | Range resolver | Task builder records the fallback reason when an opted-in run degrades to the GitHub base. |
+| `/tmp/review_scope.json` | Task builder | Dispatch, validation and publication read the review mode and optional `fallback_reason`. |
 | `/tmp/orchestrator_task.md` | Task builder | Python loads the initial task text and invokes Omnigent in-process. |
 | `/tmp/child_task_pr_data.md` | Task builder | Dispatch hook appends shared PR task text to subagent assignments. |
 | `/tmp/child_task_root_guidance.md` | Task builder | Dispatch hook adds root text and the scoped list for the two maintainer roles. |
