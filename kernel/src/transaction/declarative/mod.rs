@@ -135,9 +135,9 @@ impl<S> Transaction<S, Declarative> {
     /// by [`Transaction::stats_schema`] and optional nullable `tags` and `clusteringProvider`
     /// columns as described in [`Transaction::add_files_schema`]. Schema errors leave the staged
     /// relations unchanged. Field order is ignored, including within nested structs.
-    /// All add relations staged in a transaction must have identical schemas, including optional
-    /// columns and the structure of `stats`. The `partitionValues` keys of each row must match
-    /// the table's physical partition column names.
+    /// Each relation may include either, both, or neither optional column. An absent column
+    /// leaves the corresponding Add field unset for that relation's files. The `partitionValues`
+    /// keys of each row must match the table's physical partition column names.
     ///
     /// Staging does not execute the relation or validate its rows. See [`Declarative`] for
     /// relation lifetime requirements.

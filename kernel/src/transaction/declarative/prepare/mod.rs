@@ -16,9 +16,11 @@ use crate::plans::ir::nodes::Agg;
 use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt, RelationRef};
 use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
 use crate::scan::log_replay::STATS_PARSED_NAME;
-use crate::schema::{DataType, schema_ref};
+use crate::schema::{DataType, StructField, schema_ref};
 use crate::transaction::actions::build_remove_action_projection;
-use crate::transaction::{Declarative, NonfileCommitActions, Transaction};
+use crate::transaction::{
+    Declarative, NonfileCommitActions, TAGS_AND_CLUSTERING_PROVIDER_ADD_FILES_SCHEMA, Transaction,
+};
 use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
 
 /// Ordered commit action relations and the domain changes they contain.
@@ -202,18 +204,32 @@ fn prepare_add_files(
     data_change: bool,
     row_tracking_info: Option<&RowTrackingInfo>,
 ) -> KernelResult<PlanBuilder> {
-    // Assumes all staged actions have already been validated by pre-commit checks (e.g.
-    // non-negative num_records, partition values, clusteringProvider, etc.).
-    // TODO: Add additional pre-commit checks to cover all of the above.
-    let inputs = staged_adds
-        .iter()
-        .cloned()
-        .map(PlanBuilder::relation_source);
+    // Serialize each relation's full stats struct before the union. Row tracking also needs
+    // the typed record count to assign one contiguous range of IDs across all relations.
+    let schema = schema_ref! {
+        ..(ADD_SCHEMA.fields().filter(|field| {
+            TAGS_AND_CLUSTERING_PROVIDER_ADD_FILES_SCHEMA.contains(field.name())
+        })),
+        ..(row_tracking_info.map(|_| StructField::nullable(NUM_RECORDS, DataType::LONG))),
+    };
+    let mut inputs = Vec::with_capacity(staged_adds.len());
+    for relation in staged_adds {
+        let columns = schema.fields().map(|field| match field.name().as_str() {
+            "stats" => Expression::unary(UnaryExpressionOp::TO_JSON, col!("stats")),
+            NUM_RECORDS => col!("stats", NUM_RECORDS),
+            name if relation.schema().contains(name) => Expression::column([name]),
+            _ => null_lit(field.data_type().clone()),
+        });
+        inputs.push(
+            PlanBuilder::relation_source(relation.clone())
+                .project(Expression::struct_from(columns), schema.clone())?,
+        );
+    }
     let mut adds = PlanBuilder::union_all(inputs)?;
     let (base_row_id, commit_version) = match row_tracking_info {
         Some(info) => {
             // TODO(#4390): Preserve row-tracking metadata when recommitting an active file.
-            adds = adds.prefix_sum(column_name!("stats", NUM_RECORDS), ROW_OFFSET, None)?;
+            adds = adds.prefix_sum(column_name!(NUM_RECORDS), ROW_OFFSET, /* start */ None)?;
             (
                 lit(info.first_row_id) + col!(ROW_OFFSET),
                 lit(info.commit_version),
@@ -224,8 +240,6 @@ fn prepare_add_files(
     let add = Expression::struct_from(ADD_SCHEMA.fields().map(
         |field| match field.name().as_str() {
             "dataChange" => lit(data_change),
-            "stats" => Expression::unary(UnaryExpressionOp::TO_JSON, col!("stats")),
-            "deletionVector" => null_lit(field.data_type().clone()),
             "baseRowId" => base_row_id.clone(),
             "defaultRowCommitVersion" => commit_version.clone(),
             name if adds.schema().contains(name) => Expression::column([name]),

@@ -213,10 +213,10 @@ fn assembles_create_actions_with_commit_info_first(
 }
 
 #[rstest]
-fn rejects_add_relations_with_different_optional_columns(
+fn assembles_add_relations_with_different_optional_columns(
     #[values(false, true)] row_tracking: bool,
 ) -> Result<()> {
-    // GIVEN: Staged adds differ in their optional columns.
+    // GIVEN: Staged adds differ in their optional columns and the order of their stats fields.
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default();
@@ -235,13 +235,43 @@ fn rejects_add_relations_with_different_optional_columns(
     )?)?;
     txn.stage_file_additions_ref(make_ref(
         &executor,
-        &[add_with_stats("b", Stats::with_num_records(2)).with_tags(json!({"key": "value"}))],
+        &[add_with_stats("b", Stats::with_num_records(2))
+            .with_stats_schema(schema_ref! { ..(txn.stats_schema()?.fields().rev()) })
+            .with_tags(json!({"key": "value"}))],
     )?)?;
 
-    // WHEN/THEN: The raw union rejects incompatible input schemas during action preparation.
-    assert_result_error_with_message(
-        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?),
-        "schema differing from input 0",
+    // WHEN: Both relations contribute to the same commit.
+    let batches =
+        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?)?;
+
+    // THEN: Only the second file has tags. With row tracking, its IDs start after the first file.
+    let expected = if row_tracking {
+        vec![
+            "+------+--------------+-----------+",
+            "| path | tags         | baseRowId |",
+            "+------+--------------+-----------+",
+            "| a    |              | 0         |",
+            "| b    | {key: value} | 3         |",
+            "+------+--------------+-----------+",
+        ]
+    } else {
+        vec![
+            "+------+--------------+-----------+",
+            "| path | tags         | baseRowId |",
+            "+------+--------------+-----------+",
+            "| a    |              |           |",
+            "| b    | {key: value} |           |",
+            "+------+--------------+-----------+",
+        ]
+    };
+    assert_batches_sorted_eq!(
+        expected,
+        &action_batches(
+            &executor,
+            &batches.actions,
+            ADD_NAME,
+            &["path", "tags", "baseRowId"]
+        )?
     );
     Ok(())
 }
