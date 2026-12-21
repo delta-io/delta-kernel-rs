@@ -99,6 +99,8 @@ mod reader;
 mod snapshot_crc;
 #[cfg(test)]
 mod tracing_tests;
+#[cfg(test)]
+pub(crate) use builder::tests::catalog_managed_tests;
 #[doc(hidden)]
 pub use builder::{FromSnapshot, FromTableRoot};
 pub use builder::{IncrementalReplay, IncrementalSnapshotBuilder, SnapshotBuilder};

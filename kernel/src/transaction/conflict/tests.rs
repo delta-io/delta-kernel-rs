@@ -6,9 +6,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rstest::rstest;
 use rstest_reuse::apply;
 use tempfile::TempDir;
+use test_utils::read_actions_from_commit;
 use url::Url;
 
-use super::test_utils::{copy_small_table, latest_snapshot, write_txn};
+use super::test_utils::{
+    copy_small_table, latest_snapshot, write_commit, write_staged_winner, write_txn,
+};
 use crate::committer::{
     CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata,
 };
@@ -16,50 +19,64 @@ use crate::engine::sync::SyncEngine;
 #[cfg(feature = "declarative-plans")]
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::engine_data::FilteredEngineData;
+use crate::object_store::path::Path;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::{PlanExecutorExt as _, RelationRef};
 use crate::schema::schema_ref;
+use crate::snapshot::SnapshotBuilder;
+use crate::snapshot::catalog_managed_tests::{create_log_path, setup_catalog_managed_test};
 #[cfg(feature = "declarative-plans")]
 use crate::transaction::WinnerFacts;
 use crate::transaction::create_table::create_table;
 use crate::transaction::test_utils::{TransactionTestHelper, test_all_txn_modes};
 use crate::transaction::{CreateTable, Transaction, UpdateTableOperation};
 use crate::unit_test_utils::assert_result_error_with_message;
+use crate::winning_commits::{WinningCommit, merge_published_and_ratified_commits};
 use crate::{
-    Engine, Error, KernelError, KernelResult, KernelResultIterator, Result, Version, WinningCommits,
+    Engine, Error, KernelError, KernelResult, KernelResultIterator, Result, Snapshot, Version,
+    WinningCommits,
 };
 
 type Listing = Box<dyn Fn(&dyn Engine, &Url, Version) -> Result<WinningCommits> + Send>;
 /// Checks the source error of a `ConflictWinnersUnavailable` case.
 type ErrorCheck = fn(&KernelError) -> bool;
 
-/// Reports a conflict without writing the commit, and lists the winners with `listing`.
-/// The conflict is reported at the attempted version unless `reported_version` is set.
+/// Reports a conflict without writing the commit, and lists the winners with `listing`. The
+/// conflict names the attempted version unless `reported_version` overrides it.
 struct ConflictingCommitter {
-    listing: Listing,
     reported_version: Option<Version>,
+    catalog: bool,
+    listing: Listing,
 }
 
 impl ConflictingCommitter {
     fn new(listing: Listing) -> Self {
         Self {
-            listing,
             reported_version: None,
+            catalog: false,
+            listing,
         }
     }
 
     fn reporting(reported_version: Version, listing: Listing) -> Self {
         Self {
-            listing,
             reported_version: Some(reported_version),
+            catalog: false,
+            listing,
+        }
+    }
+
+    fn catalog(listing: Listing) -> Self {
+        Self {
+            reported_version: None,
+            catalog: true,
+            listing,
         }
     }
 
     fn conflict(&self, commit_metadata: &CommitMetadata) -> CommitResponse {
         CommitResponse::Conflict {
-            version: self
-                .reported_version
-                .unwrap_or_else(|| commit_metadata.version()),
+            version: self.reported_version.unwrap_or(commit_metadata.version()),
         }
     }
 }
@@ -132,7 +149,7 @@ impl Committer for ConflictingCommitter {
     }
 
     fn is_catalog_committer(&self) -> bool {
-        false
+        self.catalog
     }
 
     fn publish(
@@ -393,15 +410,12 @@ fn winner_facts_plan_describes_the_winner_of_a_real_conflict() -> Result<()> {
     || KernelError::unsupported("no winner discovery"),
     (|error: &KernelError| matches!(error, KernelError::Unsupported(_))) as ErrorCheck
 )]
-#[cfg_attr(
-    feature = "default-engine-base",
-    case::object_store(
-        || KernelError::from(crate::object_store::Error::Generic {
-            store: "test",
-            source: "simulated listing error".into(),
-        }),
-        (|error: &KernelError| matches!(error, KernelError::ObjectStore(_))) as ErrorCheck
-    )
+#[case::object_store(
+    || KernelError::from(crate::object_store::Error::Generic {
+        store: "test",
+        source: "simulated listing error".into(),
+    }),
+    (|error: &KernelError| matches!(error, KernelError::ObjectStore(_))) as ErrorCheck
 )]
 fn winner_listing_error_is_returned_and_the_commit_fails(
     #[case] listing_error: fn() -> KernelError,
@@ -556,10 +570,11 @@ fn retried_commit_call_that_conflicts_gives_outcome_unknown_without_listing(
         counted.fetch_add(1, Ordering::SeqCst);
         FileSystemCommitter::new().get_winning_commits(engine, table_root, version)
     });
-    let committer = FailFirstCommitter::new(Box::new(ConflictingCommitter {
-        listing,
-        reported_version,
-    }));
+    let conflicting = match reported_version {
+        Some(version) => ConflictingCommitter::reporting(version, listing),
+        None => ConflictingCommitter::new(listing),
+    };
+    let committer = FailFirstCommitter::new(Box::new(conflicting));
     let state = helper.new_state(/* store */ None);
     let txn = helper.build_txn(
         latest_snapshot(engine, &url)?.update_table(
@@ -741,5 +756,451 @@ fn retried_commit_call_that_commits_gives_committed() -> Result<()> {
 
     // THEN: The transaction commits at the version that it attempted.
     assert_eq!(committed.commit_version(), 1);
+    Ok(())
+}
+
+// === into_snapshot ===
+
+/// Writes a winning commit at `version` that sets `key` to `value` in the table configuration.
+/// The commit keeps the protocol and the other metadata of version 0.
+fn write_winner_with_configuration(url: &Url, version: Version, key: &str, value: &str) {
+    let log_dir = url.to_file_path().unwrap().join("_delta_log");
+    let protocol = read_actions_from_commit(url, 0 /* version */, "protocol").unwrap();
+    let mut metadata = read_actions_from_commit(url, 0 /* version */, "metaData").unwrap();
+    metadata[0]["configuration"][key] = serde_json::Value::String(value.to_string());
+    let actions = [
+        serde_json::json!({
+            "commitInfo": {"timestamp": 1700000000000i64, "operation": "SET TBLPROPERTIES"}
+        }),
+        serde_json::json!({"protocol": protocol[0]}),
+        serde_json::json!({"metaData": metadata[0]}),
+    ];
+    write_commit(&log_dir, version, &actions).unwrap();
+}
+
+#[test]
+fn into_snapshot_is_at_the_last_winner_and_sees_its_configuration() -> Result<()> {
+    // GIVEN: A transaction on version 0, and a winner at version 1 that sets a table property.
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let txn = write_txn(engine, &latest_snapshot(engine, &url)?)?;
+    write_winner_with_configuration(&url, 1 /* version */, "custom.marker", "winner");
+    let view = txn
+        .commit(engine, &FileSystemCommitter::new())?
+        .unwrap_conflicted();
+
+    // WHEN: The engine builds the snapshot at the last winner.
+    let snapshot = view.into_snapshot(engine)?;
+
+    // THEN: The snapshot is at version 1, and it sees the winner's table property.
+    assert_eq!(snapshot.version(), 1);
+    let configuration = snapshot.table_configuration().metadata().configuration();
+    assert_eq!(
+        configuration.get("custom.marker").map(String::as_str),
+        Some("winner")
+    );
+    Ok(())
+}
+
+#[test]
+fn transaction_built_from_into_snapshot_commits_after_the_last_winner() -> Result<()> {
+    // GIVEN: Winners at versions 1 and 2 land after the transaction read version 0.
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let txn = write_txn(engine, &latest_snapshot(engine, &url)?)?;
+    write_winner_with_configuration(&url, 1 /* version */, "custom.marker", "winner");
+    assert_eq!(commit_winner(engine, &url)?, 2);
+    let view = txn
+        .commit(engine, &FileSystemCommitter::new())?
+        .unwrap_conflicted();
+
+    // WHEN: The engine builds the snapshot and commits a transaction built from it.
+    let snapshot = view.into_snapshot(engine)?;
+    assert_eq!(snapshot.version(), 2);
+    let committed = snapshot
+        .update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        )
+        .build(engine)?
+        .commit(engine, &FileSystemCommitter::new())?
+        .unwrap_committed();
+
+    // THEN: The commit lands after the last winner.
+    assert_eq!(committed.commit_version(), 3);
+    Ok(())
+}
+
+#[test]
+fn into_snapshot_stops_at_the_last_listed_winner() -> Result<()> {
+    // GIVEN: Winners at versions 1 and 2 exist, but the committer lists only version 1.
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let listing: Listing = Box::new(|engine, table_root, version| {
+        let listed = FileSystemCommitter::new().get_winning_commits(engine, table_root, version)?;
+        let first: Vec<_> = listed.into_iter().take(1).collect();
+        Ok(WinningCommits::try_new(
+            table_root, version, version, first,
+        )?)
+    });
+    let committer = ConflictingCommitter::new(listing);
+    let txn = write_txn(engine, &latest_snapshot(engine, &url)?)?;
+    assert_eq!(commit_winner(engine, &url)?, 1);
+    assert_eq!(commit_winner(engine, &url)?, 2);
+    let view = txn.commit(engine, &committer)?.unwrap_conflicted();
+
+    // WHEN: The engine builds the snapshot and commits a transaction built from it.
+    let snapshot = view.into_snapshot(engine)?;
+
+    // THEN: The snapshot stops at version 1, so the next commit targets version 2, which exists.
+    assert_eq!(snapshot.version(), 1);
+    let next = snapshot
+        .update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        )
+        .build(engine)?;
+    let next_view = next
+        .commit(engine, &FileSystemCommitter::new())?
+        .unwrap_conflicted();
+    assert_eq!(next_view.winners().start_version(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn catalog_managed_into_snapshot_is_at_the_last_staged_winner() -> Result<()> {
+    // GIVEN: A catalog-managed table at version 0, and a staged winner at version 1 that the
+    // catalog ratifies.
+    let (engine, store, table_root) = setup_catalog_managed_test().await;
+    let base = SnapshotBuilder::new_for(&table_root)
+        .with_max_catalog_version(0)
+        .build(engine.as_ref())?;
+    let staged = ::test_utils::add_staged_commit(
+        &table_root,
+        store.as_ref(),
+        1, /* version */
+        "{}".to_string(),
+    )
+    .await
+    .expect("the staged winner is written");
+    let winner = create_log_path(&table_root, staged);
+    let listing: Listing = Box::new(move |_, root, version| {
+        merge_published_and_ratified_commits(
+            root,
+            version,
+            &[],
+            std::slice::from_ref(&winner),
+            version,
+        )
+    });
+    let txn = base
+        .update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        )
+        .build(engine.as_ref())?;
+
+    // WHEN: The transaction conflicts with the staged winner, and the view builds the snapshot.
+    let view = txn
+        .commit(engine.as_ref(), &ConflictingCommitter::catalog(listing))?
+        .unwrap_conflicted();
+    let snapshot = view.into_snapshot(engine.as_ref())?;
+
+    // THEN: The snapshot is at version 1, and the next attempt targets version 2.
+    assert_eq!(snapshot.version(), 1);
+    let next = snapshot
+        .update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        )
+        .build(engine.as_ref())?;
+    assert_eq!(next.get_commit_version(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn catalog_managed_into_snapshot_is_at_the_last_published_winner() -> Result<()> {
+    // GIVEN: A catalog-managed table at version 0, and a published winner at version 1.
+    let (engine, store, table_root) = setup_catalog_managed_test().await;
+    let base = SnapshotBuilder::new_for(&table_root)
+        .with_max_catalog_version(0)
+        .build(engine.as_ref())?;
+    ::test_utils::add_commit(
+        &table_root,
+        store.as_ref(),
+        1, /* version */
+        "{}".to_string(),
+    )
+    .await
+    .expect("the published winner is written");
+    let committer = ConflictingCommitter::catalog(fs_listing());
+    let txn = base
+        .update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        )
+        .build(engine.as_ref())?;
+
+    // WHEN: The transaction conflicts with the published winner, and the view builds the snapshot.
+    let view = txn.commit(engine.as_ref(), &committer)?.unwrap_conflicted();
+    let snapshot = view.into_snapshot(engine.as_ref())?;
+
+    // THEN: The snapshot is at version 1 and stays catalog-managed.
+    assert_eq!(snapshot.version(), 1);
+    assert!(snapshot.table_configuration().is_catalog_managed());
+    Ok(())
+}
+
+/// A staged commit body with an in-commit timestamp, which catalog-managed reads require.
+fn ict_body(version: Version) -> String {
+    format!(
+        r#"{{"commitInfo":{{"inCommitTimestamp":{version},"timestamp":{version},"operation":"WRITE"}}}}"#
+    )
+}
+
+#[tokio::test]
+async fn catalog_managed_read_with_staged_tail_snapshots_at_the_last_staged_winner() -> Result<()> {
+    // GIVEN: A catalog-managed read snapshot at version 1 with its own unpublished staged commit,
+    // and a staged winner at version 2 that the catalog ratifies.
+    let (engine, store, table_root) = setup_catalog_managed_test().await;
+    let own = ::test_utils::add_staged_commit(
+        &table_root,
+        store.as_ref(),
+        1, /* version */
+        ict_body(1 /* version */),
+    )
+    .await
+    .expect("the read snapshot's staged commit is written");
+    let base = SnapshotBuilder::new_for(&table_root)
+        .with_max_catalog_version(1)
+        .with_log_tail(vec![create_log_path(&table_root, own)])
+        .build(engine.as_ref())?;
+    let staged = ::test_utils::add_staged_commit(
+        &table_root,
+        store.as_ref(),
+        2, /* version */
+        ict_body(2 /* version */),
+    )
+    .await
+    .expect("the staged winner is written");
+    let winner = create_log_path(&table_root, staged);
+    let listing: Listing = Box::new(move |_, root, version| {
+        merge_published_and_ratified_commits(
+            root,
+            version,
+            &[],
+            std::slice::from_ref(&winner),
+            2, /* max_catalog_version */
+        )
+    });
+    let txn = base
+        .update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        )
+        .build(engine.as_ref())?;
+
+    // WHEN: The transaction conflicts with the staged winner, and the view builds the snapshot.
+    let view = txn
+        .commit(engine.as_ref(), &ConflictingCommitter::catalog(listing))?
+        .unwrap_conflicted();
+    let snapshot = view.into_snapshot(engine.as_ref())?;
+
+    // THEN: The snapshot is at version 2 and stays catalog-managed.
+    assert_eq!(snapshot.version(), 2);
+    assert!(snapshot.table_configuration().is_catalog_managed());
+    Ok(())
+}
+
+#[rstest]
+#[case::staged_winner(false)]
+#[case::published_then_staged_winner(true)]
+fn into_snapshot_with_a_staged_winner_on_a_path_based_read_is_an_error(
+    #[case] with_published_winner: bool,
+) -> Result<()> {
+    // GIVEN: A path-based transaction on version 0, optionally a published winner at version 1,
+    // and a staged winner after it.
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let staged_version: Version = if with_published_winner { 2 } else { 1 };
+    let staged = write_staged_winner(&url, staged_version)?;
+    let listing: Listing = Box::new(move |engine, root, version| {
+        let published = if with_published_winner {
+            FileSystemCommitter::new()
+                .get_winning_commits(engine, root, version)?
+                .commits()
+                .to_vec()
+        } else {
+            vec![]
+        };
+        merge_published_and_ratified_commits(
+            root,
+            version,
+            &published,
+            std::slice::from_ref(&staged),
+            staged_version,
+        )
+    });
+    let txn = write_txn(engine, &latest_snapshot(engine, &url)?)?;
+    if with_published_winner {
+        assert_eq!(commit_winner(engine, &url)?, 1);
+    }
+    let view = txn
+        .commit(engine, &ConflictingCommitter::new(listing))?
+        .unwrap_conflicted();
+
+    // WHEN: The view builds the snapshot at the staged winner.
+    // THEN: The build fails, because a path-based snapshot cannot hold a staged winner.
+    assert_result_error_with_message(
+        view.into_snapshot(engine),
+        "A staged winner needs a catalog-managed snapshot",
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn catalog_managed_read_with_published_then_staged_winner_snapshots_at_the_staged_winner()
+-> Result<()> {
+    // GIVEN: A catalog-managed read snapshot at version 1 with its own staged commit, a published
+    // winner at version 2, and a staged winner at version 3 that the catalog ratifies.
+    let (engine, store, table_root) = setup_catalog_managed_test().await;
+    let own = ::test_utils::add_staged_commit(
+        &table_root,
+        store.as_ref(),
+        1, /* version */
+        ict_body(1 /* version */),
+    )
+    .await
+    .expect("the read snapshot's staged commit is written");
+    let base = SnapshotBuilder::new_for(&table_root)
+        .with_max_catalog_version(1)
+        .with_log_tail(vec![create_log_path(&table_root, own)])
+        .build(engine.as_ref())?;
+    ::test_utils::add_commit(
+        &table_root,
+        store.as_ref(),
+        2, /* version */
+        ict_body(2 /* version */),
+    )
+    .await
+    .expect("the published winner is written");
+    let published_path = Path::from(format!("_delta_log/{:020}.json", 2));
+    let published = vec![WinningCommit::new(create_log_path(
+        &table_root,
+        published_path,
+    ))];
+    let staged = ::test_utils::add_staged_commit(
+        &table_root,
+        store.as_ref(),
+        3, /* version */
+        ict_body(3 /* version */),
+    )
+    .await
+    .expect("the staged winner is written");
+    let winner = create_log_path(&table_root, staged);
+    let listing: Listing = Box::new(move |_, root, version| {
+        merge_published_and_ratified_commits(
+            root,
+            version,
+            &published,
+            std::slice::from_ref(&winner),
+            3, /* max_catalog_version */
+        )
+    });
+    let txn = base
+        .update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        )
+        .build(engine.as_ref())?;
+
+    // WHEN: The transaction conflicts with the winners, and the view builds the snapshot.
+    let view = txn
+        .commit(engine.as_ref(), &ConflictingCommitter::catalog(listing))?
+        .unwrap_conflicted();
+    let snapshot = view.into_snapshot(engine.as_ref())?;
+
+    // THEN: The snapshot is at version 3 and stays catalog-managed.
+    assert_eq!(snapshot.version(), 3);
+    assert!(snapshot.table_configuration().is_catalog_managed());
+    Ok(())
+}
+
+/// Writes a winning commit at `version` that upgrades a path-based table to catalog-managed,
+/// with in-commit timestamps enabled. The commit keeps the other metadata of version 0.
+fn write_catalog_managed_upgrade_winner(url: &Url, version: Version) {
+    let log_dir = url.to_file_path().unwrap().join("_delta_log");
+    let mut metadata = read_actions_from_commit(url, 0 /* version */, "metaData").unwrap();
+    let configuration = &mut metadata[0]["configuration"];
+    configuration["delta.enableInCommitTimestamps"] = "true".into();
+    configuration["delta.inCommitTimestampEnablementVersion"] = "1".into();
+    configuration["delta.inCommitTimestampEnablementTimestamp"] = "1700000000000".into();
+    let actions = [
+        serde_json::json!({
+            "commitInfo": {"timestamp": 1700000000000i64, "operation": "UPGRADE PROTOCOL"}
+        }),
+        serde_json::json!({"protocol": {
+            "minReaderVersion": 3,
+            "minWriterVersion": 7,
+            "readerFeatures": ["catalogManaged"],
+            "writerFeatures": ["catalogManaged", "inCommitTimestamp"],
+        }}),
+        serde_json::json!({"metaData": metadata[0]}),
+    ];
+    write_commit(&log_dir, version, &actions).unwrap();
+}
+
+#[test]
+fn into_snapshot_after_a_catalog_managed_upgrade_winner_is_not_built_as_latest() -> Result<()> {
+    // GIVEN: A path-based transaction on version 0, and a published winner at version 1 that
+    // upgrades the table to catalog-managed.
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let txn = write_txn(engine, &latest_snapshot(engine, &url)?)?;
+    write_catalog_managed_upgrade_winner(&url, 1 /* version */);
+    let view = txn
+        .commit(engine, &FileSystemCommitter::new())?
+        .unwrap_conflicted();
+
+    // WHEN: The view builds the snapshot at the upgrade winner.
+    let snapshot = view.into_snapshot(engine)?;
+
+    // THEN: The snapshot is at version 1 and is catalog-managed, and Kernel set no catalog bound.
+    assert_eq!(snapshot.version(), 1);
+    assert!(snapshot.table_configuration().is_catalog_managed());
+    assert!(!snapshot.is_built_as_latest());
+    Ok(())
+}
+
+#[test]
+fn into_snapshot_reads_a_checkpoint_inside_the_winner_range() -> Result<()> {
+    // GIVEN: A transaction on version 0, winners at versions 1 to 3, and a checkpoint at version 2.
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let txn = write_txn(engine, &latest_snapshot(engine, &url)?)?;
+    assert_eq!(commit_winner(engine, &url)?, 1);
+    assert_eq!(commit_winner(engine, &url)?, 2);
+    Snapshot::builder_for(url.clone())
+        .at_version(2)
+        .build(engine)?
+        .checkpoint(engine, /* spec */ None)?;
+    assert_eq!(commit_winner(engine, &url)?, 3);
+    let view = txn
+        .commit(engine, &FileSystemCommitter::new())?
+        .unwrap_conflicted();
+
+    // WHEN: The view builds the snapshot at the last winner.
+    let snapshot = view.into_snapshot(engine)?;
+
+    // THEN: The snapshot is at version 3 and reads the checkpoint at version 2.
+    assert_eq!(snapshot.version(), 3);
+    assert_eq!(snapshot.log_segment().checkpoint_version, Some(2));
     Ok(())
 }
