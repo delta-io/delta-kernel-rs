@@ -25,7 +25,7 @@ type VisitLiteralFn<T> = extern "C" fn(data: *mut c_void, sibling_list_id: usize
 type VisitIntervalYearMonthFn = extern "C" fn(
     data: *mut c_void,
     sibling_list_id: usize,
-    value: i32,
+    months: i32,
     qualifier: FfiIntervalYearToMonthType,
 );
 type VisitUnaryFn = extern "C" fn(data: *mut c_void, sibling_list_id: usize, child_list_id: usize);
@@ -933,13 +933,13 @@ mod tests {
     extern "C" fn visit_literal_interval_year_month(
         data: *mut c_void,
         sibling_list_id: usize,
-        value: i32,
+        months: i32,
         qualifier: FfiIntervalYearToMonthType,
     ) {
         let builder = unsafe { &mut *(data as *mut TestExpressionBuilder) };
         builder.events.push(LiteralEvent::IntervalYearMonth {
             sibling_list_id,
-            value,
+            value: months,
             qualifier,
         });
     }
