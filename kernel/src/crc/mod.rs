@@ -533,17 +533,48 @@ impl Crc {
             }
         }
 
+        let num_files = self
+            .file_stats_state
+            .file_stats()
+            .map(|stats| stats.num_files);
+        if let (Some(num_deletion_vectors), Some(num_files)) =
+            (self.num_deletion_vectors_opt, num_files)
+            && num_deletion_vectors > num_files
+        {
+            return Err(KernelError::generic(format!(
+                "CRC numDeletionVectorsOpt {num_deletion_vectors} exceeds numFiles {num_files}"
+            )));
+        }
+        if self.num_deletion_vectors_opt == Some(0)
+            && self
+                .num_deleted_records_opt
+                .is_some_and(|records| records > 0)
+        {
+            return Err(KernelError::generic(
+                "CRC has positive numDeletedRecordsOpt but zero numDeletionVectorsOpt",
+            ));
+        }
         if let Some(histogram) = &self.deleted_record_counts_histogram_opt {
-            let expected_files = self
-                .file_stats_state
-                .file_stats()
-                .map(|stats| stats.num_files);
-            if let Some(expected) = expected_files {
+            if let Some(expected) = num_files {
                 validate_sum(
                     "deletedRecordCountsHistogram file count",
                     &histogram.deleted_record_counts,
                     expected,
                 )?;
+            }
+            // Bin 0 also holds files without a DV, so only the other bins are bounded.
+            if let Some(num_deletion_vectors) = self.num_deletion_vectors_opt {
+                let files_with_deleted_records = checked_sum(
+                    "deletedRecordCountsHistogram file count",
+                    histogram.deleted_record_counts.iter().skip(1).copied(),
+                )?;
+                if files_with_deleted_records > num_deletion_vectors {
+                    return Err(KernelError::generic(format!(
+                        "CRC deletedRecordCountsHistogramOpt has {files_with_deleted_records} \
+                         files with deleted records but numDeletionVectorsOpt is \
+                         {num_deletion_vectors}"
+                    )));
+                }
             }
         }
 
@@ -1388,9 +1419,62 @@ mod tests {
     }
 
     #[rstest]
+    #[case::more_deletion_vectors_than_files(2, Some(3), Some(3), None, "exceeds numFiles")]
+    #[case::deleted_records_without_deletion_vectors(
+        2,
+        Some(1),
+        Some(0),
+        None,
+        "zero numDeletionVectorsOpt"
+    )]
+    #[case::histogram_exceeds_deletion_vectors(
+        2,
+        Some(20),
+        Some(1),
+        Some([0, 1, 1, 0, 0, 0, 0, 0, 0, 0]),
+        "files with deleted records"
+    )]
+    fn inconsistent_deletion_vector_stats_are_rejected_on_read_and_write(
+        #[case] num_files: i64,
+        #[case] num_deleted_records: Option<i64>,
+        #[case] num_deletion_vectors: Option<i64>,
+        #[case] histogram: Option<[i64; 10]>,
+        #[case] message: &str,
+    ) {
+        let crc = Crc {
+            protocol: valid_protocol(),
+            file_stats_state: FileStatsState::Complete(
+                FileStats::try_new(num_files, 10, None).unwrap(),
+            ),
+            num_deleted_records_opt: num_deleted_records,
+            num_deletion_vectors_opt: num_deletion_vectors,
+            deleted_record_counts_histogram_opt: histogram
+                .map(|bins| DeletedRecordCountsHistogram::try_new(bins.to_vec()).unwrap()),
+            ..Default::default()
+        };
+        let error = serde_json::to_value(&crc).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+
+        let mut json: serde_json::Value =
+            serde_json::from_str(&crc_json_with_counts(10, num_files, 1, 1)).unwrap();
+        if let Some(value) = num_deleted_records {
+            json["numDeletedRecordsOpt"] = value.into();
+        }
+        if let Some(value) = num_deletion_vectors {
+            json["numDeletionVectorsOpt"] = value.into();
+        }
+        if let Some(bins) = histogram {
+            json["deletedRecordCountsHistogramOpt"] =
+                serde_json::json!({"deletedRecordCounts": bins});
+        }
+        let error = Crc::try_from_json_bytes(json.to_string().as_bytes(), 0).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+
+    #[rstest]
     #[case::file_count("numFiles", 2, 5, None, None)]
     #[case::table_size("tableSizeBytes", 1, 6, None, None)]
-    #[case::deleted_records("numDeletedRecordsOpt", 1, 5, Some(1), Some(0))]
+    #[case::deleted_records("numDeletedRecordsOpt", 1, 5, Some(1), None)]
     #[case::deletion_vectors("numDeletionVectorsOpt", 1, 5, Some(0), Some(1))]
     fn de_all_files_aggregates_are_validated(
         #[case] message: &str,
@@ -1645,6 +1729,40 @@ mod tests {
         let read = Crc::try_from_json_bytes(json.to_string().as_bytes(), 0).unwrap();
         assert_eq!(read.num_deleted_records(), num_deleted_records);
         assert_eq!(read.num_deletion_vectors(), num_deletion_vectors);
+    }
+
+    #[rstest]
+    #[case::spans_bins(3, 15, 2, [1, 1, 1, 0, 0, 0, 0, 0, 0, 0])]
+    #[case::zero_cardinality_deletion_vector(2, 0, 1, [2, 0, 0, 0, 0, 0, 0, 0, 0, 0])]
+    fn deleted_record_histogram_round_trips_through_serde(
+        #[case] num_files: i64,
+        #[case] num_deleted_records: i64,
+        #[case] num_deletion_vectors: i64,
+        #[case] bins: [i64; 10],
+    ) {
+        let crc = Crc {
+            protocol: valid_protocol(),
+            file_stats_state: FileStatsState::Complete(
+                FileStats::try_new(num_files, 10, None).unwrap(),
+            ),
+            num_deleted_records_opt: Some(num_deleted_records),
+            num_deletion_vectors_opt: Some(num_deletion_vectors),
+            deleted_record_counts_histogram_opt: Some(
+                DeletedRecordCountsHistogram::try_new(bins.to_vec()).unwrap(),
+            ),
+            ..Default::default()
+        };
+
+        let json = serde_json::to_value(&crc).unwrap();
+        assert_eq!(
+            json["deletedRecordCountsHistogramOpt"],
+            serde_json::json!({"deletedRecordCounts": bins})
+        );
+        let read = Crc::try_from_json_bytes(json.to_string().as_bytes(), 0).unwrap();
+        assert_eq!(
+            read.deleted_record_counts_histogram_opt,
+            crc.deleted_record_counts_histogram_opt
+        );
     }
 
     #[rstest]
