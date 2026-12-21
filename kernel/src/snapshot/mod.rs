@@ -29,7 +29,9 @@ use crate::actions::visitors::SetTransactionMap;
 use crate::actions::{ADD_NAME, REMOVE_NAME};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::{CheckpointAction, LastManifestCommit};
-use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA_SCHEMA};
+use crate::actions::{
+    DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA_SCHEMA, Metadata, Protocol,
+};
 #[cfg(feature = "declarative-plans")]
 use crate::checkpoint::CheckpointInfo;
 use crate::checkpoint::{
@@ -83,7 +85,7 @@ use crate::transaction::{UpdateTableOperation, UpdateTableTransactionBuilder};
 use crate::utils::require;
 use crate::{
     DeltaError, Engine, Error, KernelError, KernelResult, KernelResultIterator,
-    LogCompactionWriter, Result, Version,
+    LogCompactionWriter, Result, TableRoot, Version,
 };
 
 #[cfg(all(test, feature = "adaptive-metadata-in-dev"))]
@@ -236,6 +238,15 @@ impl Snapshot {
     /// using [`Snapshot::builder_from`] instead.
     pub fn builder_for(table_root: impl AsRef<str>) -> SnapshotBuilder {
         SnapshotBuilder::new_for(table_root)
+    }
+
+    /// Create a new [`SnapshotBuilder`] for a table whose root is already resolved.
+    ///
+    /// Unlike [`Snapshot::builder_for`], the builder uses the root as given: it does not parse a
+    /// string or consult the local filesystem, so every access to the table goes through the
+    /// [`Engine`]. Build the root with [`TableRoot::caller_validated`] to avoid local I/O entirely.
+    pub fn builder_for_root(table_root: TableRoot) -> SnapshotBuilder {
+        SnapshotBuilder::new_for_root(table_root)
     }
 
     /// Create a new [`IncrementalSnapshotBuilder`] to incrementally update an existing [`Snapshot`]
@@ -1068,9 +1079,22 @@ impl Snapshot {
     }
 
     /// Get the [`TableConfiguration`] for this [`Snapshot`].
-    #[internal_api]
-    pub(crate) fn table_configuration(&self) -> &TableConfiguration {
+    pub fn table_configuration(&self) -> &TableConfiguration {
         &self.table_configuration
+    }
+
+    /// The [`Protocol`] of the table at this snapshot's version.
+    ///
+    /// Together with [`CommitAction::protocol`](crate::commit_range::CommitAction::protocol) this
+    /// lets a connector check that no commit after a snapshot changed the protocol the snapshot
+    /// was read under, without reading any action itself.
+    pub fn protocol(&self) -> &Protocol {
+        self.table_configuration.protocol()
+    }
+
+    /// The [`Metadata`] of the table at this snapshot's version. See [`Self::protocol`].
+    pub fn metadata(&self) -> &Metadata {
+        self.table_configuration.metadata()
     }
 
     /// Fetch the latest version of the provided `application_id` for this snapshot. Filters the
