@@ -23,13 +23,22 @@ pub(super) struct DeclarativeCrcPlanResult {
     pub(super) kind: Option<i64>,
     pub(super) size_bucket: Option<i64>,
     pub(super) dv_bucket: Option<i64>,
+    version: Option<i64>,
     pub(super) files: Option<i64>,
     bytes: Option<i64>,
     deleted_rows: Option<i64>,
+    pub(super) operation: Option<String>,
     pub(super) histogram: Option<i64>,
 }
 
 impl DeclarativeCrcPlanResult {
+    pub(super) fn commit_version(&self) -> KernelResult<Version> {
+        let version = self
+            .version
+            .ok_or_else(|| KernelError::missing_data("Missing CRC commit version"))?;
+        to_version(version)
+    }
+
     fn in_size_histogram(&self) -> bool {
         matches!(self.histogram, None | Some(histogram::SIZE))
     }

@@ -1,4 +1,4 @@
-//! Helpers shared by the CRC plans.
+//! Helpers shared by the full and incremental CRC plans.
 
 use std::sync::{Arc, LazyLock};
 
@@ -58,6 +58,8 @@ const FILE_FIELDS: [&str; 3] = [fields::PATH, fields::SIZE, fields::DELETION_VEC
 pub(crate) mod kind {
     pub(crate) const ADD: i64 = 1;
     pub(crate) const REMOVE: i64 = 2;
+    /// A commit's `operation` and its number of file actions.
+    pub(crate) const COMMIT: i64 = 3;
     /// The row holding the `txns` and `domains` lists.
     pub(crate) const LISTS: i64 = 4;
     pub(crate) const TXN: i64 = 5;

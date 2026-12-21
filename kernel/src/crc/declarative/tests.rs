@@ -15,7 +15,7 @@ use url::Url;
 
 use super::{CrcLimits, full};
 use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
-use crate::crc::FileStatsState;
+use crate::crc::{Crc, FileStatsState};
 use crate::engine::sync::SyncEngine;
 use crate::scan::state::ScanFile;
 use crate::snapshot::{ChecksumWriteResult, Snapshot, SnapshotRef};
@@ -848,6 +848,270 @@ fn log_without_commit_zero_writes_no_crc() {
     assert!(error.contains("Table version 0 is missing"), "{error}");
 }
 
+// Incremental CRC
+
+/// Writes the CRC at `base_version` with log replay, then the CRC at the latest version with
+/// Kernel's incremental replay and with the incremental plan, and checks they agree. Returns the
+/// plan's CRC, or None when neither can write it.
+fn assert_incremental_matches_log_replay(table: &Table, base_version: Version) -> Option<Value> {
+    let engine = engine();
+    table
+        .snapshot_at(base_version)
+        .write_checksum(engine.as_ref())
+        .unwrap();
+    let snapshot = table.snapshot();
+    assert!(
+        snapshot
+            .base_crc()
+            .is_some_and(|crc| crc.version == base_version),
+        "the snapshot should hold the base CRC, so log replay advances it"
+    );
+    let log_replay = snapshot.write_checksum(engine.as_ref()).ok().map(|_| {
+        table
+            .take_crc(snapshot.version())
+            .expect("a successful write leaves a CRC file")
+    });
+    let incremental = incremental_crc(table, base_version).ok();
+    assert_eq!(incremental.is_some(), log_replay.is_some());
+    if let (Some(incremental), Some(log_replay)) = (&incremental, &log_replay) {
+        assert_same_crc(incremental, log_replay);
+    }
+    table.take_crc(base_version);
+    incremental
+}
+
+/// The incremental CRC of the latest version from the CRC file at `base_version`.
+fn incremental_crc(table: &Table, base_version: Version) -> crate::Result<Value> {
+    let engine = engine();
+    let base = Crc::try_from_json_bytes(
+        &fs::read(table.crc_path(base_version)).unwrap(),
+        base_version,
+    )?;
+    let snapshot = table.snapshot();
+    let crc = super::incremental_crc(&snapshot, engine.as_ref(), &base, &CrcLimits::default())?;
+    let result = super::write_crc(&snapshot, engine.as_ref(), &crc)?;
+    assert_eq!(result, ChecksumWriteResult::Written);
+    let crc = table.take_crc(snapshot.version()).unwrap();
+    assert_all_files_are_live(table, &crc);
+    Ok(crc)
+}
+
+#[test]
+fn incremental_over_tail() {
+    let table = sized_table(PROTOCOL_V2);
+    table.commit(
+        3,
+        &commit(
+            "WRITE",
+            &[add("e", 1), domain("d1", "{}", false), txn("app-2", 2)],
+        ),
+    );
+    table.commit(4, &commit("DELETE", &[remove("e", 1), add("f", 100_000)]));
+    table.commit(
+        5,
+        &commit(
+            "WRITE",
+            &[domain("d1", "{}", true), domain("d2", "{}", false)],
+        ),
+    );
+    let crc = assert_incremental_matches_log_replay(&table, 1).unwrap();
+    assert_eq!(
+        file_stats(&crc),
+        (3, 109_030, vec![(0, 1), (8192, 1), (65_536, 1)])
+    );
+    assert_same_crc(&crc, &full_crc(&table).unwrap());
+}
+
+/// Like log replay, the incremental CRC trusts that every remove names a live file: a re-added
+/// file counts twice and a remove of a file that is not live is subtracted (ES-2263573). The full
+/// CRC reconciles them.
+#[test]
+fn incremental_trusts_removes() {
+    let table = Table::new(PROTOCOL_V1, &[add("a", 10), add("b", 20)]);
+    table.commit(1, &commit("WRITE", &[add("a", 10), remove("g", 5)]));
+    let incremental = assert_incremental_matches_log_replay(&table, 0).unwrap();
+    assert_eq!(file_stats(&incremental), (2, 35, vec![(0, 2)]));
+    assert_eq!(
+        file_stats(&full_crc(&table).unwrap()),
+        (2, 30, vec![(0, 2)])
+    );
+}
+
+/// Like Delta's incremental checksum, the incremental CRC only advances what the base has: a base
+/// written without `setTransactions`, for example by an older writer, yields none however small the
+/// table, while the full CRC computes them.
+#[rstest]
+#[case::set_transactions("setTransactions")]
+fn incremental_does_not_recover_a_field_the_base_lacks(#[case] field: &str) {
+    let table = Table::new(PROTOCOL_V1, &[add("a", 10), txn("app", 1)]);
+    write_full_crc(&table.snapshot(), engine().as_ref()).unwrap();
+    let mut base: Value = serde_json::from_slice(&fs::read(table.crc_path(0)).unwrap()).unwrap();
+    assert!(base.get(field).is_some());
+    base.as_object_mut().unwrap().remove(field);
+    fs::write(table.crc_path(0), base.to_string()).unwrap();
+    table.commit(1, &commit("WRITE", &[add("b", 20), txn("app", 2)]));
+    let incremental = incremental_crc(&table, 0).unwrap();
+    assert_eq!(incremental.get(field), None);
+    assert!(full_crc(&table).unwrap().get(field).is_some());
+}
+
+/// The incremental CRC refuses a base CRC older than the checkpoint, whose tail the log segment
+/// does not list.
+#[test]
+fn incremental_needs_the_whole_tail() {
+    let table = sized_table(PROTOCOL_V1);
+    engine();
+    table
+        .snapshot_at(1)
+        .write_checksum(engine().as_ref())
+        .unwrap();
+    table.checkpoint(None);
+    table.commit(3, &commit("WRITE", &[add("e", 1)]));
+    let error = incremental_crc(&table, 1).unwrap_err().to_string();
+    assert!(error.contains("does not list commit 2"), "{error}");
+}
+
+/// A commit that is not incremental-safe, or a remove without a size, leaves both unable to
+/// advance the file statistics.
+#[rstest]
+#[case::unsafe_operation(commit("ANALYZE STATS", &[add("c", 30)]))]
+#[case::remove_without_size(commit(
+    "DELETE",
+    &[r#"{"remove":{"path":"c","deletionTimestamp":4102444800000,"dataChange":true}}"#.to_owned()]
+))]
+#[case::no_commit_info(format!("{}\n", add("x", 5)))]
+fn incremental_cannot_advance(#[case] tail: String) {
+    let table = sized_table(PROTOCOL_V1);
+    table.commit(3, &tail);
+    assert_eq!(assert_incremental_matches_log_replay(&table, 2), None);
+}
+
+/// Like log replay, the incremental CRC ignores the adds of an operation that only re-adds files
+/// and the removes of deletion vector tombstones, and accepts an unknown operation that has no
+/// file actions.
+#[rstest]
+#[case::re_add_ignored(commit("COMPUTE STATS", &[add("a", 10)]))]
+#[case::tombstone_ignored(commit("Deletion Vector Tombstones", &[remove("a", 10)]))]
+#[case::unknown_operation_without_files(commit("SET TBLPROPERTIES", &[txn("app-9", 1)]))]
+fn incremental_applies_file_stats_policy(#[case] tail: String) {
+    let table = sized_table(PROTOCOL_V1);
+    table.commit(3, &tail);
+    let incremental = assert_incremental_matches_log_replay(&table, 2)
+        .expect("the incremental CRC should advance the base");
+    assert_eq!(
+        file_stats(&incremental),
+        file_stats(&log_replay_crc(&table).unwrap())
+    );
+}
+
+/// The incremental CRC advances DV statistics from a base that has them, to what the full CRC
+/// computes from scratch.
+#[test]
+fn incremental_advances_dv_statistics() {
+    let engine = engine();
+    let table = Table::new(PROTOCOL_DV, &[add("a", 10), add_with_dv("b", 20, 4)]);
+    write_full_crc(&table.snapshot(), engine.as_ref()).unwrap();
+    table.commit(
+        1,
+        &commit("DELETE", &[remove("a", 10), add_with_dv("a", 10, 3)]),
+    );
+    table.commit(
+        2,
+        &commit(
+            "DELETE",
+            &[remove_with_dv("b", 20, 4), add_with_dv("b", 20, 12)],
+        ),
+    );
+    table.commit(3, &commit("WRITE", &[add("c", 7)]));
+    let incremental = incremental_crc(&table, 0).unwrap();
+    table.take_crc(0);
+    assert_same_crc(&incremental, &full_crc(&table).unwrap());
+    assert_eq!(incremental["numDeletionVectorsOpt"], json!(2));
+    assert_eq!(incremental["numDeletedRecordsOpt"], json!(15));
+}
+
+/// A tail add with a missing or negative size, a remove with a negative size, and a DV with a
+/// negative or missing cardinality fail the incremental CRC instead of advancing the base.
+#[rstest]
+#[case::negative_add_size(add("n", -1), "invalid size or DV")]
+#[case::missing_add_size(
+    r#"{"add":{"path":"n","partitionValues":{},"modificationTime":0,"dataChange":true}}"#.to_owned(),
+    "invalid size or DV"
+)]
+#[case::negative_remove_size(remove("a", -10), "invalid size or DV")]
+#[case::negative_cardinality(add_with_dv("n", 5, -3), "invalid size or DV")]
+#[case::missing_cardinality(
+    concat!(
+        r#"{"add":{"path":"n","partitionValues":{},"size":5,"modificationTime":0,"#,
+        r#""dataChange":true,"deletionVector":{"storageType":"u","#,
+        r#""pathOrInlineDv":"ab^-aqEH.-t@S}K{vb[*k^","offset":1,"sizeInBytes":4}}}"#,
+    )
+    .to_owned(),
+    "unmasked nulls in non-nullable"
+)]
+fn incremental_rejects_invalid_tail(#[case] action: String, #[case] expected: &str) {
+    let table = Table::new(PROTOCOL_DV, &[add("a", 10)]);
+    write_full_crc(&table.snapshot(), engine().as_ref()).unwrap();
+    table.commit(1, &commit("DELETE", &[action]));
+    let error = incremental_crc(&table, 0).unwrap_err().to_string();
+    assert!(error.contains(expected), "{error}");
+    assert!(!table.crc_path(1).exists());
+}
+
+/// File statistics that overflow LONG fail the incremental CRC: within one bin in the engine's sum,
+/// across bins in Kernel's sum, and when added to the base.
+#[rstest]
+#[case::same_bin(
+    vec![],
+    vec![add("x", i64::MAX / 2 + 1), add("y", i64::MAX / 2 + 1)],
+    ENGINE_OVERFLOW
+)]
+#[case::across_bins(
+    vec![],
+    vec![add("x", i64::MAX - 10), add("y", 8192)],
+    "file statistics overflow"
+)]
+#[case::over_base(
+    vec![add("big", i64::MAX - 100)],
+    vec![add("y", 8192)],
+    "file statistics overflow"
+)]
+fn incremental_overflow_writes_no_crc(
+    #[case] base: Vec<String>,
+    #[case] tail: Vec<String>,
+    #[case] expected: &str,
+) {
+    let table = Table::new(PROTOCOL_V1, &base);
+    write_full_crc(&table.snapshot(), engine().as_ref()).unwrap();
+    table.commit(1, &commit("WRITE", &tail));
+    let error = incremental_crc(&table, 0).unwrap_err().to_string();
+    assert!(error.contains(expected), "{error}");
+    assert!(!table.crc_path(1).exists());
+}
+
+/// A base at the snapshot's version is returned unchanged; a newer base is refused.
+#[test]
+fn incremental_base_at_or_after_snapshot() {
+    let engine = engine();
+    let table = sized_table(PROTOCOL_V1);
+    let base = full::build_crc(&table.snapshot(), engine.as_ref(), &CrcLimits::default()).unwrap();
+    let advanced = super::incremental_crc(
+        &table.snapshot(),
+        engine.as_ref(),
+        &base,
+        &CrcLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(advanced, base);
+    let error = super::incremental_crc_plan(&table.snapshot_at(1), &base, &CrcLimits::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("the base must be older than the snapshot"),
+        "{error}"
+    );
+}
+
 /// A CRC file is never replaced, whether the snapshot lists it or another writer created it after
 /// the snapshot was built. A CRC of another version is refused.
 #[test]
@@ -906,6 +1170,86 @@ fn bin_expr_matches_histogram_bins(#[case] boundaries: Vec<i64>) {
     }
 }
 
+// Incremental CRC: the operation policy
+
+/// Each commit's policy drops exactly the adds of re-add operations and the removes of deletion
+/// vector tombstones across a tail that mixes them with data writes.
+#[test]
+fn incremental_applies_each_commits_policy() {
+    let table = sized_table(PROTOCOL_V1);
+    table.commit(3, &commit("COMPUTE STATS", &[add("c", 30)]));
+    table.commit(4, &commit("WRITE", &[add("e", 70_000)]));
+    table.commit(
+        5,
+        &commit("Deletion Vector Tombstones", &[remove("tombstone", 5)]),
+    );
+    table.commit(
+        6,
+        &commit("LIQUID TAGGING", &[add("d", 9000), add("e", 70_000)]),
+    );
+    table.commit(7, &commit("DELETE", &[remove("d", 9000)]));
+    let crc = assert_incremental_matches_log_replay(&table, 2).unwrap();
+    assert_eq!(file_stats(&crc), (2, 70_030, vec![(0, 1), (65_536, 1)]));
+    assert_same_crc(&crc, &full_crc(&table).unwrap());
+}
+
+/// As in log replay, an operation without a known policy blocks the file statistics only in a
+/// commit with file actions, whatever the other commits hold.
+#[test]
+fn unknown_operation_matters_only_in_its_commit() {
+    let table = sized_table(PROTOCOL_V1);
+    table.commit(3, &commit("SET TBLPROPERTIES", &[txn("app-9", 1)]));
+    table.commit(4, &commit("WRITE", &[add("e", 1)]));
+    let crc = assert_incremental_matches_log_replay(&table, 2)
+        .expect("the incremental CRC should advance the base");
+    assert_same_crc(&crc, &full_crc(&table).unwrap());
+
+    let table = sized_table(PROTOCOL_V1);
+    table.commit(3, &commit("WRITE", &[add("e", 1)]));
+    table.commit(4, &commit("ANALYZE STATS", &[add("c", 30)]));
+    table.commit(5, &commit("WRITE", &[add("f", 2)]));
+    let engine = engine();
+    table
+        .snapshot_at(2)
+        .write_checksum(engine.as_ref())
+        .unwrap();
+    let error = incremental_crc(&table, 2).unwrap_err().to_string();
+    assert!(error.contains("ANALYZE STATS"), "{error}");
+    assert!(table.snapshot().write_checksum(engine.as_ref()).is_err());
+}
+
+/// The file statistics have no version: the 20 commits' adds share one bin of each histogram, so
+/// the plan returns those two rows, one row per commit with its operation, and the lists row.
+#[test]
+fn incremental_plan_groups_file_stats_without_version() {
+    let table = Table::new(PROTOCOL_V1, &[add("a", 10)]);
+    for version in 1..=20 {
+        table.commit(
+            version,
+            &commit("WRITE", &[add(&format!("f{version}"), 100)]),
+        );
+    }
+    let engine = engine();
+    let base = full::build_crc(
+        &table.snapshot_at(0),
+        engine.as_ref(),
+        &CrcLimits::default(),
+    )
+    .unwrap();
+    let plan =
+        super::incremental_crc_plan(&table.snapshot(), &base, &CrcLimits::default()).unwrap();
+    let rows: usize = engine
+        .require_plan_executor()
+        .unwrap()
+        .execute_plan(plan)
+        .unwrap()
+        .into_data()
+        .unwrap()
+        .map(|batch| batch.unwrap().len())
+        .sum();
+    assert_eq!(rows, 23);
+}
+
 // Transactions and domains: retention and limits
 
 const RETAIN_TXNS_ONE_DAY: &str = r#"{"delta.setTransactionRetentionDuration":"interval 1 days"}"#;
@@ -960,6 +1304,77 @@ fn full_crc_drops_expired_transactions() {
     );
 }
 
+/// As in Delta, the incremental CRC omits `setTransactions` when the table sets a transaction
+/// retention duration, since a later change of the duration would make the expiry-filtered list
+/// wrong. Domains are still advanced.
+#[test]
+fn incremental_omits_transactions_with_retention() {
+    let table = expiring_txns_table();
+    table
+        .snapshot_at(1)
+        .write_checksum(engine().as_ref())
+        .unwrap();
+    table.commit(
+        2,
+        &commit(
+            "WRITE",
+            &[txn_updated_at("new", 1, fresh()), domain("d1", "{}", false)],
+        ),
+    );
+    let crc = incremental_crc(&table, 1).unwrap();
+    assert_eq!(crc.get("setTransactions"), None);
+    assert_eq!(
+        crc["domainMetadata"],
+        json!([{"domain": "d1", "configuration": "{}", "removed": false}])
+    );
+    assert_eq!(crc["numFiles"], json!(1));
+}
+
+/// The newest action per key wins over the tail and the base: a domain added then removed is gone,
+/// one removed then added is back, and a transaction keeps its newest version.
+#[test]
+fn incremental_keeps_newest_transaction_and_domain() {
+    let table = Table::new(
+        PROTOCOL_V2,
+        &[domain("d2", "{}", false), txn("app-1", 1), add("a", 10)],
+    );
+    write_full_crc(&table.snapshot(), engine().as_ref()).unwrap();
+    table.commit(
+        1,
+        &commit("WRITE", &[domain("d1", "{}", false), txn("app-1", 2)]),
+    );
+    table.commit(
+        2,
+        &commit(
+            "WRITE",
+            &[domain("d1", "{}", true), domain("d2", "{}", true)],
+        ),
+    );
+    table.commit(
+        3,
+        &commit("WRITE", &[domain("d2", "x", false), txn("app-1", 3)]),
+    );
+    let crc = incremental_crc(&table, 0).unwrap();
+    table.take_crc(0);
+    assert_eq!(
+        crc["domainMetadata"],
+        json!([{"domain": "d2", "configuration": "x", "removed": false}])
+    );
+    assert_eq!(crc["setTransactions"][0]["version"], json!(3));
+    assert_same_crc(&crc, &full_crc(&table).unwrap());
+}
+
+/// Two actions for one key in one commit can't be ordered, so the CRC omits that field.
+#[test]
+fn incremental_omits_a_field_with_two_actions_for_one_key_in_one_commit() {
+    let table = sized_table(PROTOCOL_V1);
+    write_full_crc(&table.snapshot(), engine().as_ref()).unwrap();
+    table.commit(3, &commit("WRITE", &[txn("app-1", 5), txn("app-1", 6)]));
+    let crc = incremental_crc(&table, 2).unwrap();
+    assert_eq!(crc.get("setTransactions"), None);
+    assert_eq!(crc["numFiles"], json!(2));
+}
+
 fn txns(count: usize) -> Vec<String> {
     (0..count).map(|i| txn(&format!("app-{i:03}"), 1)).collect()
 }
@@ -1011,6 +1426,25 @@ fn full_crc_with_custom_limits() {
         crc.domain_metadata_state,
         crate::crc::DomainMetadataState::Complete(_)
     ));
+}
+
+/// After the merge, the incremental CRC omits a field over its limit, and a tail with more
+/// entries than the collect cap leaves the field unknown.
+#[rstest]
+#[case::updates_within_limit(txns(100), vec![txn("app-000", 2)], true)]
+#[case::new_app_over_limit(txns(100), vec![txn("new", 1)], false)]
+#[case::commit_over_cap(vec![], txns(150), false)]
+fn incremental_bounds_transactions(
+    #[case] base: Vec<String>,
+    #[case] tail: Vec<String>,
+    #[case] has_txns: bool,
+) {
+    let table = Table::new(PROTOCOL_V2, &base);
+    write_full_crc(&table.snapshot(), engine().as_ref()).unwrap();
+    table.commit(1, &commit("WRITE", &tail));
+    let crc = incremental_crc(&table, 0).unwrap();
+    table.take_crc(0);
+    assert_eq!(crc.get("setTransactions").is_some(), has_txns);
 }
 
 /// The aggregate collects one more entry than the limit, so a list over the limit is detected

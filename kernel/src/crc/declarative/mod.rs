@@ -2,8 +2,8 @@
 //!
 //! The plans group file actions by kind and file-size bin, and on a second branch by kind and
 //! deleted-record bin, and Kernel folds the groups into the two histograms and totals. Transactions
-//! and domain metadata are collected into bounded lists on a separate branch of the plan. There
-//! are two plans:
+//! and domain metadata are collected into bounded lists by one aggregate without grouping keys.
+//! There are three plans:
 //!
 //! - **In memory**, after Kernel's own declarative commit:
 //!   [`CommittedTransaction::incremental_crc_over_committed_actions`] advances the CRC at the
@@ -12,9 +12,16 @@
 //! - **Full:** [`full_crc`] computes the CRC at a snapshot's version from the live actions of the
 //!   newest-action-wins replay that the scan and checkpoint plans share. Expired transactions and
 //!   removed domains are dropped, as in checkpoints.
+//! - **Incremental:** [`incremental_crc`] advances a CRC over the commit files after it. A branch
+//!   reads each commit's operation, and an anti join drops the file actions its file statistics
+//!   policy skips before the file statistics aggregate, which has no version. Kernel keeps the
+//!   newest `txn` and `domainMetadata` per key. As in Delta, the incremental CRC omits
+//!   `setTransactions` when the table sets `delta.setTransactionRetentionDuration`, since a later
+//!   change of the duration would make an expiry-filtered list wrong.
 //!
 //! `setTransactions` and `domainMetadata` are written only within [`CrcLimits`], as Delta does.
-//! [`full_crc_plan`] returns the plan without running it.
+//! [`full_crc_plan`] and [`incremental_crc_plan`] return the
+//! plans without running them.
 //!
 //! The plans sum file sizes and DV cardinalities with `Sum`, so the plan executor's `Sum` must fail
 //! on LONG overflow. Kernel checks every total it adds up from the plan's rows, but cannot detect a
@@ -26,6 +33,7 @@
 mod committed;
 mod common;
 mod full;
+mod incremental;
 mod plan_result;
 #[cfg(test)]
 mod tests;
@@ -127,6 +135,41 @@ pub fn full_crc(snapshot: &Snapshot, engine: &dyn Engine, limits: &CrcLimits) ->
     full::build_crc(snapshot, engine, limits)
 }
 
+/// The plan that aggregates the commit files after `base`'s version up to `snapshot`'s.
+pub fn incremental_crc_plan(
+    snapshot: &Snapshot,
+    base: &Crc,
+    limits: &CrcLimits,
+) -> KernelResult<Plan> {
+    if base.version >= snapshot.version() {
+        return Err(base_not_older(base.version, snapshot.version()));
+    }
+    incremental::plan(base, &commits_after(snapshot, base.version)?, limits)
+}
+
+/// Advances `base` to `snapshot`'s version over the commit files after it. Returns `base`
+/// unchanged when it is already at `snapshot`'s version, and fails when a total overflows.
+pub fn incremental_crc(
+    snapshot: &Snapshot,
+    engine: &dyn Engine,
+    base: &Crc,
+    limits: &CrcLimits,
+) -> KernelResult<Crc> {
+    if base.version == snapshot.version() {
+        return Ok(base.clone());
+    }
+    if base.version > snapshot.version() {
+        return Err(base_not_older(base.version, snapshot.version()));
+    }
+    incremental::build_crc(
+        engine.require_plan_executor()?.as_ref(),
+        base,
+        CrcTarget::from_snapshot(snapshot, engine)?,
+        &commits_after(snapshot, base.version)?,
+        limits,
+    )
+}
+
 /// Writes `crc` as the CRC file of `snapshot`'s version. Never replaces a CRC file: returns
 /// [`ChecksumWriteResult::AlreadyExists`] when the snapshot lists one or another writer creates it
 /// first.
@@ -161,9 +204,41 @@ pub fn write_crc(
     }
 }
 
+/// The commit files of `snapshot`'s log segment after `base_version`.
+pub(crate) fn commits_after(
+    snapshot: &Snapshot,
+    base_version: Version,
+) -> KernelResult<Vec<ParsedLogPath>> {
+    let commits: Vec<ParsedLogPath> = snapshot
+        .log_segment()
+        .listed
+        .ascending_commit_files
+        .iter()
+        .filter(|commit| commit.version > base_version)
+        .cloned()
+        .collect();
+    if base_version < snapshot.version()
+        && commits.first().map(|commit| commit.version) != Some(base_version + 1)
+    {
+        return Err(KernelError::ChecksumWriteUnsupported(format!(
+            "Cannot advance the CRC at version {base_version}: the log segment does not list \
+             commit {}",
+            base_version + 1
+        )));
+    }
+    Ok(commits)
+}
+
 /// The file-size bin boundaries of a CRC without a histogram.
 pub(crate) fn default_size_boundaries() -> Vec<i64> {
     FileSizeHistogram::create_default()
         .sorted_bin_boundaries()
         .to_vec()
+}
+
+fn base_not_older(base: Version, version: Version) -> KernelError {
+    KernelError::ChecksumWriteUnsupported(format!(
+        "Cannot advance the CRC at version {base} to version {version}: the base must be older \
+         than the snapshot"
+    ))
 }
