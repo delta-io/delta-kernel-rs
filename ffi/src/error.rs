@@ -93,6 +93,8 @@ pub enum FFIKernelError {
     UnsupportedReferencedFilePathError = 58,
     OriginalCommitsUnavailable = 59,
     StatsValidationError = 60,
+    /// A catalog operation failed or returned an invalid response.
+    CatalogError = 61,
 }
 
 impl From<KernelError> for FFIKernelError {
@@ -112,6 +114,7 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::Extract(..) => FFIKernelError::ExtractError,
             KernelError::Generic(_) => FFIKernelError::GenericError,
             KernelError::GenericError { .. } => FFIKernelError::GenericError,
+            KernelError::CatalogError { .. } => FFIKernelError::CatalogError,
             KernelError::CommitRange(_) => FFIKernelError::CommitRangeError,
             KernelError::MaxCatalogVersion(_) => FFIKernelError::MaxCatalogVersionError,
             KernelError::LogTailVersionsNotContiguous { .. } => FFIKernelError::InvalidLogSegment,
@@ -342,6 +345,9 @@ impl From<EngineExecError> for KernelError {
             FFIKernelError::CheckpointWriteError => KernelError::CheckpointWrite(message),
             FFIKernelError::EngineDataTypeError => KernelError::EngineDataType(message),
             FFIKernelError::GenericError => KernelError::Generic(message),
+            FFIKernelError::CatalogError => KernelError::CatalogError {
+                source: message.into(),
+            },
             FFIKernelError::CommitRangeError => KernelError::CommitRange(message),
             FFIKernelError::MaxCatalogVersionError => KernelError::MaxCatalogVersion(message),
             FFIKernelError::InternalError => KernelError::InternalError(message),
@@ -437,6 +443,15 @@ impl From<EngineExecError> for KernelError {
 #[cfg(test)]
 mod error_code_tests {
     use super::*;
+
+    #[test]
+    fn catalog_errors_have_stable_ffi_mapping() {
+        let error = KernelError::CatalogError {
+            source: "catalog read failed".into(),
+        };
+        assert_eq!(FFIKernelError::from(error), FFIKernelError::CatalogError);
+        assert_eq!(FFIKernelError::CatalogError as i32, 61);
+    }
 
     fn exec_error(etype: FFIKernelError, message: &str) -> EngineExecError {
         let message: Handle<ExclusiveRustString> = Box::new(message.to_string()).into();
@@ -686,6 +701,7 @@ mod tests {
     #[case::schema(FFIKernelError::SchemaError, "Schema error: boom")]
     #[case::unsupported(FFIKernelError::UnsupportedError, "Unsupported: boom")]
     #[case::generic(FFIKernelError::GenericError, "Generic delta kernel error: boom")]
+    #[case::catalog(FFIKernelError::CatalogError, "Catalog error: boom")]
     #[case::invalid_expr(
         FFIKernelError::InvalidExpression,
         "Invalid expression evaluation: boom"
