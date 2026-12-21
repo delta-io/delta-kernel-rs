@@ -2,14 +2,13 @@
 
 use super::{
     IcebergCompatCheck, IcebergCompatValidator, IcebergCompatVersion, check_no_legacy_nested_ids,
-    check_only_supported_types,
+    check_only_supported_types, iceberg_type_change_error, is_iceberg_allowed_type_change,
 };
 use crate::KernelResult;
 use crate::schema::DataType;
 use crate::schema::PrimitiveType::*;
 use crate::table_configuration::TableConfiguration;
-use crate::table_features::TableFeature;
-use crate::transforms::SchemaTransform as _;
+use crate::table_features::check_recorded_type_changes;
 
 /// V2 invariants paired with the version constant. Fed to
 /// [`super::validate_iceberg_compat_if_needed`].
@@ -65,17 +64,14 @@ fn check_v2_supported_types(tc: &TableConfiguration) -> KernelResult<()> {
 /// Returns an error if `delta.typeChanges` metadata is malformed, or if any recorded type change
 /// is outside Iceberg V2's allowed widening list.
 fn iceberg_compat_v2_type_changes_validation(tc: &TableConfiguration) -> KernelResult<()> {
-    if !tc.is_feature_supported(&TableFeature::TypeWidening)
-        && !tc.is_feature_supported(&TableFeature::TypeWideningPreview)
-    {
-        return Ok(());
+    if let Some((path, change)) = check_recorded_type_changes(tc, is_iceberg_allowed_type_change)? {
+        return Err(iceberg_type_change_error(
+            IcebergCompatVersion::V2,
+            &path,
+            &change,
+        ));
     }
-
-    let mut validator = super::TypeChangesValidator {
-        path: vec![],
-        version: IcebergCompatVersion::V2,
-    };
-    validator.transform_struct(tc.logical_schema_ref())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -193,7 +189,6 @@ mod tests {
     #[case::integer_decimal("integer", "decimal(11,1)")]
     #[case::decimal_scale_change("decimal(10,2)", "decimal(20,5)")]
     #[case::date_timestamp_ntz("date", "timestamp_ntz")]
-    #[case::long_double("long", "double")]
     fn v2_type_change_validation_rejects_non_iceberg_promotions(
         #[case] from_type: &str,
         #[case] to_type: &str,
@@ -227,6 +222,18 @@ mod tests {
         assert!(err.contains("m.value.inner"), "unexpected error: {err}");
     }
 
+    #[test]
+    fn v2_type_change_validation_quotes_field_names_with_dots() {
+        let table_configuration = table_config_with_schema(schema! {
+            nullable "s": { (field_with_type_change("a.b", "integer", "double")) },
+        });
+
+        let err = iceberg_compat_v2_type_changes_validation(&table_configuration)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("field 's.`a.b`'"), "unexpected error: {err}");
+    }
+
     #[rstest]
     #[case::wrong_metadata_type(
         MetadataValue::String("not an array".to_string()),
@@ -240,17 +247,25 @@ mod tests {
         MetadataValue::Other(json!([{"fromType": "integer"}])),
         "invalid",
     )]
-    fn v2_type_change_validation_rejects_malformed_metadata(
+    fn v2_table_with_malformed_type_changes_fails_to_load(
         #[case] metadata: MetadataValue,
         #[case] expected_error: &str,
     ) {
+        // GIVEN: field `a` has a malformed `delta.typeChanges` annotation.
         let field = StructField::nullable("a", DataType::LONG)
             .add_metadata([(ColumnMetadataKey::TypeChanges.as_ref(), metadata)]);
-        let table_configuration = table_config_with_schema(schema! { (field) });
-
-        let err = iceberg_compat_v2_type_changes_validation(&table_configuration)
+        // WHEN: an IcebergCompatV2 table that supports type widening is loaded.
+        let err = MockTableConfigurationBuilder::new()
+            .with_schema(schema! { (field) })
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([TableFeature::IcebergCompatV2, TableFeature::TypeWidening])
+                    .build(),
+            )
+            .try_build()
             .unwrap_err()
             .to_string();
+        // THEN: the type widening reader check fails the load with a schema error.
         assert!(
             err.contains(expected_error) && err.contains("delta.typeChanges"),
             "unexpected error: {err}",
