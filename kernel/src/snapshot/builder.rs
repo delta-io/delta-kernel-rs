@@ -14,8 +14,11 @@ use crate::metrics::events::SNAPSHOT_COMPLETED_SPAN;
 use crate::metrics::{MetricId, SnapshotLoadMetricContext, SnapshotLoadType};
 use crate::path::DELTA_LOG_DIR_WITH_SLASH;
 use crate::snapshot::{SnapshotHint, SnapshotRef};
-use crate::utils::{PhantomType, is_absent_local_path, require, try_parse_uri};
-use crate::{DeltaError, Engine, Error, KernelError, KernelResult, Result, Snapshot, Version};
+use crate::table_root::TableLocation;
+use crate::utils::{PhantomType, is_absent_local_path, require};
+use crate::{
+    DeltaError, Engine, Error, KernelError, KernelResult, Result, Snapshot, TableRoot, Version,
+};
 
 /// Marker for builders that load a snapshot from a table root.
 #[doc(hidden)]
@@ -43,7 +46,7 @@ pub struct FromSnapshot;
 /// # }
 /// ```
 pub struct SnapshotBuilder<Mode = FromTableRoot> {
-    table_root: Option<String>,
+    table_root: Option<TableLocation>,
     existing_snapshot: Option<SnapshotRef>,
     version: Option<Version>,
     log_tail: Vec<LogPath>,
@@ -139,8 +142,16 @@ impl SnapshotBuilder<FromTableRoot> {
     // ============================================================================
 
     pub(crate) fn new_for(table_root: impl AsRef<str>) -> Self {
+        Self::new_for_location(TableLocation::Uri(table_root.as_ref().to_string()))
+    }
+
+    pub(crate) fn new_for_root(table_root: TableRoot) -> Self {
+        Self::new_for_location(TableLocation::Root(table_root))
+    }
+
+    fn new_for_location(table_root: TableLocation) -> Self {
         Self {
-            table_root: Some(table_root.as_ref().to_string()),
+            table_root: Some(table_root),
             existing_snapshot: None,
             version: None,
             log_tail: Vec::new(),
@@ -449,7 +460,8 @@ impl<Mode> SnapshotBuilder<Mode> {
                     ?table_root,
                     "Loading snapshot from storage"
                 );
-                let table_url = try_parse_uri(&table_root)
+                let table_url = table_root
+                    .resolve()
                     .map_err(|error| classify_table_root_error(&table_root, error))?;
                 let log_segment = LogSegment::for_snapshot(
                     engine.storage_handler().as_ref(),
@@ -461,7 +473,7 @@ impl<Mode> SnapshotBuilder<Mode> {
                     metric_context.clone(),
                 )
                 .map_err(|error| {
-                    classify_log_segment_error(&table_root, effective_version, error)
+                    classify_log_segment_error(table_root.as_str(), effective_version, error)
                 })?;
                 Snapshot::try_new_from_log_segment(
                     table_url,
@@ -577,7 +589,8 @@ impl<Mode> SnapshotBuilder<Mode> {
 
     fn table_path(&self) -> &str {
         self.table_root
-            .as_deref()
+            .as_ref()
+            .map(TableLocation::as_str)
             .or_else(|| {
                 self.existing_snapshot
                     .as_ref()
@@ -612,16 +625,18 @@ impl<Mode> SnapshotBuilder<Mode> {
     }
 }
 
-/// Classifies a [`try_parse_uri`] failure for the table root of a snapshot build.
+/// Classifies a failure to resolve the table root of a snapshot build.
 ///
-/// A local root that does not exist becomes `DELTA_PATH_DOES_NOT_EXIST`. Any other failure, such
-/// as a root that is not a directory, stays a Kernel error.
-fn classify_table_root_error(table_root: &str, error: KernelError) -> Error {
-    match error {
-        KernelError::InvalidTableLocation(_) if is_absent_local_path(table_root) => {
-            DeltaError::path_does_not_exist(table_root, Some(Box::new(error))).into()
+/// A string root naming a local path that does not exist becomes `DELTA_PATH_DOES_NOT_EXIST`. Any
+/// other failure, such as a root that is not a directory, stays a Kernel error.
+fn classify_table_root_error(table_root: &TableLocation, error: KernelError) -> Error {
+    match (table_root, error) {
+        (TableLocation::Uri(uri), error @ KernelError::InvalidTableLocation(_))
+            if is_absent_local_path(uri) =>
+        {
+            DeltaError::path_does_not_exist(uri, Some(Box::new(error))).into()
         }
-        error => error.into(),
+        (_, error) => error.into(),
     }
 }
 

@@ -2,12 +2,14 @@ use std::ops::Range;
 
 use crate::arrow::array::cast::AsArray;
 use crate::arrow::array::types::{
-    Date32Type, Decimal128Type, Float32Type, Float64Type, GenericBinaryType, GenericStringType,
-    Int8Type, Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
+    ArrowDictionaryKeyType, Date32Type, Decimal128Type, Float32Type, Float64Type,
+    GenericBinaryType, GenericStringType, Int8Type, Int16Type, Int32Type, Int64Type,
+    TimestampMicrosecondType,
 };
 use crate::arrow::array::{
-    Array, BinaryViewArray, BooleanArray, GenericByteArray, GenericListArray, GenericListViewArray,
-    MapArray, OffsetSizeTrait, PrimitiveArray, RunArray, StringViewArray, StructArray,
+    Array, BinaryViewArray, BooleanArray, DictionaryArray, GenericByteArray, GenericListArray,
+    GenericListViewArray, MapArray, OffsetSizeTrait, PrimitiveArray, RunArray, StringViewArray,
+    StructArray,
 };
 use crate::engine::arrow_data::{ArrowEngineData, as_string_accessor};
 use crate::engine_data::{
@@ -94,6 +96,17 @@ impl<'a> GetData<'a> for GenericByteArray<GenericStringType<i64>> {
 impl<'a> GetData<'a> for StringViewArray {
     fn get_str(&'a self, row_index: usize, _field_name: &str) -> KernelResult<Option<&'a str>> {
         Ok(self.is_valid(row_index).then(|| self.value(row_index)))
+    }
+}
+
+/// A dictionary-encoded string column: the value is resolved through the dictionary and borrowed
+/// from it. Extraction admits only dictionaries whose values are strings.
+impl<'a, K: ArrowDictionaryKeyType> GetData<'a> for DictionaryArray<K> {
+    fn get_str(&'a self, row_index: usize, _field_name: &str) -> KernelResult<Option<&'a str>> {
+        let accessor: &dyn crate::engine_data::StringArrayAccessor = self;
+        Ok(accessor
+            .is_valid(row_index)
+            .then(|| accessor.value(row_index)))
     }
 }
 

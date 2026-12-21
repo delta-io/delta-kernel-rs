@@ -135,9 +135,14 @@ mod tests {
 
     use super::*;
     use crate::EngineData;
-    use crate::arrow::array::{Array, Int64Array, RecordBatch, StringArray};
+    use crate::arrow::array::{
+        Array, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringArray,
+    };
+    use crate::arrow::datatypes::Int32Type;
     use crate::engine::arrow_conversion::TryIntoKernel as _;
     use crate::parquet::arrow::arrow_writer::ArrowWriter;
+    use crate::parquet::basic::Encoding;
+    use crate::parquet::file::reader::{FileReader as _, SerializedFileReader};
 
     fn test_data_iter() -> Box<dyn KernelResultIterator<Box<dyn EngineData>>> {
         let engine_data: Box<dyn EngineData> = Box::new(ArrowEngineData::new(
@@ -154,6 +159,32 @@ mod tests {
             .unwrap(),
         ));
         Box::new(std::iter::once(Ok(engine_data)))
+    }
+
+    #[test]
+    fn write_parquet_file_writes_dictionary_columns_as_dictionary_pages() {
+        let values = Arc::new(StringArray::from(vec!["part=a", "part=b"]));
+        let keys = Int32Array::from(vec![0, 0, 1, 0]);
+        let column = DictionaryArray::<Int32Type>::try_new(keys, values).unwrap();
+        let batch =
+            RecordBatch::try_from_iter([("p", Arc::new(column) as Arc<dyn Array>)]).unwrap();
+        let data: Box<dyn EngineData> = Box::new(ArrowEngineData::new(batch));
+
+        let temp_dir = tempdir().unwrap();
+        let file_path = temp_dir.path().join("dictionary.parquet");
+        let url = Url::from_file_path(&file_path).unwrap();
+        SyncParquetHandler::new(None)
+            .write_parquet_file(url, Box::new(std::iter::once(Ok(data))))
+            .unwrap();
+
+        let reader = SerializedFileReader::new(File::open(&file_path).unwrap()).unwrap();
+        let chunk = reader.metadata().row_group(0).column(0);
+        assert!(chunk.dictionary_page_offset().is_some());
+        let encodings: Vec<Encoding> = chunk.encodings().collect();
+        assert!(
+            encodings.contains(&Encoding::RLE_DICTIONARY),
+            "{encodings:?}"
+        );
     }
 
     #[test]

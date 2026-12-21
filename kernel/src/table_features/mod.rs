@@ -1,4 +1,6 @@
+use std::borrow::Borrow;
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::LazyLock;
 
 pub use column_mapping::ColumnMappingMode;
@@ -32,6 +34,7 @@ pub(crate) use timestamp_ntz::{
 };
 
 use crate::actions::Protocol;
+pub use crate::clustering::parse_clustering_columns;
 use crate::expressions::Scalar;
 use crate::schema::derive_macro_utils::ToDataType;
 use crate::schema::{DataType, Schema, schema_has_invariants};
@@ -70,6 +73,46 @@ pub const SET_TABLE_FEATURE_SUPPORTED_PREFIX: &str = "delta.feature.";
 /// Value to add support for a table feature when used with [`SET_TABLE_FEATURE_SUPPORTED_PREFIX`].
 /// Example: `"delta.feature.deletionVectors" -> "supported"`
 pub const SET_TABLE_FEATURE_SUPPORTED_VALUE: &str = "supported";
+
+/// A borrowed Delta protocol feature name.
+///
+/// Names compare and hash by their case-sensitive string value. A name can represent a feature
+/// from a newer protocol, so the name alone does not establish whether Kernel supports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TableFeatureName<'a>(&'a str);
+
+impl<'a> TableFeatureName<'a> {
+    /// The name of the column mapping feature.
+    pub const COLUMN_MAPPING: Self = Self::new("columnMapping");
+
+    /// The name of the deletion vectors feature.
+    pub const DELETION_VECTORS: Self = Self::new("deletionVectors");
+
+    /// The name of the V2 checkpoint feature.
+    pub const V2_CHECKPOINT: Self = Self::new("v2Checkpoint");
+
+    /// Borrows a name as supplied, without validation or normalization.
+    pub const fn new(name: &'a str) -> Self {
+        Self(name)
+    }
+
+    /// Returns the feature name as a string slice.
+    pub const fn as_str(&self) -> &'a str {
+        self.0
+    }
+}
+
+impl Borrow<str> for TableFeatureName<'_> {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for TableFeatureName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.as_str(), f)
+    }
+}
 
 /// Table features represent protocol capabilities required to correctly read or write a given
 /// table.
