@@ -1,11 +1,13 @@
 use std::error::Error as _;
 use std::iter;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, LazyLock};
 
 use itertools::Itertools;
 use rstest::rstest;
 use test_utils::{
-    compacted_log_path_for_versions, delta_path_for_version, staged_commit_path_for_version,
+    LoggingTest, compacted_log_path_for_versions, delta_path_for_version,
+    staged_commit_path_for_version,
 };
 use url::Url;
 
@@ -3504,6 +3506,85 @@ async fn commits_since() {
     .await;
     assert_eq!(log_segment.commits_since_checkpoint(), 10);
     assert_eq!(log_segment.commits_since_log_compaction_or_checkpoint(), 1);
+}
+
+#[rstest]
+#[case::checkpoint(LogSegment::commits_since_checkpoint)]
+#[case::compaction(LogSegment::commits_since_log_compaction_or_checkpoint)]
+#[tokio::test]
+async fn commit_count_invariant_checks_checkpoint_boundary(
+    #[case] count: fn(&LogSegment) -> u64,
+    #[values(1, 2, 3)] checkpoint_version: Version,
+) {
+    // GIVEN: A segment whose checkpoint bound may bypass construction-time validation.
+    let mut segment = create_segment_for(LogSegmentConfig {
+        published_commit_versions: &[0, 1, 2],
+        ..Default::default()
+    })
+    .await;
+    segment.checkpoint_version = Some(checkpoint_version);
+    let logs = LoggingTest::new();
+
+    // WHEN: Counting commits checks the checkpoint bound before subtracting versions.
+    let result = catch_unwind(AssertUnwindSafe(|| count(&segment)));
+
+    // THEN: Invalid bounds always log before any profile-dependent subtraction panic.
+    let diagnostic = "exceeds log segment end version 2";
+    let output = logs.logs();
+    assert_eq!(
+        output.contains(diagnostic),
+        checkpoint_version > 2,
+        "{output}"
+    );
+    if checkpoint_version <= 2 {
+        assert_eq!(result.unwrap(), 2 - checkpoint_version);
+    } else if cfg!(debug_assertions) {
+        let panic = result.unwrap_err();
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(message.contains(diagnostic), "{message}");
+    }
+}
+
+#[rstest]
+#[case::at_checkpoint(2)]
+#[case::before_checkpoint(1)]
+#[tokio::test]
+async fn replay_start_invariant_checks_checkpoint_boundary(#[case] start_v_exclusive: Version) {
+    // GIVEN: A segment whose history before its checkpoint is not available for replay.
+    let segment = create_segment_for(LogSegmentConfig {
+        published_commit_versions: &[0, 1, 2, 3],
+        checkpoint_version: Some(2),
+        ..Default::default()
+    })
+    .await;
+    let logs = LoggingTest::new();
+
+    // WHEN: An internal caller requests replay at or below the checkpoint boundary.
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        segment.segment_after_version(start_v_exclusive)
+    }));
+
+    // THEN: Only the earlier start logs, and debug assertions panic with the same diagnostic.
+    let diagnostic = format!("start_v_exclusive ({start_v_exclusive}) is below checkpoint Some(2)");
+    let output = logs.logs();
+    assert_eq!(
+        output.contains(&diagnostic),
+        start_v_exclusive < 2,
+        "{output}"
+    );
+    assert_eq!(
+        result.is_err(),
+        start_v_exclusive < 2 && cfg!(debug_assertions)
+    );
+    if start_v_exclusive >= 2 {
+        let replay = result.unwrap().unwrap();
+        assert_eq!(replay.end_version, 3);
+        assert_eq!(replay.checkpoint_version, None);
+    } else if cfg!(debug_assertions) {
+        let panic = result.unwrap_err();
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(message.contains(&diagnostic), "{message}");
+    }
 }
 
 /// A log built from `published` commit versions, `checkpoints`, and catalog-supplied `staged`

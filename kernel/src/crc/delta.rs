@@ -16,6 +16,7 @@ use crate::Version;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::LastManifestCommit;
 use crate::actions::{DomainMetadata, Metadata, Protocol, SetTransaction};
+use crate::utils::invariant_assert;
 
 /// CRC-relevant changes aggregated over commits `(X, Y]`.
 #[derive(Debug, Clone, Default)]
@@ -118,7 +119,7 @@ impl Crc {
     ///   preserved in both cases.
     /// - File stats: governed by the [`FileStatsState`] state machine.
     pub(crate) fn apply(mut self, delta: CrcDelta, new_version: Version) -> Self {
-        debug_assert!(
+        invariant_assert!(
             new_version > self.version,
             "Crc::apply must advance version: self.version={}, new_version={}",
             self.version,
@@ -255,8 +256,10 @@ fn merge_histogram(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use rstest::rstest;
+    use test_utils::LoggingTest;
 
     use super::*;
     use crate::actions::{Add, DomainMetadata, Metadata, Protocol};
@@ -377,14 +380,43 @@ mod tests {
 
     // ===== Crc::apply tests =====
 
-    #[test]
-    fn test_apply_updates_file_stats() {
-        let crc = base_crc().apply(add_files_delta(3, 600), 1);
+    #[rstest]
+    #[case::advance(0, 1)]
+    #[case::same_version(1, 1)]
+    #[case::regression(2, 1)]
+    fn test_apply_updates_file_stats(#[case] base_version: Version, #[case] new_version: Version) {
+        // GIVEN: A CRC and a delta whose target version may violate the advancement assumption.
+        let logs = LoggingTest::new();
+        let crc = Crc {
+            version: base_version,
+            ..base_crc()
+        };
+        // WHEN: Applying the delta checks the internal version assumption.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            crc.apply(add_files_delta(3, 600), new_version)
+        }));
+        // THEN: Invalid ordering logs in every build, panicking only with debug assertions.
+        let diagnostic = format!(
+            "Crc::apply must advance version: self.version={base_version}, new_version={new_version}"
+        );
+        let output = logs.logs();
+        assert_eq!(
+            output.contains(&diagnostic),
+            new_version <= base_version,
+            "{output}"
+        );
+        if cfg!(debug_assertions) && new_version <= base_version {
+            let panic = result.unwrap_err();
+            let message = panic.downcast_ref::<String>().unwrap();
+            assert!(message.contains(&diagnostic), "{message}");
+            return;
+        }
+        let crc = result.unwrap();
         let stats = crc.file_stats().unwrap();
         assert_eq!(stats.num_files(), 13); // 10 + 3
         assert_eq!(stats.table_size_bytes(), 1600); // 1000 + 600
         assert!(crc.file_stats_state.is_complete());
-        assert_eq!(crc.version, 1);
+        assert_eq!(crc.version, new_version);
     }
 
     #[test]
