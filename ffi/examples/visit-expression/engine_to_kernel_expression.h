@@ -59,7 +59,7 @@ uintptr_t convert_engine_to_kernel_literal(
     case IntervalYearMonth: {
       struct IntervalYearMonth* value = &lit->value.interval_year_month;
       ExternResultusize result = visit_expression_literal_interval_year_month(
-          state, value->months, (uint8_t)value->qualifier, &error_allocators);
+          state, value->months, value->qualifier, &error_allocators);
       if (result.tag == Errusize) {
         print_error("visit_expression_literal_interval_year_month failed", (Error*)result.err);
         free_error((Error*)result.err);

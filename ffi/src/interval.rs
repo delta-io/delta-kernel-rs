@@ -3,9 +3,7 @@ use delta_kernel::{KernelError, KernelResult};
 
 /// Exact year-month interval qualifier passed across the FFI boundary.
 ///
-/// Values sent by the kernel use this C-compatible enum. Inputs accepted as raw `u8` values use
-/// the same discriminants: `0` for `IntervalYear`, `1` for `IntervalMonth`, and `2` for
-/// `IntervalYearToMonth`.
+/// The explicit discriminants are part of the C ABI.
 ///
 /// cbindgen:prefix-with-name=true
 #[repr(C)]

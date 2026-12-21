@@ -522,7 +522,7 @@ pub unsafe extern "C" fn visit_field_timestamp_ntz(
 
 /// Visit a year-month interval field with its exact qualifier.
 ///
-/// `qualifier` is an [`FfiIntervalYearToMonthType`] discriminant; unknown values return an error.
+/// `qualifier` preserves the field's exact year-month interval type.
 ///
 /// # Safety
 ///
@@ -531,19 +531,19 @@ pub unsafe extern "C" fn visit_field_timestamp_ntz(
 /// until this call returns.
 ///
 /// `state` must be valid, and `name` must reference valid UTF-8 data for the call. Non-null
-/// `metadata` must point to a valid descriptor and callback.
+/// `metadata` must point to a valid descriptor and callback. `qualifier` must be a valid
+/// [`FfiIntervalYearToMonthType`] variant.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn visit_field_interval_year_month(
     state: &mut KernelSchemaVisitorState,
     name: KernelStringSlice,
     nullable: bool,
     metadata: *const EngineMetadata,
-    qualifier: u8,
+    qualifier: FfiIntervalYearToMonthType,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
     let result = catch_panic(|| {
         let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
-        let qualifier = FfiIntervalYearToMonthType::try_from(qualifier)?;
         let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
         visit_field_primitive_impl(
             state,
@@ -1878,7 +1878,7 @@ mod tests {
         assert_field_metadata!(
             interval_year_month,
             "interval_year_month",
-            FfiIntervalYearToMonthType::IntervalYearToMonth as u8
+            FfiIntervalYearToMonthType::IntervalYearToMonth
         );
         assert_field_metadata!(interval_day_time, "interval_day_time");
         assert_field_metadata!(void, "void");
@@ -1923,7 +1923,7 @@ mod tests {
                 KernelStringSlice::new_unsafe("period"),
                 true,
                 null(),
-                ffi_qualifier as u8,
+                ffi_qualifier,
                 &TEST_ERROR_ALLOCATORS,
             ))
         };
@@ -1934,28 +1934,6 @@ mod tests {
             &DataType::Primitive(PrimitiveType::IntervalYearMonth(expected_qualifier))
         );
         assert!(field.is_nullable());
-    }
-
-    #[test]
-    fn visit_field_interval_year_month_rejects_unknown_qualifier_without_state_change() {
-        let mut state = KernelSchemaVisitorState::default();
-        let result = unsafe {
-            visit_field_interval_year_month(
-                &mut state,
-                KernelStringSlice::new_unsafe("period"),
-                true,
-                null(),
-                3,
-                &TEST_ERROR_ALLOCATORS,
-            )
-        };
-
-        assert_extern_result_error_contains(
-            result,
-            FFIKernelError::SchemaError,
-            "invalid interval year-month qualifier",
-        );
-        assert!(state.elements.is_empty());
     }
 
     #[cfg(feature = "geo-type-in-dev")]
@@ -2309,7 +2287,7 @@ mod tests {
             interval_year_month,
             state,
             "col_interval_year_month",
-            FfiIntervalYearToMonthType::IntervalYearToMonth as u8,
+            FfiIntervalYearToMonthType::IntervalYearToMonth,
             false,
             null()
         );

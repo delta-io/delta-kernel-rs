@@ -401,24 +401,23 @@ pub extern "C" fn visit_expression_literal_timestamp_ntz(
 
 /// Register a year-month interval literal with its exact qualifier.
 ///
-/// `value` is a signed month count. An `INTERVAL YEAR` value must be divisible by 12. `qualifier`
-/// is a [`FfiIntervalYearToMonthType`] discriminant encoded as `u8`.
+/// `value` is a signed month count. An `INTERVAL YEAR` value must be divisible by 12.
 ///
-/// Returns an error for an unknown qualifier or a month count that does not match the qualifier.
+/// Returns an error when the month count does not match the qualifier.
 ///
 /// # Safety
 ///
+/// `qualifier` must be a valid [`FfiIntervalYearToMonthType`] variant.
 /// `error_allocators` must point to an initialized [`ErrorAllocators`] for this call. Its context
 /// and callbacks must remain valid for the call and support concurrency when shared.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn visit_expression_literal_interval_year_month(
     state: &mut KernelExpressionVisitorState,
     value: i32,
-    qualifier: u8,
+    qualifier: FfiIntervalYearToMonthType,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
     let result: KernelResult<usize> = catch_panic(|| {
-        let qualifier = FfiIntervalYearToMonthType::try_from(qualifier)?;
         let scalar = Scalar::interval_year_month(value, qualifier.into())?;
         Ok(wrap_expression(state, lit(scalar)))
     });
@@ -990,7 +989,7 @@ mod tests {
                 visit_expression_literal_interval_year_month(
                     &mut state,
                     value.months(),
-                    FfiIntervalYearToMonthType::from(*value.ty()) as u8,
+                    FfiIntervalYearToMonthType::from(*value.ty()),
                     &TEST_ERROR_ALLOCATORS,
                 )
             }),
@@ -1004,21 +1003,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unknown_qualifier(
-        13,
-        3,
-        FFIKernelError::SchemaError,
-        "invalid interval year-month qualifier"
-    )]
     #[case::fractional_year(
         13,
-        FfiIntervalYearToMonthType::IntervalYear as u8,
+        FfiIntervalYearToMonthType::IntervalYear,
         FFIKernelError::InvalidIntervalError,
         "not divisible by 12"
     )]
-    fn interval_year_month_literal_rejects_invalid_qualifier_or_value(
+    fn interval_year_month_literal_rejects_value_misaligned_with_qualifier(
         #[case] months: i32,
-        #[case] qualifier: u8,
+        #[case] qualifier: FfiIntervalYearToMonthType,
         #[case] expected_error: FFIKernelError,
         #[case] expected_message: &str,
     ) {
