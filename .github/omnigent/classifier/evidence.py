@@ -7,7 +7,7 @@ import subprocess
 from urllib.parse import quote
 
 from finding_publication import PublicationError
-from review_diff import file_sections, section_paths
+from review_diff import changed_lines, file_sections, section_paths
 from review_guidance import discover_guidance
 from review_scope import resolve_review_base
 from verdict import fingerprint, pr_problem, read_comments
@@ -243,11 +243,17 @@ def _change(github, repo, base, pr, coverage):
         patch = (separator + hunks).removeprefix("\n")
         previous = entry.get("previous_filename")
         mode_change = re.search(r"^old mode [0-7]+\nnew mode [0-7]+$", headers, re.M)
+        added = deleted = 0
+        if patch:
+            parsed = changed_lines(section)
+            if parsed is None:
+                raise ValueError("Incomplete patch")
+            lines, added = parsed
+            deleted = len(lines) - added
         if ((not patch and status != "renamed" and not mode_change
              and not _empty_file(status, headers))
                 or (status == "renamed" and (not previous or (old, new) != (previous, path)))
-                or patch.count("\n+") != entry["additions"]
-                or patch.count("\n-") != entry["deletions"]
+                or added != entry["additions"] or deleted != entry["deletions"]
                 or "Binary files " in headers or "GIT binary patch" in headers):
             raise ValueError("Incomplete patch")
         file = {"path": path, "status": status, "patch": patch, "headers": headers,
@@ -275,9 +281,13 @@ def _add_referenced_guidance(files, guidance, gaps):
              for name in (file["path"], file.get("previous_filename")) if name}
     # Select task-specific guides without following arbitrary links in Markdown.
     references = {}
-    if any(is_test(path) or path.is_relative_to("test-utils") or path.stem == "test_utils"
-           for path in paths):
+    # A hunk inside an inline Rust test can omit both the test attribute and the module name.
+    rust = any(path.suffix == ".rs" for path in paths)
+    if rust or any(is_test(path) or path.is_relative_to("test-utils") or path.stem == "test_utils"
+                   for path in paths):
         references["AGENTS/testing.md"] = {"scope": "Tests, test helpers and test tables"}
+    if rust:
+        references["AGENTS/api-naming.md"] = {"scope": "Rust function names and rustdoc verbs"}
     for name, directories in (
         (".github/omnigent/TESTING.md", (".github/omnigent",)),
         ("kernel/tests/README.md", ("kernel/tests/data",)),
@@ -324,17 +334,26 @@ def add_context(github, packet, repo):
             gaps.append("additional workflow runs omitted")
     except PublicationError:
         gaps.append("repository checks unavailable")
-    # Share the budget across selected guides so the root guide cannot crowd out local rules.
+    # Allocate short guides first so longer ones can share the unused space. Keep prompt order.
     guides = packet["guidance"]
-    allowance = (32_000 - len(json.dumps([dict(g, text="") for g in guides]))) // len(guides)
-    for guide in guides:
+    remaining = 32_000 - len(json.dumps([dict(g, text="") for g in guides]))
+
+    def text_size(text):
+        # The empty strings above already account for the two JSON quotes per guide.
+        return len(json.dumps(text)) - 2
+
+    by_size = sorted(guides, key=lambda g: text_size(g["text"]))
+    for index, guide in enumerate(by_size):
+        allowance = max(0, remaining // (len(guides) - index))
         text = guide["text"]
-        if len(json.dumps(text)) > allowance:
+        if text_size(text) > allowance:
             gaps.append(f"Shortened guidance: {guide['path']}")
-            end = max(0, allowance)
-            while end and len(json.dumps(text[:end])) > allowance:
+            end = allowance
+            while end and text_size(text[:end]) > allowance:
                 end = end * 9 // 10
             guide["text"] = text[:end]
+        remaining -= text_size(guide["text"])
+
     for name, limit in (("recent_merges", 22_000), ("repository_checks", 10_000)):
         items = packet.get(name, [])
         while len(json.dumps(items).encode()) > limit:

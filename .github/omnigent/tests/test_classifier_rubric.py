@@ -101,15 +101,30 @@ class RubricTest(unittest.TestCase):
             call.assert_not_called()
 
     def test_invalid_citation_sources_rejected_before_the_model_call_and_on_replay(self):
-        for sources in (None, {}, dict(SOURCES, areas=None), dict(SOURCES, projects=[[]]),
-                        dict(SOURCES, files=[]), dict(SOURCES, files={PATH: None}),
-                        dict(SOURCES, discussion="https://example.org/pr")):
+        # GIVEN: A malformed source map or a previous path with no matching current path.
+        cases = [
+            (None, "Expected citation sources"),
+            ({}, "Expected files"),
+            (dict(SOURCES, areas=None), "Expected areas"),
+            (dict(SOURCES, projects=[[]]), "Expected projects"),
+            (dict(SOURCES, discussion="https://example.org/pr"), "Expected discussion"),
+            (dict(SOURCES, files=[]), "Expected files"),
+            (dict(SOURCES, files={PATH: None}), "Expected files"),
+            (dict(SOURCES, previous_files=[]), "Expected files"),
+            (dict(SOURCES, previous_files={PATH: ""}), "Expected files"),
+            (dict(SOURCES, previous_files={PATH: 1}), "Expected files"),
+            (dict(SOURCES, previous_files={"other.rs": SOURCES["files"][PATH]}),
+             "Unexpected previous path"),
+        ]
+        for sources, error in cases:
             with self.subTest(sources=sources):
+                # WHEN: The assessor prepares a new judgment with these sources.
                 call = Mock()
-                with self.assertRaises(EvidenceError):
+                with self.assertRaisesRegex(EvidenceError, error):
                     judge(PACKET, sources, call)
+                # THEN: The model never runs and replay rejects the same sources.
                 call.assert_not_called()
-                with self.assertRaises(EvidenceError):
+                with self.assertRaisesRegex(EvidenceError, error):
                     validate(answer(), sources)
 
     def test_code_url_without_a_path_is_valid_for_every_citation(self):

@@ -1,7 +1,7 @@
-"""Bind assessments to workflow attempts and validate both published and cached results.
+"""Bind assessments to workflow attempts and validate current and cached results.
 
     previous report --> trusted workflow run --> validated history --> assess
-    current run     --> exact artifact       --> validated record  --> publish
+    current run     --> exact artifact       --> validated record
 
 Only history can be absent without invalidating the current assessment.
 """

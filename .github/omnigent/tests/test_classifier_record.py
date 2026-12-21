@@ -230,9 +230,12 @@ class RecordTest(AssessmentTestCase):
         self.assertEqual((current["reuse"], current["reviewer_count"]), ("full", 2))
 
     def test_untrusted_or_mismatched_history_forces_a_fresh_answer(self):
+        # GIVEN: A later run can find the published assessment for this PR.
         old = self.assess()
         self.remember(old)
         os.environ.update(GITHUB_RUN_NUMBER="13", GITHUB_RUN_ID="456")
+
+        # WHEN: Each case makes one part of the saved assessment invalid or stale.
         for target, edits in (
             (old["versions"], {"model": "other"}), (old["versions"], {"rubric": 2}),
             (old["revision"], {"head": "e" * 40}), (old["revision"], {"workflow_sha": "d" * 40}),
@@ -244,5 +247,6 @@ class RecordTest(AssessmentTestCase):
             with self.subTest(edits=edits), patch.dict(target, edits), \
                     patch("classifier.record._download", return_value=(old, WORKFLOW)):
                 fresh = self.assess(answer(persisted_data=True))
+                # THEN: One fresh judgment finds a persisted data change and raises the count.
                 self.assertEqual((fresh["reuse"], fresh["model_calls"], fresh["reviewer_count"]),
                                  ("none", 1, 2))

@@ -56,6 +56,28 @@ class EvidenceTest(AssessmentTestCase):
         # THEN: Only discussion is incomplete, which still prevents a recommendation.
         self.assert_incomplete_evidence(record, files=True, patches=True)
 
+    def test_hunk_lengths_must_match_even_when_file_totals_agree(self):
+        # GIVEN: Two replacements match GitHub's totals. The first hunk needs one context line.
+        self.github.files[0].update(additions=2, deletions=2)
+        header = self.github.diff.partition("@@")[0]
+        first = "@@ -1,2 +1,2 @@\n-old\n+new\n"
+        last = ("@@ -10 +10 @@\n-before\n\\ No newline at end of file\n"
+                "+after\n\\ No newline at end of file\n")
+
+        # WHEN: Only the first hunk's context varies.
+        for context in ("", " same\n extra\n", " same\n"):
+            with self.subTest(context=context):
+                self.github.diff = header + first + context + last
+                self.model.reset_mock()
+                record = self.assess()
+
+                # THEN: Only the complete patch reaches the model.
+                if context == " same\n":
+                    self.assertEqual(record["status"], "ok")
+                    self.model.assert_called_once()
+                else:
+                    self.assert_incomplete_evidence(record, files=True, patches=False)
+
     def test_unstacked_comparison_must_include_every_changed_file(self):
         self.github.pr["changed_files"] = 2
         self.assert_incomplete_evidence(self.assess(), files=False, patches=False)
@@ -151,7 +173,7 @@ class EvidenceTest(AssessmentTestCase):
         self.assertLessEqual(len(json.dumps(packet["guidance"])), 32_000)
         self.assertEqual([g["path"] for g in packet["guidance"]], ["AGENTS.md", "ffi/AGENTS.md"])
         self.assertIn("Shortened guidance: AGENTS.md", packet["gaps"])
-        self.assertTrue(packet["guidance"][0]["text"])
+        self.assertGreater(len(packet["guidance"][0]["text"]), 30_000)
         self.assertEqual(packet["guidance"][1]["text"], "short")
 
     def test_supplementary_context_records_omissions_and_stays_within_budget(self):
