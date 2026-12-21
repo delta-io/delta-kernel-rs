@@ -555,10 +555,7 @@ impl TableConfiguration {
     ) -> Result<Self> {
         // simplest case: no new P/M, just return the existing table configuration with new version
         if new_metadata.is_none() && new_protocol.is_none() {
-            return Ok(Self {
-                version: new_version,
-                ..table_configuration.clone()
-            });
+            return Ok(table_configuration.clone_at_version(new_version));
         }
 
         // note that while we could pick apart the protocol/metadata updates and validate them
@@ -572,28 +569,12 @@ impl TableConfiguration {
         )
     }
 
-    /// Creates a new [`TableConfiguration`] representing the table configuration immediately
-    /// after a commit.
-    ///
-    /// This method takes the current table configuration and produces a post-commit
-    /// configuration at the committed version. If the commit included new Protocol or Metadata
-    /// actions (e.g. ALTER TABLE), those are passed in and the configuration is rebuilt with
-    /// full validation. Otherwise the existing configuration is cloned with only the version
-    /// updated.
-    ///
-    /// Returns the new [`TableConfiguration`] at `new_version`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the new metadata/protocol combination fails
-    /// [`TableConfiguration::try_new`] validation (e.g., unsupported features, invalid schema).
-    pub(crate) fn new_post_commit(
-        table_configuration: &Self,
-        new_version: Version,
-        new_metadata: Option<Metadata>,
-        new_protocol: Option<Protocol>,
-    ) -> Result<Self> {
-        Self::try_new_from(table_configuration, new_metadata, new_protocol, new_version)
+    /// Returns a copy of this configuration with only its version changed.
+    pub(crate) fn clone_at_version(&self, version: Version) -> Self {
+        Self {
+            version,
+            ..self.clone()
+        }
     }
 
     /// Builds the structured statistics schemas for all indexed and extra-indexed columns.

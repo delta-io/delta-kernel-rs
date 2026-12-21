@@ -314,9 +314,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // The snapshot this transaction is based on. None for CREATE TABLE (no pre-existing table).
     // Use `read_snapshot()` to access; it returns an error if None.
     read_snapshot_opt: Option<SnapshotRef>,
-    // The table configuration that this commit will produce. For writes that don't change the
-    // config, this is cloned from the read snapshot; when the config changes (e.g. schema
-    // evolution), it is constructed separately with the new schema/protocol.
+    // The configuration this commit will produce. Protocol and metadata must exactly match the
+    // committed state, retaining the read snapshot's values when their actions are not emitted.
     effective_table_config: TableConfiguration,
     // Whether to emit a Protocol action. True for CREATE TABLE, false otherwise.
     should_emit_protocol: bool,
@@ -1388,7 +1387,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     /// Translates a commit response, retaining the transaction on recoverable failures.
     /// File statistics are computed only when the committer reports success. Without statistics,
-    /// the result contains maintenance counts but no post-commit snapshot.
+    /// the post-commit snapshot retains any base CRC without advancing it.
     fn translate_commit_result(
         self,
         commit_response: KernelResult<CommitResponse>,
@@ -1475,47 +1474,66 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         let parsed_commit = ParsedLogPath::parse_commit(file_meta)?;
         let commit_version = parsed_commit.version;
         let post_commit_stats = self.compute_post_commit_stats();
-        let post_commit_snapshot = match crc_delta {
-            Some(crc_delta) => {
-                let snapshot = match &self.read_snapshot_opt {
-                    Some(snap) => snap.new_post_commit(
-                        parsed_commit,
-                        crc_delta,
-                        #[cfg(feature = "adaptive-metadata-in-dev")]
-                        checkpoint_action,
-                    )?,
-                    None => {
-                        let log_root = self
-                            .effective_table_config
-                            .table_root()
-                            .join("_delta_log/")
-                            .map_err(KernelError::from)?;
-                        let log_segment =
-                            LogSegment::new_for_version_zero(log_root, parsed_commit)?;
-                        let crc = crc_delta.into_complete_crc(0).ok_or_else(|| {
-                            KernelError::internal_error(
-                                "CREATE TABLE CRC delta is missing protocol or metadata",
-                            )
-                        })?;
-                        Snapshot::new_with_crc(
-                            log_segment,
-                            self.effective_table_config,
-                            Some(Arc::new(crc)),
-                            true,  /* built_as_latest */
-                            false, /* skipped_new_checkpoints */
-                        )?
-                    }
-                };
-                Some(Arc::new(snapshot))
-            }
-            None => None,
-        };
+        // Snapshot construction is best-effort after a durable commit (see #2717).
+        let post_commit_snapshot = self
+            .build_post_commit_snapshot(
+                parsed_commit,
+                crc_delta,
+                #[cfg(feature = "adaptive-metadata-in-dev")]
+                checkpoint_action,
+            )
+            .map(Arc::new)
+            .inspect_err(|error| {
+                tracing::warn!(%error, commit_version, "Failed to build post-commit snapshot");
+            })
+            .ok();
 
         Ok(CommittedTransaction {
             commit_version,
             post_commit_stats,
             post_commit_snapshot,
         })
+    }
+
+    fn build_post_commit_snapshot(
+        self,
+        parsed_commit: ParsedLogPath,
+        crc_delta: Option<CrcDelta>,
+        #[cfg(feature = "adaptive-metadata-in-dev")] checkpoint_action: Option<CheckpointAction>,
+    ) -> Result<Snapshot> {
+        match &self.read_snapshot_opt {
+            Some(snapshot) => snapshot.new_post_commit(
+                parsed_commit,
+                &self.effective_table_config,
+                crc_delta,
+                #[cfg(feature = "adaptive-metadata-in-dev")]
+                checkpoint_action,
+            ),
+            None => {
+                let log_root = self
+                    .effective_table_config
+                    .table_root()
+                    .join("_delta_log/")
+                    .map_err(KernelError::from)?;
+                let log_segment = LogSegment::new_for_version_zero(log_root, parsed_commit)?;
+                let crc = crc_delta
+                    .map(|delta| {
+                        delta.into_complete_crc(0).ok_or_else(|| {
+                            KernelError::internal_error(
+                                "CREATE TABLE CRC delta is missing protocol or metadata",
+                            )
+                        })
+                    })
+                    .transpose()?;
+                Snapshot::new_with_crc(
+                    log_segment,
+                    self.effective_table_config,
+                    crc.map(Arc::new),
+                    true,  /* built_as_latest */
+                    false, /* skipped_new_checkpoints */
+                )
+            }
+        }
     }
 
     fn compute_post_commit_stats(&self) -> PostCommitStats {
@@ -1614,7 +1632,7 @@ pub struct PostCommitStats {
 ///
 /// The commit result can be one of the following:
 /// - [`CommitResult::Committed`]: the transaction was successfully committed. [PostCommitStats] and
-///   in the future a post-commit snapshot can be obtained from the committed transaction.
+///   a post-commit snapshot can be obtained from the committed transaction.
 /// - [`CommitResult::Conflicted`]: the transaction conflicted with an existing version. This
 ///   transcation must be rebased before retrying. (currently no rebase APIs exist, caller must
 ///   create new txn)
@@ -1667,9 +1685,8 @@ impl<STATE: std::fmt::Debug, MODE: ExecutionMode> CommitResult<STATE, MODE> {
     }
 }
 
-/// This is the result of a successfully committed [Transaction]. One can retrieve the
-/// [post_commit_stats], [commit version], and optionally the [post-commit snapshot] from this
-/// struct.
+/// The result of a successfully committed [Transaction], including [post_commit_stats],
+/// the [commit version], and a [post-commit snapshot] when snapshot construction succeeds.
 ///
 /// [post_commit_stats]: Self::post_commit_stats
 /// [commit version]: Self::commit_version
@@ -1680,10 +1697,7 @@ pub struct CommittedTransaction {
     commit_version: Version,
     /// The [`PostCommitStats`] for this transaction.
     post_commit_stats: PostCommitStats,
-    /// The [`SnapshotRef`] of the table after this transaction was committed.
-    ///
-    /// This is optional to allow incremental development of new features (e.g., table creation,
-    /// transaction retries) without blocking on implementing post-commit snapshot support.
+    /// The post-commit snapshot, or `None` if snapshot construction failed.
     post_commit_snapshot: Option<SnapshotRef>,
 }
 
@@ -1698,7 +1712,10 @@ impl CommittedTransaction {
         &self.post_commit_stats
     }
 
-    /// The [`SnapshotRef`] of the table after this transaction was committed.
+    /// Returns the post-commit snapshot, or `None` if snapshot construction failed.
+    ///
+    /// The transaction is committed in either case. If no snapshot is available, load one with
+    /// [`Snapshot::builder_for`] at [`Self::commit_version`].
     pub fn post_commit_snapshot(&self) -> Option<&SnapshotRef> {
         self.post_commit_snapshot.as_ref()
     }
@@ -4098,15 +4115,25 @@ mod tests {
     }
 
     #[rstest]
-    #[case::commit("00000000000000000042.json", Some(42))]
-    #[case::invalid_path("invalid.json", None)]
-    #[case::checkpoint("00000000000000000042.checkpoint.parquet", None)]
-    fn commits_without_file_stats_use_committer_metadata(
+    #[case::commit("00000000000000000001.json", Ok((1, true)))]
+    #[case::staged_commit(
+        "_staged_commits/00000000000000000001.550e8400-e29b-41d4-a716-446655440000.json",
+        Ok((1, true))
+    )]
+    #[case::nonconsecutive_commit("00000000000000000042.json", Ok((42, false)))]
+    #[case::invalid_path("invalid.json", Err("Invalid log path"))]
+    #[case::checkpoint(
+        "00000000000000000042.checkpoint.parquet",
+        Err("Expected a commit path")
+    )]
+    fn commits_use_committer_metadata(
         #[case] filename: &str,
-        #[case] expected_version: Option<Version>,
+        #[case] expected: std::result::Result<(Version, bool), &str>,
+        #[values(false, true)] with_crc_delta: bool,
     ) -> Result<()> {
-        // GIVEN: A committer returns metadata without file statistics for a post-commit snapshot.
+        // GIVEN: A committer returns metadata and an optional CRC delta is available.
         let (_engine, txn, _tempdir) = create_existing_table_txn()?;
+        let expected_stats = txn.compute_post_commit_stats();
         let file_meta = FileMeta {
             location: txn
                 .effective_table_config
@@ -4116,22 +4143,47 @@ mod tests {
             last_modified: 0,
             size: 0,
         };
+        let expected_location = file_meta.location.clone();
 
-        // WHEN: Commit metadata is translated without constructing a snapshot.
+        // WHEN: The successful commit response is translated into a committed transaction.
         let result = txn.into_committed(
             file_meta,
-            None,
+            with_crc_delta.then(CrcDelta::default),
             #[cfg(feature = "adaptive-metadata-in-dev")]
             None,
         );
 
-        // THEN: Valid commit paths determine the version; invalid or non-commit paths fail.
-        if let Some(expected_version) = expected_version {
-            let committed = result?;
-            assert_eq!(committed.commit_version(), expected_version);
-            assert!(committed.post_commit_snapshot().is_none());
-        } else {
-            assert!(result.is_err());
+        // THEN: Valid commit paths preserve success even when a version gap prevents a snapshot.
+        match expected {
+            Ok((expected_version, expect_snapshot)) => {
+                let committed = result?;
+                assert_eq!(committed.commit_version(), expected_version);
+                assert_eq!(
+                    committed.post_commit_stats().commits_since_checkpoint,
+                    expected_stats.commits_since_checkpoint,
+                );
+                assert_eq!(
+                    committed.post_commit_stats().commits_since_log_compaction,
+                    expected_stats.commits_since_log_compaction,
+                );
+                assert_eq!(committed.post_commit_snapshot().is_some(), expect_snapshot);
+                if let Some(snapshot) = committed.post_commit_snapshot() {
+                    assert_eq!(snapshot.version(), expected_version);
+                    assert!(snapshot.is_built_as_latest());
+                    assert_eq!(
+                        snapshot
+                            .log_segment()
+                            .listed
+                            .latest_commit_file
+                            .as_ref()
+                            .unwrap()
+                            .location
+                            .location,
+                        expected_location,
+                    );
+                }
+            }
+            Err(message) => assert_result_error_with_message(result, message),
         }
         Ok(())
     }

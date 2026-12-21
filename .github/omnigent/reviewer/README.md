@@ -125,22 +125,34 @@ GitHub App (for example, `delta-kernel-final-review`) with webhooks disabled and
 Read and write**, installed on this repository. Set the Actions variable `FINAL_REVIEW_APP_ID` to
 the App's **client ID**. Create the GitHub Environment `final-review`, restrict its deployment
 branches to the default branch, and store the App's PEM private key there as
-`FINAL_REVIEW_APP_KEY`. Only the `approve` job runs in that Environment. The workflow reuses the AI
-gateway configuration and `AI_REVIEW_ALLOWLIST`. Enable stale approval dismissal in branch
-protection if a new push should invalidate approvals (this repository does not enforce this as it
-breaks the "approval with nits" workflow); code-owner review is still required.
+`FINAL_REVIEW_APP_KEY`. Only the `approve` and `dismiss` jobs run in that Environment. The
+workflow reuses the AI gateway configuration and `AI_REVIEW_ALLOWLIST`. Pushing a new commit
+(`synchronize`) to a PR targeting the default branch automatically dismisses stale approvals from
+this App while leaving human approvals intact (preserving this repository's "approval with nits"
+workflow without enabling global stale approval dismissal in branch protection; if branch
+protection restricts review dismissal, both `github-actions[bot]` and the verdict App must be
+permitted to dismiss). PRs
+targeting non-default branches can still be approved by `/verdict`, but do not get automatic
+push-time dismissal. Code-owner review is still required.
 
 Post `/verdict` on its own line (requires write-or-higher permission or an allowlist entry), or
 dispatch the workflow with `pr` (requires write-or-higher permission). Both fail at once if
-`FINAL_REVIEW_APP_ID` is unset. Run `/review` first if the current head has no completed review. A
-`/verdict` comment runs from the default branch, so it works for PRs that target other branches; a
-manual dispatch must itself run on the default branch.
+`FINAL_REVIEW_APP_ID` is unset. `ai-review.yml` also calls `ai-verdict.yml` automatically whenever
+a review completes with zero Blockers and zero Should Fixes (including incremental,
+`metadata_only`, and `unchanged` reviews); auto-triggered runs stay quiet on withhold and log
+reasons in Actions, while explicit `/verdict` comments and manual dispatches post a PR
+Conversation comment. When neither code nor PR title/description changed since the last completed
+review (`unchanged`), `/review` skips running Omnigent completely and hands straight off to
+`ai-verdict.yml` if the prior review had zero Blockers and zero Should Fixes. Run `/review` first
+if the current head has no completed review. A `/verdict` comment runs from the default branch, so
+it works for PRs that target other branches; a manual dispatch must itself run on the default
+branch.
 
 ```mermaid
 flowchart TD
-    A["/verdict comment or workflow_dispatch"] --> B["authorize: permission or allowlist, App configured"]
+    A["/verdict, workflow_dispatch, or clean ai-review.yml (0 Blockers, 0 Should Fix)"] --> B["authorize: permission/allowlist or caller, App configured"]
     B --> C["verify (read-only): open non-draft PR with completed AI review on head and base?"]
-    C -->|"no, stacked, or open Blockers / Should Fixes"| R["report: post Not Approved comment"]
+    C -->|"no, stacked, or open Blockers / Should Fixes"| R["report: post Not Approved comment (skipped on auto-run)"]
     C -->|yes| D["All review threads resolved?"]
     D -->|no| R
     D -->|yes| E["Tool-free claude -p checks every feedback entry against patch, source, title, description"]
@@ -148,6 +160,9 @@ flowchart TD
     E -->|verified| F["approve (environment final-review): recheck PR and discussion"]
     F -->|changed| G["Job fails"]
     F -->|unchanged| H["App APPROVE pinned to head commit"]
+    P["New commit pushed (synchronize)"] --> Q["check-stale-approval (read-only): any stale Bot APPROVE?"]
+    Q -->|no| S["Skip dismiss"]
+    Q -->|yes| T["dismiss (environment final-review): dismiss only this App's stale APPROVE"]
 ```
 
 | Job | Token and secrets | Responsibility |
@@ -156,6 +171,8 @@ flowchart TD
 | `verify` | Read-only `GITHUB_TOKEN`, gateway key | Run the checks below and emit a fingerprint or a failure comment. |
 | `report` | `pull-requests: write`, no secrets, no checkout | Post the Not Approved Conversation comment. |
 | `approve` | `final-review` Environment App key | Recheck, then submit the approval. |
+| `check-stale-approval` | Read-only `GITHUB_TOKEN`, no secrets | Check on `synchronize` whether any Bot has a stale approval. |
+| `dismiss` | `final-review` Environment App slug + `pull-requests: write` | Dismiss only this App's stale approvals on new commits. |
 
 The `verify` job requires the newest trusted AI review comment for the PR's current head, full
 or incremental, to be complete with zero Blockers and zero Should Fixes; Nits do not block, but
@@ -185,13 +202,14 @@ The model still judges whether a comment asks for any fix (`no_request`), whethe
 conversation or review comment asks for a code change or a metadata change, and whether quoted
 code substantively satisfies a request. Conversation comments and review bodies have no
 thread-resolution state, so these judgments are what clear them. Human `CHANGES_REQUESTED`
-reviews and code-owner approvals remain enforced by branch protection. The `approve` job
-rechecks the title, description, discussion and commit, then submits an approval pinned to that
-SHA. Concurrent approvals for one PR are serialized.
+reviews and code-owner approvals remain enforced by branch protection. The `approve` job rechecks the title, description, discussion and commit, submits an approval
+pinned to that SHA, and re-reads the live PR head (self-dismissing the approval and failing the job
+if the head moved or cannot be confirmed). Concurrent approvals for one PR are serialized.
 
 When `verify` withholds approval, `report` posts a comment with the reason and links to each open
 thread or unsubstantiated comment; trusted bot comments of this kind are ignored by later runs.
-An App approval is a point-in-time assessment: a later failed `/verdict` says so in its comment
+An App approval is a point-in-time assessment: pushing a new commit dismisses stale App approvals
+on default-branch PRs, whereas a later failed `/verdict` on the same commit says so in its comment
 but does not revoke an earlier approval, so check the latest discussion before merging.
 After fixing what the comment lists, post `/verdict` again. Changed code needs a fresh
 `/review` first.
@@ -497,7 +515,8 @@ The first match determines the review mode.
 | /review full or manual full override? ----------------> full (explicit_full)                |
 | No trusted completed review? -------------------------> full (no_baseline)                  |
 | Different base? --------------------------------------> full (base_changed)                 |
-| Same head? -------------------------------------------> metadata_only (unchanged_revision)  |
+| Same head and same title/description hash? -----------> unchanged (skip Omnigent)           |
+| Same head (title/description changed or no hash)? ----> metadata_only (unchanged_revision)  |
 +---------------------------------------------------------------------------------------------+
                                                | same base, new head
                                                v
