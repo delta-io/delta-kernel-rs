@@ -705,6 +705,35 @@ impl Snapshot {
         })
     }
 
+    /// This snapshot holding `crc`, which must be at its version.
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn with_crc(&self, crc: Arc<Crc>) -> Result<Self> {
+        require!(
+            crc.version == self.version(),
+            Error::Kernel(KernelError::internal_error(format!(
+                "Cannot attach the CRC of version {} to the snapshot of version {}",
+                crc.version,
+                self.version()
+            )))
+        );
+        let crc = Self::validate_configuration_and_crc(
+            &self.log_segment,
+            &self.table_configuration,
+            Some(crc),
+        )?;
+        Ok(Self::new_with_validated_crc(
+            self.log_segment.clone(),
+            self.table_configuration.clone(),
+            crc,
+            self.built_as_latest,
+            self.skipped_new_checkpoints,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            self.checkpoint_action.get().cloned().flatten(),
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            LastManifestCommitResolution::Unresolved,
+        ))
+    }
+
     /// Creates a new [`Snapshot`] representing the table state immediately after a commit.
     ///
     /// Appends the newly committed file to this snapshot's log segment and bumps the version,
@@ -1462,7 +1491,7 @@ impl Snapshot {
     /// - `Ok(None)` - ICT is not enabled
     /// - `Err(...)` - ICT is enabled but cannot be read, or enablement version is invalid
     #[instrument(parent = &self.span, name = "snap.get_ict", skip_all, err)]
-    fn get_in_commit_timestamp(&self, engine: &dyn Engine) -> KernelResult<Option<i64>> {
+    pub(crate) fn get_in_commit_timestamp(&self, engine: &dyn Engine) -> KernelResult<Option<i64>> {
         // Get ICT enablement info and check if we should read ICT for this version
         let enablement = self
             .table_configuration()

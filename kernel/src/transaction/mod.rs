@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(feature = "declarative-plans")]
+use std::sync::OnceLock;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -13,16 +15,17 @@ use crate::actions::{
 use crate::committer::{
     CommitMetadata, CommitProtocolMetadata, CommitResponse, CommitType, Committer,
 };
-use crate::crc::{CrcDelta, FileStatsDelta};
+use crate::crc::{Crc, CrcDelta, FileStatsDelta};
 use crate::error::{DeltaError, KernelError};
 use crate::expressions::ColumnName;
 use crate::log_segment::LogSegment;
 use crate::metrics::{CommitFailureReason, MetricId};
 use crate::path::{LogRoot, ParsedLogPath};
 #[cfg(feature = "declarative-plans")]
-use crate::scan::log_replay::DELETION_VECTOR_NAME;
-use crate::scan::log_replay::STATS_NAME;
+#[cfg(feature = "declarative-plans")]
+use crate::plans::{PlanExecutor, RelationRef};
 pub use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, TAGS_NAME};
+use crate::scan::log_replay::{DELETION_VECTOR_NAME, STATS_NAME};
 use crate::schema::collation_utils::valid_versioned_collation_identifier;
 use crate::schema::void_utils::validate_schema_for_write;
 use crate::schema::{
@@ -68,6 +71,7 @@ mod declarative;
 mod domain_metadata;
 mod exec_mode;
 mod imperative;
+pub(crate) use imperative::NEW_DELETION_VECTOR_NAME;
 mod operation;
 #[cfg(test)]
 mod test_utils;
@@ -772,6 +776,17 @@ struct NonfileCommitActions {
     set_transactions: Vec<SetTransaction>,
 }
 
+/// A commit's file statistics, as the commit path hands them to the post-commit CRC.
+enum CommitFileStats {
+    /// Computed while committing. Without them, the post-commit snapshot carries the read
+    /// snapshot's CRC without advancing it.
+    Computed(Option<FileStatsDelta>),
+    /// Left to [`CommittedTransaction::incremental_crc_over_committed_actions`], which aggregates
+    /// these committed actions other than `commitInfo`.
+    #[cfg(feature = "declarative-plans")]
+    Deferred(Option<RelationRef>),
+}
+
 /// Commit state used to compute success metrics and build the post-commit CRC and snapshot.
 struct PostCommitInputs {
     commit_info: CommitInfo,
@@ -1394,7 +1409,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         post_commit_inputs: PostCommitInputs,
         prepare_duration: Duration,
         committer_duration: Duration,
-        compute_file_stats: impl FnOnce(&Self) -> KernelResult<Option<FileStatsDelta>>,
+        compute_file_stats: impl FnOnce(&Self) -> KernelResult<CommitFileStats>,
     ) -> Result<CommitResult<STATE, MODE>> {
         match commit_response {
             Ok(CommitResponse::Committed { file_meta }) => {
@@ -1408,18 +1423,40 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                 // TODO(#2717): the commit already succeeded atomically; the post-commit `?`
                 //              below must not fail the txn (and must not mislabel the metric).
                 let file_stats = compute_file_stats(&self)?;
+                let computed = match &file_stats {
+                    CommitFileStats::Computed(file_stats) => file_stats.as_ref(),
+                    #[cfg(feature = "declarative-plans")]
+                    CommitFileStats::Deferred(_) => None,
+                };
                 self.record_commit_success_metrics(
-                    file_stats.as_ref(),
+                    computed,
                     num_dv_updates,
                     prepare_duration,
                     committer_duration,
                 );
-                let crc_delta = file_stats
-                    .map(|file_stats| self.build_crc_delta(file_stats, commit_info, dm_changes))
-                    .transpose()?;
+                let (crc_delta, deferred) = match file_stats {
+                    CommitFileStats::Computed(file_stats) => (
+                        file_stats
+                            .map(|file_stats| {
+                                self.build_crc_delta(file_stats, commit_info, dm_changes)
+                            })
+                            .transpose()?,
+                        None,
+                    ),
+                    #[cfg(feature = "declarative-plans")]
+                    CommitFileStats::Deferred(actions) => {
+                        let delta = self.build_crc_delta(
+                            FileStatsDelta::default(),
+                            commit_info,
+                            dm_changes,
+                        )?;
+                        (None, Some((delta, actions)))
+                    }
+                };
                 Ok(CommitResult::Committed(self.into_committed(
                     file_meta,
                     crc_delta,
+                    deferred,
                     #[cfg(feature = "adaptive-metadata-in-dev")]
                     checkpoint_action,
                 )?))
@@ -1465,14 +1502,28 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         );
     }
 
+    /// `deferred` holds a declarative commit's CRC changes without file statistics and its
+    /// committed actions, for [`CommittedTransaction::incremental_crc_over_committed_actions`].
     fn into_committed(
         self,
         file_meta: FileMeta,
         crc_delta: Option<CrcDelta>,
+        deferred: Option<(CrcDelta, Option<crate::plans::RelationRef>)>,
         #[cfg(feature = "adaptive-metadata-in-dev")] checkpoint_action: Option<CheckpointAction>,
     ) -> Result<CommittedTransaction> {
         let parsed_commit = ParsedLogPath::parse_commit(file_meta)?;
         let commit_version = parsed_commit.version;
+        #[cfg(feature = "declarative-plans")]
+        let committed_actions =
+            deferred.map(
+                |(delta, actions)| crate::crc::declarative::CommittedActions {
+                    version: commit_version,
+                    actions,
+                    delta,
+                },
+            );
+        #[cfg(not(feature = "declarative-plans"))]
+        let _ = deferred;
         let post_commit_stats = self.compute_post_commit_stats();
         // Snapshot construction is best-effort after a durable commit (see #2717).
         let post_commit_snapshot = self
@@ -1492,6 +1543,10 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             commit_version,
             post_commit_stats,
             post_commit_snapshot,
+            #[cfg(feature = "declarative-plans")]
+            committed_actions,
+            #[cfg(feature = "declarative-plans")]
+            crc_snapshot: OnceLock::new(),
         })
     }
 
@@ -1588,13 +1643,16 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                 .should_emit_metadata
                 .then(|| self.effective_table_config.metadata().clone()),
             domain_metadata,
+            domain_metadata_unknown: false,
             set_transactions,
+            set_transactions_unknown: false,
             in_commit_timestamp: commit_info.in_commit_timestamp,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit: commit_info.last_manifest_commit,
             is_incremental_safe,
             unsupported_operation: (!is_incremental_safe)
                 .then(|| self.operation.as_str().to_string()),
+            invalid_file_stats: None,
         })
     }
 
@@ -1699,6 +1757,12 @@ pub struct CommittedTransaction {
     post_commit_stats: PostCommitStats,
     /// The post-commit snapshot, or `None` if snapshot construction failed.
     post_commit_snapshot: Option<SnapshotRef>,
+    /// What a declarative commit keeps to compute its CRC on request.
+    #[cfg(feature = "declarative-plans")]
+    committed_actions: Option<crate::crc::declarative::CommittedActions>,
+    /// The post-commit snapshot with the CRC at the committed version, once computed.
+    #[cfg(feature = "declarative-plans")]
+    crc_snapshot: OnceLock<SnapshotRef>,
 }
 
 impl CommittedTransaction {
@@ -1716,8 +1780,64 @@ impl CommittedTransaction {
     ///
     /// The transaction is committed in either case. If no snapshot is available, load one with
     /// [`Snapshot::builder_for`] at [`Self::commit_version`].
+    ///
+    /// After a declarative commit, it carries the read snapshot's CRC without advancing it: see
+    /// [`Self::incremental_crc_over_committed_actions`].
     pub fn post_commit_snapshot(&self) -> Option<&SnapshotRef> {
         self.post_commit_snapshot.as_ref()
+    }
+
+    /// The CRC at the committed version, if known: the one an imperative commit advanced, or the
+    /// one [`Self::incremental_crc_over_committed_actions`] computed.
+    pub fn crc(&self) -> Option<&Crc> {
+        #[cfg(feature = "declarative-plans")]
+        if let Some(snapshot) = self.crc_snapshot.get() {
+            return snapshot.crc_at_version().map(AsRef::as_ref);
+        }
+        self.post_commit_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.crc_at_version())
+            .map(AsRef::as_ref)
+    }
+
+    /// Advances `base`, the CRC at the version before this declarative commit, over the actions
+    /// the commit wrote, and returns the post-commit snapshot holding the resulting CRC. A plan
+    /// on `executor` aggregates the actions; the commit's transactions, domains, protocol,
+    /// metadata and in-commit timestamp come from the transaction. Pass `None` as `base` for the
+    /// commit that created the table.
+    ///
+    /// The result is cached: later calls return it without running the plan again, whatever
+    /// their arguments, and [`Self::crc`] returns its CRC.
+    ///
+    /// Like an imperative commit's, the file counts are `base`'s plus the commit's adds minus its
+    /// removes, so they are only as exact as `base` and the commit's assumption that every add is
+    /// a new file and every remove a live one. An operation that isn't incremental-safe makes the
+    /// file statistics indeterminate.
+    ///
+    /// Fails for an imperative commit, whose post-commit snapshot already holds its CRC, for a
+    /// `base` at another version, and for a committed file action with an invalid size or DV.
+    #[cfg(feature = "declarative-plans")]
+    pub fn incremental_crc_over_committed_actions(
+        &self,
+        executor: &dyn PlanExecutor,
+        base: Option<&Crc>,
+        limits: &crate::crc::declarative::CrcLimits,
+    ) -> Result<SnapshotRef> {
+        if let Some(snapshot) = self.crc_snapshot.get() {
+            return Ok(Arc::clone(snapshot));
+        }
+        let (Some(committed), Some(snapshot)) =
+            (&self.committed_actions, &self.post_commit_snapshot)
+        else {
+            return Err(KernelError::ChecksumWriteUnsupported(
+                "Only a declarative commit computes its CRC from its committed actions".to_owned(),
+            )
+            .into());
+        };
+        let crc =
+            crate::crc::declarative::committed_actions_crc(executor, committed, base, limits)?;
+        let snapshot = Arc::new(snapshot.with_crc(Arc::new(crc))?);
+        Ok(Arc::clone(self.crc_snapshot.get_or_init(|| snapshot)))
     }
 }
 
@@ -4104,7 +4224,7 @@ mod tests {
             Duration::ZERO,
             |_| {
                 computed.set(true);
-                Ok(Some(FileStatsDelta::default()))
+                Ok(CommitFileStats::Computed(Some(FileStatsDelta::default())))
             },
         );
 
@@ -4149,6 +4269,7 @@ mod tests {
         let result = txn.into_committed(
             file_meta,
             with_crc_delta.then(CrcDelta::default),
+            None,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             None,
         );
