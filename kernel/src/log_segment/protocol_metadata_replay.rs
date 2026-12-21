@@ -32,6 +32,7 @@ use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::expressions::{Expression, lit};
 #[cfg(feature = "declarative-plans")]
 use crate::expressions::{Predicate, col};
+use crate::log_replay::ActionsBatch;
 use crate::metrics::ProtocolMetadataSource;
 use crate::path::ParsedLogPath;
 #[cfg(feature = "declarative-plans")]
@@ -371,45 +372,15 @@ impl LogSegment {
         let checkpoint = self
             .create_checkpoint_stream(engine, checkpoint_schema, options)?
             .actions;
-        let batches = commits
-            .chain(checkpoint)
-            // An empty batch has no file path from which to derive a commit version.
-            // TODO(#4101): Handle empty batch of EngineData in kernel-rs, then remove this filter.
-            .filter(|batch| match batch {
-                Ok(batch) => !batch.actions.is_empty(),
-                Err(_) => true,
-            });
-        Ok(batches.map(move |batch| {
-            let batch = batch?;
-            // A log file's versions are parsed from its `_file`; a checkpoint batch uses the
-            // constant.
-            let log_path = batch
-                .is_log_batch
-                .then(|| batch_log_path(batch.actions.as_ref()))
-                .transpose()?;
-            let rank_version = match &log_path {
-                Some(path) => version_as_i64(path.last_version())?,
-                None => checkpoint_version.ok_or_else(|| {
-                    KernelError::internal_error("checkpoint batch without a version")
-                })?,
-            };
-            // Only commit files carry the checkpoint action and `commitInfo`; log compactions carry
-            // neither.
-            #[cfg(feature = "adaptive-metadata-in-dev")]
-            let commit_version = log_path
-                .filter(|path| path.is_commit())
-                .map(|path| version_as_i64(path.version))
-                .transpose()?;
-            Ok(VersionedBatch {
-                protocol_version: Some(rank_version),
-                metadata_version: Some(rank_version),
+        let batches = commits.chain(checkpoint).map(move |batch| {
+            VersionedBatch::from_file(
+                batch?,
+                checkpoint_version,
                 #[cfg(feature = "adaptive-metadata-in-dev")]
-                checkpoint_commit_version: commit_version,
-                #[cfg(feature = "adaptive-metadata-in-dev")]
-                commit_info_version: commit_version.filter(|v| *v == end_version),
-                actions: batch.actions,
-            })
-        }))
+                end_version,
+            )
+        });
+        Ok(batches.flatten_ok())
     }
 
     /// The commit cover, newest first. When a log compaction covers the newest commit, that commit
@@ -932,6 +903,45 @@ struct VersionedBatch {
     actions: Box<dyn EngineData>,
 }
 
+impl VersionedBatch {
+    /// Tags a file batch for replay. Empty batches have no actions to rank and no first row
+    /// from which to read `_file`.
+    fn from_file(
+        batch: ActionsBatch,
+        checkpoint_version: Option<i64>,
+        #[cfg(feature = "adaptive-metadata-in-dev")] end_version: i64,
+    ) -> KernelResult<Option<Self>> {
+        if batch.actions.is_empty() {
+            return Ok(None);
+        }
+
+        let log_path = batch
+            .is_log_batch
+            .then(|| batch_log_path(batch.actions.as_ref()))
+            .transpose()?;
+        let rank_version = match &log_path {
+            Some(path) => version_as_i64(path.last_version())?,
+            None => checkpoint_version
+                .ok_or_else(|| KernelError::internal_error("checkpoint batch without a version"))?,
+        };
+        // Log compactions carry neither the checkpoint action nor `commitInfo`.
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        let commit_version = log_path
+            .filter(|path| path.is_commit())
+            .map(|path| version_as_i64(path.version))
+            .transpose()?;
+        Ok(Some(Self {
+            protocol_version: Some(rank_version),
+            metadata_version: Some(rank_version),
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            checkpoint_commit_version: commit_version,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            commit_info_version: commit_version.filter(|v| *v == end_version),
+            actions: batch.actions,
+        }))
+    }
+}
+
 /// The newest Protocol and Metadata across `newer` and `batches`, stopping when
 /// [`PmCandidate::can_stop_after`] allows.
 fn resolve_pm_batches(
@@ -948,7 +958,7 @@ fn resolve_pm_batches(
     Ok(resolved)
 }
 
-/// Parses the log file a batch came from out of its `_file` metadata column.
+/// Parses the log path from the first row of a nonempty batch's `_file` metadata column.
 fn batch_log_path(data: &dyn EngineData) -> KernelResult<ParsedLogPath<Url>> {
     #[derive(Default)]
     struct FilePathVisitor {
@@ -1406,12 +1416,53 @@ mod tests {
         use rstest::rstest;
         use test_utils::assert_result_error_with_message;
 
+        use super::super::VersionedBatch;
+        use crate::arrow::array::{ArrayRef, StringArray};
         use crate::arrow::record_batch::RecordBatch;
         use crate::engine::arrow_conversion::TryIntoArrow as _;
         use crate::engine::arrow_data::ArrowEngineData;
+        use crate::log_replay::ActionsBatch;
         use crate::unit_test_utils::load_test_table;
         use crate::unit_test_utils::recording_reads::RecordingReads;
-        use crate::{EngineData, KernelError};
+        use crate::{EngineData, KernelError, KernelResult};
+
+        fn version_file_batch(
+            column: &str,
+            values: Vec<Option<&str>>,
+            is_log_batch: bool,
+        ) -> KernelResult<Option<VersionedBatch>> {
+            let values: ArrayRef = Arc::new(StringArray::from(values));
+            let batch = RecordBatch::try_from_iter([(column, values)]).unwrap();
+            VersionedBatch::from_file(
+                ActionsBatch::new(Box::new(ArrowEngineData::new(batch)), is_log_batch),
+                /* checkpoint_version */ None,
+                #[cfg(feature = "adaptive-metadata-in-dev")]
+                1, /* end_version */
+            )
+        }
+
+        #[rstest]
+        #[case::commit("_file", true)]
+        #[case::commit_without_file("other", true)]
+        #[case::checkpoint("other", false)]
+        fn empty_batch_has_no_version(#[case] column: &str, #[case] is_log_batch: bool) {
+            let batch = version_file_batch(column, vec![], is_log_batch).unwrap();
+            assert!(batch.is_none());
+        }
+
+        #[rstest]
+        #[case::missing("other", Some("unused"), "_file not found")]
+        #[case::null("_file", None, "commit batch missing _file column")]
+        #[case::invalid_url("_file", Some("bad url"), "batch has invalid _file")]
+        #[case::non_log("_file", Some("file:///data.parquet"), "batch from non-log file")]
+        fn nonempty_commit_requires_valid_file(
+            #[case] column: &str,
+            #[case] file: Option<&str>,
+            #[case] error: &str,
+        ) {
+            let result = version_file_batch(column, vec![file], true /* is_log_batch */);
+            assert_result_error_with_message(result, error);
+        }
 
         #[rstest]
         #[case::before_actions(false)]
