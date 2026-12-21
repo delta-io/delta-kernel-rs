@@ -779,6 +779,7 @@ fn struct_data_decoder(
 /// Expose a `macro_rules!` declaration as a public macro at its declaration site.
 ///
 /// The macro's crate-root implementation is exported under a doc-hidden generated name.
+/// An explicit `#[doc(hidden)]` also hides the declaration-site re-export.
 /// Other item types and macros already marked `#[macro_export]` produce a compile error.
 ///
 /// ```
@@ -814,6 +815,7 @@ fn struct_data_decoder(
 /// #[doc(hidden)]
 /// macro_rules! __identity_<hash> { ... }
 ///
+/// #[allow(unused_imports)]
 /// #[doc(inline)]
 /// pub use __identity_<hash> as identity;
 /// ```
@@ -921,12 +923,23 @@ fn make_macro_api(
     }
 
     let implementation_name = hidden_macro_name(&item, &public_name);
+    let reexport_doc = item
+        .attrs
+        .iter()
+        .find(|attr| {
+            matches!(&attr.meta, Meta::List(meta)
+                if meta.path.is_ident("doc") && meta.tokens.to_string() == "hidden")
+        })
+        .cloned()
+        .unwrap_or_else(|| syn::parse_quote!(#[doc(inline)]));
     item.ident = Some(implementation_name.clone());
     item.attrs.push(macro_export);
     item.attrs.push(syn::parse_quote!(#[doc(hidden)]));
 
+    // The generated alias may be unused while an internal API's feature is disabled.
     let reexport: Item = syn::parse_quote! {
-        #[doc(inline)]
+        #[allow(unused_imports)]
+        #reexport_doc
         pub(crate) use #implementation_name as #public_name;
     };
 
@@ -1014,9 +1027,11 @@ mod tests {
         hidden_macro_name(item, item.ident.as_ref().unwrap())
     }
 
-    fn identity_macro() -> Item {
+    fn identity_macro(hidden: bool) -> Item {
+        let hidden_attr = hidden.then(|| quote!(#[doc(hidden)]));
         parse_quote! {
             #[doc = "Returns its argument."]
+            #hidden_attr
             macro_rules! identity {
                 ($value:expr) => {
                     $value
@@ -1049,12 +1064,21 @@ mod tests {
         assert!(output.contains("attribute rejected item"));
     }
 
-    #[test]
-    fn pub_macro_generates_complete_macro_rules_api() {
-        let input = identity_macro();
+    #[rstest]
+    #[case::visible(false)]
+    #[case::hidden(true)]
+    fn pub_macro_generates_complete_macro_rules_api(#[case] hidden: bool) {
+        let input = identity_macro(hidden);
         let implementation_name = implementation_name(&input);
+        let hidden_attr = hidden.then(|| quote!(#[doc(hidden)]));
+        let reexport_doc = if hidden {
+            quote!(#[doc(hidden)])
+        } else {
+            quote!(#[doc(inline)])
+        };
         let expected = quote! {
             #[doc = "Returns its argument."]
+            #hidden_attr
             #[macro_export]
             #[doc(hidden)]
             macro_rules! #implementation_name {
@@ -1063,7 +1087,8 @@ mod tests {
                 };
             }
 
-            #[doc(inline)]
+            #[allow(unused_imports)]
+            #reexport_doc
             pub use #implementation_name as identity;
         };
 
@@ -1073,12 +1098,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn internal_api_generates_complete_macro_rules_api() {
-        let input = identity_macro();
+    #[rstest]
+    #[case::visible(false)]
+    #[case::hidden(true)]
+    fn internal_api_generates_complete_macro_rules_api(#[case] hidden: bool) {
+        let input = identity_macro(hidden);
         let implementation_name = implementation_name(&input);
+        let hidden_attr = hidden.then(|| quote!(#[doc(hidden)]));
+        let reexport_doc = if hidden {
+            quote!(#[doc(hidden)])
+        } else {
+            quote!(#[doc(inline)])
+        };
         let expected = quote! {
             #[doc = "Returns its argument."]
+            #hidden_attr
             #[cfg_attr(feature = "internal-api", macro_export)]
             #[doc(hidden)]
             macro_rules! #implementation_name {
@@ -1088,11 +1122,13 @@ mod tests {
             }
 
             #[cfg(feature = "internal-api")]
-            #[doc(inline)]
+            #[allow(unused_imports)]
+            #reexport_doc
             pub use #implementation_name as identity;
 
             #[cfg(not(feature = "internal-api"))]
-            #[doc(inline)]
+            #[allow(unused_imports)]
+            #reexport_doc
             pub(crate) use #implementation_name as identity;
         };
 
