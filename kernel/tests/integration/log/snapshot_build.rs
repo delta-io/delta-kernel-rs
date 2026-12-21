@@ -269,7 +269,7 @@ async fn snapshot_schema_without_field_metadata(
     min_reader_version: 4,
     reader_features: &[],
     writer_features: &[],
-    expected_error: Some("Unsupported minimum reader version 4"),
+    expected_error: Some("Unsupported minimum reader version 4 (table minimum writer version 7)"),
 })]
 // Adaptive metadata tables load, so a bare declaration fails the feature's requirements instead.
 #[case::adaptive_metadata(SnapshotLoadProtocolCase {
