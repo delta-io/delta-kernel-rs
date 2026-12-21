@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
+use tracing::warn;
 use url::Url;
 
 use crate::engine_data::{FilteredEngineData, GetData, RowVisitor, TypedGetData as _};
@@ -330,8 +331,8 @@ impl Iterator for IncrementalScanStream {
 }
 
 impl IncrementalScanStream {
-    /// Drain any unread batches, then return the live file-key sets without applying
-    /// cross-snapshot dedup. Consumers can intersect these against whatever base
+    /// Drain any unread batches, then return the live file-key sets and per-Remove stats
+    /// without applying cross-snapshot dedup. Consumers can intersect these against whatever base
     /// data structure they prefer.
     ///
     /// # Errors
@@ -524,7 +525,7 @@ impl std::fmt::Debug for IncrementalScanStream {
     }
 }
 
-/// Live file-key sets without cross-snapshot classification, returned by
+/// Live file-key sets and per-Remove stats without cross-snapshot classification, returned by
 /// [`IncrementalScanStream::into_summary`].
 ///
 /// Each set element is a [`FileActionKey`] of `(path, dv_unique_id)`. Consumers should match
@@ -554,13 +555,17 @@ pub struct IncrementalScanSummary {
     pub remove_stats: HashMap<FileActionKey, RemoveFileStats>,
 }
 
-/// File stats for one Remove action.
+/// File stats for one Remove action, read from the Remove's optional `stats` JSON and its
+/// deletion-vector descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RemoveFileStats {
-    /// `numRecords` minus deletion-vector cardinality, or `None` if stats are missing or unusable.
+    /// `numRecords` minus deletion-vector cardinality. `None` if the Remove has no usable
+    /// `numRecords`, or if the cardinality is negative or larger than `numRecords`.
     pub live_records: Option<u64>,
-    /// An older Add in the range has the same key.
+    /// An older Add in the range has the same key. Usually the file was created in the range,
+    /// but a file that was already in the table at the base version and was re-added with the
+    /// same key is flagged too.
     pub added_in_range: bool,
 }
 
@@ -568,7 +573,7 @@ pub struct RemoveFileStats {
 /// batches plus the summary (no cross-snapshot classification).
 #[non_exhaustive]
 pub struct IncrementalListing {
-    /// Live Add and Remove file-key sets for the range.
+    /// Live Add and Remove file-key sets and per-Remove stats for the range.
     pub summary: IncrementalScanSummary,
     /// All live Add batches in descending commit-version order. One entry per source
     /// commit batch that produced any live Adds.
@@ -806,7 +811,8 @@ impl RowVisitor for IncrementalDedupVisitor<'_, '_> {
             // removed earlier in the range (later chronologically, since we read newest
             // first) must not leak through.
             if self.deduplicator.check_and_record_seen(key.clone()) {
-                // Older Add of a removed key: the file was created in this range.
+                // An older Add of a removed key is in the range. Usually the file was created
+                // here, but a base file re-added with the same key also matches.
                 if is_add {
                     self.removes.mark_added_in_range(&key);
                 }
@@ -824,16 +830,23 @@ impl RowVisitor for IncrementalDedupVisitor<'_, '_> {
             } else {
                 let num_records = getters[REMOVE_STATS_INDEX]
                     .get_opt(i, "remove.stats")?
-                    .and_then(|stats: String| serde_json::from_str::<RemoveStats>(&stats).ok())
+                    .and_then(|stats: &str| serde_json::from_str::<RemoveStats>(stats).ok())
                     .and_then(|stats| stats.num_records);
                 let cardinality: Option<i64> = getters[REMOVE_DV_CARDINALITY_INDEX]
                     .get_opt(i, "remove.deletionVector.cardinality")?;
+                let deleted = u64::try_from(cardinality.unwrap_or(0)).ok();
+                if deleted.is_none() {
+                    warn!(
+                        "Negative deletion vector cardinality {cardinality:?} on Remove of {}",
+                        key.path()
+                    );
+                }
                 self.removes.insert(
                     key,
                     RemoveFileStats {
                         live_records: num_records
-                            .zip(u64::try_from(cardinality.unwrap_or(0)).ok())
-                            .map(|(n, deleted)| n.saturating_sub(deleted)),
+                            .zip(deleted)
+                            .and_then(|(n, deleted)| n.checked_sub(deleted)),
                         added_in_range: false,
                     },
                 );

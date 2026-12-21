@@ -444,6 +444,18 @@ fn remove_with_stats(path: &str, stats: Option<&str>, dv_cardinality: Option<i64
     key_with_dv("f.parquet", "uabc@1"),
     None
 )]
+#[case::dv_cardinality_equals_num_records(
+    Some(r#"{"numRecords":2}"#),
+    Some(2),
+    key_with_dv("f.parquet", "uabc@1"),
+    Some(0)
+)]
+#[case::dv_cardinality_exceeds_num_records(
+    Some(r#"{"numRecords":2}"#),
+    Some(5),
+    key_with_dv("f.parquet", "uabc@1"),
+    None
+)]
 #[tokio::test]
 async fn remove_stats_live_records_from_num_records(
     #[case] stats: Option<&str>,
