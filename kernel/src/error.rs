@@ -412,6 +412,21 @@ pub enum KernelError {
         source: Box<Error>,
     },
 
+    /// A retried commit call conflicted, so an earlier attempt of the transaction may have landed
+    /// at `version`. Check whether it landed before you write the changes again. See
+    /// [`ConflictView`](crate::transaction::ConflictView) for the check.
+    ///
+    /// Metrics count this outcome as a `Conflict` failure.
+    #[error(
+        "The outcome of the commit at version {version} is unknown: a retried commit call \
+         conflicted, so an earlier attempt may have landed. Check the table before you write the \
+         changes again."
+    )]
+    CommitOutcomeUnknown {
+        /// The version that the attempted commit targets.
+        version: Version,
+    },
+
     /// The requested start version is unavailable from the queried log segment, though later
     /// versions remain.
     #[error(
@@ -716,6 +731,11 @@ impl KernelError {
 
     pub fn invalid_transaction_state(msg: impl ToString) -> Self {
         Self::InvalidTransactionState(msg.to_string())
+    }
+
+    /// Creates a [`KernelError::CommitOutcomeUnknown`] for the commit at `version`.
+    pub(crate) fn commit_outcome_unknown(version: Version) -> Self {
+        Self::CommitOutcomeUnknown { version }
     }
 
     pub fn unsupported(msg: impl ToString) -> Self {

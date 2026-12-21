@@ -30,7 +30,7 @@ use url::Url;
 use super::table_type::{create_simple_table, make_committer};
 use super::{measuring_engine, simple_schema};
 use crate::common::write_utils::{
-    create_dv_table_with_files, get_scan_files, sequential_dv_descriptors,
+    FailFirstThenConflict, create_dv_table_with_files, get_scan_files, sequential_dv_descriptors,
 };
 
 /// Reporter that keeps the last `TransactionCommitSuccess` for field-level assertions.
@@ -417,6 +417,57 @@ async fn commit_with_unlisted_winners_fails_and_emits_conflict_metric() -> delta
                 if matches!(
                     error.without_backtrace(),
                     KernelError::ConflictWinnersUnavailable { .. }
+                )
+        ),
+        "unexpected result: {result:?}"
+    );
+    assert_eq!(reporter.commit_conflicts.get(), 1);
+    assert_eq!(reporter.commit_errors.get(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retried_commit_conflict_fails_with_outcome_unknown_and_emits_conflict_metric()
+-> delta_kernel::Result<()> {
+    // GIVEN a table at v0 and a snapshot pinned to it.
+    let (_temp_dir, table_url) = setup_empty_table()?;
+    let (engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
+    let engine = Arc::new(engine);
+    let snap = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+
+    reporter.reset();
+    // WHEN the first commit call fails with an IO error, so the commit is retryable.
+    let first_committer = FailFirstThenConflict::default();
+    let calls = first_committer.calls.clone();
+    let retryable = insert_data_with(
+        snap,
+        &engine,
+        vec![Arc::new(Int32Array::from(vec![1]))],
+        Box::new(first_committer),
+        "WRITE",
+        /* data_change */ true,
+        /* is_blind_append */ false,
+    )
+    .await?
+    .unwrap_retryable();
+    assert_eq!(reporter.commit_retryable_failures.get(), 1);
+
+    // AND the retried commit call conflicts.
+    let retry_committer = FailFirstThenConflict {
+        calls: calls.clone(),
+    };
+    let result = retryable
+        .transaction
+        .commit(engine.as_ref(), &retry_committer);
+
+    // THEN the commit fails with CommitOutcomeUnknown for version 1.
+    assert!(
+        matches!(
+            &result,
+            Err(Error::Kernel(error))
+                if matches!(
+                    error.without_backtrace(),
+                    KernelError::CommitOutcomeUnknown { version: 1 }
                 )
         ),
         "unexpected result: {result:?}"

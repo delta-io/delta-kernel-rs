@@ -137,7 +137,8 @@ match commit_result {
         // `commit(&engine, &committer)` on it again without rebasing. Kernel
         // reaches this arm only for `KernelError::IOError`
         // variants; return other error kinds as-is rather than disguising
-        // them as IOError to force retry.
+        // them as IOError to force retry. If the retried call conflicts, `commit`
+        // returns `KernelError::CommitOutcomeUnknown`: check whether the earlier call landed.
     }
     _ => return Err(KernelError::generic("unknown commit result").into()),
 }

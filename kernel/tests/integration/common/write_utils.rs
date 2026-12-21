@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use delta_kernel::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
@@ -19,7 +20,9 @@ use delta_kernel::actions::deletion_vector_writer::{
 use delta_kernel::actions::{MAX_VALUES, MIN_VALUES};
 use delta_kernel::arrow::array::{Int32Array, StructArray};
 use delta_kernel::arrow::record_batch::RecordBatch;
-use delta_kernel::committer::FileSystemCommitter;
+use delta_kernel::committer::{
+    CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata,
+};
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 #[cfg(feature = "declarative-plans")]
@@ -39,7 +42,9 @@ use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::transaction::{
     BoundWriteContext, CommitResult, Transaction, UpdateTableOperation,
 };
-use delta_kernel::{Engine, KernelError, KernelResult, Snapshot, Version};
+use delta_kernel::{
+    Engine, KernelError, KernelResult, KernelResultIterator, Snapshot, Version, WinningCommits,
+};
 use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
@@ -576,5 +581,47 @@ pub fn write_log_compaction(
             false,
         )?;
         Ok(path)
+    }
+}
+
+/// Fails the first commit call with an IO error, then reports a conflict on the retried call.
+#[derive(Default)]
+pub struct FailFirstThenConflict {
+    /// Shared so that a second instance can continue the count of the first.
+    pub calls: Arc<AtomicUsize>,
+}
+
+impl Committer for FailFirstThenConflict {
+    fn commit(
+        &self,
+        _engine: &dyn Engine,
+        _actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(KernelError::IOError(std::io::Error::other(
+                "simulated commit error",
+            )));
+        }
+        Ok(CommitResponse::Conflict {
+            version: commit_metadata.version(),
+        })
+    }
+
+    fn get_winning_commits(
+        &self,
+        _engine: &dyn Engine,
+        _table_root: &Url,
+        _conflict_version: Version,
+    ) -> delta_kernel::Result<WinningCommits> {
+        Err(KernelError::unsupported("a retried commit call lists no winners").into())
+    }
+
+    fn is_catalog_committer(&self) -> bool {
+        false
+    }
+
+    fn publish(&self, _engine: &dyn Engine, _metadata: PublishMetadata) -> KernelResult<()> {
+        Ok(())
     }
 }

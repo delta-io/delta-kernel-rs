@@ -99,6 +99,9 @@ pub enum FFIKernelError {
     /// commit returns no winners through the FFI. Read the table again before you retry, and
     /// check whether the first attempt landed.
     ConflictWinnersUnavailable = 62,
+    /// A retried commit call conflicted, so the outcome of the commit is unknown. Check the table
+    /// before you write again.
+    CommitOutcomeUnknown = 63,
 }
 
 impl From<KernelError> for FFIKernelError {
@@ -143,6 +146,7 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::ConflictWinnersUnavailable { .. } => {
                 FFIKernelError::ConflictWinnersUnavailable
             }
+            KernelError::CommitOutcomeUnknown { .. } => FFIKernelError::CommitOutcomeUnknown,
             KernelError::StartVersionNotFound { .. } => FFIKernelError::StartVersionNotFound,
             KernelError::UnpublishedVersion(_) => FFIKernelError::UnpublishedVersionError,
             KernelError::DeletionVector(_) => FFIKernelError::DeletionVectorError,
@@ -429,6 +433,7 @@ impl From<EngineExecError> for KernelError {
             | FFIKernelError::LogHistoryError
             | FFIKernelError::MissingVersionError
             | FFIKernelError::OriginalCommitsUnavailable
+            | FFIKernelError::CommitOutcomeUnknown
             | FFIKernelError::UnpublishedVersionError
             | FFIKernelError::StartVersionNotFound
             | FFIKernelError::ConflictWinnersUnavailable) => {
@@ -492,6 +497,16 @@ mod error_code_tests {
             FFIKernelError::ConflictWinnersUnavailable
         );
         assert_eq!(FFIKernelError::ConflictWinnersUnavailable as i32, 62);
+    }
+
+    #[test]
+    fn commit_outcome_unknown_has_stable_ffi_mapping() {
+        let outcome_unknown = KernelError::CommitOutcomeUnknown { version: 7 };
+        assert_eq!(
+            FFIKernelError::from(outcome_unknown),
+            FFIKernelError::CommitOutcomeUnknown
+        );
+        assert_eq!(FFIKernelError::CommitOutcomeUnknown as i32, 63);
     }
 
     #[test]
@@ -754,6 +769,10 @@ mod tests {
     #[case::fallback_conflict_winners_unavailable(
         FFIKernelError::ConflictWinnersUnavailable,
         "Generic delta kernel error: engine execution error (ConflictWinnersUnavailable): boom"
+    )]
+    #[case::fallback_commit_outcome_unknown(
+        FFIKernelError::CommitOutcomeUnknown,
+        "Generic delta kernel error: engine execution error (CommitOutcomeUnknown): boom"
     )]
     fn engine_exec_error_maps_kernel_error_code(
         #[case] etype: FFIKernelError,

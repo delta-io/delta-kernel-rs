@@ -341,6 +341,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // commit-wide timestamp (in milliseconds since epoch) - used in ICT, `txn` action, etc. to
     // keep all timestamps within the same commit consistent.
     commit_timestamp: i64,
+    // Set when a commit call returns a retryable error. The next commit call is a retried one.
+    retried: bool,
     // User-provided domain metadata additions (via with_domain_metadata API).
     user_domain_metadata_additions: Vec<DomainMetadata>,
     // System-generated domain metadata produced by create-table transforms, e.g. clustering.
@@ -809,6 +811,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             effective_table_config,
             should_emit_protocol: false,
             should_emit_metadata: false,
+            retried: false,
             operation,
             operation_parameters: common_state.operation_parameters,
             operation_metrics: common_state.operation_metrics,
@@ -1445,17 +1448,26 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     }
 
     /// Builds the result of a commit that the committer reported as conflicting at `version`.
-    /// The winning commits are listed first. If the listing fails, Kernel returns the error and
-    /// no view.
+    /// A conflict of the first commit call gives a [`ConflictView`] with the winning commits. A
+    /// conflict of a retried commit call gives [`KernelError::CommitOutcomeUnknown`] and lists no
+    /// winners. If the listing fails, Kernel returns the error and no view.
     fn conflict_result(
         self,
         engine: &dyn Engine,
         committer: &dyn Committer,
         version: Version,
     ) -> Result<CommitResult<STATE, MODE>> {
+        let attempted_version = self.get_commit_version();
+        // An earlier attempt of a retried call may have landed, so the conflict does not show
+        // that this transaction failed to commit. Kernel lists no winners for it, and skips the
+        // version check, because the outcome is unknown either way.
+        if self.retried {
+            tracing::Span::current()
+                .record("failure_reason", CommitFailureReason::Conflict.as_ref());
+            return Err(KernelError::commit_outcome_unknown(attempted_version).into());
+        }
         // A committer that reports another version breaks the commit contract, so the commit
         // fails without a conflict result.
-        let attempted_version = self.get_commit_version();
         if version != attempted_version {
             return Err(KernelError::generic(format!(
                 "Committer reported a conflict at version {version}, but the commit attempted \
@@ -1665,7 +1677,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         })
     }
 
-    fn into_retryable(self, error: KernelError) -> RetryableTransaction<STATE, MODE> {
+    fn into_retryable(mut self, error: KernelError) -> RetryableTransaction<STATE, MODE> {
+        self.retried = true;
         RetryableTransaction {
             transaction: self,
             error,
@@ -1700,6 +1713,8 @@ pub struct PostCommitStats {
 ///   make the transaction's own commit the first winner, see [`ConflictView`].
 /// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit. This
 ///   transaction can be retried without rebasing.
+///
+/// A conflict of a retried commit call returns `Err` with [`KernelError::CommitOutcomeUnknown`].
 #[derive(Debug)]
 #[must_use]
 #[non_exhaustive]
@@ -1730,6 +1745,17 @@ impl<STATE: std::fmt::Debug, MODE: ExecutionMode> CommitResult<STATE, MODE> {
         match self {
             CommitResult::Conflicted(view) => view,
             other => panic!("Expected Conflicted, got: {other:?}"),
+        }
+    }
+
+    /// Unwraps the [`RetryableTransaction`], panicking if the commit did not return a retryable
+    /// error.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[allow(clippy::panic)]
+    pub fn unwrap_retryable(self) -> RetryableTransaction<STATE, MODE> {
+        match self {
+            CommitResult::Retryable(retryable) => retryable,
+            other => panic!("Expected Retryable, got: {other:?}"),
         }
     }
 
@@ -1792,9 +1818,10 @@ impl CommittedTransaction {
     }
 }
 
-/// A transaction that failed to commit due to a retryable error (e.g. IO error). The transaction
-/// can be recovered with `RetryableTransaction::transaction` and retried without rebasing. The
-/// associated error can be inspected via `RetryableTransaction::error`.
+/// A transaction that failed to commit due to a retryable IO error. Retry this same transaction,
+/// from `RetryableTransaction::transaction`, without rebasing. Don't build a new transaction
+/// instead. A new transaction cannot tell that the earlier call landed. The associated error can
+/// be inspected via `RetryableTransaction::error`.
 #[derive(Debug)]
 pub struct RetryableTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     /// The transaction that failed to commit due to a retryable error.
@@ -1901,6 +1928,7 @@ mod tests {
             effective_table_config,
             should_emit_protocol,
             should_emit_metadata,
+            retried: _,
             operation,
             operation_parameters,
             operation_metrics,
