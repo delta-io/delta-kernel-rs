@@ -104,7 +104,7 @@ Strong bias toward fewer lines and simpler constructs:
 ### Module Organization & Clean Code (recurring review patterns)
 
 - **Code belongs where it logically lives:** Explain behavior where it is implemented, not in a helper it calls.
-- **Nomenclature consistency:** Catches naming clashes: "'state' as in 'state machine' vs 'information tracked'" -- suggests `step`. "'result' usually means std::result::Result"
+- **Nomenclature consistency:** Apply `rule_16` for misleading names, partial renames, and naming clashes (for example, `'state'` as state machine vs. tracked info, or `'result'` vs. `std::result::Result`).
 - **Domain jargon must be intentional:** "'driver' and 'executor' are spark jargon, do we want to intentionally adopt that in kernel?"
 - **New terminology must be defined:** "'leaf' being a term we intentionally introduce here? If so, we should make more clear that this is a definition"
 - **Separate concerns into separate PRs:** "This seems like a change to make in a separate prefactor PR at the bottom of the stack"

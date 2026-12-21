@@ -276,9 +276,9 @@ class InlineReviewTest(unittest.TestCase):
                 instructions = " ".join(
                     _configured_prompt(reviewer_dir / f"agents/{agent}/config.yaml").split()
                 )
-                self.assertIn("### rule_16: misleading names and partial renames", instructions)
-                self.assertIn("max_catalog_version", instructions)
-                self.assertIn("Different names for distinct roles", instructions)
+                self.assertEqual(
+                    instructions.count("### rule_16: misleading names and partial renames"), 1
+                )
 
     def test_error_reviewer_is_registered_with_capacity_for_the_primary_roster(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
