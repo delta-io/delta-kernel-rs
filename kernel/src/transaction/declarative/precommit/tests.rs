@@ -162,6 +162,14 @@ fn record_count_is_present_and_non_negative(
     Some("[nullCount]"))]
 #[case::no_min(&[add_with_stats("part", stats(Some(3), Some(1), None, Some(4)))],
     Some("[minValues]"))]
+#[case::reordered_bounds(&[add_with_stats("part", stats(Some(3), Some(1), None, Some(4)))
+    .with_stats_schema(STATS_SCHEMA.project(&[
+        "numRecords", "nullCount", "maxValues", "minValues", "tightBounds",
+    ]).unwrap())], Some("[minValues]"))]
+#[case::extra_nested_bound(&[add_with_stats("part", stats(Some(3), Some(1), Some(2), Some(4)))
+    .with_stats_schema(Arc::new(SchemaStructPatchBuilder::new()
+        .prepend_at(["minValues"], StructField::nullable("unused", DataType::LONG))
+        .build(&STATS_SCHEMA).unwrap()))], None)]
 #[case::no_max(&[add_with_stats("part", stats(Some(3), Some(1), Some(2), None))],
     Some("[maxValues]"))]
 #[case::present(&[add_with_stats("part", stats(Some(3), Some(1), Some(2), Some(5)))], None)]

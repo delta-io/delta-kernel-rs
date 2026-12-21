@@ -131,9 +131,11 @@ impl<S> Transaction<S, Declarative> {
     /// Checks the schema and stages a relation describing file additions.
     /// Each successful call retains another relation for the commit.
     ///
-    /// The schema must equal [`Transaction::add_files_schema`], with the `stats` field replaced
-    /// by [`Transaction::stats_schema`] and optional nullable `tags` and `clusteringProvider`
-    /// columns as described in [`Transaction::add_files_schema`]. Schema errors leave the staged
+    /// The schema must match [`Transaction::add_files_schema`], including its rules for optional
+    /// `tags` and `clusteringProvider` columns. [`Transaction::stats_schema`] must be a subset of
+    /// the relation's `stats` schema. At each nesting level, required fields must match by
+    /// physical name, type, nullability and metadata. The commit serializes the full input
+    /// statistics, including extra fields. Schema errors leave the staged
     /// relations unchanged. Field order is ignored, including within nested structs.
     /// All add relations staged in a transaction must have identical schemas, including optional
     /// columns and the structure of `stats`. The `partitionValues` keys of each row must match
@@ -143,11 +145,19 @@ impl<S> Transaction<S, Declarative> {
     /// relation lifetime requirements.
     pub fn stage_file_additions_ref(&mut self, add_metadata: RelationRef) -> KernelResult<()> {
         let actual = add_metadata.schema();
+        let expected_stats = self.stats_schema()?;
+        let input_stats = struct_column_schema(actual, STATS_NAME)?
+            .ok_or_else(|| KernelError::schema("Unexpected staged schema: missing stats"))?;
+        if !stats_schema_is_subset(&expected_stats, &input_stats) {
+            return Err(KernelError::schema(format!(
+                "Unexpected staged schema: expected stats {expected_stats:?} \
+                 to be a subset of {input_stats:?}"
+            )));
+        }
+
+        // Use the validated input stats so the rest of the add schema must match exactly.
         let expected = SchemaStructPatchBuilder::new()
-            .replace(
-                STATS_NAME,
-                StructField::nullable(STATS_NAME, self.stats_schema()?),
-            )
+            .replace(STATS_NAME, StructField::nullable(STATS_NAME, input_stats))
             .build(add_files_schema_with(
                 actual.contains(TAGS_NAME),
                 actual.contains(CLUSTERING_PROVIDER_NAME),
@@ -275,8 +285,8 @@ impl Transaction<UpdateTable, Declarative> {
         let actual = remove_metadata.schema();
         let expected = scan_row_schema_with_parsed_columns(
             true,
-            parsed_column_schema(actual, STATS_PARSED_NAME)?,
-            parsed_column_schema(actual, PARTITION_VALUES_PARSED_NAME)?,
+            struct_column_schema(actual, STATS_PARSED_NAME)?,
+            struct_column_schema(actual, PARTITION_VALUES_PARSED_NAME)?,
         )?;
         validate_staged_schema(actual, &expected)?;
         self.staged_data_changes.remove_files.push(remove_metadata);
@@ -308,6 +318,22 @@ impl Transaction<UpdateTable, Declarative> {
     }
 }
 
+fn stats_schema_is_subset(expected: &StructType, input: &StructType) -> bool {
+    expected.fields().all(|field| {
+        let Some(provided) = input.field(field.name()) else {
+            return false;
+        };
+        match (field.data_type(), provided.data_type()) {
+            (DataType::Struct(expected), DataType::Struct(input)) => {
+                field.is_nullable() == provided.is_nullable()
+                    && field.metadata() == provided.metadata()
+                    && stats_schema_is_subset(expected, input)
+            }
+            _ => field == provided,
+        }
+    })
+}
+
 fn validate_staged_schema(actual: &StructType, expected: &StructType) -> KernelResult<()> {
     if actual != expected {
         return Err(KernelError::schema(format!(
@@ -317,11 +343,10 @@ fn validate_staged_schema(actual: &StructType, expected: &StructType) -> KernelR
     Ok(())
 }
 
-fn parsed_column_schema(schema: &StructType, name: &str) -> KernelResult<Option<SchemaRef>> {
+fn struct_column_schema(schema: &StructType, name: &str) -> KernelResult<Option<SchemaRef>> {
     schema
         .field(name)
         .map(|field| match field.data_type() {
-            // Scan options select these fields independently of the transaction's write stats.
             DataType::Struct(schema) => Ok(Arc::new(schema.as_ref().clone())),
             _ => Err(KernelError::schema(format!(
                 "Unexpected staged schema; expected {name} to be a struct"
@@ -427,7 +452,17 @@ mod tests {
         "size", StructField::nullable("size", DataType::LONG)
             .with_metadata([("test", "value")])), false)]
     #[case::add_extra_stats(true, SchemaStructPatchBuilder::new()
-        .append_at(["stats"], StructField::nullable("extra", DataType::BOOLEAN)), false)]
+        .append_at(["stats"], StructField::nullable("extra", DataType::BOOLEAN)), true)]
+    #[case::add_extra_bounds(true, SchemaStructPatchBuilder::new()
+        .append_at(["stats", "minValues"], StructField::nullable("flag", DataType::BOOLEAN))
+        .append_at(["stats", "maxValues"], StructField::nullable("flag", DataType::BOOLEAN)), true)]
+    #[case::add_extra_bound_instead_of_required_bound(true, SchemaStructPatchBuilder::new()
+        .drop_at(["stats", "minValues"], "physical.id")
+        .append_at(["stats", "minValues"], StructField::nullable("other", DataType::LONG)), false)]
+    #[case::add_nested_stats_metadata(true, SchemaStructPatchBuilder::new()
+        .replace_at(["stats"], "minValues", StructField::nullable(
+            "minValues", schema_ref! { nullable "physical.id": LONG }
+        ).with_metadata([("test", "value")])), false)]
     #[case::add_nonnullable_stats_count(true, SchemaStructPatchBuilder::new().replace_at(
         ["stats"], "numRecords", StructField::not_null("numRecords", DataType::LONG)), false)]
     #[case::add_missing_path(true, SchemaStructPatchBuilder::new().drop("path"), false)]
