@@ -141,6 +141,9 @@ fn int_in_list(column: &str, values: Vec<Option<i32>>, inverted: bool) -> Pred {
 #[case::not_mixed_values(Some(3), Some(4), Some(0), vec![Some(3)], true, TRUE)]
 #[case::not_with_null(Some(3), Some(4), Some(0), vec![Some(3), None], true, NULL)]
 #[case::not_all_null(None, None, Some(10), vec![Some(3)], true, FALSE)]
+#[case::max_len_list(Some(1), Some(2), Some(0), (3..13).map(Some).collect(), false, FALSE)]
+#[case::too_long_list(Some(1), Some(2), Some(0), (3..14).map(Some).collect(), false, NULL)]
+#[case::too_long_list_all_null(None, None, Some(10), (3..14).map(Some).collect(), false, FALSE)]
 fn in_list_skipping_stats(
     #[case] min: Option<i32>,
     #[case] max: Option<i32>,

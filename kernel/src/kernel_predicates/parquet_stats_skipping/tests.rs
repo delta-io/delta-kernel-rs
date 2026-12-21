@@ -232,6 +232,24 @@ fn in_list_type_mismatch_keeps_parquet_row_group() {
     vec![Some(3), None],
     NULL
 )]
+#[case::in_max_len_list(
+    Some(Scalar::Integer(1)),
+    Some(Scalar::Integer(2)),
+    Some(0),
+    Some(10),
+    false,
+    (3..13).map(Some).collect(),
+    FALSE
+)]
+#[case::in_too_long_list(
+    Some(Scalar::Integer(1)),
+    Some(Scalar::Integer(2)),
+    Some(0),
+    Some(10),
+    false,
+    (3..14).map(Some).collect(),
+    NULL
+)]
 fn in_list_row_group_skipping(
     #[case] min: Option<Scalar>,
     #[case] max: Option<Scalar>,

@@ -927,6 +927,13 @@ impl<R: ResolveColumnAsScalar> KernelPredicateEvaluator for DefaultKernelPredica
     }
 }
 
+/// The longest IN list that stats-based data skipping rewrites into per-element comparisons.
+///
+/// Tool-generated queries can carry IN lists with thousands of elements. Rewriting those is
+/// expensive and rarely prunes, so longer lists are left unsupported. A connector that wants to
+/// prune on longer lists can apply that filter itself.
+const MAX_DATA_SKIPPING_IN_LIST_LEN: usize = 10;
+
 /// A predicate evaluator that implements data skipping semantics over various column stats. For
 /// example, comparisons involving a column are converted into comparisons over that column's
 /// min/max stats, and NULL checks are converted into comparisons involving the column's nullcount
@@ -1133,12 +1140,16 @@ pub trait DataSkippingPredicateEvaluator {
     ///
     /// Returns `None` for shapes stats cannot decide safely: a non-array value, an empty list
     /// (no element to compare), `NOT IN` over a list containing NULL, and floating lists with
-    /// zero/NaN members or any inverted floating list.
+    /// zero/NaN members or any inverted floating list. Also returns `None` for lists with more
+    /// than 10 elements, whose rewrite costs more than it typically prunes.
     fn eval_pred_in(&self, col: &ColumnName, val: &Scalar, inverted: bool) -> Option<Self::Output> {
         let Scalar::Array(array) = val else {
             return None;
         };
         let values = array.array_elements();
+        if values.len() > MAX_DATA_SKIPPING_IN_LIST_LEN {
+            return None;
+        }
         // NOT IN with a NULL element cannot be true when no value matches. Keep it conservative
         // rather than turning that fact into a constant that could discard Remove actions.
         if inverted && values.iter().any(Scalar::is_null) {
