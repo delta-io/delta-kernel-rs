@@ -1804,7 +1804,7 @@ impl CommittedTransaction {
     /// the commit wrote, and returns the post-commit snapshot holding the resulting CRC. A plan
     /// on `executor` aggregates the actions; the commit's transactions, domains, protocol,
     /// metadata and in-commit timestamp come from the transaction. Pass `None` as `base` for the
-    /// commit that created the table.
+    /// commit that created the table. When `base` has `allFiles`, the CRC advances them too.
     ///
     /// The result is cached: later calls return it without running the plan again, whatever
     /// their arguments, and [`Self::crc`] returns its CRC.

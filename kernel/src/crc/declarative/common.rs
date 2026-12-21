@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, LazyLock};
 
+use super::all_files::{ADDED_FILE_TYPE, REMOVED_FILE_TYPE, added_file_entry};
 use super::{CrcLimits, default_size_boundaries};
 use crate::action_reconciliation::calculate_transaction_expiration_timestamp;
 use crate::action_reconciliation::plan::action_set::ActionSet;
@@ -9,7 +10,7 @@ use crate::action_reconciliation::plan::{
     MetadataPlanner, VERSION, non_content_retention_predicate,
 };
 use crate::actions::{
-    DOMAIN_METADATA_NAME, DomainMetadata, SET_TRANSACTION_NAME, SetTransaction, fields,
+    ADD_NAME, DOMAIN_METADATA_NAME, DomainMetadata, SET_TRANSACTION_NAME, SetTransaction, fields,
 };
 use crate::checkpoint::CheckpointInfo;
 use crate::crc::{Crc, DeletedRecordCountsHistogram};
@@ -32,6 +33,8 @@ pub(super) const DELETED_ROWS: &str = "deletedRows";
 pub(super) const HISTOGRAM: &str = "histogram";
 pub(super) const TXNS: &str = "txns";
 pub(super) const DOMAINS: &str = "domains";
+pub(super) const ADDED_FILES: &str = "addedFiles";
+pub(super) const REMOVED_FILES: &str = "removedFiles";
 const TXN_ENTRY: &str = "txnEntry";
 const DOMAIN_ENTRY: &str = "domainEntry";
 
@@ -50,6 +53,8 @@ pub(super) static DOMAIN_ENTRY_TYPE: LazyLock<StructType> = LazyLock::new(|| {
         StructField::nullable(DOMAIN_METADATA_NAME, DomainMetadata::to_schema()),
     ])
 });
+const ADDED_FILE: &str = "addedFile";
+const REMOVED_FILE: &str = "removedFile";
 
 /// The `add` fields the CRC reads: file identity, size and DV cardinality.
 const FILE_FIELDS: [&str; 3] = [fields::PATH, fields::SIZE, fields::DELETION_VECTOR];
@@ -70,7 +75,8 @@ pub(crate) mod kind {
 pub(crate) mod histogram {
     /// A bin of the file-size histogram: `sizeBucket`, `files` and `bytes`.
     pub(crate) const SIZE: i64 = 1;
-    /// A bin of the deleted-record histogram: `dvBucket`, `files` and `deletedRows`.
+    /// A bin of the deleted-record histogram: `dvBucket`, `files`, `deletedRows` and, when
+    /// collected, the group's `addedFiles` and `removedFiles`.
     pub(crate) const DV: i64 = 2;
 }
 
@@ -82,14 +88,17 @@ pub(crate) mod histogram {
 /// - transactions and domains: one row of `kind` [`kind::LISTS`] with the `txns` and `domains`
 ///   lists, whose entries carry their commit version;
 /// - commits (incremental only): `kind`, `version`, `operation`, and in `files` the commit's number
-///   of file actions.
-pub(super) static OUTPUT: LazyLock<SchemaRef> = LazyLock::new(output_schema);
+///   of file actions;
+/// - with [`OUTPUT_WITH_FILES`], the deleted-record rows also hold the collected `addedFiles` and
+///   `removedFiles`.
+pub(super) static OUTPUT: LazyLock<SchemaRef> = LazyLock::new(|| output_schema(false));
+pub(super) static OUTPUT_WITH_FILES: LazyLock<SchemaRef> = LazyLock::new(|| output_schema(true));
 
-fn output_schema() -> SchemaRef {
+fn output_schema(with_files: bool) -> SchemaRef {
     let long = |name: &str| StructField::nullable(name, DataType::LONG);
     let list =
         |name: &str, element: DataType| StructField::nullable(name, ArrayType::new(element, false));
-    let fields = vec![
+    let mut fields = vec![
         long(KIND),
         long(SIZE_BUCKET),
         long(DV_BUCKET),
@@ -102,6 +111,10 @@ fn output_schema() -> SchemaRef {
         list(TXNS, TXN_ENTRY_TYPE.clone().into()),
         list(DOMAINS, DOMAIN_ENTRY_TYPE.clone().into()),
     ];
+    if with_files {
+        fields.push(list(ADDED_FILES, ADDED_FILE_TYPE.clone().into()));
+        fields.push(list(REMOVED_FILES, REMOVED_FILE_TYPE.clone().into()));
+    }
     Arc::new(StructType::new_unchecked(fields))
 }
 
@@ -168,14 +181,31 @@ pub(super) fn append_buckets<'a>(
         )
 }
 
+pub(super) fn append_file_entries(
+    patch: ProjectionStructPatchBuilder<'_>,
+    removed: Expr,
+) -> ProjectionStructPatchBuilder<'_> {
+    patch
+        .append(
+            StructField::nullable(ADDED_FILE, ADDED_FILE_TYPE.clone()),
+            added_file_entry(col!(ADD_NAME, fields::PATH).is_not_null()),
+        )
+        .append(
+            StructField::nullable(REMOVED_FILE, REMOVED_FILE_TYPE.clone()),
+            removed,
+        )
+}
+
 /// The file statistics of `files` in two branches over the same rows, each projected onto
 /// `output` with `constants`: the files by kind and file-size bin, and by kind and deleted-record
-/// bin.
+/// bin. With `all_files_limit`, the deleted-record branch also collects the added files and
+/// removed file keys, capped at one more than the limit.
 // TODO: Benchmark against one aggregate by kind and both bins, returned as is (up to 2,328 rows)
 // or summed into the bins of each histogram by two more aggregates.
 pub(super) fn file_stats_branches(
     files: PlanBuilder,
     size_boundaries: &[i64],
+    all_files_limit: Option<usize>,
     output: &SchemaRef,
     constants: &[(&str, Expr)],
 ) -> KernelResult<[PlanBuilder; 2]> {
@@ -190,9 +220,21 @@ pub(super) fn file_stats_branches(
     )?;
     let deletion_vectors =
         files.aggregate_by([column_name!(KIND), column_name!(DV_BUCKET)], |aggregate| {
-            aggregate
+            let aggregate = aggregate
                 .aggregate_as(Agg::count_star(), FILES)
-                .aggregate_as(Agg::sum(column_name!(DV_CARDINALITY)), DELETED_ROWS)
+                .aggregate_as(Agg::sum(column_name!(DV_CARDINALITY)), DELETED_ROWS);
+            let Some(limit) = all_files_limit else {
+                return aggregate;
+            };
+            aggregate
+                .aggregate_as(
+                    Agg::collect_list(column_name!(ADDED_FILE), cap(limit)),
+                    ADDED_FILES,
+                )
+                .aggregate_as(
+                    Agg::collect_list(column_name!(REMOVED_FILE), cap(limit)),
+                    REMOVED_FILES,
+                )
         })?;
     let branch = |branch, histogram| {
         let constants: Vec<_> = constants

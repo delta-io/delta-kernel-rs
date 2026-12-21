@@ -937,24 +937,6 @@ fn incremental_trusts_removes() {
     );
 }
 
-/// Like Delta's incremental checksum, the incremental CRC only advances what the base has: a base
-/// written without `setTransactions`, for example by an older writer, yields none however small the
-/// table, while the full CRC computes them.
-#[rstest]
-#[case::set_transactions("setTransactions")]
-fn incremental_does_not_recover_a_field_the_base_lacks(#[case] field: &str) {
-    let table = Table::new(PROTOCOL_V1, &[add("a", 10), txn("app", 1)]);
-    write_full_crc(&table.snapshot(), engine().as_ref()).unwrap();
-    let mut base: Value = serde_json::from_slice(&fs::read(table.crc_path(0)).unwrap()).unwrap();
-    assert!(base.get(field).is_some());
-    base.as_object_mut().unwrap().remove(field);
-    fs::write(table.crc_path(0), base.to_string()).unwrap();
-    table.commit(1, &commit("WRITE", &[add("b", 20), txn("app", 2)]));
-    let incremental = incremental_crc(&table, 0).unwrap();
-    assert_eq!(incremental.get(field), None);
-    assert!(full_crc(&table).unwrap().get(field).is_some());
-}
-
 /// The base CRC at `base_version` as written.
 fn read_base_crc(table: &Table, base_version: Version) -> Crc {
     Crc::try_from_json_bytes(
@@ -973,6 +955,24 @@ fn incremental_crc_unwritten(table: &Table, base_version: Version) -> crate::Ker
         &base,
         &CrcLimits::default(),
     )
+}
+
+/// Like Delta's incremental checksum, the incremental CRC only advances what the base has: a base
+/// written without `setTransactions`, for example by an older writer, yields none however small the
+/// table, while the full CRC computes them.
+#[rstest]
+#[case::set_transactions("setTransactions")]
+fn incremental_does_not_recover_a_field_the_base_lacks(#[case] field: &str) {
+    let table = Table::new(PROTOCOL_V1, &[add("a", 10), txn("app", 1)]);
+    write_full_crc(&table.snapshot(), engine().as_ref()).unwrap();
+    let mut base: Value = serde_json::from_slice(&fs::read(table.crc_path(0)).unwrap()).unwrap();
+    assert!(base.get(field).is_some());
+    base.as_object_mut().unwrap().remove(field);
+    fs::write(table.crc_path(0), base.to_string()).unwrap();
+    table.commit(1, &commit("WRITE", &[add("b", 20), txn("app", 2)]));
+    let incremental = incremental_crc(&table, 0).unwrap();
+    assert_eq!(incremental.get(field), None);
+    assert!(full_crc(&table).unwrap().get(field).is_some());
 }
 
 /// In-commit timestamps increase with every commit, so a base CRC whose timestamp isn't before the
@@ -1568,4 +1568,42 @@ fn collected_entries_stop_at_the_cap() {
     assert_eq!(rows.txns.entries.len(), 101);
     assert!(rows.txns.dropped);
     assert!(!rows.domains.dropped);
+}
+
+// allFiles
+
+fn files(count: usize) -> Vec<String> {
+    (0..count).map(|i| add(&format!("f{i:03}"), 100)).collect()
+}
+
+/// The full plan collects no files, so it writes `allFiles` only for a table without files, as an
+/// empty list, as in Delta.
+#[rstest]
+#[case::empty(0, true)]
+#[case::small(3, false)]
+fn full_crc_writes_all_files_only_without_files(#[case] count: usize, #[case] has_files: bool) {
+    let table = Table::new(PROTOCOL_V1, &files(count));
+    let crc = full_crc(&table).unwrap();
+    assert_eq!(crc.get("allFiles").is_some(), has_files);
+    assert_eq!(crc["numFiles"], json!(count));
+}
+
+/// Neither does the incremental plan, whatever the base has: the CRC has `allFiles` only when the
+/// tail leaves the table without files, also after a schema change.
+#[rstest]
+#[case::write(commit("WRITE", &[add("b", 20)]), false)]
+#[case::emptying(commit("DELETE", &[remove("a", 10)]), true)]
+#[case::schema_change_emptying(
+    commit(
+        "DELETE",
+        &[metadata("{}").replace(r#"\"value\""#, r#"\"renamed\""#), remove("a", 10)]
+    ),
+    true
+)]
+fn incremental_writes_all_files_only_without_files(#[case] tail: String, #[case] has_files: bool) {
+    let table = Table::new(PROTOCOL_V1, &[add("a", 10)]);
+    write_full_crc(&table.snapshot(), engine().as_ref()).unwrap();
+    table.commit(1, &tail);
+    let crc = incremental_crc_unwritten(&table, 0).unwrap();
+    assert_eq!(crc.all_files.as_ref().map(Vec::len), has_files.then_some(0));
 }

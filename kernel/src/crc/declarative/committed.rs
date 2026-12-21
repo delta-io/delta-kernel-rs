@@ -8,23 +8,28 @@
 //! previous version with them on request.
 //!
 //! The plan groups the adds and removes by kind and file-size bin, and separately by kind and
-//! deleted-record bin, so it returns at most 2 × (97 + 12) = 218 rows.
+//! deleted-record bin, so it returns at most 2 × (97 + 12) = 218 rows. When the base CRC has
+//! `allFiles`, the deleted-record aggregate also collects the added files and removed file keys,
+//! and Kernel replays them over the base's files (see the `all_files` module).
 //!
 //! [`CommittedTransaction::incremental_crc_over_committed_actions`]:
 //!     crate::transaction::CommittedTransaction::incremental_crc_over_committed_actions
 
+use super::all_files::{self, removed_file_entry};
 use super::common::{
-    DV_CARDINALITY, KIND, OUTPUT, file_stats_branches, invalid_file, kind, size_boundaries,
+    DV_CARDINALITY, KIND, OUTPUT, OUTPUT_WITH_FILES, append_file_entries, file_stats_branches,
+    invalid_file, kind, size_boundaries,
 };
 use super::plan_result::{self, PlanRows, file_stats_delta};
 use super::{CrcLimits, default_size_boundaries};
+use crate::action_reconciliation::plan::VERSION;
 use crate::actions::fields::{CARDINALITY, DELETION_VECTOR, PATH, SIZE};
-use crate::actions::{ADD_NAME, REMOVE_NAME};
+use crate::actions::{ADD_NAME, Add, REMOVE_NAME};
 use crate::crc::{Crc, CrcDelta};
 use crate::expressions::{Expression as Expr, col, lit, null_lit};
 use crate::plans::{Plan, PlanBuilder, PlanExecutor, RelationRef};
 use crate::schema::{DataType, StructField};
-use crate::{KernelError, KernelResult, Version};
+use crate::{KernelError, KernelResult, Version, version_as_i64};
 
 /// What a declarative commit keeps to compute its CRC later.
 #[derive(Debug)]
@@ -37,8 +42,14 @@ pub(crate) struct CommittedActions {
 }
 
 /// The plan that aggregates `actions` into the bins of the file-size histogram over
-/// `size_boundaries` and of the deleted-record histogram, by kind.
-pub(crate) fn plan(actions: &RelationRef, size_boundaries: &[i64]) -> KernelResult<Plan> {
+/// `size_boundaries` and of the deleted-record histogram, by kind. With `all_files_limit`, it also
+/// collects the added files and removed file keys.
+pub(crate) fn plan(
+    actions: &RelationRef,
+    version: Version,
+    size_boundaries: &[i64],
+    all_files_limit: Option<usize>,
+) -> KernelResult<Plan> {
     let kind = Expr::case_when(
         [
             (col!(ADD_NAME, PATH).is_not_null(), lit(kind::ADD)),
@@ -48,7 +59,7 @@ pub(crate) fn plan(actions: &RelationRef, size_boundaries: &[i64]) -> KernelResu
     );
     let files = PlanBuilder::relation_source(actions.clone())
         .project_patch(|patch| {
-            patch
+            let patch = patch
                 .append(StructField::nullable(KIND, DataType::LONG), kind)
                 .append(
                     StructField::nullable(SIZE, DataType::LONG),
@@ -60,10 +71,28 @@ pub(crate) fn plan(actions: &RelationRef, size_boundaries: &[i64]) -> KernelResu
                         col!(ADD_NAME, DELETION_VECTOR, CARDINALITY),
                         col!(REMOVE_NAME, DELETION_VECTOR, CARDINALITY),
                     ]),
-                )
+                );
+            if all_files_limit.is_some() {
+                let removed = removed_file_entry(col!(REMOVE_NAME, PATH).is_not_null());
+                append_file_entries(patch, removed)
+            } else {
+                patch
+            }
         })?
         .filter(col!(KIND).is_not_null())?;
-    let [sizes, deletion_vectors] = file_stats_branches(files, size_boundaries, &OUTPUT, &[])?;
+    let output = if all_files_limit.is_some() {
+        &OUTPUT_WITH_FILES
+    } else {
+        &OUTPUT
+    };
+    // The collected files replay in commit order, so they carry the commit's version.
+    let [sizes, deletion_vectors] = file_stats_branches(
+        files,
+        size_boundaries,
+        all_files_limit,
+        output,
+        &[(VERSION, lit(version_as_i64(version)?))],
+    )?;
     PlanBuilder::union_all([sizes, deletion_vectors])?.build()
 }
 
@@ -104,10 +133,21 @@ pub(crate) fn build_crc(
             "the base CRC's inCommitTimestamp {base_ict} is not before {ict} at version {version}"
         )));
     }
+    let base_files = base_files(base, &delta, limits);
     let boundaries = base.map_or_else(default_size_boundaries, size_boundaries);
     let rows = match &committed.actions {
-        Some(actions) => plan_result::execute(executor, plan(actions, &boundaries)?, limits)?,
-        None => PlanRows::default(),
+        Some(actions) => {
+            let limit = base_files.is_some().then_some(limits.all_files);
+            plan_result::execute(
+                executor,
+                plan(actions, version, &boundaries, limit)?,
+                limits,
+            )?
+        }
+        None => PlanRows {
+            files: base_files.is_some().then(Default::default),
+            ..Default::default()
+        },
     };
     let (mut added, mut removed) = (vec![], vec![]);
     for row in rows.rows {
@@ -131,5 +171,31 @@ pub(crate) fn build_crc(
             .ok_or_else(|| KernelError::internal_error("Missing CRC protocol or metadata"))?,
     };
     limits.apply(&mut crc);
+    let all_files = base_files
+        .zip(rows.files)
+        .and_then(|(base_files, files)| all_files::replay(base_files, files, limits.all_files));
+    all_files::attach(&mut crc, all_files);
     Ok(crc)
+}
+
+/// The files to replay the commit over: `base`'s `allFiles`, or none for a new table, when the
+/// table at the commit may carry them.
+fn base_files<'a>(
+    base: Option<&'a Crc>,
+    delta: &CrcDelta,
+    limits: &CrcLimits,
+) -> Option<&'a [Add]> {
+    match base {
+        Some(base) => {
+            let protocol = delta.protocol.as_ref().unwrap_or(&base.protocol);
+            let metadata = delta.metadata.as_ref().unwrap_or(&base.metadata);
+            base.all_files
+                .as_deref()
+                .filter(|_| all_files::advances(base, protocol, metadata, limits))
+        }
+        None => {
+            let (protocol, metadata) = (delta.protocol.as_ref()?, delta.metadata.as_ref()?);
+            all_files::supported(protocol, metadata).then_some(&[])
+        }
+    }
 }

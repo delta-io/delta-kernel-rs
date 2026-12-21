@@ -8,7 +8,8 @@
 //! - **In memory**, after Kernel's own declarative commit:
 //!   [`CommittedTransaction::incremental_crc_over_committed_actions`] advances the CRC at the
 //!   previous version over the actions the commit wrote. The commit's transactions, domains,
-//!   protocol and metadata come from the transaction.
+//!   protocol and metadata come from the transaction. When the base CRC has `allFiles`, the
+//!   deleted-record aggregate collects the commit's files to advance them.
 //! - **Full:** [`full_crc`] computes the CRC at a snapshot's version from the live actions of the
 //!   newest-action-wins replay that the scan and checkpoint plans share. Expired transactions and
 //!   removed domains are dropped, as in checkpoints.
@@ -20,7 +21,9 @@
 //!   since a later change of the duration would make an expiry-filtered list wrong.
 //!
 //! `setTransactions` and `domainMetadata` are written only within [`CrcLimits`], as Delta does.
-//! [`full_crc_plan`] and [`incremental_crc_plan`] return the
+//! `allFiles` is written for tables with at most [`CrcLimits::all_files`] live files: the full and
+//! incremental plans collect no files, so they write it only for a table without files, and the
+//! in-memory plan advances a base CRC's. [`full_crc_plan`] and [`incremental_crc_plan`] return the
 //! plans without running them.
 //!
 //! The plans sum file sizes and DV cardinalities with `Sum`, so the plan executor's `Sum` must fail
@@ -30,6 +33,7 @@
 //! [`CommittedTransaction::incremental_crc_over_committed_actions`]:
 //!     crate::transaction::CommittedTransaction::incremental_crc_over_committed_actions
 
+mod all_files;
 mod committed;
 mod common;
 mod full;
@@ -49,7 +53,7 @@ use crate::plans::Plan;
 use crate::snapshot::{ChecksumWriteResult, Snapshot};
 use crate::{Engine, KernelError, KernelResult, Result, Version};
 
-/// The most `setTransactions` and `domainMetadata` entries a CRC holds. A CRC with
+/// The most `setTransactions`, `domainMetadata` and `allFiles` entries a CRC holds. A CRC with
 /// more entries omits the field, so readers replay the log for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CrcLimits {
@@ -57,6 +61,8 @@ pub struct CrcLimits {
     pub set_transactions: usize,
     /// Delta's `spark.databricks.delta.domainMetadatasInCrc.maxAllowed`, 10 by default.
     pub domain_metadata: usize,
+    /// Delta's `spark.databricks.delta.allFilesInCrc.thresholdNumFiles`, 50 by default.
+    pub all_files: usize,
 }
 
 impl Default for CrcLimits {
@@ -64,6 +70,7 @@ impl Default for CrcLimits {
         Self {
             set_transactions: 100,
             domain_metadata: 10,
+            all_files: 50,
         }
     }
 }

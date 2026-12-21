@@ -336,6 +336,7 @@ mod tests {
     use crate::arrow::array::RecordBatch;
     use crate::committer::FileSystemCommitter;
     use crate::crc::declarative::CrcLimits;
+    use crate::crc::{Crc, FileStatsState};
     use crate::engine::DelegatingEngine;
     use crate::engine::arrow_conversion::{TryIntoArrow, TryIntoKernel};
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
@@ -1181,6 +1182,11 @@ mod tests {
             .unwrap_committed())
     }
 
+    fn all_file_paths(crc: &Crc) -> Option<Vec<&str>> {
+        crc.all_files()
+            .map(|files| files.iter().map(|add| add.path.as_str()).collect())
+    }
+
     /// A declarative commit doesn't run a plan for its CRC: the post-commit snapshot carries the
     /// read snapshot's CRC unadvanced, and the CRC is computed once, on request, then cached.
     #[test]
@@ -1197,6 +1203,8 @@ mod tests {
             created.incremental_crc_over_committed_actions(executor.as_ref(), None, &limits)?;
         let crc = snapshot.crc_at_version().unwrap();
         assert_eq!(crc.file_stats().unwrap().num_files(), 0);
+        // A new table has no files, so its CRC lists none.
+        assert_eq!(all_file_paths(crc), Some(vec![]));
         assert_eq!(created.crc(), Some(crc.as_ref()));
 
         let committed = commit_files(&post_commit, &engine, &executor, &[("a", 10)], &[])?;
@@ -1212,8 +1220,8 @@ mod tests {
         Ok(())
     }
 
-    /// The CRC over the committed actions advances the previous version's and agrees with the full
-    /// CRC of the table.
+    /// The CRC over the committed actions advances the previous version's, `allFiles` included,
+    /// and agrees with the full CRC of the table.
     #[test]
     fn crc_over_committed_actions_matches_the_full_crc() -> Result<()> {
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
@@ -1237,6 +1245,8 @@ mod tests {
         let crc = snapshot.crc_at_version().unwrap();
         let stats = crc.file_stats().unwrap();
         assert_eq!((stats.num_files(), stats.table_size_bytes()), (2, 79_000));
+        assert_eq!(all_file_paths(crc), Some(vec!["b", "c"]));
+        assert!(crc.all_files().unwrap().iter().all(|add| !add.data_change));
         let reloaded =
             crate::Snapshot::builder_for(tempdir.path().to_string_lossy()).build(&engine)?;
         let full = crate::crc::declarative::full_crc(&reloaded, &engine, &limits)?;
@@ -1260,7 +1270,9 @@ mod tests {
         let actions = committed.committed_actions.as_ref().unwrap();
         let plan = committed_actions_plan(
             actions.actions.as_ref().unwrap(),
+            actions.version,
             &default_size_boundaries(),
+            None,
         )?;
         let mut rows = vec![];
         for batch in executor.execute_plan(plan)?.into_data()? {
@@ -1278,6 +1290,79 @@ mod tests {
         rows.sort();
         // Three file-size bins and one deleted-record bin (no DVs) for the adds.
         assert_eq!(rows, vec![(1, 1), (1, 1), (1, 1), (1, 2)]);
+        Ok(())
+    }
+
+    /// As in Delta, a commit that ends with more files than the limit drops `allFiles`, and a later
+    /// commit doesn't recover them. Up to the limit, they are kept.
+    #[rstest]
+    #[case::at_limit(50, true)]
+    #[case::over_limit(51, false)]
+    fn crc_over_committed_actions_bounds_all_files(
+        #[case] count: usize,
+        #[case] has_files: bool,
+    ) -> Result<()> {
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let (engine, executor) = declarative_engine();
+        let limits = CrcLimits::default();
+        let created = create_declarative_table(&tempdir, &engine)?;
+        let snapshot =
+            created.incremental_crc_over_committed_actions(executor.as_ref(), None, &limits)?;
+        let paths: Vec<String> = (0..count).map(|i| format!("f{i:03}")).collect();
+        let adds: Vec<_> = paths.iter().map(|path| (path.as_str(), 100)).collect();
+        let base = snapshot.crc_at_version().unwrap().clone();
+        let committed = commit_files(&snapshot, &engine, &executor, &adds, &[])?;
+        let snapshot = committed.incremental_crc_over_committed_actions(
+            executor.as_ref(),
+            Some(&base),
+            &limits,
+        )?;
+        let crc = snapshot.crc_at_version().unwrap().clone();
+        assert_eq!(crc.all_files().map(<[_]>::len), has_files.then_some(count));
+
+        let committed = commit_files(&snapshot, &engine, &executor, &[], &[("f000", 100)])?;
+        let crc = committed
+            .incremental_crc_over_committed_actions(executor.as_ref(), Some(&crc), &limits)?
+            .crc_at_version()
+            .unwrap()
+            .clone();
+        assert_eq!(crc.file_stats().unwrap().num_files(), count as i64 - 1);
+        assert_eq!(crc.all_files().is_some(), has_files);
+        Ok(())
+    }
+
+    /// The counts assume every add is a new file. With `allFiles`, a re-add of a live file shows
+    /// up as a disagreement, which leaves the file statistics indeterminate, so no CRC is written.
+    #[test]
+    fn re_added_live_file_disagrees_with_all_files() -> Result<()> {
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let (engine, executor) = declarative_engine();
+        let limits = CrcLimits::default();
+        let created = create_declarative_table(&tempdir, &engine)?;
+        let mut snapshot =
+            created.incremental_crc_over_committed_actions(executor.as_ref(), None, &limits)?;
+        for _ in 0..2 {
+            let base = snapshot.crc_at_version().unwrap().clone();
+            let committed = commit_files(&snapshot, &engine, &executor, &[("a", 10)], &[])?;
+            snapshot = committed.incremental_crc_over_committed_actions(
+                executor.as_ref(),
+                Some(&base),
+                &limits,
+            )?;
+        }
+        let crc = snapshot.crc_at_version().unwrap();
+        let FileStatsState::Indeterminate {
+            invalid_file_stats: Some(reason),
+            ..
+        } = &crc.file_stats_state
+        else {
+            panic!(
+                "expected indeterminate file stats, got {:?}",
+                crc.file_stats_state
+            );
+        };
+        assert!(reason.contains("disagree with allFiles"), "{reason}");
+        assert!(crc.all_files().is_none());
         Ok(())
     }
 

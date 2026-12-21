@@ -7,7 +7,7 @@ use super::common::{
     onto,
 };
 use super::plan_result::{self, DeclarativeCrcPlanResult, PlanRows, file_stats_delta};
-use super::{CrcLimits, CrcTarget, default_size_boundaries};
+use super::{CrcLimits, CrcTarget, all_files, default_size_boundaries};
 use crate::actions::fields::{APP_ID, CARDINALITY, DELETION_VECTOR, DOMAIN, PATH, SIZE};
 use crate::actions::{ADD_NAME, DOMAIN_METADATA_NAME, SET_TRANSACTION_NAME};
 use crate::crc::{Crc, DomainMetadataState, SetTransactionState};
@@ -61,6 +61,7 @@ pub(super) fn plan(
     let [sizes, deletion_vectors] = file_stats_branches(
         rows.clone().filter(is_kind(&[kind::ADD]))?,
         &default_size_boundaries(),
+        None,
         &OUTPUT,
         &[],
     )?;
@@ -114,6 +115,8 @@ pub(crate) fn build_crc(
         )?;
     }
     limits.apply(&mut crc);
+    // The plan collects no files, so only a table without files gets `allFiles`.
+    all_files::attach(&mut crc, None);
     crc.validate()?;
     Ok(crc)
 }

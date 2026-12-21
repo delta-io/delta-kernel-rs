@@ -15,6 +15,8 @@
 //! file actions and an operation without a known file statistics policy, or without a
 //! `commitInfo`, makes the file statistics indeterminate, as in log replay. Transactions and
 //! domains are merged by commit version, including tombstones.
+//!
+//! The plan collects no files, so the CRC has `allFiles` only when the table has no files.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -24,7 +26,7 @@ use super::common::{
     kind, list_branch, onto, size_boundaries,
 };
 use super::plan_result::{self, Entries, PlanRows, file_stats_delta};
-use super::{CrcLimits, CrcTarget};
+use super::{CrcLimits, CrcTarget, all_files};
 use crate::action_reconciliation::plan::VERSION;
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::fields::{APP_ID, CARDINALITY, DELETION_VECTOR, DOMAIN, OPERATION, PATH, SIZE};
@@ -137,7 +139,7 @@ pub(crate) fn plan(
             [column_name!(VERSION), column_name!(SKIPPED_KIND)],
         )?;
     let [sizes, deletion_vectors] =
-        file_stats_branches(counted, &size_boundaries(base), &OUTPUT, &[])?;
+        file_stats_branches(counted, &size_boundaries(base), None, &OUTPUT, &[])?;
     let lists = list_branch(rows, true, limits)?;
     PlanBuilder::union_all([
         sizes,
@@ -184,6 +186,7 @@ pub(crate) fn build_crc(
     let delta = into_crc_delta(rows, base, target)?;
     let mut crc = base.clone().apply(delta, version);
     limits.apply(&mut crc);
+    all_files::attach(&mut crc, None);
     Ok(crc)
 }
 

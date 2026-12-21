@@ -5,7 +5,11 @@ use std::sync::LazyLock;
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use super::CrcLimits;
-use super::common::{DOMAIN_ENTRY_TYPE, DOMAINS, KIND, TXN_ENTRY_TYPE, TXNS, histogram, kind};
+use super::all_files::{ADDED_FILE_TYPE, CollectedFiles, REMOVED_FILE_TYPE};
+use super::common::{
+    ADDED_FILES, DOMAIN_ENTRY_TYPE, DOMAINS, HISTOGRAM, KIND, REMOVED_FILES, TXN_ENTRY_TYPE, TXNS,
+    histogram, kind,
+};
 use crate::action_reconciliation::plan::VERSION;
 use crate::actions::{DomainMetadata, SetTransaction, fields};
 use crate::crc::{DeletionVectorStatsDelta, FileSizeHistogram, FileStatsDelta};
@@ -63,6 +67,7 @@ pub(super) struct PlanRows {
     pub(super) rows: Vec<DeclarativeCrcPlanResult>,
     pub(super) txns: Entries<SetTransaction>,
     pub(super) domains: Entries<DomainMetadata>,
+    pub(super) files: Option<CollectedFiles>,
     /// The limits the plan's lists were collected with.
     pub(super) limits: CrcLimits,
 }
@@ -89,6 +94,10 @@ pub(super) fn execute(
 ) -> KernelResult<PlanRows> {
     let mut result = PlanRows {
         limits: *limits,
+        files: plan
+            .schema
+            .field(ADDED_FILES)
+            .map(|_| CollectedFiles::default()),
         ..Default::default()
     };
     // The typed decoder handles scalar columns. Struct lists need a nested visitor on the
@@ -107,24 +116,62 @@ impl RowVisitor for PlanRows {
         static BASE: LazyLock<StructType> = LazyLock::new(|| {
             schema! {
                 nullable KIND: LONG,
+                nullable VERSION: LONG,
+                nullable HISTOGRAM: LONG,
                 nullable TXNS: (ArrayType::new(DataType::from(TXN_ENTRY_TYPE.clone()), false)),
                 nullable DOMAINS: (ArrayType::new(DataType::from(DOMAIN_ENTRY_TYPE.clone()), false)),
             }
         });
         static COLUMNS: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| BASE.leaves(None));
-        COLUMNS.as_ref()
+        static WITH_FILES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+            let files = schema! {
+                nullable ADDED_FILES: (ArrayType::new(ADDED_FILE_TYPE.clone(), false)),
+                nullable REMOVED_FILES: (ArrayType::new(REMOVED_FILE_TYPE.clone(), false)),
+            };
+            StructType::new_unchecked(BASE.fields().chain(files.fields()).cloned()).leaves(None)
+        });
+        if self.files.is_some() {
+            WITH_FILES.as_ref()
+        } else {
+            COLUMNS.as_ref()
+        }
     }
 
     fn visit<'a>(&mut self, count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
-        let [kind, txns, domains] = getters else {
+        let [kind, version, histogram, txns, domains, file_lists @ ..] = getters else {
             return Err(KernelError::internal_error("Wrong CRC list getter count"));
         };
+        let mut file_lists = match (&mut self.files, file_lists) {
+            (Some(files), [adds, removes]) => Some((files, *adds, *removes)),
+            (None, []) => None,
+            _ => return Err(KernelError::internal_error("Wrong CRC file getter count")),
+        };
         for row in 0..count {
-            if kind.get_opt(row, KIND)? == Some(kind::LISTS) {
-                let limits = self.limits;
-                self.txns.read(*txns, row, TXNS, limits.set_transactions)?;
-                self.domains
-                    .read(*domains, row, DOMAINS, limits.domain_metadata)?;
+            let version = version.get_opt(row, VERSION)?.map(to_version).transpose()?;
+            let limits = self.limits;
+            // File-size bins carry no lists.
+            let file_lists = match histogram.get_opt(row, HISTOGRAM)? {
+                Some(histogram::SIZE) => None,
+                _ => file_lists.as_mut(),
+            };
+            match (kind.get_opt(row, KIND)?, file_lists) {
+                (Some(kind::LISTS), _) => {
+                    let limit = limits.set_transactions;
+                    self.txns.read_versioned(*txns, row, TXNS, limit)?;
+                    let limit = limits.domain_metadata;
+                    self.domains.read_versioned(*domains, row, DOMAINS, limit)?;
+                }
+                (Some(kind::ADD), Some((files, adds, _))) => {
+                    let limit = limits.all_files;
+                    files.added.read(*adds, row, ADDED_FILES, version, limit)?;
+                }
+                (Some(kind::REMOVE), Some((files, _, removes))) => {
+                    let limit = limits.all_files;
+                    files
+                        .removed
+                        .read(*removes, row, REMOVED_FILES, version, limit)?;
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -132,9 +179,30 @@ impl RowVisitor for PlanRows {
 }
 
 impl<T> Entries<T> {
-    /// Reads the list `name` of `row`, whose entries carry their own version. Lists are collected
-    /// up to one more than `limit`, so a longer list means there were more entries.
     fn read<'a>(
+        &mut self,
+        getter: &'a dyn GetData<'a>,
+        row: usize,
+        name: &str,
+        version: Option<Version>,
+        limit: usize,
+    ) -> KernelResult<()>
+    where
+        List<T>: RowVisitor,
+    {
+        let mut list = List(vec![]);
+        if let Some(values) = getter.get_struct_list(row, name)? {
+            values.visit_with(&mut list)?;
+        }
+        // Lists are collected up to one more than `limit`, so a longer list means more values.
+        self.dropped |= list.0.len() > limit;
+        self.entries
+            .extend(list.0.into_iter().map(|value| (version, value)));
+        Ok(())
+    }
+
+    /// Like [`Self::read`], for a list whose entries carry their own version.
+    fn read_versioned<'a>(
         &mut self,
         getter: &'a dyn GetData<'a>,
         row: usize,
