@@ -7,7 +7,9 @@ use url::Url;
 use super::{CheckpointWriter, SelectedCheckpointType};
 use crate::action_reconciliation::RetentionCalculator as _;
 use crate::action_reconciliation::plan::action_set::ActionSet;
-use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
+use crate::action_reconciliation::plan::{
+    MetadataPlanner, VERSION, non_content_retention_predicate,
+};
 use crate::actions::{Metadata, Protocol};
 use crate::expressions::{Expression as Expr, Predicate, col, column_name, lit};
 use crate::last_checkpoint_hint::LastCheckpointHint;
@@ -453,21 +455,6 @@ fn file_retention_predicate(file_cutoff: i64) -> Predicate {
     Predicate::or(
         col!("remove.path").is_null(),
         Expr::coalesce([col!("remove.deletionTimestamp"), lit(0i64)]).gt(lit(file_cutoff)),
-    )
-}
-
-fn non_content_retention_predicate(txn_cutoff: Option<i64>) -> Predicate {
-    let txn_retained = match txn_cutoff {
-        // Replay has already suppressed older versions; missing lastUpdated expires with retention.
-        Some(cutoff) => Predicate::or(
-            col!("txn.appId").is_null(),
-            col!("txn.lastUpdated").gt(lit(cutoff)),
-        ),
-        None => Predicate::TRUE,
-    };
-    Predicate::and(
-        txn_retained,
-        Expr::coalesce([col!("domainMetadata.removed"), lit(false)]).eq(lit(false)),
     )
 }
 

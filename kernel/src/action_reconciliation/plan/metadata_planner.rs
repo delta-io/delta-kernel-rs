@@ -22,7 +22,7 @@ use crate::schema::{
     CheckpointFieldKind, DataType, SchemaRef, SchemaStructPatchBuilder, StructField, StructType,
 };
 use crate::struct_patch::ProjectionStructPatchBuilder;
-use crate::utils::FoldWithOption as _;
+use crate::utils::{FoldWithOption as _, require};
 use crate::{KernelError, KernelResult, PlanBuilder, Version};
 
 const IS_ADD: &str = "is_add";
@@ -50,6 +50,8 @@ pub(crate) struct MetadataPlanner<'a> {
     pub(crate) parsed_partition_schema: Option<SchemaRef>,
     pub(crate) read_collations: bool,
     pub(crate) stats_filter: Option<Predicate>,
+    /// When set, the only `add` fields read and reconstructed.
+    pub(crate) add_fields: Option<&'static [&'static str]>,
     report: MetadataPlanningReport,
 }
 
@@ -78,8 +80,16 @@ impl<'a> MetadataPlanner<'a> {
             parsed_partition_schema: None,
             read_collations: false,
             stats_filter: None,
+            add_fields: None,
             report: MetadataPlanningReport::default(),
         }
+    }
+
+    /// Reads and reconstructs only `fields` of `add`, which must include the file key fields `path`
+    /// and `deletionVector`. Cannot be combined with stats or parsed partition values.
+    pub(crate) fn with_add_fields(mut self, fields: &'static [&'static str]) -> Self {
+        self.add_fields = Some(fields);
+        self
     }
 
     /// Returns metadata planning metrics, including partial state on error.
@@ -399,11 +409,37 @@ impl<'a> MetadataPlanner<'a> {
             _ => (patch, false),
         };
 
+        let add_schema = add_patch.build(&ADD_SCHEMA)?;
+        let add_schema = match self.add_fields {
+            Some(keep) => {
+                require!(
+                    stats_kind == StatsKind::None && !has_struct_partitions,
+                    KernelError::internal_error(
+                        "with_add_fields cannot be combined with stats or parsed partition values"
+                    )
+                );
+                let kept = StructType::try_new(
+                    add_schema
+                        .fields()
+                        .filter(|field| keep.contains(&field.name().as_str()))
+                        .cloned(),
+                )?;
+                require!(
+                    kept.fields().count() == keep.len()
+                        && ["path", "deletionVector"]
+                            .iter()
+                            .all(|key| keep.contains(key)),
+                    KernelError::internal_error(format!(
+                        "with_add_fields needs `path`, `deletionVector` and fields of `add`, got \
+                         {keep:?}"
+                    ))
+                );
+                kept
+            }
+            None => add_schema,
+        };
         let read_schema = action_patch
-            .replace(
-                ADD_NAME,
-                StructField::nullable(ADD_NAME, add_patch.build(&ADD_SCHEMA)?),
-            )
+            .replace(ADD_NAME, StructField::nullable(ADD_NAME, add_schema))
             .build(&selected)?;
         Ok((Arc::new(read_schema), stats_kind, has_struct_partitions))
     }

@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use super::CrcLimits;
-use super::common::{DOMAINS, KIND, TXNS, histogram, kind};
+use super::common::{DOMAIN_ENTRY_TYPE, DOMAINS, KIND, TXN_ENTRY_TYPE, TXNS, histogram, kind};
 use crate::action_reconciliation::plan::VERSION;
 use crate::actions::{DomainMetadata, SetTransaction, fields};
 use crate::crc::{DeletionVectorStatsDelta, FileSizeHistogram, FileStatsDelta};
@@ -98,9 +98,8 @@ impl RowVisitor for PlanRows {
         static BASE: LazyLock<StructType> = LazyLock::new(|| {
             schema! {
                 nullable KIND: LONG,
-                nullable VERSION: LONG,
-                nullable TXNS: (ArrayType::new(SetTransaction::to_schema(), false)),
-                nullable DOMAINS: (ArrayType::new(DomainMetadata::to_schema(), false)),
+                nullable TXNS: (ArrayType::new(DataType::from(TXN_ENTRY_TYPE.clone()), false)),
+                nullable DOMAINS: (ArrayType::new(DataType::from(DOMAIN_ENTRY_TYPE.clone()), false)),
             }
         });
         static COLUMNS: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| BASE.leaves(None));
@@ -108,22 +107,15 @@ impl RowVisitor for PlanRows {
     }
 
     fn visit<'a>(&mut self, count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
-        let [kind, version, txns, domains] = getters else {
+        let [kind, txns, domains] = getters else {
             return Err(KernelError::internal_error("Wrong CRC list getter count"));
         };
         for row in 0..count {
-            let version = version.get_opt(row, VERSION)?.map(to_version).transpose()?;
-            let limits = self.limits;
-            match kind.get_opt(row, KIND)? {
-                Some(kind::TXN) => {
-                    let limit = limits.set_transactions;
-                    self.txns.read(*txns, row, TXNS, version, limit)?
-                }
-                Some(kind::DOMAIN) => {
-                    let limit = limits.domain_metadata;
-                    self.domains.read(*domains, row, DOMAINS, version, limit)?
-                }
-                _ => {}
+            if kind.get_opt(row, KIND)? == Some(kind::LISTS) {
+                let limits = self.limits;
+                self.txns.read(*txns, row, TXNS, limits.set_transactions)?;
+                self.domains
+                    .read(*domains, row, DOMAINS, limits.domain_metadata)?;
             }
         }
         Ok(())
@@ -131,26 +123,76 @@ impl RowVisitor for PlanRows {
 }
 
 impl<T> Entries<T> {
+    /// Reads the list `name` of `row`, whose entries carry their own version. Lists are collected
+    /// up to one more than `limit`, so a longer list means there were more entries.
     fn read<'a>(
         &mut self,
         getter: &'a dyn GetData<'a>,
         row: usize,
         name: &str,
-        version: Option<Version>,
         limit: usize,
     ) -> KernelResult<()>
     where
-        List<T>: RowVisitor,
+        Versioned<T>: RowVisitor,
     {
-        let mut list = List(vec![]);
+        let mut list = Versioned(vec![]);
         if let Some(values) = getter.get_struct_list(row, name)? {
             values.visit_with(&mut list)?;
         }
-        // Lists are collected up to one more than `limit`, so a longer list means more values.
         self.dropped |= list.0.len() > limit;
-        self.entries
-            .extend(list.0.into_iter().map(|value| (version, value)));
+        self.entries.extend(list.0);
         Ok(())
+    }
+}
+
+/// List entries with their commit version: a `version` leaf followed by the action's leaves.
+pub(super) struct Versioned<T>(Vec<(Option<Version>, T)>);
+
+impl<T> Versioned<T>
+where
+    List<T>: RowVisitor,
+{
+    fn visit_entries<'a>(
+        &mut self,
+        count: usize,
+        getters: &[&'a dyn GetData<'a>],
+    ) -> KernelResult<()> {
+        let [version, action @ ..] = getters else {
+            return Err(KernelError::internal_error(
+                "Missing CRC list entry version",
+            ));
+        };
+        let mut actions = List(vec![]);
+        actions.visit(count, action)?;
+        for (row, action) in actions.0.into_iter().enumerate() {
+            let version = version.get_opt(row, VERSION)?.map(to_version).transpose()?;
+            self.0.push((version, action));
+        }
+        Ok(())
+    }
+}
+
+impl RowVisitor for Versioned<SetTransaction> {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        static LEAVES: LazyLock<ColumnNamesAndTypes> =
+            LazyLock::new(|| TXN_ENTRY_TYPE.leaves(None));
+        LEAVES.as_ref()
+    }
+
+    fn visit<'a>(&mut self, count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        self.visit_entries(count, getters)
+    }
+}
+
+impl RowVisitor for Versioned<DomainMetadata> {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        static LEAVES: LazyLock<ColumnNamesAndTypes> =
+            LazyLock::new(|| DOMAIN_ENTRY_TYPE.leaves(None));
+        LEAVES.as_ref()
+    }
+
+    fn visit<'a>(&mut self, count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        self.visit_entries(count, getters)
     }
 }
 

@@ -1212,7 +1212,8 @@ mod tests {
         Ok(())
     }
 
-    /// The CRC over the committed actions advances the previous version's.
+    /// The CRC over the committed actions advances the previous version's and agrees with the full
+    /// CRC of the table.
     #[test]
     fn crc_over_committed_actions_matches_the_full_crc() -> Result<()> {
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
@@ -1236,6 +1237,10 @@ mod tests {
         let crc = snapshot.crc_at_version().unwrap();
         let stats = crc.file_stats().unwrap();
         assert_eq!((stats.num_files(), stats.table_size_bytes()), (2, 79_000));
+        let reloaded =
+            crate::Snapshot::builder_for(tempdir.path().to_string_lossy()).build(&engine)?;
+        let full = crate::crc::declarative::full_crc(&reloaded, &engine, &limits)?;
+        assert_eq!(crc.file_stats(), full.file_stats());
         Ok(())
     }
 

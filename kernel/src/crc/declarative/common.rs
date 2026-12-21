@@ -2,14 +2,23 @@
 
 use std::sync::{Arc, LazyLock};
 
-use super::default_size_boundaries;
-use crate::action_reconciliation::plan::VERSION;
-use crate::actions::{DomainMetadata, SetTransaction, fields};
+use super::{CrcLimits, default_size_boundaries};
+use crate::action_reconciliation::calculate_transaction_expiration_timestamp;
+use crate::action_reconciliation::plan::action_set::ActionSet;
+use crate::action_reconciliation::plan::{
+    MetadataPlanner, VERSION, non_content_retention_predicate,
+};
+use crate::actions::{
+    DOMAIN_METADATA_NAME, DomainMetadata, SET_TRANSACTION_NAME, SetTransaction, fields,
+};
+use crate::checkpoint::CheckpointInfo;
 use crate::crc::{Crc, DeletedRecordCountsHistogram};
-use crate::expressions::{Expression as Expr, col, column_name, lit, null_lit};
+use crate::expressions::{Expression as Expr, Predicate, col, column_name, lit, null_lit};
 use crate::plans::PlanBuilder;
 use crate::plans::ir::nodes::Agg;
+use crate::scan::StatsOptions;
 use crate::schema::{ArrayType, DataType, SchemaRef, StructField, StructType, ToSchema as _};
+use crate::snapshot::Snapshot;
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::{KernelError, KernelResult};
 
@@ -23,11 +32,34 @@ pub(super) const DELETED_ROWS: &str = "deletedRows";
 pub(super) const HISTOGRAM: &str = "histogram";
 pub(super) const TXNS: &str = "txns";
 pub(super) const DOMAINS: &str = "domains";
+const TXN_ENTRY: &str = "txnEntry";
+const DOMAIN_ENTRY: &str = "domainEntry";
+
+/// A `txns` entry: a `txn` action with its commit version, if known.
+pub(super) static TXN_ENTRY_TYPE: LazyLock<StructType> = LazyLock::new(|| {
+    StructType::new_unchecked([
+        StructField::nullable(VERSION, DataType::LONG),
+        StructField::nullable(SET_TRANSACTION_NAME, SetTransaction::to_schema()),
+    ])
+});
+
+/// A `domains` entry: a `domainMetadata` action with its commit version, if known.
+pub(super) static DOMAIN_ENTRY_TYPE: LazyLock<StructType> = LazyLock::new(|| {
+    StructType::new_unchecked([
+        StructField::nullable(VERSION, DataType::LONG),
+        StructField::nullable(DOMAIN_METADATA_NAME, DomainMetadata::to_schema()),
+    ])
+});
+
+/// The `add` fields the CRC reads: file identity, size and DV cardinality.
+const FILE_FIELDS: [&str; 3] = [fields::PATH, fields::SIZE, fields::DELETION_VECTOR];
 
 /// The `kind` codes of the plans' rows.
 pub(crate) mod kind {
     pub(crate) const ADD: i64 = 1;
     pub(crate) const REMOVE: i64 = 2;
+    /// The row holding the `txns` and `domains` lists.
+    pub(crate) const LISTS: i64 = 4;
     pub(crate) const TXN: i64 = 5;
     pub(crate) const DOMAIN: i64 = 6;
 }
@@ -45,7 +77,8 @@ pub(crate) mod histogram {
 ///
 /// - file statistics: `kind` (add or remove), the buckets, `files`, `bytes` and `deletedRows`, and
 ///   in `histogram` which histograms the row counts towards (see [`histogram`]);
-/// - transactions and domains: `kind`, `version`, `files`, and the `txns` or `domains` list;
+/// - transactions and domains: one row of `kind` [`kind::LISTS`] with the `txns` and `domains`
+///   lists, whose entries carry their commit version;
 /// - commits (incremental only): `kind`, `version`, `operation`, and in `files` the commit's number
 ///   of file actions.
 pub(super) static OUTPUT: LazyLock<SchemaRef> = LazyLock::new(output_schema);
@@ -64,8 +97,8 @@ fn output_schema() -> SchemaRef {
         long(DELETED_ROWS),
         long(HISTOGRAM),
         StructField::nullable(fields::OPERATION, DataType::STRING),
-        list(TXNS, SetTransaction::to_schema().into()),
-        list(DOMAINS, DomainMetadata::to_schema().into()),
+        list(TXNS, TXN_ENTRY_TYPE.clone().into()),
+        list(DOMAINS, DOMAIN_ENTRY_TYPE.clone().into()),
     ];
     Arc::new(StructType::new_unchecked(fields))
 }
@@ -89,6 +122,30 @@ pub(super) fn onto(
         }
     });
     branch.project(Expr::struct_from(values), Arc::clone(output))
+}
+
+/// Reconcile before filtering expired transactions and removed domains, as checkpoints do.
+pub(super) fn live_actions(
+    snapshot: &Snapshot,
+    checkpoint: Option<Arc<CheckpointInfo>>,
+) -> KernelResult<PlanBuilder> {
+    let txn_cutoff = calculate_transaction_expiration_timestamp(snapshot.table_properties())?;
+    let actions = ActionSet {
+        live_adds: true,
+        transactions: true,
+        domain_metadata: true,
+        ..Default::default()
+    };
+    MetadataPlanner::new(
+        snapshot.log_segment(),
+        actions,
+        /* use_compactions */ false,
+    )
+    .with_add_fields(&FILE_FIELDS)
+    .with_stats(StatsOptions::none())
+    .with_checkpoint_info(checkpoint)
+    .replay()?
+    .filter(non_content_retention_predicate(txn_cutoff))
 }
 
 pub(super) fn append_buckets<'a>(
@@ -149,6 +206,58 @@ pub(super) fn file_stats_branches(
     ])
 }
 
+/// The transactions and domains of `rows` in one row of two lists, each capped at one more than
+/// its limit. With `versioned`, each entry carries its commit's `version`, so Kernel can keep the
+/// newest action per key.
+pub(super) fn list_branch(
+    rows: PlanBuilder,
+    versioned: bool,
+    limits: &CrcLimits,
+) -> KernelResult<PlanBuilder> {
+    let entry = |code: i64, action: &str, entry_type: &StructType| {
+        let version = if versioned {
+            col!(VERSION)
+        } else {
+            null_lit(DataType::LONG)
+        };
+        Expr::case_when(
+            [(
+                col!(KIND).eq(lit(code)),
+                Expr::struct_from([version, Expr::column([action])]),
+            )],
+            null_lit(DataType::from(entry_type.clone())),
+        )
+    };
+    rows.filter(is_kind(&[kind::TXN, kind::DOMAIN]))?
+        .project_patch(|patch| {
+            patch
+                .append(
+                    StructField::nullable(TXN_ENTRY, TXN_ENTRY_TYPE.clone()),
+                    entry(kind::TXN, SET_TRANSACTION_NAME, &TXN_ENTRY_TYPE),
+                )
+                .append(
+                    StructField::nullable(DOMAIN_ENTRY, DOMAIN_ENTRY_TYPE.clone()),
+                    entry(kind::DOMAIN, DOMAIN_METADATA_NAME, &DOMAIN_ENTRY_TYPE),
+                )
+        })?
+        .aggregate_ungrouped(|aggregate| {
+            aggregate
+                .aggregate_as(
+                    Agg::collect_list(column_name!(TXN_ENTRY), cap(limits.set_transactions)),
+                    TXNS,
+                )
+                .aggregate_as(
+                    Agg::collect_list(column_name!(DOMAIN_ENTRY), cap(limits.domain_metadata)),
+                    DOMAINS,
+                )
+        })
+}
+
+/// Whether the row's `kind` is one of `kinds`.
+pub(super) fn is_kind(kinds: &[i64]) -> Predicate {
+    Predicate::or_from(kinds.iter().map(|code| col!(KIND).eq(lit(*code))))
+}
+
 pub(super) fn invalid_file() -> KernelError {
     KernelError::ChecksumWriteUnsupported(
         "Cannot resolve a CRC to write: a file action has an invalid size or DV".to_owned(),
@@ -161,6 +270,11 @@ pub(super) fn size_boundaries(base: &Crc) -> Vec<i64> {
         .and_then(|stats| stats.file_size_histogram())
         .map(|histogram| histogram.sorted_bin_boundaries().to_vec())
         .unwrap_or_else(default_size_boundaries)
+}
+
+// One extra entry distinguishes an exact fit from an over-limit list.
+fn cap(limit: usize) -> u32 {
+    u32::try_from(limit.saturating_add(1)).unwrap_or(u32::MAX)
 }
 
 /// Binary search using nested CASE WHENs. Returns the largest `i` with `boundaries[i] <= value`,
