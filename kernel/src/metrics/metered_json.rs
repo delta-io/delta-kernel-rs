@@ -475,8 +475,11 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "wraps another MeteredJsonHandler")]
-    fn new_panics_on_double_wrap() {
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "wraps another MeteredJsonHandler")
+    )]
+    fn new_double_wrap_panics_only_in_debug() {
         let inner: Arc<dyn JsonHandler> = Arc::new(StubJsonHandler::default());
         let once: Arc<dyn JsonHandler> = Arc::new(MeteredJsonHandler::new(inner));
         let _twice = MeteredJsonHandler::new(once);

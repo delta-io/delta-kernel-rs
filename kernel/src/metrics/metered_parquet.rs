@@ -309,8 +309,11 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "wraps another MeteredParquetHandler")]
-    fn new_panics_on_double_wrap() {
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "wraps another MeteredParquetHandler")
+    )]
+    fn new_double_wrap_panics_only_in_debug() {
         let inner: Arc<dyn ParquetHandler> = Arc::new(StubParquetHandler::default());
         let once: Arc<dyn ParquetHandler> = Arc::new(MeteredParquetHandler::new(inner));
         let _twice = MeteredParquetHandler::new(once);
