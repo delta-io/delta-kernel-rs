@@ -14,6 +14,7 @@ use precommit::{
 use prepare::CommitBatches;
 use tracing::instrument;
 
+use super::exec_mode::StagedDataChanges;
 use super::{
     CommitResult, Declarative, NonfileCommitActions, PostCommitInputs, Transaction, UpdateTable,
     add_files_schema_with,
@@ -241,19 +242,18 @@ impl<S> Transaction<S, Declarative> {
             checks.push(Box::new(NumRecordsCheck));
         }
 
-        let physical_schema = self.effective_table_config.physical_schema();
-        let columns = self
-            .physical_clustering_columns
-            .iter()
-            .flatten()
-            .map(|column| {
-                Ok((
-                    column.clone(),
-                    physical_schema.field_at(column)?.data_type().clone(),
-                ))
-            })
-            .collect::<KernelResult<Vec<_>>>()?;
-        if !columns.is_empty() {
+        if self.staged_data_changes.has_adds()
+            && let Some(clustering_columns) = &self.physical_clustering_columns
+            && !clustering_columns.is_empty()
+        {
+            let physical_schema = self.effective_table_config.physical_schema();
+            let columns = clustering_columns
+                .iter()
+                .map(|column| {
+                    let data_type = physical_schema.field_at(column)?.data_type().clone();
+                    Ok((column.clone(), data_type))
+                })
+                .collect::<KernelResult<Vec<_>>>()?;
             checks.push(Box::new(ClusteringStatsCheck::new(columns)?));
         }
         Ok(checks)
@@ -354,7 +354,6 @@ mod tests {
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
     use crate::transaction::declarative::test_utils::stage_rows;
-    use crate::transaction::exec_mode::StagedDataChanges;
     use crate::transaction::test_utils::FailingCommitter;
     use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
 
@@ -716,22 +715,56 @@ mod tests {
         } else {
             expected.push("clusteringStats");
         }
-        let checks = txn.file_action_checks()?;
-        assert_eq!(
-            checks.iter().map(|check| check.name()).collect::<Vec<_>>(),
-            expected
-        );
         let source_schema = schema_ref! {
             ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
             nullable "stats": (txn.stats_schema()?),
         };
         txn.stage_file_additions_ref(RelationRef::new("adds", source_schema))?;
+        let checks = txn.file_action_checks()?;
+        assert_eq!(
+            checks.iter().map(|check| check.name()).collect::<Vec<_>>(),
+            expected
+        );
         precommit::build_plan(
             &txn.staged_data_changes.add_files,
             &txn.staged_data_changes.remove_files,
             &checks,
             txn.stats_schema()?.as_ref(),
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_staged_adds_require_resolvable_clustering_columns() -> Result<()> {
+        // GIVEN: the CRC names a clustering column absent from the table schema.
+        let (engine, snapshot, _tempdir) = load_test_table("crc-full")?;
+        let mut txn = snapshot
+            .update_table(
+                UpdateTableOperation::Write,
+                "test-engine",
+                true, /* data_change */
+            )
+            .with_execution_mode::<Declarative>()
+            .build(engine.as_ref())?;
+
+        // WHEN: the write has no staged additions.
+        let checks = txn.file_action_checks()?;
+
+        // THEN: the unresolved column is irrelevant to this commit.
+        assert!(!checks.iter().any(|check| check.name() == "clusteringStats"));
+
+        // WHEN: a file addition requires clustering statistics.
+        let schema = schema_ref! {
+            ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
+            nullable "stats": (txn.stats_schema()?),
+        };
+        txn.stage_file_additions_ref(RelationRef::new("adds", schema))?;
+
+        // THEN: selecting the check fails before the relation is executed.
+        assert_result_error_with_message(
+            txn.file_action_checks(),
+            "Could not resolve column 'col1'",
+        );
         Ok(())
     }
 
