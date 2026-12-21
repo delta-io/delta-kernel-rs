@@ -147,11 +147,6 @@ functions are omitted because their ownership requirement is covered by the asso
 
 ### ABI and representation gaps
 
-- The pinned revision exposes commit-file enumeration on a built range and reports only the first
-  missing version. The Java callback can decode the newer single-pass iterator's two-version
-  diagnostic as `CommitVersionGapException`. Using it from the public Java builder requires
-  updating the native pin and binding `commit_range_builder_into_commit_files`.
-
 - Kernel's year-month and day-time interval qualifiers are erased by the pinned FFI schema
   visitor callbacks. Unified Kernel exposes their full-range primitive types; checkpoint schema
   JSON and snapshot-hint schema JSON retain the original qualifiers. Interval scalar constructors

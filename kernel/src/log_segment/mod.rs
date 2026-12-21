@@ -669,10 +669,11 @@ impl LogSegment {
             CommitCoverage::Original,
         )
         .map_err(|error| {
-            let KernelError::MissingVersion(missing) = error.without_backtrace() else {
-                return Error::Kernel(error);
+            let missing = match error.without_backtrace() {
+                KernelError::MissingVersion(missing) => missing,
+                KernelError::CommitVersionGap { expected, .. } => expected,
+                _ => return Error::Kernel(error),
             };
-            // MissingVersion is returned only after sorting and checkpoint filtering succeed.
             let commits = &listed_files.ascending_commit_files;
             let (Some(first), Some(last)) = (commits.first(), commits.last()) else {
                 return Error::Kernel(error);
@@ -2559,7 +2560,7 @@ pub(crate) fn validate_commit_files_sorted(commits: &[ParsedLogPath]) -> KernelR
 /// - the first available commit is the requested start -> `Ok`.
 ///
 /// A gap *after* a present start is not handled here -- it surfaces as
-/// [`KernelError::MissingVersion`] during contiguity validation in [`LogSegment::try_new`].
+/// [`KernelError::CommitVersionGap`] during contiguity validation in [`LogSegment::try_new`].
 pub(crate) fn validate_start_version_available(
     start_version: Version,
     first_commit: Option<&ParsedLogPath>,
@@ -2583,7 +2584,10 @@ pub(crate) fn validate_commit_files_contiguous(commits: &[ParsedLogPath]) -> Ker
             )));
         };
         if expected_version != next.version {
-            return Err(KernelError::MissingVersion(expected_version));
+            return Err(KernelError::CommitVersionGap {
+                expected: expected_version,
+                observed: next.version,
+            });
         }
     }
     Ok(())

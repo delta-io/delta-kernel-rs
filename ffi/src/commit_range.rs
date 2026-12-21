@@ -1535,7 +1535,7 @@ mod tests {
         match expected_error {
             Some(message) => assert_extern_result_error_with_message(
                 last,
-                FFIKernelError::MissingVersionError,
+                FFIKernelError::CommitVersionGap,
                 Some(message),
             ),
             None => assert!(!ok_or_panic(last)),

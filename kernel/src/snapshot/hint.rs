@@ -1786,7 +1786,7 @@ mod tests {
             SnapshotBuilder::new_for(&table_root)
                 .with_snapshot_hint(gapped)
                 .build(engine.as_ref()),
-            "Table version 1 is missing",
+            "Expected commit version 1, but the next available commit is 3.",
         );
 
         let mut inconsistent_path = hint.clone();

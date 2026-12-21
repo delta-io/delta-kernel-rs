@@ -911,7 +911,9 @@ mod tests {
     #[rstest]
     #[case::empty(vec![], vec![], "No table version found")]
     #[case::missing_start(vec![], vec![3], "Start version 1 is not available")]
-    #[case::missing_middle(vec![1], vec![3], "Table version 2 is missing")]
+    #[case::missing_middle(
+        vec![1], vec![3], "Expected commit version 2, but the next available commit is 3."
+    )]
     #[case::missing_end(vec![1], vec![], "Table version 2 is missing")]
     #[tokio::test(flavor = "multi_thread")]
     async fn missing_published_history_is_not_relisted(

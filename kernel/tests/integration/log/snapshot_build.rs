@@ -653,10 +653,13 @@ async fn checkpoint_free_snapshot_requires_all_commits_after_its_base(
                 .and_then(|cause| cause.downcast_ref::<KernelError>()),
             _ => None,
         };
-        assert!(
-            matches!(source.map(KernelError::without_backtrace), Some(KernelError::MissingVersion(v)) if *v == missing),
-            "{error:?}"
-        );
+        match source.map(KernelError::without_backtrace) {
+            Some(KernelError::MissingVersion(0)) if missing == 0 => {}
+            Some(KernelError::CommitVersionGap { expected, observed }) if missing > 0 => {
+                assert_eq!((*expected, *observed), (missing, missing + 1));
+            }
+            _ => panic!("unexpected error for missing version {missing}: {error:?}"),
+        }
     };
     let build_fresh = || {
         let builder = Snapshot::builder_for(table.table_root());

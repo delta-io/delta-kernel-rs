@@ -95,6 +95,8 @@ pub enum FFIKernelError {
     StatsValidationError = 60,
     /// A catalog operation failed or returned an invalid response.
     CatalogError = 61,
+    /// A later commit file proves a gap in the commit sequence.
+    CommitVersionGap = 62,
 }
 
 impl From<KernelError> for FFIKernelError {
@@ -132,9 +134,8 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::UnexpectedColumnType(_) => FFIKernelError::UnexpectedColumnTypeError,
             KernelError::MissingData(_) => FFIKernelError::MissingDataError,
             KernelError::EmptyLog => FFIKernelError::EmptyLogError,
-            KernelError::MissingVersion(_) | KernelError::CommitVersionGap { .. } => {
-                FFIKernelError::MissingVersionError
-            }
+            KernelError::MissingVersion(_) => FFIKernelError::MissingVersionError,
+            KernelError::CommitVersionGap { .. } => FFIKernelError::CommitVersionGap,
             KernelError::OriginalCommitsUnavailable { .. } => {
                 FFIKernelError::OriginalCommitsUnavailable
             }
@@ -423,6 +424,7 @@ impl From<EngineExecError> for KernelError {
             | FFIKernelError::RowTrackingChangeFeedUnsupported
             | FFIKernelError::LogHistoryError
             | FFIKernelError::MissingVersionError
+            | FFIKernelError::CommitVersionGap
             | FFIKernelError::OriginalCommitsUnavailable
             | FFIKernelError::UnpublishedVersionError
             | FFIKernelError::StartVersionNotFound) => {
@@ -518,6 +520,12 @@ mod error_code_tests {
             FFIKernelError::OriginalCommitsUnavailable
         );
         assert_eq!(FFIKernelError::OriginalCommitsUnavailable as i32, 59);
+        let gap = KernelError::CommitVersionGap {
+            expected: 2,
+            observed: 5,
+        };
+        assert_eq!(FFIKernelError::from(gap), FFIKernelError::CommitVersionGap);
+        assert_eq!(FFIKernelError::CommitVersionGap as i32, 62);
         let missing_version = KernelError::MissingVersion(7);
         assert_eq!(
             missing_version.to_string(),
@@ -723,6 +731,10 @@ mod tests {
     #[case::fallback_missing_version(
         FFIKernelError::MissingVersionError,
         "Generic delta kernel error: engine execution error (MissingVersionError): boom"
+    )]
+    #[case::fallback_commit_version_gap(
+        FFIKernelError::CommitVersionGap,
+        "Generic delta kernel error: engine execution error (CommitVersionGap): boom"
     )]
     #[case::fallback_unpublished_version(
         FFIKernelError::UnpublishedVersionError,

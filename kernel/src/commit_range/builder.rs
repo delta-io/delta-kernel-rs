@@ -132,9 +132,8 @@ impl CommitRangeBuilder {
     /// the snapshot's log segment. Neither path reads commit JSON.
     ///
     /// With commit range validation enabled, returns:
-    /// - [`KernelError::MissingVersion`] if the listed commits are non-contiguous, or if a
-    ///   snapshot-derived range requires a commit beyond the snapshot's log segment and the
-    ///   supplied catalog tail.
+    /// - [`KernelError::CommitVersionGap`] if two listed commits have a gap between them.
+    /// - [`KernelError::MissingVersion`] if the listed commits end before the requested end.
     /// - [`KernelError::StartVersionNotFound`] if the requested start is unavailable but later
     ///   versions exist. The error carries the earliest still-available version.
     /// - [`KernelError::EmptyLog`] if no commit is available in the requested range.
@@ -1241,9 +1240,7 @@ mod tests {
     #[rstest::rstest]
     #[case::range_ends_at_tail(None)]
     #[case::range_ends_before_tail(Some(2))]
-    fn test_build_snapshot_based_reports_catalog_tail_gap_as_missing_version(
-        #[case] end_version: Option<Version>,
-    ) {
+    fn test_build_snapshot_based_classifies_catalog_tail_gap(#[case] end_version: Option<Version>) {
         let table_root = dv_small_table_root();
         let engine = SyncEngine::new();
         let snapshot = Snapshot::builder_for(table_root.as_str())
@@ -1255,7 +1252,16 @@ mod tests {
             .build(&engine)
             .unwrap_err();
 
-        assert!(matches!(err, KernelError::MissingVersion(2)));
+        match end_version {
+            None => assert!(matches!(
+                err,
+                KernelError::CommitVersionGap {
+                    expected: 2,
+                    observed: 3
+                }
+            )),
+            Some(_) => assert!(matches!(err, KernelError::MissingVersion(2))),
+        }
     }
 
     #[rstest::rstest]

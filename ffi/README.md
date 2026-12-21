@@ -226,10 +226,8 @@ settings before the first capture; see
 Kernel error messages retain their existing rendering, including any backtrace wrapper; Delta
 errors expose their backtrace separately from the catalog message.
 
-After the commit-file iterator has yielded a commit, an observed gap uses `MissingVersionError`.
-The first line of its `KernelErrorInfo.message` is `Expected commit version <expected>, but the next
-available commit is <observed>.` Both placeholders are unsigned 64-bit decimal integers. The
-observed successor can be beyond the requested end. A backtrace can follow on subsequent lines.
+A gap between two observed commit files uses the `CommitVersionGap` code in `KernelErrorInfo`.
+The diagnostic message includes the first missing version and the observed successor.
 
 Callbacks must copy any information they retain after returning, including the borrowed diagnostic
 strings and arrays. Each callback returns a connector-owned error object as `void*`, or NULL if

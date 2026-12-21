@@ -288,7 +288,9 @@ fn expected_error_matches(expected: &ExpectedError, actual: &KernelError) -> boo
         ) => message == "Only non-negative snapshot versions are supported",
         (
             "DELTA_VERSIONS_NOT_CONTIGUOUS" | "DELTA_VERSIONS_NOT_CONTIGUOUS.GENERIC",
-            KernelError::LogTailVersionsNotContiguous { .. } | KernelError::MissingVersion(_),
+            KernelError::LogTailVersionsNotContiguous { .. }
+            | KernelError::CommitVersionGap { .. }
+            | KernelError::MissingVersion(_),
         ) => true,
         ("ColumnMappingUnsupportedException", KernelError::InvalidColumnMappingMode(_)) => true,
         ("COLUMN_ALREADY_EXISTS", KernelError::Schema(message)) => {
@@ -639,10 +641,18 @@ mod tests {
     }
 
     #[test]
-    fn versions_not_contiguous_accepts_missing_version() {
+    fn versions_not_contiguous_accepts_commit_coverage_errors() {
+        let expected = expected_error("DELTA_VERSIONS_NOT_CONTIGUOUS");
         assert!(expected_error_matches(
-            &expected_error("DELTA_VERSIONS_NOT_CONTIGUOUS"),
+            &expected,
             &KernelError::MissingVersion(2)
+        ));
+        assert!(expected_error_matches(
+            &expected,
+            &KernelError::CommitVersionGap {
+                expected: 2,
+                observed: 4
+            }
         ));
     }
 

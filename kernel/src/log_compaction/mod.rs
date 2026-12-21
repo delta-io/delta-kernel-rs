@@ -160,7 +160,8 @@ impl Snapshot {
             .map_err(|error| match error.without_backtrace() {
                 KernelError::EmptyLog
                 | KernelError::StartVersionNotFound { .. }
-                | KernelError::MissingVersion(_) => {
+                | KernelError::MissingVersion(_)
+                | KernelError::CommitVersionGap { .. } => {
                     Error::Delta(DeltaError::versions_not_contiguous(
                         commits_to_compact.iter().map(|file| file.version),
                         start_version,
