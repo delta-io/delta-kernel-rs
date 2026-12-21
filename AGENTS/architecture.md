@@ -39,8 +39,9 @@ Compute engine (Spark, Flink, DuckDB, Polars, ...)
           -> Storage and computation runtime
 ```
 
-- Most operations delegate I/O and computation to `Engine`. The declarative JSON writer and
-  filesystem committer use [coroutine channels](../kernel/src/coroutine/mod.rs) instead.
+- Most operations delegate I/O and computation to `Engine`. The declarative JSON writer and the
+  filesystem committer's declarative commit path use
+  [coroutine channels](../kernel/src/coroutine/mod.rs) instead.
 - For those writes, keep plan construction and commit logic in the async `_with_channel` body.
   The workflow and synchronous entry points share it. The
   [plan executor adapter](../kernel/src/coroutine/kernel/engine.rs) serves requests for the

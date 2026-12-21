@@ -1,4 +1,7 @@
-//! Synchronous execution of Kernel request workflows.
+//! Drives Kernel coroutines by serving requests synchronously through `Engine` handlers.
+//!
+//! This adapter backs Engine-compatible entry points; connector-native async execution uses its
+//! own driver.
 
 #[cfg(feature = "declarative-plans")]
 use std::any::Any;
@@ -16,6 +19,19 @@ use crate::plans::{Plan, PlanExecutor, PlanResult};
 use crate::{
     EngineData, FileDataReadResultIterator, KernelError, KernelResult, KernelResultIterator,
 };
+
+/// Drives a workflow synchronously using only declarative plan operations.
+///
+/// If `executor` returns [`KernelError::Cancelled`], the workflow gets one poll to react before
+/// the driver abandons it.
+#[cfg(feature = "declarative-plans")]
+#[internal_api]
+pub(crate) fn drive_with_plan_executor<O>(
+    executor: &dyn PlanExecutor,
+    workflow: Workflow<'_, O>,
+) -> KernelResult<O> {
+    drive_connector(&PlanExecutorConnector(executor), workflow)
+}
 
 /// Maps a paged request onto synchronous Engine state stored in an opaque cursor.
 #[cfg(feature = "declarative-plans")]
@@ -42,19 +58,6 @@ where
             cursor.into_inner().and_then(|state| connector.next(state)),
         ),
     }
-}
-
-/// Drives the query requests of `workflow` through `executor`, one batch per page.
-///
-/// The executor must own the scope of any retained relations referenced by the workflow.
-/// If the executor cancels, the workflow gets one poll to react before the driver abandons it.
-#[cfg(feature = "declarative-plans")]
-#[internal_api]
-pub(crate) fn drive_with_plan_executor<O>(
-    executor: &dyn PlanExecutor,
-    workflow: Workflow<'_, O>,
-) -> KernelResult<O> {
-    drive_connector(&PlanExecutorConnector(executor), workflow)
 }
 
 #[cfg(feature = "declarative-plans")]

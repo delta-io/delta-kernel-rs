@@ -1,6 +1,9 @@
 //! Internal generator pipelines, channel binding, and yield machinery.
 //!
-//! Kernel functions can return [`Generator`] values before a request [`Channel`] exists.
+//! A [`Generator`] is a resumable computation that can yield items incrementally to its caller and
+//! eventually finish with a final output. A [`Coroutine`] embeds a generator with its own request
+//! [`Channel`], letting the connector advance it to receive requests, yielded items, or the final
+//! output. Kernel functions can return [`Generator`] values before a request [`Channel`] exists.
 //!
 //! # Binding
 //!

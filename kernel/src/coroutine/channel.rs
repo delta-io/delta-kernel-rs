@@ -372,6 +372,7 @@ mod tests {
 
     #[test]
     fn reply_wakes_the_latest_registered_waker() {
+        // GIVEN: An accepted request initially polled with a first waker.
         let channel = Channel::default();
         let mut future = pin!(channel.exchange("request", Request::Ping));
         let first = Arc::new(WakeCounter::default());
@@ -382,12 +383,14 @@ mod tests {
             panic!("live exchange was not accepted");
         };
 
+        // WHEN: The future is re-polled with a second waker and the connector replies.
         let second = Arc::new(WakeCounter::default());
         let second_waker = Waker::from(Arc::clone(&second));
         let mut second_context = Context::from_waker(&second_waker);
         assert!(future.as_mut().poll(&mut second_context).is_pending());
         reply.send(Ok(7));
 
+        // THEN: Only the latest waker is notified, and the next poll resolves to the reply.
         assert_eq!(first.count(), 0);
         assert_eq!(second.count(), 1);
         assert!(matches!(

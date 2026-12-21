@@ -1,15 +1,17 @@
 # Driving connector workflows
 
-To run a declarative filesystem commit on your own runtime, drive the commit as a workflow.
-You decide when to advance Kernel and how to execute its write plan.
+A **workflow** is a Kernel operation that asks your connector to perform I/O or computation before
+producing a final result. Driving an operation as a workflow lets you run it on your own runtime:
+you decide when to advance Kernel and how to execute each request.
 
 Before driving a workflow, make sure you understand [the connector's role](./overview.md).
 
 > [!NOTE]
-> Enable the experimental `declarative-plans` feature on `delta_kernel`. See
+> Enable the experimental `declarative-plans` feature on `delta_kernel` to use declarative plan
+> workflows such as the filesystem commit example below. See
 > [Feature flags](../concepts/feature_flags.md) for what experimental support means.
 
-## Choose how to run the commit
+## Example: declarative filesystem commit
 
 Use the [filesystem commit workflow] if your connector needs to control scheduling or handle
 requests directly. You supply **actions**, the records to write to the Delta transaction log,
@@ -26,8 +28,7 @@ use [`write_commit_json_declarative_workflow`].
 
 ## Serve the plan requests
 
-A **workflow** is a Kernel operation that can ask your connector to perform work before it
-produces a final result. Creating the workflow does no I/O. As you advance it, it can return a
+Creating a workflow does no I/O. As you advance it, it can return a
 [`Request`] with a single-use `Reply`. Serve the request and send the reply to unblock the
 operation.
 

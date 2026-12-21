@@ -217,6 +217,13 @@ fn typed_query_reads_empty_live_page_and_final_payload() -> KernelResult<()> {
     let WorkflowStep::Done(file_meta) = workflow.try_advance()? else {
         panic!("expected completion");
     };
-    assert_eq!(file_meta, FileMeta::new(Url::parse(PATH)?, 7, 12));
+    assert_eq!(
+        file_meta,
+        FileMeta::new(
+            Url::parse(PATH)?,
+            7,  /* last_modified */
+            12  /* size */
+        )
+    );
     Ok(())
 }

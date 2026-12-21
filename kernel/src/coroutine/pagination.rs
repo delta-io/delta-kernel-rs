@@ -1,6 +1,8 @@
 //! Connector-owned pagination for coroutine requests.
 //!
-//! A [`PagedOperation`] is prepared once, then advanced by returning an opaque connector-owned
+//! Pagination splits a potentially large or unbounded operation result (such as query output) into
+//! connector-sized chunks so the connector controls in-flight memory and can stop early. A
+//! [`PagedOperation`] is prepared once, then advanced by returning an opaque connector-owned
 //! [`Cursor`] with each [`Page`].
 
 use std::any::{Any, type_name};
