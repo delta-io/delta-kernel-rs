@@ -101,9 +101,9 @@ pub use snapshot::hint as snapshot_hint;
 pub use snapshot::{
     ExclusiveSnapshotBuilder, FfiIncrementalReplay, FfiSnapshotBuilder, free_snapshot_builder,
     get_snapshot_builder, get_snapshot_builder_from, snapshot_builder_build,
-    snapshot_builder_with_correlation_id, snapshot_builder_with_incremental_crc_replay,
-    snapshot_builder_with_log_tail, snapshot_builder_with_max_catalog_version,
-    snapshot_builder_with_version,
+    snapshot_builder_with_checkpoint_search_batch_size, snapshot_builder_with_correlation_id,
+    snapshot_builder_with_incremental_crc_replay, snapshot_builder_with_log_tail,
+    snapshot_builder_with_max_catalog_version, snapshot_builder_with_version,
 };
 
 #[cfg(test)]
@@ -3898,41 +3898,81 @@ mod tests {
         Ok(())
     }
 
+    // A versioned build of an empty table root lists one checkpoint search window ending at the
+    // version. A window that reaches v0 finds no log at all (`EmptyLogError`); a window that stops
+    // above v0 finds nothing in it and reports its lowest version as missing
+    // (`MissingVersionError`). `snapshot_builder_build` only promises one of the two; these cases
+    // pin the current boundary, so this test fails if the FFI setter's batch size stops reaching
+    // the backward search or an empty window starts reporting a different error.
     #[rstest]
-    #[case::latest(None)]
-    #[case::at_version(Some(0))]
+    #[case::latest(None, None, None)]
+    #[case::at_version(
+        Some(0),
+        None,
+        Some((FFIKernelError::EmptyLogError, "No table version found."))
+    )]
+    #[case::below_default_window(
+        Some(999),
+        None,
+        Some((FFIKernelError::EmptyLogError, "No table version found."))
+    )]
+    #[case::at_default_window(
+        Some(1000),
+        None,
+        Some((
+            FFIKernelError::MissingVersionError,
+            "Table version 1 is missing or unavailable for this log operation."
+        ))
+    )]
+    #[case::above_window_of_one(
+        Some(5),
+        Some(1),
+        Some((
+            FFIKernelError::MissingVersionError,
+            "Table version 5 is missing or unavailable for this log operation."
+        ))
+    )]
     #[tokio::test]
     async fn test_builder_on_empty_table_root_reports_missing_table_only_at_latest(
         #[case] version: Option<Version>,
+        #[case] batch_size: Option<u64>,
+        #[case] expected_kernel_error: Option<(FFIKernelError, &str)>,
     ) {
+        // GIVEN a table root with no Delta log
         let path = "memory:///";
         let engine = engine_to_handle(
             Arc::new(DefaultEngineBuilder::new(Arc::new(InMemory::new())).build()),
             TEST_ERROR_ALLOCATORS,
         );
 
+        // WHEN building, optionally at a version and with a checkpoint search window
         let result = unsafe {
-            let builder = ok_or_panic(get_snapshot_builder(
+            let mut builder = ok_or_panic(get_snapshot_builder(
                 kernel_string_slice!(path),
                 engine.shallow_copy(),
             ));
-            let builder = match version {
-                Some(version) => snapshot_builder_with_version(builder, version),
-                None => builder,
-            };
+            if let Some(version) = version {
+                builder = snapshot_builder_with_version(builder, version);
+            }
+            if let Some(batch_size) = batch_size {
+                builder = ok_or_panic(snapshot_builder_with_checkpoint_search_batch_size(
+                    builder, batch_size,
+                ));
+            }
             snapshot_builder_build(builder)
         };
-        match version {
+
+        // THEN a latest build reports a missing table, and a versioned build reports an empty log
+        // or a missing version depending on the window
+        match expected_kernel_error {
             None => assert_extern_result_delta_error(
                 result,
                 "DELTA_PATH_DOES_NOT_EXIST",
                 "memory:/// doesn't exist, or is not a Delta table.",
             ),
-            Some(_) => assert_extern_result_error_with_message(
-                result,
-                FFIKernelError::EmptyLogError,
-                Some("No table version found."),
-            ),
+            Some((error, message)) => {
+                assert_extern_result_error_with_message(result, error, Some(message))
+            }
         }
 
         unsafe { free_engine(engine) }
