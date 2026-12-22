@@ -3,7 +3,7 @@
 use delta_kernel::log_segment::LogSegment;
 
 use crate::handle::Handle;
-use crate::log_path::{FfiLogPath, LogPathArray};
+use crate::log_path::{FfiLogPath, LogPathArray, LogPathBacking};
 use crate::{
     FfiSlice, KernelStringSlice, NullableCvoid, OptionalValue, SharedSnapshot, kernel_string_slice,
     optional_pointer,
@@ -71,26 +71,34 @@ pub unsafe extern "C" fn snapshot_log_segment(
 /// cbindgen:ignore
 pub fn with_log_segment<T>(segment: &LogSegment, visitor: impl FnOnce(&FfiLogSegment) -> T) -> T {
     let files = &segment.listed;
-    let commits: Vec<_> = files
+    let commit_backing: Vec<_> = files
         .ascending_commit_files
         .iter()
-        .map(FfiLogPath::from_parsed)
+        .map(LogPathBacking::new)
         .collect();
-    let compactions: Vec<_> = files
+    let compaction_backing: Vec<_> = files
         .ascending_compaction_files
         .iter()
-        .map(FfiLogPath::from_parsed)
+        .map(LogPathBacking::new)
         .collect();
-    let checkpoints: Vec<_> = files
+    let checkpoint_backing: Vec<_> = files
         .checkpoint_parts
         .iter()
-        .map(FfiLogPath::from_parsed)
+        .map(LogPathBacking::new)
         .collect();
-    let latest_commit = files
-        .latest_commit_file
-        .as_ref()
-        .map(FfiLogPath::from_parsed);
-    let latest_crc = files.latest_crc_file.as_ref().map(FfiLogPath::from_parsed);
+    let latest_commit_backing = files.latest_commit_file.as_ref().map(LogPathBacking::new);
+    let latest_crc_backing = files.latest_crc_file.as_ref().map(LogPathBacking::new);
+    let commits: Vec<_> = commit_backing.iter().map(LogPathBacking::as_ffi).collect();
+    let compactions: Vec<_> = compaction_backing
+        .iter()
+        .map(LogPathBacking::as_ffi)
+        .collect();
+    let checkpoints: Vec<_> = checkpoint_backing
+        .iter()
+        .map(LogPathBacking::as_ffi)
+        .collect();
+    let latest_commit = latest_commit_backing.as_ref().map(LogPathBacking::as_ffi);
+    let latest_crc = latest_crc_backing.as_ref().map(LogPathBacking::as_ffi);
     let log_root = segment.log_root.as_str();
     let value = FfiLogSegment {
         log_root: kernel_string_slice!(log_root),
@@ -115,7 +123,7 @@ mod tests {
 
     use delta_kernel::actions::{Metadata, Protocol};
     use delta_kernel::log_segment_files::LogSegmentFiles;
-    use delta_kernel::path::ParsedLogPath;
+    use delta_kernel::path::{ListingDirectory, ParsedLogPath};
     use delta_kernel::schema::schema_ref;
     use delta_kernel::snapshot::Snapshot;
     use delta_kernel::table_configuration::TableConfiguration;
@@ -175,14 +183,20 @@ mod tests {
         #[case] checkpoint: Option<Version>,
         #[case] staged_and_compacted: bool,
         #[case] absent_metadata: bool,
+        #[values(false, true)] compact: bool,
     ) {
-        let snapshot =
-            snapshot_with_fake_log_segment(checkpoint, staged_and_compacted, absent_metadata);
+        let snapshot = snapshot_with_fake_log_segment(
+            checkpoint,
+            staged_and_compacted,
+            absent_metadata,
+            compact,
+        );
         let segment = snapshot.log_segment();
         let root = segment.log_root.clone();
         let files = &segment.listed;
+        // Cloning keeps the exported snapshot's compact locations unresolved for the callback.
         let expected_file =
-            |path: &ParsedLogPath| LogPath::try_new(path.location.to_file_meta()).unwrap();
+            |path: &ParsedLogPath| LogPath::try_new(path.location.clone().to_file_meta()).unwrap();
         let expected_commits: Vec<_> = files
             .ascending_commit_files
             .iter()
@@ -239,8 +253,10 @@ mod tests {
         checkpoint: Option<Version>,
         staged_and_compacted: bool,
         absent_metadata: bool,
+        compact: bool,
     ) -> Snapshot {
         let table_root = Url::parse("memory:///retained/").unwrap();
+        let directory = ListingDirectory::new("memory:///retained/_delta_log/").unwrap();
         let fake_log_file = |version, suffix| -> ParsedLogPath {
             let mut file: ParsedLogPath =
                 create_log_path(table_root.as_str(), delta_path_for_version(version, suffix))
@@ -256,6 +272,16 @@ mod tests {
             let file_id = version * 10 + kind;
             file.location.size = 100 + file_id;
             file.location.last_modified = 1_000 + i64::try_from(file_id).unwrap();
+            if compact {
+                let location = directory
+                    .file(
+                        file.filename(),
+                        file.location.last_modified,
+                        file.location.size,
+                    )
+                    .unwrap();
+                return LogPath::try_from_listed_file(location).unwrap().into();
+            }
             file
         };
         let mut files = LogSegmentFiles {

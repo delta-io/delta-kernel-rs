@@ -1,8 +1,9 @@
 //! Public-facing [`LogPath`] type for representing paths to delta log files.
 
+use delta_kernel_derive::internal_api;
 use url::Url;
 
-use crate::path::{DELTA_LOG_DIR_WITH_SLASH, ParsedLogPath, STAGED_COMMITS_DIR};
+use crate::path::{DELTA_LOG_DIR_WITH_SLASH, ListedFile, ParsedLogPath, STAGED_COMMITS_DIR};
 use crate::utils::require;
 use crate::{FileMeta, FileSize, KernelError, KernelResult, Version};
 
@@ -24,16 +25,27 @@ impl LogPath {
     /// Attempt to create a `LogPath` from `FileMeta`. This returns an error if the path isn't a
     /// valid log path.
     pub fn try_new(file_meta: FileMeta) -> KernelResult<Self> {
-        // TODO: we should avoid the clone
-        let parsed = ParsedLogPath::new(file_meta.clone())
-            .ok_or_else(|| KernelError::invalid_log_path(&file_meta.location))?;
+        Self::try_from_listed_file(file_meta.into())
+    }
+
+    /// Validates a listed log file while preserving its shared directory when present.
+    #[internal_api]
+    pub(crate) fn try_from_listed_file(location: ListedFile) -> KernelResult<Self> {
+        let parsed = ParsedLogPath::parse(&location)
+            .ok_or_else(|| KernelError::invalid_log_path(location.url()))?;
 
         require!(
             !parsed.is_unknown(),
-            KernelError::invalid_log_path(&file_meta.location)
+            KernelError::invalid_log_path(location.url())
         );
 
-        Ok(Self(parsed))
+        Ok(Self(ParsedLogPath {
+            filename_range: parsed.filename_range,
+            extension_start: parsed.extension_start,
+            version: parsed.version,
+            file_type: parsed.file_type,
+            location,
+        }))
     }
 
     /// Create a commit log path from a commit filename.

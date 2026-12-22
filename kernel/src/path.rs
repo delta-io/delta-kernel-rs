@@ -1,5 +1,6 @@
 //! Utilities to make working with directory and file paths easier
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::str::FromStr;
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -335,14 +336,12 @@ impl ListingDirectory {
     }
 
     fn join(&self, filename: &str) -> Url {
-        // Construction validates both the hierarchical base and the single ASCII segment.
-        self.url.join(filename).unwrap_or_else(|_| {
-            let mut url = self.url.clone();
-            let mut path = url.path().to_owned();
-            path.push_str(filename);
-            url.set_path(&path);
-            url
-        })
+        let mut url = self.url.clone();
+        // Construction guarantees a hierarchical directory and a plain ASCII filename.
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments.pop_if_empty().push(filename);
+        }
+        url
     }
 }
 
@@ -360,10 +359,44 @@ impl ListedFile {
         }
     }
 
+    /// Returns canonical URL text without parsing an unresolved compact location.
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn url_text(&self) -> Cow<'_, str> {
+        match &self.location {
+            ListedLocation::Url(url) => Cow::Borrowed(url.as_str()),
+            ListedLocation::Relative {
+                directory,
+                filename,
+                url,
+            } => match url.get() {
+                Some(url) => Cow::Borrowed(url.as_str()),
+                None => {
+                    let prefix = directory.url.as_str();
+                    let mut text = String::with_capacity(prefix.len() + filename.len());
+                    text.push_str(prefix);
+                    text.push_str(filename);
+                    Cow::Owned(text)
+                }
+            },
+        }
+    }
+
     /// Materializes the public file metadata needed by an engine read.
     #[internal_api]
     pub(crate) fn to_file_meta(&self) -> FileMeta {
-        FileMeta::new(self.url().clone(), self.last_modified, self.size)
+        let location = match &self.location {
+            ListedLocation::Url(url) => url.clone(),
+            ListedLocation::Relative {
+                directory,
+                filename,
+                url,
+            } => url
+                .get()
+                .cloned()
+                .unwrap_or_else(|| directory.join(filename)),
+        };
+        FileMeta::new(location, self.last_modified, self.size)
     }
 
     /// Consumes the location as URL text without constructing an unused parsed URL.
@@ -1136,6 +1169,9 @@ pub(crate) mod tests {
         #[values(
             "file:///tmp/table/_delta_log/",
             "file:/tmp/table/_delta_log/",
+            "file:///C:/table/_delta_log/",
+            "s3://bucket/",
+            "s3://bucket/a//_delta_log/",
             "s3://bucket/a%20b/caf%C3%A9/_delta_log/",
             "s3://bucket/table/_delta_log/_staged_commits/",
             "s3://bucket/_delta_log/table/_delta_log/",
@@ -1183,7 +1219,15 @@ pub(crate) mod tests {
         );
         let (prefix, suffix) = compact.url_text_parts();
         assert_eq!(format!("{prefix}{suffix}"), expected.location.as_str());
+        assert_eq!(compact.url_text(), expected.location.as_str());
+        assert!(url.get().is_none());
         assert_eq!(compact.to_file_meta(), expected);
+        // Returning an owned read request must not retain another complete URL in the listing.
+        assert!(url.get().is_none());
+        assert_eq!(compact.url(), &expected.location);
+        assert!(url.get().is_some());
+        assert_eq!(compact.to_file_meta(), expected);
+        assert_eq!(compact.url_text(), expected.location.as_str());
         assert_eq!(
             compact.clone().into_url_string(),
             expected.location.as_str()

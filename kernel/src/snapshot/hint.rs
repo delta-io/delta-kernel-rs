@@ -421,7 +421,13 @@ fn validate_snapshot_hint_paths<'a>(
     log_root: &url::Url,
 ) -> KernelResult<()> {
     let log_root = log_root.as_str();
-    if let Some(path) = paths.find(|path| !path.location.url().as_str().starts_with(log_root)) {
+    if let Some(path) = paths.find(|path| {
+        let (prefix, suffix) = path.location.url_text_parts();
+        !log_root.strip_prefix(prefix).map_or_else(
+            || prefix.starts_with(log_root),
+            |remaining| suffix.starts_with(remaining),
+        )
+    }) {
         return Err(SnapshotHintError::LogPathOutsideRoot {
             path: path.location.url().to_string(),
             log_root: log_root.to_string(),
