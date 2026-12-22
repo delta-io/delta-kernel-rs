@@ -16,8 +16,9 @@ text check. Use `/review full` to force a full code review, even at the same hea
 
 Automatic reviews run inline when a non-draft PR is opened, reopened or marked ready for review.
 When an author without write-or-higher permission or an `AI_REVIEW_ALLOWLIST` entry opens, reopens
-or marks a non-draft PR ready for review, the workflow posts a one-time PR comment
-(`<!-- ai-review-skipped-auth -->`) so maintainers know to trigger `/review` manually. Pushes do
+or marks a non-draft PR ready for review, the workflow posts a best-effort, one-time PR comment
+(`<!-- ai-review-skipped-auth -->`) so maintainers know to trigger `/review` manually. The notice
+is skipped if the permission lookup fails. Pushes do
 not request another review. Comment commands require write-or-higher permission or an
 `AI_REVIEW_ALLOWLIST` entry. In the Actions "AI PR Review" workflow, users with write-or-higher
 permission can also dispatch a run with `pr` and `full_review` (default `false`). Unknown comment

@@ -247,7 +247,10 @@ jobs:
           if grep -qF -- "$marker" <<< "$existing"; then
             exit 0
           fi
-          body="$(printf '%s\nAutomated AI review was skipped because the PR author is not authorized to trigger automated reviews. A maintainer can run it by commenting `/review`.' "$marker")"
+          body="$(printf '%s\n%s %s' \
+            "$marker" \
+            'Automated AI review was skipped because the PR author is not authorized to trigger automated reviews.' \
+            'A maintainer can run it by commenting `/review`.')"
           jq -n --arg body "$body" '{body: $body}' | \
             gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" \
               --input - --silent
