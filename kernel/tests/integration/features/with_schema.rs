@@ -1309,7 +1309,7 @@ async fn with_schema_keeps_supplied_nested_ids_and_assigns_missing_ones_on_icebe
     "delta.enableIcebergCompatV3",
     DataType::DATE,
     DataType::TIMESTAMP_NTZ,
-    Some("does not support type change")
+    Some("IcebergCompatV3 is incompatible with a type change")
 )]
 #[tokio::test]
 async fn with_schema_applies_iceberg_compat_type_widening_rules(
