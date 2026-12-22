@@ -294,8 +294,9 @@ pub unsafe extern "C" fn free_commit_range(commit_range: Handle<SharedCommitRang
     unsafe { commit_range.drop_handle() }
 }
 
-/// FFI-safe mirror of the kernel's [`KernelDeltaAction`]: the Delta log action kinds a caller can
-/// request from [`commit_range_commits`].
+/// The Delta log action kinds a caller can request from [`commit_range_commits`]. Converts to
+/// [`KernelDeltaAction`]; `CommitInfoAction` selects kernel's default `commitInfo` fields, and a
+/// caller cannot pass its own schema.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeltaAction {
@@ -318,29 +319,12 @@ impl From<DeltaAction> for KernelDeltaAction {
             DeltaAction::RemoveAction => KernelDeltaAction::Remove,
             DeltaAction::MetadataAction => KernelDeltaAction::Metadata,
             DeltaAction::ProtocolAction => KernelDeltaAction::Protocol,
-            DeltaAction::CommitInfoAction => KernelDeltaAction::CommitInfo,
+            DeltaAction::CommitInfoAction => KernelDeltaAction::CommitInfo { read_schema: None },
             DeltaAction::CdcAction => KernelDeltaAction::Cdc,
             DeltaAction::DomainMetadataAction => KernelDeltaAction::DomainMetadata,
             DeltaAction::SetTxnAction => KernelDeltaAction::SetTxn,
             DeltaAction::CheckpointMetadataAction => KernelDeltaAction::CheckpointMetadata,
             DeltaAction::SidecarAction => KernelDeltaAction::Sidecar,
-        }
-    }
-}
-
-impl From<KernelDeltaAction> for DeltaAction {
-    fn from(value: KernelDeltaAction) -> Self {
-        match value {
-            KernelDeltaAction::Add => DeltaAction::AddAction,
-            KernelDeltaAction::Remove => DeltaAction::RemoveAction,
-            KernelDeltaAction::Metadata => DeltaAction::MetadataAction,
-            KernelDeltaAction::Protocol => DeltaAction::ProtocolAction,
-            KernelDeltaAction::CommitInfo => DeltaAction::CommitInfoAction,
-            KernelDeltaAction::Cdc => DeltaAction::CdcAction,
-            KernelDeltaAction::DomainMetadata => DeltaAction::DomainMetadataAction,
-            KernelDeltaAction::SetTxn => DeltaAction::SetTxnAction,
-            KernelDeltaAction::CheckpointMetadata => DeltaAction::CheckpointMetadataAction,
-            KernelDeltaAction::Sidecar => DeltaAction::SidecarAction,
         }
     }
 }
@@ -1033,7 +1017,7 @@ mod tests {
     #[case(DeltaAction::RemoveAction, KernelDeltaAction::Remove)]
     #[case(DeltaAction::MetadataAction, KernelDeltaAction::Metadata)]
     #[case(DeltaAction::ProtocolAction, KernelDeltaAction::Protocol)]
-    #[case(DeltaAction::CommitInfoAction, KernelDeltaAction::CommitInfo)]
+    #[case(DeltaAction::CommitInfoAction, KernelDeltaAction::CommitInfo { read_schema: None })]
     #[case(DeltaAction::CdcAction, KernelDeltaAction::Cdc)]
     #[case(DeltaAction::DomainMetadataAction, KernelDeltaAction::DomainMetadata)]
     #[case(DeltaAction::SetTxnAction, KernelDeltaAction::SetTxn)]
@@ -1042,12 +1026,11 @@ mod tests {
         KernelDeltaAction::CheckpointMetadata
     )]
     #[case(DeltaAction::SidecarAction, KernelDeltaAction::Sidecar)]
-    fn test_delta_action_conversion_round_trips(
+    fn test_delta_action_converts_to_kernel_action(
         #[case] ffi_action: DeltaAction,
         #[case] kernel_action: KernelDeltaAction,
     ) {
         assert_eq!(KernelDeltaAction::from(ffi_action), kernel_action);
-        assert_eq!(DeltaAction::from(kernel_action), ffi_action);
     }
 
     #[rstest]
