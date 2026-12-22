@@ -34,6 +34,7 @@ use delta_kernel::object_store::{DynObjectStore, ObjectStore, ObjectStoreExt};
 use delta_kernel::parquet::file::reader::{FileReader, SerializedFileReader};
 use delta_kernel::parquet::schema::types::Type as ParquetType;
 use delta_kernel::path::ParsedLogPath;
+use delta_kernel::scan::StatsOptions;
 use delta_kernel::schema::{SchemaRef, StructType, schema_ref};
 use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::transaction::{
@@ -44,8 +45,9 @@ use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::{
-    AddFilePartitionKeyModify, create_add_files_metadata, create_table, engine_store_setup,
-    into_record_batch, modify_add_file_partition_keys,
+    AddFilePartitionKeyModify, TransactionTestHelper, add_file_metadata, create_table,
+    engine_store_setup, into_record_batch, load_and_begin_transaction_with,
+    modify_add_file_partition_keys,
 };
 use url::Url;
 use uuid::Uuid;
@@ -242,13 +244,16 @@ pub async fn get_and_check_all_parquet_sizes(store: Arc<DynObjectStore>, path: &
 }
 
 /// Write two small parquet files to the table and verify commit-level post-commit stats.
-pub async fn write_data_and_check_result_and_stats(
+pub async fn write_data_and_check_result_and_stats<M: TransactionTestHelper>(
+    helper: &M,
     table_url: Url,
     schema: SchemaRef,
     engine: Arc<DefaultEngine<TokioBackgroundExecutor>>,
     expected_since_commit: u64,
 ) -> delta_kernel::Result<()> {
-    let mut txn = test_utils::load_and_begin_transaction_with(
+    let state = helper.new_state(engine.get_object_store_for_url(&table_url));
+    let mut txn = load_and_begin_transaction_with(
+        helper,
         table_url.clone(),
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -281,11 +286,11 @@ pub async fn write_data_and_check_result_and_stats(
 
     let add_files_metadata = futures::future::join_all(tasks).await.into_iter().flatten();
     for meta in add_files_metadata {
-        txn.stage_file_additions(meta?);
+        helper.stage_file_additions(&mut txn, meta?, &state)?;
     }
 
     // commit!
-    match txn.commit(engine.as_ref(), &FileSystemCommitter)? {
+    match helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)? {
         CommitResult::Committed(committed) => {
             assert_eq!(committed.commit_version(), expected_since_commit as Version);
             assert_eq!(
@@ -409,7 +414,8 @@ pub fn assert_min_max_stats(
 
 /// Creates a table with deletion vector support and writes files with `partition_values`.
 /// An empty `partition_values` creates an unpartitioned table.
-pub async fn create_dv_table_with_files(
+pub async fn create_dv_table_with_files<M: TransactionTestHelper>(
+    helper: &M,
     table_name: &str,
     schema: Arc<StructType>,
     partition_values: &[(&str, Option<&str>)],
@@ -421,6 +427,7 @@ pub async fn create_dv_table_with_files(
     Vec<String>,
 )> {
     let (store, engine, table_url) = engine_store_setup(table_name, None);
+    let state = helper.new_state(Some(store.clone()));
     let engine = Arc::new(engine);
     let partition_columns: Vec<_> = partition_values.iter().map(|(key, _)| *key).collect();
 
@@ -438,11 +445,10 @@ pub async fn create_dv_table_with_files(
 
     // Write files
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    let mut txn = snapshot
-        .update_table(UpdateTableOperation::Write, "test engine", true)
-        .build(engine.as_ref())?;
-
-    let add_files_schema = txn.add_files_schema();
+    let mut txn = helper.build_txn(
+        snapshot.update_table(UpdateTableOperation::Write, "test engine", true),
+        engine.as_ref(),
+    )?;
 
     // Build metadata for all files at once
     let files: Vec<(&str, i64, i64, Option<i64>)> = file_paths
@@ -457,7 +463,7 @@ pub async fn create_dv_table_with_files(
             )
         })
         .collect();
-    let metadata = create_add_files_metadata(add_files_schema, files)?;
+    let metadata = add_file_metadata(&txn, files)?;
     let metadata = if partition_values.is_empty() {
         metadata
     } else {
@@ -470,9 +476,9 @@ pub async fn create_dv_table_with_files(
             &modifications,
         )))
     };
-    txn.stage_file_additions(metadata);
+    helper.stage_file_additions(&mut txn, metadata, &state)?;
 
-    let _ = txn.commit(engine.as_ref(), &FileSystemCommitter)?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
     let paths: Vec<String> = file_paths.iter().map(|&s| s.to_string()).collect();
     Ok((store, engine, table_url, paths))
@@ -489,8 +495,8 @@ pub fn sequential_dv_descriptors(
             (
                 path.clone(),
                 DeletionVectorDescriptor {
-                    storage_type: DeletionVectorStorageType::PersistedRelative,
-                    path_or_inline_dv: format!("dv_file_{idx}.bin"),
+                    storage_type: DeletionVectorStorageType::PersistedAbsolute,
+                    path_or_inline_dv: format!("memory:///dv_file_{idx}.bin"),
                     offset: Some(idx as i32 * 10),
                     size_in_bytes: 40 + idx as i32,
                     cardinality: idx as i64 + 1,
@@ -505,7 +511,10 @@ pub fn get_scan_files(
     snapshot: Arc<Snapshot>,
     engine: &dyn delta_kernel::Engine,
 ) -> delta_kernel::Result<Vec<FilteredEngineData>> {
-    let scan = snapshot.scan_builder().build()?;
+    let scan = snapshot
+        .scan_builder()
+        .with_stats(StatsOptions::all())
+        .build()?;
     let all_scan_metadata: Vec<_> = scan.scan_metadata(engine)?.collect::<Result<Vec<_>, _>>()?;
 
     Ok(all_scan_metadata
@@ -535,14 +544,17 @@ pub async fn write_deletion_vector_to_store(
 }
 
 /// Begin a transaction set up for deletion vector updates.
-pub fn create_dv_update_transaction(
+pub fn create_dv_update_transaction<M: TransactionTestHelper>(
+    helper: &M,
     table_url: &Url,
     engine: &dyn Engine,
-) -> delta_kernel::Result<Transaction> {
-    Snapshot::builder_for(table_url.clone())
-        .build(engine)?
-        .update_table(UpdateTableOperation::Delete, "test engine", true)
-        .build(engine)
+) -> delta_kernel::Result<Transaction<delta_kernel::transaction::UpdateTable, M>> {
+    helper.build_txn(
+        Snapshot::builder_for(table_url.clone())
+            .build(engine)?
+            .update_table(UpdateTableOperation::Delete, "test engine", true),
+        engine,
+    )
 }
 
 /// Writes a log compaction with the declarative planner when enabled, otherwise

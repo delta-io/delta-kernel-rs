@@ -936,6 +936,7 @@ mod tests {
     ) {
         let engine = DefaultEngineBuilder::new(Arc::new(InMemory::new())).build();
         let created = create_table_and_load_snapshot(
+            &delta_kernel::transaction::Imperative::default(),
             "s3://bucket/table/",
             schema_ref! { nullable "id": LONG },
             &engine,

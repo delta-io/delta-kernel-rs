@@ -33,11 +33,12 @@ use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExe
 use test_utils::delta_kernel_default_engine::json::DefaultJsonHandler;
 use test_utils::delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
 use test_utils::log_compaction::write_compaction_from_commits;
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    TestAction, actions_to_string, actions_to_string_catalog_managed,
+    TestAction, TransactionTestHelper, actions_to_string, actions_to_string_catalog_managed,
     actions_to_string_partitioned, add_commit, add_staged_commit, assert_result_error_with_message,
     create_log_path, create_table_and_load_snapshot, delta_path_for_version, get_column,
-    into_record_batch, test_table_setup_mt, write_batch_to_table,
+    into_record_batch, test_all_txn_modes, test_table_setup_mt, write_batch_to_table,
 };
 use url::Url;
 
@@ -1202,10 +1203,12 @@ enum Partitioning {
 }
 
 async fn partitioned_snapshot(
+    helper: &impl TransactionTestHelper,
     partitioning: Partitioning,
 ) -> Result<(Arc<DefaultEngine<TokioBackgroundExecutor>>, SnapshotRef), Box<dyn std::error::Error>>
 {
     let (storage, engine, table_url) = setup_test();
+    let state = helper.new_state(Some(storage.clone()));
     let schema = schema_ref! {
         nullable "p_ts": TIMESTAMP,
         nullable "p_int": INTEGER,
@@ -1224,14 +1227,18 @@ async fn partitioned_snapshot(
         partition_columns.push("p_int");
         partition_values.insert("p_int".into(), serde_json::json!("42"));
     }
-    create_table(table_url.as_str(), schema, "Test/1.0", true)
-        .with_data_layout(if partition_columns.is_empty() {
-            DataLayout::default()
-        } else {
-            DataLayout::partitioned(partition_columns)
-        })
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?
+    let txn = helper.build_txn(
+        create_table(table_url.as_str(), schema, "Test/1.0", true).with_data_layout(
+            if partition_columns.is_empty() {
+                DataLayout::default()
+            } else {
+                DataLayout::partitioned(partition_columns)
+            },
+        ),
+        engine.as_ref(),
+    )?;
+    helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
     add_commit(
         table_url.as_str(),
@@ -1255,10 +1262,12 @@ async fn partitioned_snapshot(
     Ok((engine, snapshot))
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn incremental_scan_rejects_requested_parsed_partition_values()
--> Result<(), Box<dyn std::error::Error>> {
-    let (engine, target) = partitioned_snapshot(Partitioning::Timestamp).await?;
+async fn incremental_scan_rejects_requested_parsed_partition_values(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (engine, target) = partitioned_snapshot(&helper, Partitioning::Timestamp).await?;
     let result = target
         .incremental_scan_builder(0 /* base_version */)
         .with_partition_values(PartitionValuesOptions::with_struct())
@@ -1270,12 +1279,13 @@ async fn incremental_scan_rejects_requested_parsed_partition_values()
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[tokio::test]
 async fn incremental_scan_preserves_raw_partition_values_without_parsed_partition(
+    helper: impl TransactionTestHelper,
     #[values(None, Some("America/Los_Angeles"))] timezone: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (engine, target) = partitioned_snapshot(Partitioning::Timestamp).await?;
+    let (engine, target) = partitioned_snapshot(&helper, Partitioning::Timestamp).await?;
     let mut partition_values = PartitionValuesOptions::default();
     if let Some(timezone) = timezone {
         partition_values = partition_values.with_timestamp_timezone(timezone);
@@ -1310,7 +1320,7 @@ async fn incremental_scan_preserves_raw_partition_values_without_parsed_partitio
 
 // Scan the offset-less timestamp "2024-01-15 12:30:45.123456" with different timezones and
 // predicates.
-#[rstest]
+#[apply(test_all_txn_modes)]
 // Under UTC, the offset-less value is interpreted as 2024-01-15T12:30:45.123456Z (UTC).
 // The file is expected not to be pruned.
 #[case::utc_before(
@@ -1403,11 +1413,12 @@ async fn incremental_scan_preserves_raw_partition_values_without_parsed_partitio
 )]
 #[tokio::test]
 async fn incremental_scan_partition_predicate_uses_timezone(
+    helper: impl TransactionTestHelper,
     #[case] predicate: Pred,
     #[case] timezone: Option<&str>,
     #[case] expected_file_num: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (engine, target) = partitioned_snapshot(Partitioning::Timestamp).await?;
+    let (engine, target) = partitioned_snapshot(&helper, Partitioning::Timestamp).await?;
     let mut partition_values = PartitionValuesOptions::default();
     if let Some(timezone) = timezone {
         partition_values = partition_values.with_timestamp_timezone(timezone);
@@ -1423,7 +1434,7 @@ async fn incremental_scan_partition_predicate_uses_timezone(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::timestamp_partition(
     Partitioning::Timestamp,
     Pred::from_expr(expr!(col("p_ts") > lit(Scalar::Timestamp(
@@ -1436,10 +1447,11 @@ async fn incremental_scan_partition_predicate_uses_timezone(
 )]
 #[tokio::test]
 async fn incremental_scan_reports_invalid_timezone_when_expression_used(
+    helper: impl TransactionTestHelper,
     #[case] partitioning: Partitioning,
     #[case] predicate: Pred,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (engine, target) = partitioned_snapshot(partitioning).await?;
+    let (engine, target) = partitioned_snapshot(&helper, partitioning).await?;
     let stream = target
         .incremental_scan_builder(0 /* base_version */)
         .with_predicate(Arc::new(predicate))
@@ -1454,7 +1466,7 @@ async fn incremental_scan_reports_invalid_timezone_when_expression_used(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::no_predicate(
     Partitioning::Timestamp,
     None /* predicate */,
@@ -1469,10 +1481,11 @@ async fn incremental_scan_reports_invalid_timezone_when_expression_used(
 )]
 #[tokio::test]
 async fn incremental_scan_ignores_invalid_timezone_without_partition_predicate(
+    helper: impl TransactionTestHelper,
     #[case] partitioning: Partitioning,
     #[case] predicate: Option<Pred>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (engine, target) = partitioned_snapshot(partitioning).await?;
+    let (engine, target) = partitioned_snapshot(&helper, partitioning).await?;
     let listing = target
         .incremental_scan_builder(0 /* base_version */)
         .with_predicate(predicate.map(Arc::new))
@@ -1486,7 +1499,7 @@ async fn incremental_scan_ignores_invalid_timezone_without_partition_predicate(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::less_than(
     Pred::from_expr(expr!(col("ts") < lit(Scalar::Timestamp(
         1_705_350_645_123_456 /* 2024-01-15T20:30:45.123456Z (UTC) */
@@ -1529,25 +1542,30 @@ async fn incremental_scan_ignores_invalid_timezone_without_partition_predicate(
 )]
 #[tokio::test]
 async fn incremental_scan_from_cached_snapshot_matches_full_scan_with_timezone(
+    helper: impl TransactionTestHelper,
     #[case] predicate: Pred,
     #[case] expected_paths: &[&str],
 ) -> Result<(), Box<dyn std::error::Error>> {
     // === Given a timestamp-partitioned table, a v1 base, and incremental changes in (v1, v3] ===
     let (storage, engine, table_url) = setup_test();
+    let state = helper.new_state(Some(storage.clone()));
     let schema = schema_ref! {
         nullable "ts": TIMESTAMP,
         nullable "value": INTEGER,
     };
-    create_table(
-        table_url.as_str(),
-        schema,
-        "Test/1.0",
-        true, /* data_change */
-    )
-    .with_data_layout(DataLayout::partitioned(["ts"]))
-    .build(engine.as_ref())?
-    .commit(engine.as_ref(), &FileSystemCommitter)?
-    .unwrap_committed();
+    let txn = helper.build_txn(
+        create_table(
+            table_url.as_str(),
+            schema,
+            "Test/1.0",
+            true, /* data_change */
+        )
+        .with_data_layout(DataLayout::partitioned(["ts"])),
+        engine.as_ref(),
+    )?;
+    helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_committed();
 
     let before = "2024-01-15 11:30:45.123456";
     let equal = "2024-01-15 12:30:45.123456";
@@ -2336,18 +2354,21 @@ fn full_scan_surviving_paths(
 // Reconciling a base full scan with the incremental delta reproduces a full scan at the target,
 // even though the base prunes via the checkpoint's `stats_parsed` while the incremental delta
 // prunes via `add.stats` JSON. Guards the stats-parsing divergence the two paths could exhibit.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn predicate_pushdown_reconciled_with_base_matches_full_scan_across_checkpoint()
--> Result<(), Box<dyn std::error::Error>> {
+async fn predicate_pushdown_reconciled_with_base_matches_full_scan_across_checkpoint(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = Url::from_directory_path(&table_path).map_err(|_| "invalid table path")?;
     let schema = id_schema();
     let mut snapshot =
-        create_table_and_load_snapshot(&table_path, schema.clone(), engine.as_ref(), &[])?;
+        create_table_and_load_snapshot(&helper, &table_path, schema.clone(), engine.as_ref(), &[])?;
 
     // Files added before the checkpoint: id 5, 15, 25. The checkpoint captures their stats.
     for id in [5, 15, 25] {
         snapshot = write_batch_to_table(
+            &helper,
             &snapshot,
             engine.as_ref(),
             id_batch(&schema, id),
@@ -2362,6 +2383,7 @@ async fn predicate_pushdown_reconciled_with_base_matches_full_scan_across_checkp
     let mut snapshot = snapshot;
     for id in [35, 45] {
         snapshot = write_batch_to_table(
+            &helper,
             &snapshot,
             engine.as_ref(),
             id_batch(&schema, id),

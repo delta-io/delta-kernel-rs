@@ -17,13 +17,18 @@ use delta_kernel::transaction::create_table::create_table;
 use rstest::rstest;
 use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
-use test_utils::{add_commit, assert_result_error_with_message, read_scan, record_batch_to_bytes};
+use test_utils::rstest_reuse::apply;
+use test_utils::{
+    TransactionTestHelper, add_commit, assert_result_error_with_message, read_scan,
+    record_batch_to_bytes, test_all_txn_modes,
+};
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::present_struct_rejects_null_child(true)]
 #[case::null_struct_allows_null_child(false)]
 #[tokio::test]
 async fn read_nullable_struct_with_required_child(
+    helper: impl TransactionTestHelper,
     #[case] struct_is_valid: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let schema = schema_ref! {
@@ -32,11 +37,15 @@ async fn read_nullable_struct_with_required_child(
         },
     };
     let storage = Arc::new(InMemory::new());
+    let state = helper.new_state(Some(storage.clone()));
     let engine = Arc::new(DefaultEngineBuilder::new(storage.clone()).build());
     let table_root = "memory:///";
-    create_table(table_root, schema.clone(), "test/1.0", true)
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?
+    let txn = helper.build_txn(
+        create_table(table_root, schema.clone(), "test/1.0", true),
+        engine.as_ref(),
+    )?;
+    helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
 
     // The Parquet field permits nulls that the Delta schema forbids when its parent is present.

@@ -20,7 +20,7 @@ use delta_kernel::{Snapshot, SnapshotRef};
 use serde_json::{Value, json};
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::TaskExecutor;
-use test_utils::{IntoArray, generate_batch, write_batch_to_table};
+use test_utils::{IntoArray, TransactionTestHelper, generate_batch, write_batch_to_table};
 
 use crate::common::write_utils::rewrite_commit;
 
@@ -223,19 +223,25 @@ fn mapped_bounds(bounds: &Value, schema: &StructType) -> Value {
     )
 }
 
-async fn create_fixture(
+async fn create_fixture<M: TransactionTestHelper>(
+    helper: &M,
     table_path: &str,
     engine: &DefaultEngine<impl TaskExecutor>,
     fixture: &CollationTable,
     properties: &[(&str, &str)],
 ) -> Result<SnapshotRef, Box<dyn std::error::Error>> {
-    let mut snapshot = create_table(table_path, fixture.schema.clone(), "collation-test", false)
-        .with_table_properties(properties.iter().copied())
-        .build(engine)?
-        .commit(engine, &FileSystemCommitter)?
+    let state = helper.new_state(None);
+    let txn = helper.build_txn(
+        create_table(table_path, fixture.schema.clone(), "collation-test", false)
+            .with_table_properties(properties.iter().copied()),
+        engine,
+    )?;
+    let mut snapshot = helper
+        .commit(txn, engine, &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
     for (batch, collation_stats) in &fixture.files {
-        snapshot = write_batch_to_table(&snapshot, engine, batch.clone(), HashMap::new()).await?;
+        snapshot =
+            write_batch_to_table(helper, &snapshot, engine, batch.clone(), HashMap::new()).await?;
         if let Some(collation_stats) = collation_stats {
             let bounds = mapped_bounds(&collation_stats.bounds, &snapshot.schema());
             let mut adds = 0;

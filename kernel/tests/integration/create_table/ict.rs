@@ -13,7 +13,9 @@ use delta_kernel::table_features::{
 };
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::{Engine, KernelResult};
-use test_utils::test_table_setup;
+use rstest::rstest;
+use test_utils::rstest_reuse::apply;
+use test_utils::{TransactionTestHelper, test_all_txn_modes, test_table_setup};
 
 /// Asserts the ICT protocol and enablement state of a snapshot, returning the ICT value.
 fn assert_ict_state(
@@ -65,15 +67,17 @@ fn assert_ict_state(
     Ok(ict)
 }
 
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[case::ict_enabled(&[("delta.enableInCommitTimestamps", "true")], true, true)]
 #[case::no_ict(&[], false, false)]
 #[case::feature_signal_only(&[("delta.feature.inCommitTimestamp", "supported")], true, false)]
 fn test_create_table_ict(
+    helper: impl TransactionTestHelper,
     #[case] properties: &[(&str, &str)],
     #[case] expect_ict_feature_supported: bool,
     #[case] expect_ict_enabled: bool,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let test_start_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -81,10 +85,13 @@ fn test_create_table_ict(
 
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    let committed = create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
-        .with_table_properties(properties.iter().copied())
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?
+    let txn = helper.build_txn(
+        create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
+            .with_table_properties(properties.iter().copied()),
+        engine.as_ref(),
+    )?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
 
     // Verify via post-commit snapshot (reads ICT from in-memory CRC delta)
