@@ -742,3 +742,145 @@ async fn test_append_scan_back_and_incremental_read() -> Result<(), TestError> {
     assert_eq!(pub_rows, 5);
     Ok(())
 }
+
+type ConflictTestEngine = Arc<delta_kernel_default_engine::DefaultEngine<TokioMultiThreadExecutor>>;
+
+/// Builds a temp table location, a multi-thread engine and an in-memory catalog client. The
+/// returned temp directory must outlive the table.
+fn conflict_test_setup() -> Result<
+    (
+        tempfile::TempDir,
+        ConflictTestEngine,
+        url::Url,
+        Arc<InMemoryUpdateTableClient>,
+    ),
+    TestError,
+> {
+    let tmp = tempfile::tempdir()?;
+    // Resolve the temp path so the table URL matches the paths Kernel lists.
+    let table_path = std::fs::canonicalize(tmp.path())?;
+    let table_uri = url::Url::from_directory_path(table_path).map_err(|_| "invalid path")?;
+
+    let store = Arc::new(LocalFileSystem::new());
+    let executor = Arc::new(TokioMultiThreadExecutor::new(
+        tokio::runtime::Handle::current(),
+    ));
+    let engine = Arc::new(
+        delta_kernel_default_engine::DefaultEngineBuilder::new(store)
+            .with_task_executor(executor)
+            .build(),
+    );
+    let client = Arc::new(InMemoryUpdateTableClient::new());
+    Ok((tmp, engine, table_uri, client))
+}
+
+// multi_thread required: UCCommitter uses block_on which panics on single-threaded runtime
+#[tokio::test(flavor = "multi_thread")]
+async fn test_conflict_view_winners_feed_the_next_attempt() -> Result<(), TestError> {
+    // GIVEN: A catalog-managed table at version 0, and a transaction that read version 0.
+    let (_tmp, engine, table_uri, client) = conflict_test_setup()?;
+    let schema = schema_ref! {
+        nullable "id": INTEGER,
+    };
+
+    create_table(
+        table_uri.as_str(),
+        schema,
+        "delta-kernel-uc-test",
+        true, /* data_change */
+    )
+    .with_table_properties(get_required_properties_for_disk(TABLE_ID))
+    .build(engine.as_ref())?
+    .commit(engine.as_ref(), &uc_committer(&client))?
+    .unwrap_committed();
+    client.create_table(TABLE_ID)?;
+    // The winner listing loads the table by name.
+    client.register_table_name(
+        TableIdentifier::new(TEST_CATALOG, TEST_SCHEMA, TEST_TABLE),
+        TABLE_ID,
+    )?;
+    let snap_v0 = build_snapshot(&client, &engine, &table_uri)?;
+
+    // WHEN: Another writer takes version 1 through the catalog, and the transaction tries
+    // version 1 too. The catalog rejects it.
+    let snap_v1 = commit(&snap_v0, &client, &engine)?;
+    assert_eq!(snap_v1.version(), 1);
+    let view = snap_v0
+        .update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        )
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &uc_committer(&client))?
+        .unwrap_conflicted();
+
+    // THEN: The conflict view holds the winning commit at version 1.
+    assert_eq!(view.winners().start_version(), 1);
+    assert_eq!(view.winners().end_version(), 1);
+
+    // The next attempt starts at the last winner, commits version 2 through the catalog, and
+    // publishes it.
+    let snap_v1_winner = view.into_snapshot(engine.as_ref())?;
+    assert_eq!(snap_v1_winner.version(), 1);
+    let snap_v2 = commit(&snap_v1_winner, &client, &engine)?;
+    assert_eq!(snap_v2.version(), 2);
+    let published = snap_v2.publish(engine.as_ref(), &uc_committer(&client))?;
+    assert_eq!(published.version(), 2);
+    Ok(())
+}
+
+// multi_thread required: UCCommitter uses block_on which panics on single-threaded runtime
+#[tokio::test(flavor = "multi_thread")]
+async fn test_create_table_conflict_at_version_zero_is_an_error() -> Result<(), TestError> {
+    // GIVEN: Two create-table transactions for the same path, both targeting version 0.
+    let (_tmp, engine, table_uri, client) = conflict_test_setup()?;
+    let schema = schema_ref! {
+        nullable "id": INTEGER,
+    };
+
+    // The second one builds before the first commits, because the build rejects a path that
+    // already holds a table.
+    let first = create_table(
+        table_uri.as_str(),
+        schema.clone(),
+        "delta-kernel-uc-test",
+        true, /* data_change */
+    )
+    .with_table_properties(get_required_properties_for_disk(TABLE_ID))
+    .build(engine.as_ref())?;
+    let second = create_table(
+        table_uri.as_str(),
+        schema,
+        "delta-kernel-uc-test",
+        true, /* data_change */
+    )
+    .with_table_properties(get_required_properties_for_disk(TABLE_ID))
+    .build(engine.as_ref())?;
+
+    // WHEN: The first transaction commits, and the second commit conflicts at version 0.
+    first
+        .commit(engine.as_ref(), &uc_committer(&client))?
+        .unwrap_committed();
+    client.create_table(TABLE_ID)?;
+
+    // THEN: UC does not list version 0 winners, so the commit returns an error instead of
+    // `CommitResult::Conflicted`.
+    let Err(err) = second.commit(engine.as_ref(), &uc_committer(&client)) else {
+        panic!("a version 0 conflict must return an error");
+    };
+    assert!(matches!(
+        &err,
+        delta_kernel::Error::Kernel(inner)
+            if matches!(
+                inner.without_backtrace(),
+                KernelError::ConflictWinnersUnavailable { version: 0, .. }
+            )
+    ));
+    assert!(
+        err.to_string()
+            .contains("A create-table conflict cannot be rebased onto another table"),
+        "unexpected error: {err}"
+    );
+    Ok(())
+}
