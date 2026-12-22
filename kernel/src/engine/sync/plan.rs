@@ -399,7 +399,7 @@ impl SyncPlanExecutor {
         let store = self.storage.store();
         let mut batches = Vec::new();
         for file in files {
-            let metas = [file.meta.clone()];
+            let metas = [FileMeta::from(file.meta)];
             let read_schema = read_schema.clone();
             // The two constructors have distinct `impl Iterator` types, so box to unify the arms.
             let data: Box<dyn KernelResultIterator<ArrowEngineData>> = match file_type {
@@ -596,7 +596,8 @@ fn dynamic_scan_files(
                     location,
                     last_modified,
                     size,
-                },
+                }
+                .into(),
                 file_constants,
             });
         }
@@ -1881,7 +1882,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(files[0].meta.last_modified, 1_700_000_000_123);
+        assert_eq!(files[0].meta.last_modified(), 1_700_000_000_123);
     }
 
     #[test]
@@ -1908,7 +1909,7 @@ mod tests {
         };
         let files = dynamic_scan_files(&dynamic_scan, &[input]).unwrap();
         assert_eq!(files.len(), 1);
-        assert_eq!(files[0].meta.last_modified, 42);
+        assert_eq!(files[0].meta.last_modified(), 42);
     }
 
     #[test]

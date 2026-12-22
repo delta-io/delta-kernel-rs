@@ -33,7 +33,7 @@ pub(crate) fn checkpoint_actions(
             FileType::Parquet => &mut report.total_parquet_bytes,
         };
         for file in &files {
-            *total = total.saturating_add(file.meta.size);
+            *total = total.saturating_add(file.meta.size());
         }
         match file_type {
             FileType::Json => PlanBuilder::scan_json(files, &[VERSION], schema),
@@ -57,7 +57,7 @@ pub(crate) fn checkpoint_actions(
         .map(|part| part.file_constants.clone())
         .unwrap_or_default();
     let sidecars = info.sidecars.iter().map(|file| ScanFile {
-        meta: file.clone(),
+        meta: file.clone().into(),
         file_constants: constants.clone(),
     });
     let sidecar_files = scan(sidecars.collect(), FileType::Parquet, schema.clone())?;

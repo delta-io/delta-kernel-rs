@@ -806,11 +806,18 @@ mod tests {
             .nodes
             .iter()
             .flat_map(|node| match &node.op {
-                Operator::ScanParquet(scan) => scan.files.iter().map(|file| &file.meta).collect(),
+                Operator::ScanParquet(scan) => scan
+                    .files
+                    .iter()
+                    .map(|file| file.meta.to_file_meta())
+                    .collect(),
                 _ => Vec::new(),
             })
             .collect();
-        assert_eq!(planned, expected.iter().collect::<Vec<_>>());
+        assert_eq!(
+            planned.iter().collect::<Vec<_>>(),
+            expected.iter().collect::<Vec<_>>()
+        );
         assert!(
             plan.nodes
                 .iter()
@@ -1697,14 +1704,15 @@ mod tests {
             .nodes
             .iter()
             .flat_map(|node| match &node.op {
-                Operator::ScanParquet(scan) => scan.files.iter().map(|file| &file.meta).collect(),
+                Operator::ScanParquet(scan) => scan
+                    .files
+                    .iter()
+                    .map(|file| file.meta.to_file_meta())
+                    .collect(),
                 _ => Vec::new(),
             })
             .collect();
-        assert_eq!(
-            planned_files,
-            checkpoint_info.sidecars.as_ref().iter().collect::<Vec<_>>()
-        );
+        assert_eq!(planned_files.as_slice(), checkpoint_info.sidecars.as_ref());
         assert!(
             plan.nodes
                 .iter()

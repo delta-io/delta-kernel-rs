@@ -1016,7 +1016,7 @@ fn plan_uses_compaction(plan: &Plan) -> bool {
         Operator::ScanJson(scan) => scan
             .files
             .iter()
-            .any(|file| file.meta.location.path().ends_with(".compacted.json")),
+            .any(|file| file.meta.url().path().ends_with(".compacted.json")),
         _ => false,
     })
 }

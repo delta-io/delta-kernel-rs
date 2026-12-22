@@ -41,7 +41,7 @@ use crate::path::LogPathFileType::*;
 use crate::path::LogRoot;
 use crate::path::{LogPathFileType, ParsedLogPath, published_commit_file_name};
 #[cfg(feature = "declarative-plans")]
-use crate::plans::ir::nodes::{FileType, ScanFile};
+use crate::plans::ir::nodes::{FileType, ScanFile, ScanFileMeta};
 use crate::schema::compare::SchemaComparison;
 use crate::schema::{
     CheckpointFieldKind, DataType, SchemaRef, StructField, StructType, ToSchema as _,
@@ -1415,7 +1415,7 @@ impl LogSegment {
             .into_iter()
             .map(|path| {
                 Ok(ScanFile {
-                    meta: path.location.to_file_meta(),
+                    meta: ScanFileMeta::from_listed(path.location.clone()),
                     file_constants: vec![Scalar::Long(version_of(path)?)],
                 })
             })

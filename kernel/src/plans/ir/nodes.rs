@@ -3,6 +3,7 @@
 //! [`Operator`] enumerates every operator. Each operator's payload struct is defined
 //! below.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
@@ -12,6 +13,7 @@ use url::Url;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, StructData};
+use crate::path::ListedFile;
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
 use crate::utils::CollectInto;
 use crate::{FileMeta, KernelError, KernelResult};
@@ -253,6 +255,58 @@ impl RelationRef {
     }
 }
 
+/// File metadata retained by a scan plan without resolving shared directory locations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanFileMeta(ListedFile);
+
+impl ScanFileMeta {
+    /// Resolves and retains the complete parsed URL on first use.
+    pub fn url(&self) -> &Url {
+        self.0.url()
+    }
+
+    /// Returns canonical URL text, joining shared directory text only when necessary.
+    pub fn url_text(&self) -> Cow<'_, str> {
+        self.0.url_text()
+    }
+
+    /// Borrows two pieces whose concatenation is the complete canonical URL.
+    pub fn url_text_parts(&self) -> (&str, &str) {
+        self.0.url_text_parts()
+    }
+
+    /// Returns the file's last modified time in milliseconds since the Unix epoch.
+    pub fn last_modified(&self) -> i64 {
+        self.0.last_modified
+    }
+
+    /// Returns the file size in bytes.
+    pub fn size(&self) -> u64 {
+        self.0.size
+    }
+
+    /// Materializes owned metadata for an engine read.
+    pub fn to_file_meta(&self) -> FileMeta {
+        self.0.to_file_meta()
+    }
+
+    pub(crate) fn from_listed(file: ListedFile) -> Self {
+        Self(file)
+    }
+}
+
+impl From<FileMeta> for ScanFileMeta {
+    fn from(file: FileMeta) -> Self {
+        Self(file.into())
+    }
+}
+
+impl From<ScanFileMeta> for FileMeta {
+    fn from(file: ScanFileMeta) -> Self {
+        file.0.into()
+    }
+}
+
 /// One file to scan plus literal values broadcast to every row read from that file.
 ///
 /// `file_constants` holds one [`Scalar`] per entry in the parent scan node's
@@ -260,7 +314,8 @@ impl RelationRef {
 /// same order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScanFile {
-    pub meta: FileMeta,
+    /// Location and file metadata, resolved only when needed by an executor.
+    pub meta: ScanFileMeta,
     /// One [`Scalar`] per `file_constant_columns` on the enclosing scan node, same order.
     pub file_constants: Vec<Scalar>,
 }
@@ -269,7 +324,7 @@ impl ScanFile {
     /// A scan file with no file-constant column values.
     pub fn new(meta: FileMeta) -> Self {
         Self {
-            meta,
+            meta: meta.into(),
             file_constants: Vec::new(),
         }
     }
