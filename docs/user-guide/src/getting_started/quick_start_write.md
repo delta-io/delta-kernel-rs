@@ -42,7 +42,7 @@ use delta_kernel_default_engine::DefaultEngine;
 use delta_kernel::schema::{DataType, StructField, StructType};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
-use delta_kernel::{KernelResult, Result, Snapshot};
+use delta_kernel::{KernelError, KernelResult, Result, Snapshot};
 
 #[tokio::main]
 async fn main() -> KernelResult<(), Box<dyn std::error::Error>> {
@@ -110,6 +110,7 @@ async fn main() -> KernelResult<(), Box<dyn std::error::Error>> {
         CommitResult::Retryable(retry) => {
             panic!("commit failed with retryable error: {}", retry.error);
         }
+        _ => return Err(KernelError::generic("unknown commit result").into()),
     }
 
     // 3. Read it back
@@ -206,6 +207,7 @@ match txn.commit(&engine, &FileSystemCommitter)? {
     CommitResult::Committed(committed) => { /* success */ }
     CommitResult::Conflicted(_) => { /* another writer won */ }
     CommitResult::Retryable(retry) => { /* transient error, retry */ }
+    _ => return Err(KernelError::generic("unknown commit result").into()),
 }
 ```
 
