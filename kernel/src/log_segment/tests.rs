@@ -30,7 +30,7 @@ use crate::last_checkpoint_hint::{AmtCheckpoint, CheckpointType};
 use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint, LastCheckpointV2};
 use crate::log_replay::ActionsBatch;
 use crate::log_segment::{CheckpointReadOptions, LogSegment};
-use crate::log_segment_files::LogSegmentFiles;
+use crate::log_segment_files::{DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE, LogSegmentFiles};
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
@@ -82,6 +82,7 @@ impl LogSegment {
             log_tail,
             checkpoint_hint,
             time_travel_version,
+            DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
             &SnapshotLoadMetricContext::for_test(),
         )
     }
@@ -855,6 +856,7 @@ async fn build_snapshot_with_missing_checkpoint_part_from_hint(#[case] target: O
         vec![], // log_tail
         Some(checkpoint_metadata),
         target,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         &SnapshotLoadMetricContext::for_test(),
     );
     let segment = log_segment.unwrap();
@@ -895,6 +897,7 @@ async fn missing_checkpoint_recovery_rejects_incomplete_history(
             ..Default::default()
         }),
         Some(4),
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         &SnapshotLoadMetricContext::for_test(),
     );
     match (result.unwrap_err(), condition) {
@@ -953,6 +956,7 @@ async fn missing_checkpoint_recovery_pins_latest_to_catalog_tail(
             ..Default::default()
         }),
         None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         &SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
@@ -3648,6 +3652,7 @@ async fn test_latest_commit_file_field_is_captured() {
         log_root.clone(),
         vec![],
         None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
@@ -3681,6 +3686,7 @@ async fn test_latest_commit_file_with_checkpoint_filtering() {
         log_root.clone(),
         vec![],
         None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
@@ -3708,6 +3714,7 @@ async fn test_latest_commit_file_with_no_commits() {
         log_root.clone(),
         vec![],
         None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
@@ -3738,6 +3745,7 @@ async fn test_latest_commit_file_with_checkpoint_at_same_version() {
         log_root.clone(),
         vec![],
         None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
@@ -3770,6 +3778,7 @@ async fn test_latest_commit_file_edge_case_commit_before_checkpoint() {
         log_root.clone(),
         vec![],
         None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
@@ -6679,6 +6688,7 @@ async fn amt_last_checkpoint_hint_bounds_listing(
         vec![], // log_tail
         Some(hint),
         end_version,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
         &SnapshotLoadMetricContext::for_test(),
     );
     match expected {

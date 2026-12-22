@@ -140,6 +140,7 @@ Replace the input handle with the result; on error, the builder has been dropped
 | `snapshot_builder_with_incremental_crc_replay` | Set the stale CRC replay mode for fresh or incremental builds (`Disabled`, `UpToCommits`, or `Unlimited`) |
 | `snapshot_builder_with_log_tail` | Provide a log tail for catalog-managed tables |
 | `snapshot_builder_with_max_catalog_version` | Bound the snapshot to the version the catalog has ratified |
+| `snapshot_builder_with_checkpoint_search_batch_size` | Set how many versions each backward checkpoint-search listing covers |
 | `snapshot_builder_build` | Consume the builder and produce the snapshot |
 | `free_snapshot_builder` / `free_snapshot` | Release snapshot-related handles |
 
