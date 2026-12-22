@@ -900,9 +900,20 @@ async fn missing_checkpoint_recovery_rejects_incomplete_history(
     match (result.unwrap_err(), condition) {
         (Error::Delta(error), Some(condition)) => {
             assert_eq!(error.name(), condition);
-            assert!(
-                matches!(std::error::Error::source(&error).and_then(|e| e.downcast_ref::<KernelError>()), Some(KernelError::MissingVersion(v)) if *v == missing)
-            );
+            let source = std::error::Error::source(&error)
+                .and_then(|e| e.downcast_ref::<KernelError>())
+                .unwrap();
+            match source {
+                KernelError::CommitVersionGap { expected, observed } => {
+                    assert_eq!(condition, "DELTA_VERSIONS_NOT_CONTIGUOUS");
+                    assert_eq!((*expected, *observed), (missing, missing + 1));
+                }
+                KernelError::MissingVersion(v) => {
+                    assert_eq!(condition, "DELTA_TRUNCATED_TRANSACTION_LOG");
+                    assert_eq!(*v, missing);
+                }
+                _ => panic!("unexpected source {source:?}"),
+            }
         }
         (Error::Kernel(error), None) => {
             assert!(
@@ -1394,7 +1405,10 @@ async fn test_non_contiguous_log() {
         LogSegment::for_table_changes(storage.as_ref(), log_root.clone(), 0, None);
     assert!(matches!(
         log_segment_res,
-        Err(Error::Kernel(KernelError::MissingVersion(1)))
+        Err(Error::Kernel(KernelError::CommitVersionGap {
+            expected: 1,
+            observed: 2
+        }))
     ));
 
     let log_segment_res =
@@ -3808,7 +3822,13 @@ fn test_log_segment_contiguous_commit_files() {
         None,
         None,
     );
-    assert!(matches!(log_segment, Err(KernelError::MissingVersion(2))));
+    assert!(matches!(
+        log_segment,
+        Err(KernelError::CommitVersionGap {
+            expected: 2,
+            observed: 4
+        })
+    ));
 }
 
 #[test]
@@ -6866,7 +6886,8 @@ async fn snapshot_commit_gap_reports_full_replay_sequence(
     );
     assert!(matches!(
         std::error::Error::source(&error).and_then(|source| source.downcast_ref::<KernelError>()),
-        Some(KernelError::MissingVersion(version)) if *version == missing,
+        Some(KernelError::CommitVersionGap { expected, observed })
+            if *expected == missing && *observed == missing + 1,
     ));
 }
 

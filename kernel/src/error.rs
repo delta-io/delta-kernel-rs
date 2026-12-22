@@ -382,6 +382,15 @@ pub enum KernelError {
     #[error("Table version {0} is missing or unavailable for this log operation.")]
     MissingVersion(Version),
 
+    /// Two observed commit files have a gap between their versions.
+    #[error("Expected commit version {expected}, but the next available commit is {observed}.")]
+    CommitVersionGap {
+        /// First missing commit version.
+        expected: Version,
+        /// First later commit observed, possibly beyond the requested end.
+        observed: Version,
+    },
+
     /// Original commit metadata is not retained for every version in the required inclusive range.
     ///
     /// This does not establish that the files are absent from storage. A connector can discover

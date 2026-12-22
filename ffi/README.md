@@ -226,6 +226,10 @@ settings before the first capture; see
 Kernel error messages retain their existing rendering, including any backtrace wrapper; Delta
 errors expose their backtrace separately from the catalog message.
 
+A gap between two observed commit files uses the `CommitVersionGap` code in `KernelErrorInfo`.
+Its borrowed `parameters` map contains `expected` (the first missing version) and `observed`
+(the next commit seen), each encoded as an unsigned decimal 64-bit integer.
+
 Callbacks must copy any information they retain after returning, including the borrowed diagnostic
 strings and arrays. Each callback returns a connector-owned error object as `void*`, or NULL if
 allocation fails. `ExternResult::Err` returns that pointer unchanged; the connector frees it.
