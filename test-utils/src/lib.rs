@@ -1631,6 +1631,19 @@ pub fn assert_schema_has_field(schema: &delta_kernel::schema::StructType, path: 
     resolve_field(schema, path).unwrap();
 }
 
+/// Asserts that the operation failed with the specified Delta condition.
+#[track_caller]
+pub fn assert_result_delta_error<T>(
+    result: delta_kernel::Result<T>,
+    expected: delta_kernel::DeltaErrorCondition,
+) {
+    match result {
+        Err(delta_kernel::Error::Delta(error)) => assert_eq!(error.condition(), expected),
+        Err(error) => panic!("Expected {expected:?}, got {error:?}"),
+        Ok(_) => panic!("Expected {expected:?}, got Ok"),
+    }
+}
+
 #[track_caller]
 pub fn assert_result_error_with_message<T, E: ToString>(res: KernelResult<T, E>, message: &str) {
     match res {

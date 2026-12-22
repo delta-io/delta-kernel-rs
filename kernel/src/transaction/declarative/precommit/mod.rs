@@ -48,7 +48,7 @@ use crate::plans::{Plan, PlanBuilder, RelationRef};
 use crate::scan::log_replay::CLUSTERING_PROVIDER_NAME;
 use crate::schema::compare::SchemaComparison;
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
-use crate::struct_patch::StructPatchBuilder;
+use crate::struct_patch::{StructPatchBuilder, project_struct_preserving_nulls};
 use crate::transaction::{optional_add_files_field_names, optional_remove_files_field_names};
 use crate::{KernelError, KernelResult};
 
@@ -270,11 +270,19 @@ fn project_action(relation: &RelationRef, action: &StructType) -> Expression {
 }
 
 fn project_field(relation: &RelationRef, field: &StructField) -> Expression {
-    if relation.schema().contains(field.name()) {
-        Expression::column([field.name()])
-    } else {
-        null_lit(field.data_type().clone())
+    let name = field.name();
+    let Some(source) = relation.schema().field(name) else {
+        return null_lit(field.data_type().clone());
+    };
+    // Project names its outputs by position. Select children by name before the union so
+    // wider or reordered structs cannot shift values into the wrong fields.
+    if let (DataType::Struct(source), DataType::Struct(target)) =
+        (source.data_type(), field.data_type())
+        && !crate::schema::compare::schemas_identical(source, target)
+    {
+        return project_struct_preserving_nulls([name], target);
     }
+    Expression::column([name])
 }
 
 /// Validates a relation's action columns against the input schema and projects its action row.

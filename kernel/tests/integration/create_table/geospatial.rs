@@ -4,6 +4,7 @@
 //! `geospatial` feature to the protocol, and that geospatial columns are rejected as partition
 //! and clustering columns.
 
+use delta_kernel::DeltaErrorCondition;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::schema::{
     DataType, EdgeInterpolationAlgorithm, GeographyType, GeometryType, SchemaRef, schema_ref,
@@ -15,7 +16,9 @@ use delta_kernel::table_features::{
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use rstest::rstest;
-use test_utils::{assert_result_error_with_message, cm_properties, test_table_setup};
+use test_utils::{
+    assert_result_delta_error, assert_result_error_with_message, cm_properties, test_table_setup,
+};
 
 use super::column_mapping::strip_column_mapping_metadata;
 
@@ -156,6 +159,9 @@ fn test_create_table_with_clustering_geo_column_rejected(
         .with_data_layout(DataLayout::clustered(["geo"]))
         .build(engine.as_ref());
 
-    assert_result_error_with_message(result, "unsupported type");
+    assert_result_delta_error(
+        result,
+        DeltaErrorCondition::DeltaClusteringColumnsDatatypeNotSupported,
+    );
     Ok(())
 }

@@ -6,7 +6,7 @@ use delta_kernel::expressions::column_name;
 use delta_kernel::schema::{DataType, schema_ref};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
-use test_utils::test_table_setup;
+use test_utils::{assert_result_error_with_message, test_table_setup};
 
 #[rstest::rstest]
 fn test_create_table_rejects_interval_clustering(
@@ -37,7 +37,7 @@ fn test_create_table_rejects_interval_clustering(
             columns: vec![clustering_column],
         })
         .build(engine.as_ref());
-    test_utils::assert_result_error_with_message(result, "unsupported type");
+    assert_result_error_with_message(result, "don't support data skipping");
     Ok(())
 }
 

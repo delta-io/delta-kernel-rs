@@ -593,7 +593,9 @@ mod tests {
 
     #[test]
     fn protocol_error_categories_do_not_overlap() {
-        let invalid_version = KernelError::unsupported("Unsupported minimum reader version 4");
+        let invalid_version = KernelError::unsupported(
+            "Unsupported minimum reader version 4 (table minimum writer version 2)",
+        );
         assert!(expected_error_matches(
             &expected_error("DELTA_INVALID_PROTOCOL_VERSION"),
             &invalid_version
