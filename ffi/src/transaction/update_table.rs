@@ -680,7 +680,14 @@ fn with_row_tracking_high_water_mark_impl(
     Ok(Box::new(txn).into())
 }
 
-/// Stages `file` to be committed as this transaction's root manifest.
+/// Stages `file` to be committed as this transaction's root manifest. The root manifest must
+/// include every file change up to the read snapshot's version.
+///
+/// `in_commit_timestamp_ms` is this commit's In-Commit Timestamp, in milliseconds since the Unix
+/// epoch. Kernel uses it unchanged, also as the content root's `commitTimestamp`. The commit fails
+/// if the value is not later than the read snapshot's In-Commit Timestamp, or if it is more than
+/// one day after the later of the time the transaction was built and one millisecond after the
+/// read snapshot's In-Commit Timestamp.
 ///
 /// # Safety
 ///
@@ -691,12 +698,13 @@ fn with_row_tracking_high_water_mark_impl(
 pub unsafe extern "C" fn update_table_txn_with_root_manifest_file(
     txn: Handle<ExclusiveUpdateTableTransaction>,
     file: &FileMeta,
+    in_commit_timestamp_ms: i64,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
     let engine = unsafe { engine.as_ref() };
     let result = catch_panic(|| {
         let txn = unsafe { txn.into_inner() };
-        with_root_manifest_file_impl(*txn, file)
+        with_root_manifest_file_impl(*txn, file, in_commit_timestamp_ms)
     });
     unsafe { result.into_extern_result(&engine) }
 }
@@ -705,6 +713,7 @@ pub unsafe extern "C" fn update_table_txn_with_root_manifest_file(
 fn with_root_manifest_file_impl(
     txn: FfiTransaction,
     file: &FileMeta,
+    in_commit_timestamp_ms: i64,
 ) -> KernelResult<Handle<ExclusiveUpdateTableTransaction>> {
     let path: &str = unsafe { TryFromStringSlice::try_from_slice(&file.path) }?;
     let location = Url::parse(path)?;
@@ -717,7 +726,7 @@ fn with_root_manifest_file_impl(
         last_modified: file.last_modified,
         size,
     };
-    let txn = txn.try_map(|txn| txn.with_root_manifest_file(delta_file))?;
+    let txn = txn.try_map(|txn| txn.with_root_manifest_file(delta_file, in_commit_timestamp_ms))?;
     Ok(Box::new(txn).into())
 }
 
