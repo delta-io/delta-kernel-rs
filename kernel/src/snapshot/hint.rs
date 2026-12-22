@@ -1653,7 +1653,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case::invalid("interval 30 days foo", None)]
-    #[case::compound_nanoseconds("interval 1 day 1 nanosecond", Some(Duration::new(86_400, 1)))]
+    #[case::compound_nanoseconds("interval 1 day 1 nanosecond", None)]
     #[case::valid("interval 1 day", Some(Duration::from_secs(86_400)))]
     #[test_log::test(tokio::test)]
     async fn snapshot_hint_defers_retention_validation(

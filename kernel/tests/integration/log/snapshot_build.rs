@@ -749,11 +749,11 @@ async fn checkpoint_free_snapshot_requires_all_commits_after_its_base(
     Some(ParseIntervalError::UnsupportedInterval("interval 0.1 microseconds".into()))
 )]
 #[case::nanoseconds_with_trailing_garbage(
-    "interval 1 day 1 nanosecond foo", Some(ParseIntervalError::ParseIntError("foo".into()))
+    "interval 1 day 1 nanosecond foo", Some(ParseIntervalError::UnknownUnit("nanosecond".into()))
 )]
 #[case::valid_control("interval 7 days", None)]
-#[case::compound_nanoseconds("interval 1 day 1 nanosecond", None)]
-#[case::signed_nanoseconds("1 microsecond -999 nanoseconds", None)]
+#[case::compound_nanoseconds("interval 1 day 1 nanosecond", Some(ParseIntervalError::UnknownUnit("nanosecond".into())))]
+#[case::signed_nanoseconds("1 microsecond -999 nanoseconds", Some(ParseIntervalError::UnknownUnit("nanoseconds".into())))]
 #[case::valid_fractional_seconds("interval 0.0000011 seconds", None)]
 #[case::valid_large_weeks("interval 100000000 weeks", None)]
 #[tokio::test]

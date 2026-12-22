@@ -138,7 +138,7 @@ impl From<TablePropertyError> for Error {
     }
 }
 
-/// A value other than lowercase `true` or `false`.
+/// A value other than `true` or `false`, ignoring ASCII letter case.
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 #[error("expected a boolean")]
 pub struct InvalidBoolean;
@@ -163,11 +163,17 @@ where
 }
 
 pub(super) fn parse_boolean(value: &str) -> StdResult<bool, InvalidBoolean> {
-    value.parse().map_err(|_| InvalidBoolean)
+    if value.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        Err(InvalidBoolean)
+    }
 }
 
 pub(super) fn parse_retention_interval(value: &str) -> StdResult<Duration, ParseIntervalError> {
-    parse_interval(value, true)
+    parse_interval(value, false)
 }
 
 pub(super) fn parse_positive(value: &str) -> StdResult<NonZero<u64>, InvalidPropertyValue> {
@@ -237,7 +243,21 @@ pub(super) fn parse_compression_codec(
 }
 
 pub(super) fn parse_parquet_format_version(value: &str) -> StdResult<String, InvalidPropertyValue> {
-    Ok(value.to_owned())
+    if value == "1.0.0" {
+        return Ok(value.to_owned());
+    }
+    let mut parts = value.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("2"), Some(minor), Some(patch), None)
+            if !minor.is_empty()
+                && !patch.is_empty()
+                && minor.chars().all(|c| c.is_ascii_digit())
+                && patch.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            Ok(value.to_owned())
+        }
+        _ => Err(InvalidPropertyValue("invalid Parquet format version")),
+    }
 }
 
 #[cfg(test)]
@@ -249,9 +269,9 @@ mod tests {
     #[rstest]
     #[case::true_value("true", Ok(true))]
     #[case::false_value("false", Ok(false))]
-    #[case::uppercase_true("TRUE", Err(InvalidBoolean))]
-    #[case::uppercase_false("FALSE", Err(InvalidBoolean))]
-    #[case::mixed_case("TrUe", Err(InvalidBoolean))]
+    #[case::uppercase_true("TRUE", Ok(true))]
+    #[case::uppercase_false("FALSE", Ok(false))]
+    #[case::mixed_case("TrUe", Ok(true))]
     #[case::leading_whitespace(" true", Err(InvalidBoolean))]
     #[case::trailing_whitespace("false ", Err(InvalidBoolean))]
     #[case::invalid("invalid", Err(InvalidBoolean))]
@@ -335,13 +355,19 @@ mod tests {
 
     #[rstest]
     #[case::compound("interval 1 day 2 hours", Ok(Duration::from_secs(26 * 60 * 60)))]
-    #[case::nanoseconds("interval 1000 nanoseconds", Ok(Duration::from_nanos(1_000)))]
-    #[case::cancelling_nanoseconds("interval 1 microsecond -1000 nanoseconds", Ok(Duration::ZERO))]
+    #[case::nanoseconds(
+        "interval 1000 nanoseconds",
+        Err(ParseIntervalError::UnknownUnit("nanoseconds".into())),
+    )]
+    #[case::cancelling_nanoseconds(
+        "interval 1 microsecond -1000 nanoseconds",
+        Err(ParseIntervalError::UnknownUnit("nanoseconds".into())),
+    )]
     #[case::trailing_junk(
         "interval 1 day junk",
         Err(ParseIntervalError::ParseIntError("junk".into())),
     )]
-    fn retention_parser_preserves_stored_nanoseconds_and_rejects_trailing_input(
+    fn retention_parser_rejects_nanosecond_units_and_trailing_input(
         #[case] raw: &str,
         #[case] expected: StdResult<Duration, ParseIntervalError>,
     ) {
@@ -398,9 +424,25 @@ mod tests {
     }
 
     #[rstest]
-    fn parquet_version_reads_preserve_opaque_stored_text(
-        #[values("1.0.0", "2.12.34", "not a version", "")] raw: &str,
+    #[case::v1("1.0.0", true)]
+    #[case::v2("2.0.0", true)]
+    #[case::v2_minor_patch("2.12.34", true)]
+    #[case::unsupported_v1("1.1.0", false)]
+    #[case::unsupported_major("3.0.0", false)]
+    #[case::missing_patch("2.0", false)]
+    #[case::empty_minor("2..0", false)]
+    #[case::empty_patch("2.0.", false)]
+    #[case::nonnumeric_minor("2.a.0", false)]
+    #[case::nonnumeric_patch("2.0.b", false)]
+    #[case::extra_component("2.1.2.3", false)]
+    #[case::whitespace(" 2.0.0", false)]
+    fn parquet_versions_accept_v1_or_complete_numeric_v2_versions(
+        #[case] raw: &str,
+        #[case] valid: bool,
     ) {
-        assert_eq!(parse_parquet_format_version(raw).unwrap(), raw);
+        assert_eq!(
+            parse_parquet_format_version(raw).ok(),
+            valid.then(|| raw.to_owned())
+        );
     }
 }

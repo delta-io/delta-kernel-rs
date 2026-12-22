@@ -1689,10 +1689,10 @@ mod tests {
 
     #[rstest]
     #[case::enabled("true", Some("inCommitTimestampOpt"))]
-    #[case::uppercase_invalid("TRUE", Some("delta.enableInCommitTimestamps"))]
-    #[case::mixed_case_invalid("True", Some("delta.enableInCommitTimestamps"))]
+    #[case::uppercase_enabled("TRUE", Some("inCommitTimestampOpt"))]
+    #[case::mixed_case_enabled("True", Some("inCommitTimestampOpt"))]
     #[case::disabled("false", None)]
-    #[case::uppercase_invalid_false("FALSE", Some("delta.enableInCommitTimestamps"))]
+    #[case::uppercase_disabled("FALSE", None)]
     #[case::invalid("invalid", Some("delta.enableInCommitTimestamps"))]
     #[case::whitespace(" true ", Some("delta.enableInCommitTimestamps"))]
     fn de_ict_enablement_controls_crc_timestamp_requirement(
