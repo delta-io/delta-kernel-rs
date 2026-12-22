@@ -13,7 +13,7 @@ try:
     from review_history import BOT_MARKER, canonical_finding_body, format_review_history
     from review_incremental import latest_reviewed_revision, publication_findings, revision_marker
     from review_metrics import history_summary
-    from review_publish import FINDING_FEEDBACK_PROMPT
+    from review_publish import FINDING_FEEDBACK_PROMPT, format_finding
     from test_finding_publication import HEAD_SHA, FakeGitHub, finding, publish
 finally:
     sys.path.pop(0)
@@ -406,6 +406,27 @@ class ReviewHistoryTest(unittest.TestCase):
         example = "```md\nSample" + review_history.FINDING_FEEDBACK_FOOTER
         history = format_review_history(_comments("**Nit1** Broken example.\n" + example))
         self.assertIn(example, history.text)
+
+    def test_reviewed_footer_without_feedback_line_is_stripped_unless_fenced(self):
+        # GIVEN: a finding with a `Reviewed` footer whose trailing feedback line is absent.
+        full = format_finding(
+            {"id": "Nit1", "body": "Claim.\n\nRaised by: docs-reviewer"},
+            head_sha=HEAD_SHA,
+            main_url="https://github.com/example/project/pull/1#issuecomment-1",
+        )
+        without_feedback = full.rsplit("\n<sub>Feedback:", 1)[0]
+
+        # WHEN: formatting review history for normal and unfinished-fence variants.
+        stripped = format_review_history(_comments(without_feedback))
+        fenced_example = "```md\n" + without_feedback
+        kept = format_review_history(_comments("**Nit1** Broken example.\n" + fenced_example))
+
+        # THEN: normal footer is stripped keeping attribution; fenced footer is preserved verbatim.
+        self.assertIn("Claim.", stripped.text)
+        self.assertIn("docs-reviewer", stripped.text)
+        self.assertNotIn("[AI Review](", stripped.text)
+        self.assertNotIn("Reviewed `", stripped.text)
+        self.assertIn(fenced_example, kept.text)
 
     def test_identical_claims_on_different_lines_survive_conversation_fallback(self):
         # GIVEN: Neither changed line has an inline anchor in the fixture patch.

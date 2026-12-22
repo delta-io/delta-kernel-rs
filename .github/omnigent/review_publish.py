@@ -26,8 +26,8 @@ FINDING_FEEDBACK_FOOTER = f"\n\n---\n<sub>{FINDING_FEEDBACK_PROMPT}</sub>"
 REVIEW_HEADER = "## AI Review <sub>(draft - human review required)</sub>"
 _FINDING_FOOTER = re.compile(
     r"\n+---\n<sub>(?:Raised by: ([^\n]+) · )?Reviewed `[0-9a-f]+` · "
-    r"\[AI Review\]\([^\n]+\)</sub>(?:<br>)?\n<sub>"
-    + re.escape(FINDING_FEEDBACK_PROMPT) + "</sub>$"
+    r"\[AI Review\]\([^\n]+\)</sub>(?:<br>)?(?:\n<sub>"
+    + re.escape(FINDING_FEEDBACK_PROMPT) + r"</sub>)?$"
 )
 _REVIEW_FOOTER = re.compile(
     r"\n+---\n+<sub>Automated review - \[workflow run\]\([^\n]+\)</sub>\s*$"
@@ -154,21 +154,30 @@ def format_finding(
     )
 
 
-def strip_finding_footer(body: str) -> str:
-    """Remove the publication footer and retain reviewer attribution as plain text."""
+def split_finding_footer(body: str) -> tuple[str, str]:
+    """Split a published finding into ``(claim, raised_by)`` with surrounding whitespace removed.
+
+    Returns ``(body, "")`` unchanged when no publication footer ends the body outside an
+    unfinished code fence.
+    """
     footer = _FINDING_FOOTER.search(body)
     if footer:
         start = footer.start()
     elif body.endswith(FINDING_FEEDBACK_FOOTER):
         start = len(body) - len(FINDING_FEEDBACK_FOOTER)
     else:
-        return body
+        return body, ""
     # A reviewer can quote a publication footer in an unfinished code sample.
     if any(fence is not None for pos, _, fence in markdown_lines(body) if pos >= start):
-        return body
-    claim = body[:start].rstrip()
-    if footer and footer[1]:
-        claim += "\nRaised by: " + footer[1]
+        return body, ""
+    return body[:start].rstrip(), (footer[1].strip() if footer and footer[1] else "")
+
+
+def strip_finding_footer(body: str) -> str:
+    """Remove the publication footer and retain reviewer attribution as plain text."""
+    claim, raised_by = split_finding_footer(body)
+    if raised_by:
+        claim += "\nRaised by: " + raised_by
     return claim
 
 
