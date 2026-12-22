@@ -3,9 +3,10 @@
 **Applies when:** Reviewing newly introduced or renamed file names, modules, types, constants,
 fields, functions, methods, enum variants, or metrics in the selected diff.
 
-**Question:** Does a name misrepresent the value's scope, source, or role at use sites, or does a
-partial rename leave the old name for the same concept elsewhere, including unchanged code, file
-names, or docs?
+**Question:** Does a name misrepresent the value's scope, source, or role at use sites, reuse a
+term with an established Rust/std or project meaning (such as `result` vs. `std::result::Result`,
+or `state` as state machine vs. tracked info), or leave a partial rename behind elsewhere, including
+unchanged code, file names, or docs?
 
 **A finding must show:** The concrete use site where the name creates confusion (grouping repeated
 occurrences from one partial rename into a single finding) and the more accurate name that matches
