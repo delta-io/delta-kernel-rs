@@ -396,6 +396,37 @@ pub enum KernelError {
         end_version: Version,
     },
 
+    /// The commit at `version` conflicted, but Kernel could not list or validate the winning
+    /// commits. This error is not retryable and gives no winners.
+    ///
+    /// Kernel checks the table and the start version of the winners.
+    ///
+    /// If `with_transaction_id` was set, check whether the first attempt landed before you rebase
+    /// or fail. See [`ConflictView`](crate::transaction::ConflictView).
+    #[error("Could not list or validate the winning commits at version {version}: {source}")]
+    ConflictWinnersUnavailable {
+        /// The version that the attempted commit targets.
+        version: Version,
+        /// The error from `get_winning_commits`, as the committer returned it, or the failed
+        /// check of the listed winners. It can be any `Error`.
+        source: Box<Error>,
+    },
+
+    /// A retried commit call conflicted, so an earlier attempt of the transaction may have landed
+    /// at `version`. Check whether it landed before you write the changes again. See
+    /// [`ConflictView`](crate::transaction::ConflictView) for the check.
+    ///
+    /// Metrics count this outcome as a `Conflict` failure.
+    #[error(
+        "The outcome of the commit at version {version} is unknown: a retried commit call \
+         conflicted, so an earlier attempt may have landed. Check the table before you write the \
+         changes again."
+    )]
+    CommitOutcomeUnknown {
+        /// The version that the attempted commit targets.
+        version: Version,
+    },
+
     /// The requested start version is unavailable from the queried log segment, though later
     /// versions remain.
     #[error(
@@ -682,6 +713,14 @@ impl KernelError {
         Self::InvalidLogSegment(msg.to_string())
     }
 
+    /// Wraps the error from listing or validating the winners of a conflict at `version`.
+    pub(crate) fn conflict_winners_unavailable(version: Version, source: Error) -> Self {
+        Self::ConflictWinnersUnavailable {
+            version,
+            source: Box::new(source),
+        }
+    }
+
     pub fn internal_error(msg: impl ToString) -> Self {
         Self::InternalError(msg.to_string()).with_backtrace()
     }
@@ -692,6 +731,11 @@ impl KernelError {
 
     pub fn invalid_transaction_state(msg: impl ToString) -> Self {
         Self::InvalidTransactionState(msg.to_string())
+    }
+
+    /// Creates a [`KernelError::CommitOutcomeUnknown`] for the commit at `version`.
+    pub(crate) fn commit_outcome_unknown(version: Version) -> Self {
+        Self::CommitOutcomeUnknown { version }
     }
 
     pub fn unsupported(msg: impl ToString) -> Self {
