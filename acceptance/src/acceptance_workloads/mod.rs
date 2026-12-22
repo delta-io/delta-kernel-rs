@@ -28,6 +28,14 @@
 //! are ignored (e.g., `_SUCCESS`, `.crc` files). The data is compared order-independently
 //! against the actual scan output by sorting rows before comparison.
 //!
+//! ## Write Spec Format
+//!
+//! A `write` spec contains a sequence of commits and references logical Parquet inputs under
+//! `data/`. The acceptance harness replays the commits and runs the sibling read and snapshot
+//! specs against the resulting table. See the [DAT write spec] for comparison rules.
+//!
+//! [DAT write spec]: https://github.com/delta-incubator/dat/blob/main/workload-generator/docs/spec-reference.md#write-spec
+//!
 //! ## Read Spec Format
 //!
 //! Read workloads execute a scan and compare results against expected data:
@@ -88,6 +96,8 @@ use url::Url;
 pub enum LoadedTestCase {
     /// A read or snapshot workload supported by this harness.
     Supported(Box<TestCase>),
+    /// A write sequence to replay in a fresh table for each transaction mode.
+    Write(serde_json::Value),
     /// A workload operation that this harness does not execute.
     Unsupported(String),
 }
@@ -147,7 +157,10 @@ impl TestCase {
                     spec_path.display()
                 )
             })?;
-        if !is_supported_spec_type(spec_type) {
+        if spec_type == "write" {
+            return Ok(LoadedTestCase::Write(value));
+        }
+        if !is_read_or_snapshot(spec_type) {
             return Ok(LoadedTestCase::Unsupported(spec_type.to_string()));
         }
         let spec: Spec = serde_json::from_value(value).map_err(|error| {
@@ -183,7 +196,7 @@ impl TestCase {
     }
 }
 
-fn is_supported_spec_type(spec_type: &str) -> bool {
+fn is_read_or_snapshot(spec_type: &str) -> bool {
     matches!(
         spec_type,
         "read" | "snapshot" | "snapshotConstruction" | "snapshot_construction"
@@ -194,12 +207,24 @@ fn is_supported_spec_type(spec_type: &str) -> bool {
 mod tests {
     use delta_kernel_workloads::models::Spec;
 
-    use super::is_supported_spec_type;
+    use super::{LoadedTestCase, TestCase, is_read_or_snapshot};
+
+    #[test]
+    fn loader_preserves_write_recipe_for_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("example_write.json");
+        let recipe = serde_json::json!({"type": "write", "commits": [{"operation": "insert"}]});
+        std::fs::write(&path, recipe.to_string()).unwrap();
+        let LoadedTestCase::Write(value) = TestCase::load(path).unwrap() else {
+            panic!("expected a write recipe");
+        };
+        assert_eq!(value, recipe);
+    }
 
     #[test]
     fn loader_accepts_all_snapshot_spec_aliases() {
         for spec_type in ["snapshot", "snapshotConstruction", "snapshot_construction"] {
-            assert!(is_supported_spec_type(spec_type));
+            assert!(is_read_or_snapshot(spec_type));
             let spec: Spec = serde_json::from_value(serde_json::json!({ "type": spec_type }))
                 .expect("snapshot alias should deserialize");
             assert!(matches!(spec, Spec::SnapshotConstruction(_)));
@@ -207,9 +232,9 @@ mod tests {
     }
 
     #[test]
-    fn loader_does_not_treat_other_operations_as_supported() {
+    fn other_operations_are_not_read_or_snapshot_specs() {
         for spec_type in ["cdf", "checkpoint", "crc", "write", "unknown"] {
-            assert!(!is_supported_spec_type(spec_type));
+            assert!(!is_read_or_snapshot(spec_type));
         }
     }
 }

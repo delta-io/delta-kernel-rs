@@ -394,7 +394,10 @@ fn validate_expected_error(
 }
 
 /// Read expected data from parquet files in expected_dir/expected_data/.
-fn read_expected_data(expected_dir: &Path) -> KernelResult<RecordBatch, String> {
+fn read_expected_data(
+    expected_dir: &Path,
+    open: impl Fn(File) -> delta_kernel::parquet::errors::Result<ParquetRecordBatchReaderBuilder<File>>,
+) -> KernelResult<RecordBatch, String> {
     let expected_data_dir = expected_dir.join("expected_data");
     if !expected_data_dir.exists() {
         return Err(format!(
@@ -427,8 +430,7 @@ fn read_expected_data(expected_dir: &Path) -> KernelResult<RecordBatch, String> 
     for path in parquet_paths {
         let file = File::open(&path)
             .map_err(|e| format!("Failed to open parquet file {}: {e}", path.display()))?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
-            .map_err(|e| format!("Failed to create parquet reader: {e}"))?;
+        let builder = open(file).map_err(|e| format!("Failed to create parquet reader: {e}"))?;
 
         if inferred_schema.is_none() {
             inferred_schema = Some(builder.schema().clone());
@@ -457,6 +459,21 @@ pub fn validate_read_result(
     expected_dir: &Path,
     expected: &ReadExpected,
 ) -> KernelResult<(), String> {
+    validate_read_result_with(
+        result,
+        expected_dir,
+        expected,
+        ParquetRecordBatchReaderBuilder::try_new,
+    )
+}
+
+/// Validates read results with the caller's decoder for the expected Parquet files.
+pub fn validate_read_result_with(
+    result: delta_kernel::Result<ReadResult>,
+    expected_dir: &Path,
+    expected: &ReadExpected,
+    open: impl Fn(File) -> delta_kernel::parquet::errors::Result<ParquetRecordBatchReaderBuilder<File>>,
+) -> KernelResult<(), String> {
     match (result, expected) {
         (Ok(read_result), ReadExpected::Success { expected: exp }) => {
             // TODO: Check file_count and files_skipped against scan metrics once available.
@@ -468,7 +485,7 @@ pub fn validate_read_result(
             let schema = ArrowSchema::try_from_kernel(read_result.schema.as_ref())
                 .map_err(|e| e.to_string())?;
             let schema = std::sync::Arc::new(schema);
-            let expected_data = read_expected_data(expected_dir)?;
+            let expected_data = read_expected_data(expected_dir, open)?;
             assert_aligned_data_matches(read_result.batches, &schema, expected_data)
                 .map_err(|e| e.to_string())?;
 

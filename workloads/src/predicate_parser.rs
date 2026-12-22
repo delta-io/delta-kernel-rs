@@ -107,6 +107,19 @@ pub fn parse_predicate(sql: &str, schema: &Schema) -> Result<KPred, Box<dyn std:
     expr_to_predicate(schema, &expr)
 }
 
+/// Parses the right-hand side of a DAT update assignment using the target column type.
+pub fn parse_assignment(
+    sql: &str,
+    schema: &Schema,
+    target: &DataType,
+) -> Result<KExpr, Box<dyn std::error::Error>> {
+    let sql = preprocess_timestamp_ntz(sql);
+    let mut parser = Parser::new(&GenericDialect {}).try_with_sql(&sql)?;
+    let expr = parser.parse_expr()?;
+    parser.expect_token(&sqlparser::tokenizer::Token::EOF)?;
+    check_expr(schema, target, &expr)
+}
+
 ////////////////////////////////////////////////////////////////////////
 // Typed (bidirectional) conversion functions
 ////////////////////////////////////////////////////////////////////////
@@ -1079,6 +1092,24 @@ mod tests {
     fn arithmetic(#[case] sql: &str, #[case] expected: KPred) {
         let schema = test_schema();
         assert_eq!(parse_predicate(sql, &schema).unwrap(), expected);
+    }
+
+    #[rstest]
+    #[case("id + 1", DataType::LONG, KExpr::binary(KBinOp::Plus, col!("id"), Long(1)))]
+    #[case("'active'", DataType::STRING, lit("active"))]
+    fn update_assignment(#[case] sql: &str, #[case] target: DataType, #[case] expected: KExpr) {
+        assert_eq!(
+            parse_assignment(sql, &test_schema(), &target).unwrap(),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case("name")]
+    #[case("missing + 1")]
+    #[case("id + 1 trailing")]
+    fn invalid_long_assignment(#[case] sql: &str) {
+        assert!(parse_assignment(sql, &test_schema(), &DataType::LONG).is_err());
     }
 
     // Typed literals (DATE, TIMESTAMP, TIMESTAMP_NTZ)

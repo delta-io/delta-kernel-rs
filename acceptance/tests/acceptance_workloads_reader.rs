@@ -3,12 +3,14 @@
 //! This test uses datatest-stable to discover and run all workload specs in the
 //! acceptance_workloads directory. Each spec file becomes its own test.
 
+mod write;
+
 use std::path::Path;
 
 use acceptance::acceptance_workloads::LoadedTestCase;
 use acceptance::acceptance_workloads::workload::execute_and_validate_workload;
 
-const UNSUPPORTED_SPEC_TYPES: &[&str] = &["cdf", "checkpoint", "crc", "write"];
+const UNSUPPORTED_SPEC_TYPES: &[&str] = &["cdf", "checkpoint", "crc"];
 
 fn corpus_relative_spec_id(spec_path: &Path, corpus_root: &Path) -> Result<String, String> {
     let relative = spec_path.strip_prefix(corpus_root).map_err(|_| {
@@ -35,6 +37,19 @@ fn corpus_relative_spec_id(spec_path: &Path, corpus_root: &Path) -> Result<Strin
 /// These fail at parse time or cause infrastructure issues (OOM, hang).
 /// All other failures (bugs, divergences, missing features) go in EXPECTED_KERNEL_FAILURES.
 const SKIP_LIST: &[(&str, &str)] = &[
+    // Kernel has no REPLACE TABLE transaction. Keep running the captured companion specs.
+    (
+        "write_basic_replace_table_as_select_write.json",
+        "REPLACE TABLE is unsupported",
+    ),
+    (
+        "write_basic_replace_table_as_select_partitioned_write.json",
+        "REPLACE TABLE is unsupported",
+    ),
+    (
+        "write_basic_replace_table_schema_only_write.json",
+        "REPLACE TABLE is unsupported",
+    ),
     ("DV-017/", "Huge table (2B rows) causes OOM/hang"),
     // These predicates trigger a stats-schema mismatch and panic during struct reordering.
     // Skip them because the panic aborts the corpus run.
@@ -67,6 +82,50 @@ struct ExpectedFailure {
 }
 
 const EXPECTED_KERNEL_FAILURES: &[ExpectedFailure] = &[
+    ExpectedFailure {
+        reason: "Kernel cannot change CDF via ALTER TABLE",
+        expected_error: "Cannot modify the table property 'delta.enableChangeDataFeed'",
+        patterns: &[
+            "write_basic_alter_set_properties/specs/write_basic_alter_set_properties_write",
+            "write_sequences_property_churn/specs/write_sequences_property_churn_write",
+        ],
+    },
+    ExpectedFailure {
+        reason: "Kernel cannot enable deletion vectors via ALTER TABLE",
+        expected_error: "Cannot modify the table property 'delta.enableDeletionVectors'",
+        patterns: &[
+            "write_basic_alter_unset_properties/specs/write_basic_alter_unset_properties_write",
+        ],
+    },
+    ExpectedFailure {
+        reason: "Kernel cannot enable column mapping via ALTER TABLE",
+        expected_error: "Cannot modify the table property 'delta.columnMapping.mode'",
+        patterns: &[
+            "write_column_mapping_upgrade_none_to_name_then_insert/specs/write_column_mapping_upgrade_none_to_name_then_insert_write",
+        ],
+    },
+    ExpectedFailure {
+        reason: "Kernel cannot change append-only mode in a write",
+        expected_error: "Cannot modify the table property 'delta.appendOnly'",
+        patterns: &[
+            "write_commit_commit_with_schema_and_properties/specs/write_commit_commit_with_schema_and_properties_write",
+        ],
+    },
+    ExpectedFailure {
+        reason: "DAT requests a reserved domain",
+        expected_error: "Cannot modify domains that start with 'delta.' as those are system controlled",
+        patterns: &[
+            "write_commit_commit_with_domain_metadata/specs/write_commit_commit_with_domain_metadata_write",
+            "write_sequences_domain_metadata_add_then_remove/specs/write_sequences_domain_metadata_add_then_remove_write",
+        ],
+    },
+    ExpectedFailure {
+        reason: "Updating a CDF table requires writing CDC files",
+        expected_error: "Cannot add and remove data in the same transaction when Change Data Feed is enabled",
+        patterns: &[
+            "write_meta_cdf_updates_and_deletes/specs/write_meta_cdf_updates_and_deletes_write",
+        ],
+    },
     ExpectedFailure {
         reason: "Kernel cannot project the _metadata.file_path system column",
         expected_error: "_metadata.file_path",
@@ -508,10 +567,19 @@ fn acceptance_workloads_test(spec_path: &Path) -> datatest_stable::Result<()> {
     #[cfg(windows)]
     let spec_path_str = spec_path_str.replace('\\', "/");
 
+    // Expected failures still run so we detect when Kernel gains support. Error-checked entries
+    // also reject failures from an unrelated regression.
+    let expected_failure = expected_kernel_failure(&spec_id);
+
+    if expected_failure.is_none() && should_skip_test(&spec_path_str).is_some() {
+        return Ok(());
+    }
+
     // A workload directory can contain several specs for the same table. Skip unsupported
     // operations individually so companion read and snapshot specs still exercise that table.
     let test_case = match acceptance::acceptance_workloads::TestCase::load(&spec_path_abs)? {
         LoadedTestCase::Supported(test_case) => test_case,
+        LoadedTestCase::Write(spec) => return write::run(&spec_path_abs, spec, &spec_id),
         LoadedTestCase::Unsupported(spec_type)
             if UNSUPPORTED_SPEC_TYPES.contains(&spec_type.as_str()) =>
         {
@@ -525,14 +593,6 @@ fn acceptance_workloads_test(spec_path: &Path) -> datatest_stable::Result<()> {
         }
     };
 
-    // Expected failures still run so we detect when Kernel gains support. Error-checked entries
-    // also reject failures from an unrelated regression.
-    let expected_failure = expected_kernel_failure(&spec_id);
-
-    if expected_failure.is_none() && should_skip_test(&spec_path_str).is_some() {
-        return Ok(());
-    }
-
     let table_root = test_case.table_root().expect("Failed to get table URL");
     let engine = test_utils::create_default_engine(&table_root).expect("Failed to create engine");
     let result = execute_and_validate_workload(
@@ -542,6 +602,14 @@ fn acceptance_workloads_test(spec_path: &Path) -> datatest_stable::Result<()> {
         &test_case.expected_dir(),
     );
 
+    check_result(&test_case.workload_name, result, expected_failure)
+}
+
+fn check_result(
+    name: &str,
+    result: datatest_stable::Result<()>,
+    expected_failure: Option<(&str, &str)>,
+) -> datatest_stable::Result<()> {
     match (result, expected_failure) {
         (Err(error), Some((reason, expected_error)))
             if !error.to_string().contains(expected_error) =>
@@ -549,7 +617,7 @@ fn acceptance_workloads_test(spec_path: &Path) -> datatest_stable::Result<()> {
             panic!(
                 "Workload '{}' failed for an unexpected reason. Expected: {reason} \
                  ({expected_error}). Actual: {error}",
-                test_case.workload_name
+                name
             )
         }
         (Err(_), Some(_)) => {}
@@ -557,9 +625,9 @@ fn acceptance_workloads_test(spec_path: &Path) -> datatest_stable::Result<()> {
         (Ok(_), Some((reason, _))) => panic!(
             "Workload '{}' was expected to fail but succeeded! \
              Reason: {reason}. Remove from EXPECTED_KERNEL_FAILURES!",
-            test_case.workload_name
+            name
         ),
-        (Err(e), None) => panic!("Workload '{}' failed: {}", test_case.workload_name, e),
+        (Err(e), None) => return Err(format!("Workload '{name}' failed: {e}").into()),
     }
     Ok(())
 }

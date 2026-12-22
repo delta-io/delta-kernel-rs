@@ -6,6 +6,26 @@ ensure that they are acting as a "connector" for the kernel APIs, thereby
 allowing us to test the exact same engine interfaces that any connector
 implemented on top of delta-kernel-rs would be using.
 
+## Running DAT writes
+
+Run the [DAT write recipes](https://github.com/delta-incubator/dat/blob/main/workload-generator/docs/spec-reference.md#write-spec)
+with both imperative and declarative transactions. Omit `--features declarative-plans`
+to run the imperative path alone.
+
+```bash
+cargo nextest run -p acceptance --features declarative-plans -E 'test(_write.json)'
+```
+
+Each mode creates a temporary table, writes the bundled logical rows through the
+default engine, and checks that each operation advances the version once. The
+runner validates the persisted table with the sibling read and snapshot specs,
+including the baseline latest read. Those specs also run independently against
+the captured Spark table.
+
+The harness checks known Kernel rejections per mode in `EXPECTED_KERNEL_FAILURES`.
+Unexpected success or a different error fails the test. The `REPLACE TABLE`
+recipes are listed in `SKIP_LIST` because Kernel lacks a replacement transaction.
+
 ## Authoring a DAT case locally
 
 CI downloads a published DAT corpus, pinned to a version in `build.rs`. To create
