@@ -233,6 +233,13 @@ fn validate_amt_listing(
 /// if empty; the warning ensures the corrupt file is identifiable in logs.
 #[internal_api]
 pub(crate) fn should_process_log_file(file: &ParsedLogPath) -> bool {
+    should_process_log_file_with_compaction_handling(file, EmptyCompactionHandling::Skip)
+}
+
+fn should_process_log_file_with_compaction_handling(
+    file: &ParsedLogPath,
+    empty_compaction_handling: EmptyCompactionHandling,
+) -> bool {
     if file.location.size > 0 {
         return true;
     }
@@ -247,13 +254,14 @@ pub(crate) fn should_process_log_file(file: &ParsedLogPath) -> bool {
             );
             return true;
         }
-        CompactedCommit { .. } => {
-            warn!(
+        CompactedCommit { .. } => match empty_compaction_handling {
+            EmptyCompactionHandling::Retain => return true,
+            EmptyCompactionHandling::Skip => warn!(
                 "Skipping empty (0 byte) compacted log file {}, \
                  falling back to individual commits",
                 file.location.location,
-            );
-        }
+            ),
+        },
         ClassicCheckpoint | UuidCheckpoint | MultiPartCheckpoint { .. } => {
             warn!(
                 "Skipping empty (0 byte) checkpoint file: {}",
@@ -313,6 +321,15 @@ pub(crate) enum CheckpointHandling {
     Ignore,
 }
 
+/// Controls whether to retain compaction files reported as empty.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum EmptyCompactionHandling {
+    /// Skip empty compactions discovered through storage listing.
+    Skip,
+    /// Retain empty compactions supplied by a snapshot hint for replay.
+    Retain,
+}
+
 /// Accumulates and groups log files during listing. Each "group" consists of all files that
 /// share the same version number (e.g., commit, checkpoint parts, CRC files).
 ///
@@ -337,8 +354,12 @@ struct ListingAccumulator {
 }
 
 impl ListingAccumulator {
-    fn process_file(&mut self, file: ParsedLogPath) {
-        if !should_process_log_file(&file) {
+    fn process_file(
+        &mut self,
+        file: ParsedLogPath,
+        empty_compaction_handling: EmptyCompactionHandling,
+    ) {
+        if !should_process_log_file_with_compaction_handling(&file, empty_compaction_handling) {
             return;
         }
         match file.file_type {
@@ -437,21 +458,22 @@ impl LogSegmentFiles {
             .max(self.checkpoint_parts.first().map(|f| f.version))
     }
 
-    /// Assembles a `LogSegmentFiles` from `fs_files` (an iterator of files
-    /// listed from storage) and `log_tail` (catalog-provided commits).
+    /// Assembles a `LogSegmentFiles` from discovered or hinted files and catalog-provided commits.
     ///
-    /// - `fs_files`: files listed from storage in ascending version order
+    /// - `fs_files`: files from storage listing or a hint, in ascending version order
     /// - `log_tail`: list of commits that takes precedence over the filesystem ones
     /// - `start_version`: start version of the entire listing range provided; in practice, this is
     ///   the lower bound (inclusive) for log_tail entries included in the result
     /// - `end_version`: upper bound (inclusive) on versions to include, `None` means no bound
     /// - `checkpoint_handling`: whether complete checkpoints replace the replay base
+    /// - `empty_compaction_handling`: whether to retain compactions reporting a size of zero
     pub(crate) fn build_log_segment_files(
         fs_files: impl KernelResultIterator<ParsedLogPath>,
         log_tail: Vec<ParsedLogPath>,
         start_version: Version,
         end_version: Option<Version>,
         checkpoint_handling: CheckpointHandling,
+        empty_compaction_handling: EmptyCompactionHandling,
     ) -> KernelResult<Self> {
         // `validate_catalog_managed_log_tail` enforces that log_tail is only commits, and
         // LogSegment checks no gaps/duplicates, so we don't duplicate that here
@@ -487,7 +509,7 @@ impl LogSegmentFiles {
             }
 
             acc.maybe_flush_and_advance(file.version);
-            acc.process_file(file);
+            acc.process_file(file, empty_compaction_handling);
         }
 
         let end = end_version.unwrap_or(Version::MAX);
@@ -505,7 +527,7 @@ impl LogSegmentFiles {
             }
 
             acc.maybe_flush_and_advance(file.version);
-            acc.process_file(file);
+            acc.process_file(file, EmptyCompactionHandling::Skip);
         }
 
         // At end of input there is no next version to trigger checkpoint selection.
@@ -685,7 +707,14 @@ impl LogSegmentFiles {
         let start = start_version.unwrap_or(0);
         let end = end_version.unwrap_or(Version::MAX);
         let fs_iter = list_delta_log_from_storage(storage, log_root, start, end)?;
-        Self::build_log_segment_files(fs_iter, log_tail, start, end_version, checkpoint_handling)
+        Self::build_log_segment_files(
+            fs_iter,
+            log_tail,
+            start,
+            end_version,
+            checkpoint_handling,
+            EmptyCompactionHandling::Skip,
+        )
     }
 
     /// Discovers snapshot files using a `_last_checkpoint` hint, up to `end_version` when supplied.
@@ -885,6 +914,7 @@ impl LogSegmentFiles {
             start,
             Some(end_version),
             CheckpointHandling::Adopt,
+            EmptyCompactionHandling::Skip,
         )?;
         // A newer commit may itself contain a manifest checkpoint. The snapshot builder
         // checks that it covers the prefix when no checkpoint file was found.
