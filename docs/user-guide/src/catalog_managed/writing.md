@@ -21,7 +21,9 @@ A catalog-managed write has four phases:
 
 3. HANDLE RESULT
    Committed: get post-commit snapshot, proceed to publish.
-   Conflict: rebase and retry.
+   Conflict: rebase and retry. If the committer cannot list the winning commits, `commit` returns
+   `KernelError::ConflictWinnersUnavailable` instead. See
+   [Implementing a catalog committer](committer.md).
    Retryable: transient I/O error, retry.
 
 4. PUBLISH
@@ -80,8 +82,9 @@ let commit_result = txn.commit(&engine, &committer)?;
 
 The `?` on `txn.commit(&engine, &committer)?` only propagates non-recoverable errors. Successful
 commits, conflicts, and retryable I/O errors arrive as the three variants of
-`CommitResult` in the match below. Everything else (auth errors, catalog protocol
-errors, etc.) bubbles out directly.
+`CommitResult` in the match below. A conflict also leaves through `?` as
+`KernelError::ConflictWinnersUnavailable` when Kernel cannot list the winners. Everything else
+(auth errors, catalog protocol errors, etc.) bubbles out directly.
 
 When `txn.commit()` runs, Kernel:
 
@@ -123,8 +126,11 @@ match commit_result {
     }
     CommitResult::Conflicted(conflicted) => {
         // Another writer already committed at this version.
-        // `conflicted.conflict_version()` returns the version this transaction
-        // attempted. Rebase onto the new table state and retry with the same committer.
+        // `conflicted.winners().start_version()` returns the version this transaction
+        // attempted. `conflicted.winners()` lists the commits that won. Before you rebase,
+        // run the landed check on the first winner (see `ConflictView`). Then check the
+        // winners with the `winner_*` plans, rebase onto the new table state, and retry with
+        // the same committer.
     }
     CommitResult::Retryable(retryable) => {
         // Transient I/O error. `retryable.error` gives the underlying cause;
@@ -132,10 +138,15 @@ match commit_result {
         // `commit(&engine, &committer)` on it again without rebasing. Kernel
         // reaches this arm only for `KernelError::IOError`
         // variants; return other error kinds as-is rather than disguising
-        // them as IOError to force retry.
+        // them as IOError to force retry. If the retried call conflicts, `commit`
+        // returns `KernelError::CommitOutcomeUnknown`: check whether the earlier call landed.
     }
+    _ => return Err(KernelError::generic("unknown commit result").into()),
 }
 ```
+
+> [!NOTE]
+> The `winner_*` plans need the `declarative-plans` feature.
 
 ## Phase 4: Publish
 

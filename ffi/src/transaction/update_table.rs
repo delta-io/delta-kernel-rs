@@ -821,7 +821,8 @@ pub unsafe extern "C" fn update_table_txn_builder_with_blind_append(
 /// [`CommittedTransaction`] from which the caller can read the version and the optional
 /// post-commit snapshot. The returned handle must be freed with [`free_committed_transaction`].
 ///
-/// Returns an error if the commit fails. The FFI surfaces conflicted and retryable
+/// Returns an error if the commit fails. A conflict returns a generic error, or error code 62 when
+/// Kernel could not list the winning commits. The FFI surfaces conflicted and retryable
 /// `CommitResult` variants as errors today (see TODO on `commit_result_to_committed_handle`).
 /// If the call reports a panic, the commit outcome may be unknown. Reconcile the table state
 /// before attempting another commit.
