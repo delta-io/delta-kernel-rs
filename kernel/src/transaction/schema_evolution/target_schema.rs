@@ -29,12 +29,14 @@ use crate::schema::collation_utils::rewrite_collation_field_prefix;
 use crate::schema::diff::{FieldChangeKind, SchemaDiff, UnmatchedField, UpdatedField};
 use crate::schema::validation::validate_schema;
 use crate::schema::{
-    ColumnMetadataKey, DataType, EXISTS_DEFAULT, SchemaRef, StructField, StructType,
+    ColumnMetadataKey, DataType, DecimalType, EXISTS_DEFAULT, MetadataValue, PrimitiveType,
+    SchemaRef, StructField, StructType,
 };
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, Operation, TableFeature, find_max_column_id_in_schema,
-    physical_to_logical_column_name_and_type, validate_column_mapping_id,
+    is_iceberg_allowed_type_change, physical_to_logical_column_name_and_type,
+    validate_column_mapping_id,
 };
 use crate::table_properties::{COLUMN_MAPPING_MAX_COLUMN_ID, DATA_SKIPPING_STATS_COLUMNS};
 use crate::transforms::{SchemaTransform, transform_output_type};
@@ -42,7 +44,8 @@ use crate::utils::require;
 use crate::{DeltaError, KernelError, KernelResult, Result};
 
 /// Column annotations that Delta manages. A field that stays can omit them or repeat the
-/// current values. The ID and physical name are not here, because the diff handles them.
+/// current values. On a widened field, `delta.typeChanges` can also include the new entries. The ID
+/// and physical name are not here, because the diff checks them.
 const PROTECTED_ANNOTATIONS: &[ColumnMetadataKey] = &[
     ColumnMetadataKey::ColumnMappingNestedIds,
     ColumnMetadataKey::ParquetFieldId,
@@ -123,6 +126,8 @@ struct EvolutionContext<'a> {
     /// The columns in `delta.dataSkippingStatsColumns`.
     stats_columns: &'a [ColumnName],
     has_check_constraints: bool,
+    type_widening_enabled: bool,
+    widening_rules: WideningRules,
     current_max_column_id: i64,
     /// The physical names that an added field cannot use: all physical names in the current
     /// schema, at all levels, and the materialized row tracking column names.
@@ -200,6 +205,10 @@ impl<'a> EvolutionContext<'a> {
                 .as_deref()
                 .unwrap_or_default(),
             has_check_constraints: table_config.has_check_constraints(),
+            // Only the stable feature: Kernel does not write the `tableVersion` field that
+            // `typeWidening-preview` needs.
+            type_widening_enabled: table_config.is_feature_enabled(&TableFeature::TypeWidening),
+            widening_rules: WideningRules::for_table(table_config),
             current_max_column_id,
             current_physical_names,
         })
@@ -239,9 +248,9 @@ fn evolve_schema(
     })?;
     let diff = SchemaDiff::try_new(current_schema, target)
         .map_err(|e| KernelError::schema(format!("Invalid target schema: {e}")))?;
-    validate_schema_diff(context, &diff)?;
+    let type_changes = validate_schema_diff(context, &diff)?;
 
-    let mut reconciler = AnnotationReconciler::new(current_schema)?;
+    let mut reconciler = AnnotationReconciler::new(current_schema, type_changes)?;
     let evolved_schema = Arc::new(reconciler.transform_struct(target)?.into_owned());
     validate_schema(
         &evolved_schema,
@@ -259,8 +268,12 @@ fn evolve_schema(
 
 // === Validation ===
 
-/// Validates each change in `diff` and stops at the first error.
-fn validate_schema_diff(context: &EvolutionContext<'_>, diff: &SchemaDiff) -> Result<()> {
+/// New `delta.typeChanges` entries, by column mapping ID.
+type TypeChanges = HashMap<i64, Vec<serde_json::Value>>;
+
+/// Validates each change in `diff` and stops at the first error. Returns the new
+/// `delta.typeChanges` entries.
+fn validate_schema_diff(context: &EvolutionContext<'_>, diff: &SchemaDiff) -> Result<TypeChanges> {
     // The diff lists have no fixed order. Sort them so that the same target gives the same error.
     let mut updated: Vec<_> = diff.updated_fields.iter().collect();
     updated.sort_by(|a, b| a.path.cmp(&b.path));
@@ -269,8 +282,9 @@ fn validate_schema_diff(context: &EvolutionContext<'_>, diff: &SchemaDiff) -> Re
     let mut added: Vec<_> = diff.added_fields.iter().collect();
     added.sort_by(|a, b| a.path.cmp(&b.path));
 
+    let mut type_changes = TypeChanges::new();
     for update in updated {
-        validate_updated_field(context, update)?;
+        validate_updated_field(context, update, &mut type_changes)?;
     }
     for removed in removed {
         validate_removed_field(context, removed)?;
@@ -278,7 +292,7 @@ fn validate_schema_diff(context: &EvolutionContext<'_>, diff: &SchemaDiff) -> Re
     for added in added {
         validate_added_field(context, added)?;
     }
-    Ok(())
+    Ok(type_changes)
 }
 
 /// Validates an added field and its subtree.
@@ -372,6 +386,7 @@ fn validate_removed_field(
 fn validate_updated_field(
     context: &EvolutionContext<'_>,
     update: &UpdatedField,
+    type_changes: &mut TypeChanges,
 ) -> KernelResult<()> {
     let path = &update.path;
     for change in &update.changes {
@@ -393,10 +408,15 @@ fn validate_updated_field(
                      non-nullable"
                 )));
             }
+            // A field can have more than one `TypeChanged`, for example a map whose key and value
+            // both change. The first one checks the whole field.
+            FieldChangeKind::TypeChanged { .. }
+                if type_changes.contains_key(&update.after.required_column_mapping_id()?) => {}
             FieldChangeKind::TypeChanged { .. } => {
-                return Err(KernelError::unsupported(format!(
-                    "Cannot change the type of column '{path}': type changes are not supported"
-                )));
+                let entries = validate_type_change(context, update)?;
+                if !entries.is_empty() {
+                    type_changes.insert(update.after.required_column_mapping_id()?, entries);
+                }
             }
             // `AnnotationReconciler` examines the annotations of all fields that stay, including
             // changes that the diff does not show.
@@ -453,32 +473,180 @@ fn validate_rename(context: &EvolutionContext<'_>, update: &UpdatedField) -> Ker
     Ok(())
 }
 
+/// Returns the `delta.typeChanges` entries for the type change of a field, or an error if the
+/// change is not an allowed widening.
+fn validate_type_change(
+    context: &EvolutionContext<'_>,
+    update: &UpdatedField,
+) -> KernelResult<Vec<serde_json::Value>> {
+    let path = &update.path;
+    let mut widenings = Vec::new();
+    collect_widenings(
+        update.before.data_type(),
+        update.after.data_type(),
+        context.widening_rules,
+        &mut Vec::new(),
+        &mut widenings,
+    )
+    .map_err(|(from, to)| {
+        KernelError::schema(format!(
+            "Cannot change the type of column '{path}' from {from} to {to}: the table does not \
+             allow this type change"
+        ))
+    })?;
+    if widenings.is_empty() {
+        return Ok(widenings);
+    }
+    require!(
+        context.type_widening_enabled,
+        KernelError::unsupported(format!(
+            "Cannot widen the type of column '{path}': type widening requires the typeWidening \
+             table feature and delta.enableTypeWidening = true"
+        ))
+    );
+    require!(
+        !context.is_partition_column(path),
+        KernelError::unsupported(format!(
+            "Cannot widen the type of partition column '{path}'"
+        ))
+    );
+    require!(
+        !context.has_check_constraints,
+        KernelError::unsupported(format!(
+            "Cannot widen the type of column '{path}': type changes are not supported on tables \
+             with CHECK constraints"
+        ))
+    );
+    Ok(widenings)
+}
+
+/// Adds a `delta.typeChanges` entry to `out` for each widened type in `before` -> `after`,
+/// looking inside arrays and maps. Returns the first pair of types that `rules` does not allow.
+/// Struct fields are skipped, because [`SchemaDiff`] reports them on their own.
+fn collect_widenings<'t>(
+    before: &'t DataType,
+    after: &'t DataType,
+    rules: WideningRules,
+    field_path: &mut Vec<&'static str>,
+    out: &mut Vec<serde_json::Value>,
+) -> std::result::Result<(), (&'t DataType, &'t DataType)> {
+    match (before, after) {
+        (DataType::Struct(_), DataType::Struct(_)) => Ok(()),
+        (DataType::Array(b), DataType::Array(a)) => {
+            field_path.push("element");
+            collect_widenings(b.element_type(), a.element_type(), rules, field_path, out)?;
+            field_path.pop();
+            Ok(())
+        }
+        (DataType::Map(b), DataType::Map(a)) => {
+            field_path.push("key");
+            collect_widenings(b.key_type(), a.key_type(), rules, field_path, out)?;
+            field_path.pop();
+            field_path.push("value");
+            collect_widenings(b.value_type(), a.value_type(), rules, field_path, out)?;
+            field_path.pop();
+            Ok(())
+        }
+        (b, a) if b == a => Ok(()),
+        (before, after) if rules.allows(before, after) => {
+            let mut entry = serde_json::json!({ "fromType": before, "toType": after });
+            if !field_path.is_empty() {
+                entry["fieldPath"] = serde_json::Value::String(field_path.join("."));
+            }
+            out.push(entry);
+            Ok(())
+        }
+        _ => Err((before, after)),
+    }
+}
+
+/// The type widenings that a table allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideningRules {
+    /// The widenings of the Delta type widening feature.
+    Delta,
+    /// The Delta widenings that Iceberg V2 also allows. The protocol requires this when the table
+    /// supports `icebergCompatV1` or `icebergCompatV2`, even if they are not enabled.
+    IcebergV2,
+}
+
+impl WideningRules {
+    fn for_table(table_config: &TableConfiguration) -> Self {
+        let iceberg_v2 = [TableFeature::IcebergCompatV1, TableFeature::IcebergCompatV2]
+            .iter()
+            .any(|feature| table_config.is_feature_supported(feature));
+        if iceberg_v2 {
+            Self::IcebergV2
+        } else {
+            Self::Delta
+        }
+    }
+
+    fn allows(self, from: &DataType, to: &DataType) -> bool {
+        let (DataType::Primitive(from_primitive), DataType::Primitive(to_primitive)) = (from, to)
+        else {
+            return false;
+        };
+        is_legal_widening(from_primitive, to_primitive)
+            && match self {
+                Self::Delta => true,
+                Self::IcebergV2 => is_iceberg_allowed_type_change(from, to),
+            }
+    }
+}
+
+/// Returns `true` if the Delta type widening feature allows the change from `from` to `to`.
+fn is_legal_widening(from: &PrimitiveType, to: &PrimitiveType) -> bool {
+    match (from, to) {
+        (
+            PrimitiveType::Byte,
+            PrimitiveType::Short | PrimitiveType::Integer | PrimitiveType::Long,
+        )
+        | (PrimitiveType::Short, PrimitiveType::Integer | PrimitiveType::Long)
+        | (PrimitiveType::Integer, PrimitiveType::Long)
+        | (PrimitiveType::Float, PrimitiveType::Double)
+        | (PrimitiveType::Date, PrimitiveType::TimestampNtz) => true,
+        // Neither the scale nor the integer digits can decrease.
+        (PrimitiveType::Decimal(from), PrimitiveType::Decimal(to)) => {
+            let integer_digits = |d: &DecimalType| i16::from(d.precision()) - i16::from(d.scale());
+            to.scale() >= from.scale() && integer_digits(to) >= integer_digits(from)
+        }
+        _ => false,
+    }
+}
+
 // === Schema construction ===
 
-/// Makes the new schema from the target schema. On each field that stays, it keeps the current
-/// protected annotations.
+/// Builds the new schema from the target. On each field that stays, it keeps the current
+/// protected annotations and appends the new `delta.typeChanges` entries.
 struct AnnotationReconciler<'c> {
     current_by_id: HashMap<i64, &'c StructField>,
+    type_changes: TypeChanges,
 }
 
 impl<'c> AnnotationReconciler<'c> {
-    fn new(current: &'c StructType) -> KernelResult<Self> {
+    fn new(current: &'c StructType, type_changes: TypeChanges) -> KernelResult<Self> {
         let mut current_by_id = HashMap::new();
         try_for_each_schema_field(current, &mut |field| {
             current_by_id.insert(field.required_column_mapping_id()?, field);
             Ok(())
         })?;
-        Ok(Self { current_by_id })
+        Ok(Self {
+            current_by_id,
+            type_changes,
+        })
     }
 
-    /// Returns `target` with the protected annotations resolved, or `None` if nothing changes.
-    /// The target can omit an annotation or give its current value.
+    /// Returns `target` with its protected annotations filled in, or `None` if nothing changes.
+    /// The target can omit an annotation or give its current value. For `delta.typeChanges`, it
+    /// can also give the history with the new entries already appended.
     fn reconcile(&mut self, target: &StructField) -> KernelResult<Option<StructField>> {
         let id = target.required_column_mapping_id()?;
         let Some(current) = self.current_by_id.get(&id) else {
             // This is an added field. Validation examined its annotations.
             return Ok(None);
         };
+        let new_type_changes = self.type_changes.remove(&id).unwrap_or_default();
         let mut metadata = target.metadata().clone();
         for key in protected_annotation_keys() {
             // The collation paths start with the name of the field, so a rename changes them.
@@ -491,12 +659,19 @@ impl<'c> AnnotationReconciler<'c> {
             } else {
                 current.metadata().get(key).cloned()
             };
+            let resolved = if key == ColumnMetadataKey::TypeChanges.as_ref() {
+                append_type_changes(current_value.as_ref(), new_type_changes.as_slice())?
+            } else {
+                current_value.clone()
+            };
             let target_value = target.metadata().get(key);
             require!(
-                target_value.is_none() || target_value == current_value.as_ref(),
+                target_value.is_none()
+                    || target_value == current_value.as_ref()
+                    || target_value == resolved.as_ref(),
                 protected_annotation_error(target, key)
             );
-            match current_value {
+            match resolved {
                 Some(value) => metadata.insert(key.into(), value),
                 None => metadata.remove(key),
             };
@@ -581,6 +756,27 @@ fn same_names_and_types(a: &DataType, b: &DataType) -> bool {
         }
         _ => a == b,
     }
+}
+
+/// Appends `new_entries` to the `delta.typeChanges` history. Returns `None` if both are empty.
+fn append_type_changes(
+    current: Option<&MetadataValue>,
+    new_entries: &[serde_json::Value],
+) -> KernelResult<Option<MetadataValue>> {
+    let mut history = match current {
+        None if new_entries.is_empty() => return Ok(None),
+        None => Vec::new(),
+        Some(MetadataValue::Other(serde_json::Value::Array(entries))) => entries.clone(),
+        Some(other) => {
+            return Err(KernelError::schema(format!(
+                "Existing `delta.typeChanges` annotation is not an array: {other}"
+            )));
+        }
+    };
+    history.extend_from_slice(new_entries);
+    Ok(Some(MetadataValue::Other(serde_json::Value::Array(
+        history,
+    ))))
 }
 
 fn protected_annotation_error(field: &StructField, key: &str) -> KernelError {
@@ -733,7 +929,96 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::schema::{ArrayType, DataType, MapType, MetadataValue};
+    use crate::schema::{ArrayType, DecimalType, MapType, MetadataValue};
+
+    fn decimal(precision: u8, scale: u8) -> PrimitiveType {
+        PrimitiveType::Decimal(DecimalType::try_new(precision, scale).unwrap())
+    }
+
+    #[rstest]
+    #[case::byte_to_long(PrimitiveType::Byte, PrimitiveType::Long, true)]
+    #[case::short_to_int(PrimitiveType::Short, PrimitiveType::Integer, true)]
+    #[case::int_to_long(PrimitiveType::Integer, PrimitiveType::Long, true)]
+    #[case::float_to_double(PrimitiveType::Float, PrimitiveType::Double, true)]
+    #[case::date_to_timestamp_ntz(PrimitiveType::Date, PrimitiveType::TimestampNtz, true)]
+    #[case::decimal_precision_up(decimal(10, 2), decimal(12, 2), true)]
+    #[case::decimal_precision_and_scale_up(decimal(10, 2), decimal(12, 4), true)]
+    #[case::decimal_scale_up_loses_integer_digits(decimal(10, 2), decimal(10, 4), false)]
+    #[case::decimal_scale_down(decimal(10, 4), decimal(12, 2), false)]
+    #[case::long_to_int(PrimitiveType::Long, PrimitiveType::Integer, false)]
+    #[case::int_to_double(PrimitiveType::Integer, PrimitiveType::Double, false)]
+    #[case::timestamp_to_timestamp_ntz(
+        PrimitiveType::Timestamp,
+        PrimitiveType::TimestampNtz,
+        false
+    )]
+    #[case::string_to_binary(PrimitiveType::String, PrimitiveType::Binary, false)]
+    fn legal_widenings(
+        #[case] from: PrimitiveType,
+        #[case] to: PrimitiveType,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(is_legal_widening(&from, &to), expected);
+    }
+
+    #[test]
+    fn widenings_inside_containers_record_field_path() {
+        let before = DataType::from(MapType::new(
+            DataType::INTEGER,
+            ArrayType::new(DataType::FLOAT, true),
+            true,
+        ));
+        let after = DataType::from(MapType::new(
+            DataType::LONG,
+            ArrayType::new(DataType::DOUBLE, true),
+            true,
+        ));
+        let mut entries = Vec::new();
+        collect_widenings(
+            &before,
+            &after,
+            WideningRules::Delta,
+            &mut Vec::new(),
+            &mut entries,
+        )
+        .unwrap();
+        assert_eq!(
+            entries,
+            [
+                json!({ "fromType": "integer", "toType": "long", "fieldPath": "key" }),
+                json!({ "fromType": "float", "toType": "double", "fieldPath": "value.element" }),
+            ]
+        );
+    }
+
+    #[test]
+    fn illegal_change_inside_container_reports_offending_types() {
+        let before = DataType::from(ArrayType::new(DataType::LONG, true));
+        let after = DataType::from(ArrayType::new(DataType::INTEGER, true));
+        let err = collect_widenings(
+            &before,
+            &after,
+            WideningRules::Delta,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert_eq!(err, Err((&DataType::LONG, &DataType::INTEGER)));
+    }
+
+    #[test]
+    fn append_type_changes_adds_entries_after_existing_history() {
+        let existing = MetadataValue::Other(json!([{ "fromType": "byte", "toType": "short" }]));
+        let new_entries = [json!({ "fromType": "short", "toType": "integer" })];
+        let appended = append_type_changes(Some(&existing), &new_entries).unwrap();
+        assert_eq!(
+            appended,
+            Some(MetadataValue::Other(json!([
+                { "fromType": "byte", "toType": "short" },
+                { "fromType": "short", "toType": "integer" },
+            ])))
+        );
+        assert_eq!(append_type_changes(None, &[]).unwrap(), None);
+    }
 
     fn assert_schema_error(error: &KernelError, expected: &str) {
         assert!(
@@ -773,7 +1058,7 @@ mod tests {
     fn reconcile(current: &[(&str, &str)], target: &[(&str, &str)]) -> KernelResult<StructField> {
         let current = StructType::try_new([field_with_id(1, current)]).unwrap();
         let target = StructType::try_new([field_with_id(1, target)]).unwrap();
-        let mut reconciler = AnnotationReconciler::new(&current)?;
+        let mut reconciler = AnnotationReconciler::new(&current, TypeChanges::new())?;
         let schema = reconciler.transform_struct(&target)?.into_owned();
         Ok(schema.field("c").unwrap().clone())
     }
@@ -781,7 +1066,7 @@ mod tests {
     fn reconcile_fields(current: StructField, target: StructField) -> KernelResult<StructType> {
         let current = StructType::try_new([current]).unwrap();
         let target = StructType::try_new([target]).unwrap();
-        let mut reconciler = AnnotationReconciler::new(&current)?;
+        let mut reconciler = AnnotationReconciler::new(&current, TypeChanges::new())?;
         Ok(reconciler.transform_struct(&target)?.into_owned())
     }
 
@@ -1020,6 +1305,8 @@ mod tests {
             clustering_columns: Vec::new(),
             stats_columns,
             has_check_constraints,
+            type_widening_enabled: false,
+            widening_rules: WideningRules::Delta,
             current_max_column_id: 1,
             current_physical_names: HashSet::new(),
         }
@@ -1153,6 +1440,22 @@ mod tests {
         )])
     }
 
+    #[test]
+    fn existing_type_changes_that_are_not_an_array_are_rejected() {
+        // GIVEN: a `delta.typeChanges` annotation that is not an array
+        let current = MetadataValue::from("not an array");
+
+        // WHEN: a type change is appended
+        let result = append_type_changes(Some(&current), &[json!({"fromType": "integer"})]);
+
+        // THEN: Kernel rejects the annotation
+        let error = result.unwrap_err();
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::Schema(m) if m.contains("not an array")
+        ));
+    }
+
     #[rstest]
     #[case::paths_have_the_new_name(json!({ "d": "ICU.sv" }), true)]
     #[case::omitted(serde_json::Value::Null, true)]
@@ -1191,5 +1494,133 @@ mod tests {
                 assert_schema_error(&error, "__COLLATIONS");
             }
         }
+    }
+
+    #[rstest]
+    #[case::int_to_long(DataType::INTEGER, DataType::LONG, true)]
+    #[case::float_to_double(DataType::FLOAT, DataType::DOUBLE, true)]
+    #[case::decimal_precision_up(decimal(10, 2).into(), decimal(12, 2).into(), true)]
+    #[case::date_to_timestamp_ntz(DataType::DATE, DataType::TIMESTAMP_NTZ, false)]
+    #[case::decimal_scale_up(decimal(10, 2).into(), decimal(12, 4).into(), false)]
+    fn iceberg_tables_accept_only_the_widenings_that_iceberg_allows(
+        #[case] before: DataType,
+        #[case] after: DataType,
+        #[case] accepted: bool,
+    ) {
+        let result = collect_widenings(
+            &before,
+            &after,
+            WideningRules::IcebergV2,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert_eq!(result.is_ok(), accepted);
+    }
+
+    fn old_entry() -> serde_json::Value {
+        json!({ "fromType": "byte", "toType": "short" })
+    }
+
+    fn new_entry() -> serde_json::Value {
+        json!({ "fromType": "short", "toType": "integer" })
+    }
+
+    fn field_with_history(history: Option<serde_json::Value>) -> StructField {
+        let field = field_with_id(1, &[]);
+        match history {
+            Some(history) => field.add_metadata([(
+                ColumnMetadataKey::TypeChanges.as_ref(),
+                MetadataValue::Other(history),
+            )]),
+            None => field,
+        }
+    }
+
+    #[rstest]
+    #[case::omitted_with_history(
+        Some(json!([old_entry()])),
+        None,
+        Some(json!([old_entry(), new_entry()]))
+    )]
+    #[case::current_history(
+        Some(json!([old_entry()])),
+        Some(json!([old_entry()])),
+        Some(json!([old_entry(), new_entry()]))
+    )]
+    #[case::current_plus_new(
+        Some(json!([old_entry()])),
+        Some(json!([old_entry(), new_entry()])),
+        Some(json!([old_entry(), new_entry()]))
+    )]
+    #[case::bogus_history(Some(json!([old_entry()])), Some(json!([new_entry()])), None)]
+    #[case::omitted_without_history(None, None, Some(json!([new_entry()])))]
+    #[case::new_without_history(None, Some(json!([new_entry()])), Some(json!([new_entry()])))]
+    fn type_change_history_has_each_new_entry_once(
+        #[case] current_history: Option<serde_json::Value>,
+        #[case] target_history: Option<serde_json::Value>,
+        #[case] expected: Option<serde_json::Value>,
+    ) {
+        // GIVEN: a field with `current_history` that is widened in this commit
+        let current = StructType::try_new([field_with_history(current_history)]).unwrap();
+        let target = StructType::try_new([field_with_history(target_history)]).unwrap();
+        let mut reconciler =
+            AnnotationReconciler::new(&current, TypeChanges::from([(1, vec![new_entry()])]))
+                .unwrap();
+
+        // WHEN: the target is reconciled
+        let result = reconciler.transform_struct(&target);
+
+        // THEN: the history has each entry once, or a wrong history is rejected
+        match expected {
+            Some(history) => {
+                let schema = result.unwrap().into_owned();
+                let field = schema.fields().next().unwrap();
+                assert_eq!(
+                    field.get_config_value(&ColumnMetadataKey::TypeChanges),
+                    Some(&MetadataValue::Other(history))
+                );
+            }
+            None => {
+                let error = result.unwrap_err();
+                assert!(matches!(error.without_backtrace(), KernelError::Schema(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn widening_is_rejected_on_tables_with_check_constraints() {
+        // GIVEN: a table with type widening and CHECK constraints
+        let mut context = evolution_context(&[], true);
+        context.type_widening_enabled = true;
+        let update = UpdatedField {
+            before: StructField {
+                data_type: DataType::INTEGER,
+                ..field_with_id(1, &[])
+            },
+            after: StructField {
+                data_type: DataType::LONG,
+                ..field_with_id(1, &[])
+            },
+            before_path: column("c"),
+            path: column("c"),
+            changes: vec![FieldChangeKind::TypeChanged {
+                position: vec![],
+                before: DataType::INTEGER,
+                after: DataType::LONG,
+            }],
+        };
+
+        // WHEN: the column is widened
+        let result = validate_type_change(&context, &update);
+
+        // THEN: the widening is rejected
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                error.without_backtrace(),
+                KernelError::Unsupported(m) if m.contains("CHECK constraints")
+            ),
+            "{error}"
+        );
     }
 }
