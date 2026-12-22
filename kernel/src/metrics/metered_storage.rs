@@ -10,17 +10,16 @@ use std::time::Instant;
 use bytes::Bytes;
 use url::Url;
 
-use crate::metrics::events::{
-    StorageCopyCompleted, StorageDeleteCompleted, StorageHeadCompleted, StorageListCompleted,
-    StoragePutCompleted, StorageReadCompleted,
-};
-use crate::metrics::{MetricId, MetricsIterator, StorageFields, emit_storage_span};
+use crate::metrics::{MetricId, MetricsIterator, StorageOp, emit_storage_span};
 use crate::{
     CancellationTokenRef, FileMeta, FileSlice, KernelResult, KernelResultIterator, StorageHandler,
 };
 
-/// Decorator over an engine-provided `Arc<dyn StorageHandler>` that emits the kernel's
-/// standard `"storage"` spans for each handler operation.
+/// Emits storage metrics for an engine-provided [`StorageHandler`].
+///
+/// Head, put, delete, copy, and small reads report when the call returns, including errors.
+/// Listing and multi-file reads report on iterator drop, including time spent consuming the
+/// results. If the handler fails to create the iterator, it emits no event.
 pub struct MeteredStorageHandler {
     inner: Arc<dyn StorageHandler>,
 }
@@ -54,9 +53,8 @@ fn emit_small_read_span(operation_id: MetricId, start: Instant, result: &KernelR
     };
     emit_storage_span(
         operation_id,
-        StorageReadCompleted::NAME,
         start.elapsed(),
-        StorageFields::Counts {
+        StorageOp::Read {
             num_files,
             bytes_read,
         },
@@ -75,7 +73,6 @@ impl StorageHandler for MeteredStorageHandler {
         Ok(Box::new(MetricsIterator::<_, FileMeta>::new(
             operation_id,
             inner,
-            StorageListCompleted::NAME,
             start,
         )))
     }
@@ -95,7 +92,6 @@ impl StorageHandler for MeteredStorageHandler {
         Ok(Box::new(MetricsIterator::<_, FileMeta>::new(
             operation_id,
             inner,
-            StorageListCompleted::NAME,
             start,
         )))
     }
@@ -110,7 +106,6 @@ impl StorageHandler for MeteredStorageHandler {
         Ok(Box::new(MetricsIterator::<_, Bytes>::new(
             operation_id,
             inner,
-            StorageReadCompleted::NAME,
             start,
         )))
     }
@@ -128,7 +123,6 @@ impl StorageHandler for MeteredStorageHandler {
         Ok(Box::new(MetricsIterator::<_, Bytes>::new(
             operation_id,
             inner,
-            StorageReadCompleted::NAME,
             start,
         )))
     }
@@ -156,62 +150,43 @@ impl StorageHandler for MeteredStorageHandler {
     }
 
     fn copy_atomic(&self, src: &Url, dest: &Url) -> KernelResult<()> {
-        let operation_id = MetricId::new();
-        let start = Instant::now();
-        let result = self.inner.copy_atomic(src, dest);
-        emit_storage_span(
-            operation_id,
-            StorageCopyCompleted::NAME,
-            start.elapsed(),
-            StorageFields::Counts {
-                num_files: 0,
-                bytes_read: 0,
-            },
-        );
-        result
+        metered_call(|| self.inner.copy_atomic(src, dest), |_| StorageOp::Copy)
     }
 
     fn put(&self, path: &Url, data: Bytes, overwrite: bool) -> KernelResult<()> {
-        metered_call(StoragePutCompleted::NAME, Some(data.len() as u64), || {
-            self.inner.put(path, data, overwrite)
-        })
+        let payload_bytes = data.len() as u64;
+        metered_call(
+            || self.inner.put(path, data, overwrite),
+            |success| StorageOp::Put {
+                success,
+                payload_bytes,
+            },
+        )
     }
 
     fn head(&self, path: &Url) -> KernelResult<FileMeta> {
         metered_call(
-            StorageHeadCompleted::NAME,
-            /* payload_bytes */ None,
             || self.inner.head(path),
+            |success| StorageOp::Head { success },
         )
     }
 
     fn delete(&self, path: &Url) -> KernelResult<()> {
         metered_call(
-            StorageDeleteCompleted::NAME,
-            /* payload_bytes */ None,
             || self.inner.delete(path),
+            |success| StorageOp::Delete { success },
         )
     }
 }
 
-/// Report one handler call, including failures. Only put carries a payload.
 fn metered_call<T>(
-    name: &'static str,
-    payload_bytes: Option<u64>,
     call: impl FnOnce() -> KernelResult<T>,
+    operation: impl FnOnce(bool) -> StorageOp,
 ) -> KernelResult<T> {
     let operation_id = MetricId::new();
     let start = Instant::now();
     let result = call();
-    emit_storage_span(
-        operation_id,
-        name,
-        start.elapsed(),
-        StorageFields::Outcome {
-            success: result.is_ok(),
-            payload_bytes,
-        },
-    );
+    emit_storage_span(operation_id, start.elapsed(), operation(result.is_ok()));
     result
 }
 
@@ -222,7 +197,9 @@ mod tests {
 
     use super::*;
     use crate::KernelError;
-    use crate::metrics::MetricEvent;
+    use crate::metrics::{
+        MetricEvent, StorageDeleteCompleted, StorageHeadCompleted, StoragePutCompleted,
+    };
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 
     const CALL_DELAY: Duration = Duration::from_millis(1);
@@ -344,7 +321,7 @@ mod tests {
 
     #[test]
     fn storage_outcomes_require_success_and_put_size() {
-        // GIVEN: Spans missing either the handler outcome or the PUT size.
+        // GIVEN: HEAD, DELETE, and PUT spans omit the required success field.
         let (reporter, _guard) = install_capture();
         for name in [
             StorageHeadCompleted::NAME,
@@ -358,17 +335,15 @@ mod tests {
                 payload_bytes = 0_u64
             ));
         }
-        // WHEN: A missing PUT size and a zero-byte PUT both report failure.
-        for payload_bytes in [None, Some(0)] {
-            emit_storage_span(
-                MetricId::new(),
-                StoragePutCompleted::NAME,
-                Duration::ZERO,
-                StorageFields::Outcome {
-                    success: false,
-                    payload_bytes,
-                },
-            );
+        // WHEN: One failed PUT span omits the size and another specifies zero bytes.
+        for payload_bytes in [None, Some(0_u64)] {
+            drop(tracing::info_span!(
+                crate::metrics::events::STORAGE_SPAN,
+                report = tracing::field::Empty,
+                name = StoragePutCompleted::NAME,
+                success = false,
+                payload_bytes
+            ));
         }
         // THEN: Only the fully specified event reaches the reporter.
         assert!(matches!(
@@ -411,8 +386,10 @@ mod tests {
         });
         let storage = MeteredStorageHandler::new(inner);
 
-        let iter = storage.list_from(&fake_url(), None).unwrap();
-        let _: Vec<_> = iter.collect();
+        let mut iter = storage.list_from(&fake_url(), None).unwrap();
+        assert_eq!(iter.by_ref().count(), 2);
+        assert!(reporter.events().is_empty());
+        drop(iter);
 
         let events = reporter.events();
         let listed = events
@@ -435,8 +412,10 @@ mod tests {
         });
         let storage = MeteredStorageHandler::new(inner);
 
-        let iter = storage.read_files(vec![]).unwrap();
-        let _: Vec<_> = iter.collect();
+        let mut iter = storage.read_files(vec![]).unwrap();
+        assert_eq!(iter.by_ref().count(), 2);
+        assert!(reporter.events().is_empty());
+        drop(iter);
 
         let events = reporter.events();
         let read = events

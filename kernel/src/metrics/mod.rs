@@ -62,8 +62,9 @@
 //! # Handler Metrics
 //!
 //! Metered handlers report storage operations and JSON and Parquet reads.
-//! An operation that returns an iterator fires its event when the iterator is exhausted or
-//! dropped. An operation that returns no iterator fires when the call returns. The events are
+//! Storage iterators report on drop. JSON and Parquet iterators report on exhaustion or drop.
+//! Calls that fail to create an iterator emit no handler event. Other storage calls report
+//! when they return. The events are
 //! `StorageListCompleted` / `StorageReadCompleted` / `StorageCopyCompleted` /
 //! `StorageHeadCompleted` / `StoragePutCompleted` / `StorageDeleteCompleted` for storage,
 //! `JsonReadCompleted` for `JsonHandler::read_json_files`, and `ParquetReadCompleted`
@@ -120,6 +121,7 @@ pub use events::{
     StorageReadCompleted, TableType, TransactionCommitFailure, TransactionCommitSuccess,
     emit_json_read_completed, emit_parquet_read_completed,
 };
+use events::{StorageOp, emit_storage_span};
 pub(crate) use events::{
     emit_log_segment_load, emit_log_segment_load_failure, emit_protocol_metadata_load,
     emit_protocol_metadata_load_failure,
@@ -131,7 +133,7 @@ pub use metered_parquet::MeteredParquetHandler;
 pub use metered_storage::MeteredStorageHandler;
 pub(crate) use precounted_metrics_iterator::PrecountedMetricsIterator;
 pub use reporter::{LoggingMetricsReporter, MetricsReporter, ReportGeneratorLayer};
-use streaming_metrics_iterator::{MetricsIterator, StorageFields, emit_storage_span};
+use streaming_metrics_iterator::MetricsIterator;
 use tracing::Subscriber;
 use tracing_subscriber::layer::{Layered, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;

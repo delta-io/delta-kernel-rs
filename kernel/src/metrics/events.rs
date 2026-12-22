@@ -2612,6 +2612,72 @@ impl Visit for ScanMetadataCompletedAttrs {
 
 pub(crate) const STORAGE_SPAN: &str = "storage";
 
+/// Each operation determines its storage span name and the fields it can report.
+pub(super) enum StorageOp {
+    List { num_files: u64 },
+    Read { num_files: u64, bytes_read: u64 },
+    Copy,
+    Head { success: bool },
+    Put { success: bool, payload_bytes: u64 },
+    Delete { success: bool },
+}
+
+pub(super) fn emit_storage_span(operation_id: MetricId, elapsed: Duration, op: StorageOp) {
+    let (name, num_files, bytes_read, success, payload_bytes) = match op {
+        StorageOp::List { num_files } => (
+            StorageListCompleted::NAME,
+            Some(num_files),
+            Some(0),
+            None,
+            None,
+        ),
+        StorageOp::Read {
+            num_files,
+            bytes_read,
+        } => (
+            StorageReadCompleted::NAME,
+            Some(num_files),
+            Some(bytes_read),
+            None,
+            None,
+        ),
+        StorageOp::Copy => (StorageCopyCompleted::NAME, Some(0), Some(0), None, None),
+        StorageOp::Head { success } => {
+            (StorageHeadCompleted::NAME, None, None, Some(success), None)
+        }
+        StorageOp::Put {
+            success,
+            payload_bytes,
+        } => (
+            StoragePutCompleted::NAME,
+            None,
+            None,
+            Some(success),
+            Some(payload_bytes),
+        ),
+        StorageOp::Delete { success } => (
+            StorageDeleteCompleted::NAME,
+            None,
+            None,
+            Some(success),
+            None,
+        ),
+    };
+    let duration_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+    let _span = tracing::span!(
+        tracing::Level::INFO,
+        STORAGE_SPAN,
+        operation_id = %operation_id,
+        report = tracing::field::Empty,
+        name,
+        num_files,
+        bytes_read,
+        success,
+        payload_bytes,
+        duration_ns,
+    );
+}
+
 /// Build the appropriate storage `MetricEvent` from the span attributes. Returns `None` if the
 /// operation is unknown or a required outcome or payload size is missing.
 pub(crate) fn storage_metric_from_attrs(attrs: &Attributes<'_>) -> Option<MetricEvent> {
@@ -2784,7 +2850,8 @@ impl fmt::Display for StorageReadCompleted {
 // StorageCopyCompleted
 // ============================
 
-/// A storage copy or rename operation completed.
+/// A storage copy or rename returned. This event records duration even on failure.
+/// Only head, put, and delete events distinguish success from failure.
 #[derive(Debug, Clone)]
 pub struct StorageCopyCompleted {
     pub ctx: MetricContext,
