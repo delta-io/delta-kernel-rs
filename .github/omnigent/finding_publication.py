@@ -472,11 +472,12 @@ def main() -> None:
     parser.add_argument("--stale-base-warning", type=Path)
     args = parser.parse_args()
     report = json.loads(args.report.read_text())
-    stale_base_warning = (
-        args.stale_base_warning.read_text(encoding="utf-8").strip()
-        if args.stale_base_warning and args.stale_base_warning.is_file()
-        else ""
-    )
+    stale_base_warning = ""
+    if args.stale_base_warning and args.stale_base_warning.is_file():
+        try:
+            stale_base_warning = args.stale_base_warning.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError) as error:
+            print(f"::warning::Ignoring unreadable stale-base warning file: {error}")
     record = publish_findings(
         github=GitHub(), repository=args.repository, pr_number=args.pr_number,
         head_sha=args.head_sha, run_url=args.run_url, review_base_sha=args.review_base_sha,

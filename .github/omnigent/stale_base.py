@@ -173,7 +173,14 @@ def main() -> None:
         metadata = json.loads(args.metadata.read_text(encoding="utf-8"))
         pr_diff = args.patch.read_bytes().decode("utf-8", errors="replace")
         warning = detect_stale_base_overlap(metadata, args.repository, pr_diff, _github_json)
-    except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
+    except (
+        OSError,
+        KeyError,
+        TypeError,
+        ValueError,
+        RecursionError,
+        subprocess.CalledProcessError,
+    ) as error:
         print(f"::warning::Stale-base overlap check skipped: {error}", file=sys.stderr)
     args.output.write_text(warning + ("\n" if warning else ""), encoding="utf-8")
 

@@ -47,8 +47,22 @@ class StaleBaseTest(unittest.TestCase):
         cases = (
             ("identical", {"status": "identical", "ahead_by": 0, "files": []}),
             ("behind", {"status": "behind", "ahead_by": 0, "files": []}),
-            ("bool_ahead", {"status": "diverged", "ahead_by": True, "files": [{"filename": "kernel/src/a.rs"}]}),
-            ("str_ahead", {"status": "diverged", "ahead_by": "3", "files": [{"filename": "kernel/src/a.rs"}]}),
+            (
+                "bool_ahead",
+                {
+                    "status": "diverged",
+                    "ahead_by": True,
+                    "files": [{"filename": "kernel/src/a.rs"}],
+                },
+            ),
+            (
+                "str_ahead",
+                {
+                    "status": "diverged",
+                    "ahead_by": "3",
+                    "files": [{"filename": "kernel/src/a.rs"}],
+                },
+            ),
             (
                 "disjoint_files",
                 {"status": "diverged", "ahead_by": 12, "files": [{"filename": "kernel/src/b.rs"}]},
@@ -69,25 +83,44 @@ class StaleBaseTest(unittest.TestCase):
 
         # Empty diff skips the API call entirely.
         unused_api = Mock()
-        self.assertEqual(stale_base.detect_stale_base_overlap(_metadata(), REPO, "", unused_api), "")
+        empty = stale_base.detect_stale_base_overlap(_metadata(), REPO, "", unused_api)
+        self.assertEqual(empty, "")
         unused_api.assert_not_called()
 
-    def test_rejects_malformed_repo_and_shas_before_api_call(self) -> None:
+    def test_rejects_malformed_inputs_and_compare_responses(self) -> None:
         bad_base = _metadata()
         bad_base["base"]["sha"] = "short"
-        missing_head = _metadata()
-        missing_head["head"] = None
-        for label, meta, repo in (
-            ("bad_repo", _metadata(), "../evil/repo"),
-            ("non_dict_meta", [], REPO),
-            ("bad_base_sha", bad_base, REPO),
-            ("missing_head", missing_head, REPO),
+        bad_head = _metadata()
+        bad_head["head"]["sha"] = "../x"
+        str_base = _metadata()
+        str_base["base"] = "main"
+        for label, meta, repo, expected in (
+            ("bad_repo", _metadata(), "../evil/repo", "invalid repository"),
+            ("non_dict_meta", [], REPO, "metadata must be a JSON object"),
+            ("str_base", str_base, REPO, "base and head must be JSON objects"),
+            ("bad_base_sha", bad_base, REPO, "invalid base SHA"),
+            ("bad_head_sha", bad_head, REPO, "invalid head SHA"),
         ):
             with self.subTest(case=label):
                 unused_api = Mock()
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, expected):
                     stale_base.detect_stale_base_overlap(meta, repo, _diff("a.rs"), unused_api)
                 unused_api.assert_not_called()
+
+        for label, resp, expected in (
+            ("none_response", None, "comparison response must be a JSON object"),
+            ("list_response", [], "comparison response must be a JSON object"),
+            (
+                "dict_files",
+                {"status": "diverged", "ahead_by": 2, "files": {"a": 1}},
+                "comparison files must be a list",
+            ),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(ValueError, expected):
+                    stale_base.detect_stale_base_overlap(
+                        _metadata(), REPO, _diff("a.rs"), Mock(return_value=resp)
+                    )
 
     def test_github_json_jq_projection_extracts_required_fields(self) -> None:
         # GIVEN: a realistic GitHub compare API payload.
@@ -128,7 +161,7 @@ class StaleBaseTest(unittest.TestCase):
         # THEN: the real jq binary produces the exact expected structure.
         self.assertEqual(json.loads(projected), expected)
 
-    def test_detects_direct_base_rename_pr_rename_and_binary_overlap(self) -> None:
+    def test_detects_pr_side_rename_and_binary_overlap(self) -> None:
         # GIVEN: PR renames old.rs -> new.rs (pure rename) and modifies binary.bin; main edited both.
         pr_diff = (
             "diff --git a/kernel/src/old.rs b/kernel/src/new.rs\n"
@@ -187,23 +220,35 @@ class StaleBaseTest(unittest.TestCase):
         self.assertIn("and 1 more", warning)
         self.assertIn("Rebase onto `main` and run `/review`", warning)
 
-    def test_handles_300_file_compare_cap_with_reduced_warning(self) -> None:
-        # GIVEN: Compare returns 300 disjoint files (GitHub's cap).
-        capped_files = [{"filename": f"other/file_{i}.rs"} for i in range(300)]
-        get_json = Mock(return_value={"status": "diverged", "ahead_by": 50, "files": capped_files})
+    def test_handles_300_file_compare_cap_disjoint_and_overlapping(self) -> None:
+        # GIVEN: Compare returns 300 disjoint files, and separately 300 files with an overlap.
+        disjoint = [{"filename": f"other/file_{i}.rs"} for i in range(300)]
         stderr = io.StringIO()
-
-        # WHEN: running overlap detection.
         with contextlib.redirect_stderr(stderr):
-            warning = stale_base.detect_stale_base_overlap(
-                _metadata(), REPO, _diff("kernel/src/a.rs"), get_json
+            reduced = stale_base.detect_stale_base_overlap(
+                _metadata(),
+                REPO,
+                _diff("kernel/src/a.rs"),
+                Mock(return_value={"status": "diverged", "ahead_by": 50, "files": disjoint}),
             )
-
-        # THEN: a workflow warning is emitted and a reduced stale-base note is returned.
         self.assertIn("::warning::", stderr.getvalue())
-        self.assertIn("50 commits behind `main`", warning)
-        self.assertIn("300+ files", warning)
-        self.assertIn("overlap may be incomplete", warning)
+        self.assertIn("50 commits behind `main`", reduced)
+        self.assertIn("300+ files", reduced)
+        self.assertIn("overlap may be incomplete", reduced)
+
+        with_overlap = [{"filename": "kernel/src/a.rs"}, *disjoint[:299]]
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            note = stale_base.detect_stale_base_overlap(
+                _metadata(),
+                REPO,
+                _diff("kernel/src/a.rs"),
+                Mock(return_value={"status": "diverged", "ahead_by": 50, "files": with_overlap}),
+            )
+        self.assertIn("`kernel/src/a.rs`", note)
+        self.assertIn("300-file Compare cap", note)
+        self.assertIn("overlap may be incomplete", note)
+        self.assertNotIn("300+ files", note)
 
     def test_sanitizes_base_ref_and_file_paths(self) -> None:
         # GIVEN: unsafe base ref, path with backtick/newline, and blank-only path list.
@@ -274,9 +319,12 @@ class StaleBaseTest(unittest.TestCase):
             stale_base_warning=warning,
         )
 
-        # THEN: warning appears prominently above Overall assessment and strip_review_body ignores it.
+        # THEN: warning appears above Overall assessment and strip_review_body ignores it.
         self.assertIn(warning, comment)
-        self.assertLess(comment.index(warning), comment.index("<details><summary>Overall assessment"))
+        self.assertLess(
+            comment.index(warning),
+            comment.index("<details><summary>Overall assessment"),
+        )
         self.assertEqual(strip_review_body(comment), "Looks clean.")
 
     def test_workflow_runs_stale_base_check_and_passes_output_to_publication(self) -> None:
@@ -289,8 +337,12 @@ class StaleBaseTest(unittest.TestCase):
         pub_idx = names.index("Publish review findings and summary")
         self.assertLess(check_idx, pub_idx)
         check_step = steps[check_idx]
+        self.assertEqual(check_step["if"], "steps.review.outputs.ready == 'true'")
         self.assertTrue(check_step.get("continue-on-error"))
+        self.assertIn("GH_TOKEN", check_step["env"])
         self.assertIn("stale_base.py", check_step["run"])
+        self.assertIn("--metadata /tmp/pr_meta.json", check_step["run"])
+        self.assertIn("--patch /tmp/pr_diff.txt", check_step["run"])
         self.assertIn("--output /tmp/stale_base_warning.txt", check_step["run"])
         self.assertIn("--stale-base-warning /tmp/stale_base_warning.txt", steps[pub_idx]["run"])
 
