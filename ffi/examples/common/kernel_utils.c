@@ -707,6 +707,19 @@ void print_metric(MetricEvent event) {
     PM_END;
     return;
 
+  case MetricEventRestRequestCompleted:
+    PM_START(RestRequestCompleted);
+    RestRequestCompleted rest = event.rest_request_completed;
+    print_metric_context(&rest.ctx);
+    PM_SLICE(rest, operation);
+    PM_U64(rest, duration_ns);
+    PM_U64(rest, backoff_ns);
+    PM_U64(rest, attempts);
+    PM_U64(rest, payload_bytes);
+    PM_BOOL(rest, success);
+    PM_END;
+    return;
+
   case MetricEventStorageCopyCompleted:
     PM_START(MetricEventStorageCopyCompleted);
     StorageCopyCompleted scc = event.storage_copy_completed;

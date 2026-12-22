@@ -2,10 +2,11 @@
 //! [`ObjectStore`](delta_kernel::object_store::ObjectStore). See the [module docs](super).
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use delta_kernel::metrics::{MetricContext, MetricId, RestOperation, RestRequestCompleted};
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{
     self, Attributes, CopyOptions, Error as ObjectStoreError, GetOptions, GetRange, GetResult,
@@ -19,7 +20,7 @@ use reqwest::header::HeaderMap;
 use tracing::{info, warn};
 
 use super::auth::AuthHeaderProvider;
-use super::config::RestEndpointConfig;
+use super::config::{RestEndpointConfig, RestListPage};
 use super::generic_error;
 use super::response::{
     PutCreateDisposition, RetryFailure, classify_put_create_response, ensure_list_response,
@@ -36,9 +37,61 @@ pub struct RestObjectStore {
     /// Retries (beyond the first attempt) for transient failures on idempotent requests. 0
     /// disables.
     max_retries: u32,
+    correlation_id: Option<Arc<str>>,
     /// Verify a `Create` put by reading it back when the outcome is ambiguous (5xx / dropped
     /// connection), so a write that landed despite the error is not mistaken for a conflict.
     verify_on_ambiguous: bool,
+}
+
+/// Per-operation state across attempts. No clock reads or ID generation on unmetered stores.
+#[derive(Default)]
+struct RequestMetrics {
+    start: Option<Instant>,
+    attempts: u64,
+    payload_bytes: u64,
+    backoff: Duration,
+    verification: Duration,
+}
+
+impl RequestMetrics {
+    fn new(store: &RestObjectStore) -> Self {
+        Self {
+            start: store.correlation_id.as_ref().map(|_| Instant::now()),
+            ..Self::default()
+        }
+    }
+
+    async fn backoff(&mut self, retries: u32) {
+        let start = self.start.map(|_| Instant::now());
+        backoff(retries).await;
+        if let Some(start) = start {
+            self.backoff += start.elapsed();
+        }
+    }
+
+    fn finish<T>(
+        self,
+        store: &RestObjectStore,
+        operation: RestOperation,
+        result: ObjectStoreResult<T>,
+    ) -> ObjectStoreResult<T> {
+        if let Some(start) = self.start {
+            RestRequestCompleted {
+                duration: start.elapsed().saturating_sub(self.verification),
+                ctx: MetricContext {
+                    correlation_id: store.correlation_id.clone(),
+                    ..MetricContext::new(MetricId::new())
+                },
+                operation,
+                attempts: self.attempts,
+                payload_bytes: self.payload_bytes,
+                backoff: self.backoff,
+                success: result.is_ok(),
+            }
+            .emit();
+        }
+        result
+    }
 }
 
 impl std::fmt::Display for RestObjectStore {
@@ -62,6 +115,7 @@ impl RestObjectStore {
             auth,
             config,
             max_retries: 0,
+            correlation_id: None,
             verify_on_ambiguous: false,
         }
     }
@@ -78,6 +132,15 @@ impl RestObjectStore {
         self
     }
 
+    /// Enable REST metrics for this store and its clones. Use a distinct store per request
+    /// for request attribution. The opaque ID is emitted locally and never sent as a header.
+    /// An empty ID disables reporting. See [`RestRequestCompleted`] for measurement boundaries.
+    pub fn with_metrics_correlation_id(mut self, id: impl Into<Arc<str>>) -> Self {
+        let id = id.into();
+        self.correlation_id = (!id.is_empty()).then_some(id);
+        self
+    }
+
     /// Fetch the current auth headers from the provider.
     fn headers(&self) -> ObjectStoreResult<HeaderMap> {
         self.auth.headers()
@@ -88,6 +151,7 @@ impl RestObjectStore {
     /// [`ensure_success_response`]. `target` labels retry-summary log lines (path or operation).
     async fn send_idempotent(
         &self,
+        metrics: &mut RequestMetrics,
         target: &str,
         make: impl Fn(&Client, HeaderMap) -> reqwest::RequestBuilder,
     ) -> ObjectStoreResult<reqwest::Response> {
@@ -97,6 +161,7 @@ impl RestObjectStore {
             let exhausted = retries >= self.max_retries;
             // Fetch headers per attempt so a refreshable provider can produce a fresh token.
             let headers = self.headers()?;
+            metrics.attempts += 1;
             match make(&self.client, headers).send().await {
                 Ok(resp) if !exhausted && is_retryable_http_status(resp.status()) => {
                     last_failure = Some(RetryFailure::ServerError(resp.status()));
@@ -120,7 +185,7 @@ impl RestObjectStore {
                 }
             }
             retries += 1;
-            backoff(retries).await;
+            metrics.backoff(retries).await;
         }
     }
 
@@ -145,16 +210,20 @@ impl RestObjectStore {
         url: &str,
         query: &[(String, String)],
         body: Bytes,
+        metrics: &mut RequestMetrics,
     ) -> ObjectStoreResult<PutResult> {
         let mut retries = 0u32;
         let mut last_failure = None::<RetryFailure>;
         loop {
             // Fetch headers per attempt so a refreshable provider can produce a fresh token.
+            let headers = self.headers()?;
+            metrics.attempts += 1;
+            metrics.payload_bytes += body.len() as u64;
             let disposition = classify_put_create_response(
                 self.client
                     .put(url)
                     .query(query)
-                    .headers(self.headers()?)
+                    .headers(headers)
                     .body(body.clone())
                     .send()
                     .await,
@@ -176,7 +245,12 @@ impl RestObjectStore {
             // Ambiguous outcome -- read back to tell a landed write from a real conflict. A
             // transient read-back failure leaves the outcome ambiguous, so treat it like an absent
             // write and consume a retry rather than making it terminal.
-            match self.read_back(path, &body).await {
+            let start = metrics.start.map(|_| Instant::now());
+            let verification = self.read_back(path, &body).await;
+            if let Some(start) = start {
+                metrics.verification += start.elapsed();
+            }
+            match verification {
                 Ok(WriteState::Matches) => {
                     if let Some(failure) = last_failure.as_ref().filter(|_| retries > 0) {
                         log_retry_outcome(path, retries, failure, true);
@@ -210,7 +284,7 @@ impl RestObjectStore {
                 )));
             }
             retries += 1;
-            backoff(retries).await;
+            metrics.backoff(retries).await;
         }
     }
 
@@ -229,11 +303,16 @@ impl RestObjectStore {
     async fn delete_one(&self, location: &Path) -> ObjectStoreResult<()> {
         let path = location.as_ref();
         let url = self.config.file_url(&self.base_url, path);
-        let response = self
-            .send_idempotent(path, |c, h| c.delete(&url).headers(h))
-            .await?;
-        ensure_success_response(response, path)?;
-        Ok(())
+        let mut metrics = RequestMetrics::new(self);
+        let result = async {
+            let response = self
+                .send_idempotent(&mut metrics, path, |c, h| c.delete(&url).headers(h))
+                .await?;
+            ensure_success_response(response, path)?;
+            Ok(())
+        }
+        .await;
+        metrics.finish(self, RestOperation::Delete, result)
     }
 
     /// GET `path` (optionally with a `Range` header) and return the body, response headers, and
@@ -249,54 +328,92 @@ impl RestObjectStore {
             .map(reqwest::header::HeaderValue::from_str)
             .transpose()
             .map_err(generic_error)?;
-        let response = self
-            .send_idempotent(path, |c, mut h| {
-                if let Some(v) = &range {
-                    h.insert(reqwest::header::RANGE, v.clone());
-                }
-                c.get(&url).headers(h)
-            })
-            .await?;
-        let response = ensure_success_response(response, path)?;
-        let status = response.status();
-        let resp_headers = response.headers().clone();
-        let body = response.bytes().await.map_err(generic_error)?;
-        Ok((body, resp_headers, status))
+        let mut metrics = RequestMetrics::new(self);
+        let result = async {
+            let response = self
+                .send_idempotent(&mut metrics, path, |c, mut h| {
+                    if let Some(v) = &range {
+                        h.insert(reqwest::header::RANGE, v.clone());
+                    }
+                    c.get(&url).headers(h)
+                })
+                .await?;
+            let response = ensure_success_response(response, path)?;
+            let status = response.status();
+            let resp_headers = response.headers().clone();
+            let body = response.bytes().await.map_err(generic_error)?;
+            metrics.payload_bytes = body.len() as u64;
+            Ok((body, resp_headers, status))
+        }
+        .await;
+        metrics.finish(self, RestOperation::Get, result)
     }
 
     /// Issue an HTTP `HEAD` and build [`ObjectMeta`] from the response headers, without
     /// downloading the body. Used to serve `get_opts(head = true)` / `head()`.
     async fn head_meta(&self, path: &str, location: &Path) -> ObjectStoreResult<ObjectMeta> {
         let url = self.config.file_url(&self.base_url, path);
-        let response = self
-            .send_idempotent(path, |c, h| c.head(&url).headers(h))
-            .await?;
-        let response = ensure_success_response(response, path)?;
-        let headers = response.headers();
-        let size = match headers.get(reqwest::header::CONTENT_LENGTH) {
-            None => {
-                return Err(generic_error(format!(
-                    "HEAD for `{path}` is missing a Content-Length header"
-                )));
-            }
-            Some(v) => {
-                let s = v
-                    .to_str()
-                    .map_err(|e| generic_error(format!("invalid Content-Length header: {e}")))?;
-                s.parse::<u64>().map_err(|e| {
-                    generic_error(format!("invalid Content-Length header `{s}`: {e}"))
-                })?
-            }
-        };
-        let last_modified = parse_last_modified(headers);
-        let e_tag = parse_etag(headers);
-        Ok(ObjectMeta {
-            location: location.clone(),
-            last_modified,
-            size,
-            e_tag,
-            version: None,
-        })
+        let mut metrics = RequestMetrics::new(self);
+        let result = async {
+            let response = self
+                .send_idempotent(&mut metrics, path, |c, h| c.head(&url).headers(h))
+                .await?;
+            let response = ensure_success_response(response, path)?;
+            let headers = response.headers();
+            let size = match headers.get(reqwest::header::CONTENT_LENGTH) {
+                None => {
+                    return Err(generic_error(format!(
+                        "HEAD for `{path}` is missing a Content-Length header"
+                    )));
+                }
+                Some(v) => {
+                    let s = v.to_str().map_err(|e| {
+                        generic_error(format!("invalid Content-Length header: {e}"))
+                    })?;
+                    s.parse::<u64>().map_err(|e| {
+                        generic_error(format!("invalid Content-Length header `{s}`: {e}"))
+                    })?
+                }
+            };
+            let last_modified = parse_last_modified(headers);
+            let e_tag = parse_etag(headers);
+            Ok(ObjectMeta {
+                location: location.clone(),
+                last_modified,
+                size,
+                e_tag,
+                version: None,
+            })
+        }
+        .await;
+        metrics.finish(self, RestOperation::Head, result)
+    }
+
+    // Finish each page before yielding entries so consumer delays do not inflate REST time.
+    async fn list_page(
+        &self,
+        target: &str,
+        prefix: &str,
+        url: &str,
+        query: &[(String, String)],
+        page_token: Option<&str>,
+    ) -> ObjectStoreResult<Option<RestListPage>> {
+        let mut metrics = RequestMetrics::new(self);
+        let result = async {
+            let response = self
+                .send_idempotent(&mut metrics, target, |c, h| {
+                    c.get(url).query(query).headers(h)
+                })
+                .await?;
+            let Some(response) = ensure_list_response(response, prefix, page_token)? else {
+                return Ok(None);
+            };
+            let body = response.bytes().await.map_err(generic_error)?;
+            metrics.payload_bytes = body.len() as u64;
+            self.config.parse_list(&body).map(Some)
+        }
+        .await;
+        metrics.finish(self, RestOperation::List, result)
     }
 
     /// Stream a paginated listing of `prefix`. When `exclusive_offset` is set, entries at or
@@ -330,30 +447,12 @@ impl RestObjectStore {
                 } else {
                     format!("list `{prefix}`")
                 };
-                let response = match store
-                    .send_idempotent(&list_target, |c, h| {
-                        c.get(url.as_str()).query(&query).headers(h)
-                    })
+                let page = match store
+                    .list_page(&list_target, &prefix, &url, &query, page_token.as_deref())
                     .await
                 {
-                    Ok(r) => r,
-                    Err(e) => { yield Err(e); break; }
-                };
-                let response = match ensure_list_response(
-                    response,
-                    &prefix,
-                    page_token.as_deref(),
-                ) {
-                    Ok(Some(r)) => r,
+                    Ok(Some(page)) => page,
                     Ok(None) => break,
-                    Err(e) => { yield Err(e); break; }
-                };
-                let body = match response.bytes().await {
-                    Ok(b) => b,
-                    Err(e) => { yield Err(generic_error(e)); break; }
-                };
-                let page = match store.config.parse_list(&body) {
-                    Ok(p) => p,
                     Err(e) => { yield Err(e); break; }
                 };
                 for meta in page.objects {
@@ -587,22 +686,32 @@ impl ObjectStore for RestObjectStore {
         let url = self.config.file_url(&self.base_url, path_str);
         let query = self.config.put_query(overwrite);
         let body: Bytes = payload.into();
-        // A non-idempotent PUT is only safe to retry when we can verify the write landed, so the
-        // verify path is gated on `Create` + verification enabled.
-        if !overwrite && self.verify_on_ambiguous {
-            return self.put_create_verified(path_str, &url, &query, body).await;
+        let mut metrics = RequestMetrics::new(self);
+        let result = async {
+            // A non-idempotent PUT is only safe to retry when we can verify the write landed, so
+            // the verify path is gated on `Create` + verification enabled.
+            if !overwrite && self.verify_on_ambiguous {
+                return self
+                    .put_create_verified(path_str, &url, &query, body, &mut metrics)
+                    .await;
+            }
+            let headers = self.headers()?;
+            metrics.attempts = 1;
+            metrics.payload_bytes = body.len() as u64;
+            let response = self
+                .client
+                .put(&url)
+                .query(&query)
+                .headers(headers)
+                .body(body)
+                .send()
+                .await
+                .map_err(generic_error)?;
+            ensure_success_response(response, path_str)?;
+            Ok(put_result())
         }
-        let response = self
-            .client
-            .put(&url)
-            .query(&query)
-            .headers(self.headers()?)
-            .body(body)
-            .send()
-            .await
-            .map_err(generic_error)?;
-        ensure_success_response(response, path_str)?;
-        Ok(put_result())
+        .await;
+        metrics.finish(self, RestOperation::Put, result)
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {

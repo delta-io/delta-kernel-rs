@@ -74,6 +74,11 @@
 //! These metrics are standalone and track aggregate handler performance without
 //! correlating to specific Snapshot/Transaction operations.
 //!
+//! REST stores can also emit [`RestRequestCompleted`] per operation by setting
+//! `with_metrics_correlation_id` on the store or `metrics.correlation_id` on the FFI builder.
+//! Use one ID per request and a reporter visible to the asynchronous I/O workers. These
+//! measurements overlap the handler metrics above. Aggregate the two layers separately.
+//!
 //! [`Engine`]: crate::Engine
 
 mod declarative_checkpoint_write;
@@ -113,10 +118,11 @@ pub use events::{
     LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricEvent, MetricId,
     ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
     ProtocolMetadataSource, PublishCompleted, PublishOutcome, PublishPhaseMetrics,
-    PublishPhaseOutcome, ScanMetadataCompleted, SetTransactionLoadSuccess, SnapshotBuildFailure,
-    SnapshotBuildSuccess, SnapshotLoadMetricContext, SnapshotLoadType, StorageCopyCompleted,
-    StorageListCompleted, StorageReadCompleted, TableType, TransactionCommitFailure,
-    TransactionCommitSuccess, emit_json_read_completed, emit_parquet_read_completed,
+    PublishPhaseOutcome, RestOperation, RestRequestCompleted, ScanMetadataCompleted,
+    SetTransactionLoadSuccess, SnapshotBuildFailure, SnapshotBuildSuccess,
+    SnapshotLoadMetricContext, SnapshotLoadType, StorageCopyCompleted, StorageListCompleted,
+    StorageReadCompleted, TableType, TransactionCommitFailure, TransactionCommitSuccess,
+    emit_json_read_completed, emit_parquet_read_completed,
 };
 pub(crate) use events::{
     emit_log_segment_load, emit_log_segment_load_failure, emit_protocol_metadata_load,

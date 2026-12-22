@@ -123,6 +123,7 @@ pub(crate) fn is_io_event(event: &MetricEvent) -> bool {
         MetricEvent::StorageListCompleted(_)
         | MetricEvent::StorageReadCompleted(_)
         | MetricEvent::StorageCopyCompleted(_)
+        | MetricEvent::RestRequestCompleted(_)
         | MetricEvent::JsonReadCompleted(_)
         | MetricEvent::ParquetReadCompleted(_) => true,
         MetricEvent::LogSegmentLoadSuccess(_)

@@ -834,6 +834,20 @@ pub struct StorageCopyCompleted {
     pub duration_ns: u64,
 }
 
+/// REST store measurement. All slices are borrowed for the callback only.
+/// See [`delta_kernel::metrics::RestRequestCompleted`] for timing and byte semantics.
+#[repr(C)]
+pub struct RestRequestCompleted {
+    pub ctx: MetricContext,
+    /// One of get, head, list, put or delete.
+    pub operation: KernelStringSlice,
+    pub duration_ns: u64,
+    pub backoff_ns: u64,
+    pub attempts: u64,
+    pub payload_bytes: u64,
+    pub success: bool,
+}
+
 /// C version of [`delta_kernel::metrics::MetricEvent`]. Passed by value to a callback registered
 /// via [`crate::ffi_tracing::enable_metrics_reporting`].
 ///
@@ -871,6 +885,7 @@ pub enum MetricEvent {
     DeclarativeCheckpointWriteCompleted(DeclarativeCheckpointWriteReport),
     /// Completion of a publish API invocation, including no-ops and errors.
     PublishCompleted(PublishCompleted),
+    RestRequestCompleted(RestRequestCompleted),
 }
 
 fn duration_ns(duration: std::time::Duration) -> u64 {
@@ -1185,6 +1200,18 @@ impl MetricEvent {
                 num_files: *num_files,
                 bytes_read: *bytes_read,
             }),
+            K::RestRequestCompleted(event) => Self::RestRequestCompleted(RestRequestCompleted {
+                ctx: (&event.ctx).into(),
+                operation: {
+                    let label = event.operation.as_ref();
+                    kernel_string_slice!(label)
+                },
+                duration_ns: duration_ns(event.duration),
+                backoff_ns: duration_ns(event.backoff),
+                attempts: event.attempts,
+                payload_bytes: event.payload_bytes,
+                success: event.success,
+            }),
             K::StorageCopyCompleted(kernel::StorageCopyCompleted { ctx, duration }) => {
                 Self::StorageCopyCompleted(StorageCopyCompleted {
                     ctx: ctx.into(),
@@ -1255,6 +1282,44 @@ mod tests {
 
     use super::*;
     use crate::TryFromStringSlice;
+
+    #[test]
+    fn rest_metrics_preserve_request_context_and_retry_costs() {
+        // GIVEN: a failed REST request with one retry.
+        let ctx = kernel::MetricContext {
+            correlation_id: Some("request".into()),
+            ..kernel::MetricContext::new(kernel::MetricId::new())
+        };
+        let event = kernel::MetricEvent::RestRequestCompleted(kernel::RestRequestCompleted {
+            ctx: ctx.clone(),
+            operation: kernel::RestOperation::Put,
+            duration: Duration::from_nanos(99),
+            backoff: Duration::from_nanos(41),
+            attempts: 2,
+            payload_bytes: 123,
+            success: false,
+        });
+
+        // WHEN: the bridge converts the event during the callback.
+        with_ffi_event(&event, |event| {
+            let MetricEvent::RestRequestCompleted(report) = event else {
+                panic!("expected RestRequestCompleted");
+            };
+            // THEN: the callback can attribute the request and account for its payload and retries.
+            assert_eq!(report.ctx.operation_id.bytes, ctx.operation_id.as_bytes());
+            let id: Option<&KernelStringSlice> = (&report.ctx.correlation_id).into();
+            // SAFETY: both slices borrow from the live source event.
+            unsafe {
+                let operation: &str =
+                    TryFromStringSlice::try_from_slice(&report.operation).unwrap();
+                let request: &str = TryFromStringSlice::try_from_slice(id.unwrap()).unwrap();
+                assert_eq!((operation, request), ("put", "request"));
+            }
+            assert_eq!((report.duration_ns, report.backoff_ns), (99, 41));
+            assert_eq!((report.attempts, report.payload_bytes), (2, 123));
+            assert!(!report.success);
+        });
+    }
 
     #[rstest]
     #[case(kernel::CrcReadFailureReason::NotFound, CrcReadFailureReason::NotFound)]

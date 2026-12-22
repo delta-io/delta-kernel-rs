@@ -79,6 +79,12 @@ pub const REST_BUILDER_OPTION_TLS_TIMEOUT_SECS: &str = "tls.timeout_secs";
 #[unsafe(no_mangle)]
 pub static REST_BUILDER_OPTION_TLS_TIMEOUT_SECS_KEY: [u8; 17] = *b"tls.timeout_secs\0";
 
+/// Opaque request identifier enabling REST metrics. Leave unset for a shared engine.
+/// The identifier stays local and is never added to HTTP headers.
+pub const REST_BUILDER_OPTION_METRICS_CORRELATION_ID: &str = "metrics.correlation_id";
+#[unsafe(no_mangle)]
+pub static REST_BUILDER_OPTION_METRICS_CORRELATION_ID_KEY: [u8; 23] = *b"metrics.correlation_id\0";
+
 /// Maximum automatic retries for transient failures (5xx, connect/timeout) on idempotent REST
 /// requests; defaults to `0` when unset. Ambiguous `Create` puts use
 /// [`REST_BUILDER_OPTION_PUT_VERIFY_ON_AMBIGUOUS`] instead.
@@ -334,11 +340,13 @@ pub(crate) fn build_rest_object_store(
     // initializes a crypto provider, which is minutes of work under the Miri interpreter.
     let client = build_rest_client(&tls)?;
 
-    Ok(Arc::new(
-        RestObjectStore::new(base_url.to_string(), client, auth, Arc::new(config))
-            .with_max_retries(max_retries)
-            .with_verify_on_ambiguous(verify),
-    ))
+    let mut store = RestObjectStore::new(base_url.to_string(), client, auth, Arc::new(config))
+        .with_max_retries(max_retries)
+        .with_verify_on_ambiguous(verify);
+    if let Some(id) = options.get(REST_BUILDER_OPTION_METRICS_CORRELATION_ID) {
+        store = store.with_metrics_correlation_id(id.as_str());
+    }
+    Ok(Arc::new(store))
 }
 
 fn rest_client_options(options: &HashMap<String, String>) -> KernelResult<RestClientOptions> {
@@ -383,6 +391,10 @@ fn parse_bool_option(key: &str, value: Option<&String>) -> KernelResult<bool> {
 
 #[cfg(test)]
 mod tests {
+    use delta_kernel::metrics::{MetricEvent, RestOperation};
+    use delta_kernel::object_store::ObjectStoreExt as _;
+    use delta_kernel::object_store::path::Path;
+    use test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
     use url::Url;
 
     use super::*;
@@ -526,6 +538,10 @@ mod tests {
         option_key_bytes_match_const(
             &REST_BUILDER_OPTION_TLS_TIMEOUT_SECS_KEY,
             REST_BUILDER_OPTION_TLS_TIMEOUT_SECS,
+        );
+        option_key_bytes_match_const(
+            &REST_BUILDER_OPTION_METRICS_CORRELATION_ID_KEY,
+            REST_BUILDER_OPTION_METRICS_CORRELATION_ID,
         );
         option_key_bytes_match_const(
             &REST_BUILDER_OPTION_RETRY_MAX_RETRIES_KEY,
@@ -702,6 +718,51 @@ mod tests {
     // DO NOT ADD NEW `unsafe` TO A TEST BELOW (unsafe groups 1-2 don't already run). Miri never
     // runs them, so unsafe unique to them goes unchecked for undefined behavior and nothing in CI
     // reports the gap. Put it in a group 1-2 test.
+
+    extern "C" fn invalid_headers(
+        _: NullableCvoid,
+        out: *mut CAuthHeaders,
+        _: *const ErrorAllocators,
+    ) {
+        write_test_auth_headers(&[("invalid header", "value")], out);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        miri,
+        ignore = "builds a reqwest client with expensive crypto initialization"
+    )]
+    async fn rest_builder_attributes_header_failure_before_first_send() {
+        // GIVEN: a request-scoped REST store whose provider fails before HTTP dispatch.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let rest = rest_builder_state_from_ffi(
+            &test_c_rest_endpoint_config(),
+            Some(invalid_headers),
+            None,
+            test_error_allocators(),
+        )
+        .unwrap();
+        let options = HashMap::from([(
+            REST_BUILDER_OPTION_METRICS_CORRELATION_ID.to_string(),
+            "request-1".to_string(),
+        )]);
+        let store = build_rest_object_store(&test_base_url(), &options, &rest).unwrap();
+
+        // WHEN: HEAD fails while acquiring its headers.
+        store.head(&Path::from("file")).await.unwrap_err();
+
+        // THEN: preserve the failure and caller ID without counting a send or retry.
+        let events = reporter.events();
+        let [MetricEvent::RestRequestCompleted(event)] = events.as_slice() else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert_eq!(event.ctx.correlation_id.as_deref(), Some("request-1"));
+        assert_eq!(event.operation, RestOperation::Head);
+        assert!(!event.success);
+        assert_eq!(event.attempts, 0);
+        assert!(event.backoff.is_zero());
+    }
 
     #[test]
     #[cfg_attr(

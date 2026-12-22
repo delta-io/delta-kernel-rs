@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use delta_kernel::metrics::{MetricEvent, RestOperation, RestRequestCompleted};
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{
     Error as ObjectStoreError, GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode,
@@ -9,6 +10,7 @@ use delta_kernel::object_store::{
 use futures::StreamExt as _;
 use reqwest::Client;
 use reqwest::header::HeaderMap;
+use test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -109,6 +111,66 @@ fn store_for(server: &MockServer, headers: HeaderMap) -> RestObjectStore {
         Arc::new(StaticHeaderProvider::new(headers)),
         Arc::new(test_config()),
     )
+}
+
+fn rest_events(reporter: &CapturingReporter) -> Vec<RestRequestCompleted> {
+    reporter
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            MetricEvent::RestRequestCompleted(event) => Some(event),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn rest_metrics_follow_store_clones_and_are_opt_in() {
+    // GIVEN: two request-scoped stores and an unmetered store share one server and reporter.
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let server = MockServer::start().await;
+    for verb in ["HEAD", "PUT", "DELETE"] {
+        Mock::given(method(verb))
+            .respond_with(ResponseTemplate::new(200).insert_header("content-length", "0"))
+            .mount(&server)
+            .await;
+    }
+    let base = store_for(&server, HeaderMap::new());
+    let first = base.clone().with_metrics_correlation_id("first");
+    let second = base.clone().with_metrics_correlation_id("second");
+    let file = Path::from("a.txt");
+
+    // WHEN: interleave operations across stores, including a clone and disabled reporting.
+    base.head(&file).await.unwrap();
+    first
+        .clone()
+        .put(&file, PutPayload::from_static(b"abc"))
+        .await
+        .unwrap();
+    second.head(&file).await.unwrap();
+    first.delete(&file).await.unwrap();
+    second
+        .with_metrics_correlation_id("")
+        .head(&file)
+        .await
+        .unwrap();
+
+    // THEN: only enabled requests appear and each operation has its own identity.
+    let events = rest_events(&reporter);
+    assert_eq!(events.len(), 3);
+    for (event, (operation, id, bytes)) in events.iter().zip([
+        (RestOperation::Put, "first", 3),
+        (RestOperation::Head, "second", 0),
+        (RestOperation::Delete, "first", 0),
+    ]) {
+        assert_eq!(event.ctx.correlation_id.as_deref(), Some(id));
+        assert_eq!((event.operation, event.payload_bytes), (operation, bytes));
+        assert!(event.success);
+        assert_eq!(event.attempts, 1);
+        assert!(event.backoff.is_zero());
+    }
+    assert_ne!(events[0].ctx.operation_id, events[2].ctx.operation_id);
 }
 
 #[tokio::test]
@@ -325,6 +387,9 @@ async fn put_update_is_not_supported() {
 
 #[tokio::test]
 async fn list_paginates_across_pages() {
+    // GIVEN: capture REST events for the mock server on this test's runtime thread.
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let server = MockServer::start().await;
     // First page (no page_token) returns one file + a token; second page returns two.
     Mock::given(method("GET"))
@@ -347,7 +412,8 @@ async fn list_paginates_across_pages() {
         )
         .mount(&server)
         .await;
-    let store = store_for(&server, HeaderMap::new());
+    // WHEN: run the operation with request attribution enabled.
+    let store = store_for(&server, HeaderMap::new()).with_metrics_correlation_id("request");
     let metas: Vec<_> = store
         .list(Some(&Path::from("d")))
         .collect::<Vec<_>>()
@@ -360,6 +426,15 @@ async fn list_paginates_across_pages() {
         .map(|m| m.location.as_ref().to_string())
         .collect();
     assert_eq!(paths, vec!["d/1", "d/2", "d/3"]);
+    // THEN: report each fetched page, independently of the number of entries yielded.
+    let pages = rest_events(&reporter);
+    assert_eq!(pages.len(), 2);
+    for page in pages {
+        assert_eq!(page.operation, RestOperation::List);
+        assert!(page.success);
+        assert_eq!(page.attempts, 1);
+        assert!(page.payload_bytes > 0);
+    }
 }
 
 #[tokio::test]
@@ -904,20 +979,38 @@ async fn put_create_verified_absent_write_fails_to_confirm() {
 /// Exhausting retries on persistent 5xx surfaces an error rather than looping or succeeding.
 #[tokio::test]
 async fn get_retry_exhaustion_surfaces_error() {
+    // GIVEN: capture REST events for the mock server on this test's runtime thread.
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/files/a.txt"))
         .respond_with(ResponseTemplate::new(503))
         .mount(&server)
         .await;
-    let store = store_for(&server, HeaderMap::new()).with_max_retries(1);
+    // WHEN: run the operation with request attribution enabled.
+    let store = store_for(&server, HeaderMap::new())
+        .with_metrics_correlation_id("request")
+        .with_max_retries(1);
     let err = store.get(&Path::from("a.txt")).await.unwrap_err();
     assert!(matches!(err, ObjectStoreError::Generic { .. }));
+    // THEN: the failed GET includes both attempts and the retry delay.
+    let events = rest_events(&reporter);
+    assert_eq!(events.len(), 1);
+    let get = &events[0];
+    assert_eq!(get.operation, RestOperation::Get);
+    assert!(!get.success);
+    assert_eq!((get.attempts, get.payload_bytes), (2, 0));
+    assert!(!get.backoff.is_zero());
+    assert!(get.duration >= get.backoff);
 }
 
 /// A verified Create retries while the read-back is absent, then succeeds once it lands.
 #[tokio::test]
 async fn put_create_verified_retries_until_write_lands() {
+    // GIVEN: capture REST events for the mock server on this test's runtime thread.
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let server = MockServer::start().await;
     Mock::given(method("PUT"))
         .and(path("/files/a.txt"))
@@ -937,7 +1030,9 @@ async fn put_create_verified_retries_until_write_lands() {
         .with_priority(2)
         .mount(&server)
         .await;
+    // WHEN: run the operation with request attribution enabled.
     store_for(&server, HeaderMap::new())
+        .with_metrics_correlation_id("request")
         .with_verify_on_ambiguous(true)
         .with_max_retries(1)
         .put_opts(
@@ -950,6 +1045,21 @@ async fn put_create_verified_retries_until_write_lands() {
         )
         .await
         .unwrap();
+    // THEN: both verification GETs are visible and both PUT payloads count toward the write.
+    let events = rest_events(&reporter);
+    let [absent, found, put] = events.as_slice() else {
+        panic!("unexpected events: {events:?}")
+    };
+    assert_eq!(absent.operation, RestOperation::Get);
+    assert!(!absent.success);
+    assert_eq!(found.operation, RestOperation::Get);
+    assert!(found.success);
+    assert_eq!(found.payload_bytes, 2);
+    assert_eq!(put.operation, RestOperation::Put);
+    assert!(put.success);
+    assert_eq!((put.attempts, put.payload_bytes), (2, 4));
+    assert!(!put.backoff.is_zero());
+    assert!(put.duration >= put.backoff);
 }
 
 /// On a retry, a `409` is the writer's own already-landed write rather than a foreign conflict:

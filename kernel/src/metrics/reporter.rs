@@ -12,8 +12,8 @@ use tracing_subscriber::layer::Context;
 use super::events::{
     CheckpointWriteSuccess, ChecksumWriteSuccess, CrcReadSuccess, DomainMetadataLoadSuccess,
     JsonReadCompleted, LastCheckpointReadCompleted, LogSegmentLoadSuccess, MetricEvent,
-    ParquetReadCompleted, ProtocolMetadataLoadSuccess, PublishCompleted, STORAGE_SPAN,
-    ScanMetadataCompleted, SetTransactionLoadSuccess, SnapshotBuildSuccess,
+    ParquetReadCompleted, ProtocolMetadataLoadSuccess, PublishCompleted, RestRequestCompleted,
+    STORAGE_SPAN, ScanMetadataCompleted, SetTransactionLoadSuccess, SnapshotBuildSuccess,
     TransactionCommitSuccess, storage_metric_from_attrs,
 };
 use super::{DeclarativeCheckpointWriteReport, ScanPlanReport};
@@ -177,6 +177,9 @@ where
                 ScanMetadataCompleted::from_attrs(attrs),
             )),
             STORAGE_SPAN => storage_metric_from_attrs(attrs),
+            RestRequestCompleted::SPAN_NAME => {
+                RestRequestCompleted::from_attrs(attrs).map(MetricEvent::RestRequestCompleted)
+            }
             _ => None,
         };
 
