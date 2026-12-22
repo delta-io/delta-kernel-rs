@@ -34,11 +34,12 @@ pub(super) use checks::{
     AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, ComputeNumDvUpdates,
     DeletionVectorFieldsCheck, DvRowTrackingCheck, FileActionUniquenessCheck,
     NoClusteringProviderCheck, NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
+    RemoveRowTrackingCheck,
 };
 use checks::{
     AddFileFieldsError, AppendOnlyError, ClusteringStatsError, DeletionVectorFieldsError,
     DvRowTrackingError, FileActionUniquenessError, NoClusteringProviderError, NumRecordsError,
-    PartitionValuesError, RemoveFileFieldsError,
+    PartitionValuesError, RemoveFileFieldsError, RemoveRowTrackingError,
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
@@ -53,6 +54,7 @@ use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
 use crate::schema::compare::SchemaComparison;
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
 use crate::struct_patch::{StructPatchBuilder, project_struct_preserving_nulls};
+use crate::transaction::actions::build_remove_projection;
 use crate::transaction::{
     BASE_ADD_FILES_SCHEMA, optional_add_files_field_names, optional_remove_files_field_names,
 };
@@ -68,6 +70,7 @@ pub(super) struct CheckResults {
     dv_row_tracking: Option<DvRowTrackingError>,
     add_fields: Option<AddFileFieldsError>,
     remove_fields: Option<RemoveFileFieldsError>,
+    remove_row_tracking: Option<RemoveRowTrackingError>,
     partition_values: Option<PartitionValuesError>,
     deletion_vector_fields: Option<DeletionVectorFieldsError>,
     file_action_uniqueness: Option<FileActionUniquenessError>,
@@ -260,7 +263,7 @@ fn build_input(
     let mut inputs = Vec::new();
     for relation in adds {
         let row = Expression::struct_from([
-            project_action(relation, &add_input, add_fields),
+            project_add(relation, &add_input, add_fields),
             null_lit(remove_type.clone()),
             col!("path"),
             project_field(relation, dv_field),
@@ -274,12 +277,25 @@ fn build_input(
             &schema,
         )?);
     }
+    // Remove checks need neither the commit fields nor the original file's statistics.
+    let no_stats = null_lit(
+        remove_fields
+            .field_at(&ColumnName::new(["stats"]))?
+            .data_type()
+            .clone(),
+    );
     for relation in removes {
+        let dv = project_field(relation, dv_field);
         let row = Expression::struct_from([
             null_lit(add_type.clone()),
-            project_action(relation, &remove_input, remove_fields),
+            build_remove_projection(
+                null_lit(DataType::LONG),
+                null_lit(DataType::BOOLEAN),
+                no_stats.clone(),
+                dv.clone(),
+            ),
             col!("path"),
-            project_field(relation, dv_field),
+            dv,
             no_replacement.clone(),
         ]);
         inputs.push(relation_input(
@@ -293,9 +309,6 @@ fn build_input(
     if let Some(dv_updates) = dv_updates {
         // The only scan statistic checked on replacements is numRecords. The commit reads
         // the original stats from the retained DV relation.
-        let stats_type = add_fields
-            .field_at(&ColumnName::new(["stats"]))?
-            .data_type();
         let add_stats = Expression::struct_with_nullability_from(
             stats_schema.fields().map(|field| {
                 if field.name() == NUM_RECORDS {
@@ -313,7 +326,7 @@ fn build_input(
         };
         let row = Expression::struct_from([
             with_stats("add", add_stats)?,
-            with_stats("remove", null_lit(stats_type.clone()))?,
+            with_stats("remove", no_stats)?,
             col!("path"),
             col!("deletionVector"),
             col!("replacedDv"),
@@ -327,10 +340,8 @@ fn build_input(
     }
 }
 
-/// Builds the pre-commit Add or Remove struct from the staged input fields and fills the
-/// remaining fields with typed nulls. A staged Remove's JSON `stats` column, for example,
-/// must be skipped when building the structured `remove.stats` field.
-fn project_action(relation: &RelationRef, input: &StructType, output: &StructType) -> Expression {
+/// Fills Add fields outside the staged schema with typed nulls.
+fn project_add(relation: &RelationRef, input: &StructType, output: &StructType) -> Expression {
     Expression::struct_from(output.fields().map(|field| {
         if input.contains(field.name()) {
             project_field(relation, field)

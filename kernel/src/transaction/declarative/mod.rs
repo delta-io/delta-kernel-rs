@@ -14,6 +14,7 @@ use precommit::{
 use prepare::CommitBatches;
 use tracing::instrument;
 
+use super::exec_mode::StagedDataChanges;
 use super::{
     CommitResult, Declarative, NonfileCommitActions, PostCommitInputs, Transaction, UpdateTable,
     add_files_schema_with,
@@ -22,7 +23,7 @@ use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::{NUM_RECORDS, TIGHT_BOUNDS};
 use crate::committer::{CommitMetadata, CommitResponse, Committer};
 use crate::crc::FileStatsDelta;
-use crate::expressions::{Expression, col, column_name, null_lit};
+use crate::expressions::{Expression, col, column_name, lit, null_lit};
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt as _, RelationRef};
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
@@ -267,9 +268,8 @@ impl<S> Transaction<S, Declarative> {
         let remove = Arc::new(Expression::struct_from([
             null_lit(schema.field_at(&column_name!("add"))?.data_type().clone()),
             build_remove_projection(
-                self.commit_timestamp,
-                self.data_change,
-                false,
+                lit(self.commit_timestamp),
+                lit(self.data_change),
                 stats,
                 dv_descriptor.clone(),
             ),
@@ -326,11 +326,18 @@ impl<S> Transaction<S, Declarative> {
         let mut checks: CheckList = vec![
             Box::new(AddFileFieldsCheck),
             Box::new(RemoveFileFieldsCheck),
-            Box::new(PartitionValuesCheck::new(
-                self.effective_table_config.physical_partition_columns(),
-            )?),
-            Box::new(DeletionVectorFieldsCheck),
         ];
+        if self.staged_data_changes.has_removes()
+            && self
+                .effective_table_config
+                .is_feature_enabled(&TableFeature::RowTracking)
+        {
+            checks.push(Box::new(precommit::RemoveRowTrackingCheck));
+        }
+        checks.push(Box::new(PartitionValuesCheck::new(
+            self.effective_table_config.physical_partition_columns(),
+        )?));
+        checks.push(Box::new(DeletionVectorFieldsCheck));
 
         if !self.skip_dedup_validation {
             checks.push(Box::new(FileActionUniquenessCheck));
@@ -401,6 +408,8 @@ impl Transaction<UpdateTable, Declarative> {
     /// structs. Schema errors leave the staged relations unchanged.
     /// The relation must contain only the rows selected for removal. Staging does not execute
     /// the relation or validate its rows. See [`Declarative`] for relation lifetime requirements.
+    /// When row tracking is enabled, commit requires non-null, non-negative `baseRowId` and
+    /// `defaultRowCommitVersion` in each row's `fileConstantValues`.
     pub fn stage_file_removals_ref(&mut self, remove_metadata: RelationRef) -> KernelResult<()> {
         let actual = remove_metadata.schema();
         let expected = scan_row_schema_with_parsed_columns(
@@ -533,7 +542,6 @@ mod tests {
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
     use crate::transaction::declarative::test_utils::stage_rows;
-    use crate::transaction::exec_mode::StagedDataChanges;
     use crate::transaction::test_utils::FailingCommitter;
     use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
 
@@ -1230,6 +1238,76 @@ mod tests {
             let message = error.to_string();
             let expected = "for 'file' sets clusteringProvider";
             assert!(message.contains(expected), "{message}");
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::zero(Some(0), Some(0), None)]
+    #[case::positive(Some(42), Some(3), None)]
+    #[case::missing_base(None, Some(3), Some("missing required row-tracking field 'baseRowId'"))]
+    #[case::missing_version(
+        Some(42),
+        None,
+        Some("missing required row-tracking field 'defaultRowCommitVersion'")
+    )]
+    #[case::negative_base(Some(-1), Some(3), Some("negative row-tracking field 'baseRowId': -1"))]
+    #[case::negative_version(
+        Some(42),
+        Some(-2),
+        Some("negative row-tracking field 'defaultRowCommitVersion': -2")
+    )]
+    fn remove_rejects_invalid_row_tracking_fields_only_when_enabled(
+        #[case] base_row_id: Option<i64>,
+        #[case] default_row_commit_version: Option<i64>,
+        #[case] error_when_enabled: Option<&str>,
+        #[values(false, true)] enabled: bool,
+    ) -> Result<()> {
+        // GIVEN: a scan row staged for removal on a table that supports row tracking.
+        let engine = SyncEngine::in_memory();
+        let property = if enabled {
+            ("delta.enableRowTracking", "true")
+        } else {
+            ("delta.feature.rowTracking", "supported")
+        };
+        let schema = schema_ref! { nullable "id": LONG };
+        let data_change = true;
+        let snapshot = create_table("memory:///", schema, "test-engine", data_change)
+            .with_table_properties([property])
+            .build(&engine)?
+            .commit(&engine, &FileSystemCommitter)?
+            .unwrap_post_commit_snapshot();
+        let mut txn = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", data_change)
+            .with_execution_mode::<Declarative>()
+            .build(&engine)?;
+        let executor = SyncPlanExecutor::default();
+        let row = json!({
+            "path": "part.parquet", "size": 1,
+            "fileConstantValues": {
+                "baseRowId": base_row_id,
+                "defaultRowCommitVersion": default_row_commit_version,
+            },
+        });
+        txn.stage_file_removals_ref(stage_rows(&executor, scan_row_schema(), [row])?)?;
+
+        // WHEN: the transaction executes its pre-commit plan.
+        let result = txn.validate_file_actions(
+            &executor,
+            txn.stats_schema()?.as_ref(),
+            /* dv_updates */ None,
+        );
+
+        // THEN: only enabled tables require both values to be present and non-negative.
+        if let Some(message) = error_when_enabled.filter(|_| enabled) {
+            let error = result.unwrap_err();
+            let KernelError::InvalidTransactionState(detail) = error.without_backtrace() else {
+                panic!("Expected invalid transaction state, got {error}");
+            };
+            assert!(detail.contains("part.parquet"), "{detail}");
+            assert!(detail.contains(message), "{detail}");
+        } else {
+            result?;
         }
         Ok(())
     }

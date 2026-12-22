@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use super::utils::{
     DELETION_VECTOR_NAME, OFFSET_NAME, PATH_OR_INLINE_DV_NAME, STORAGE_TYPE_NAME,
     columns_and_types_from_schema, dv_id_at, validate_partition_keys,
-    validate_required_field_exist, validate_row_tracking_metadata,
+    validate_required_field_exist,
 };
 use super::{
     FileActionUniquenessValidator, RowTrackingEnablement, StagedDataValidator, Validation,
@@ -22,6 +22,7 @@ use crate::schema::ColumnNamesAndTypes;
 use crate::transaction::imperative::update_table::{
     NEW_DELETION_VECTOR_NAME, intermediate_dv_schema,
 };
+use crate::transaction::validate_row_tracking_metadata;
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
 

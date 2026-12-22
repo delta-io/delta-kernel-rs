@@ -113,6 +113,63 @@ fn remove_file_fields(
 }
 
 #[rstest]
+#[case::empty_path("", 1, Some("empty path"))]
+#[case::negative_size("part", -1, Some("negative size -1"))]
+#[case::valid_fields("part", 1, None)]
+fn remove_checks_path_and_size_before_null_file_constants(
+    #[case] path: &'static str,
+    #[case] size: i64,
+    #[case] field_error: Option<&str>,
+    #[values(false, true)] row_tracking_enabled: bool,
+) -> KernelResult<()> {
+    // GIVEN: a scan row with a null fileConstantValues struct.
+    let action = remove(Some(path), Some(size));
+    let mut checks: CheckList = vec![Box::new(RemoveFileFieldsCheck)];
+    if row_tracking_enabled {
+        checks.push(Box::new(RemoveRowTrackingCheck));
+    }
+
+    // WHEN: the pre-commit plan evaluates the selected checks.
+    let result = run_checks(checks, &[action]);
+
+    // THEN: path and size errors take precedence even when both row-tracking fields are missing.
+    let tracking_error =
+        row_tracking_enabled.then_some("missing required row-tracking field 'baseRowId'");
+    assert_result(result, field_error.or(tracking_error))
+}
+
+#[test]
+fn remove_row_tracking_check_skips_the_remove_in_a_dv_replacement() -> KernelResult<()> {
+    // GIVEN: an ordinary removal and a DV replacement whose Add carries the row-tracking fields.
+    let executor = SyncPlanExecutor::default();
+    let removal = stage_rows(
+        &executor,
+        scan_row_schema(),
+        [json!({"path": "old", "size": 1,
+                "fileConstantValues": {"baseRowId": 0, "defaultRowCommitVersion": 1}})],
+    )?;
+    let updates = stage_rows(
+        &executor,
+        precommit_input_schema(&STATS_SCHEMA)?,
+        [
+            json!({"add": {"path": "dv", "baseRowId": 10, "defaultRowCommitVersion": 1},
+                   "path": "dv", "replacedDv": {}}),
+            json!({"remove": {"path": "dv", "size": 1}, "path": "dv", "replacedDv": {}}),
+        ],
+    )?;
+
+    // WHEN: both row-tracking checks run in the same plan.
+    let checks: CheckList = vec![
+        Box::new(RemoveRowTrackingCheck),
+        Box::new(DvRowTrackingCheck),
+    ];
+    let plan = build_plan(&[], &[removal], &checks, &STATS_SCHEMA, Some(&updates))?;
+
+    // THEN: the DV replacement needs no row-tracking fields on its Remove.
+    validate_result(executor.execute_plan_into(plan)?, &checks)
+}
+
+#[rstest]
 #[case::empty(&[], None)]
 #[case::adds(&[add(Some("part"), Some(1), Some(1))], None)]
 #[case::ignores_invalid_adds(&[add(None, None, None)], None)]
@@ -1075,13 +1132,9 @@ fn invalid_dv_fields_reject_staged_actions(
     ];
     // Nullable input fields let malformed descriptors reach the row check instead of failing JSON
     // parsing on the schema's nullability constraints.
-    let schema = schema_ref! {
-        ..(add_schema(STATS_SCHEMA.clone()).fields()),
-        nullable "deletionVector": {
-            ..(DeletionVectorDescriptor::to_schema().fields().map(|field|
-                StructField::nullable(field.name(), field.data_type().clone()))),
-        },
-    };
+    let schema = Arc::new(schema_with_all_fields_nullable(
+        &file_action_with_dv_schema(),
+    ));
     let source = stage_rows(&executor, schema, rows)?;
     let (adds, removes) = if is_add {
         (vec![source], vec![])
@@ -1212,6 +1265,7 @@ const OTHER_DV_PATH: &str = "00000000000000000001";
 fn file_action_with_dv_schema() -> SchemaRef {
     schema_ref! {
         ..(add_schema(STATS_SCHEMA.clone()).fields()),
+        (scan_row_schema().field("fileConstantValues").unwrap()),
         nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
     }
 }
