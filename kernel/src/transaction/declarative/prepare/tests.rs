@@ -212,40 +212,6 @@ fn assembles_create_actions_with_commit_info_first(
     Ok(())
 }
 
-#[rstest]
-fn rejects_add_relations_with_different_optional_columns(
-    #[values(false, true)] row_tracking: bool,
-) -> Result<()> {
-    // GIVEN: Staged adds differ in their optional columns.
-    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
-    let engine = SyncEngine::new();
-    let executor = SyncPlanExecutor::default();
-    let mut txn = create_table(
-        tempdir.path().to_string_lossy(),
-        schema_ref! { not_null "physical.id": LONG },
-        "test-engine",
-        true,
-    )
-    .with_table_properties([("delta.enableRowTracking", row_tracking.to_string())])
-    .with_execution_mode::<Declarative>()
-    .build(&engine)?;
-    txn.stage_file_additions_ref(make_ref(
-        &executor,
-        &[add_with_stats("a", Stats::with_num_records(3))],
-    )?)?;
-    txn.stage_file_additions_ref(make_ref(
-        &executor,
-        &[add_with_stats("b", Stats::with_num_records(2)).with_tags(json!({"key": "value"}))],
-    )?)?;
-
-    // WHEN/THEN: The raw union rejects incompatible input schemas during action preparation.
-    assert_result_error_with_message(
-        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?),
-        "schema differing from input 0",
-    );
-    Ok(())
-}
-
 #[test]
 fn assembles_append_without_row_tracking_fields() -> Result<()> {
     let (engine, snapshot, _table_dir) = load_test_table("table-without-dv-small")?;

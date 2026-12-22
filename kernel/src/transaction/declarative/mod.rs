@@ -168,13 +168,14 @@ impl<S> Transaction<S, Declarative> {
             ))?;
         validate_staged_schema(actual, &expected)?;
 
-        // Commit assembly unions the full input statistics, including any extra fields.
+        // Commit assembly unions the staged relations before projecting the add actions.
         let adds = &mut self.staged_data_changes.add_files;
         if let Some(first) = adds.first()
-            && first.schema().field(STATS_NAME) != actual.field(STATS_NAME)
+            && first.schema() != actual
         {
             return Err(KernelError::schema(
-                "Unexpected staged schema; stats schema differs from the first staged add",
+                "Unexpected staged schema; all staged adds must have the same stats schema \
+                 and optional columns (tags and clusteringProvider)",
             ));
         }
         adds.push(add_metadata);
@@ -596,9 +597,18 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn staged_adds_must_share_the_same_extended_stats_schema() -> Result<()> {
-        // GIVEN: Both relations extend the required stats with a different field.
+    #[rstest]
+    #[case::different_stats(SchemaStructPatchBuilder::new()
+        .drop_at([STATS_NAME], "extra")
+        .append_at([STATS_NAME], StructField::nullable("other", DataType::LONG)))]
+    #[case::missing_tags(SchemaStructPatchBuilder::new().drop(TAGS_NAME))]
+    #[case::missing_clustering_provider(
+        SchemaStructPatchBuilder::new().drop(CLUSTERING_PROVIDER_NAME))]
+    fn staged_adds_must_share_the_same_schema(
+        #[case] patch: SchemaStructPatchBuilder,
+        #[values(false, true)] row_tracking: bool,
+    ) -> Result<()> {
+        // GIVEN: The first add includes both optional columns and an extra statistic.
         let engine = SyncEngine::in_memory();
         let mut txn = create_table(
             "memory:///t",
@@ -606,30 +616,31 @@ mod tests {
             "test-engine",
             true,
         )
+        .with_table_properties([("delta.enableRowTracking", row_tracking.to_string())])
         .with_execution_mode::<Declarative>()
         .build(&engine)?;
-        let stats = txn.stats_schema()?;
-        let add_schema = |extra: &str| {
-            schema_ref! {
-                ..(txn.add_files_schema().fields().filter(|field| field.name() != STATS_NAME)),
-                nullable "stats": { ..(stats.fields()), nullable (extra): LONG },
-            }
+        let first = schema_ref! {
+            ..(add_files_schema_with(true, true).fields().filter(|f| f.name() != STATS_NAME)),
+            nullable "stats": { ..(txn.stats_schema()?.fields()), nullable "extra": LONG },
         };
-        let first = add_schema("extra");
-        let other = add_schema("other");
+        let other = patch.build(&first)?;
         txn.stage_file_additions_ref(RelationRef::new("first", first.clone()))?;
 
-        // WHEN: The second relation conflicts with the first at staging time.
+        // WHEN: The second schema is valid in isolation but differs from the first.
         assert_result_error_with_message(
             txn.stage_file_additions_ref(RelationRef::new("other", other)),
-            "stats schema differs from the first staged add",
+            "all staged adds must have the same stats schema and optional columns",
         );
 
-        // THEN: The first relation remains staged and a matching relation can still be added.
+        // THEN: The first relation remains staged and reordering its fields is allowed.
         let staged = &txn.staged_data_changes.add_files;
         assert_eq!(staged.len(), 1);
         assert_eq!(staged[0].id(), "first");
-        txn.stage_file_additions_ref(RelationRef::new("matching", first))?;
+        let reordered = SchemaStructPatchBuilder::new()
+            .drop_at([STATS_NAME], "extra")
+            .prepend_at([STATS_NAME], StructField::nullable("extra", DataType::LONG))
+            .build(&first)?;
+        txn.stage_file_additions_ref(RelationRef::new("reordered", reordered))?;
         Ok(())
     }
 
