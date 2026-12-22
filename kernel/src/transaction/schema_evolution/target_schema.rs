@@ -44,8 +44,8 @@ use crate::utils::require;
 use crate::{DeltaError, KernelError, KernelResult, Result};
 
 /// Column annotations that Delta manages. A field that stays can omit them or repeat the
-/// current values. On a widened field, `delta.typeChanges` can also have the new entries at the
-/// end. The ID and physical name are not here, because the diff handles them.
+/// current values. On a widened field, `delta.typeChanges` can also include the new entries. The ID
+/// and physical name are not here, because the diff checks them.
 const PROTECTED_ANNOTATIONS: &[ColumnMetadataKey] = &[
     ColumnMetadataKey::ColumnMappingNestedIds,
     ColumnMetadataKey::ParquetFieldId,
@@ -127,9 +127,7 @@ struct EvolutionContext<'a> {
     stats_columns: &'a [ColumnName],
     has_check_constraints: bool,
     type_widening_enabled: bool,
-    /// `true` if the protocol supports `icebergCompatV1` or `icebergCompatV2`. Then only the type
-    /// changes that Iceberg V2 allows are valid.
-    iceberg_widenings_only: bool,
+    widening_rules: WideningRules,
     current_max_column_id: i64,
     /// The physical names that an added field cannot use: all physical names in the current
     /// schema, at all levels, and the materialized row tracking column names.
@@ -207,11 +205,10 @@ impl<'a> EvolutionContext<'a> {
                 .as_deref()
                 .unwrap_or_default(),
             has_check_constraints: table_config.has_check_constraints(),
-            // Kernel does not write the `tableVersion` field that `typeWidening-preview` needs.
+            // Only the stable feature: Kernel does not write the `tableVersion` field that
+            // `typeWidening-preview` needs.
             type_widening_enabled: table_config.is_feature_enabled(&TableFeature::TypeWidening),
-            iceberg_widenings_only: table_config
-                .is_feature_supported(&TableFeature::IcebergCompatV1)
-                || table_config.is_feature_supported(&TableFeature::IcebergCompatV2),
+            widening_rules: WideningRules::for_table(table_config),
             current_max_column_id,
             current_physical_names,
         })
@@ -271,7 +268,7 @@ fn evolve_schema(
 
 // === Validation ===
 
-/// New `delta.typeChanges` entries, keyed by the column mapping ID of the field that records them.
+/// New `delta.typeChanges` entries, by column mapping ID.
 type TypeChanges = HashMap<i64, Vec<serde_json::Value>>;
 
 /// Validates each change in `diff` and stops at the first error. Returns the new
@@ -411,8 +408,8 @@ fn validate_updated_field(
                      non-nullable"
                 )));
             }
-            // A map whose key and value both change has two `TypeChanged` entries. One check
-            // covers the whole field.
+            // A field can have more than one `TypeChanged`, for example a map whose key and value
+            // both change. The first one checks the whole field.
             FieldChangeKind::TypeChanged { .. }
                 if type_changes.contains_key(&update.after.required_column_mapping_id()?) => {}
             FieldChangeKind::TypeChanged { .. } => {
@@ -476,7 +473,8 @@ fn validate_rename(context: &EvolutionContext<'_>, update: &UpdatedField) -> Ker
     Ok(())
 }
 
-/// Validates the type change of a field. Returns the `delta.typeChanges` entries to record.
+/// Returns the `delta.typeChanges` entries for the type change of a field, or an error if the
+/// change is not an allowed widening.
 fn validate_type_change(
     context: &EvolutionContext<'_>,
     update: &UpdatedField,
@@ -486,7 +484,7 @@ fn validate_type_change(
     collect_widenings(
         update.before.data_type(),
         update.after.data_type(),
-        context.iceberg_widenings_only,
+        context.widening_rules,
         &mut Vec::new(),
         &mut widenings,
     )
@@ -522,14 +520,13 @@ fn validate_type_change(
     Ok(widenings)
 }
 
-/// Walks `before` and `after` through arrays and maps and adds a `delta.typeChanges` entry
-/// to `out` for each widened primitive type. Returns the first pair of types that is not a
-/// widening. If `iceberg_only` is `true`, Iceberg V2 must also allow the widening. The walk stops
-/// at structs, because [`SchemaDiff`] compares their fields.
+/// Adds a `delta.typeChanges` entry to `out` for each widened type in `before` -> `after`,
+/// looking inside arrays and maps. Returns the first pair of types that `rules` does not allow.
+/// Struct fields are skipped, because [`SchemaDiff`] reports them on their own.
 fn collect_widenings<'t>(
     before: &'t DataType,
     after: &'t DataType,
-    iceberg_only: bool,
+    rules: WideningRules,
     field_path: &mut Vec<&'static str>,
     out: &mut Vec<serde_json::Value>,
 ) -> std::result::Result<(), (&'t DataType, &'t DataType)> {
@@ -537,36 +534,21 @@ fn collect_widenings<'t>(
         (DataType::Struct(_), DataType::Struct(_)) => Ok(()),
         (DataType::Array(b), DataType::Array(a)) => {
             field_path.push("element");
-            collect_widenings(
-                b.element_type(),
-                a.element_type(),
-                iceberg_only,
-                field_path,
-                out,
-            )?;
+            collect_widenings(b.element_type(), a.element_type(), rules, field_path, out)?;
             field_path.pop();
             Ok(())
         }
         (DataType::Map(b), DataType::Map(a)) => {
             field_path.push("key");
-            collect_widenings(b.key_type(), a.key_type(), iceberg_only, field_path, out)?;
+            collect_widenings(b.key_type(), a.key_type(), rules, field_path, out)?;
             field_path.pop();
             field_path.push("value");
-            collect_widenings(
-                b.value_type(),
-                a.value_type(),
-                iceberg_only,
-                field_path,
-                out,
-            )?;
+            collect_widenings(b.value_type(), a.value_type(), rules, field_path, out)?;
             field_path.pop();
             Ok(())
         }
         (b, a) if b == a => Ok(()),
-        (DataType::Primitive(from), DataType::Primitive(to))
-            if is_legal_widening(from, to)
-                && (!iceberg_only || is_iceberg_allowed_type_change(before, after)) =>
-        {
+        (before, after) if rules.allows(before, after) => {
             let mut entry = serde_json::json!({ "fromType": before, "toType": after });
             if !field_path.is_empty() {
                 entry["fieldPath"] = serde_json::Value::String(field_path.join("."));
@@ -578,8 +560,42 @@ fn collect_widenings<'t>(
     }
 }
 
-/// Returns `true` if Kernel accepts the change from `from` to `to` as a type widening. The two
-/// types must be different.
+/// The type widenings that a table allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideningRules {
+    /// The widenings of the Delta type widening feature.
+    Delta,
+    /// The Delta widenings that Iceberg V2 also allows. The protocol requires this when the table
+    /// supports `icebergCompatV1` or `icebergCompatV2`, even if they are not enabled.
+    IcebergV2,
+}
+
+impl WideningRules {
+    fn for_table(table_config: &TableConfiguration) -> Self {
+        let iceberg_v2 = [TableFeature::IcebergCompatV1, TableFeature::IcebergCompatV2]
+            .iter()
+            .any(|feature| table_config.is_feature_supported(feature));
+        if iceberg_v2 {
+            Self::IcebergV2
+        } else {
+            Self::Delta
+        }
+    }
+
+    fn allows(self, from: &DataType, to: &DataType) -> bool {
+        let (DataType::Primitive(from_primitive), DataType::Primitive(to_primitive)) = (from, to)
+        else {
+            return false;
+        };
+        is_legal_widening(from_primitive, to_primitive)
+            && match self {
+                Self::Delta => true,
+                Self::IcebergV2 => is_iceberg_allowed_type_change(from, to),
+            }
+    }
+}
+
+/// Returns `true` if the Delta type widening feature allows the change from `from` to `to`.
 fn is_legal_widening(from: &PrimitiveType, to: &PrimitiveType) -> bool {
     match (from, to) {
         (
@@ -590,7 +606,7 @@ fn is_legal_widening(from: &PrimitiveType, to: &PrimitiveType) -> bool {
         | (PrimitiveType::Integer, PrimitiveType::Long)
         | (PrimitiveType::Float, PrimitiveType::Double)
         | (PrimitiveType::Date, PrimitiveType::TimestampNtz) => true,
-        // The scale cannot decrease, and the number of integer digits cannot decrease.
+        // Neither the scale nor the integer digits can decrease.
         (PrimitiveType::Decimal(from), PrimitiveType::Decimal(to)) => {
             let integer_digits = |d: &DecimalType| i16::from(d.precision()) - i16::from(d.scale());
             to.scale() >= from.scale() && integer_digits(to) >= integer_digits(from)
@@ -601,8 +617,8 @@ fn is_legal_widening(from: &PrimitiveType, to: &PrimitiveType) -> bool {
 
 // === Schema construction ===
 
-/// Makes the new schema from the target schema. On each field that stays, it keeps the current
-/// protected annotations and adds the new `delta.typeChanges` entries.
+/// Builds the new schema from the target. On each field that stays, it keeps the current
+/// protected annotations and appends the new `delta.typeChanges` entries.
 struct AnnotationReconciler<'c> {
     current_by_id: HashMap<i64, &'c StructField>,
     type_changes: TypeChanges,
@@ -621,9 +637,9 @@ impl<'c> AnnotationReconciler<'c> {
         })
     }
 
-    /// Returns `target` with the protected annotations resolved, or `None` if nothing changes.
+    /// Returns `target` with its protected annotations filled in, or `None` if nothing changes.
     /// The target can omit an annotation or give its current value. For `delta.typeChanges`, it
-    /// can also give the history with the new entries.
+    /// can also give the history with the new entries already appended.
     fn reconcile(&mut self, target: &StructField) -> KernelResult<Option<StructField>> {
         let id = target.required_column_mapping_id()?;
         let Some(current) = self.current_by_id.get(&id) else {
@@ -742,8 +758,7 @@ fn same_names_and_types(a: &DataType, b: &DataType) -> bool {
     }
 }
 
-/// Returns the current `delta.typeChanges` history with `new_entries` added at the end. Returns
-/// `None` if there is no history and no new entry.
+/// Appends `new_entries` to the `delta.typeChanges` history. Returns `None` if both are empty.
 fn append_type_changes(
     current: Option<&MetadataValue>,
     new_entries: &[serde_json::Value],
@@ -959,7 +974,14 @@ mod tests {
             true,
         ));
         let mut entries = Vec::new();
-        collect_widenings(&before, &after, false, &mut Vec::new(), &mut entries).unwrap();
+        collect_widenings(
+            &before,
+            &after,
+            WideningRules::Delta,
+            &mut Vec::new(),
+            &mut entries,
+        )
+        .unwrap();
         assert_eq!(
             entries,
             [
@@ -973,7 +995,13 @@ mod tests {
     fn illegal_change_inside_container_reports_offending_types() {
         let before = DataType::from(ArrayType::new(DataType::LONG, true));
         let after = DataType::from(ArrayType::new(DataType::INTEGER, true));
-        let err = collect_widenings(&before, &after, false, &mut Vec::new(), &mut Vec::new());
+        let err = collect_widenings(
+            &before,
+            &after,
+            WideningRules::Delta,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
         assert_eq!(err, Err((&DataType::LONG, &DataType::INTEGER)));
     }
 
@@ -1278,7 +1306,7 @@ mod tests {
             stats_columns,
             has_check_constraints,
             type_widening_enabled: false,
-            iceberg_widenings_only: false,
+            widening_rules: WideningRules::Delta,
             current_max_column_id: 1,
             current_physical_names: HashSet::new(),
         }
@@ -1414,13 +1442,13 @@ mod tests {
 
     #[test]
     fn existing_type_changes_that_are_not_an_array_are_rejected() {
-        // GIVEN a `delta.typeChanges` annotation that is not an array
+        // GIVEN: a `delta.typeChanges` annotation that is not an array
         let current = MetadataValue::from("not an array");
 
-        // WHEN a type change is appended
+        // WHEN: a type change is appended
         let result = append_type_changes(Some(&current), &[json!({"fromType": "integer"})]);
 
-        // THEN Kernel rejects the annotation
+        // THEN: Kernel rejects the annotation
         let error = result.unwrap_err();
         assert!(matches!(
             error.without_backtrace(),
@@ -1479,7 +1507,13 @@ mod tests {
         #[case] after: DataType,
         #[case] accepted: bool,
     ) {
-        let result = collect_widenings(&before, &after, true, &mut Vec::new(), &mut Vec::new());
+        let result = collect_widenings(
+            &before,
+            &after,
+            WideningRules::IcebergV2,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
         assert_eq!(result.is_ok(), accepted);
     }
 

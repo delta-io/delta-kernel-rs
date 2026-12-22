@@ -201,9 +201,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// `icebergCompatV2`, Iceberg V2 must also allow the widening. Partition columns cannot be
     /// widened.
     ///
-    /// Kernel adds each widening to the end of `delta.typeChanges` of the field. The target can
-    /// omit the history, give the current history, or give the current history with exactly the
-    /// new entries.
+    /// Kernel appends each widening to the field's `delta.typeChanges`. The target can leave out
+    /// that history, give the current history, or give it with the new entries already appended.
     ///
     /// # Delta-managed metadata
     ///
