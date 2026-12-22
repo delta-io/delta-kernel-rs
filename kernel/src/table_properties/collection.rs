@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+use super::catalog::{is_known_stored_property, validate_known_properties};
 use super::definition::{TableProperty, TablePropertyError};
 use crate::{Error, KernelError, Result};
 
@@ -26,12 +27,15 @@ use crate::{Error, KernelError, Result};
 /// [`KernelError::InvalidTableProperty`] on parse failure. Its source is a
 /// [`TablePropertyError`] preserving the property key, raw input, and typed parser error.
 ///
-/// Cloning copies raw configuration and starts with empty parse caches. Operation-specific
-/// requirements are checked by the operation consuming the values.
+/// Cloning copies raw configuration and starts with empty parse and unknown-property caches.
+/// Operation-specific requirements are checked by consumers; [`Self::validate_known`] explicitly
+/// audits stored values.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct TableProperties {
     configuration: HashMap<String, PropertyEntry>,
+    #[serde(skip)]
+    unknown: OnceLock<HashMap<String, String>>,
 }
 
 /// Retains the original input and the first definition's cached parse outcome.
@@ -56,6 +60,7 @@ impl Clone for TableProperties {
     fn clone(&self) -> Self {
         Self {
             configuration: self.configuration.clone(),
+            unknown: OnceLock::new(),
         }
     }
 }
@@ -91,6 +96,7 @@ impl<K: Into<String>, V: Into<String>> FromIterator<(K, V)> for TableProperties 
                 .into_iter()
                 .map(|(key, raw)| (key.into(), PropertyEntry::new(raw.into())))
                 .collect(),
+            unknown: OnceLock::new(),
         }
     }
 }
@@ -126,6 +132,28 @@ impl TableProperties {
     /// Returns whether the raw configuration contains a key.
     pub fn contains_key(&self, key: &str) -> bool {
         self.configuration.contains_key(key)
+    }
+
+    /// Returns unrecognized keys and their original values, caching the map on first access.
+    ///
+    /// Known keys with malformed values remain known and are available through [`Self::get_raw`].
+    pub fn unknown_properties(&self) -> &HashMap<String, String> {
+        self.unknown.get_or_init(|| {
+            self.iter()
+                .filter(|(key, _)| !is_known_stored_property(key))
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect()
+        })
+    }
+
+    /// Validates present built-in stored properties without applying defaults.
+    ///
+    /// Unknown keys, CHECK constraint text, and protocol-construction signals are not parsed.
+    /// Consumers separately enforce cross-property invariants and operation requirements.
+    /// Failures use [`KernelError::InvalidTableProperty`], retaining the property context and
+    /// typed parser error as sources.
+    pub fn validate_known(&self) -> Result<()> {
+        validate_known_properties(self)
     }
 
     /// Returns the parsed value, or `None` if the property is absent.
@@ -180,12 +208,14 @@ impl TableProperties {
     }
 
     pub(crate) fn insert(&mut self, key: String, value: String) -> Option<String> {
+        self.unknown.take();
         self.configuration
             .insert(key, PropertyEntry::new(value))
             .map(|entry| entry.raw)
     }
 
     pub(crate) fn remove(&mut self, key: &str) -> Option<String> {
+        self.unknown.take();
         self.configuration.remove(key).map(|entry| entry.raw)
     }
 }
@@ -262,9 +292,13 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::table_properties::catalog::*;
     use crate::table_properties::definition::{
         InvalidBoolean, InvalidPropertyValue, parse_boolean, parse_nonnegative_u64,
         parse_property_value, parse_string,
+    };
+    use crate::table_properties::{
+        CHECKPOINT_WRITE_STATS_AS_JSON, LOG_RETENTION_DURATION, ParseIntervalError,
     };
     use crate::unit_test_utils::{assert_error_source, assert_table_property_error};
 
@@ -298,6 +332,134 @@ mod tests {
 
         assert_eq!(properties.get(property).unwrap(), expected);
         assert_eq!(properties.get_or_default(property).unwrap(), expected);
+    }
+
+    #[test]
+    fn access_preserves_invalid_and_unknown_values_without_parsing_them() {
+        // GIVEN: a valid boolean beside an invalid retention interval and an unknown key.
+        let map = HashMap::from([
+            (CHECKPOINT_WRITE_STATS_AS_JSON.into(), "false".into()),
+            (LOG_RETENTION_DURATION.into(), "interval 1 day junk".into()),
+            ("custom.property".into(), "raw value".into()),
+        ]);
+        let properties = TableProperties::new(map);
+
+        // WHEN: only the boolean is requested.
+        assert_eq!(
+            properties
+                .get(&CHECKPOINT_WRITE_STATS_AS_JSON_PROPERTY)
+                .unwrap(),
+            Some(false)
+        );
+
+        // THEN: unrelated values are untouched, and requesting the invalid interval reports why.
+        assert_eq!(properties.get_raw("custom.property"), Some("raw value"));
+        let error = properties
+            .get_or_default(&LOG_RETENTION_DURATION_PROPERTY)
+            .unwrap_err();
+        let contextual = assert_table_property_error::<ParseIntervalError>(&error);
+        assert_eq!(contextual.key, LOG_RETENTION_DURATION);
+        assert_eq!(contextual.value, "interval 1 day junk");
+        assert_eq!(
+            assert_error_source::<ParseIntervalError>(&error).clone(),
+            ParseIntervalError::ParseIntError("junk".into())
+        );
+        assert_eq!(
+            properties.get_raw(LOG_RETENTION_DURATION),
+            Some("interval 1 day junk")
+        );
+
+        let message = error.to_string();
+        assert!(message.contains(LOG_RETENTION_DURATION), "{message}");
+        assert!(message.contains("interval 1 day junk"), "{message}");
+        assert!(
+            message.contains(
+                &assert_error_source::<ParseIntervalError>(&error)
+                    .clone()
+                    .to_string()
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn unknown_properties_are_classified_by_key_without_parsing_values() {
+        let configuration: HashMap<String, String> = HashMap::from([
+            (LOG_RETENTION_DURATION.into(), "invalid interval".into()),
+            ("delta.appendOnly".into(), "invalid boolean".into()),
+            ("delta.constraints.MyRule".into(), "x > 0".into()),
+            ("delta.feature.rowTracking".into(), "invalid signal".into()),
+            ("delta.feature.".into(), "empty name".into()),
+            ("custom.key".into(), "custom value".into()),
+        ]);
+
+        let properties = TableProperties::new(configuration);
+        assert_eq!(
+            properties.unknown_properties(),
+            &HashMap::from([
+                ("delta.feature.rowTracking".into(), "invalid signal".into()),
+                ("delta.feature.".into(), "empty name".into()),
+                ("custom.key".into(), "custom value".into()),
+            ])
+        );
+        assert!(properties.get(&LOG_RETENTION_DURATION_PROPERTY).is_err());
+    }
+
+    #[rstest]
+    #[case::retention(
+        "delta.logRetentionDuration",
+        "interval 1 day junk",
+        "Unable to parse 'junk' as a number",
+        |source: &(dyn StdError + 'static)| source.source().unwrap().source().unwrap().is::<ParseIntervalError>()
+    )]
+    #[case::boolean(
+        "delta.appendOnly",
+        "maybe",
+        "expected a boolean",
+        |source: &(dyn StdError + 'static)| source.source().unwrap().source().unwrap().is::<InvalidBoolean>()
+    )]
+    #[case::integer(
+        "delta.checkpointInterval",
+        "0",
+        "expected a positive integer",
+        |source: &(dyn StdError + 'static)| source.source().unwrap().source().unwrap().is::<InvalidPropertyValue>()
+    )]
+    fn full_audit_validates_known_values_and_ignores_unknown_values(
+        #[case] key: &str,
+        #[case] raw: &str,
+        #[case] reason: &str,
+        #[case] has_typed_source: fn(&(dyn StdError + 'static)) -> bool,
+    ) {
+        // GIVEN: valid fixed properties accompany opaque CHECK SQL and raw CREATE feature signals.
+        let mut properties: TableProperties = [
+            ("delta.appendOnly", "true"),
+            ("custom.key", "arbitrary"),
+            ("delta.constraints.c", "not ( valid sql"),
+            ("delta.feature.rowTracking", "garbage"),
+            ("delta.feature.", "garbage"),
+        ]
+        .into_iter()
+        .collect();
+
+        // WHEN: an audit succeeds, then a recognized property's value becomes malformed.
+        properties.validate_known().unwrap();
+        properties.insert(key.to_owned(), raw.to_owned());
+        let error = properties.validate_known().unwrap_err();
+
+        // THEN: the error retains its property classification, input context, and typed source.
+        let Error::Kernel(kernel_error) = &error else {
+            panic!("unexpected error: {error:?}");
+        };
+        let KernelError::InvalidTableProperty { source } = kernel_error.without_backtrace() else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert!(has_typed_source(source.as_ref()), "{source:?}");
+        let parser = source.source().unwrap();
+        assert_eq!(parser.source().unwrap().to_string(), reason);
+        assert_eq!(
+            source.to_string(),
+            format!("Invalid value '{raw}' for table property '{key}': {parser}")
+        );
     }
 
     #[rstest]
@@ -622,16 +784,14 @@ mod tests {
             |raw| parse_property_value(raw, parse_boolean),
         );
 
-        // GIVEN: a cached value or error and a cloned collection represent the same configuration.
+        // GIVEN: caches for parsed values and unknown properties are populated before cloning.
         let mut properties: TableProperties = [(PROPERTY.key(), initial)].into_iter().collect();
         let initial_result = properties.get(&PROPERTY).map_err(|error| {
             let contextual = assert_table_property_error::<InvalidBoolean>(&error);
             (
                 contextual.key,
                 contextual.value.clone(),
-                assert_error_source::<InvalidBoolean>(&error)
-                    .clone()
-                    .clone(),
+                assert_error_source::<InvalidBoolean>(&error).clone(),
             )
         });
         assert_eq!(
@@ -644,7 +804,10 @@ mod tests {
                 )
             }),
         );
+        let initial_unknown = HashMap::from([(PROPERTY.key().to_owned(), initial.to_owned())]);
+        assert_eq!(properties.unknown_properties(), &initial_unknown);
         let original = properties.clone();
+        assert_eq!(original.unknown_properties(), &initial_unknown);
         assert_eq!(original, properties);
 
         // WHEN: a stored value is replaced or removed.
@@ -669,14 +832,33 @@ mod tests {
                 (
                     contextual.key,
                     contextual.value.clone(),
-                    assert_error_source::<InvalidBoolean>(&error)
-                        .clone()
-                        .clone(),
+                    assert_error_source::<InvalidBoolean>(&error).clone(),
                 )
             }),
             initial_result,
         );
         assert_eq!(original == properties, replacement == Some(initial));
+        let mut expected_unknown: HashMap<String, String> = replacement
+            .into_iter()
+            .map(|raw| (PROPERTY.key().to_owned(), raw.to_owned()))
+            .collect();
+        assert_eq!(properties.unknown_properties(), &expected_unknown);
+        assert_eq!(original.unknown_properties(), &initial_unknown);
+
+        // WHEN: an unknown key is added after classification.
+        properties.insert("custom.other".into(), "raw value".into());
+        expected_unknown.insert("custom.other".into(), "raw value".into());
+
+        // THEN: the cached map includes the addition while the clone remains unchanged.
+        assert_eq!(properties.unknown_properties(), &expected_unknown);
+        assert_eq!(original.unknown_properties(), &initial_unknown);
+
+        // WHEN: a built-in property is added after classification.
+        properties.insert(APPEND_ONLY_PROPERTY.key().into(), "false".into());
+
+        // THEN: known keys remain excluded from both collections' unknown-property maps.
+        assert_eq!(properties.unknown_properties(), &expected_unknown);
+        assert_eq!(original.unknown_properties(), &initial_unknown);
     }
 
     #[rstest]
