@@ -131,6 +131,8 @@ impl<S> Transaction<S, Declarative> {
             checkpoint_action: None,
         };
         self.translate_commit_result(
+            engine,
+            committer,
             commit_response,
             post_commit_inputs,
             prepare_duration,

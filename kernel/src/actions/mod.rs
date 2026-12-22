@@ -83,7 +83,7 @@ pub(crate) const SIDECAR_FILE_SCHEMA_TAG: &str = "sidecarFileSchema";
 pub(crate) const CHECKPOINT_NUM_ADD_FILES_TAG: &str = "numOfAddFiles";
 #[internal_api]
 pub(crate) const DOMAIN_METADATA_NAME: &str = "domainMetadata";
-#[cfg(feature = "adaptive-metadata-in-dev")]
+#[cfg(any(feature = "adaptive-metadata-in-dev", feature = "declarative-plans"))]
 #[internal_api]
 pub(crate) const CHECKPOINT_ACTION_NAME: &str = "checkpoint";
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -456,10 +456,8 @@ impl Metadata {
         Ok(visitor.metadata)
     }
 
-    // TODO(#1068/1069): make these just pub directly or make better internal_api macro for fields
-    #[internal_api]
-    #[allow(dead_code)]
-    pub(crate) fn id(&self) -> &str {
+    /// The table's unique identifier.
+    pub fn id(&self) -> &str {
         &self.id
     }
 
@@ -481,8 +479,8 @@ impl Metadata {
         self.created_time
     }
 
-    #[internal_api]
-    pub(crate) fn configuration(&self) -> &HashMap<String, String> {
+    /// The table properties, as stored in the `metaData` action.
+    pub fn configuration(&self) -> &HashMap<String, String> {
         &self.configuration
     }
 
@@ -499,9 +497,14 @@ impl Metadata {
         &self.format.options
     }
 
-    #[internal_api]
-    pub(crate) fn schema_string(&self) -> &String {
+    /// The schema as the JSON string stored in the `metaData` action.
+    pub fn schema_string(&self) -> &str {
         &self.schema_string
+    }
+
+    /// The allocated capacity of the schema string, in bytes.
+    pub(crate) fn schema_string_capacity(&self) -> usize {
+        self.schema_string.capacity()
     }
 
     /// Parses the table schema from its JSON representation.
@@ -521,8 +524,8 @@ impl Metadata {
         schema_deserializer::parse(&self.schema_string, SCHEMA_RECURSION_LIMIT)
     }
 
-    #[internal_api]
-    pub(crate) fn partition_columns(&self) -> &[String] {
+    /// The names of the partition columns, in the order of the `metaData` action.
+    pub fn partition_columns(&self) -> &[String] {
         &self.partition_columns
     }
 
@@ -872,24 +875,24 @@ impl Protocol {
     }
 
     /// This protocol's minimum reader version
-    #[internal_api]
-    pub(crate) fn min_reader_version(&self) -> i32 {
+    pub fn min_reader_version(&self) -> i32 {
         self.min_reader_version
     }
 
     /// This protocol's minimum writer version
-    #[internal_api]
-    pub(crate) fn min_writer_version(&self) -> i32 {
+    pub fn min_writer_version(&self) -> i32 {
         self.min_writer_version
     }
 
-    /// Get the reader features for the protocol
+    /// Get the reader features for the protocol. Returns `None` for a legacy protocol, whose
+    /// action has no `readerFeatures` field. An empty list returns `Some` of an empty slice.
     #[internal_api]
     pub(crate) fn reader_features(&self) -> Option<&[TableFeature]> {
         self.reader_features.as_deref()
     }
 
-    /// Get the writer features for the protocol
+    /// Get the writer features for the protocol. Returns `None` for a legacy protocol, whose
+    /// action has no `writerFeatures` field. An empty list returns `Some` of an empty slice.
     #[internal_api]
     pub(crate) fn writer_features(&self) -> Option<&[TableFeature]> {
         self.writer_features.as_deref()
