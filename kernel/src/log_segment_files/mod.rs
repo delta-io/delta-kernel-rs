@@ -63,6 +63,7 @@ pub(crate) struct LogSegmentFiles {
 /// This is a thin wrapper around [`StorageHandler::list_from`] that provides the standard
 /// Delta log file discovery pipeline. Callers are responsible for handling the `log_tail`
 /// (catalog-provided commits) and tracking `max_published_version`.
+/// Empty compactions are excluded during storage discovery; supplied hints retain them.
 ///
 /// The storage handler owns cancellation for the underlying listing. This pipeline preserves any
 /// cancellation error through its filters.
@@ -84,7 +85,8 @@ pub(crate) fn list_delta_log_from_storage(
         // normal `version.crc` files which are listed + captured normally. Additionally
         // we likely aren't even 'seeing' these files since lexicographically the string
         // "." comes before the string "0".
-        .filter_map_ok(|path_opt| path_opt.filter(|p| p.should_list()));
+        .filter_map_ok(|path_opt| path_opt.filter(|p| p.should_list()))
+        .filter_ok(should_process_log_file);
     Ok(files)
 }
 
@@ -338,9 +340,6 @@ struct ListingAccumulator {
 
 impl ListingAccumulator {
     fn process_file(&mut self, file: ParsedLogPath) {
-        if !should_process_log_file(&file) {
-            return;
-        }
         match file.file_type {
             Commit | StagedCommit => self.output.ascending_commit_files.push(file),
             CompactedCommit { hi } if self.end_version.is_none_or(|end| hi <= end) => {
@@ -348,7 +347,9 @@ impl ListingAccumulator {
             }
             CompactedCommit { .. } => (), // Failed the bounds check above
             ClassicCheckpoint | UuidCheckpoint | MultiPartCheckpoint { .. } => {
-                self.pending_checkpoint_parts.push(file);
+                if should_process_log_file(&file) {
+                    self.pending_checkpoint_parts.push(file);
+                }
             }
             Crc => {
                 self.output.latest_crc_file.replace(file);
