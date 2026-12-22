@@ -957,7 +957,10 @@ async fn with_schema_rejects_non_nullable_additions(
 #[case::add_child_id_not_above_max(add_child_id_not_above_max, "must be greater than")]
 #[case::add_child_reusing_physical_name(add_child_reusing_physical_name, "already used")]
 #[case::add_id_not_above_max(add_id_not_above_max, "must be greater than")]
-#[case::add_reusing_physical_name(add_reusing_physical_name, "already used")]
+#[case::add_reusing_physical_name(
+    add_reusing_physical_name,
+    "Duplicate `delta.columnMapping.physicalName`"
+)]
 #[case::add_with_default(add_with_default, "CURRENT_DEFAULT")]
 #[case::add_with_exists_default(add_with_exists_default, "EXISTS_DEFAULT")]
 #[case::tighten_nullability(tighten_nullability, "nullable to non-nullable")]
