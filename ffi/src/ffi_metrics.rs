@@ -897,8 +897,11 @@ pub enum MetricEvent {
     DeclarativeCheckpointWriteCompleted(DeclarativeCheckpointWriteReport),
     /// Completion of a publish API invocation, including no-ops and errors.
     PublishCompleted(PublishCompleted),
+    /// A storage metadata lookup returned success or an error.
     StorageHeadCompleted(StorageHeadCompleted),
+    /// A storage write returned success or an error.
     StoragePutCompleted(StoragePutCompleted),
+    /// A storage deletion returned success or an error.
     StorageDeleteCompleted(StorageDeleteCompleted),
 }
 
@@ -1997,6 +2000,39 @@ mod tests {
             };
             assert_eq!(event.resolution_mode, expected_mode);
             assert_eq!(event.duration_ns, expected_duration_ns);
+        });
+    }
+
+    #[test]
+    fn from_kernel_storage_head_and_delete_preserve_outcomes() {
+        let id = kernel::MetricId::new();
+        let duration = Duration::from_nanos(17);
+        let head = kernel::MetricEvent::StorageHeadCompleted(kernel::StorageHeadCompleted {
+            ctx: kernel::MetricContext::new(id),
+            duration,
+            success: false,
+        });
+        with_ffi_event(&head, |ffi| {
+            let MetricEvent::StorageHeadCompleted(e) = ffi else {
+                panic!("expected StorageHeadCompleted");
+            };
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
+            assert_eq!(e.duration_ns, 17);
+            assert!(!e.success);
+        });
+
+        let delete = kernel::MetricEvent::StorageDeleteCompleted(kernel::StorageDeleteCompleted {
+            ctx: kernel::MetricContext::new(id),
+            duration,
+            success: true,
+        });
+        with_ffi_event(&delete, |ffi| {
+            let MetricEvent::StorageDeleteCompleted(e) = ffi else {
+                panic!("expected StorageDeleteCompleted");
+            };
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
+            assert_eq!(e.duration_ns, 17);
+            assert!(e.success);
         });
     }
 

@@ -61,29 +61,6 @@ fn emit_small_read_span(operation_id: MetricId, start: Instant, result: &KernelR
     );
 }
 
-/// Report one handler call, including failures. Only put carries a payload.
-fn metered_call<T>(
-    name: &'static str,
-    payload_bytes: Option<u64>,
-    call: impl FnOnce() -> KernelResult<T>,
-) -> KernelResult<T> {
-    let operation_id = MetricId::new();
-    let start = Instant::now();
-    let result = call();
-    let duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    let _span = tracing::span!(
-        tracing::Level::INFO,
-        crate::metrics::events::STORAGE_SPAN,
-        operation_id = %operation_id,
-        report = tracing::field::Empty,
-        name = name,
-        success = result.is_ok(),
-        payload_bytes = payload_bytes,
-        duration_ns = duration_ns,
-    );
-    result
-}
-
 impl StorageHandler for MeteredStorageHandler {
     fn list_from(
         &self,
@@ -197,14 +174,43 @@ impl StorageHandler for MeteredStorageHandler {
     }
 
     fn head(&self, path: &Url) -> KernelResult<FileMeta> {
-        metered_call(StorageHeadCompleted::NAME, None, || self.inner.head(path))
+        metered_call(
+            StorageHeadCompleted::NAME,
+            /* payload_bytes */ None,
+            || self.inner.head(path),
+        )
     }
 
     fn delete(&self, path: &Url) -> KernelResult<()> {
-        metered_call(StorageDeleteCompleted::NAME, None, || {
-            self.inner.delete(path)
-        })
+        metered_call(
+            StorageDeleteCompleted::NAME,
+            /* payload_bytes */ None,
+            || self.inner.delete(path),
+        )
     }
+}
+
+/// Report one handler call, including failures. Only put carries a payload.
+fn metered_call<T>(
+    name: &'static str,
+    payload_bytes: Option<u64>,
+    call: impl FnOnce() -> KernelResult<T>,
+) -> KernelResult<T> {
+    let operation_id = MetricId::new();
+    let start = Instant::now();
+    let result = call();
+    let duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let _span = tracing::span!(
+        tracing::Level::INFO,
+        crate::metrics::events::STORAGE_SPAN,
+        operation_id = %operation_id,
+        report = tracing::field::Empty,
+        name = name,
+        success = result.is_ok(),
+        payload_bytes = payload_bytes,
+        duration_ns = duration_ns,
+    );
+    result
 }
 
 #[cfg(test)]
@@ -283,7 +289,11 @@ mod tests {
         // WHEN: Each operation runs once.
         let start = Instant::now();
         let head = storage.head(&path);
-        let put = storage.put(&path, Bytes::from_static(b"abc"), false);
+        let put = storage.put(
+            &path,
+            Bytes::from_static(b"abc"),
+            false, /* overwrite */
+        );
         let delete = storage.delete(&path);
         let elapsed = start.elapsed();
 
@@ -307,15 +317,16 @@ mod tests {
             panic!("unexpected events: {events:?}");
         };
         assert_eq!(p.payload_bytes, 3);
-        for (ctx, duration, ok) in [
-            (&h.ctx, h.duration, h.success),
-            (&p.ctx, p.duration, p.success),
-            (&d.ctx, d.duration, d.success),
-        ] {
-            assert_ne!(ctx.operation_id.as_bytes(), [0; 16]);
-            assert!(duration <= elapsed);
-            assert_eq!(ok, success);
+        assert_ne!(h.ctx.operation_id, p.ctx.operation_id);
+        assert_ne!(h.ctx.operation_id, d.ctx.operation_id);
+        assert_ne!(p.ctx.operation_id, d.ctx.operation_id);
+        for event in &events {
+            assert_ne!(event.context().operation_id, MetricId::nil());
+            assert!(event.to_string().contains(&format!("success={success}")));
         }
+        assert!(events[1].to_string().contains("payload_bytes=3"));
+        assert!(h.duration + p.duration + d.duration <= elapsed);
+        assert_eq!([h.success, p.success, d.success], [success; 3]);
     }
 
     fn fake_url() -> Url {

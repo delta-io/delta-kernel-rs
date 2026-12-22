@@ -2618,36 +2618,37 @@ pub(crate) fn storage_metric_from_attrs(attrs: &Attributes<'_>) -> Option<Metric
     let mut v = StorageAttrs::default();
     attrs.record(&mut v);
     let duration = Duration::from_nanos(v.duration_ns);
+    let ctx = MetricContext::from_attrs(attrs);
     match v.kind {
         StorageKind::List => Some(MetricEvent::StorageListCompleted(StorageListCompleted {
-            ctx: MetricContext::from_attrs(attrs),
+            ctx,
             duration,
             num_files: v.num_files,
         })),
         StorageKind::Read => Some(MetricEvent::StorageReadCompleted(StorageReadCompleted {
-            ctx: MetricContext::from_attrs(attrs),
+            ctx,
             duration,
             num_files: v.num_files,
             bytes_read: v.bytes_read,
         })),
         StorageKind::Copy => Some(MetricEvent::StorageCopyCompleted(StorageCopyCompleted {
-            ctx: MetricContext::from_attrs(attrs),
+            ctx,
             duration,
         })),
         StorageKind::Head => Some(MetricEvent::StorageHeadCompleted(StorageHeadCompleted {
-            ctx: MetricContext::from_attrs(attrs),
+            ctx,
             duration,
             success: v.success,
         })),
         StorageKind::Put => Some(MetricEvent::StoragePutCompleted(StoragePutCompleted {
-            ctx: MetricContext::from_attrs(attrs),
+            ctx,
             duration,
             success: v.success,
             payload_bytes: v.payload_bytes,
         })),
         StorageKind::Delete => Some(MetricEvent::StorageDeleteCompleted(
             StorageDeleteCompleted {
-                ctx: MetricContext::from_attrs(attrs),
+                ctx,
                 duration,
                 success: v.success,
             },
@@ -2855,7 +2856,8 @@ impl fmt::Display for StoragePutCompleted {
         } = self;
         write!(
             f,
-            "StoragePutCompleted(duration={duration:?}, success={success}, payload_bytes={payload_bytes})"
+            "StoragePutCompleted(duration={duration:?}, success={success}, \
+             payload_bytes={payload_bytes})"
         )
     }
 }

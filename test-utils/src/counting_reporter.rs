@@ -336,7 +336,9 @@ impl CountingReporter {
 
         println!("  [io] {label}");
         println!(
-            "    storage : {list_calls} list ({list_files} files seen)  {storage_reads} raw read ({storage_files} files, {storage_kib} KiB)  {copy_calls} copy  {head_calls} head  {put_calls} put  {delete_calls} delete"
+            "    storage : {list_calls} list ({list_files} files seen)  \
+             {storage_reads} raw read ({storage_files} files, {storage_kib} KiB)  \
+             {copy_calls} copy  {head_calls} head  {put_calls} put  {delete_calls} delete"
         );
         println!("    json    : {json_calls} call(s)  {json_files} files  {json_kib} KiB");
         println!("    parquet : {parquet_calls} call(s)  {parquet_files} files  {parquet_kib} KiB");
@@ -591,31 +593,35 @@ mod tests {
         assert_eq!(reporter.storage_bytes_read.get(), 1024);
     }
 
-    #[test]
-    fn report_storage_operations_increment_call_counters() {
-        let reporter = CountingReporter::new();
+    fn report_storage_calls(reporter: &CountingReporter) {
         reporter.report(MetricEvent::StorageHeadCompleted(StorageHeadCompleted {
             ctx: MetricContext::new(MetricId::new()),
             duration: dur(),
-            success: true,
+            success: false,
         }));
         reporter.report(MetricEvent::StoragePutCompleted(StoragePutCompleted {
             ctx: MetricContext::new(MetricId::new()),
             duration: dur(),
-            success: true,
+            success: false,
             payload_bytes: 7,
         }));
         reporter.report(MetricEvent::StorageDeleteCompleted(
             StorageDeleteCompleted {
                 ctx: MetricContext::new(MetricId::new()),
                 duration: dur(),
-                success: true,
+                success: false,
             },
         ));
         reporter.report(MetricEvent::StorageCopyCompleted(StorageCopyCompleted {
             ctx: MetricContext::new(MetricId::new()),
             duration: dur(),
         }));
+    }
+
+    #[test]
+    fn report_storage_operations_increment_call_counters() {
+        let reporter = CountingReporter::new();
+        report_storage_calls(&reporter);
         assert_eq!(reporter.head_calls.get(), 1);
         assert_eq!(reporter.put_calls.get(), 1);
         assert_eq!(reporter.delete_calls.get(), 1);
@@ -901,28 +907,7 @@ mod tests {
             num_files: 3,
             bytes_read: 1024,
         }));
-        reporter.report(MetricEvent::StorageHeadCompleted(StorageHeadCompleted {
-            ctx: MetricContext::new(MetricId::new()),
-            duration: dur(),
-            success: true,
-        }));
-        reporter.report(MetricEvent::StoragePutCompleted(StoragePutCompleted {
-            ctx: MetricContext::new(MetricId::new()),
-            duration: dur(),
-            success: true,
-            payload_bytes: 7,
-        }));
-        reporter.report(MetricEvent::StorageDeleteCompleted(
-            StorageDeleteCompleted {
-                ctx: MetricContext::new(MetricId::new()),
-                duration: dur(),
-                success: true,
-            },
-        ));
-        reporter.report(MetricEvent::StorageCopyCompleted(StorageCopyCompleted {
-            ctx: MetricContext::new(MetricId::new()),
-            duration: dur(),
-        }));
+        report_storage_calls(&reporter);
         reporter.report(MetricEvent::LogSegmentLoadSuccess(LogSegmentLoadSuccess {
             ctx: MetricContext {
                 correlation_id: None,
