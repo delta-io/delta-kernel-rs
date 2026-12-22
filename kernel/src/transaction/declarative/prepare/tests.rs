@@ -769,8 +769,9 @@ fn only_matching_paths_produce_dv_updates(
 #[case::negative_commit_version(Some(("defaultRowCommitVersion", json!(-1))))]
 fn dv_replacements_validate_and_preserve_row_ids(
     #[case] invalid_field: Option<(&str, serde_json::Value)>,
+    #[values(false, true)] row_tracking_enabled: bool,
 ) -> Result<()> {
-    // GIVEN: two active files with assigned row IDs and a fresh Add in the same transaction.
+    // GIVEN: even before enablement, row tracking support assigns IDs to the original Adds.
     let dir = tempfile::tempdir().map_err(KernelError::from)?;
     let executor = Arc::new(SyncPlanExecutor::default());
     let engine =
@@ -782,7 +783,15 @@ fn dv_replacements_validate_and_preserve_row_ids(
         true,
     )
     .with_table_properties([
-        ("delta.enableRowTracking", "true"),
+        ("delta.feature.rowTracking", "supported"),
+        (
+            "delta.enableRowTracking",
+            if row_tracking_enabled {
+                "true"
+            } else {
+                "false"
+            },
+        ),
         ("delta.enableDeletionVectors", "true"),
     ])
     .with_execution_mode::<Declarative>()
@@ -804,7 +813,9 @@ fn dv_replacements_validate_and_preserve_row_ids(
         .update_table(UpdateTableOperation::Update, "test-engine", true)
         .with_execution_mode::<Declarative>()
         .build(&engine)?;
-    txn.ack_row_tracking_preservation();
+    if row_tracking_enabled {
+        txn.ack_row_tracking_preservation();
+    }
     txn.stage_file_additions_ref(make_ref(
         &executor,
         &[add_with_stats("fresh", Stats::with_num_records(2)).with_stats_schema(stats_schema)],

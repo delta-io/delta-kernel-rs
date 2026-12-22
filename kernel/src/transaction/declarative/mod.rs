@@ -351,11 +351,12 @@ impl<S> Transaction<S, Declarative> {
             checks.push(Box::new(AppendOnlyCheck));
         }
 
+        let require_row_tracking_metadata = self
+            .effective_table_config
+            .should_assign_fresh_row_tracking_metadata();
         // TODO(#4391): Require file-level statistics for clustered tables even without keys.
         let include_adds = self.effective_table_config.requires_stats_num_records()
-            || self
-                .effective_table_config
-                .should_assign_fresh_row_tracking_metadata();
+            || require_row_tracking_metadata;
         let include_dvs = !self.staged_data_changes.dv_updates.is_empty();
         if include_adds || include_dvs {
             checks.push(Box::new(NumRecordsCheck {
@@ -365,10 +366,7 @@ impl<S> Transaction<S, Declarative> {
         }
         if include_dvs {
             checks.push(Box::new(precommit::ComputeNumDvUpdates));
-            if self
-                .effective_table_config
-                .is_feature_enabled(&TableFeature::RowTracking)
-            {
+            if require_row_tracking_metadata {
                 checks.push(Box::new(precommit::DvRowTrackingCheck));
             }
         }
@@ -434,8 +432,9 @@ impl Transaction<UpdateTable, Declarative> {
     ///   replacement DV must include all previously deleted rows. Encode the descriptor path
     ///   according to its storage type.
     /// * `existing_data_files` - Selected [scan metadata](crate::scan::Scan::scan_metadata) rows
-    ///   covering every requested path. On row-tracked tables, preserve the file's non-negative
-    ///   `baseRowId` and `defaultRowCommitVersion` in `fileConstantValues`. Supply the physical row
+    ///   covering every requested path. When the protocol supports row tracking and tracking is not
+    ///   suspended, preserve the file's non-negative `baseRowId` and `defaultRowCommitVersion` in
+    ///   `fileConstantValues`, even if `delta.enableRowTracking` is false. Supply the physical row
     ///   count in `stats_parsed.numRecords` (LONG) and, if present, a BOOLEAN `tightBounds`. The
     ///   scan stats schema is independent of the schema for newly staged Adds. Request [all indexed
     ///   stats](crate::scan::StatsOptions::all_struct) and [include any additional clustering
