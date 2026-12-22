@@ -605,10 +605,8 @@ async fn compaction_without_adds_preserves_state(
                 .size,
             0
         );
-        assert!(!reads.requested_paths().contains(&path));
-    } else {
-        assert!(reads.successful_paths().contains(&path));
     }
+    assert!(reads.successful_paths().contains(&path));
     Ok(())
 }
 
