@@ -3,7 +3,7 @@
 //! The main components of this module are:
 //!
 //! 1. A shared plan builder ([`build_plan`]) which unions staged inputs and feeds them to checks.
-//! 2. Checks ([`StagedDataCheck`]) which read staged rows or aggregates and project errors into
+//! 2. Checks ([`StagedDataCheck`]) which read staged rows or aggregates and project results into
 //!    fixed result slots declared in [`CheckResults`].
 //! 3. A shared validation function ([`validate_result`]) which interprets the typed summary using
 //!    the selected checks.
@@ -12,16 +12,17 @@
 //!
 //! The pre-commit validation plan has the following shape:
 //!
-//! 1. Validate staged schemas and select common input fields plus the table's statistics subtree,
-//!    then UNION staged adds and removes into a single input stream.
+//! 1. Project staged adds and removes into the shared input schema, then UNION them with both sides
+//!    of the matched DV updates.
 //! 2. Evaluate row checks together on the shared input. Each aggregate check branches from that
-//!    input with its own grouping keys and aggregates before evaluating `project_error`.
-//! 3. PROJECT each branch into the common error schema, with nulls for checks from other branches
+//!    input with its own grouping keys and aggregates before projecting its result.
+//! 3. PROJECT each branch into the common result schema, with nulls for checks from other branches
 //!    and disabled checks, then UNION the branches.
-//! 4. AGGREGATE into a single summary row, taking the FIRST_NON_NULL error struct for each check.
+//! 4. AGGREGATE into a single summary row, taking the FIRST_NON_NULL result for each check.
 //!
-//! The plan output is decoded into [`CheckResults`]. A null error struct means the check passed;
-//! a present error struct means it failed, even when all its fields are null. [`validate_result`]
+//! [`CheckResults`] contains both statistics (such as the matched DV update count) and validation
+//! results. For validation checks a null struct means success and a present struct means failure,
+//! even when all its fields are null. [`validate_result`]
 //! examines the summary in selected-check order and returns the first failing check's error.
 //! Invalid DV descriptors in failure payloads can fail decoding before check order is applied.
 
@@ -30,34 +31,41 @@ mod checks;
 use std::sync::{Arc, LazyLock};
 
 pub(super) use checks::{
-    AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, DeletionVectorFieldsCheck,
-    FileActionUniquenessCheck, NoClusteringProviderCheck, NumRecordsCheck, PartitionValuesCheck,
-    RemoveFileFieldsCheck,
+    AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, ComputeNumDvUpdates,
+    DeletionVectorFieldsCheck, DvRowTrackingCheck, FileActionUniquenessCheck,
+    NoClusteringProviderCheck, NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
 };
 use checks::{
     AddFileFieldsError, AppendOnlyError, ClusteringStatsError, DeletionVectorFieldsError,
-    FileActionUniquenessError, NoClusteringProviderError, NumRecordsError, PartitionValuesError,
-    RemoveFileFieldsError,
+    DvRowTrackingError, FileActionUniquenessError, NoClusteringProviderError, NumRecordsError,
+    PartitionValuesError, RemoveFileFieldsError,
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
-use crate::expressions::{ColumnName, Expression, StructData, col, null_lit};
+use crate::actions::{ADD_SCHEMA, NUM_RECORDS, REMOVE_SCHEMA};
+use crate::expressions::{
+    ColumnName, Expression, ExpressionStructPatchBuilder, StructData, col, null_lit,
+};
 use crate::plans::ir::nodes::{Agg, Aggregate, AggregateBuilder};
 use crate::plans::{Plan, PlanBuilder, RelationRef};
-use crate::scan::log_replay::CLUSTERING_PROVIDER_NAME;
+use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
 use crate::schema::compare::SchemaComparison;
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
 use crate::struct_patch::{StructPatchBuilder, project_struct_preserving_nulls};
-use crate::transaction::{optional_add_files_field_names, optional_remove_files_field_names};
+use crate::transaction::{
+    BASE_ADD_FILES_SCHEMA, optional_add_files_field_names, optional_remove_files_field_names,
+};
 use crate::{KernelError, KernelResult};
 
 /// Checks selected from the transaction's effective configuration, in validation order.
 pub(super) type CheckList = Vec<Box<dyn DynStagedDataCheck>>;
 
-/// One optional failure per check; several checks may fail in the same summary.
+/// Selected checks' failure details and transaction statistics.
 #[derive(ToSchema, TryFromStructData)]
 pub(super) struct CheckResults {
+    num_dv_updates: Option<i64>,
+    dv_row_tracking: Option<DvRowTrackingError>,
     add_fields: Option<AddFileFieldsError>,
     remove_fields: Option<RemoveFileFieldsError>,
     partition_values: Option<PartitionValuesError>,
@@ -69,15 +77,24 @@ pub(super) struct CheckResults {
     clustering_stats: Option<ClusteringStatsError>,
 }
 
+impl CheckResults {
+    /// Returns the number of matched DV updates, or zero when the count was not requested.
+    pub(super) fn num_dv_updates(&self) -> KernelResult<u64> {
+        u64::try_from(self.num_dv_updates.unwrap_or_default())
+            .map_err(|_| KernelError::internal_error("Negative DV update count"))
+    }
+}
+
 /// Defines a pre-commit rule over staged rows or aggregates of the shared input.
 ///
 /// Each check projects a null error struct if the check passed, or a present error struct if the
 /// check failed, even when all error fields are null.
 ///
-/// By default, `project_error` reads [`INPUT_SCHEMA`]. A check may supply an
-/// [`aggregate`](Self::aggregate) to evaluate its error expression on grouped or global results
-/// instead. Aggregate checks have independent namespaces and share the same input plan DAG.
-/// A check's [`NAME`](Self::NAME) must match its camelCase schema field in [`CheckResults`].
+/// By default, `project_error` reads the [pre-commit input schema](precommit_input_schema). A check
+/// may supply an [`aggregate`](Self::aggregate) to evaluate its error expression on grouped or
+/// global results instead. Aggregate checks have independent namespaces and share the same input
+/// plan DAG. A check's [`NAME`](Self::NAME) must match its camelCase schema field in
+/// [`CheckResults`].
 pub(super) trait StagedDataCheck {
     /// Typed details from a failing row, with conversion and schema derived from its fields.
     type ErrorInfo: TryFrom<StructData, Error = KernelError> + ToSchema;
@@ -106,8 +123,8 @@ pub(super) trait DynStagedDataCheck {
     fn name(&self) -> &'static str;
     /// Returns an optional aggregation to run before projecting this check's errors.
     fn aggregate(&self, input_schema: SchemaRef) -> Option<AggregateBuilder>;
-    /// Returns an expression which projects a null error struct if the check passed, or a present
-    /// error struct if the check failed.
+    /// Projects this check's slot in [`CheckResults`], either a statistic or a nullable error
+    /// struct.
     fn project_error(&self) -> Expression;
     /// Builds an error from this check's selected payload.
     fn error(&self, results: &CheckResults) -> KernelResult<Option<KernelError>>;
@@ -132,19 +149,20 @@ impl<C: StagedDataCheck> DynStagedDataCheck for C {
 }
 
 /// Builds a declarative plan with a single-row summary containing results from the given `checks`.
-/// `stats_schema` comes from the transaction's table configuration, independently of the checks.
+/// `stats_schema` is the stats schema for newly staged Adds.
 pub(super) fn build_plan(
     adds: &[RelationRef],
     removes: &[RelationRef],
     checks: &[Box<dyn DynStagedDataCheck>],
     stats_schema: &StructType,
+    dv_updates: Option<&RelationRef>,
 ) -> KernelResult<Plan> {
     if checks.is_empty() {
         return Err(KernelError::internal_error(
             "Pre-commit validation requires checks",
         ));
     }
-    let input = build_input(adds, removes, stats_schema)?;
+    let input = build_input(adds, removes, stats_schema, dv_updates)?;
 
     let schema = CheckResults::schema_ref();
     for check in checks {
@@ -205,20 +223,24 @@ fn project_errors(input: PlanBuilder, errors: &[(&str, Expression)]) -> KernelRe
     input.project(Expression::struct_from(expressions), schema.clone())
 }
 
+/// Builds the shared file action fields with the supplied structured stats type.
+pub(super) fn precommit_input_schema(stats_schema: &StructType) -> KernelResult<SchemaRef> {
+    let stats = StructField::nullable("stats", schema_with_all_fields_nullable(stats_schema));
+    Ok(Arc::new(
+        StructPatchBuilder::<StructField>::new()
+            .replace_at(["add"], "stats", stats.clone())
+            .replace_at(["remove"], "stats", stats)
+            .build(&INPUT_SCHEMA)?,
+    ))
+}
+
 fn build_input(
     adds: &[RelationRef],
     removes: &[RelationRef],
     stats_schema: &StructType,
+    dv_updates: Option<&RelationRef>,
 ) -> KernelResult<PlanBuilder> {
-    let schema = Arc::new(
-        StructPatchBuilder::<StructField>::new()
-            .replace_at(
-                ["add"],
-                "stats",
-                StructField::nullable("stats", stats_schema.clone()),
-            )
-            .build(&INPUT_SCHEMA)?,
-    );
+    let schema = precommit_input_schema(stats_schema)?;
     let add_type = schema.field_at(&ColumnName::new(["add"]))?.data_type();
     let remove_type = schema.field_at(&ColumnName::new(["remove"]))?.data_type();
     let dv_field = schema.field_at(&ColumnName::new(["deletionVector"]))?;
@@ -226,36 +248,77 @@ fn build_input(
     else {
         return Err(KernelError::internal_error("Expected an action struct"));
     };
+    let no_replacement = null_lit(dv_field.data_type().clone());
+    let optional_add_fields = optional_add_files_field_names();
+    let add_columns: Vec<_> = BASE_ADD_FILES_SCHEMA
+        .field_names()
+        .map(String::as_str)
+        .chain(optional_add_fields)
+        .collect();
+    let add_input = add_fields.project_as_struct(&add_columns)?;
+    let remove_input = remove_fields.project_as_struct(&["path", "size", "deletionVector"])?;
     let mut inputs = Vec::new();
     for relation in adds {
         let row = Expression::struct_from([
-            project_action(relation, add_fields),
+            project_action(relation, &add_input, add_fields),
             null_lit(remove_type.clone()),
             col!("path"),
             project_field(relation, dv_field),
+            no_replacement.clone(),
         ]);
         inputs.push(relation_input(
             relation,
             row,
-            add_fields,
-            &optional_add_files_field_names(),
+            &add_input,
+            &optional_add_fields,
             &schema,
         )?);
     }
     for relation in removes {
         let row = Expression::struct_from([
             null_lit(add_type.clone()),
-            project_action(relation, remove_fields),
+            project_action(relation, &remove_input, remove_fields),
             col!("path"),
             project_field(relation, dv_field),
+            no_replacement.clone(),
         ]);
         inputs.push(relation_input(
             relation,
             row,
-            remove_fields,
+            &remove_input,
             &optional_remove_files_field_names(),
             &schema,
         )?);
+    }
+    if let Some(dv_updates) = dv_updates {
+        // The only scan statistic checked on replacements is numRecords. The commit reads
+        // the original stats from the retained DV relation.
+        let stats_type = add_fields
+            .field_at(&ColumnName::new(["stats"]))?
+            .data_type();
+        let add_stats = Expression::struct_with_nullability_from(
+            stats_schema.fields().map(|field| {
+                if field.name() == NUM_RECORDS {
+                    col!("add.stats.numRecords")
+                } else {
+                    null_lit(field.data_type().clone())
+                }
+            }),
+            Expression::from(col!("add.stats").is_not_null()),
+        );
+        let with_stats = |action: &str, stats: Expression| {
+            Expression::struct_patch(
+                ExpressionStructPatchBuilder::new_nested([action]).replace("stats", stats),
+            )
+        };
+        let row = Expression::struct_from([
+            with_stats("add", add_stats)?,
+            with_stats("remove", null_lit(stats_type.clone()))?,
+            col!("path"),
+            col!("deletionVector"),
+            col!("replacedDv"),
+        ]);
+        inputs.push(PlanBuilder::relation_source(dv_updates.clone()).project(row, schema.clone())?);
     }
     if inputs.is_empty() {
         PlanBuilder::values(schema, vec![])
@@ -264,9 +327,17 @@ fn build_input(
     }
 }
 
-/// Projects each action field from the relation. A field the relation omits projects NULL.
-fn project_action(relation: &RelationRef, action: &StructType) -> Expression {
-    Expression::struct_from(action.fields().map(|field| project_field(relation, field)))
+/// Builds the pre-commit Add or Remove struct from the staged input fields and fills the
+/// remaining fields with typed nulls. A staged Remove's JSON `stats` column, for example,
+/// must be skipped when building the structured `remove.stats` field.
+fn project_action(relation: &RelationRef, input: &StructType, output: &StructType) -> Expression {
+    Expression::struct_from(output.fields().map(|field| {
+        if input.contains(field.name()) {
+            project_field(relation, field)
+        } else {
+            null_lit(field.data_type().clone())
+        }
+    }))
 }
 
 fn project_field(relation: &RelationRef, field: &StructField) -> Expression {
@@ -320,35 +391,16 @@ fn invalid_summary(message: impl AsRef<str>) -> KernelError {
     ))
 }
 
-/// Common action fields. Plan construction replaces `add.stats` with the table's statistics schema.
-/// Top-level `path` and `deletionVector` come from the staged add or remove.
-// DV fields are nullable here so invalid descriptors reach the row check.
+/// Common action fields. [`precommit_input_schema`] supplies structured stats for both file
+/// actions.
 static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
-    nullable "add": {
-        nullable "path": STRING,
-        nullable "partitionValues": { STRING => nullable STRING },
-        nullable "size": LONG,
-        nullable "modificationTime": LONG,
-        nullable "stats": { nullable "numRecords": LONG },
-        nullable CLUSTERING_PROVIDER_NAME: STRING,
-        nullable "deletionVector": {
-            ..(DeletionVectorDescriptor::to_schema().fields().map(|field|
-                StructField::nullable(field.name(), field.data_type().clone()))),
-        },
-    },
-    nullable "remove": {
-        nullable "path": STRING,
-        nullable "size": LONG,
-        nullable "deletionVector": {
-            ..(DeletionVectorDescriptor::to_schema().fields().map(|field|
-                StructField::nullable(field.name(), field.data_type().clone()))),
-        },
-    },
+    nullable "add": (schema_with_all_fields_nullable(&ADD_SCHEMA)),
+    nullable "remove": (schema_with_all_fields_nullable(&REMOVE_SCHEMA)),
+    // build_input derives these inputs from the add/remove/dv_update.
     nullable "path": STRING,
-    nullable "deletionVector": {
-        ..(DeletionVectorDescriptor::to_schema().fields().map(|field|
-            StructField::nullable(field.name(), field.data_type().clone()))),
-    },
+    nullable "deletionVector": (schema_with_all_fields_nullable(DeletionVectorDescriptor::schema_ref())),
+    // A present struct marks both actions of a DV update, including a file's first DV.
+    nullable "replacedDv": (schema_with_all_fields_nullable(DeletionVectorDescriptor::schema_ref())),
 };
 
 #[cfg(test)]

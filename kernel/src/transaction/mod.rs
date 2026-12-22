@@ -19,9 +19,11 @@ use crate::expressions::ColumnName;
 use crate::log_segment::LogSegment;
 use crate::metrics::{CommitFailureReason, MetricId};
 use crate::path::{LogRoot, ParsedLogPath};
-#[cfg(feature = "declarative-plans")]
-use crate::scan::log_replay::DELETION_VECTOR_NAME;
 use crate::scan::log_replay::STATS_NAME;
+#[cfg(feature = "declarative-plans")]
+use crate::scan::log_replay::{
+    BASE_ROW_ID_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME, DELETION_VECTOR_NAME,
+};
 pub use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, TAGS_NAME};
 use crate::schema::collation_utils::valid_versioned_collation_identifier;
 use crate::schema::void_utils::validate_schema_for_write;
@@ -165,11 +167,13 @@ static ADD_FILE_CLUSTERING_PROVIDER_FIELD: LazyLock<StructField> =
 
 /// Returns the optional staged add-file column names.
 #[cfg(feature = "declarative-plans")]
-pub(crate) fn optional_add_files_field_names() -> [&'static str; 3] {
+pub(crate) fn optional_add_files_field_names() -> [&'static str; 5] {
     [
         ADD_FILE_TAGS_FIELD.name(),
         ADD_FILE_CLUSTERING_PROVIDER_FIELD.name(),
         DELETION_VECTOR_NAME,
+        BASE_ROW_ID_NAME,
+        DEFAULT_ROW_COMMIT_VERSION_NAME,
     ]
 }
 
@@ -1272,18 +1276,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         self.effective_table_config = table_config;
     }
 
-    /// Performs all pre-commit validations based on configured transaction settings.
-    /// This method does not introspect into staged file-actions (see validate_file_actions
-    /// instead).
+    /// Validates transaction settings and staged inputs before inspecting file actions.
     fn validate_commit(&self) -> Result<()> {
-        // Kernel cannot distinguish Remove actions and DV updates that only delete rows from those
-        // that accompany copied or updated rows, so both require the preservation acknowledgment.
-        if self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates() {
-            self.effective_table_config
-                .validate_feature_support_for_remove()?;
-            self.ensure_row_tracking_preservation_acknowledged()?;
-        }
-
         #[cfg(feature = "check-constraints-in-dev")]
         self.ensure_check_constraints_acknowledged()?;
         self.ensure_generated_columns_acknowledged()?;
@@ -1316,15 +1310,28 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             validate_schema_for_write(&self.effective_table_config.logical_schema())?;
         }
 
+        self.validate_domain_metadata_operations()?;
+        Ok(())
+    }
+
+    /// Checks write restrictions for staged Removes and for DV updates that matched a file.
+    fn validate_removal_dependent_guards(&self, has_matched_dv_updates: bool) -> Result<()> {
+        if !self.staged_data_changes.has_removes() && !has_matched_dv_updates {
+            return Ok(());
+        }
+        // TODO(#4657): Reject data_change=false if a matched DV hides additional rows and the
+        // transaction has no ordinary Add rows to preserve them.
+        self.effective_table_config
+            .validate_feature_support_for_remove()?;
+        // Kernel cannot distinguish pure deletions from removals that accompany copied or updated
+        // rows, so both require the preservation acknowledgment.
+        self.ensure_row_tracking_preservation_acknowledged()?;
+
         // If a data-changing transaction has add files together with remove files or DV updates,
         // block it when CDF is enabled. Kernel cannot discern DML operations. DML operations that
         // update rows require a `cdc` file, but Kernel does not currently support writing CDC
         // files.
-        if !self.is_create_table()
-            && self.staged_data_changes.has_adds()
-            && (self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates())
-            && self.data_change
-        {
+        if !self.is_create_table() && self.staged_data_changes.has_adds() && self.data_change {
             let cdf_enabled = self
                 .effective_table_config
                 .is_feature_enabled(&TableFeature::ChangeDataFeed);
@@ -1338,7 +1345,6 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             );
         }
 
-        self.validate_domain_metadata_operations()?;
         Ok(())
     }
 
@@ -1802,7 +1808,6 @@ mod tests {
     use crate::table_properties::{ENABLE_CHANGE_DATA_FEED, ENABLE_ROW_TRACKING};
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
-    use crate::transaction::exec_mode::StagedDataChanges;
     use crate::transaction::test_utils::{
         FailingCommitter, TransactionTestHelper, add_dummy_file as stage_dummy_file,
         dummy_add_file, test_all_txn_modes,
@@ -3212,7 +3217,7 @@ mod tests {
         // Since we staged a DV update (with no files matched), the transaction bypasses
         // row-tracking + CDF checks and does not require explicit row tracking acknowledgement.
         assert!(txn.has_data_file_actions());
-        assert!(!txn.staged_data_changes.has_dv_updates());
+        assert_eq!(txn.staged_data_changes.num_dv_updates, 0);
         txn.effective_table_config = MockTableConfigurationBuilder::new()
             .with_protocol(
                 MockProtocolBuilder::new()
@@ -3223,6 +3228,7 @@ mod tests {
             .build();
         add_dummy_file(&mut txn);
         txn.validate_commit()?;
+        txn.validate_removal_dependent_guards(txn.staged_data_changes.num_dv_updates > 0)?;
 
         // Blind append validations only consider staged DV updates (not whether any selection
         // vector actually matched), so a blind append is still disallowed.
