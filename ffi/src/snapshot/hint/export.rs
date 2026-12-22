@@ -45,8 +45,9 @@ pub fn with_snapshot_hint<T>(
         .chain(files.latest_commit_file.iter())
         .chain(files.latest_crc_file.iter())
         .collect();
-    // Deduplication only removes adjacent entries; sorting groups copies of the same retained path.
-    paths.sort_unstable_by_key(|path| path.location.url().as_str());
+    // Replay paths form long ordered runs. An adaptive sort merges retained checkpoint and
+    // latest-file entries into those runs before adjacent deduplication.
+    paths.sort_by_key(|path| path.location.url().as_str());
     paths.dedup_by_key(|path| path.location.url().as_str());
     let paths: Vec<_> = paths.into_iter().map(FfiLogPath::from_parsed).collect();
     let protocol = ProtocolBacking::new(hint.protocol());
