@@ -232,6 +232,10 @@ mod tests {
     use crate::engine_data::FilteredEngineData;
     use crate::object_store::DynObjectStore;
     use crate::object_store::memory::InMemory;
+    #[cfg(feature = "declarative-plans")]
+    use crate::plans::PlanBuilder;
+    #[cfg(feature = "declarative-plans")]
+    use crate::scan::PartitionValuesOptions;
     use crate::scan::StatsOptions;
     use crate::schema::{ColumnMetadataKey, MetadataValue, schema, schema_ref};
     use crate::snapshot::SnapshotRef;
@@ -729,6 +733,102 @@ mod tests {
                         .is_none()
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[case::ordinary_native(false, false)]
+    #[case::complete_json(true, false)]
+    #[case::native_with_collations(false, true)]
+    #[tokio::test]
+    async fn relation_refresh_json_requires_and_preserves_source_collation_bounds(
+        #[case] keep_json: bool,
+        #[case] include_collations: bool,
+    ) -> Result<()> {
+        // GIVEN: caller-owned rows with JSON, ordinary native stats, or full native collation
+        // stats.
+        let (_, engine, snapshot) = checkpoint_table(false, false).await?;
+        let executor = engine.plan_executor().unwrap();
+        let producer = snapshot.clone().scan_builder().build()?;
+        let plan = producer.declarative_metadata_scan_plan(&engine)?.unwrap();
+        drop(producer);
+        let original = executor.execute_and_retain("collation-json", plan)?;
+        let mut source = PlanBuilder::relation_source(original);
+        if !keep_json {
+            let ordinary = StatsOptions::json_only()
+                .json_synthesis_schema(snapshot.table_configuration())?
+                .unwrap();
+            let stats = if include_collations {
+                let data = snapshot
+                    .table_configuration()
+                    .physical_data_schema_without_partition_columns();
+                let bounds = StringBoundsTransform
+                    .transform_struct(&data)
+                    .unwrap()
+                    .into_owned();
+                let bound_fields = schema! {
+                    nullable "minValues": (bounds.clone()),
+                    nullable "maxValues": (bounds),
+                };
+                Arc::new(
+                    SchemaStructPatchBuilder::new()
+                        .append(StructField::nullable(
+                            COLLATION_STATS,
+                            schema! {
+                                nullable "ICU.en_US.72": (bound_fields.clone()),
+                                nullable "ICU.en_US.73": (bound_fields),
+                            },
+                        ))
+                        .build(&ordinary)?,
+                )
+            } else {
+                ordinary
+            };
+            source = source
+                .project_patch(|patch| {
+                    patch.append_at(
+                        ["add"],
+                        StructField::nullable("stats_parsed", stats.clone()),
+                        Expression::parse_json(col!("add.stats"), stats),
+                    )
+                })?
+                .project_patch(|patch| patch.drop_at(["add"], "stats"))?;
+        }
+        let relation = executor.execute_and_retain("collation-input", source.build()?)?;
+
+        // WHEN: a current JSON-only request refreshes the relation without its producing Scan.
+        let version = snapshot.version();
+        let plan = snapshot.plan_metadata_refresh(
+            &engine,
+            version,
+            relation,
+            StatsOptions::json_only(),
+            PartitionValuesOptions::default(),
+        )?;
+        if !keep_json && !include_collations {
+            // THEN: ordinary native fields cannot establish that collation bounds were retained.
+            assert!(plan.is_none());
+            return Ok(());
+        }
+
+        // THEN: existing complete JSON or native collation fields retain every supplied bound.
+        let data = executor
+            .execute_plan(plan.expect("complete collation source"))?
+            .into_data()?;
+        let rows =
+            json_rows(data.map(|batch| batch.map(FilteredEngineData::with_all_rows_selected)))?;
+        let actual: HashMap<_, Value> = rows
+            .into_iter()
+            .map(|row| {
+                let add = &row["add"];
+                let stats = serde_json::from_str(add["stats"].as_str().unwrap()).unwrap();
+                (add["path"].as_str().unwrap().to_owned(), stats)
+            })
+            .collect();
+        for (path, expected) in samples() {
+            assert_json_contains(&actual[path][COLLATION_STATS], &expected);
         }
         Ok(())
     }
