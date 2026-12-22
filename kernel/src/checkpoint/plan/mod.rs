@@ -76,16 +76,15 @@ impl CheckpointWriter {
     /// Shares source planning and typed metadata conversion with scans. File writing remains
     /// with the caller. Statistics and parsed partition values follow the writer's configuration.
     #[cfg(test)]
-    pub(crate) fn declarative_checkpoint_data_plan(
-        &self,
-        engine: &dyn Engine,
-    ) -> KernelResult<Plan> {
+    pub(crate) fn declarative_checkpoint_data_plan(&self, engine: &dyn Engine) -> Result<Plan> {
         let mut report = DeclarativeCheckpointWriteReport::new(
             MetricContext::new(MetricId::new()),
             self.snapshot.version(),
             SelectedCheckpointType::V1,
         );
-        self.checkpoint_actions(engine, &mut report)?.build()
+        self.checkpoint_actions(engine, &mut report)?
+            .build()
+            .map_err(Into::into)
     }
 
     fn with_declarative_checkpoint_write_report(
@@ -118,7 +117,7 @@ impl CheckpointWriter {
         &self,
         engine: &dyn Engine,
         report: &mut DeclarativeCheckpointWriteReport,
-    ) -> KernelResult<(Plan, SchemaRef)> {
+    ) -> Result<(Plan, SchemaRef)> {
         let stage = Instant::now();
         let result = (|| {
             let actions = self.checkpoint_actions(engine, report)?;
@@ -229,11 +228,11 @@ impl CheckpointWriter {
         &self,
         engine: &dyn Engine,
         report: &mut DeclarativeCheckpointWriteReport,
-    ) -> KernelResult<PlanBuilder> {
+    ) -> Result<PlanBuilder> {
         if self.schema_context.is_v2 {
-            return Err(KernelError::unsupported(
-                "This plan requires a V1 checkpoint writer",
-            ));
+            return Err(
+                KernelError::unsupported("This plan requires a V1 checkpoint writer").into(),
+            );
         }
         let checkpoint_info =
             if let Some(resolved) = self.snapshot.checkpoint_info_with_metrics(engine) {
@@ -259,10 +258,11 @@ impl CheckpointWriter {
                 non_content_retention_predicate(self.get_transaction_expiration_timestamp()?),
             ))?
             .project_patch(checkpoint_file_projection)
+            .map_err(Into::into)
     }
 
     /// Configures metadata replay using this writer's output representations and schemas.
-    fn metadata_planner(&self, actions: ActionSet) -> KernelResult<MetadataPlanner<'_>> {
+    fn metadata_planner(&self, actions: ActionSet) -> Result<MetadataPlanner<'_>> {
         let context = &self.schema_context;
         let config = self.snapshot.table_configuration();
         let segment = self.snapshot.log_segment();

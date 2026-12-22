@@ -389,8 +389,7 @@ impl<Mode> SnapshotBuilder<Mode> {
     /// log files returns a Kernel error, such as [`KernelError::EmptyLog`], instead: an existing
     /// table whose earlier history was removed also has no log files up to that version.
     ///
-    /// Malformed or unsupported retention values in the snapshot's metadata return
-    /// [`KernelError::ParseIntervalError`].
+    /// Table properties are validated when an operation reads them.
     ///
     /// [`DeltaPathDoesNotExist`]: crate::DeltaErrorCondition::DeltaPathDoesNotExist
     /// [`MetricEvent::SnapshotBuildSuccess`]: crate::metrics::MetricEvent::SnapshotBuildSuccess

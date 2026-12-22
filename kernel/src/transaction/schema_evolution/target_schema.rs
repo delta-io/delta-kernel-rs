@@ -36,7 +36,11 @@ use crate::table_features::{
     ColumnMappingMode, Operation, TableFeature, find_max_column_id_in_schema,
     physical_to_logical_column_name_and_type, validate_column_mapping_id,
 };
-use crate::table_properties::{COLUMN_MAPPING_MAX_COLUMN_ID, DATA_SKIPPING_STATS_COLUMNS};
+use crate::table_properties::{
+    COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY,
+    DATA_SKIPPING_STATS_COLUMNS, DATA_SKIPPING_STATS_COLUMNS_PROPERTY,
+    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME,
+};
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
 use crate::{DeltaError, KernelError, KernelResult, Result};
@@ -96,7 +100,7 @@ pub(crate) fn evolve_to_target_schema(
     let context = EvolutionContext::try_new(table_config, physical_clustering_columns)?;
     let (evolved_schema, new_max_column_id) = evolve_schema(current_schema, target, &context)?;
     let stats_columns =
-        evolve_stats_columns(current_schema, &evolved_schema, context.stats_columns);
+        evolve_stats_columns(current_schema, &evolved_schema, &context.stats_columns);
     let configuration = new_max_column_id
         .map(|id| (COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string()))
         .into_iter()
@@ -115,14 +119,14 @@ struct EvolutionContext<'a> {
     change_data_feed_enabled: bool,
     /// The value of `delta.columnMapping.maxColumnId`.
     stored_max_column_id: i64,
-    /// The larger of `stored_max_column_id` and the largest ID in the current schema.
     /// Lowercase names of the partition columns.
     partition_columns: HashSet<String>,
     /// Logical paths of the clustering columns in the current schema.
     clustering_columns: Vec<ColumnName>,
     /// The columns in `delta.dataSkippingStatsColumns`.
-    stats_columns: &'a [ColumnName],
+    stats_columns: Vec<ColumnName>,
     has_check_constraints: bool,
+    /// The larger of `stored_max_column_id` and the largest ID in the current schema.
     current_max_column_id: i64,
     /// The physical names that an added field cannot use: all physical names in the current
     /// schema, at all levels, and the materialized row tracking column names.
@@ -145,7 +149,7 @@ impl<'a> EvolutionContext<'a> {
         );
         let properties = table_config.table_properties();
         let stored_max_column_id = properties
-            .column_mapping_max_column_id
+            .get(&COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY)?
             .ok_or_else(missing_max_column_id)?;
         validate_column_mapping_id(stored_max_column_id).map_err(|e| {
             KernelError::invalid_protocol(format!(
@@ -176,17 +180,22 @@ impl<'a> EvolutionContext<'a> {
         // Row tracking writes these columns to data files, so a data column cannot use them.
         current_physical_names.extend(
             [
-                &properties.materialized_row_id_column_name,
-                &properties.materialized_row_commit_version_column_name,
+                table_config
+                    .metadata()
+                    .configuration()
+                    .get_raw(MATERIALIZED_ROW_ID_COLUMN_NAME),
+                table_config
+                    .metadata()
+                    .configuration()
+                    .get_raw(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME),
             ]
             .into_iter()
-            .flatten()
-            .map(String::as_str),
+            .flatten(),
         );
         Ok(Self {
             column_mapping_mode,
             change_data_feed_enabled: table_config
-                .is_feature_enabled(&TableFeature::ChangeDataFeed),
+                .is_feature_enabled(&TableFeature::ChangeDataFeed)?,
             stored_max_column_id,
             partition_columns: table_config
                 .logical_partition_columns()
@@ -196,8 +205,7 @@ impl<'a> EvolutionContext<'a> {
             clustering_columns,
             stats_columns: table_config
                 .table_properties()
-                .data_skipping_stats_columns
-                .as_deref()
+                .get(&DATA_SKIPPING_STATS_COLUMNS_PROPERTY)?
                 .unwrap_or_default(),
             has_check_constraints: table_config.has_check_constraints(),
             current_max_column_id,
@@ -734,6 +742,7 @@ mod tests {
 
     use super::*;
     use crate::schema::{ArrayType, DataType, MapType, MetadataValue};
+    use crate::unit_test_utils::{MockProtocolBuilder, MockTableConfigurationBuilder};
 
     fn assert_schema_error(error: &KernelError, expected: &str) {
         assert!(
@@ -1018,7 +1027,7 @@ mod tests {
             stored_max_column_id: 1,
             partition_columns: HashSet::new(),
             clustering_columns: Vec::new(),
-            stats_columns,
+            stats_columns: stats_columns.to_vec(),
             has_check_constraints,
             current_max_column_id: 1,
             current_physical_names: HashSet::new(),
@@ -1027,6 +1036,61 @@ mod tests {
 
     fn column(path: &str) -> ColumnName {
         ColumnName::new(path.split('.'))
+    }
+
+    #[rstest]
+    #[case::missing(None, Some("is not set"))]
+    #[case::invalid(Some("invalid"), Some("Invalid value"))]
+    #[case::negative(Some("-1"), Some("nonnegative"))]
+    #[case::valid(Some("1"), None)]
+    fn schema_replacement_requires_a_valid_max_column_id(
+        #[case] raw: Option<&str>,
+        #[case] expected_error: Option<&str>,
+    ) {
+        // GIVEN: a readable mapped schema whose maximum-ID property may be missing or malformed.
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(StructType::try_new([field_with_id(1, &[])]).unwrap())
+            .with_column_mapping(ColumnMappingMode::Name)
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([TableFeature::ColumnMapping])
+                    .build(),
+            )
+            .with_properties(raw.map(|value| (COLUMN_MAPPING_MAX_COLUMN_ID, value)))
+            .build();
+        let target = StructType::try_new([
+            field_with_id(1, &[]),
+            field_with_id(2, &[]).with_name("added"),
+        ])
+        .unwrap();
+
+        // WHEN: schema replacement needs to advance the maximum column ID.
+        let result = evolve_to_target_schema(
+            &config, &target, /* physical_clustering_columns */ None,
+        );
+
+        // THEN: invalid stored state fails at the consuming operation; valid state advances it.
+        if let Some(expected) = expected_error {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(COLUMN_MAPPING_MAX_COLUMN_ID), "{error}");
+            assert!(error.contains(expected), "{error}");
+        } else {
+            let evolved = result.unwrap();
+            assert_eq!(
+                evolved
+                    .table_properties()
+                    .get(&COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY)
+                    .unwrap(),
+                Some(2)
+            );
+            assert_eq!(
+                config
+                    .table_properties()
+                    .get(&COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY)
+                    .unwrap(),
+                Some(1)
+            );
+        }
     }
 
     #[test]

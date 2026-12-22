@@ -1,7 +1,7 @@
 //! Construction and export of snapshot hints.
 
 use delta_kernel::snapshot::{SnapshotHint, SnapshotHintError, SnapshotHintFreshness};
-use delta_kernel::{KernelError, KernelResult, Version};
+use delta_kernel::{Error, KernelError, Result, Version};
 
 use super::builder::{ExclusiveSnapshotBuilder, FfiSnapshotBuilder, FfiSnapshotBuilderSource};
 use crate::checkpoint::FfiSelectedCheckpointType;
@@ -119,8 +119,11 @@ pub(crate) fn invalid(message: impl Into<String>) -> KernelError {
     .into()
 }
 
-fn invalid_crc(source: KernelError) -> KernelError {
-    invalid_with_source("supplied CRC is invalid", source)
+fn invalid_crc(error: Error) -> Error {
+    match error {
+        Error::Kernel(source) => invalid_with_source("supplied CRC is invalid", source).into(),
+        error => error,
+    }
 }
 
 impl From<FfiSnapshotHintFreshness> for SnapshotHintFreshness {
@@ -135,11 +138,12 @@ impl From<FfiSnapshotHintFreshness> for SnapshotHintFreshness {
 unsafe fn snapshot_builder_with_snapshot_hint_impl(
     builder: &mut FfiSnapshotBuilder,
     value: &FfiSnapshotHint,
-) -> KernelResult<()> {
+) -> Result<()> {
     let FfiSnapshotBuilderSource::TableRoot(table_root) = &builder.source else {
         return Err(KernelError::unsupported(
             "snapshot hints cannot be set on builders created by get_snapshot_builder_from",
-        ));
+        )
+        .into());
     };
     let freshness = value.freshness.into();
     let log_paths = unsafe { value.log_paths.log_paths() }

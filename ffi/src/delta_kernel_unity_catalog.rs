@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use delta_kernel::committer::Committer;
-use delta_kernel::{KernelResult, KernelResultIterator};
+use delta_kernel::{KernelResult, KernelResultIterator, Result};
 use delta_kernel_default_engine::DefaultEngine;
 use delta_kernel_default_engine::executor::tokio::{
     TokioBackgroundExecutor, TokioMultiThreadExecutor,
@@ -183,7 +183,7 @@ impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for FfiUCCommit
         engine: &dyn delta_kernel::Engine,
         actions: Box<dyn KernelResultIterator<delta_kernel::FilteredEngineData> + '_>,
         commit_metadata: delta_kernel::committer::CommitMetadata,
-    ) -> KernelResult<delta_kernel::committer::CommitResponse> {
+    ) -> Result<delta_kernel::committer::CommitResponse> {
         // We hold this guard until the end of the function so we stay in the tokio context until
         // we're done
         let _guard = engine

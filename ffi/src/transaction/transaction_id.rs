@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use delta_kernel::{KernelResult, Snapshot};
+use delta_kernel::{KernelResult, Result, Snapshot};
 
 use crate::error::ExternResult;
 use crate::handle::Handle;
@@ -66,7 +66,7 @@ fn get_app_id_version_impl(
     snapshot: Arc<Snapshot>,
     app_id_res: KernelResult<String>,
     extern_engine: &dyn ExternEngine,
-) -> KernelResult<Option<i64>> {
+) -> Result<Option<i64>> {
     snapshot
         .reader()
         .get_app_id_version(&app_id_res?, extern_engine.engine().as_ref())

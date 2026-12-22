@@ -14,6 +14,8 @@ use url::Url;
 
 use super::tests::{add_checkpoint_to_store, latest_log_segment};
 use super::{LastManifestCommitResolution, LogSegment, PmResolution};
+#[cfg(feature = "declarative-plans")]
+use crate::KernelResult;
 use crate::actions::{
     CheckpointAction, ContentRoot, LOG_TXN_SCHEMA, LastManifestCommit, Protocol, SetTransaction,
 };
@@ -47,9 +49,10 @@ use crate::unit_test_utils::adaptive_metadata_fixtures::{
 #[cfg(feature = "declarative-plans")]
 use crate::unit_test_utils::plans::IOOnlyPlanExecutor;
 use crate::unit_test_utils::{
-    adaptive_metadata_table_configuration, parse_json_batch, test_schema_flat_with_column_mapping,
+    adaptive_metadata_table_configuration, assert_kernel_error, parse_json_batch,
+    test_schema_flat_with_column_mapping,
 };
-use crate::{Engine, Error, FileMeta, KernelError, KernelResult, Snapshot};
+use crate::{Engine, Error, FileMeta, KernelError, Result, Snapshot};
 
 fn one_column_schema() -> SchemaRef {
     test_schema_flat_with_column_mapping()
@@ -298,7 +301,7 @@ async fn replay<E: Engine>(
     log: &ReplayLog,
     crc: Option<&Arc<Crc>>,
     make_engine: impl FnOnce(Arc<InMemory>) -> E,
-) -> KernelResult<PmResolution> {
+) -> Result<PmResolution> {
     let (store, table_root) = commit_table(&log.commits).await;
     if let Some(version) = log.checkpoint_at {
         put_pm_checkpoint(&store, version).await;
@@ -811,7 +814,16 @@ async fn assert_replay_errors<E: Engine>(
     make_engine: impl FnOnce(Arc<InMemory>) -> E,
 ) {
     let result = replay(&ReplayLog::new(commits.to_vec()), crc, make_engine).await;
-    assert!(matches!(&result, Err(KernelError::InvalidLogSegment(_))));
+    assert!(matches!(
+        assert_kernel_error(
+            result
+                .as_ref()
+                .err()
+                .expect("expected an invalid log segment")
+        )
+        .without_backtrace(),
+        KernelError::InvalidLogSegment(_)
+    ));
     assert_result_error_with_message(result, expected_error);
 }
 
@@ -1281,7 +1293,7 @@ async fn latest_checkpoint_action_reads_commit_named_by_crc_pointer(
     #[case] v1: String,
     #[case] pointer_version: i64,
     #[case] pointer_content_root_version: i64,
-    #[case] expected: Result<i64, &str>,
+    #[case] expected: std::result::Result<i64, &str>,
 ) {
     let commits = [
         checkpoint_commit(0, &[], one_column_schema()),

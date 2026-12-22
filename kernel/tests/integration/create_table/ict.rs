@@ -12,7 +12,7 @@ use delta_kernel::table_features::{
     TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
 };
 use delta_kernel::transaction::create_table::create_table;
-use delta_kernel::{Engine, KernelResult};
+use delta_kernel::{Engine, Result};
 use test_utils::test_table_setup;
 
 /// Asserts the ICT protocol and enablement state of a snapshot, returning the ICT value.
@@ -22,7 +22,7 @@ fn assert_ict_state(
     expect_supported: bool,
     expect_enabled: bool,
     test_start_ms: i64,
-) -> KernelResult<Option<i64>> {
+) -> Result<Option<i64>> {
     let table_config = snapshot.table_configuration();
     assert_eq!(
         table_config.is_feature_supported(&TableFeature::InCommitTimestamp),

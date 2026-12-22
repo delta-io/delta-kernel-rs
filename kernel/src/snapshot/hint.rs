@@ -487,12 +487,15 @@ mod tests {
     };
     use crate::snapshot::{FromTableRoot, SnapshotBuilder};
     use crate::table_features::TableFeature;
-    use crate::table_properties::{LOG_RETENTION_DURATION, ParseIntervalError};
-    #[cfg(feature = "declarative-plans")]
-    use crate::unit_test_utils::load_test_table;
-    use crate::unit_test_utils::{
-        TestCancellationToken, create_log_path, create_log_path_with_size, is_io_event,
+    use crate::table_properties::{
+        LOG_RETENTION_DURATION, LOG_RETENTION_DURATION_PROPERTY, ParseIntervalError,
     };
+    use crate::unit_test_utils::{
+        TestCancellationToken, assert_table_property_error, create_log_path,
+        create_log_path_with_size, is_io_event,
+    };
+    #[cfg(feature = "declarative-plans")]
+    use crate::unit_test_utils::{assert_kernel_error, load_test_table};
     use crate::utils::FoldWithOption;
     use crate::{Engine, Error, Result};
 
@@ -1192,7 +1195,7 @@ mod tests {
         } else {
             let error = reader.get_timestamp(engine).unwrap_err();
             assert!(matches!(
-                error.without_backtrace(),
+                assert_kernel_error(&error).without_backtrace(),
                 KernelError::OriginalCommitsUnavailable {
                     start_version: 3,
                     end_version: 3
@@ -1651,8 +1654,9 @@ mod tests {
     #[rstest::rstest]
     #[case::invalid("interval 30 days foo", None)]
     #[case::compound_nanoseconds("interval 1 day 1 nanosecond", Some(Duration::new(86_400, 1)))]
+    #[case::valid("interval 1 day", Some(Duration::from_secs(86_400)))]
     #[test_log::test(tokio::test)]
-    async fn snapshot_hint_validates_retention_properties(
+    async fn snapshot_hint_defers_retention_validation(
         #[case] value: &str,
         #[case] expected: Option<Duration>,
     ) -> KernelResult<(), Box<dyn std::error::Error>> {
@@ -1669,24 +1673,57 @@ mod tests {
             .with_snapshot_hint(hint)
             .build(engine.as_ref());
 
-        // THEN: invalid metadata retains its typed diagnostic, while valid nanos retain precision.
+        // THEN: snapshot construction succeeds and the requested property reports malformed input.
+        let snapshot = result?;
+        let parsed = snapshot
+            .table_properties()
+            .get(&LOG_RETENTION_DURATION_PROPERTY);
         if let Some(expected) = expected {
-            assert_eq!(
-                result?.table_properties().log_retention_duration,
-                Some(expected)
-            );
+            assert_eq!(parsed?, Some(expected));
         } else {
-            let error = result.unwrap_err();
-            let expected = ParseIntervalError::InvalidProperty {
-                key: LOG_RETENTION_DURATION.into(),
-                value: value.into(),
-                source: Box::new(ParseIntervalError::ParseIntError("foo".into())),
-            };
+            let error = parsed.unwrap_err();
+            let error = assert_table_property_error::<ParseIntervalError>(&error);
+            assert_eq!(error.key, LOG_RETENTION_DURATION);
+            assert_eq!(error.value, value);
+        }
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::schema(true)]
+    #[case::required_column_mapping(false)]
+    #[test_log::test(tokio::test)]
+    async fn snapshot_hint_rejects_invalid_required_metadata(
+        #[case] invalid_schema: bool,
+    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+        // GIVEN: a hint whose schema or protocol-required column mapping cannot be interpreted.
+        let (engine, table_root, _snapshot, mut hint) =
+            snapshot_and_hint(SnapshotHintFreshness::Unverified).await?;
+        hint.crc = None;
+        let mut metadata = serde_json::to_value(&hint.metadata)?;
+        if invalid_schema {
+            metadata["schemaString"] = "invalid schema".into();
+        } else {
+            hint.protocol = Protocol::try_new_legacy(2, 5)?;
+            metadata["configuration"]["delta.columnMapping.mode"] = "invalid mode".into();
+        }
+        hint.metadata = serde_json::from_value(metadata)?;
+
+        // WHEN: constructing a snapshot, THEN: the required metadata is rejected.
+        let error = SnapshotBuilder::new_for(table_root)
+            .with_snapshot_hint(hint)
+            .build(engine.as_ref())
+            .unwrap_err();
+        if invalid_schema {
             assert!(
                 matches!(&error, Error::Kernel(error)
-                    if matches!(error.without_backtrace(), KernelError::ParseIntervalError(reason)
-                        if reason == &expected)),
-                "unexpected snapshot hint error: {error:?}",
+                    if matches!(error.without_backtrace(), KernelError::MalformedJson(_))),
+                "{error}"
+            );
+        } else {
+            assert!(
+                error.to_string().contains("delta.columnMapping.mode"),
+                "{error}"
             );
         }
         Ok(())

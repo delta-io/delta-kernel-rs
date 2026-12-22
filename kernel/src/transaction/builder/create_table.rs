@@ -34,12 +34,11 @@ use crate::table_configuration::TableConfiguration;
 #[cfg(feature = "geo-type-in-dev")]
 use crate::table_features::schema_contains_geospatial;
 use crate::table_features::{
-    ColumnMappingMode, IcebergCompatValidationContext, SET_TABLE_FEATURE_SUPPORTED_VALUE,
-    TableFeature, V2_VALIDATOR, add_feature_to_lists, assign_column_mapping_metadata,
-    auto_enable_property_driven_features, ensure_domain_metadata_dependency,
-    find_max_column_id_in_schema, get_any_level_column_physical_name,
-    get_column_mapping_mode_from_properties, schema_contains_timestamp_ntz,
-    strip_stray_column_mapping_metadata, validate_iceberg_compat_if_needed,
+    ColumnMappingMode, SET_TABLE_FEATURE_SUPPORTED_VALUE, TableFeature, add_feature_to_lists,
+    assign_column_mapping_metadata, auto_enable_property_driven_features,
+    ensure_domain_metadata_dependency, find_max_column_id_in_schema,
+    get_any_level_column_physical_name, get_column_mapping_mode_from_properties,
+    schema_contains_timestamp_ntz, strip_stray_column_mapping_metadata,
 };
 use crate::table_properties::{
     CHECKPOINT_POLICY, COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MODE, CheckpointPolicy,
@@ -182,7 +181,7 @@ struct ValidatedTableProperties {
 }
 
 impl ValidatedTableProperties {
-    /// Returns `true` iff `properties[key] == "true"`.
+    /// Returns whether the already-validated boolean property is enabled.
     fn is_property_true(&self, key: &str) -> bool {
         self.properties.get(key).map(String::as_str) == Some("true")
     }
@@ -492,13 +491,13 @@ fn maybe_enable_invariants(schema: &SchemaRef, validated: &mut ValidatedTablePro
 fn maybe_auto_enable_property_driven_features(
     validated: &mut ValidatedTableProperties,
 ) -> Result<()> {
-    let table_properties = TableProperties::try_from_iter(validated.properties.iter())?;
+    let table_properties = TableProperties::new(validated.properties.clone());
     auto_enable_property_driven_features(
         ALLOWED_DELTA_FEATURES,
         &table_properties,
         &mut validated.reader_features,
         &mut validated.writer_features,
-    );
+    )?;
     Ok(())
 }
 
@@ -520,7 +519,7 @@ fn maybe_set_materialized_row_tracking_column_name_properties(
     if validated
         .properties
         .get(ENABLE_ROW_TRACKING)
-        .is_none_or(|v| v != "true")
+        .is_none_or(|value| value != "true")
     {
         return;
     }
@@ -546,7 +545,7 @@ fn maybe_enable_ict_for_catalog_managed(
         if validated
             .properties
             .get(ENABLE_IN_COMMIT_TIMESTAMPS)
-            .is_some_and(|v| v != "true")
+            .is_some_and(|value| value != "true")
         {
             return Err(KernelError::generic(format!(
                 "Catalog-managed tables require '{ENABLE_IN_COMMIT_TIMESTAMPS}=true', \
@@ -1296,12 +1295,6 @@ fn try_new_create_table<MODE: ExecutionMode>(
     clustering_columns: Option<Vec<ColumnName>>,
     common_state: TransactionBuilderState,
 ) -> Result<Transaction<CreateTable, MODE>> {
-    validate_iceberg_compat_if_needed(
-        &effective_table_config,
-        &V2_VALIDATOR,
-        IcebergCompatValidationContext::Write,
-    )?;
-
     // Run the same checks as the write path so the created table is writable.
     effective_table_config.ensure_write_supported()?;
 
@@ -2640,6 +2633,7 @@ mod tests {
 
     #[test]
     fn test_catalog_managed_with_ict_true_succeeds() {
+        // GIVEN: catalog-managed creation supplies an explicitly enabled ICT property.
         let properties = HashMap::from([
             (
                 "delta.feature.catalogManaged".to_string(),
@@ -2650,10 +2644,12 @@ mod tests {
                 "true".to_string(),
             ),
         ]);
+        // WHEN: CREATE derives feature state from the authored values.
         let mut validated = validate_properties(properties).unwrap();
         maybe_auto_enable_property_driven_features(&mut validated).unwrap();
         maybe_enable_ict_for_catalog_managed(&mut validated).unwrap();
 
+        // THEN: ICT is supported and the authored spelling is preserved.
         assert!(
             validated
                 .writer_features
@@ -2678,9 +2674,12 @@ mod tests {
         #[case] properties: HashMap<String, String>,
         #[case] expect_enablement_property: bool,
     ) {
+        // GIVEN: row tracking is requested through a property or a feature signal.
         let mut validated = validate_properties(properties).unwrap();
+        // WHEN: CREATE selects property-driven features.
         maybe_auto_enable_property_driven_features(&mut validated).unwrap();
 
+        // THEN: row tracking is selected without eagerly resolving domain dependencies.
         assert!(
             validated
                 .writer_features
@@ -2697,6 +2696,21 @@ mod tests {
             validated.properties.contains_key(ENABLE_ROW_TRACKING),
             expect_enablement_property,
             "delta.enableRowTracking presence mismatch"
+        );
+        // WHEN: CREATE prepares the materialized row-tracking names.
+        maybe_set_materialized_row_tracking_column_name_properties(&mut validated);
+        // THEN: enablement creates both names, while a support-only signal creates neither.
+        assert_eq!(
+            validated
+                .properties
+                .contains_key(MATERIALIZED_ROW_ID_COLUMN_NAME),
+            expect_enablement_property,
+        );
+        assert_eq!(
+            validated
+                .properties
+                .contains_key(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME),
+            expect_enablement_property,
         );
     }
 
@@ -3320,8 +3334,7 @@ mod tests {
             config
                 .metadata()
                 .configuration()
-                .get(COLUMN_MAPPING_MAX_COLUMN_ID)
-                .map(String::as_str),
+                .get_raw(COLUMN_MAPPING_MAX_COLUMN_ID),
             Some("9"),
         );
         let schema = config.logical_schema();
@@ -3364,12 +3377,15 @@ mod tests {
             config
                 .metadata()
                 .configuration()
-                .get(COLUMN_MAPPING_MODE)
-                .map(String::as_str),
+                .get_raw(COLUMN_MAPPING_MODE),
             Some(expected.to_string().as_str()),
         );
         if expected != ColumnMappingMode::None {
-            assert!(config.is_feature_enabled(&TableFeature::ColumnMapping));
+            assert!(
+                config
+                    .is_feature_enabled(&TableFeature::ColumnMapping)
+                    .unwrap()
+            );
         }
     }
 
@@ -3412,6 +3428,43 @@ mod tests {
         assert!(
             err.contains("IcebergNativeV4") && err.contains(key),
             "expected error mentioning 'IcebergNativeV4' and '{key}', got: {err}",
+        );
+    }
+
+    #[rstest]
+    #[case::v2(ENABLE_ICEBERG_COMPAT_V2, /* version */ "2", "icebergCompatV2")]
+    #[case::v3(ENABLE_ICEBERG_COMPAT_V3, /* version */ "3", "icebergCompatV3")]
+    fn create_rejects_unsupported_iceberg_schema(
+        #[case] property: &str,
+        #[case] version: &str,
+        #[case] feature: &str,
+    ) {
+        // GIVEN: the schema is valid for Delta but cannot be represented by Iceberg.
+        let schema = schema_ref! { nullable "maybe": VOID };
+
+        // WHEN: CREATE enables Iceberg compatibility.
+        let result = build_create_table_txn(schema, &[(property, "true")]);
+
+        // THEN: validation rejects authoring with the Delta condition and original type error.
+        let Error::Delta(error) = result.unwrap_err() else {
+            panic!("expected Delta error");
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE"
+        );
+        assert_eq!(error.parameters()[0].value(), version);
+        assert_eq!(error.parameters()[1].value(), "void");
+        let source = error.try_into_kernel_error().unwrap();
+        assert!(matches!(
+            source.without_backtrace(),
+            KernelError::Generic(_)
+        ));
+        assert!(
+            source.to_string().contains(&format!(
+                "{feature} does not support type at column: maybe (void)"
+            )),
+            "{source}"
         );
     }
 
@@ -3466,9 +3519,17 @@ mod tests {
         )
         .unwrap();
         let config = &txn.effective_table_config;
-        assert!(config.is_feature_enabled(&TableFeature::IcebergNativeV4Preview));
+        assert!(
+            config
+                .is_feature_enabled(&TableFeature::IcebergNativeV4Preview)
+                .unwrap()
+        );
         assert!(config.is_feature_supported(&TableFeature::Invariants));
-        assert!(!config.is_feature_enabled(&TableFeature::Invariants));
+        assert!(
+            !config
+                .is_feature_enabled(&TableFeature::Invariants)
+                .unwrap()
+        );
     }
 
     #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -3487,7 +3548,11 @@ mod tests {
         )
         .unwrap();
         let config = &txn.effective_table_config;
-        assert!(config.is_feature_enabled(&TableFeature::IcebergNativeV4Preview));
+        assert!(
+            config
+                .is_feature_enabled(&TableFeature::IcebergNativeV4Preview)
+                .unwrap()
+        );
         assert!(config.is_feature_supported(&feature));
     }
 

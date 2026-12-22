@@ -8,9 +8,10 @@ the checkpoint instead, which speeds up table discovery for tables with many com
 
 Kernel does not checkpoint automatically. Your application decides when to trigger one.
 The table property `delta.checkpointInterval` controls the recommended frequency. You can
-read it via `snapshot.table_properties().checkpoint_interval`, which returns an
-`Option<NonZero<u64>>` representing the number of commits between checkpoints (e.g., 10
-means checkpoint every 10 commits).
+read it with `snapshot.table_properties().get(&CHECKPOINT_INTERVAL_PROPERTY)?`, importing
+`CHECKPOINT_INTERVAL_PROPERTY` from `delta_kernel::table_properties`. An absent value returns
+`None`; a malformed value returns an error. The parsed `NonZero<u64>` is the number of commits
+between checkpoints (e.g., 10 means checkpoint every 10 commits).
 
 ## The simple path: `Snapshot::checkpoint()`
 
@@ -55,6 +56,8 @@ The most common time to checkpoint is right after a successful commit. The post-
 snapshot gives you a checkpoint-ready `SnapshotRef`:
 
 ```rust,ignore
+use delta_kernel::table_properties::CHECKPOINT_INTERVAL_PROPERTY;
+
 let committed = match txn.commit(&engine, &FileSystemCommitter)? {
     CommitResult::Committed(c) => c,
     _ => panic!("unexpected result"),
@@ -152,12 +155,10 @@ let committed = match txn.commit(&engine, &FileSystemCommitter)? {
 let stats = committed.post_commit_stats();
 let interval = committed
     .post_commit_snapshot()
-    .map(|s| {
-        s.table_properties()
-            .checkpoint_interval
-            .map(|n| n.get())
-            .unwrap_or(10)
-    })
+    .map(|s| s.table_properties().get(&CHECKPOINT_INTERVAL_PROPERTY))
+    .transpose()?
+    .flatten()
+    .map(|n| n.get())
     .unwrap_or(10);
 
 if stats.commits_since_checkpoint >= interval {

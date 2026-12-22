@@ -11,6 +11,7 @@ use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{MapData, Scalar, StructData};
 use crate::plans::{PlanBuilder, PlanExecutorExt};
 use crate::schema::{DataType, ToSchema};
+use crate::table_properties::TableProperties;
 use crate::{KernelError, KernelResult};
 
 fn add(detailed: bool) -> Add {
@@ -92,7 +93,8 @@ fn metadata(detailed: bool) -> Metadata {
             vec![]
         },
         created_time: detailed.then_some(1000),
-        configuration: if detailed { options() } else { HashMap::new() },
+        configuration: TableProperties::new(if detailed { options() } else { HashMap::new() })
+            .into(),
     }
 }
 

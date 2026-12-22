@@ -28,7 +28,7 @@
 use std::collections::{HashMap, HashSet};
 
 use delta_kernel::actions::Protocol;
-use delta_kernel::{Engine, KernelError, KernelResult, Snapshot};
+use delta_kernel::{Engine, KernelError, Result, Snapshot};
 use unity_catalog_delta_client_api::{
     CreateTableRequest, Protocol as WireProtocol, StorageCredential,
 };
@@ -116,13 +116,14 @@ pub fn build_uc_create_table_request(
     snapshot: &Snapshot,
     engine: &dyn Engine,
     table_name: impl Into<String>,
-) -> KernelResult<CreateTableRequest> {
+) -> Result<CreateTableRequest> {
     if snapshot.version() != 0 {
         return Err(KernelError::generic(format!(
             "build_uc_create_table_request is only valid for version 0 (table creation) \
              snapshots, but snapshot is at version {}",
             snapshot.version()
-        )));
+        ))
+        .into());
     }
 
     let columns = serde_json::to_value(snapshot.schema().as_ref())
@@ -133,7 +134,7 @@ pub fn build_uc_create_table_request(
     let protocol = table_config.protocol();
 
     let partition_columns = metadata.partition_columns().to_vec();
-    let mut properties = metadata.configuration().clone();
+    let mut properties = HashMap::from(metadata.configuration().clone());
     properties.insert(
         CHECKPOINT_POLICY_KEY.to_string(),
         CHECKPOINT_POLICY_V2.to_string(),

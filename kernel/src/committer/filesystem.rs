@@ -11,8 +11,8 @@ use crate::committer::write_commit_json_declarative;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::RelationRef;
 use crate::{
-    Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Version,
-    WinningCommits,
+    Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Result,
+    Version, WinningCommits,
 };
 
 /// The `FileSystemCommitter` is an internal implementation of the `Committer` trait which
@@ -32,7 +32,7 @@ impl FileSystemCommitter {
     fn commit_response(
         result: KernelResult<FileMeta>,
         version: crate::Version,
-    ) -> KernelResult<CommitResponse> {
+    ) -> Result<CommitResponse> {
         match result {
             Ok(file_meta) => {
                 info!(
@@ -48,7 +48,7 @@ impl FileSystemCommitter {
                 );
                 Ok(CommitResponse::Conflict { version })
             }
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         }
     }
 }
@@ -65,7 +65,7 @@ impl Committer for FileSystemCommitter {
         engine: &dyn Engine,
         actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
         commit_metadata: CommitMetadata,
-    ) -> KernelResult<CommitResponse> {
+    ) -> Result<CommitResponse> {
         let version = commit_metadata.version();
         let published_commit_path = commit_metadata.published_commit_path()?;
 
@@ -94,7 +94,7 @@ impl Committer for FileSystemCommitter {
         engine: &dyn Engine,
         actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         commit_metadata: CommitMetadata,
-    ) -> KernelResult<CommitResponse> {
+    ) -> Result<CommitResponse> {
         let executor = engine.require_plan_executor()?;
         let version = commit_metadata.version();
         let path = commit_metadata.published_commit_path()?;
@@ -167,6 +167,8 @@ mod tests {
     use crate::path::LogRoot;
     use crate::schema::schema_ref;
     use crate::transaction::UpdateTableOperation;
+    #[cfg(feature = "declarative-plans")]
+    use crate::unit_test_utils::assert_kernel_error;
     use crate::{EngineData, Error, KernelError, create_row};
 
     #[derive(Clone, Copy)]
@@ -255,7 +257,7 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(
-            error.without_backtrace(),
+            assert_kernel_error(&error).without_backtrace(),
             KernelError::Unsupported(_)
         ));
         assert_eq!(std::fs::read_dir(table_dir.path()).unwrap().count(), 0);
@@ -268,7 +270,7 @@ mod tests {
         style: CommitStyle,
         action: Box<dyn EngineData>,
         commit_metadata: CommitMetadata,
-    ) -> KernelResult<CommitResponse> {
+    ) -> Result<CommitResponse> {
         #[cfg(not(feature = "declarative-plans"))]
         let _ = storage;
         match style {

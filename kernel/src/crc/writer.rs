@@ -3,9 +3,9 @@
 use url::Url;
 
 use super::{Crc, FileStatsState};
-use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
+use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY;
 use crate::utils::require;
-use crate::{Engine, KernelError, KernelResult};
+use crate::{Engine, KernelError, Result};
 
 /// Serialize and write a CRC file to storage.
 ///
@@ -18,8 +18,8 @@ use crate::{Engine, KernelError, KernelResult};
 ///
 /// Per the Delta protocol, writers MUST NOT overwrite existing CRC files, so this always
 /// writes with `overwrite = false`. If the file already exists, returns
-/// `Err(KernelError::FileAlreadyExists)`.
-pub(crate) fn try_write_crc_file(engine: &dyn Engine, path: &Url, crc: &Crc) -> KernelResult<u64> {
+/// [`KernelError::FileAlreadyExists`] inside [`crate::Error::Kernel`].
+pub(crate) fn try_write_crc_file(engine: &dyn Engine, path: &Url, crc: &Crc) -> Result<u64> {
     require!(
         crc.file_stats_state.is_complete(),
         KernelError::ChecksumWriteUnsupported(match &crc.file_stats_state {
@@ -29,22 +29,22 @@ pub(crate) fn try_write_crc_file(engine: &dyn Engine, path: &Url, crc: &Crc) -> 
                 format!("Cannot write CRC file incrementally: unsupported operation {operation:?}"),
             _ => "Cannot write CRC file with Indeterminate file stats".to_string(),
         })
+        .into()
     );
     // If ICT is enabled, the CRC must carry an ICT value.
     let ict_enabled = crc
         .metadata
         .configuration()
-        .get(ENABLE_IN_COMMIT_TIMESTAMPS)
-        .is_some_and(|value| value == "true");
+        .get_effective(&ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY)?;
     let ict_value_present = crc.in_commit_timestamp_opt.is_some();
     require!(
         !ict_enabled || ict_value_present,
         KernelError::ChecksumWriteUnsupported(
             "Cannot write CRC file: In-Commit Timestamps enabled but inCommitTimestampOpt is absent"
                 .to_string()
-        )
+        ).into()
     );
-    let data = serde_json::to_vec(crc)?;
+    let data = serde_json::to_vec(crc).map_err(KernelError::from)?;
     let bytes_written = data.len() as u64;
     engine
         .storage_handler()
@@ -55,6 +55,7 @@ pub(crate) fn try_write_crc_file(engine: &dyn Engine, path: &Url, crc: &Crc) -> 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::result::Result as StdResult;
 
     use rstest::rstest;
 
@@ -68,6 +69,8 @@ mod tests {
     use crate::metrics::SnapshotLoadMetricContext;
     use crate::path::{AsUrl, ParsedLogPath};
     use crate::table_features::TableFeature;
+    use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
+    use crate::unit_test_utils::assert_kernel_error;
 
     fn writer_test_env(version: u64) -> (SyncEngine, ParsedLogPath) {
         let engine = SyncEngine::in_memory();
@@ -239,7 +242,10 @@ mod tests {
 
         // Second write should fail (never overwrites)
         let result = try_write_crc_file(&engine, crc_path.location.as_url(), &crc);
-        assert!(matches!(result, Err(KernelError::FileAlreadyExists(_))));
+        assert!(matches!(
+            assert_kernel_error(&result.unwrap_err()).without_backtrace(),
+            KernelError::FileAlreadyExists(_)
+        ));
     }
 
     #[rstest]
@@ -259,50 +265,61 @@ mod tests {
             None => "Cannot write CRC file with Indeterminate file stats".to_string(),
         };
         assert!(matches!(
-            result,
-            Err(KernelError::ChecksumWriteUnsupported(message)) if message == expected
+            assert_kernel_error(&result.unwrap_err()).without_backtrace(),
+            KernelError::ChecksumWriteUnsupported(message) if message == &expected
         ));
     }
 
     #[rstest]
-    #[case::not_supported(false, false)]
-    #[case::supported_not_enabled(true, false)]
-    #[case::supported_and_enabled(true, true)]
+    #[case::not_supported(false, None, Ok(false))]
+    #[case::supported_not_enabled(true, Some("false"), Ok(false))]
+    #[case::supported_and_enabled(true, Some("true"), Ok(true))]
+    #[case::uppercase_enabled(true, Some("TRUE"), Err(()))]
+    #[case::mixed_case_enabled(true, Some("True"), Err(()))]
+    #[case::uppercase_disabled(true, Some("FALSE"), Err(()))]
+    #[case::invalid(true, Some("invalid"), Err(()))]
     fn test_write_enforces_ict_enablement_value_consistency(
         #[case] ict_supported: bool,
-        #[case] ict_enabled: bool,
+        #[case] raw: Option<&str>,
+        #[case] expected_enablement: StdResult<bool, ()>,
         #[values(false, true)] ict_value_present: bool,
     ) {
+        // GIVEN: the stored enablement spelling and CRC timestamp vary independently.
         let (engine, crc_path) = writer_test_env(0);
-
-        let mut crc = test_crc(ict_supported, ict_enabled);
+        let mut crc = test_crc(ict_supported, false /* ict_enabled */);
+        if let Some(raw) = raw {
+            crc.metadata = crc
+                .metadata
+                .with_configuration_entry(ENABLE_IN_COMMIT_TIMESTAMPS, raw);
+        }
         if !ict_value_present {
             crc.in_commit_timestamp_opt = None;
         }
 
-        // If ICT is enabled, then the ICT value must be present.
-        let should_succeed = !ict_enabled || ict_value_present;
+        // WHEN: the CRC is written using the shared property definition.
         let result = try_write_crc_file(&engine, crc_path.location.as_url(), &crc);
-        if should_succeed {
-            result.unwrap();
-        } else {
-            let err = result.unwrap_err();
-            assert!(
-                matches!(err, KernelError::ChecksumWriteUnsupported(_)),
-                "expected ChecksumWriteUnsupported, got: {err:?}"
-            );
+
+        // THEN: invalid settings fail, and every enabled spelling requires the timestamp.
+        match expected_enablement {
+            Err(()) => {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(ENABLE_IN_COMMIT_TIMESTAMPS), "{error}");
+                assert!(error.contains(raw.unwrap()), "{error}");
+            }
+            Ok(ict_enabled) => {
+                if !ict_enabled || ict_value_present {
+                    result.unwrap();
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(
+                        matches!(
+                            assert_kernel_error(&error).without_backtrace(),
+                            KernelError::ChecksumWriteUnsupported(_)
+                        ),
+                        "{error}"
+                    );
+                }
+            }
         }
-    }
-
-    #[test]
-    fn test_write_treats_ict_enablement_value_case_sensitively() {
-        let (engine, crc_path) = writer_test_env(0);
-        let mut crc = test_crc(/* ict_supported */ true, /* ict_enabled */ true);
-        crc.metadata = crc
-            .metadata
-            .with_configuration_entry(ENABLE_IN_COMMIT_TIMESTAMPS, "True");
-        crc.in_commit_timestamp_opt = None;
-
-        try_write_crc_file(&engine, crc_path.location.as_url(), &crc).unwrap();
     }
 }

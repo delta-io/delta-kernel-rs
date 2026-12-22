@@ -20,7 +20,7 @@ pub trait Committer: Send {
         engine: &dyn Engine,
         actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
         commit_metadata: CommitMetadata,
-    ) -> KernelResult<CommitResponse>;
+    ) -> delta_kernel::Result<CommitResponse>;
 
     fn is_catalog_committer(&self) -> bool;
 
@@ -115,7 +115,7 @@ fn commit(
     engine: &dyn Engine,
     actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
     commit_metadata: CommitMetadata,
-) -> KernelResult<CommitResponse> {
+) -> delta_kernel::Result<CommitResponse> {
     // Write actions to _staged_commits/<version>.<uuid>.json. `actions` is
     // already a Box<dyn KernelResultIterator<...>>, so pass it directly (do not re-box).
     let staged_path = commit_metadata.generate_staged_commit_path()?;
@@ -160,9 +160,10 @@ Unity Catalog committer includes the filename from the generated URL in its
 
 Map your catalog's "another writer won this version" error to `CommitResponse::Conflict { version:
 commit_metadata.version() }` rather than propagating it as an `Err`. Return other errors as
-`Err(...)`. Kernel classifies only `KernelError::IOError` as retryable (surfaced as
-`CommitResult::Retryable`); return `IOError` for transient storage failures and other variants for
-everything else. Do not disguise non-I/O errors as `IOError` to opt into retry semantics.
+`Err(...)`. Return errors through `delta_kernel::Error`. Kernel treats `Error::Kernel` containing
+`KernelError::IOError` as retryable, including backtrace wrappers, and surfaces
+`CommitResult::Retryable`. Propagate other errors unchanged; a Delta error with an I/O diagnostic
+source remains terminal.
 
 ### Step 3: Mark as catalog committer
 
@@ -225,7 +226,7 @@ impl Committer for MyCatalogCommitter {
         engine: &dyn Engine,
         actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
         commit_metadata: CommitMetadata,
-    ) -> KernelResult<CommitResponse> {
+    ) -> delta_kernel::Result<CommitResponse> {
         // 1. Stage: write actions to _staged_commits/
         let staged_path = commit_metadata.generate_staged_commit_path()?;
         let written_size = engine

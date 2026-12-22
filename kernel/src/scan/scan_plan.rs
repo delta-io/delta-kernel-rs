@@ -13,7 +13,6 @@ use super::state_info::StateInfo;
 use super::{PhysicalPredicate, Scan};
 #[cfg(test)]
 use crate::KernelError;
-use crate::KernelResult;
 use crate::action_reconciliation::file_metadata::PARTITION_VALUES_PARSED_FIELD as PARTITION_VALUES_PARSED;
 #[cfg(test)]
 use crate::action_reconciliation::file_metadata::STATS_FIELD as STATS;
@@ -36,6 +35,7 @@ use crate::schema::{
 use crate::transforms::{ExpressionTransform, transform_output_type};
 #[cfg(test)]
 use crate::utils::FoldWithOption as _;
+use crate::{KernelResult, Result};
 
 mod metadata_replay_base;
 
@@ -46,7 +46,7 @@ pub(super) use metadata_replay_base::MetadataReplayBase;
 const IS_ADD: &str = "is_add";
 
 impl<'a> MetadataPlanner<'a> {
-    pub(super) fn try_from_scan(scan: &'a Scan) -> KernelResult<Self> {
+    pub(super) fn try_from_scan(scan: &'a Scan) -> Result<Self> {
         let enable_metadata_filter =
             !scan.stats.synthesize_json || scan.state_info.physical_stats_output_schema().is_some();
         let stats_filter = enable_metadata_filter

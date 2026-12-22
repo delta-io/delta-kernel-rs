@@ -159,7 +159,7 @@ impl<S> Transaction<S, Declarative> {
     ///
     /// Staging does not execute the relation or validate its rows. See [`Declarative`] for
     /// relation lifetime requirements.
-    pub fn stage_file_additions_ref(&mut self, add_metadata: RelationRef) -> KernelResult<()> {
+    pub fn stage_file_additions_ref(&mut self, add_metadata: RelationRef) -> Result<()> {
         let actual = add_metadata.schema();
         let expected_stats = self.stats_schema()?;
         let input_stats = struct_column_schema(actual, STATS_NAME)?
@@ -168,7 +168,8 @@ impl<S> Transaction<S, Declarative> {
             return Err(KernelError::schema(format!(
                 "Unexpected staged schema: expected stats {expected_stats:?} \
                  to be a subset of {input_stats:?}"
-            )));
+            ))
+            .into());
         }
 
         // Use the validated input stats so the rest of the add schema must match exactly.
@@ -188,7 +189,8 @@ impl<S> Transaction<S, Declarative> {
             return Err(KernelError::schema(
                 "Unexpected staged schema; all staged adds must have the same stats schema \
                  and optional columns (tags and clusteringProvider)",
-            ));
+            )
+            .into());
         }
         adds.push(add_metadata);
         Ok(())
@@ -201,7 +203,7 @@ impl<S> Transaction<S, Declarative> {
         committer: &dyn Committer,
         actions: Vec<RelationRef>,
         commit_metadata: CommitMetadata,
-    ) -> (KernelResult<CommitResponse>, Duration) {
+    ) -> (Result<CommitResponse>, Duration) {
         let committer_start = Instant::now();
         let commit_response =
             committer.commit_declarative(engine, Box::new(actions.into_iter()), commit_metadata);
@@ -303,7 +305,7 @@ impl<S> Transaction<S, Declarative> {
         executor: &dyn PlanExecutor,
         stats_schema: &StructType,
         dv_updates: Option<&RelationRef>,
-    ) -> KernelResult<u64> {
+    ) -> Result<u64> {
         // TODO(#4632): Add a pre-commit check that compares the number of staged DV requests with
         // the number of matched updates and rejects missing scan files.
         let checks = self.file_action_checks()?;
@@ -317,12 +319,12 @@ impl<S> Transaction<S, Declarative> {
         let result: precommit::CheckResults = executor.execute_plan_into(plan)?;
         let num_dv_updates = result.num_dv_updates();
         precommit::validate_result(result, &checks)?;
-        num_dv_updates
+        num_dv_updates.map_err(Into::into)
     }
 
     /// Selects which pre-commit check should be run (based on the effective table configuration
     /// and transaction intent.)
-    fn file_action_checks(&self) -> KernelResult<CheckList> {
+    fn file_action_checks(&self) -> Result<CheckList> {
         let mut checks: CheckList = vec![
             Box::new(AddFileFieldsCheck),
             Box::new(RemoveFileFieldsCheck),
@@ -330,7 +332,7 @@ impl<S> Transaction<S, Declarative> {
         if self.staged_data_changes.has_removes()
             && self
                 .effective_table_config
-                .is_feature_enabled(&TableFeature::RowTracking)
+                .is_feature_enabled(&TableFeature::RowTracking)?
         {
             checks.push(Box::new(precommit::RemoveRowTrackingCheck));
         }
@@ -353,16 +355,16 @@ impl<S> Transaction<S, Declarative> {
         if self.data_change
             && self
                 .effective_table_config
-                .is_feature_enabled(&TableFeature::AppendOnly)
+                .is_feature_enabled(&TableFeature::AppendOnly)?
         {
             checks.push(Box::new(AppendOnlyCheck));
         }
 
         let require_row_tracking_metadata = self
             .effective_table_config
-            .should_assign_fresh_row_tracking_metadata();
+            .should_assign_fresh_row_tracking_metadata()?;
         // TODO(#4391): Require file-level statistics for clustered tables even without keys.
-        let include_adds = self.effective_table_config.requires_stats_num_records()
+        let include_adds = self.effective_table_config.requires_stats_num_records()?
             || require_row_tracking_metadata;
         let include_dvs = !self.staged_data_changes.dv_updates.is_empty();
         if include_adds || include_dvs {
@@ -457,24 +459,24 @@ impl Transaction<UpdateTable, Declarative> {
         &mut self,
         new_dv_descriptors: RelationRef,
         existing_data_files: RelationRef,
-    ) -> KernelResult<()> {
+    ) -> Result<()> {
         self.ensure_deletion_vectors_enabled()?;
         let actual = existing_data_files.schema();
         // TODO(#4630): Structured scans should emit file-level stats even with no indexed columns.
         let stats = struct_column_schema(actual, STATS_PARSED_NAME)?
             .ok_or_else(|| KernelError::schema("DV updates require structured stats_parsed"))?;
         if stats.field(NUM_RECORDS).map(StructField::data_type) != Some(&DataType::LONG) {
-            return Err(KernelError::schema(
-                "DV updates require LONG stats_parsed.numRecords",
-            ));
+            return Err(
+                KernelError::schema("DV updates require LONG stats_parsed.numRecords").into(),
+            );
         }
         if stats
             .field(TIGHT_BOUNDS)
             .is_some_and(|field| field.data_type() != &DataType::BOOLEAN)
         {
-            return Err(KernelError::schema(
-                "DV updates require BOOLEAN stats_parsed.tightBounds",
-            ));
+            return Err(
+                KernelError::schema("DV updates require BOOLEAN stats_parsed.tightBounds").into(),
+            );
         }
         let expected = scan_row_schema_with_parsed_columns(
             actual.contains(STATS_NAME),
@@ -487,7 +489,8 @@ impl Transaction<UpdateTable, Declarative> {
         {
             return Err(KernelError::schema(
                 "All DV updates must use the same stats_parsed schema",
-            ));
+            )
+            .into());
         }
         self.staged_data_changes
             .dv_updates
@@ -543,7 +546,9 @@ mod tests {
     use crate::transaction::data_layout::DataLayout;
     use crate::transaction::declarative::test_utils::stage_rows;
     use crate::transaction::test_utils::FailingCommitter;
-    use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
+    use crate::unit_test_utils::{
+        assert_kernel_error, assert_result_error_with_message, load_test_table,
+    };
 
     const EXACT_MISMATCH: Option<&str> = Some("Unexpected staged schema; expected StructType");
     const NOT_SUBSET: Option<&str> = Some("to be a subset of");
@@ -731,7 +736,7 @@ mod tests {
         let result = if is_add {
             txn.stage_file_additions_ref(candidate)
         } else {
-            txn.stage_file_removals_ref(candidate)
+            txn.stage_file_removals_ref(candidate).map_err(Into::into)
         };
 
         // THEN: Valid schemas are accepted and rejected refs leave the existing staging unchanged.
@@ -1162,7 +1167,7 @@ mod tests {
         } else {
             let error = result.unwrap_err();
             let is_partition_values_error = matches!(
-                error.without_backtrace(),
+                assert_kernel_error(&error).without_backtrace(),
                 KernelError::InvalidPartitionValues(_)
             );
             assert!(is_partition_values_error, "{error}");
@@ -1231,7 +1236,7 @@ mod tests {
         } else {
             let error = result.unwrap_err();
             let is_invalid_state = matches!(
-                error.without_backtrace(),
+                assert_kernel_error(&error).without_backtrace(),
                 KernelError::InvalidTransactionState(_)
             );
             assert!(is_invalid_state, "{error}");
@@ -1301,7 +1306,9 @@ mod tests {
         // THEN: only enabled tables require both values to be present and non-negative.
         if let Some(message) = error_when_enabled.filter(|_| enabled) {
             let error = result.unwrap_err();
-            let KernelError::InvalidTransactionState(detail) = error.without_backtrace() else {
+            let KernelError::InvalidTransactionState(detail) =
+                assert_kernel_error(&error).without_backtrace()
+            else {
                 panic!("Expected invalid transaction state, got {error}");
             };
             assert!(detail.contains("part.parquet"), "{detail}");

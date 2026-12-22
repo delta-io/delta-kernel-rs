@@ -1,5 +1,6 @@
 //! Commit metadata types for the committer module.
 
+#[cfg(any(test, feature = "test-utils"))]
 use std::collections::HashMap;
 
 use url::Url;
@@ -8,6 +9,7 @@ use crate::actions::{DomainMetadata, Metadata, Protocol};
 use crate::path::LogRoot;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::schema::schema_ref;
+use crate::table_properties::TableProperties;
 use crate::{KernelResult, Version};
 
 /// The type of commit operation being performed. This communicates to the committer whether this
@@ -261,9 +263,8 @@ impl CommitMetadata {
             .is_some_and(|features| features.iter().any(|f| f.as_ref() == feature_name))
     }
 
-    /// Get the raw metadata configuration for the effective metadata. Returns `None` if no
-    /// metadata is set.
-    pub fn metadata_configuration(&self) -> Option<&HashMap<String, String>> {
+    /// Returns the effective metadata's properties, or `None` if no metadata is set.
+    pub fn metadata_configuration(&self) -> Option<&TableProperties> {
         self.effective_metadata().ok().map(|m| m.configuration())
     }
 

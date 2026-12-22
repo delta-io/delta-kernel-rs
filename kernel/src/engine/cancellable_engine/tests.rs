@@ -19,13 +19,14 @@ use crate::transaction::create_table::create_table;
 use crate::transaction::data_layout::DataLayout;
 use crate::unit_test_utils::recording_reads::{Read, RecordingReads};
 use crate::unit_test_utils::{
-    CapturingReporter, TestCancellationToken, install_thread_local_metrics_reporter,
-    string_array_to_engine_data,
+    CapturingReporter, TestCancellationToken, assert_kernel_error,
+    install_thread_local_metrics_reporter, string_array_to_engine_data,
 };
 use crate::utils::try_parse_uri;
 use crate::{
     CancellationTokenRef, Engine, EngineData, Error, FileMeta, FileSlice, FilteredEngineData,
-    KernelError, KernelResult, KernelResultIterator, Snapshot, SnapshotReader, StorageHandler,
+    KernelError, KernelResult, KernelResultIterator, Result, Snapshot, SnapshotReader,
+    StorageHandler,
 };
 
 /// Handler entry point selected for a read.
@@ -626,7 +627,7 @@ fn post_build_metadata_reads_inherit_operation_token(
     if cancelled {
         reads.token.cancel();
     }
-    let load = |reader: &SnapshotReader<'_>, engine: &dyn Engine| -> KernelResult<()> {
+    let load = |reader: &SnapshotReader<'_>, engine: &dyn Engine| -> Result<()> {
         match read {
             MetadataRead::Domain => assert_eq!(
                 reader.get_domain_metadata("test", engine)?,
@@ -672,7 +673,13 @@ fn post_build_metadata_reads_inherit_operation_token(
         .with_cancellation_token(reads.token.clone() as CancellationTokenRef);
     let result = load(&reader, &engine);
     if cancelled {
-        assert!(matches!(result, Err(KernelError::Cancelled)), "{result:?}");
+        assert!(
+            matches!(
+                assert_kernel_error(result.as_ref().unwrap_err()).without_backtrace(),
+                KernelError::Cancelled
+            ),
+            "{result:?}"
+        );
     } else {
         result.unwrap();
     }
@@ -698,11 +705,23 @@ fn reader_cancellation_during_replay_persists_across_reads(
         .reader()
         .with_cancellation_token(reads.token.clone() as CancellationTokenRef);
     let result = reader.get_app_id_version("missing-app", &reads.engine());
-    assert!(matches!(result, Err(KernelError::Cancelled)), "{result:?}");
+    assert!(
+        matches!(
+            assert_kernel_error(result.as_ref().unwrap_err()).without_backtrace(),
+            KernelError::Cancelled
+        ),
+        "{result:?}"
+    );
     assert_eq!(reads.events.lock().unwrap().last(), Some(&boundary));
 
     let result = reader.get_app_id_version("missing-app", reads.inner.as_ref());
-    assert!(matches!(result, Err(KernelError::Cancelled)), "{result:?}");
+    assert!(
+        matches!(
+            assert_kernel_error(result.as_ref().unwrap_err()).without_backtrace(),
+            KernelError::Cancelled
+        ),
+        "{result:?}"
+    );
 }
 
 /// Checks that cancelling a JSON read after successful batches terminates its iterator.

@@ -232,7 +232,11 @@ mod geospatial_tests {
             )
             .build();
 
-        assert!(table_configuration.is_feature_enabled(&TableFeature::IcebergCompatV3));
+        assert!(
+            table_configuration
+                .is_feature_enabled(&TableFeature::IcebergCompatV3)
+                .unwrap()
+        );
         table_configuration
             .ensure_operation_supported(Operation::Scan)
             .unwrap();
@@ -600,7 +604,11 @@ mod type_change_tests {
             )
             .build();
 
-        assert!(table_configuration.is_feature_enabled(&TableFeature::IcebergCompatV3));
+        assert!(
+            table_configuration
+                .is_feature_enabled(&TableFeature::IcebergCompatV3)
+                .unwrap()
+        );
         let err = iceberg_compat_v3_type_changes_validation(&table_configuration)
             .unwrap_err()
             .to_string();

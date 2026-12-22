@@ -447,7 +447,7 @@ impl TableState {
     }
 
     /// Whether row tracking is enabled on the table.
-    pub fn is_row_tracking_enabled(&self) -> bool {
+    pub fn is_row_tracking_enabled(&self) -> Result<bool> {
         self.table_config
             .is_feature_enabled(&TableFeature::RowTracking)
     }

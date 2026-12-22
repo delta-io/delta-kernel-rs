@@ -36,6 +36,7 @@ use delta_kernel::parquet::schema::types::Type as ParquetType;
 use delta_kernel::path::ParsedLogPath;
 use delta_kernel::schema::{SchemaRef, StructType, schema_ref};
 use delta_kernel::table_features::ColumnMappingMode;
+use delta_kernel::table_properties::COLUMN_MAPPING_MODE_PROPERTY;
 use delta_kernel::transaction::{
     BoundWriteContext, CommitResult, Transaction, UpdateTableOperation,
 };
@@ -351,7 +352,8 @@ pub fn assert_column_mapping_mode(snapshot: &Snapshot, cm_mode: &str) -> ColumnM
     };
     let actual = snapshot
         .table_properties()
-        .column_mapping_mode
+        .get(&COLUMN_MAPPING_MODE_PROPERTY)
+        .unwrap()
         .expect("column mapping mode should be set");
     assert_eq!(actual, expected);
     actual

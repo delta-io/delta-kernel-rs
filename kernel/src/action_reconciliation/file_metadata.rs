@@ -21,9 +21,12 @@ use crate::expressions::{
 };
 use crate::schema::{DataType, SchemaRef, SchemaStructPatchBuilder, StructField, StructType};
 use crate::struct_patch::ProjectionStructPatchBuilder;
-use crate::table_properties::TableProperties;
+use crate::table_properties::{
+    CHECKPOINT_WRITE_STATS_AS_JSON_PROPERTY, CHECKPOINT_WRITE_STATS_AS_STRUCT_PROPERTY,
+    TableProperties,
+};
 use crate::utils::FoldWithOption as _;
-use crate::{KernelError, KernelResult};
+use crate::{KernelError, KernelResult, Result};
 
 pub(crate) const STATS_FIELD: &str = "stats";
 pub(crate) const PARTITION_VALUES_FIELD: &str = "partitionValues";
@@ -37,11 +40,13 @@ pub(crate) struct StatsTransformConfig {
 }
 
 impl StatsTransformConfig {
-    pub(crate) fn from_table_properties(properties: &TableProperties) -> Self {
-        Self {
-            write_stats_as_json: properties.should_write_stats_as_json(),
-            write_stats_as_struct: properties.should_write_stats_as_struct(),
-        }
+    pub(crate) fn from_table_properties(properties: &TableProperties) -> Result<Self> {
+        Ok(Self {
+            write_stats_as_json: properties
+                .get_effective(&CHECKPOINT_WRITE_STATS_AS_JSON_PROPERTY)?,
+            write_stats_as_struct: properties
+                .get_effective(&CHECKPOINT_WRITE_STATS_AS_STRUCT_PROPERTY)?,
+        })
     }
 }
 
@@ -299,19 +304,25 @@ mod tests {
     #[test]
     fn test_config_defaults() {
         // Default: writeStatsAsJson=true, writeStatsAsStruct=false (per protocol)
-        let props = TableProperties::default();
-        let config = StatsTransformConfig::from_table_properties(&props);
+        let props = std::collections::HashMap::new();
+        let config = StatsTransformConfig::from_table_properties(
+            &crate::table_properties::TableProperties::new(props.clone()),
+        )
+        .unwrap();
         assert!(config.write_stats_as_json);
         assert!(!config.write_stats_as_struct);
     }
 
     #[test]
     fn test_config_with_struct_enabled() {
-        let props = TableProperties {
-            checkpoint_write_stats_as_struct: Some(true),
-            ..Default::default()
-        };
-        let config = StatsTransformConfig::from_table_properties(&props);
+        let props = std::collections::HashMap::from([(
+            "delta.checkpoint.writeStatsAsStruct".into(),
+            "true".into(),
+        )]);
+        let config = StatsTransformConfig::from_table_properties(
+            &crate::table_properties::TableProperties::new(props.clone()),
+        )
+        .unwrap();
         assert!(config.write_stats_as_json);
         assert!(config.write_stats_as_struct);
     }

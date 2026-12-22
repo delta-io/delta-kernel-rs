@@ -114,8 +114,9 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::CheckpointWrite(_) => FFIKernelError::CheckpointWriteError,
             KernelError::EngineDataType(_) => FFIKernelError::EngineDataTypeError,
             KernelError::Extract(..) => FFIKernelError::ExtractError,
-            KernelError::Generic(_) => FFIKernelError::GenericError,
-            KernelError::GenericError { .. } => FFIKernelError::GenericError,
+            KernelError::Generic(_)
+            | KernelError::GenericError { .. }
+            | KernelError::InvalidTableProperty { .. } => FFIKernelError::GenericError,
             KernelError::CatalogError { .. } => FFIKernelError::CatalogError,
             KernelError::CommitRange(_) => FFIKernelError::CommitRangeError,
             KernelError::MaxCatalogVersion(_) => FFIKernelError::MaxCatalogVersionError,

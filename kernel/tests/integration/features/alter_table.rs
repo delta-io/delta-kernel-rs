@@ -16,6 +16,7 @@ use delta_kernel::schema::{
 };
 use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::ColumnMappingMode;
+use delta_kernel::table_properties::CHECKPOINT_INTERVAL_PROPERTY;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
@@ -346,7 +347,7 @@ fn max_column_id(snap: &Snapshot) -> Option<i64> {
     snap.table_configuration()
         .metadata()
         .configuration()
-        .get("delta.columnMapping.maxColumnId")
+        .get_raw("delta.columnMapping.maxColumnId")
         .and_then(|v| v.parse().ok())
 }
 
@@ -575,7 +576,7 @@ async fn add_columns_lifecycle(
                 .table_configuration()
                 .metadata()
                 .configuration()
-                .get("delta.columnMapping.maxColumnId")
+                .get_raw("delta.columnMapping.maxColumnId")
                 .is_none()
         );
     }
@@ -2088,17 +2089,26 @@ async fn alter_table_property_only_round_trips_user_and_config_props() -> delta_
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let props = reloaded.table_properties();
     assert_eq!(
-        props.unknown_properties.get("app.seed").map(String::as_str),
+        props
+            .unknown_properties()
+            .get("app.seed")
+            .map(String::as_str),
         Some("keep-me")
     );
     assert_eq!(
         props
-            .unknown_properties
+            .unknown_properties()
             .get("app.owner")
             .map(String::as_str),
         Some("kernel")
     );
-    assert_eq!(props.checkpoint_interval.map(|v| v.get()), Some(7));
+    assert_eq!(
+        props
+            .get(&CHECKPOINT_INTERVAL_PROPERTY)
+            .unwrap()
+            .map(|v| v.get()),
+        Some(7)
+    );
     Ok(())
 }
 
@@ -2121,7 +2131,7 @@ async fn alter_table_combines_add_column_and_property_add() -> delta_kernel::Res
     assert_eq!(
         reloaded
             .table_properties()
-            .unknown_properties
+            .unknown_properties()
             .get("app.owner")
             .map(String::as_str),
         Some("kernel")
@@ -2203,14 +2213,17 @@ async fn alter_table_property_removal_round_trips() -> delta_kernel::Result<()> 
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let props = reloaded.table_properties();
-    assert!(!props.unknown_properties.contains_key("app.owner"));
+    assert!(!props.unknown_properties().contains_key("app.owner"));
     assert_eq!(
-        props.unknown_properties.get("app.team").map(String::as_str),
+        props
+            .unknown_properties()
+            .get("app.team")
+            .map(String::as_str),
         Some("delta")
     );
     assert_eq!(
         props
-            .unknown_properties
+            .unknown_properties()
             .get("app.region")
             .map(String::as_str),
         Some("eu")

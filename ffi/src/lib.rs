@@ -4292,7 +4292,7 @@ mod tests {
         assert_eq!(visited.format_provider(), "parquet");
         assert_eq!(visited.format_options(), &to_map(format_options));
         assert_eq!(visited.created_time(), created_time);
-        assert_eq!(visited.configuration(), &to_map(configuration));
+        assert_eq!(visited.configuration(), &to_map(configuration).into());
 
         unsafe { free_snapshot(snap) };
         unsafe { free_engine(engine) };

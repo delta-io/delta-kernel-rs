@@ -287,7 +287,7 @@ impl StatsRead {
         let metadata = checkpoint.metadata();
         let configured_mode = metadata
             .configuration()
-            .get(COLUMN_MAPPING_MODE)
+            .get_raw(COLUMN_MAPPING_MODE)
             .and_then(|value| value.parse().ok());
         let mode = column_mapping_mode(checkpoint.protocol(), configured_mode);
         let physical_schema = metadata.parse_schema()?.make_physical(mode)?;

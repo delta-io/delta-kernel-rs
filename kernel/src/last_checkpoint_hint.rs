@@ -1564,7 +1564,7 @@ mod tests {
             .collect();
         assert_eq!(
             metadata.configuration(),
-            &expected_config,
+            &expected_config.clone().into(),
             "{table}: configuration"
         );
 

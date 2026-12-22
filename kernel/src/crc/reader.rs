@@ -8,7 +8,7 @@ use super::Crc;
 use crate::metrics::events::CRC_READ_COMPLETED_SPAN;
 use crate::metrics::{CrcReadFailureReason, SnapshotLoadMetricContext};
 use crate::path::{AsUrl as _, ParsedLogPath};
-use crate::{Engine, KernelError, KernelResult};
+use crate::{Engine, Error, KernelError, Result};
 
 /// Attempt to read and parse a CRC file.
 ///
@@ -37,7 +37,7 @@ pub(crate) fn try_read_crc_file(
     engine: &dyn Engine,
     crc_path: &ParsedLogPath,
     metric_context: &SnapshotLoadMetricContext,
-) -> KernelResult<Crc> {
+) -> Result<Crc> {
     let storage = engine.storage_handler();
     let url = crc_path.location.as_url().clone();
     let data = storage
@@ -61,10 +61,12 @@ pub(crate) fn read_crc_file_or_none(
     engine: &dyn Engine,
     crc_file: &ParsedLogPath,
     metric_context: &SnapshotLoadMetricContext,
-) -> KernelResult<Option<Arc<Crc>>> {
+) -> Result<Option<Arc<Crc>>> {
     match try_read_crc_file(engine, crc_file, metric_context) {
         Ok(crc) => Ok(Some(Arc::new(crc))),
-        Err(error) if matches!(error.without_backtrace(), KernelError::Cancelled) => Err(error),
+        Err(error) if matches!(&error, Error::Kernel(kernel_error) if matches!(kernel_error.without_backtrace(), KernelError::Cancelled)) => {
+            Err(error)
+        }
         Err(_) => Ok(None),
     }
 }
@@ -93,7 +95,6 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::KernelResultIterator;
     use crate::actions::{Format, Metadata, Protocol};
     use crate::engine::sync::SyncEngine;
     use crate::engine::{CancellableEngine, DelegatingEngine};
@@ -102,8 +103,10 @@ mod tests {
     use crate::table_features::TableFeature;
     use crate::unit_test_utils::recording_reads::RecordingReads;
     use crate::unit_test_utils::{
-        CapturingReporter, TestCancellationToken, install_thread_local_metrics_reporter,
+        CapturingReporter, TestCancellationToken, assert_kernel_error,
+        install_thread_local_metrics_reporter,
     };
+    use crate::{KernelResult, KernelResultIterator};
 
     fn test_table_root(dir: &str) -> url::Url {
         let path = std::fs::canonicalize(PathBuf::from(dir)).unwrap();
@@ -133,7 +136,13 @@ mod tests {
         let context = crc_read_context();
         let result = read_crc_file_or_none(&engine, &crc_path, &context);
         if cancelled {
-            assert!(matches!(result, Err(KernelError::Cancelled)), "{result:?}");
+            assert!(
+                matches!(
+                    assert_kernel_error(result.as_ref().unwrap_err()).without_backtrace(),
+                    KernelError::Cancelled
+                ),
+                "{result:?}"
+            );
         } else {
             assert_eq!(result.unwrap().map(|crc| crc.version), expected);
         }
@@ -337,8 +346,14 @@ mod tests {
         let result = read_crc_file_or_none(&engine, &crc_path, &context);
         if reason == CrcReadFailureReason::Cancelled {
             let error = result.unwrap_err();
-            assert!(matches!(error.without_backtrace(), KernelError::Cancelled));
-            assert_eq!(matches!(error, KernelError::Backtraced { .. }), backtraced);
+            assert!(matches!(
+                assert_kernel_error(&error).without_backtrace(),
+                KernelError::Cancelled
+            ));
+            assert_eq!(
+                matches!(assert_kernel_error(&error), KernelError::Backtraced { .. }),
+                backtraced
+            );
         } else {
             assert!(result.unwrap().is_none());
         }

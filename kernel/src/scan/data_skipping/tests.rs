@@ -1714,7 +1714,7 @@ fn count_selected(table_dir: &str, pred: PredicateRef) -> usize {
         .unwrap();
     scan.scan_metadata(engine.as_ref())
         .unwrap()
-        .collect::<Result<Vec<_>, _>>()
+        .collect::<std::result::Result<Vec<_>, _>>()
         .unwrap()
         .iter()
         .flat_map(|sm| sm.scan_files.selection_vector())

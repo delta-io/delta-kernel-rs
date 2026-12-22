@@ -99,7 +99,7 @@ pub(crate) fn validate_iceberg_compat_if_needed(
     validator: &IcebergCompatValidator,
     context: IcebergCompatValidationContext,
 ) -> Result<()> {
-    if !tc.is_feature_enabled(&validator.version.as_table_feature()) {
+    if !tc.is_feature_enabled(&validator.version.as_table_feature())? {
         return Ok(());
     }
     for check in validator.checks {

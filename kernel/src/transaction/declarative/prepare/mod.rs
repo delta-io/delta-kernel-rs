@@ -22,7 +22,7 @@ use crate::scan::log_replay::{STATS_NAME, STATS_PARSED_NAME};
 use crate::schema::{DataType, StructField, schema_ref};
 use crate::transaction::actions::build_remove_action_projection;
 use crate::transaction::{Declarative, NonfileCommitActions, Transaction};
-use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
+use crate::{Engine, KernelError, KernelResult, Result, Version, version_as_i64};
 
 /// Ordered commit action relations and the domain changes they contain.
 pub(super) struct CommitBatches {
@@ -38,16 +38,15 @@ impl<S> Transaction<S, Declarative> {
         executor: &dyn PlanExecutor,
         nonfile: &NonfileCommitActions,
         dv_updates: Option<&RelationRef>,
-    ) -> KernelResult<CommitBatches> {
+    ) -> Result<CommitBatches> {
         if self.is_adaptive_metadata_enabled() {
-            return Err(KernelError::unsupported(
-                "Declarative adaptive metadata actions",
-            ));
+            return Err(KernelError::unsupported("Declarative adaptive metadata actions").into());
         }
         if self.engine_commit_info.is_some() {
             return Err(KernelError::unsupported(
                 "EngineData commit info in declarative transactions",
-            ));
+            )
+            .into());
         }
 
         // Prepare row tracking metadata
@@ -118,10 +117,10 @@ impl<S> Transaction<S, Declarative> {
         engine: &dyn Engine,
         executor: &dyn PlanExecutor,
         commit_version: Version,
-    ) -> KernelResult<Option<RowTrackingInfo>> {
+    ) -> Result<Option<RowTrackingInfo>> {
         if !self
             .effective_table_config
-            .should_assign_fresh_row_tracking_metadata()
+            .should_assign_fresh_row_tracking_metadata()?
         {
             return Ok(None);
         }

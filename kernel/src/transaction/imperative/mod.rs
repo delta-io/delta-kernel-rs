@@ -61,7 +61,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// [CommitResult] with the following semantics:
     /// - Ok(CommitResult) for either success or a recoverable error (includes the failed
     ///   transaction in case of a conflict so the user can retry, etc.)
-    /// - Err(KernelError) indicates a non-retryable error (e.g. logic/validation error).
+    /// - `Err` indicates a non-retryable error (e.g. logic/validation error).
     ///
     /// `committer` performs the atomic commit. Catalog-managed tables require a catalog committer
     /// and path-based tables a non-catalog one, such as [`FileSystemCommitter`]. A retry of a
@@ -107,7 +107,9 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         self.validate_operation_compatibility()?;
         self.validate_commit()?;
         self.validate_removal_dependent_guards(self.staged_data_changes.num_dv_updates > 0)?;
-        self.validate_file_actions()?;
+        if self.has_data_file_actions() {
+            self.validate_file_actions()?;
+        }
 
         // === Action generation ===
         let NonfileCommitActions {
@@ -212,7 +214,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         committer: &dyn Committer,
         actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
         commit_metadata: CommitMetadata,
-    ) -> (KernelResult<CommitResponse>, Duration) {
+    ) -> (Result<CommitResponse>, Duration) {
         let committer_start = Instant::now();
         let commit_response = committer.commit(engine, actions, commit_metadata);
         (commit_response, committer_start.elapsed())
@@ -235,11 +237,11 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     }
 
     // Reject data-file removals / DV updates on appendOnly tables when `data_change` is true.
-    fn validate_append_only_semantics(&self) -> KernelResult<()> {
+    fn validate_append_only_semantics(&self) -> Result<()> {
         if !self.data_change
             || !self
                 .effective_table_config
-                .is_feature_enabled(&TableFeature::AppendOnly)
+                .is_feature_enabled(&TableFeature::AppendOnly)?
         {
             return Ok(());
         }
@@ -254,13 +256,13 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             !removes_data,
             KernelError::invalid_transaction_state(
                 "Append-only tables cannot remove files or update deletion vectors when data_change is true",
-            )
+            ).into()
         );
         Ok(())
     }
 
     /// Validates the rows and required fields in staged addFile, removeFile, and dv updates.
-    fn validate_file_actions(&self) -> KernelResult<()> {
+    fn validate_file_actions(&self) -> Result<()> {
         self.validate_append_only_semantics()?;
 
         // Validate protocol-required add-file statistics.
@@ -290,7 +292,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
 
         let row_tracking_enablement = if self
             .effective_table_config
-            .is_feature_enabled(&TableFeature::RowTracking)
+            .is_feature_enabled(&TableFeature::RowTracking)?
         {
             RowTrackingEnablement::Enabled
         } else {
@@ -323,7 +325,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         protocol: Option<&Protocol>,
         metadata: Option<&Metadata>,
         set_transactions: Vec<SetTransaction>,
-    ) -> KernelResult<CommitBatches> {
+    ) -> Result<CommitBatches> {
         let set_transaction_actions = (!set_transactions.is_empty()).then(|| {
             let rows = set_transactions.into_iter().map(|txn| vec![txn.into()]);
             engine
@@ -405,14 +407,11 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// Only add files are validated(remove files do not carry statistics).
     ///
     /// [`requires_stats_num_records`]: crate::table_configuration::TableConfiguration::requires_stats_num_records
-    fn validate_add_files_stats(
-        &self,
-        add_files: &[impl AsRef<dyn EngineData>],
-    ) -> KernelResult<()> {
+    fn validate_add_files_stats(&self, add_files: &[impl AsRef<dyn EngineData>]) -> Result<()> {
         if add_files.is_empty() {
             return Ok(());
         }
-        if self.effective_table_config.requires_stats_num_records() {
+        if self.effective_table_config.requires_stats_num_records()? {
             // TODO: Likely it's better to merge this with the clustering column validation below,
             // benchmark it and see if it's faster. If so, refactor this to do both validations in
             // one pass.
@@ -449,27 +448,30 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         &self,
         engine: &dyn Engine,
         commit_version: u64,
-    ) -> KernelResult<(EngineDataResultIterator, Option<RowTrackingDomainMetadata>)> {
-        // Note: this does not require delta.enableRowTracking=true. "supported" is sufficient
-        // for writers to assign row IDs.
-        let assign_fresh_row_tracking_metadata = self
-            .effective_table_config
-            .should_assign_fresh_row_tracking_metadata();
-
+    ) -> Result<(EngineDataResultIterator, Option<RowTrackingDomainMetadata>)> {
         if self.staged_data_changes.add_files_metadata.is_empty() {
-            // No files to add. For an empty CREATE TABLE with row tracking, emit the initial
-            // high water mark domain metadata (rowIdHighWaterMark = -1) so subsequent writes
-            // have a valid starting point. For all other empty commits (metadata-only, etc.),
-            // nothing row-tracking-related needs to be written.
-            let row_tracking_dm = (assign_fresh_row_tracking_metadata && self.is_create_table())
-                .then(RowTrackingDomainMetadata::initial);
+            let row_tracking_dm = if self.is_create_table()
+                && self
+                    .effective_table_config
+                    .should_assign_fresh_row_tracking_metadata()?
+            {
+                Some(RowTrackingDomainMetadata::initial())
+            } else {
+                None
+            };
             return Ok((Box::new(iter::empty()), row_tracking_dm));
         }
+
+        // Supporting row tracking is sufficient to assign row IDs.
+        let assign_fresh_row_tracking_metadata = self
+            .effective_table_config
+            .should_assign_fresh_row_tracking_metadata()?;
 
         let commit_version = version_as_i64(commit_version)?;
 
         if assign_fresh_row_tracking_metadata {
             self.generate_adds_with_row_tracking(engine, commit_version)
+                .map_err(Into::into)
         } else {
             let add_files_metadata = self.staged_data_changes.add_files_metadata.clone();
             let add_actions = build_add_actions(
@@ -703,7 +705,9 @@ mod tests {
     use crate::table_properties::APPEND_ONLY;
     use crate::transaction::create_table::create_table;
     use crate::transaction::operation::UpdateTableOperation;
-    use crate::unit_test_utils::{copy_test_table, create_valid_add_file_batch, test_schema_flat};
+    use crate::unit_test_utils::{
+        assert_kernel_error, copy_test_table, create_valid_add_file_batch, test_schema_flat,
+    };
     use crate::{
         EvaluationHandler, ExpressionEvaluator, KernelError, PredicateEvaluator, Result, Snapshot,
     };
@@ -1182,8 +1186,8 @@ mod tests {
         let result = txn.validate_append_only_semantics();
         if expected_error {
             assert!(matches!(
-                result,
-                Err(KernelError::InvalidTransactionState(_))
+                assert_kernel_error(&result.unwrap_err()).without_backtrace(),
+                KernelError::InvalidTransactionState(_)
             ));
         } else {
             result?;

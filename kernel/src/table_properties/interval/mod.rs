@@ -12,7 +12,7 @@ const NANOS_PER_SECOND: i128 = MICROS_PER_SECOND as i128 * NANOS_PER_MICROSECOND
 
 /// Why a retention interval could not be parsed.
 ///
-/// Snapshot construction, CREATE, and ALTER return interval validation failures through
+/// CREATE and ALTER return interval validation failures through
 /// [`crate::KernelError::ParseIntervalError`].
 /// Typed property reads retain key/value context through
 /// [`TablePropertyError`](crate::table_properties::TablePropertyError), wrapped as

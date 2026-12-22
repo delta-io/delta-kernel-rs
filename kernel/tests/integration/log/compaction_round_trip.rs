@@ -22,6 +22,7 @@ use delta_kernel::schema::{DataType, MetadataColumnSpec, StructField, schema_ref
 use delta_kernel::snapshot::IncrementalReplay;
 use delta_kernel::table_changes::TableChanges;
 use delta_kernel::table_features::TableFeature;
+use delta_kernel::table_properties::ENABLE_ROW_TRACKING_PROPERTY;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::{Engine, KernelResult, Snapshot};
 use futures::TryStreamExt;
@@ -940,7 +941,12 @@ fn scan_results_with_predicates(
     predicates: Vec<Option<PredicateRef>>,
 ) -> Result<Vec<ScanResult>, Box<dyn std::error::Error>> {
     let mut schema = snapshot.schema().as_ref().clone();
-    if snapshot.table_properties().enable_row_tracking == Some(true) {
+    if snapshot
+        .table_properties()
+        .get(&ENABLE_ROW_TRACKING_PROPERTY)
+        .unwrap()
+        == Some(true)
+    {
         schema = schema
             .add_metadata_column("row_id", MetadataColumnSpec::RowId)?
             .add_metadata_column("row_commit_version", MetadataColumnSpec::RowCommitVersion)?;

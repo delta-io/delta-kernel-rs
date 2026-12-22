@@ -40,7 +40,7 @@ use crate::schema::{
 };
 use crate::snapshot::IncrementalReplay;
 use crate::utils::require;
-use crate::{Engine, FileMeta, KernelError, KernelResult, RowVisitor, Version};
+use crate::{Engine, FileMeta, KernelError, KernelResult, Result, RowVisitor, Version};
 
 static REPLAY_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     // size is the only Add leaf the visitor reads, and it is required, so its presence marks
@@ -117,7 +117,7 @@ impl LogSegment {
         engine: &dyn Engine,
         in_memory_base: Option<&Arc<Crc>>,
         context: &SnapshotLoadMetricContext,
-    ) -> KernelResult<Option<Arc<Crc>>> {
+    ) -> Result<Option<Arc<Crc>>> {
         let preferred_disk_crc = self
             .listed
             .latest_crc_file
@@ -140,7 +140,7 @@ impl LogSegment {
         &self,
         engine: &dyn Engine,
         metric_context: &SnapshotLoadMetricContext,
-    ) -> KernelResult<Option<Arc<Crc>>> {
+    ) -> Result<Option<Arc<Crc>>> {
         self.pick_latest_base_crc(engine, /* in_memory_base */ None, metric_context)
     }
 

@@ -60,6 +60,14 @@ use crate::{
     Version,
 };
 
+/// Checks the public error envelope and returns the original kernel cause.
+pub(crate) fn assert_kernel_error(error: &Error) -> &KernelError {
+    let Error::Kernel(error) = error else {
+        panic!("expected a kernel error, got {error:?}");
+    };
+    error
+}
+
 /// Checks the public property error envelope and returns its typed input context.
 pub(crate) fn assert_table_property_error<E: StdError + 'static>(
     error: &Error,

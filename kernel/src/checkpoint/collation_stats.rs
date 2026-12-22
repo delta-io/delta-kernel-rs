@@ -865,10 +865,7 @@ mod tests {
         Ok(())
     }
 
-    fn checkpoint_writer(
-        snapshot: SnapshotRef,
-        engine: &dyn Engine,
-    ) -> KernelResult<CheckpointWriter> {
+    fn checkpoint_writer(snapshot: SnapshotRef, engine: &dyn Engine) -> Result<CheckpointWriter> {
         let schema_context = CheckpointWriter::checkpoint_schema_context(&snapshot, engine)?;
         let read_schema = build_checkpoint_read_schema(
             &schema_context.checkpoint_base_schema,

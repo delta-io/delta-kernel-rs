@@ -14,6 +14,7 @@ use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ColumnName, expr};
 use delta_kernel::schema::{DataType, StructType, schema_ref};
 use delta_kernel::table_features::{ColumnMappingMode, get_any_level_column_physical_name};
+use delta_kernel::table_properties::COLUMN_MAPPING_MODE_PROPERTY;
 use delta_kernel::{Predicate as Pred, Snapshot};
 use test_utils::{
     create_table_and_load_snapshot, read_actions_from_commit, test_table_setup,
@@ -155,7 +156,8 @@ async fn test_write_stats_for_complex_type_columns(
     // Resolve physical column names for stats JSON verification
     let cm = snapshot
         .table_properties()
-        .column_mapping_mode
+        .get(&COLUMN_MAPPING_MODE_PROPERTY)
+        .unwrap()
         .unwrap_or(ColumnMappingMode::None);
     let physical_name = |logical: &str| -> String {
         get_any_level_column_physical_name(

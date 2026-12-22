@@ -27,7 +27,7 @@ use crate::{Error, KernelError, Result};
 /// definition. The default constructor must also be pure and deterministic. Consumers enforce
 /// cross-property and operation requirements.
 ///
-/// Kernel's internal property collection caches stored parsing results. Typed defaults are
+/// [`TableProperties`](super::TableProperties) caches stored parsing results. Typed defaults are
 /// constructed only for absent keys, without parsing, caching, or adding stored entries.
 ///
 /// Declare definitions used with stored-value caching as `static` items: the cache uses their

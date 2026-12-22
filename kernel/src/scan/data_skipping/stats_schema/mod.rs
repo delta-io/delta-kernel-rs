@@ -464,7 +464,7 @@ mod tests {
     use crate::schema::schema;
     #[cfg(feature = "geo-type-in-dev")]
     use crate::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
-    use crate::table_properties::TableProperties;
+    use crate::table_properties::DataSkippingNumIndexedCols;
 
     #[cfg(feature = "geo-type-in-dev")]
     #[rstest]
@@ -474,14 +474,6 @@ mod tests {
     )))]
     fn test_geo_types_are_not_skipping_eligible(#[case] ptype: PrimitiveType) {
         assert!(!is_skipping_eligible_datatype(&ptype));
-    }
-
-    fn stats_config_from_table_properties(properties: &TableProperties) -> StatsConfig<'_> {
-        StatsConfig {
-            data_skipping_stats_columns: properties.data_skipping_stats_columns.as_deref(),
-            data_skipping_num_indexed_cols: properties.data_skipping_num_indexed_cols,
-            ..Default::default()
-        }
     }
 
     /// Builds an expected stats schema from the given null count and min/max nested schemas.
@@ -497,16 +489,10 @@ mod tests {
 
     #[test]
     fn test_stats_schema_simple() {
-        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
+        let config = StatsConfig::default();
         let file_schema = schema! { nullable "id": LONG };
 
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            None,
-        )
-        .unwrap();
+        let stats_schema = expected_stats_schema(&file_schema, &config, None, None).unwrap();
         let expected = expected_stats(file_schema.clone(), file_schema);
 
         assert_eq!(&expected, &stats_schema);
@@ -514,7 +500,7 @@ mod tests {
 
     #[test]
     fn test_stats_schema_nested() {
-        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
+        let config = StatsConfig::default();
 
         let file_schema = schema! {
             not_null "id": LONG,
@@ -523,13 +509,7 @@ mod tests {
                 nullable "age": INTEGER,
             },
         };
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            None,
-        )
-        .unwrap();
+        let stats_schema = expected_stats_schema(&file_schema, &config, None, None).unwrap();
 
         // Expected result: The stats schema should maintain the nested structure
         // but make all fields nullable
@@ -547,7 +527,7 @@ mod tests {
 
     #[test]
     fn test_stats_schema_with_non_eligible_field() {
-        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
+        let config = StatsConfig::default();
 
         // Create a nested logical schema with:
         // - top-level field "id" (LONG) - eligible for data skipping
@@ -565,13 +545,7 @@ mod tests {
             },
         };
 
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            None,
-        )
-        .unwrap();
+        let stats_schema = expected_stats_schema(&file_schema, &config, None, None).unwrap();
 
         // nullCount includes array fields (tags) as leaf columns
         let expected_null = schema! {
@@ -598,11 +572,11 @@ mod tests {
 
     #[test]
     fn test_stats_schema_col_names() {
-        let properties = TableProperties::try_from_iter([(
-            "delta.dataSkippingStatsColumns".to_string(),
-            "`user.info`.name".to_string(),
-        )])
-        .unwrap();
+        let stats_columns = [ColumnName::new(["user.info", "name"])];
+        let config = StatsConfig {
+            data_skipping_stats_columns: Some(&stats_columns),
+            ..Default::default()
+        };
 
         let file_schema = schema! {
             nullable "id": LONG,
@@ -612,13 +586,7 @@ mod tests {
             },
         };
 
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            None,
-        )
-        .unwrap();
+        let stats_schema = expected_stats_schema(&file_schema, &config, None, None).unwrap();
 
         let expected_fields = schema! {
             nullable "user.info": {
@@ -638,11 +606,11 @@ mod tests {
     fn test_stats_schema_stats_columns_with_complex_types() {
         // When dataSkippingStatsColumns explicitly names a complex type column, only that
         // column (plus any other named columns) should appear in the stats schema.
-        let properties = TableProperties::try_from_iter([(
-            "delta.dataSkippingStatsColumns".to_string(),
-            "id,tags".to_string(),
-        )])
-        .unwrap();
+        let stats_columns = [column_name!("id"), column_name!("tags")];
+        let config = StatsConfig {
+            data_skipping_stats_columns: Some(&stats_columns),
+            ..Default::default()
+        };
 
         let file_schema = schema! {
             nullable "id": LONG,
@@ -651,13 +619,7 @@ mod tests {
             nullable "name": STRING,
         };
 
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            None,
-        )
-        .unwrap();
+        let stats_schema = expected_stats_schema(&file_schema, &config, None, None).unwrap();
 
         // nullCount: only id and tags (explicitly requested)
         let expected_null_count = schema! {
@@ -675,24 +637,17 @@ mod tests {
 
     #[test]
     fn test_stats_schema_n_cols() {
-        let properties = TableProperties::try_from_iter([(
-            "delta.dataSkippingNumIndexedCols".to_string(),
-            "1".to_string(),
-        )])
-        .unwrap();
+        let config = StatsConfig {
+            data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::NumColumns(1)),
+            ..Default::default()
+        };
 
         let logical_schema = schema! {
             nullable "name": STRING,
             nullable "age": INTEGER,
         };
 
-        let stats_schema = expected_stats_schema(
-            &logical_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            None,
-        )
-        .unwrap();
+        let stats_schema = expected_stats_schema(&logical_schema, &config, None, None).unwrap();
 
         let expected_fields = schema! { nullable "name": STRING };
         let null_count = NullCountStatsTransform
@@ -706,7 +661,7 @@ mod tests {
 
     #[test]
     fn test_stats_schema_different_fields_in_null_vs_minmax() {
-        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
+        let config = StatsConfig::default();
 
         // Create a schema with fields that have different eligibility for min/max vs null count
         // - "id" (LONG) - eligible for both null count and min/max
@@ -720,13 +675,7 @@ mod tests {
             nullable "duration": INTERVAL_DAY_TIME,
         };
 
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            None,
-        )
-        .unwrap();
+        let stats_schema = expected_stats_schema(&file_schema, &config, None, None).unwrap();
 
         // Expected nullCount schema: all fields converted to LONG
         let expected_null_count = schema! {
@@ -746,7 +695,7 @@ mod tests {
 
     #[test]
     fn test_stats_schema_nested_different_fields_in_null_vs_minmax() {
-        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
+        let config = StatsConfig::default();
 
         // Create a nested schema where some nested fields are eligible for min/max and others
         // aren't
@@ -761,13 +710,7 @@ mod tests {
             nullable "is_deleted": BOOLEAN,
         };
 
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            None,
-        )
-        .unwrap();
+        let stats_schema = expected_stats_schema(&file_schema, &config, None, None).unwrap();
 
         // Expected nullCount schema: all fields converted to LONG, maintaining structure
         let expected_null_count = schema! {
@@ -797,7 +740,7 @@ mod tests {
 
     #[test]
     fn test_stats_schema_only_non_eligible_fields() {
-        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
+        let config = StatsConfig::default();
 
         // Create a schema with only fields that are NOT eligible for min/max skipping
         let file_schema = schema! {
@@ -807,13 +750,7 @@ mod tests {
             nullable "tags": [ not_null STRING ],
         };
 
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            None,
-        )
-        .unwrap();
+        let stats_schema = expected_stats_schema(&file_schema, &config, None, None).unwrap();
 
         // nullCount includes all selected non-struct fields
         let expected_null_count = schema! {
@@ -834,26 +771,24 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::num_indexed_cols("delta.dataSkippingNumIndexedCols", "1")]
-    #[case::stats_columns("delta.dataSkippingStatsColumns", "iv")]
+    #[case::num_indexed_cols(Some(DataSkippingNumIndexedCols::NumColumns(1)), None)]
+    #[case::stats_columns(None, Some(vec![column_name!("iv")]))]
     fn test_interval_stats_respect_column_selection(
         #[values(DataType::INTERVAL_YEAR_MONTH, DataType::INTERVAL_DAY_TIME)] interval: DataType,
-        #[case] property_name: &str,
-        #[case] property_value: &str,
+        #[case] num_indexed_cols: Option<DataSkippingNumIndexedCols>,
+        #[case] stats_columns: Option<Vec<ColumnName>>,
     ) {
-        let properties = TableProperties::try_from_iter([(property_name, property_value)]).unwrap();
+        let config = StatsConfig {
+            data_skipping_num_indexed_cols: num_indexed_cols,
+            data_skipping_stats_columns: stats_columns.as_deref(),
+            ..Default::default()
+        };
         let file_schema = schema! {
             nullable "iv": (interval),
             nullable "value": LONG,
         };
 
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            None,
-        )
-        .unwrap();
+        let stats_schema = expected_stats_schema(&file_schema, &config, None, None).unwrap();
 
         let expected = schema! {
             nullable NUM_RECORDS: LONG,
@@ -872,11 +807,10 @@ mod tests {
         // With a limit of 3, if we have: array, map, variant, col1, col2
         // We should get nullCount for the 3 complex types (the first 3 leaf columns),
         // and col1/col2 are excluded by the limit.
-        let properties = TableProperties::try_from_iter([(
-            "delta.dataSkippingNumIndexedCols".to_string(),
-            "3".to_string(),
-        )])
-        .unwrap();
+        let config = StatsConfig {
+            data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::NumColumns(3)),
+            ..Default::default()
+        };
 
         let file_schema = schema! {
             nullable "tags": [ not_null STRING ],
@@ -886,13 +820,7 @@ mod tests {
             nullable "col2": STRING,
         };
 
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            None,
-        )
-        .unwrap();
+        let stats_schema = expected_stats_schema(&file_schema, &config, None, None).unwrap();
 
         // nullCount includes array, map, and variant (the first 3 leaf columns).
         // col1/col2 are excluded by the limit.
@@ -916,7 +844,6 @@ mod tests {
     /// `nullCount` stays a scalar LONG whether or not variant min/max is enabled.
     #[test]
     fn test_stats_schema_variant_min_max_is_opt_in() {
-        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "v": unshredded_variant(),
@@ -924,7 +851,7 @@ mod tests {
         let stats_schema = |variant_min_max| {
             let config = StatsConfig {
                 variant_min_max,
-                ..stats_config_from_table_properties(&properties)
+                ..Default::default()
             };
             expected_stats_schema(&file_schema, &config, None, None).unwrap()
         };
@@ -949,15 +876,8 @@ mod tests {
         );
     }
 
-    fn stats_schema_for(schema: &StructType, properties: &[(&str, &str)]) -> StructType {
-        let properties = TableProperties::try_from_iter(properties.iter().copied()).unwrap();
-        expected_stats_schema(
-            schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            None,
-        )
-        .unwrap()
+    fn stats_schema_for(schema: &StructType, config: &StatsConfig<'_>) -> StructType {
+        expected_stats_schema(schema, config, None, None).unwrap()
     }
 
     /// A `file` column's statistics are a plain struct of its sub-fields: `nullCount` covers all
@@ -989,7 +909,7 @@ mod tests {
             },
         };
         assert_eq!(
-            stats_schema_for(&schema, &[]),
+            stats_schema_for(&schema, &StatsConfig::default()),
             expected_stats(null_count, min_max)
         );
     }
@@ -1003,7 +923,13 @@ mod tests {
             StructField::nullable("f", DataType::file_type()),
             StructField::nullable("name", DataType::STRING),
         ]);
-        let stats = stats_schema_for(&schema, &[("delta.dataSkippingNumIndexedCols", "3")]);
+        let stats = stats_schema_for(
+            &schema,
+            &StatsConfig {
+                data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::NumColumns(3)),
+                ..Default::default()
+            },
+        );
         assert_eq!(
             stats,
             expected_stats(
@@ -1032,7 +958,13 @@ mod tests {
             StructField::nullable("x", DataType::LONG),
             StructField::nullable("y", DataType::LONG),
         ]);
-        let stats = stats_schema_for(&schema, &[("delta.dataSkippingNumIndexedCols", "3")]);
+        let stats = stats_schema_for(
+            &schema,
+            &StatsConfig {
+                data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::NumColumns(3)),
+                ..Default::default()
+            },
+        );
         assert_eq!(
             stats,
             expected_stats(
@@ -1052,7 +984,13 @@ mod tests {
         ]);
         let stats = stats_schema_for(
             &schema,
-            &[("delta.dataSkippingStatsColumns", "f.size,f.checksum")],
+            &StatsConfig {
+                data_skipping_stats_columns: Some(&[
+                    column_name!("f.size"),
+                    column_name!("f.checksum"),
+                ]),
+                ..Default::default()
+            },
         );
         assert_eq!(
             stats,
@@ -1062,7 +1000,13 @@ mod tests {
             )
         );
 
-        let stats = stats_schema_for(&schema, &[("delta.dataSkippingStatsColumns", "f.inline")]);
+        let stats = stats_schema_for(
+            &schema,
+            &StatsConfig {
+                data_skipping_stats_columns: Some(&[column_name!("f.inline")]),
+                ..Default::default()
+            },
+        );
         assert_eq!(
             stats,
             schema! {
@@ -1084,7 +1028,13 @@ mod tests {
             ),
             StructField::nullable("a", ArrayType::new(DataType::file_type(), true)),
         ]);
-        let stats = stats_schema_for(&schema, &[("delta.dataSkippingStatsColumns", "s.f.size,a")]);
+        let stats = stats_schema_for(
+            &schema,
+            &StatsConfig {
+                data_skipping_stats_columns: Some(&[column_name!("s.f.size"), column_name!("a")]),
+                ..Default::default()
+            },
+        );
         assert_eq!(
             stats,
             expected_stats(
@@ -1182,11 +1132,10 @@ mod tests {
         // Validates that a complex type consuming a slot causes a subsequent primitive to
         // be excluded. With limit=2: id (long), tags (array), name (string), only id and
         // tags get stats, name is excluded.
-        let properties = TableProperties::try_from_iter([(
-            "delta.dataSkippingNumIndexedCols".to_string(),
-            "2".to_string(),
-        )])
-        .unwrap();
+        let config = StatsConfig {
+            data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::NumColumns(2)),
+            ..Default::default()
+        };
 
         let file_schema = schema! {
             nullable "id": LONG,
@@ -1194,13 +1143,7 @@ mod tests {
             nullable "name": STRING,
         };
 
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            None,
-        )
-        .unwrap();
+        let stats_schema = expected_stats_schema(&file_schema, &config, None, None).unwrap();
 
         // nullCount: id and tags (first 2 leaf columns). name is excluded.
         let expected_null_count = schema! {
@@ -1220,7 +1163,7 @@ mod tests {
 
     #[test]
     fn test_stats_column_names_default() {
-        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
+        let config = StatsConfig::default();
 
         let file_schema = schema! {
             nullable "id": LONG,
@@ -1230,7 +1173,6 @@ mod tests {
             },
         };
 
-        let config = stats_config_from_table_properties(&properties);
         let columns = stats_column_names(&file_schema, &config, None);
 
         // With default settings, all leaf columns should be included
@@ -1246,11 +1188,10 @@ mod tests {
 
     #[test]
     fn test_stats_column_names_with_num_indexed_cols() {
-        let properties = TableProperties::try_from_iter([(
-            "delta.dataSkippingNumIndexedCols".to_string(),
-            "2".to_string(),
-        )])
-        .unwrap();
+        let config = StatsConfig {
+            data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::NumColumns(2)),
+            ..Default::default()
+        };
 
         let file_schema = schema! {
             nullable "a": LONG,
@@ -1259,7 +1200,6 @@ mod tests {
             nullable "d": DOUBLE,
         };
 
-        let config = stats_config_from_table_properties(&properties);
         let columns = stats_column_names(&file_schema, &config, None);
 
         // Only first 2 columns should be included
@@ -1268,11 +1208,11 @@ mod tests {
 
     #[test]
     fn test_stats_column_names_with_stats_columns() {
-        let properties = TableProperties::try_from_iter([(
-            "delta.dataSkippingStatsColumns".to_string(),
-            "id,user.age".to_string(),
-        )])
-        .unwrap();
+        let stats_columns = [column_name!("id"), column_name!("user.age")];
+        let config = StatsConfig {
+            data_skipping_stats_columns: Some(&stats_columns),
+            ..Default::default()
+        };
 
         let file_schema = schema! {
             nullable "id": LONG,
@@ -1283,7 +1223,6 @@ mod tests {
             nullable "extra": STRING,
         };
 
-        let config = stats_config_from_table_properties(&properties);
         let columns = stats_column_names(&file_schema, &config, None);
 
         // Only specified columns should be included (user.name and extra excluded)
@@ -1292,7 +1231,7 @@ mod tests {
 
     #[test]
     fn test_stats_column_names_includes_complex_types() {
-        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
+        let config = StatsConfig::default();
 
         let file_schema = schema! {
             nullable "id": LONG,
@@ -1302,7 +1241,6 @@ mod tests {
             nullable "name": STRING,
         };
 
-        let config = stats_config_from_table_properties(&properties);
         let columns = stats_column_names(&file_schema, &config, None);
 
         // Array, Map, and Variant are leaf columns and included in the stats column list
@@ -1323,11 +1261,10 @@ mod tests {
     #[test]
     fn test_stats_schema_with_clustering_past_limit() {
         // Test that clustering columns are included in stats schema even when past the limit
-        let properties = TableProperties::try_from_iter([(
-            "delta.dataSkippingNumIndexedCols".to_string(),
-            "1".to_string(),
-        )])
-        .unwrap();
+        let config = StatsConfig {
+            data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::NumColumns(1)),
+            ..Default::default()
+        };
 
         let file_schema = schema! {
             nullable "a": LONG,
@@ -1337,13 +1274,8 @@ mod tests {
 
         // "c" is a clustering column, should be included even though limit is 1
         let clustering_columns = vec![column_name!("c")];
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            Some(&clustering_columns),
-            None,
-        )
-        .unwrap();
+        let stats_schema =
+            expected_stats_schema(&file_schema, &config, Some(&clustering_columns), None).unwrap();
 
         // Only "a" (first column) and "c" (clustering) should be included
         let expected_null_count = schema! {
@@ -1364,7 +1296,7 @@ mod tests {
 
     #[test]
     fn test_requested_filters_to_single_column() {
-        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
+        let config = StatsConfig::default();
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "name": STRING,
@@ -1372,13 +1304,8 @@ mod tests {
         };
 
         let columns = [column_name!("id")];
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            Some(&columns),
-        )
-        .unwrap();
+        let stats_schema =
+            expected_stats_schema(&file_schema, &config, None, Some(&columns)).unwrap();
 
         let expected_nested = schema! { nullable "id": LONG };
 
@@ -1390,19 +1317,13 @@ mod tests {
     #[test]
     fn test_none_requested_returns_full_schema() {
         // None for requested_columns means no output filtering — include all columns
-        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
+        let config = StatsConfig::default();
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "name": STRING,
         };
 
-        let with_none = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            None,
-        )
-        .unwrap();
+        let with_none = expected_stats_schema(&file_schema, &config, None, None).unwrap();
 
         // Should include both columns
         let min_values = with_none.field(MIN_VALUES).expect("should have minValues");
@@ -1417,8 +1338,10 @@ mod tests {
     #[test]
     fn test_requested_column_outside_limit_excluded() {
         // requested_columns alone does NOT bypass the column limit — only required_columns does
-        let properties =
-            TableProperties::try_from_iter([("delta.dataSkippingNumIndexedCols", "1")]).unwrap();
+        let config = StatsConfig {
+            data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::NumColumns(1)),
+            ..Default::default()
+        };
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "name": STRING,
@@ -1426,13 +1349,8 @@ mod tests {
 
         // "name" is outside the limit (limit is 1), and is only requested, not required
         let columns = [column_name!("name")];
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            Some(&columns),
-        )
-        .unwrap();
+        let stats_schema =
+            expected_stats_schema(&file_schema, &config, None, Some(&columns)).unwrap();
 
         // No data columns pass both filters, so only numRecords + tightBounds
         let expected = schema! {
@@ -1447,21 +1365,18 @@ mod tests {
     fn test_required_bypasses_limit_with_requested_filter() {
         // When a column is both required AND requested, it bypasses the limit and
         // appears in the output. This is the pattern used by the read path.
-        let properties =
-            TableProperties::try_from_iter([("delta.dataSkippingNumIndexedCols", "1")]).unwrap();
+        let config = StatsConfig {
+            data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::NumColumns(1)),
+            ..Default::default()
+        };
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "name": STRING,
         };
 
         let columns = [column_name!("name")];
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            Some(&columns),
-            Some(&columns),
-        )
-        .unwrap();
+        let stats_schema =
+            expected_stats_schema(&file_schema, &config, Some(&columns), Some(&columns)).unwrap();
 
         let expected_nested = schema! { nullable "name": STRING };
         let expected_null = schema! { nullable "name": LONG };
@@ -1476,8 +1391,10 @@ mod tests {
         // With num_indexed_cols=2, "id" and "name" are within the limit.
         // requested_columns=["name"] filters the output to just "name",
         // but "id" still counts toward the limit (so "value" stays excluded).
-        let properties =
-            TableProperties::try_from_iter([("delta.dataSkippingNumIndexedCols", "2")]).unwrap();
+        let config = StatsConfig {
+            data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::NumColumns(2)),
+            ..Default::default()
+        };
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "name": STRING,
@@ -1485,13 +1402,8 @@ mod tests {
         };
 
         let columns = [column_name!("name")];
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            Some(&columns),
-        )
-        .unwrap();
+        let stats_schema =
+            expected_stats_schema(&file_schema, &config, None, Some(&columns)).unwrap();
 
         // Only "name" appears in the output (filtered), even though "id" counted toward the limit
         let expected_nested = schema! { nullable "name": STRING };
@@ -1504,7 +1416,7 @@ mod tests {
 
     #[test]
     fn test_multiple_requested_columns() {
-        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
+        let config = StatsConfig::default();
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "name": STRING,
@@ -1512,13 +1424,8 @@ mod tests {
         };
 
         let columns = [column_name!("id"), column_name!("name")];
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            Some(&columns),
-        )
-        .unwrap();
+        let stats_schema =
+            expected_stats_schema(&file_schema, &config, None, Some(&columns)).unwrap();
 
         let expected_nested = schema! {
             nullable "id": LONG,
@@ -1536,7 +1443,7 @@ mod tests {
 
     #[test]
     fn test_nested_requested_column() {
-        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
+        let config = StatsConfig::default();
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "user": {
@@ -1546,13 +1453,8 @@ mod tests {
         };
 
         let columns = [column_name!("user.name")];
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            Some(&columns),
-        )
-        .unwrap();
+        let stats_schema =
+            expected_stats_schema(&file_schema, &config, None, Some(&columns)).unwrap();
 
         let expected_nested = schema! {
             nullable "user": {
@@ -1572,7 +1474,7 @@ mod tests {
 
     #[test]
     fn test_empty_requested_columns() {
-        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
+        let config = StatsConfig::default();
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "name": STRING,
@@ -1580,27 +1482,16 @@ mod tests {
 
         // Empty columns list should return the full schema (same as None)
         let columns: [ColumnName; 0] = [];
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            Some(&columns),
-        )
-        .unwrap();
-        let full_stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            None,
-        )
-        .unwrap();
+        let stats_schema =
+            expected_stats_schema(&file_schema, &config, None, Some(&columns)).unwrap();
+        let full_stats_schema = expected_stats_schema(&file_schema, &config, None, None).unwrap();
 
         assert_eq!(&full_stats_schema, &stats_schema);
     }
 
     #[test]
     fn test_mixed_nested_and_top_requested() {
-        let properties = TableProperties::try_from_iter([("key", "value")]).unwrap();
+        let config = StatsConfig::default();
         let file_schema = schema! {
             nullable "id": LONG,
             nullable "user": {
@@ -1611,13 +1502,8 @@ mod tests {
         };
 
         let columns = [column_name!("id"), column_name!("user.age")];
-        let stats_schema = expected_stats_schema(
-            &file_schema,
-            &stats_config_from_table_properties(&properties),
-            None,
-            Some(&columns),
-        )
-        .unwrap();
+        let stats_schema =
+            expected_stats_schema(&file_schema, &config, None, Some(&columns)).unwrap();
 
         let expected_nested = schema! {
             nullable "id": LONG,

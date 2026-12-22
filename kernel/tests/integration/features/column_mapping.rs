@@ -124,7 +124,9 @@ async fn column_mapping_support_matrix(
     // Enablement tracks support here: the mode property is set, so a supported feature is enabled
     // and an unsupported one is not.
     assert_eq!(
-        table_config.is_feature_enabled(&TableFeature::ColumnMapping),
+        table_config
+            .is_feature_enabled(&TableFeature::ColumnMapping)
+            .unwrap(),
         expected_supported,
     );
     // The logical schema always reports display names, whatever the reader-list shape.

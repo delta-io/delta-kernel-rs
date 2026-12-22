@@ -18,6 +18,7 @@ use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt as _};
 use delta_kernel::scan::StatsOptions;
 use delta_kernel::schema::{DataType, MetadataValue, StructField, schema, schema_ref};
 use delta_kernel::table_features::{ColumnMappingMode, get_any_level_column_physical_name};
+use delta_kernel::table_properties::COLUMN_MAPPING_MODE_PROPERTY;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::{Engine, FileMeta, Snapshot};
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
@@ -80,7 +81,8 @@ async fn test_column_mapping_write(
     // Get physical field paths for stats verification (top-level and nested)
     let cm = latest_snapshot
         .table_properties()
-        .column_mapping_mode
+        .get(&COLUMN_MAPPING_MODE_PROPERTY)
+        .unwrap()
         .unwrap_or(ColumnMappingMode::None);
     let row_number_physical = get_any_level_column_physical_name(
         latest_snapshot.schema().as_ref(),
@@ -336,7 +338,8 @@ async fn test_column_mapping_partitioned_write(
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let cm = snapshot
         .table_properties()
-        .column_mapping_mode
+        .get(&COLUMN_MAPPING_MODE_PROPERTY)
+        .unwrap()
         .unwrap_or(ColumnMappingMode::None);
     let physical_name = get_any_level_column_physical_name(
         snapshot.schema().as_ref(),
@@ -521,7 +524,13 @@ async fn test_read_and_append_tolerates_stale_column_mapping_when_disabled()
 
     // Snapshot load succeeds and reports column mapping disabled.
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    assert_eq!(snapshot.table_properties().column_mapping_mode, None);
+    assert_eq!(
+        snapshot
+            .table_properties()
+            .get(&COLUMN_MAPPING_MODE_PROPERTY)
+            .unwrap(),
+        None
+    );
     // The `value` column resolves by its logical name, not the stale physical name.
     let physical_name = get_any_level_column_physical_name(
         snapshot.schema().as_ref(),
