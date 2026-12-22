@@ -182,15 +182,21 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// # New fields
     ///
-    /// A new field must have its column mapping ID and physical name. The ID must be larger than
-    /// `delta.columnMapping.maxColumnId`. Kernel raises `maxColumnId` to cover the new IDs. The
-    /// physical name must not be used by the current schema or by row tracking. The caller must
-    /// also make sure that no older version of the table used it, because Kernel does not check
-    /// this. If a new field uses the physical name of a dropped column, it can read the old data
-    /// of that column.
+    /// A new field can have a column mapping ID and a physical name, or neither. A field with
+    /// only one of them fails.
     ///
-    /// A new field, and each field nested in it, cannot have defaults, generation expressions,
-    /// identity, invariants, nested IDs, or `delta.typeChanges`.
+    /// - With neither: Kernel gives it an unused ID that is larger than all IDs in the table and in
+    ///   `schema`, and a `col-<uuid>` physical name. It is a new column even if a current column
+    ///   has the same name: that column is dropped, and its data cannot be read through the new
+    ///   field.
+    /// - With both: the ID must be larger than `delta.columnMapping.maxColumnId`. The physical name
+    ///   must not be used by the current schema or by row tracking. Kernel does not check older
+    ///   versions of the table, so the caller must make sure none of them used it: a new field with
+    ///   the physical name of a dropped column can read that column's old data.
+    ///
+    /// Kernel raises `maxColumnId` to cover the new IDs. A new field, and each field nested in
+    /// it, cannot have defaults, generation expressions, identity, invariants, nested IDs, or
+    /// `delta.typeChanges`.
     ///
     /// # Type widening
     ///
