@@ -21,7 +21,7 @@ use delta_kernel::snapshot::{Snapshot, SnapshotRef};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{Transaction, UpdateTable, UpdateTableOperation};
-use delta_kernel::{Engine, KernelError, Result};
+use delta_kernel::{Engine, Error, KernelError, Result};
 use rstest::rstest;
 use serde_json::{Value, json};
 use test_utils::delta_kernel_default_engine::DefaultEngine;
@@ -771,10 +771,6 @@ fn add_timestamp_ntz_without_feature(schema: &StructType, max_id: i64) -> Struct
     )
 }
 
-fn add_not_null(schema: &StructType, max_id: i64) -> StructType {
-    with_field_appended(schema, new_field("c", DataType::STRING, false, max_id + 1))
-}
-
 fn add_id_not_above_max(schema: &StructType, _max_id: i64) -> StructType {
     // The schema does not use ID 0, but 0 is not larger than the maximum ID. A dropped column
     // can leave an ID like this.
@@ -907,9 +903,56 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 }
 
 #[rstest]
+#[case::top_level(false, "c")]
+#[case::nested(true, "s.c")]
+#[tokio::test]
+async fn with_schema_rejects_non_nullable_additions(
+    #[case] nested: bool,
+    #[case] expected_path: &str,
+) -> Result<()> {
+    // GIVEN: The target adds a required column to an existing struct or to the table root.
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot = cm_table(&table_path, engine.as_ref(), "name", &[])?;
+    let added = new_field(
+        "c",
+        DataType::STRING,
+        false, /* nullable */
+        max_column_id(&snapshot) + 1,
+    );
+    let target = if nested {
+        map_field(&snapshot.schema(), "s", |field| {
+            let DataType::Struct(inner) = field.data_type() else {
+                panic!("expected struct")
+            };
+            with_data_type(field, with_field_appended(inner, added.clone()))
+        })
+    } else {
+        with_field_appended(&snapshot.schema(), added)
+    };
+    // WHEN: The builder validates the replacement schema.
+    let error = build_alter(&snapshot, target, engine.as_ref()).unwrap_err();
+    // THEN: The catalog parameter and original diagnostic identify the full logical path.
+    let Error::Delta(error) = error else {
+        panic!("expected Delta error")
+    };
+    assert_eq!(
+        error.name(),
+        "DELTA_CANNOT_CHANGE_DATA_TYPE.ADD_NON_NULLABLE_COLUMN"
+    );
+    assert_eq!(error.parameters()[0].value(), expected_path);
+    let source = error.try_into_kernel_error().unwrap();
+    assert!(matches!(source.without_backtrace(), KernelError::Schema(_)));
+    assert!(
+        source
+            .to_string()
+            .contains(&format!("Cannot add non-nullable column '{expected_path}'"))
+    );
+    Ok(())
+}
+
+#[rstest]
 #[case::add_metadata_column(add_metadata_column, "cannot have metadata columns")]
 #[case::add_timestamp_ntz_without_feature(add_timestamp_ntz_without_feature, "timestampNtz")]
-#[case::add_not_null(add_not_null, "non-nullable")]
 #[case::add_id_above_32_bits(add_id_above_32_bits, "32-bit")]
 #[case::add_child_id_not_above_max(add_child_id_not_above_max, "must be greater than")]
 #[case::add_child_reusing_physical_name(add_child_reusing_physical_name, "already used")]

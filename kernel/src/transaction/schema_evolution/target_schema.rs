@@ -23,7 +23,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::build_evolved_table_config;
+use super::{build_evolved_table_config, missing_max_column_id};
 use crate::expressions::ColumnName;
 use crate::schema::collation_utils::rewrite_collation_field_prefix;
 use crate::schema::diff::{FieldChangeKind, SchemaDiff, UnmatchedField, UpdatedField};
@@ -39,7 +39,7 @@ use crate::table_features::{
 use crate::table_properties::{COLUMN_MAPPING_MAX_COLUMN_ID, DATA_SKIPPING_STATS_COLUMNS};
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
-use crate::{KernelError, KernelResult, Result};
+use crate::{DeltaError, KernelError, KernelResult, Result};
 
 /// Column annotations that Delta manages. A field that stays can omit them or repeat the
 /// current values. The ID and physical name are not here, because the diff handles them.
@@ -144,12 +144,9 @@ impl<'a> EvolutionContext<'a> {
             .into()
         );
         let properties = table_config.table_properties();
-        let stored_max_column_id = properties.column_mapping_max_column_id.ok_or_else(|| {
-            KernelError::invalid_protocol(
-                "Column mapping is enabled but delta.columnMapping.maxColumnId is not set \
-                     in table properties",
-            )
-        })?;
+        let stored_max_column_id = properties
+            .column_mapping_max_column_id
+            .ok_or_else(missing_max_column_id)?;
         validate_column_mapping_id(stored_max_column_id).map_err(|e| {
             KernelError::invalid_protocol(format!(
                 "Table property `delta.columnMapping.maxColumnId`: {e}"
@@ -263,7 +260,7 @@ fn evolve_schema(
 // === Validation ===
 
 /// Validates each change in `diff` and stops at the first error.
-fn validate_schema_diff(context: &EvolutionContext<'_>, diff: &SchemaDiff) -> KernelResult<()> {
+fn validate_schema_diff(context: &EvolutionContext<'_>, diff: &SchemaDiff) -> Result<()> {
     // The diff lists have no fixed order. Sort them so that the same target gives the same error.
     let mut updated: Vec<_> = diff.updated_fields.iter().collect();
     updated.sort_by(|a, b| a.path.cmp(&b.path));
@@ -285,18 +282,17 @@ fn validate_schema_diff(context: &EvolutionContext<'_>, diff: &SchemaDiff) -> Ke
 }
 
 /// Validates an added field and its subtree.
-fn validate_added_field(
-    context: &EvolutionContext<'_>,
-    added: &UnmatchedField,
-) -> KernelResult<()> {
+fn validate_added_field(context: &EvolutionContext<'_>, added: &UnmatchedField) -> Result<()> {
     let path = &added.path;
-    require!(
-        added.field.is_nullable(),
-        KernelError::schema(format!(
+    if !added.field.is_nullable() {
+        let source = KernelError::schema(format!(
             "Cannot add non-nullable column '{path}'. Added columns must be nullable because \
              existing data files do not contain this column."
-        ))
-    );
+        ));
+        return Err(
+            DeltaError::cannot_add_non_nullable_column(path, Some(Box::new(source))).into(),
+        );
+    }
     try_for_each_field(&added.field, &mut |field| {
         // Name the added field by its path, and a field nested in it by name and path.
         let column = if std::ptr::eq(field, &added.field) {
@@ -305,7 +301,8 @@ fn validate_added_field(
             format!("'{}' under '{path}'", field.name())
         };
         validate_added_field_annotations(context, &column, field)
-    })
+    })?;
+    Ok(())
 }
 
 fn validate_added_field_annotations(

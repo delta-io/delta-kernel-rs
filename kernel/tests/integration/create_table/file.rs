@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use delta_kernel::KernelResult;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::schema::{ArrayType, DataType, MapType, StructField, StructType, schema_ref};
 use delta_kernel::snapshot::Snapshot;
@@ -17,9 +16,10 @@ use delta_kernel::table_features::{
 };
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
+use delta_kernel::{DeltaErrorCondition, KernelResult};
 use test_utils::{
-    assert_result_error_with_message, cm_properties, multiple_file_schema, nested_file_schema,
-    test_table_setup, top_level_file_schema,
+    assert_result_delta_error, assert_result_error_with_message, cm_properties,
+    multiple_file_schema, nested_file_schema, test_table_setup, top_level_file_schema,
 };
 
 /// A schema with a single `file` column held in an array.
@@ -185,7 +185,10 @@ fn test_create_table_file_clustering_rejected() -> KernelResult<()> {
         .with_data_layout(DataLayout::clustered(["col"]))
         .build(engine.as_ref());
 
-    assert_result_error_with_message(result, "unsupported type");
+    assert_result_delta_error(
+        result,
+        DeltaErrorCondition::DeltaClusteringColumnsDatatypeNotSupported,
+    );
 
     Ok(())
 }

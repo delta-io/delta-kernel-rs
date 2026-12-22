@@ -399,7 +399,7 @@ fn test_create_table_with_iceberg_compat_rejects_file_column(
     .expect_err("IcebergCompat does not allow `file`")
     .to_string();
     assert!(
-        error.contains("does not support type at column") && error.contains("file"),
+        error.contains("does not support the data type") && error.contains("file"),
         "got: {error}"
     );
     Ok(())

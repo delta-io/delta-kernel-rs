@@ -230,7 +230,7 @@ async fn v3_invalid_type_change_blocks_writes_but_not_snapshot_loading() {
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("icebergCompatV3 does not support type change")
+        err.contains("IcebergCompatV3 is incompatible with a type change")
             && err.contains("a")
             && err.contains("integer")
             && err.contains("double"),
