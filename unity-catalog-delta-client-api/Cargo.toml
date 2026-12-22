@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 rust-version.workspace = true
-version = "0.1.0"
+version = "0.2.0"
 
 # for cargo-release
 [package.metadata.release]
@@ -24,4 +24,5 @@ default = []
 test-utils = []
 
 [dev-dependencies]
+rstest = "0.23"
 tokio = { version = "1", features = ["full"] }

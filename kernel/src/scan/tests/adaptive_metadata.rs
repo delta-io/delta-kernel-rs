@@ -19,8 +19,8 @@ use crate::content_tree::test_utils::{
 use crate::content_tree::{ContentTreeNodeEntry, TrackingInfo, TrackingStatus};
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
-use crate::expressions::{Predicate as Pred, Scalar, col, lit};
-use crate::scan::{Scan, ScanMetadata};
+use crate::expressions::{Predicate as Pred, Scalar, col, column_name, lit};
+use crate::scan::{ScanMetadata, StatsOptions};
 use crate::schema::{SchemaRef, StructType, schema_ref};
 use crate::table_features::ColumnMappingMode;
 use crate::transaction::BASE_ADD_FILES_SCHEMA;
@@ -34,7 +34,7 @@ use crate::unit_test_utils::{
     assert_result_error_with_message, parse_json_batch, string_array_to_engine_data,
     test_schema_flat_with_column_mapping,
 };
-use crate::{Engine, EngineData, FileMeta, KernelResult, Snapshot, Version};
+use crate::{Engine, EngineData, FileMeta, Result, Snapshot, Version};
 
 const TABLE_ROOT: &str = "memory:///";
 
@@ -159,25 +159,9 @@ fn scan_of_partitioned_table_with_checkpoint_action_is_unsupported() {
     );
 }
 
-/// A scan entry point that does not yet read the checkpoint action.
-type EntryPoint = fn(&Scan, Arc<dyn Engine>) -> KernelResult<()>;
-
-#[rstest]
-#[case::parallel(
-    "parallel_scan_metadata",
-    (|scan, engine| scan.parallel_scan_metadata(engine).map(|_| ())) as EntryPoint
-)]
-#[cfg_attr(
-    feature = "declarative-plans",
-    case::declarative(
-        "declarative_metadata_scan_plan",
-        (|scan, engine| scan.declarative_metadata_scan_plan(engine.as_ref()).map(|_| ())) as EntryPoint
-    )
-)]
-fn scan_entry_point_without_checkpoint_action_support_is_unsupported(
-    #[case] name: &str,
-    #[case] entry_point: EntryPoint,
-) {
+#[cfg(feature = "declarative-plans")]
+#[test]
+fn declarative_scan_rejects_checkpoint_action() {
     let (engine, table_root) = setup_adaptive_metadata_table();
     let version = commit_root_manifest(
         &engine,
@@ -190,9 +174,9 @@ fn scan_entry_point_without_checkpoint_action_support_is_unsupported(
         .build()
         .unwrap();
     assert_result_error_with_message(
-        entry_point(&scan, Arc::new(engine)),
+        scan.declarative_metadata_scan_plan(&engine),
         &format!(
-            "{name} does not yet read the adaptiveMetadata checkpoint action at version {version}"
+            "declarative_metadata_scan_plan does not yet read the adaptiveMetadata checkpoint action at version {version}"
         ),
     );
 }
@@ -321,11 +305,19 @@ fn data_skipping_prunes_commit_files_but_keeps_tree_files_without_stats() {
 }
 
 /// Tree files are pruned by their `content_stats`, which are matched to the table's columns by
-/// field ID, so a schema change after the checkpoint action still prunes them.
+/// field ID, so a schema change after the checkpoint action still prunes them. Content stats
+/// record no collation bounds, so requesting them changes nothing.
 #[rstest]
-#[case::checkpoint_schema(false)]
-#[case::schema_changed_after_checkpoint(true)]
-fn data_skipping_prunes_tree_files_by_content_stats(#[case] change_schema: bool) {
+#[case::checkpoint_schema(false, StatsOptions::json_only())]
+#[case::schema_changed_after_checkpoint(true, StatsOptions::json_only())]
+#[case::collation_stats_requested(
+    false,
+    StatsOptions::json_only().with_collation_stats("test.ASCII_CI.1", [column_name!("name")])
+)]
+fn data_skipping_prunes_tree_files_by_content_stats(
+    #[case] change_schema: bool,
+    #[case] stats_options: StatsOptions,
+) {
     let (engine, _) = setup_adaptive_metadata_table();
     let entries = [
         added_data_entry("low.parquet", 1, 1, 0, 0),
@@ -356,6 +348,7 @@ fn data_skipping_prunes_tree_files_by_content_stats(#[case] change_schema: bool)
     let scan = snapshot_at(&engine, version)
         .scan_builder()
         .with_predicate(predicate)
+        .with_stats(stats_options)
         .build()
         .unwrap();
     let paths: Vec<_> = get_files_for_scan(scan, &engine)
@@ -412,7 +405,7 @@ fn data_skipping_skips_leaf_manifests_by_root_content_stats(
         .with_predicate(predicate.map(Arc::new))
         .build()
         .unwrap();
-    let paths: KernelResult<Vec<String>> =
+    let paths: Result<Vec<String>> =
         get_files_for_scan(scan, &engine).map(|paths| paths.into_iter().sorted().collect());
     match expected {
         LeafScan::Paths(expected) => assert_eq!(paths.unwrap(), strings(expected)),

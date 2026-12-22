@@ -1,10 +1,10 @@
-//! In-memory implementation of [`UpdateTableClient`] for testing.
+//! In-memory implementation of [`LoadTableClient`] and [`UpdateTableClient`] for testing.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::RwLock;
 
-use super::UpdateTableClient;
+use super::{LoadTableClient, UpdateTableClient};
 use crate::error::{Error, Result};
 use crate::models::{
     Commit, LoadTableResponse, TableIdentifier, TableMetadata, UpdateTableRequest,
@@ -39,10 +39,25 @@ impl TableData {
     fn update_table(&mut self, request: &UpdateTableRequest) -> Result<()> {
         let backfilled = request.latest_backfilled_version();
 
-        let commit = request.staged_commit().cloned().ok_or_else(|| {
-            Error::UnsupportedOperation("add-commit update is required".to_string())
+        let commit = request.try_extract_staged_commit()?.ok_or_else(|| {
+            Error::UnsupportedOperation("exactly one add-commit update is required".to_string())
         })?;
 
+        if let Some(accepted) = self
+            .catalog_commits
+            .iter()
+            .find(|entry| entry.version == commit.version)
+        {
+            if accepted.file_name == commit.file_name {
+                if let Some(v) = backfilled {
+                    self.cleanup_published_commits(v);
+                }
+                return Ok(());
+            }
+            return Err(Error::CommitVersionConflict {
+                version: commit.version,
+            });
+        }
         let expected_version = self.max_ratified_version + 1;
         if commit.version != expected_version {
             return Err(Error::UnsupportedOperation(format!(
@@ -59,7 +74,7 @@ impl TableData {
             self.cleanup_published_commits(v);
         }
 
-        self.catalog_commits.push(commit);
+        self.catalog_commits.push(commit.clone());
         self.max_ratified_version = expected_version;
 
         Ok(())
@@ -76,16 +91,20 @@ impl TableData {
 // InMemoryUpdateTableClient
 // ============================================================================
 
-/// An in-memory implementation of [`UpdateTableClient`] for testing.
+/// An in-memory implementation of [`LoadTableClient`] and [`UpdateTableClient`] for testing.
+///
+/// Register names with [`Self::register_table_name`] before loading tables by name.
 pub struct InMemoryUpdateTableClient {
     // table id -> table data
     tables: RwLock<HashMap<String, TableData>>,
+    table_ids_by_name: RwLock<HashMap<TableIdentifier, String>>,
 }
 
 impl InMemoryUpdateTableClient {
     pub fn new() -> Self {
         Self {
             tables: RwLock::new(HashMap::new()),
+            table_ids_by_name: RwLock::new(HashMap::new()),
         }
     }
 
@@ -109,6 +128,23 @@ impl InMemoryUpdateTableClient {
             .write()
             .unwrap()
             .insert(table_id.into(), table_data);
+    }
+
+    /// Maps a table name to an existing UUID. Register a different UUID to model table replacement.
+    pub fn register_table_name(
+        &self,
+        table_identifier: TableIdentifier,
+        table_id: impl Into<String>,
+    ) -> Result<()> {
+        let table_id = table_id.into();
+        if !self.tables.read().unwrap().contains_key(&table_id) {
+            return Err(Error::TableNotFound(table_id));
+        }
+        self.table_ids_by_name
+            .write()
+            .unwrap()
+            .insert(table_identifier, table_id);
+        Ok(())
     }
 
     /// Build a `LoadTableResponse` for the given table id. Lets tests stand in
@@ -150,6 +186,25 @@ impl Default for InMemoryUpdateTableClient {
     }
 }
 
+impl LoadTableClient for InMemoryUpdateTableClient {
+    async fn load_table(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<LoadTableResponse> {
+        let table_identifier = TableIdentifier::new(catalog, schema, table);
+        let table_id = self
+            .table_ids_by_name
+            .read()
+            .unwrap()
+            .get(&table_identifier)
+            .cloned()
+            .ok_or_else(|| Error::TableNotFound(table_identifier.to_string()))?;
+        self.load_table_response(&table_id, "memory:///")
+    }
+}
+
 impl UpdateTableClient for InMemoryUpdateTableClient {
     async fn update_table(
         &self,
@@ -181,10 +236,181 @@ impl UpdateTableClient for InMemoryUpdateTableClient {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
     use crate::models::{DeltaTableRequirement, DeltaTableUpdate};
 
     const TABLE_ID: &str = "test-table-id";
+
+    #[rstest]
+    #[tokio::test]
+    async fn occupied_version_distinguishes_replay_from_another_commit(
+        #[values(false, true)] replay: bool,
+        #[values(None, Some(1))] latest_backfilled_version: Option<i64>,
+    ) {
+        // GIVEN: version 1 is already accepted and retained by the catalog.
+        let client = InMemoryUpdateTableClient::new();
+        client.create_table(TABLE_ID).unwrap();
+        client
+            .update_table(&target(), commit_request(1, None))
+            .await
+            .unwrap();
+        let before = client
+            .load_table_response(TABLE_ID, "memory:///tbl/")
+            .unwrap();
+        let mut request = commit_request(1, latest_backfilled_version);
+        if !replay {
+            let DeltaTableUpdate::AddCommit { commit } = &mut request.updates[0] else {
+                panic!("add commit expected")
+            };
+            commit.file_name = "different-proposal.json".to_string();
+        }
+
+        // WHEN: a request proposes the occupied version again.
+        let result = client.update_table(&target(), request).await;
+
+        // THEN: replay applies backfill without a new commit; a conflicting proposal changes
+        // nothing.
+        if replay {
+            result.unwrap();
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::CommitVersionConflict { version: 1 })
+            ));
+        }
+        let after = client
+            .load_table_response(TABLE_ID, "memory:///tbl/")
+            .unwrap();
+        assert_eq!(after.latest_table_version, before.latest_table_version);
+        if replay && latest_backfilled_version.is_some() {
+            assert!(after.commits.is_empty());
+        } else {
+            assert_eq!(after.commits, before.commits);
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_with_multiple_add_commits_is_rejected_without_changing_history() {
+        // GIVEN: version 1 is accepted and a request replays it alongside another commit and
+        // backfill.
+        let client = InMemoryUpdateTableClient::new();
+        client.create_table(TABLE_ID).unwrap();
+        client
+            .update_table(&target(), commit_request(1, None))
+            .await
+            .unwrap();
+        let before = client
+            .load_table_response(TABLE_ID, "memory:///tbl/")
+            .unwrap();
+        let mut request = commit_request(1, Some(1));
+        request.updates.push(DeltaTableUpdate::AddCommit {
+            commit: make_commit(2),
+        });
+
+        // WHEN: public fields bypass the request constructor's singleton checks.
+        let result = client.update_table(&target(), request).await;
+
+        // THEN: the entire request is rejected without accepting a commit or cleaning up history.
+        assert!(matches!(
+            result,
+            Err(Error::InvalidRequest(message))
+                if message == "update_table request must not contain more than one AddCommit update"
+        ));
+        let after = client
+            .load_table_response(TABLE_ID, "memory:///tbl/")
+            .unwrap();
+        assert_eq!(after.latest_table_version, before.latest_table_version);
+        assert_eq!(after.commits, before.commits);
+    }
+
+    #[rstest]
+    #[case::empty(0, vec![])]
+    #[case::unpublished(3, vec![1, 2, 3])]
+    #[case::published_prefix(3, vec![3])]
+    #[tokio::test]
+    async fn history_preserves_ratified_bound_and_retained_commits(
+        #[case] latest_version: i64,
+        #[case] retained_versions: Vec<i64>,
+    ) {
+        let client = InMemoryUpdateTableClient::new();
+        let retained_commits: Vec<_> = retained_versions.into_iter().map(make_commit).collect();
+        client.insert_table(
+            TABLE_ID,
+            TableData {
+                max_ratified_version: latest_version,
+                catalog_commits: retained_commits.clone(),
+            },
+        );
+        client.register_table_name(target(), TABLE_ID).unwrap();
+
+        let target = target();
+        let history = client
+            .load_table(&target.catalog, &target.schema, &target.table)
+            .await
+            .unwrap();
+
+        assert_eq!(history.metadata.table_uuid, TABLE_ID);
+        assert_eq!(history.latest_table_version, Some(latest_version));
+        assert_eq!(history.commits, retained_commits);
+    }
+
+    #[tokio::test]
+    async fn unregistered_name_returns_table_not_found() {
+        // GIVEN: a table exists, but the requested name is not registered.
+        let client = InMemoryUpdateTableClient::new();
+        client.create_table(TABLE_ID).unwrap();
+        let target = target();
+
+        // WHEN: the caller tries loading the unregistered name.
+        let result = client
+            .load_table(&target.catalog, &target.schema, &target.table)
+            .await;
+
+        // THEN: the existing table cannot be selected through a different name.
+        assert!(matches!(
+            result,
+            Err(Error::TableNotFound(name)) if name == target.to_string()
+        ));
+    }
+
+    #[tokio::test]
+    async fn replaced_name_returns_actual_uuid_and_history() {
+        // GIVEN: a name resolves to the table the caller originally opened.
+        let client = InMemoryUpdateTableClient::new();
+        client.create_table(TABLE_ID).unwrap();
+        client.register_table_name(target(), TABLE_ID).unwrap();
+        let target = target();
+        let original = client
+            .load_table(&target.catalog, &target.schema, &target.table)
+            .await
+            .unwrap();
+        assert_eq!(original.metadata.table_uuid, TABLE_ID);
+
+        // WHEN: a replacement table takes the same name.
+        let replacement_id = "replacement-table-id";
+        let replacement_commits = vec![make_commit(7)];
+        client.insert_table(
+            replacement_id,
+            TableData {
+                max_ratified_version: 7,
+                catalog_commits: replacement_commits.clone(),
+            },
+        );
+        client
+            .register_table_name(target.clone(), replacement_id)
+            .unwrap();
+        let replacement = client
+            .load_table(&target.catalog, &target.schema, &target.table)
+            .await
+            .unwrap();
+
+        // THEN: the response identifies the replacement and contains only its history.
+        assert_eq!(replacement.metadata.table_uuid, replacement_id);
+        assert_eq!(replacement.latest_table_version, Some(7));
+        assert_eq!(replacement.commits, replacement_commits);
+    }
 
     fn make_commit(version: i64) -> Commit {
         Commit::new(

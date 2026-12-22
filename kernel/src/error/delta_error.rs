@@ -4,12 +4,11 @@ use std::backtrace::Backtrace;
 use std::error::Error as StdError;
 use std::fmt;
 
-use super::{BoxedError, DeltaErrorCondition};
-use crate::Version;
-use crate::schema::StructType;
-use crate::table_properties::LOG_RETENTION_DURATION;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::{KernelError, KernelResult};
+use super::{BoxedError, DeltaErrorCondition, KernelError};
+use crate::expressions::ColumnName;
+use crate::schema::{DataType, StructType};
+use crate::table_properties::{COLUMN_MAPPING_MAX_COLUMN_ID, LOG_RETENTION_DURATION};
+use crate::{KernelResult, Version};
 
 /// A catalog-defined Delta failure that terminates the current operation.
 ///
@@ -23,7 +22,7 @@ use crate::{KernelError, KernelResult};
 /// [`StdError::source`], and [`fmt::Debug`] includes every field and the rendered message.
 /// Diagnostic values are not redacted. Connectors are responsible for redacting telemetry.
 ///
-/// Condition-specific constructors accept an optional diagnostic source. Passing `None` leaves
+/// Constructors may accept an optional diagnostic source. Passing `None` leaves
 /// the source chain empty; it does not affect the catalog condition or message parameters.
 pub struct DeltaError {
     condition: DeltaErrorCondition,
@@ -104,6 +103,400 @@ impl DeltaError {
     /// environment setting. Capture also requires platform support.
     pub fn backtrace(&self) -> &Backtrace {
         &self.backtrace
+    }
+
+    /// Reports an existing table at the requested create-table location.
+    ///
+    /// Kernel create-table has no catalog identifier, so `table_name` is the table location.
+    pub fn table_already_exists(table_name: &str, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaTableAlreadyExists,
+            vec![DeltaErrorParameter::new("tableName", table_name)],
+            source,
+        )
+    }
+
+    /// Reports a nested field rejected by an operation requiring top-level columns.
+    pub fn unsupported_nested_field_in_operation(
+        operation: &str,
+        field_name: &str,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaUnsupportedNestedFieldInOperation,
+            vec![
+                DeltaErrorParameter::new("operation", operation),
+                DeltaErrorParameter::new("fieldName", field_name),
+            ],
+            source,
+        )
+    }
+
+    /// Reports a schema type unsupported for a partition column.
+    pub fn invalid_partition_column_type(
+        name: &str,
+        data_type: &DataType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaInvalidPartitionColumnType,
+            vec![
+                DeltaErrorParameter::new("name", name),
+                DeltaErrorParameter::new("dataType", data_type),
+            ],
+            source,
+        )
+    }
+
+    /// Reports a table-feature property whose status is not supported.
+    pub fn unsupported_feature_status(
+        feature: &str,
+        status: &str,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaUnsupportedFeatureStatus,
+            vec![
+                DeltaErrorParameter::new("feature", feature),
+                DeltaErrorParameter::new("status", status),
+            ],
+            source,
+        )
+    }
+
+    /// Reports a null-equivalent value supplied for a NOT NULL column.
+    ///
+    /// For partition values, a null scalar, an empty string, and empty binary are all
+    /// null-equivalent because they serialize to null.
+    pub fn not_null_constraint_violated(column_name: &str, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaNotNullConstraintViolated,
+            vec![DeltaErrorParameter::new("columnName", column_name)],
+            source,
+        )
+    }
+
+    /// Reports a data write attempted against an existing table with no columns.
+    pub fn cannot_write_table_without_columns(source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaCannotWriteEmptySchemaTableNoColumns,
+            vec![],
+            source,
+        )
+    }
+
+    /// Reports domain metadata additions or removals on a table without domainMetadata support.
+    pub fn domain_metadata_not_supported(
+        domain_names: impl IntoIterator<Item = impl AsRef<str>>,
+        source: Option<BoxedError>,
+    ) -> Self {
+        let domain_names = domain_names
+            .into_iter()
+            .map(|name| name.as_ref().to_owned())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Self::new(
+            DeltaErrorCondition::DeltaDomainMetadataNotSupported,
+            vec![DeltaErrorParameter::new("domainNames", domain_names)],
+            source,
+        )
+    }
+
+    /// Reports two domain metadata actions with the same domain in one transaction.
+    pub fn duplicate_domain_metadata(domain: &str, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaDuplicateDomainMetadataInternalError,
+            vec![DeltaErrorParameter::new("domainName", domain)],
+            source,
+        )
+    }
+
+    /// Reports a repeated logical column path in a clustering definition.
+    pub fn duplicate_clustering_column(column: &ColumnName, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaDuplicateColumnsFoundClusterBy,
+            vec![DeltaErrorParameter::new("duplicateCols", column)],
+            source,
+        )
+    }
+
+    /// Reports the first clustering column whose type does not support data skipping.
+    pub fn clustering_column_data_type_not_supported(
+        column: &ColumnName,
+        data_type: &DataType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaClusteringColumnsDatatypeNotSupported,
+            vec![DeltaErrorParameter::new(
+                "columnsWithDataTypes",
+                format!("{column} : {data_type}"),
+            )],
+            source,
+        )
+    }
+
+    /// Reports the first datatype rejected by an Iceberg compatibility version.
+    pub fn iceberg_compat_unsupported_data_type(
+        version: u8,
+        data_type: &DataType,
+        schema: &StructType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaIcebergCompatViolationUnsupportedDataType,
+            vec![
+                DeltaErrorParameter::new("version", version),
+                DeltaErrorParameter::new("dataType", data_type),
+                DeltaErrorParameter::new("schema", schema),
+            ],
+            source,
+        )
+    }
+
+    /// Reports a parsed historical type change incompatible with Iceberg writes.
+    pub fn iceberg_compat_unsupported_type_widening(
+        version: u8,
+        field_path: &str,
+        previous_type: &DataType,
+        new_type: &DataType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaIcebergCompatViolationUnsupportedTypeWidening,
+            vec![
+                DeltaErrorParameter::new("version", version),
+                DeltaErrorParameter::new("fieldPath", field_path),
+                DeltaErrorParameter::new("prevType", previous_type),
+                DeltaErrorParameter::new("newType", new_type),
+            ],
+            source,
+        )
+    }
+
+    /// Reports an Iceberg compatibility version enabled alongside another version.
+    pub fn iceberg_compat_versions_mutually_exclusive(
+        version: u8,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaIcebergCompatViolationVersionMutualExclusive,
+            vec![DeltaErrorParameter::new("version", version)],
+            source,
+        )
+    }
+
+    /// Reports deletion vectors enabled with an Iceberg compatibility version that forbids them.
+    pub fn iceberg_compat_deletion_vectors_should_be_disabled(
+        version: u8,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaIcebergCompatViolationDeletionVectorsShouldBeDisabled,
+            vec![DeltaErrorParameter::new("version", version)],
+            source,
+        )
+    }
+
+    /// Reports an explicit table property incompatible with an Iceberg compatibility version.
+    pub fn iceberg_compat_wrong_required_table_property(
+        version: u8,
+        key: &str,
+        required_value: &str,
+        actual_value: &str,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaIcebergCompatViolationWrongRequiredTableProperty,
+            vec![
+                DeltaErrorParameter::new("version", version),
+                DeltaErrorParameter::new("key", key),
+                DeltaErrorParameter::new("requiredValue", required_value),
+                DeltaErrorParameter::new("actualValue", actual_value),
+            ],
+            source,
+        )
+    }
+
+    /// Reports an added column whose logical name duplicates an existing sibling.
+    pub fn duplicate_added_column(column: &ColumnName, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaDuplicateColumnsFoundAddingColumns,
+            vec![DeltaErrorParameter::new("duplicateCols", column)],
+            source,
+        )
+    }
+
+    /// Reports an attempt to add a NOT NULL column to an existing table schema.
+    pub fn cannot_add_non_nullable_column(column: &ColumnName, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaCannotChangeDataTypeAddNonNullableColumn,
+            vec![DeltaErrorParameter::new("columnName", column)],
+            source,
+        )
+    }
+
+    /// Reports missing max-column-ID metadata required for column-mapped schema evolution.
+    pub fn column_mapping_max_column_id_not_set(source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaColumnMappingMaxColumnIdNotSet,
+            vec![DeltaErrorParameter::new(
+                "prop",
+                COLUMN_MAPPING_MAX_COLUMN_ID,
+            )],
+            source,
+        )
+    }
+
+    /// Reports a scan of a table whose schema has no columns.
+    pub fn read_table_without_columns(
+        table_name: impl ToString,
+        source: Option<BoxedError>,
+    ) -> Self {
+        // TODO(https://github.com/delta-io/delta/issues/8177): Update the message in delta-io/delta
+        // to "Add at least one column to the table before reading it."
+        Self::new(
+            DeltaErrorCondition::DeltaReadTableWithoutColumns,
+            vec![DeltaErrorParameter::new("tableName", table_name)],
+            source,
+        )
+    }
+
+    /// Reports an active file's partition value that cannot be read as the expected type.
+    pub fn failed_cast_partition_value(
+        value: &str,
+        data_type: &DataType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaFailedCastPartitionValue,
+            vec![
+                DeltaErrorParameter::new("value", value),
+                DeltaErrorParameter::new("dataType", data_type),
+            ],
+            source,
+        )
+    }
+
+    /// Reports a replay commit that disables row tracking after a known enabled state.
+    pub fn row_tracking_disabled_in_range(version: Version, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaChangelogRowTrackingDisabledInRange,
+            vec![DeltaErrorParameter::new("version", version)],
+            source,
+        )
+    }
+
+    /// Reports the replay commit incompatible with the change feed's end-version read schema.
+    pub fn change_data_feed_incompatible_schema_change(
+        start: Version,
+        end: Version,
+        read_schema: &StructType,
+        read_version: Version,
+        incompatible_version: Version,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaChangeDataFeedIncompatibleSchemaChange,
+            vec![
+                DeltaErrorParameter::new("start", start),
+                DeltaErrorParameter::new("end", end),
+                DeltaErrorParameter::new("readSchema", read_schema),
+                DeltaErrorParameter::new("readVersion", read_version),
+                DeltaErrorParameter::new("incompatibleVersion", incompatible_version),
+            ],
+            source,
+        )
+    }
+
+    /// Reports a deletion vector whose stored CRC differs from its computed checksum.
+    pub fn deletion_vector_checksum_mismatch(source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaDeletionVectorChecksumMismatch,
+            vec![],
+            source,
+        )
+    }
+
+    /// Reports a stored deletion-vector size that differs from its descriptor.
+    pub fn deletion_vector_size_mismatch(source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaDeletionVectorSizeMismatch,
+            vec![],
+            source,
+        )
+    }
+
+    /// Reports a requested logical column absent from the table schema.
+    pub fn column_not_found_in_schema(
+        column: &str,
+        schema: &StructType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaColumnNotFoundInSchema,
+            vec![
+                DeltaErrorParameter::new("columnName", column),
+                DeltaErrorParameter::new("tableSchema", schema),
+            ],
+            source,
+        )
+    }
+
+    /// Reports the non-struct prefix that prevents resolving a nested logical column.
+    pub fn column_path_not_nested(
+        prefix: &str,
+        data_type: &DataType,
+        column: &str,
+        schema: &StructType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaColumnPathNotNested,
+            vec![
+                DeltaErrorParameter::new("columnPath", prefix),
+                DeltaErrorParameter::new("other", data_type),
+                DeltaErrorParameter::new("column", column),
+                DeltaErrorParameter::new("schema", schema),
+            ],
+            source,
+        )
+    }
+
+    /// Extracts the first underlying [`KernelError`] through Delta errors and diagnostic contexts.
+    ///
+    /// Success preserves the Kernel error's payload and backtrace, discarding the outer Delta
+    /// errors and diagnostic contexts. If the chain ends or reaches any other error type, returns
+    /// this Delta error unchanged, even if that type exposes a Kernel error through
+    /// [`StdError::source`]. Such sources can only be borrowed, so they cannot be extracted.
+    ///
+    /// ```
+    /// use delta_kernel::{DeltaError, KernelError};
+    ///
+    /// let error = DeltaError::path_does_not_exist("table", Some(Box::new(KernelError::EmptyLog)));
+    /// assert!(matches!(error.try_into_kernel_error(), Ok(KernelError::EmptyLog)));
+    ///
+    /// let error = DeltaError::path_does_not_exist("table", None);
+    /// let original = error.try_into_kernel_error().unwrap_err();
+    /// assert_eq!(original.parameters()[0].value(), "table");
+    /// ```
+    pub fn try_into_kernel_error(mut self) -> KernelResult<KernelError, Self> {
+        match take_kernel_error(&mut self.source) {
+            Some(error) => Ok(error),
+            None => Err(self),
+        }
+    }
+
+    /// Reports explicitly reversed bounds for a change-data-feed request.
+    pub fn invalid_cdc_range(start: Version, end: Version, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaInvalidCdcRange,
+            vec![
+                DeltaErrorParameter::new("start", start),
+                DeltaErrorParameter::new("end", end),
+            ],
+            source,
+        )
     }
 
     /// Creates a `DELTA_PATH_DOES_NOT_EXIST` error for a table root that does not exist or has no
@@ -217,7 +610,7 @@ impl DeltaError {
         )
     }
 
-    /// Reports the duplicate partition column `name` stored in table metadata.
+    /// Reports a duplicate name in partition declarations or supplied partition keys.
     pub fn duplicate_partition_column(name: &str, source: Option<BoxedError>) -> Self {
         Self::new(
             DeltaErrorCondition::DeltaDuplicateColumnsFoundPartitionColumns,
@@ -276,9 +669,24 @@ impl DeltaError {
         )
     }
 
+    /// Reports reconstructed transaction-log state that fails integrity checks.
+    ///
+    /// `mismatch` supplies preformatted diagnostic details, inserted verbatim into the message.
+    /// Pass an empty string when details are unavailable.
+    pub fn log_failed_integrity(version: Version, mismatch: &str) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaTxnLogFailedIntegrity,
+            vec![
+                DeltaErrorParameter::new("version", version),
+                DeltaErrorParameter::new("mismatchStringOpt", mismatch),
+            ],
+            None,
+        )
+    }
+
     /// Adds diagnostic context ahead of the original source without changing catalog metadata.
     pub(crate) fn with_context(mut self, context: String) -> Self {
-        self.source = Some(Box::new(DiagnosticContext {
+        self.source = Some(Box::new(DeltaErrorContext {
             context,
             source: self.source.take(),
         }));
@@ -319,7 +727,7 @@ impl DeltaError {
 /// Operation context retained in the diagnostic source chain, outside the catalog message.
 #[derive(Debug, thiserror::Error)]
 #[error("{context}")]
-struct DiagnosticContext {
+struct DeltaErrorContext {
     context: String,
     source: Option<BoxedError>,
 }
@@ -376,6 +784,29 @@ impl DeltaErrorParameter {
     }
 }
 
+/// Walks Delta errors and Delta error contexts, removing the first owned Kernel error.
+///
+/// Traversal borrows each frame's source so the chain stays intact until extraction succeeds.
+/// An empty source or an unsupported wrapper ends the search without changing the chain, allowing
+/// the caller to return the original Delta error on failure.
+fn take_kernel_error(mut source: &mut Option<BoxedError>) -> Option<KernelError> {
+    loop {
+        if let Some(error) = source.take_if(|error| error.is::<KernelError>()) {
+            return error.downcast::<KernelError>().ok().map(|error| *error);
+        }
+        let error = source.as_mut()?;
+        source = if error.is::<DeltaError>() {
+            error
+                .downcast_mut::<DeltaError>()
+                .map(|error| &mut error.source)
+        } else {
+            error
+                .downcast_mut::<DeltaErrorContext>()
+                .map(|context| &mut context.source)
+        }?;
+    }
+}
+
 fn render_template(
     template: &str,
     parameters: &[DeltaErrorParameter],
@@ -407,9 +838,92 @@ mod tests {
     use rstest::rstest;
 
     use super::{DeltaError, DeltaErrorParameter, render_template};
-    use crate::schema::StructType;
+    use crate::expressions::column_name;
+    use crate::schema::{DataType, StructType};
     use crate::table_features::ColumnMappingMode;
     use crate::{BoxedError, DeltaErrorCondition, Error, KernelError, Result};
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("opaque context")]
+    struct OpaqueContext(#[source] BoxedError);
+
+    #[rstest]
+    fn extracts_kernel_error_through_delta_errors_and_contexts(
+        #[values(0, 1, 8)] depth: usize,
+        #[values(false, true)] backtraced: bool,
+    ) {
+        // GIVEN: a Kernel error with a known payload allocation and optional backtrace, wrapped
+        // in a Delta error and additional layers of nested Delta errors and diagnostic contexts.
+        let payload = String::from("retained payload");
+        let original_payload = payload.as_ptr();
+        let kernel = KernelError::Generic(payload);
+        let backtrace = Box::new(Backtrace::force_capture());
+        let original_backtrace = std::ptr::from_ref(backtrace.as_ref());
+        let kernel = if backtraced {
+            KernelError::Backtraced {
+                source: Box::new(kernel),
+                backtrace,
+            }
+        } else {
+            kernel
+        };
+        let mut delta = DeltaError::path_does_not_exist("table", Some(Box::new(kernel)));
+        for _ in 0..depth {
+            delta = DeltaError::invalid_version(-1, Some(Box::new(delta)))
+                .with_context("operation".into());
+        }
+
+        // WHEN: the outer Delta error is consumed to recover its retained Kernel error.
+        let kernel = delta.try_into_kernel_error().unwrap();
+
+        // THEN: the payload and optional backtrace retain their original allocations, and an
+        // error without a backtrace does not acquire a backtrace wrapper during extraction.
+        let KernelError::Generic(payload) = kernel.without_backtrace() else {
+            panic!("expected retained payload");
+        };
+        assert_eq!(payload, "retained payload");
+        assert_eq!(payload.as_ptr(), original_payload);
+        if backtraced {
+            let KernelError::Backtraced { backtrace, .. } = kernel else {
+                panic!("expected retained backtrace");
+            };
+            assert!(std::ptr::eq(backtrace.as_ref(), original_backtrace));
+        } else {
+            assert!(matches!(kernel, KernelError::Generic(_)));
+        }
+    }
+
+    #[rstest]
+    #[case::no_source(None)]
+    #[case::foreign_source(Some(Box::new(io::Error::other("foreign cause")) as BoxedError))]
+    #[case::opaque_kernel(
+        Some(Box::new(OpaqueContext(Box::new(KernelError::EmptyLog))) as BoxedError),
+    )]
+    #[case::empty_nested_delta(Some(Box::new(DeltaError::invalid_version(-1, None)) as BoxedError))]
+    fn failed_extraction_preserves_original_error(
+        #[case] source: Option<BoxedError>,
+        #[values(0, 1, 8)] depth: usize,
+    ) {
+        // GIVEN: a Delta error whose source chain ends or reaches an unsupported wrapper,
+        // optionally behind diagnostic contexts. An opaque wrapper may hide a Kernel error.
+        let mut delta = DeltaError::path_does_not_exist("table", source);
+        for _ in 0..depth {
+            delta = delta.with_context("operation".into());
+        }
+        let debug = format!("{delta:?}");
+        let source_address = delta.source().map(std::ptr::from_ref);
+
+        // WHEN: extraction cannot reach an owned Kernel error through supported frames.
+        let original = delta.try_into_kernel_error().unwrap_err();
+
+        // THEN: the returned Delta error retains its diagnostic fields and source allocation.
+        assert_eq!(format!("{original:?}"), debug);
+        match (source_address, original.source()) {
+            (Some(address), Some(source)) => assert!(std::ptr::eq(source, address)),
+            (None, None) => {}
+            _ => panic!("source changed"),
+        }
+    }
 
     struct LimitedWriter {
         remaining_bytes: usize,
@@ -426,6 +940,231 @@ mod tests {
     }
 
     #[rstest]
+    #[case::range(|s| DeltaError::invalid_cdc_range(2, 1, s))]
+    #[case::size(DeltaError::deletion_vector_size_mismatch)]
+    #[case::checksum(DeltaError::deletion_vector_checksum_mismatch)]
+    #[case::cdf_schema(|s| DeltaError::change_data_feed_incompatible_schema_change(
+        1, 3, &StructType::try_new([]).unwrap(), 3, 2, s))]
+    #[case::row_tracking(|s| DeltaError::row_tracking_disabled_in_range(2, s))]
+    #[case::partition(|s| DeltaError::failed_cast_partition_value("bad", &DataType::LONG, s))]
+    #[case::missing_column(
+        |s| DeltaError::column_not_found_in_schema(
+            "missing",
+            &StructType::try_new([]).unwrap(),
+            s,
+        ),
+    )]
+    #[case::non_struct(
+        |s| DeltaError::column_path_not_nested(
+            "a",
+            &DataType::LONG,
+            "a.b",
+            &StructType::try_new([]).unwrap(),
+            s,
+        ),
+    )]
+    fn scan_constructors_preserve_optional_sources(
+        #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
+        #[values(0, 1, 2)] source_kind: u8,
+    ) {
+        // GIVEN: a scan condition and an absent, backtraced Kernel, or foreign error source.
+        let expected = make_error(None);
+        let source: Option<BoxedError> = match source_kind {
+            0 => None,
+            1 => Some(Box::new(KernelError::Backtraced {
+                source: Box::new(KernelError::generic("original scan cause")),
+                backtrace: Box::new(std::backtrace::Backtrace::capture()),
+            })),
+            _ => Some(Box::new(std::io::Error::other("original foreign cause"))),
+        };
+        // WHEN: the condition constructor receives the selected source.
+        let error = make_error(source);
+        // THEN: public metadata stays identical and the source retains its concrete type and
+        // wrappers.
+        assert_eq!(error.condition(), expected.condition());
+        assert_eq!(error.parameters(), expected.parameters());
+        assert_eq!(error.message(), expected.message());
+        if source_kind == 1 {
+            let source = error
+                .source()
+                .unwrap()
+                .downcast_ref::<KernelError>()
+                .unwrap();
+            assert!(matches!(source, KernelError::Backtraced { .. }));
+            assert_eq!(
+                source.without_backtrace().to_string(),
+                "Generic delta kernel error: original scan cause"
+            );
+        } else if source_kind == 2 {
+            let source = error
+                .source()
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap();
+            assert_eq!(source.to_string(), "original foreign cause");
+        } else {
+            assert!(error.source().is_none());
+        }
+    }
+
+    #[rstest]
+    #[case::duplicate_domain(
+        |source| DeltaError::duplicate_domain_metadata("app.config", source),
+        "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR",
+        "42601",
+        &[("domainName", "app.config")],
+        concat!(
+            "Internal error: two DomainMetadata actions within the same ",
+            "transaction have the same domain app.config",
+        ),
+    )]
+    #[case::duplicate_clustering(
+        |source| DeltaError::duplicate_clustering_column(&column_name!("user.id"), source),
+        "DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY",
+        "42711",
+        &[("duplicateCols", "user.id")],
+        "Found duplicate column(s): user.id. The duplicate was found in CLUSTER BY.",
+    )]
+    #[case::clustering_type(
+        |source| DeltaError::clustering_column_data_type_not_supported(
+            &column_name!("user.active"),
+            &DataType::BOOLEAN,
+            source,
+        ),
+        "DELTA_CLUSTERING_COLUMNS_DATATYPE_NOT_SUPPORTED",
+        "0A000",
+        &[("columnsWithDataTypes", "user.active : boolean")],
+        concat!(
+            "CLUSTER BY is not supported because the following column(s): ",
+            "user.active : boolean don't support data skipping.",
+        ),
+    )]
+    #[case::iceberg_type(
+        |source| DeltaError::iceberg_compat_unsupported_data_type(
+            2,
+            &DataType::BOOLEAN,
+            &StructType::try_new([]).unwrap(),
+            source,
+        ),
+        "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE",
+        "KD00E",
+        &[("version", "2"), ("dataType", "boolean"), ("schema", "struct:\n")],
+        concat!(
+            "The validation of IcebergCompatV2 has failed. IcebergCompatV2 does ",
+            "not support the data type boolean in your schema. Your schema:\n",
+            "struct:\n",
+        ),
+    )]
+    #[case::iceberg_widening(
+        |source| DeltaError::iceberg_compat_unsupported_type_widening(
+            3,
+            "user.id",
+            &DataType::LONG,
+            &DataType::DOUBLE,
+            source,
+        ),
+        "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_TYPE_WIDENING",
+        "KD00E",
+        &[("version", "3"), ("fieldPath", "user.id"), ("prevType", "long"), ("newType", "double")],
+        concat!(
+            "The validation of IcebergCompatV3 has failed. IcebergCompatV3 is ",
+            "incompatible with a type change applied to this table:\nField user.id",
+            " was changed from long to double.",
+        ),
+    )]
+    #[case::iceberg_versions(
+        |source| DeltaError::iceberg_compat_versions_mutually_exclusive(2, source),
+        "DELTA_ICEBERG_COMPAT_VIOLATION.VERSION_MUTUAL_EXCLUSIVE",
+        "KD00E",
+        &[("version", "2")],
+        concat!(
+            "The validation of IcebergCompatV2 has failed. Only one IcebergCompat",
+            " version can be enabled, please explicitly disable all other ",
+            "IcebergCompat versions that are not needed.",
+        ),
+    )]
+    #[case::iceberg_deletion_vectors(
+        |source| DeltaError::iceberg_compat_deletion_vectors_should_be_disabled(2, source),
+        "DELTA_ICEBERG_COMPAT_VIOLATION.DELETION_VECTORS_SHOULD_BE_DISABLED",
+        "KD00E",
+        &[("version", "2")],
+        concat!(
+            "The validation of IcebergCompatV2 has failed. IcebergCompatV2 requires Deletion ",
+            "Vectors to be disabled on the table first. Then run REORG PURGE command to purge ",
+            "the Deletion Vectors on the table.",
+        ),
+    )]
+    #[case::iceberg_property(
+        |source| DeltaError::iceberg_compat_wrong_required_table_property(
+            3,
+            "delta.enableRowTracking",
+            "true",
+            "false",
+            source,
+        ),
+        "DELTA_ICEBERG_COMPAT_VIOLATION.WRONG_REQUIRED_TABLE_PROPERTY",
+        "KD00E",
+        &[
+            ("version", "3"),
+            ("key", "delta.enableRowTracking"),
+            ("requiredValue", "true"),
+            ("actualValue", "false"),
+        ],
+        concat!(
+            "The validation of IcebergCompatV3 has failed. IcebergCompatV3 ",
+            "requires table property 'delta.enableRowTracking' to be set to ",
+            "'true'. Current value: 'false'.",
+        ),
+    )]
+    #[case::duplicate_added(
+        |source| DeltaError::duplicate_added_column(&column_name!("address.city"), source),
+        "DELTA_DUPLICATE_COLUMNS_FOUND.ADDING_COLUMNS",
+        "42711",
+        &[("duplicateCols", "address.city")],
+        "Found duplicate column(s): address.city. The duplicate was found while adding columns.",
+    )]
+    #[case::non_nullable_added(
+        |source| DeltaError::cannot_add_non_nullable_column(&column_name!("address.city"), source),
+        "DELTA_CANNOT_CHANGE_DATA_TYPE.ADD_NON_NULLABLE_COLUMN",
+        "429BQ",
+        &[("columnName", "address.city")],
+        concat!(
+            "Cannot change the table schema. Adding non-nullable column ",
+            "address.city is not supported.",
+        ),
+    )]
+    #[case::missing_max_column_id(
+        |source| DeltaError::column_mapping_max_column_id_not_set(source),
+        "DELTA_COLUMN_MAPPING_MAX_COLUMN_ID_NOT_SET",
+        "42703",
+        &[("prop", "delta.columnMapping.maxColumnId")],
+        concat!(
+            "The max column id property (delta.columnMapping.maxColumnId) is not ",
+            "set on a column mapping enabled table.",
+        ),
+    )]
+    fn transaction_constructors_report_catalog_metadata(
+        #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
+        #[case] name: &str,
+        #[case] sql_state: &str,
+        #[case] parameters: &[(&str, &str)],
+        #[case] message: &str,
+    ) {
+        let error = make_error(None);
+        assert_eq!(error.name(), name);
+        assert_eq!(error.sql_state(), Some(sql_state));
+        assert_eq!(
+            error
+                .parameters()
+                .iter()
+                .map(|p| (p.name(), p.value()))
+                .collect::<Vec<_>>(),
+            parameters
+        );
+        assert_eq!(error.message(), message);
+    }
+
+    #[rstest]
     #[case::missing_path(|source| DeltaError::path_does_not_exist("table", source))]
     #[case::version_gap(|source| DeltaError::versions_not_contiguous([0, 2], 0, 2, 2, source))]
     #[case::missing_log(|source| DeltaError::log_file_not_found(2, 0, "table/_delta_log", source))]
@@ -434,6 +1173,9 @@ mod tests {
     ))]
     #[case::invalid_version(|source| DeltaError::invalid_version(-1, source))]
     #[case::duplicate_partition(|source| DeltaError::duplicate_partition_column("p", source))]
+    #[case::domains(|source| DeltaError::domain_metadata_not_supported(
+        ["app.first", "app.second"].map(String::from), source
+    ))]
     #[case::missing_partition(|source| DeltaError::partition_column_not_found(
         "p", &StructType::try_new([]).unwrap(), source
     ))]
@@ -442,6 +1184,58 @@ mod tests {
     ))]
     #[case::duplicate_schema_field(|source| DeltaError::duplicate_schema_field("a", source))]
     #[case::unsupported_type(|source| DeltaError::unsupported_schema_type("unknown", source))]
+    #[case::duplicate_domain(|source| DeltaError::duplicate_domain_metadata("app.config", source))]
+    #[case::duplicate_clustering(
+        |source| DeltaError::duplicate_clustering_column(&column_name!("user.id"), source),
+    )]
+    #[case::clustering_type(
+        |source| DeltaError::clustering_column_data_type_not_supported(
+            &column_name!("user.active"),
+            &DataType::BOOLEAN,
+            source,
+        ),
+    )]
+    #[case::iceberg_type(
+        |source| DeltaError::iceberg_compat_unsupported_data_type(
+            2,
+            &DataType::BOOLEAN,
+            &StructType::try_new([]).unwrap(),
+            source,
+        ),
+    )]
+    #[case::iceberg_widening(
+        |source| DeltaError::iceberg_compat_unsupported_type_widening(
+            3,
+            "user.id",
+            &DataType::LONG,
+            &DataType::DOUBLE,
+            source,
+        ),
+    )]
+    #[case::iceberg_versions(
+        |source| DeltaError::iceberg_compat_versions_mutually_exclusive(2, source),
+    )]
+    #[case::iceberg_deletion_vectors(
+        |source| DeltaError::iceberg_compat_deletion_vectors_should_be_disabled(2, source),
+    )]
+    #[case::iceberg_property(
+        |source| DeltaError::iceberg_compat_wrong_required_table_property(
+            3,
+            "delta.enableRowTracking",
+            "true",
+            "false",
+            source,
+        ),
+    )]
+    #[case::duplicate_added(
+        |source| DeltaError::duplicate_added_column(&column_name!("address.city"), source),
+    )]
+    #[case::non_nullable_added(
+        |source| DeltaError::cannot_add_non_nullable_column(&column_name!("address.city"), source),
+    )]
+    #[case::missing_max_column_id(
+        |source| DeltaError::column_mapping_max_column_id_not_set(source),
+    )]
     fn constructors_preserve_metadata_with_optional_sources(
         #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
         #[values("none", "kernel", "io")] source_kind: &str,
@@ -474,6 +1268,36 @@ mod tests {
             "none" => assert!(error.source().is_none()),
             _ => unreachable!(),
         }
+    }
+
+    #[rstest]
+    fn integrity_error_reports_catalog_metadata(
+        #[values(0, 42)] version: crate::Version,
+        #[values("", "Number of files - Expected: 2 Computed: 1")] mismatch: &str,
+    ) {
+        let error = DeltaError::log_failed_integrity(version, mismatch);
+        let expected_version = version.to_string();
+        assert_eq!(error.name(), "DELTA_TXN_LOG_FAILED_INTEGRITY");
+        assert_eq!(error.sql_state(), Some("XXKDS"));
+        assert_eq!(
+            error
+                .parameters()
+                .iter()
+                .map(|parameter| (parameter.name(), parameter.value()))
+                .collect::<Vec<_>>(),
+            [
+                ("version", expected_version.as_str()),
+                ("mismatchStringOpt", mismatch)
+            ],
+        );
+        assert_eq!(
+            error.message(),
+            format!(
+                "The transaction log has failed integrity checks. Failed verification at version \
+                 {version} of:\n{mismatch}"
+            ),
+        );
+        assert!(error.source().is_none());
     }
 
     #[rstest]

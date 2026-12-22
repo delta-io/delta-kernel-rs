@@ -1,0 +1,32 @@
+name: Cache DAT workloads
+description: >-
+  Restore the extracted DAT workload corpora so the acceptance and benchmarks build scripts skip
+  their GitHub Releases download.
+
+inputs:
+  acceptance:
+    description: Cache the acceptance corpus. Set to false in jobs that never compile `acceptance`.
+    default: 'true'
+  benchmarks:
+    description: >-
+      Cache the benchmarks corpus. Set to false in jobs that never compile
+      `delta_kernel_benchmarks`.
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    # Each build script skips its download when `workloads/.done` already records the pinned
+    # release, so restoring the extracted directory avoids the network fetch entirely. The key
+    # hashes the build script because the pinned release and checksum live there, so a version
+    # bump produces a new entry and nothing else has to stay in sync.
+    - if: inputs.acceptance == 'true'
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: acceptance/workloads
+        key: dat-acceptance-${{ runner.os }}-${{ hashFiles('acceptance/build.rs') }}
+    - if: inputs.benchmarks == 'true'
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: benchmarks/workloads
+        key: dat-benchmarks-${{ runner.os }}-${{ hashFiles('benchmarks/build.rs') }}

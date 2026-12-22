@@ -3,7 +3,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use delta_kernel::KernelError;
 use delta_kernel::arrow::array::{Array, Int32Array, StringArray, new_null_array};
 use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
 use delta_kernel::arrow::record_batch::RecordBatch;
@@ -20,6 +19,7 @@ use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
+use delta_kernel::{Error, KernelError};
 use rstest::rstest;
 use serde_json::json;
 use test_utils::{
@@ -34,10 +34,6 @@ fn simple_schema() -> SchemaRef {
         nullable "id": INTEGER,
         nullable "name": STRING,
     }
-}
-
-fn committer() -> Box<FileSystemCommitter> {
-    Box::new(FileSystemCommitter::new())
 }
 
 #[rstest]
@@ -74,7 +70,7 @@ async fn schema_evolution_while_writing_round_trips_new_column(
         .clone()
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .add_column(StructField::nullable("country", DataType::STRING))
-        .build(engine.as_ref(), committer())?;
+        .build(engine.as_ref())?;
 
     let write_context = transaction.write_state()?.write_context_builder().build()?;
     assert!(write_context.logical_data_schema().contains("country"));
@@ -96,10 +92,10 @@ async fn schema_evolution_while_writing_round_trips_new_column(
     let add_metadata = engine
         .write_parquet(&ArrowEngineData::new(batch), &write_context)
         .await?;
-    transaction.add_files(add_metadata);
+    transaction.stage_file_additions(add_metadata);
 
     let post = transaction
-        .commit(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
     let fresh = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let adds = read_actions_from_commit(post.table_root(), 2, "add")?;
@@ -138,24 +134,9 @@ async fn schema_evolution_while_writing_round_trips_new_column(
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
         let mut rows = HashMap::new();
         for batch in batches {
-            let ids = batch
-                .column_by_name("id")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap();
-            let names = batch
-                .column_by_name("name")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let countries = batch
-                .column_by_name("country")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
+            let ids = test_utils::get_column!(batch, "id", Int32Array);
+            let names = test_utils::get_column!(batch, "name", StringArray);
+            let countries = test_utils::get_column!(batch, "country", StringArray);
             for row in 0..batch.num_rows() {
                 let country = (!countries.is_null(row)).then(|| countries.value(row).to_string());
                 assert!(
@@ -202,7 +183,7 @@ async fn alter_table_rejects_data_change_true_at_build(
         .clone()
         .update_table(UpdateTableOperation::AlterTable, "test-engine", true)
         .add_column(StructField::nullable("country", DataType::STRING))
-        .build(engine.as_ref(), committer());
+        .build(engine.as_ref());
 
     assert_result_error_with_message(result, "ALTER TABLE requires data_change to be false");
     let fresh = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -241,7 +222,7 @@ async fn alter_table_commit_rejects_staged_files(
         .clone()
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("country", DataType::STRING))
-        .build(engine.as_ref(), committer())?;
+        .build(engine.as_ref())?;
     let write_context = transaction.write_state()?.write_context_builder().build()?;
     let batch = RecordBatch::try_new(
         Arc::new(
@@ -256,13 +237,15 @@ async fn alter_table_commit_rejects_staged_files(
             Arc::new(StringArray::from(vec!["US", "CA"])),
         ],
     )?;
-    transaction.add_files(
+    transaction.stage_file_additions(
         engine
             .write_parquet(&ArrowEngineData::new(batch), &write_context)
             .await?,
     );
 
-    let error = transaction.commit(engine.as_ref()).unwrap_err();
+    let error = transaction
+        .commit(engine.as_ref(), &FileSystemCommitter)
+        .unwrap_err();
     assert!(
         matches!(&error, delta_kernel::Error::Kernel(KernelError::InvalidTransactionState(message))
         if message == "ALTER TABLE cannot include data-file actions")
@@ -311,7 +294,7 @@ async fn schema_evolution_during_data_preserving_rewrite(
         .clone()
         .update_table(UpdateTableOperation::Optimize, "test-engine", false)
         .add_column(StructField::nullable("country", DataType::STRING))
-        .build(engine.as_ref(), committer())?;
+        .build(engine.as_ref())?;
     let write_context = transaction.write_state()?.write_context_builder().build()?;
     let mut columns = old_batch.columns().to_vec();
     columns.push(new_null_array(&ArrowDataType::Utf8, old_batch.num_rows()));
@@ -324,18 +307,18 @@ async fn schema_evolution_during_data_preserving_rewrite(
         ),
         columns,
     )?;
-    transaction.add_files(
+    transaction.stage_file_additions(
         engine
             .write_parquet(&ArrowEngineData::new(batch.clone()), &write_context)
             .await?,
     );
     let scan = before.clone().scan_builder().build()?;
     for metadata in scan.scan_metadata(engine.as_ref())? {
-        transaction.remove_files(metadata?.scan_files);
+        transaction.stage_file_removals(metadata?.scan_files);
     }
 
     let post = transaction
-        .commit(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
     let fresh = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     for snapshot in [post, fresh] {
@@ -402,7 +385,7 @@ async fn add_column_validates_cdf_column_names(
     let result = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable(column_name, DataType::STRING))
-        .build(engine.as_ref(), committer());
+        .build(engine.as_ref());
 
     if let Some(expected_error) = expected_error {
         assert_result_error_with_message(result, expected_error);
@@ -411,7 +394,7 @@ async fn add_column_validates_cdf_column_names(
         assert!(!snapshot.schema().contains(column_name));
     } else {
         let snapshot = result?
-            .commit(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?
             .unwrap_post_commit_snapshot();
         assert_eq!(snapshot.version(), 1);
         assert!(snapshot.schema().contains(column_name));
@@ -450,7 +433,7 @@ async fn add_column_validates_cdf_physical_column_names(
                 "_change_type",
             )]),
         )
-        .build(engine.as_ref(), committer());
+        .build(engine.as_ref());
 
     if let Some(expected_error) = expected_error {
         assert_result_error_with_message(result, expected_error);
@@ -459,7 +442,7 @@ async fn add_column_validates_cdf_physical_column_names(
         assert!(!snapshot.schema().contains("value"));
     } else {
         let snapshot = result?
-            .commit(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?
             .unwrap_post_commit_snapshot();
         assert_eq!(snapshot.version(), 1);
         let expected_physical_name =
@@ -488,8 +471,8 @@ async fn alter_table_commit_info_includes_operation_maps() -> delta_kernel::Resu
         .add_column(StructField::nullable("added", DataType::STRING))
         .with_operation_parameters([("columns", Some(r#"["added"]"#))])
         .with_operation_metrics([("numAddedColumns", Some("1"))])
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let commit_infos = read_actions_from_commit(&table_url, 1, "commitInfo")?;
@@ -543,8 +526,8 @@ async fn add_columns_lifecycle(
         let committed = current
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .add_column(StructField::nullable(name, DataType::STRING))
-            .build(engine.as_ref(), committer())?
-            .commit(engine.as_ref())?
+            .build(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?
             .unwrap_committed();
         let post = committed
             .post_commit_snapshot()
@@ -728,8 +711,8 @@ async fn add_complex_type_column(
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(table_path).build(engine.as_ref())?;
@@ -760,11 +743,11 @@ async fn add_complex_type_column(
 }
 
 #[rstest]
-#[case::duplicate_column(&[], StructField::nullable("name", DataType::STRING), "already exists")]
+#[case::duplicate_column(&[], StructField::nullable("name", DataType::STRING), "Found duplicate column(s)")]
 #[case::duplicate_column_case_insensitive(
     &[],
     StructField::nullable("NAME", DataType::STRING),
-    "already exists"
+    "Found duplicate column(s)"
 )]
 #[case::timestamp_ntz_without_feature(
     &[],
@@ -785,9 +768,8 @@ async fn add_column_failures(
     let err = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer());
-    assert!(err.is_err());
-    assert!(err.unwrap_err().to_string().contains(error_contains));
+        .build(engine.as_ref());
+    assert_result_error_with_message(err, error_contains);
 
     Ok(())
 }
@@ -809,8 +791,8 @@ async fn back_to_back_alters_with_checkpoint() -> delta_kernel::Result<()> {
     let v1 = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("a", DataType::STRING))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     let v1_snap = v1
         .post_commit_snapshot()
@@ -823,8 +805,8 @@ async fn back_to_back_alters_with_checkpoint() -> delta_kernel::Result<()> {
     let v2 = v1_ckpt
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("b", DataType::INTEGER))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     let v2_snap = v2
         .post_commit_snapshot()
@@ -908,8 +890,8 @@ async fn add_column_at_round_trip(
             column_name!("parent"),
             StructField::nullable("added", DataType::STRING),
         )
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -963,8 +945,8 @@ async fn add_column_at_nested_struct_with_column_mapping(
             column_name!("address"),
             StructField::nullable("zip", DataType::STRING),
         )
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1031,8 +1013,8 @@ async fn add_column_at_containers_round_trip(
             column_name!("by_value.value"),
             StructField::nullable("added", DataType::STRING),
         )
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1094,8 +1076,8 @@ async fn add_column_at_struct_fields_named_like_container_segments() -> delta_ke
             column_name!("address.value"),
             StructField::nullable("added", DataType::STRING),
         )
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1138,8 +1120,8 @@ async fn add_column_at_rejects_duplicate_field_in_same_builder() -> delta_kernel
             column_name!("address"),
             StructField::nullable("dup", DataType::STRING),
         )
-        .build(engine.as_ref(), committer());
-    assert_result_error_with_message(result, "already exists");
+        .build(engine.as_ref());
+    assert_result_error_with_message(result, "Found duplicate column(s)");
 
     Ok(())
 }
@@ -1156,7 +1138,7 @@ async fn add_column_at_rejects_non_struct_parent() -> delta_kernel::Result<()> {
             column_name!("id"),
             StructField::nullable("added", DataType::STRING),
         )
-        .build(engine.as_ref(), committer());
+        .build(engine.as_ref());
     assert_result_error_with_message(result, "path target is not a struct");
 
     Ok(())
@@ -1185,34 +1167,59 @@ async fn empty_create_then_add_column(
     assert_eq!(v0.schema().num_fields(), 0);
     assert_eq!(max_column_id(&v0), cm_mode.map(|_| 0));
 
-    // Scans and blind appends against the empty-schema snapshot are blocked with
-    // friendly errors that point users at ALTER TABLE ADD COLUMN.
     let scan_err = v0
         .clone()
         .scan_builder()
         .build()
         .expect_err("scan_builder().build() must reject empty-schema snapshots");
+    let Error::Delta(scan_err) = scan_err else {
+        panic!("expected empty-table Delta error");
+    };
+    assert_eq!(scan_err.name(), "DELTA_READ_TABLE_WITHOUT_COLUMNS");
+    assert_eq!(scan_err.sql_state(), Some("428GU"));
+    assert_eq!(
+        scan_err
+            .parameters()
+            .iter()
+            .map(|parameter| (parameter.name(), parameter.value()))
+            .collect::<Vec<_>>(),
+        [("tableName", v0.table_root().as_str())]
+    );
+    let source = std::error::Error::source(&scan_err)
+        .unwrap()
+        .downcast_ref::<KernelError>()
+        .unwrap();
     assert!(
-        scan_err.to_string().contains("empty schema")
-            && scan_err.to_string().contains("ALTER TABLE ADD COLUMN"),
-        "scan error must point at ALTER TABLE ADD COLUMN, got: {scan_err}"
+        matches!(source.without_backtrace(), KernelError::Generic(message)
+        if message.contains("ALTER TABLE ADD COLUMN"))
     );
     let write_state_err = v0
         .clone()
         .update_table(UpdateTableOperation::Write, "EmptySchemaApp/0.1.0", true)
-        .build(engine.as_ref(), committer())?
+        .build(engine.as_ref())?
         .write_state()
         .expect_err("write_state() must reject empty-schema snapshots");
+    let Error::Delta(write_state_err) = write_state_err else {
+        panic!("expected Delta error")
+    };
+    assert_eq!(
+        write_state_err.name(),
+        "DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_NO_COLUMNS"
+    );
+    assert_eq!(write_state_err.sql_state(), Some("428GU"));
+    assert!(write_state_err.parameters().is_empty());
+    let source = std::error::Error::source(&write_state_err)
+        .unwrap()
+        .downcast_ref::<KernelError>()
+        .unwrap();
     assert!(
-        write_state_err.to_string().contains("empty schema")
-            && write_state_err.to_string().contains("update_table"),
-        "write_state error must point at update_table, got: {write_state_err}"
+        matches!(source.without_backtrace(), KernelError::Generic(message) if message.contains("update_table"))
     );
 
     v0.update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("id", DataType::INTEGER))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let v1 = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1312,8 +1319,8 @@ async fn set_nullable_succeeds(
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .set_nullable(column.clone())
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(table_path).build(engine.as_ref())?;
@@ -1358,8 +1365,8 @@ async fn set_nullable_on_layout_column_with_checkpoint(
     create_table(&table_path, schema.clone(), "Test/1.0", true)
         .with_data_layout(layout)
         .with_table_properties(properties)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     let v0 = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     assert!(!v0.schema().field(col_name).unwrap().is_nullable());
@@ -1403,8 +1410,8 @@ async fn set_nullable_on_layout_column_with_checkpoint(
     let v2 = v1
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .set_nullable(ColumnName::new([col_name]))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     let v2_snap = v2
         .post_commit_snapshot()
@@ -1439,12 +1446,17 @@ async fn set_nullable_nonexistent_column_fails() -> delta_kernel::Result<()> {
     let snapshot =
         create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
 
+    let expected_schema = snapshot.schema().to_string();
     let err = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .set_nullable(column_name!("nonexistent"))
-        .build(engine.as_ref(), committer());
-    assert!(err.is_err());
-    assert!(err.unwrap_err().to_string().contains("does not exist"));
+        .build(engine.as_ref());
+    let Error::Delta(error) = err.unwrap_err() else {
+        panic!("expected Delta error")
+    };
+    assert_eq!(error.name(), "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA");
+    assert_eq!(error.parameters()[0].value(), "nonexistent");
+    assert_eq!(error.parameters()[1].value(), expected_schema);
 
     Ok(())
 }
@@ -1490,8 +1502,8 @@ async fn chain_add_column_and_set_nullable(
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("email", DataType::STRING))
         .set_nullable(column_name!("id"))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     let v1_snap = v1
         .post_commit_snapshot()
@@ -1501,8 +1513,8 @@ async fn chain_add_column_and_set_nullable(
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("age", DataType::INTEGER))
         .set_nullable(column_name!("name"))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     let v2_snap = v2
         .post_commit_snapshot()
@@ -1587,8 +1599,8 @@ async fn add_column_with_stray_cm_metadata_on_non_cm_table_is_stripped(
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     // Reload from disk so we assert on the persisted schemaString, not the in-memory config.
@@ -1629,8 +1641,8 @@ async fn add_column_strip_is_none_mode_only(
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1672,7 +1684,7 @@ async fn schema_changes_blocked_when_iceberg_compat_enabled(
             operation != UpdateTableOperation::AlterTable,
         )
         .add_column(StructField::nullable("new_col", DataType::STRING))
-        .build(engine.as_ref(), committer())
+        .build(engine.as_ref())
         .unwrap_err()
         .to_string();
     assert!(
@@ -1698,8 +1710,8 @@ async fn add_column_with_orphan_default_metadata_succeeds() -> delta_kernel::Res
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1713,7 +1725,7 @@ async fn add_column_with_orphan_default_metadata_succeeds() -> delta_kernel::Res
 
     let txn = reloaded
         .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref(), committer())?;
+        .build(engine.as_ref())?;
     assert!(
         txn.top_level_column_defaults()?.is_empty(),
         "default metadata must remain inert without allowColumnDefaults",
@@ -1750,7 +1762,7 @@ async fn schema_changes_blocked_when_allow_column_defaults_enabled(
             operation != UpdateTableOperation::AlterTable,
         )
         .add_column(StructField::nullable("new_col", DataType::STRING))
-        .build(&engine, committer())
+        .build(&engine)
         .unwrap_err()
         .to_string();
     assert!(
@@ -1811,8 +1823,8 @@ async fn add_column_preserves_complete_cm_metadata(
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1850,8 +1862,8 @@ async fn add_column_with_only_physical_name_allocates_id(
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1888,8 +1900,8 @@ async fn add_column_with_only_id_fills_physical_name(
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1938,8 +1950,8 @@ async fn add_column_with_id_below_max_column_id_succeeds() -> delta_kernel::Resu
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1981,7 +1993,7 @@ async fn add_column_with_id_colliding_existing_field_is_rejected() -> delta_kern
     let err = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(field)
-        .build(engine.as_ref(), committer())
+        .build(engine.as_ref())
         .unwrap_err()
         .to_string();
     assert!(
@@ -2037,8 +2049,8 @@ async fn add_column_on_stale_table_leaves_schema_untouched(
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(added_field)
-        .build(&engine, committer())?
-        .commit(&engine)?
+        .build(&engine)?
+        .commit(&engine, &FileSystemCommitter)?
         .unwrap_committed();
 
     // Reload from disk so we assert on the persisted schemaString, not the in-memory config.
@@ -2069,8 +2081,8 @@ async fn alter_table_property_only_round_trips_user_and_config_props() -> delta_
     snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .with_table_properties_added([("app.owner", "kernel"), ("DELTA.checkpointInterval", "7")])
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -2100,8 +2112,8 @@ async fn alter_table_combines_add_column_and_property_add() -> delta_kernel::Res
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("country", DataType::STRING))
         .with_table_properties_added([("app.owner", "kernel")])
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -2125,7 +2137,7 @@ async fn write_with_property_add_emits_metadata() -> delta_kernel::Result<()> {
     let mut transaction = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_table_properties_added([("app.owner", "kernel")])
-        .build(engine.as_ref(), committer())?;
+        .build(engine.as_ref())?;
 
     let write_context = transaction.write_state()?.write_context_builder().build()?;
     let batch = RecordBatch::try_new(
@@ -2145,9 +2157,9 @@ async fn write_with_property_add_emits_metadata() -> delta_kernel::Result<()> {
     let add_metadata = engine
         .write_parquet(&ArrowEngineData::new(batch), &write_context)
         .await?;
-    transaction.add_files(add_metadata);
+    transaction.stage_file_additions(add_metadata);
     let post = transaction
-        .commit(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
 
     let metadata_actions = read_actions_from_commit(post.table_root(), 1, "metaData")?;
@@ -2165,7 +2177,7 @@ async fn alter_table_rejects_feature_enabling_property() -> delta_kernel::Result
     let result = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .with_table_properties_added([("delta.enableChangeDataFeed", "true")])
-        .build(engine.as_ref(), committer());
+        .build(engine.as_ref());
 
     assert_result_error_with_message(result, "Cannot modify the table property");
     Ok(())
@@ -2185,8 +2197,8 @@ async fn alter_table_property_removal_round_trips() -> delta_kernel::Result<()> 
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .with_table_properties_removed(["app.owner"])
         .with_table_properties_added([("app.region", "eu")])
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -2215,7 +2227,7 @@ async fn alter_table_rejects_removing_delta_property() -> delta_kernel::Result<(
     let result = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .with_table_properties_removed(["DELTA.enableTypeWidening"])
-        .build(engine.as_ref(), committer());
+        .build(engine.as_ref());
 
     assert_result_error_with_message(result, "Unsetting 'delta.' table properties");
     Ok(())

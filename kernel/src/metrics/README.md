@@ -41,6 +41,32 @@ verification, before hint publication. Recording `duration_ns` preserves that bo
 reporting span closes after the final API result is known. Calls that return before data completion
 use span-close timing.
 
+## Declarative checkpoint completion
+
+`DeclarativeCheckpointWriteReport` reports every `write_declarative_checkpoint` attempt through
+`DeclarativeCheckpointWriteCompleted`. Its typed outcome distinguishes planning, execution,
+validation and existing-file failures from `CheckpointWritten { output, hint }`, which carries
+validated counts and bytes even when hint handling fails. Hint handling is `Written`,
+`SkippedNewer`, or `Failed`, each carrying its measurements. Early failures have neither validated
+output nor hint handling. An existing file reported during hint handling remains a hint failure.
+Original API errors are preserved.
+
+The report retains `planning` measurements and top-level `execution_duration_ns`, including failed
+execution or result decoding. Planning copies selected input sizes and the commit range from
+`MetadataPlanningReport` and retains input-checkpoint lookup metrics in
+`planning.input_checkpoint`. Input sizes describe planned replay files, not measured reads, and
+exclude `_last_checkpoint` hint reads and writes. Numeric measurements default to zero, which may
+also be an observed value. Commit versions and input-checkpoint discovery remain optional. Total
+elapsed time includes hint handling and stops before report encoding and callback delivery.
+
+Hint `serialized_size_bytes` means prepared JSON bytes, not confirmed bytes written; it is zero
+before serialization succeeds or when the hint is skipped. Flat span labels and C fields derive
+from the typed outcome. The private attribute decoder assembles the outcome after recording all
+fields; unknown or inconsistent labels warn and produce `ValidationError` without validated output.
+The completion emitter uses one span without a synthetic error event. Imperative checkpoint events
+retain their existing data-completion timing and iterator counters. Declarative execution does not
+expose those internal processing counters.
+
 ## Completion outcomes
 
 `LastCheckpointReadCompleted` reports every `_last_checkpoint` read attempt with an outcome and
@@ -49,13 +75,25 @@ not the enclosing snapshot build. `Success` means a parsed hint was retained; it
 that the caller can use the checkpoint it names. See the type's rustdoc for outcome semantics.
 
 The span records `outcome` explicitly. The error channel fills an unrecorded outcome with `Error`
-without overwriting an explicit classification, such as `NotFound` on a top-level storage error.
-Malformed outcome labels decode to `Unknown` and defer warnings until the extension lock is released.
+without overwriting an explicit classification. Malformed outcome labels decode to `Unknown` and
+defer warnings until the extension lock is released.
+
+Snapshot build events report `checkpoint_hint_outcome` independently of that read. A conventional
+hint counts as `used_hint` only when the selected complete checkpoint matches its identity.
+A newer checkpoint or another checkpoint at the same version has its own outcome. If the initial
+listing finds no complete checkpoint, count `recovered` on build success or `recovery_failed` on
+build failure. Builds that never reach a conventional hint decision report `not_evaluated`.
 
 Use a flat outcome enum when every outcome has the same payload. When payloads differ, tagged
 variants can carry success-only statistics or a failure-only reason without optional fields.
 Existing success/failure event pairs also express that distinction; changing them requires an
 explicit compatibility decision.
+
+`PublishCompleted` reports every `Snapshot::publish()` call, including errors and no-ops. Its
+optional committer and snapshot-reference-update phases retain their own durations and outcomes
+when a later phase fails. Submitted commits count the requested batch, not successfully copied
+files. Metadata lookups count actual HEAD attempts, including the failing attempt and excluding
+metadata reuse. See the event's rustdoc for timing boundaries and count semantics.
 
 ## Warnings inside layer callbacks
 
@@ -71,8 +109,9 @@ warning-eligible work, so it may run under the lock directly.) See
 
 ## Adding an event
 
-1. Define the struct + `SPAN_NAME` in `events.rs`; add a `MetricEvent` variant and its
-   `into_failure` arm.
+1. Define the struct with a `MetricContext` and `SPAN_NAME` in `events.rs`; add a `MetricEvent`
+   variant, its `context()` arm, and its `into_failure` arm. Preserve the complete context when
+   converting to failure.
 2. For emit, add an `emit_*` helper and a `from_attrs`; register the span name in `on_new_span`
    (`reporter.rs`).
 3. Make each label a strum enum (`serialize_all = "snake_case"`).

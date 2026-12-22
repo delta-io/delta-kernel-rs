@@ -155,23 +155,26 @@ pub(super) mod tests {
     use delta_kernel::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
     };
+    use delta_kernel::engine::CountingEngine;
     use delta_kernel::engine::sync::SyncEngine;
-    use delta_kernel::engine::{DelegatingEngine, PanicEngine};
     use delta_kernel::last_checkpoint_hint::LastCheckpointHint;
     use delta_kernel::object_store::ObjectStoreExt as _;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::object_store::path::Path;
     use delta_kernel::parquet::arrow::ArrowWriter;
-    use delta_kernel::plans::{Operation, PlanExecutor, PlanResult};
+    use delta_kernel::schema::schema_ref;
     use delta_kernel::snapshot::{
         PublicationWatermark, Snapshot, SnapshotHint, SnapshotHintFreshness,
     };
-    use delta_kernel::{Engine, FileMeta, KernelResult, LogPath};
+    use delta_kernel::{Engine, FileMeta, LogPath};
     use rstest::rstest;
     use url::Url;
 
     use super::*;
-    use crate::ffi_test_utils::{TEST_ERROR_ALLOCATORS, ok_or_panic};
+    use crate::error::FFIKernelError;
+    use crate::ffi_test_utils::{
+        TEST_ERROR_ALLOCATORS, assert_extern_result_error_contains, ok_or_panic,
+    };
     use crate::{TryFromStringSlice, engine_to_handle, free_engine, free_snapshot};
 
     #[derive(Default)]
@@ -287,6 +290,81 @@ pub(super) mod tests {
         }
     }
 
+    #[rstest]
+    #[case::duplicate_metadata(false, FFIKernelError::InvalidCheckpoint, "at most one row")]
+    #[case::missing_checkpoint(true, FFIKernelError::FileNotFoundError, "not found")]
+    #[tokio::test]
+    async fn checkpoint_failures_keep_ffi_error_classification(
+        #[case] missing_checkpoint: bool,
+        #[case] expected_error: FFIKernelError,
+        #[case] message: &str,
+    ) {
+        // GIVEN: an in-memory checkpoint containing duplicate metadata actions.
+        let store = Arc::new(InMemory::new());
+        let root = Url::parse("memory:///checkpoint-error/").unwrap();
+        test_utils::create_table(
+            store.clone(),
+            root.clone(),
+            schema_ref! { nullable "id": LONG },
+            &[],
+            true,
+            vec!["v2Checkpoint"],
+            vec!["v2Checkpoint"],
+        )
+        .await
+        .unwrap();
+        let commit = Path::from("checkpoint-error/_delta_log/00000000000000000000.json");
+        let mut contents = store
+            .get(&commit)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec();
+        contents.extend_from_slice(b"\n{\"checkpointMetadata\":{\"version\":0}}\n{\"checkpointMetadata\":{\"version\":0}}\n");
+        let filename = "00000000000000000000.checkpoint.11111111-1111-1111-1111-111111111111.json";
+        let path = Path::from(format!("checkpoint-error/_delta_log/{filename}"));
+        store.put(&path, contents.into()).await.unwrap();
+        store
+            .put(
+                &Path::from("checkpoint-error/_delta_log/_last_checkpoint"),
+                serde_json::to_vec(&serde_json::json!({
+                    "version": 0, "size": 4, "v2Checkpoint": { "path": filename }
+                }))
+                .unwrap()
+                .into(),
+            )
+            .await
+            .unwrap();
+        let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
+        let snapshot = Snapshot::builder_for(root).build(engine.as_ref()).unwrap();
+        if missing_checkpoint {
+            store.delete(&path).await.unwrap();
+        }
+        let snapshot: Handle<SharedSnapshot> = snapshot.into();
+        let engine = engine_to_handle(engine, TEST_ERROR_ALLOCATORS);
+        let mut captured = Captured::default();
+
+        // WHEN: discovery crosses the FFI boundary with malformed or unreadable metadata.
+        let result = unsafe {
+            snapshot_checkpoint_info(
+                snapshot.shallow_copy(),
+                engine.shallow_copy(),
+                Some(NonNull::from(&mut captured).cast()),
+                capture,
+            )
+        };
+
+        // THEN: corruption and I/O keep distinct error codes and never invoke the visitor.
+        assert_extern_result_error_contains(result, expected_error, message);
+        assert_eq!(captured.visits, 0);
+        unsafe {
+            free_snapshot(snapshot);
+            free_engine(engine);
+        }
+    }
+
     struct ReentrantContext {
         snapshot: Handle<SharedSnapshot>,
         engine: Handle<SharedExternEngine>,
@@ -347,18 +425,9 @@ pub(super) mod tests {
         }
     }
 
-    /// Panics on any execution: a snapshot built from these hints must resolve without I/O.
-    struct NoIoExecutor;
-
-    impl PlanExecutor for NoIoExecutor {
-        fn execute_op(&self, _op: Operation) -> KernelResult<PlanResult> {
-            panic!("unexpected declarative execution")
-        }
-    }
-
     /// Builds handles from a snapshot hint, returning the checkpoint root's size. Every case runs
     /// without I/O except V1: discovery reads a classic-named checkpoint's footer, so that case
-    /// writes a real checkpoint to in-memory storage.
+    /// writes a real checkpoint to in-memory storage. The no-I/O engine asserts on drop.
     pub(crate) async fn checkpoint_handles(
         checkpoint: Option<FfiSelectedCheckpointType>,
         manifest: bool,
@@ -445,10 +514,7 @@ pub(super) mod tests {
         let engine: Arc<dyn Engine> = if checkpoint == Some(FfiSelectedCheckpointType::V1) {
             Arc::new(SyncEngine::new_with_store(store))
         } else {
-            Arc::new(
-                DelegatingEngine::new(Arc::new(PanicEngine))
-                    .with_plan_executor(Arc::new(NoIoExecutor)),
-            )
+            Arc::new(CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory())))
         };
         let snapshot = Snapshot::builder_for("memory:///checkpoint-info/")
             .with_snapshot_hint(hint)

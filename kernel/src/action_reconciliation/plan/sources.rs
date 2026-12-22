@@ -110,7 +110,7 @@ pub(crate) fn commit_arm(
 ) -> KernelResult<PlanBuilder> {
     let commit_files = match base_version {
         Some(version) => log_segment
-            .segment_after_version(version)
+            .segment_after_version(version)?
             .commit_cover_version_tagged_scan_files(use_compactions)?,
         None => log_segment.commit_cover_version_tagged_scan_files(use_compactions)?,
     };
@@ -217,17 +217,19 @@ mod tests {
             .update_table(UpdateTableOperation::Write, "test", true)
             .with_transaction_id("app", 7)
             .with_domain_metadata("test", "config")
-            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+            .build(&engine)?;
         for metadata in files {
             let data = metadata?.scan_files.apply_selection_vector()?;
             if !data.is_empty() {
                 let mut selection = vec![false; data.len()];
                 selection[0] = true;
-                transaction.remove_files(FilteredEngineData::try_new(data, selection)?);
+                transaction.stage_file_removals(FilteredEngineData::try_new(data, selection)?);
                 break;
             }
         }
-        let snapshot = transaction.commit(&engine)?.unwrap_post_commit_snapshot();
+        let snapshot = transaction
+            .commit(&engine, &FileSystemCommitter)?
+            .unwrap_post_commit_snapshot();
         let version = crate::version_as_i64(snapshot.version())?;
 
         // Compare full selected payloads against imperative checkpoint reconstruction.
@@ -269,10 +271,7 @@ mod tests {
             )?
             .location;
             let storage = engine.storage_handler();
-            let data = storage
-                .read_files(vec![(checkpoint.location.location.clone(), None)])?
-                .next()
-                .unwrap()?;
+            let data = storage.read_small_file((checkpoint.location.location.clone(), None))?;
             storage.put(&path, data, false)?;
             *checkpoint = ParsedLogPath::new(storage.head(&path)?).unwrap();
         }

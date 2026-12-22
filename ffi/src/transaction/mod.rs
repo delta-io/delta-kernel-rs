@@ -26,17 +26,17 @@ pub use deletion_vector_writer::{
     FfiDvWriterOutput, deletion_vector_add_indexes, dv_writer_finalize, dv_writer_write,
     free_deletion_vector, free_dv_writer, new_deletion_vector, new_dv_writer,
 };
-use delta_kernel::EngineData;
 use delta_kernel::committer::{Committer, FileSystemCommitter};
 use delta_kernel::schema::SchemaRef;
-use delta_kernel::transaction::create_table::{
-    CreateTableTransaction, CreateTableTransactionBuilder,
-};
+use delta_kernel::transaction::create_table::CreateTableTransactionBuilder;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{
-    CommittedTransaction, Transaction, UpdateTableOperation, UpdateTableTransactionBuilder,
+    CommitResult, CommittedTransaction, CreateTable, Transaction, UpdateTable,
+    UpdateTableOperation, UpdateTableTransactionBuilder,
 };
+use delta_kernel::{Engine, EngineData};
 use delta_kernel_ffi_macros::handle_descriptor;
+use derive_more::{Deref, DerefMut};
 pub use partition_value::{
     ExclusivePartitionValueMap, free_partition_value_map, partition_value_map_insert_binary,
     partition_value_map_insert_bool, partition_value_map_insert_byte,
@@ -111,6 +111,57 @@ pub struct ExclusiveCommittedTransaction;
 #[handle_descriptor(target = dyn Committer, mutable = true, sized = false)]
 pub struct MutableCommitter;
 
+/// A transaction paired with the committer its C caller chose when building it.
+///
+/// The C API binds the committer at build time and commits without one, so transaction handles
+/// carry both.
+#[derive(Deref, DerefMut)]
+pub struct FfiTransaction<STATE = UpdateTable> {
+    #[deref]
+    #[deref_mut]
+    transaction: Transaction<STATE>,
+    committer: Box<dyn Committer>,
+}
+
+/// The create-table counterpart of [`FfiTransaction`].
+pub type FfiCreateTableTransaction = FfiTransaction<CreateTable>;
+
+impl<STATE: 'static> FfiTransaction<STATE> {
+    fn new(transaction: Transaction<STATE>, committer: Box<dyn Committer>) -> Self {
+        Self {
+            transaction,
+            committer,
+        }
+    }
+
+    fn map(self, map: impl FnOnce(Transaction<STATE>) -> Transaction<STATE>) -> Self {
+        Self::new(map(self.transaction), self.committer)
+    }
+
+    fn try_map(
+        self,
+        map: impl FnOnce(Transaction<STATE>) -> KernelResult<Transaction<STATE>>,
+    ) -> KernelResult<Self> {
+        Ok(Self::new(map(self.transaction)?, self.committer))
+    }
+
+    fn with_operation_metrics(self, metrics: HashMap<String, Option<String>>) -> Self {
+        self.map(|txn| txn.with_operation_metrics(metrics))
+    }
+
+    fn with_commit_info(self, commit_info: Box<dyn EngineData>, schema: SchemaRef) -> Self {
+        self.map(|txn| txn.with_commit_info(commit_info, schema))
+    }
+
+    fn with_domain_metadata(self, domain: String, configuration: String) -> Self {
+        self.map(|txn| txn.with_domain_metadata(domain, configuration))
+    }
+
+    fn commit(self, engine: &dyn Engine) -> delta_kernel::Result<CommitResult<STATE>> {
+        self.transaction.commit(engine, self.committer.as_ref())
+    }
+}
+
 #[cfg(test)]
 use create_table::{collect_create_table_columns, create_table_txn_builder_with_data_layout_impl};
 
@@ -147,9 +198,10 @@ mod tests {
     use delta_kernel_ffi::engine_data::{ArrowFFIData, get_engine_data};
     use delta_kernel_ffi::error::FFIKernelError;
     use delta_kernel_ffi::ffi_test_utils::{
-        TEST_ERROR_ALLOCATORS, allocate_bytes, allocate_str, assert_extern_result_error_contains,
-        assert_extern_result_error_with_message, build_snapshot, build_update_table_txn,
-        engine_handle_for_store, ok_or_panic, recover_bytes, recover_error, recover_string,
+        TEST_ERROR_ALLOCATORS, allocate_bytes, allocate_str, assert_extern_result_delta_error,
+        assert_extern_result_error_contains, assert_extern_result_error_with_message,
+        build_snapshot, build_update_table_txn, engine_handle_for_store, error_only_engine_handle,
+        ok_or_panic, recover_bytes, recover_error, recover_string,
     };
     use delta_kernel_ffi::tests::get_default_engine;
     use itertools::Itertools;
@@ -1123,14 +1175,11 @@ mod tests {
 
             let partition_values = partition_value_map_new();
             let part_name = "part";
-            // NullTypeTag::Integer == 3.
             let _ = ok_or_panic(unsafe {
                 partition_value::partition_value_map_insert_null(
                     partition_values.shallow_copy(),
                     kernel_string_slice!(part_name),
-                    crate::expressions::kernel_visitor::NullTypeTag::Integer as u8,
-                    0,
-                    0,
+                    crate::FfiTypeDescriptor::Integer,
                     engine.shallow_copy(),
                 )
             });
@@ -1634,12 +1683,10 @@ mod tests {
         });
 
         let result = unsafe { update_table_txn_commit(txn, engine.shallow_copy()) };
-        assert_extern_result_error_with_message(
+        assert_extern_result_delta_error(
             result,
-            FFIKernelError::GenericError,
-            Some(
-                "Generic delta kernel error: Metadata for domain dup already specified in this transaction",
-            ),
+            "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR",
+            "Internal error: two DomainMetadata actions within the same transaction have the same domain dup",
         );
 
         unsafe { free_engine(engine) };
@@ -1691,12 +1738,11 @@ mod tests {
         });
 
         let result = unsafe { update_table_txn_commit(txn, engine.shallow_copy()) };
-        assert_extern_result_error_with_message(
+        assert_extern_result_delta_error(
             result,
-            FFIKernelError::UnsupportedError,
-            Some(
-                "Unsupported: Domain metadata operations require writer version 7 and the 'domainMetadata' writer feature",
-            ),
+            "DELTA_DOMAIN_METADATA_NOT_SUPPORTED",
+            "Detected DomainMetadata action(s) for domains myDomain, but \
+             DomainMetadataTableFeature is not enabled.",
         );
 
         unsafe { free_engine(engine) };
@@ -2075,6 +2121,129 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::ordinary(&[], false)]
+    #[case::collated(&["ICU.en_US.72"], false)]
+    #[case::invalid(&["invalid"], true)]
+    #[tokio::test]
+    async fn collation_statistics_schema_preserves_borrowed_inputs(
+        #[case] collations: &[&str],
+        #[case] invalid: bool,
+        #[values(false, true)] create_table: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: a live write transaction whose physical data schema contains a string.
+        let (store, _kernel_engine, table_url) =
+            test_utils::engine_store_setup("ffi_collation_statistics", None);
+        let (path, engine, builder) = create_table_txn_builder(
+            true,
+            &store,
+            &table_url,
+            vec![StructField::nullable("text", DataType::STRING)],
+        );
+        if create_table {
+            let txn = ok_or_panic(unsafe {
+                create_table_txn_builder_build(builder, engine.shallow_copy())
+            });
+            assert_collation_statistics_schema_ownership(
+                txn,
+                create_table_txn_stats_schema_with_collations,
+                free_create_table_txn,
+                &engine,
+                collations,
+                invalid,
+            );
+        } else {
+            build_and_commit(builder, &engine);
+            let txn = unsafe {
+                build_update_transaction(
+                    &path,
+                    &engine,
+                    true,
+                    "test",
+                    KernelUpdateTableOperation::Write,
+                )
+            };
+            assert_collation_statistics_schema_ownership(
+                txn,
+                update_table_txn_stats_schema_with_collations,
+                free_update_table_txn,
+                &engine,
+                collations,
+                invalid,
+            );
+        }
+        unsafe { free_engine(engine) };
+        Ok(())
+    }
+
+    fn assert_collation_statistics_schema_ownership<T>(
+        txn: T,
+        stats_schema: unsafe extern "C" fn(
+            *const T,
+            FfiStringArray,
+            Handle<SharedExternEngine>,
+        ) -> ExternResult<Handle<crate::SharedSchema>>,
+        free_txn: unsafe extern "C" fn(T),
+        engine: &Handle<SharedExternEngine>,
+        collations: &[&str],
+        invalid: bool,
+    ) {
+        let identifiers: Vec<_> = collations.iter().map(|value| ffi_str(value)).collect();
+
+        // WHEN: the schema accessor borrows the transaction on both success and failure.
+        let result = unsafe {
+            stats_schema(
+                &txn,
+                FfiStringArray::new_unsafe(&identifiers),
+                engine.shallow_copy(),
+            )
+        };
+        let requested_schema = if invalid {
+            assert_extern_result_error_contains(
+                result,
+                FFIKernelError::StatsValidationError,
+                "Invalid statistics collation",
+            );
+            None
+        } else {
+            Some(ok_or_panic(result))
+        };
+        assert_extern_result_error_contains(
+            unsafe {
+                stats_schema(
+                    std::ptr::null(),
+                    FfiStringArray::empty(),
+                    engine.shallow_copy(),
+                )
+            },
+            FFIKernelError::GenericError,
+            "transaction must not be null",
+        );
+        let schema = ok_or_panic(unsafe {
+            stats_schema(&txn, FfiStringArray::empty(), engine.shallow_copy())
+        });
+
+        // THEN: the transaction remains usable, and the independent schema outlives it.
+        unsafe { free_txn(txn) };
+        assert_eq!(
+            unsafe { schema.as_ref() }
+                .field("numRecords")
+                .unwrap()
+                .data_type(),
+            &DataType::LONG,
+        );
+        if let Some(schema) = requested_schema {
+            assert_eq!(
+                unsafe { schema.as_ref() }
+                    .field("statsWithCollation")
+                    .is_some(),
+                !collations.is_empty(),
+            );
+            unsafe { free_schema(schema) };
+        }
+        unsafe { free_schema(schema) };
+    }
+
     /// Create a [`CreateTableTransactionBuilder`] handle via the FFI, using the given schema
     /// fields. Returns `(table_path, engine_handle, builder_handle)`. The caller is responsible
     /// for freeing/consuming the engine and builder handles.
@@ -2119,6 +2288,36 @@ mod tests {
         let version = unsafe { version_and_free(committed) };
         assert_eq!(version, 0);
         version
+    }
+
+    #[test]
+    fn create_table_build_panic_drops_consumed_builder_and_committer() {
+        // GIVEN: owned builder and committer handles and an engine that panics when accessed.
+        let engine = error_only_engine_handle();
+        let schema = schema_ref! { nullable "id": INTEGER };
+        let schema_weak = Arc::downgrade(&schema);
+        let builder = create_table("memory:///", schema, "test-engine/1.0", false);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let committer: Box<dyn Committer> = Box::new(DropTrackingCommitter(Arc::clone(&drops)));
+
+        // WHEN: the caller transfers both handles to the builder export.
+        let result = unsafe {
+            create_table_txn_builder_build_with_committer(
+                Box::new(builder).into(),
+                engine.shallow_copy(),
+                committer.into(),
+            )
+        };
+
+        // THEN: the caller gets an internal error and Rust drops both transferred inputs.
+        assert_extern_result_error_contains(
+            result,
+            FFIKernelError::InternalError,
+            "error-only test engine",
+        );
+        assert!(schema_weak.upgrade().is_none());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        unsafe { free_engine(engine) };
     }
 
     #[rstest]
@@ -2372,9 +2571,9 @@ mod tests {
 
     #[cfg(feature = "geo-type-in-dev")]
     #[tokio::test]
-    async fn test_create_table_rejects_geospatial_schema() -> KernelResult<()> {
+    async fn test_create_table_with_geospatial_schema() -> KernelResult<()> {
         let (store, _test_engine, table_url) =
-            test_utils::engine_store_setup("test_create_table_rejects_geospatial_schema", None);
+            test_utils::engine_store_setup("test_create_table_with_geospatial_schema", None);
         let table_path = table_url.to_string();
         let engine = engine_handle_for_store(Arc::clone(&store));
         let engine_info = "test-engine/1.0";
@@ -2391,12 +2590,10 @@ mod tests {
                 engine.shallow_copy(),
             )
         });
-        let build_res = unsafe { create_table_txn_builder_build(builder, engine.shallow_copy()) };
-        assert_extern_result_error_contains(
-            build_res,
-            FFIKernelError::UnsupportedError,
-            "does not have the required 'geospatial' feature",
-        );
+        let txn =
+            ok_or_panic(unsafe { create_table_txn_builder_build(builder, engine.shallow_copy()) });
+        let committed = ok_or_panic(unsafe { create_table_txn_commit(txn, engine.shallow_copy()) });
+        assert_eq!(unsafe { version_and_free(committed) }, 0);
         unsafe { free_engine(engine) };
         Ok(())
     }
@@ -3806,6 +4003,7 @@ mod tests {
     #[tokio::test]
     async fn test_create_table_with_clustering_column_paths(
         #[case] column_mapping: bool,
+        #[values(false, true)] empty_columns: bool,
     ) -> delta_kernel::Result<()> {
         let (store, test_engine, table_url) =
             test_utils::engine_store_setup("clustering_paths", None);
@@ -3854,7 +4052,11 @@ mod tests {
             ok_or_panic(unsafe {
                 create_table_txn_builder_with_clustering_columns(
                     Box::new(builder).into(),
-                    FfiColumnNameArray::new_unsafe(columns.as_slice()),
+                    if empty_columns {
+                        FfiColumnNameArray::empty()
+                    } else {
+                        FfiColumnNameArray::new_unsafe(columns.as_slice())
+                    },
                     engine.shallow_copy(),
                 )
             })
@@ -3865,18 +4067,22 @@ mod tests {
             .reader()
             .get_clustering_column_infos(&test_engine)?
             .unwrap();
-        assert_eq!(infos.len(), 3);
-        assert_eq!(
-            infos[0].logical_column,
-            ColumnName::new(["parent", "child"])
-        );
-        assert_eq!(infos[1].logical_column, ColumnName::new(["parent.child"]));
-        assert_eq!(
-            infos[2].logical_column,
-            ColumnName::new(["grandgrandparent", "grandparent", "parent", "child"])
-        );
-        assert_eq!(infos[0].data_type, DataType::STRING);
-        assert_eq!(infos[1].data_type, DataType::INTEGER);
+        if empty_columns {
+            assert!(infos.is_empty());
+        } else {
+            assert_eq!(infos.len(), 3);
+            assert_eq!(
+                infos[0].logical_column,
+                ColumnName::new(["parent", "child"])
+            );
+            assert_eq!(infos[1].logical_column, ColumnName::new(["parent.child"]));
+            assert_eq!(
+                infos[2].logical_column,
+                ColumnName::new(["grandgrandparent", "grandparent", "parent", "child"])
+            );
+            assert_eq!(infos[0].data_type, DataType::STRING);
+            assert_eq!(infos[1].data_type, DataType::INTEGER);
+        }
         for info in &infos {
             assert_eq!(info.physical_column != info.logical_column, column_mapping);
         }
@@ -3891,31 +4097,41 @@ mod tests {
     }
 
     #[rstest]
-    #[case::no_columns(vec![], "Clustering requires at least one column")]
-    #[case::empty_path(vec![vec![]], "Column path cannot be empty")]
-    #[case::empty_segment(vec![vec![""]], "field '' not found in schema")]
-    #[case::missing_column(vec![vec!["missing"]], "field 'missing' not found in schema")]
-    #[case::duplicate_column(vec![vec!["id"], vec!["id"]], "Duplicate clustering column")]
+    #[case::empty_path(vec![vec![]], "Column path cannot be empty", None)]
+    #[case::empty_segment(vec![vec![""]], "field '' not found in schema", None)]
+    #[case::missing_column(vec![vec!["missing"]], "field 'missing' not found in schema", None)]
+    #[case::duplicate_column(
+        vec![vec!["id"], vec!["id"]],
+        "Found duplicate column(s): id. The duplicate was found in CLUSTER BY.",
+        Some("DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY"),
+    )]
     #[case::dotted_not_split(
         vec![vec!["parent.child"]],
-        "field 'parent.child' not found in schema"
+        "field 'parent.child' not found in schema", None,
     )]
     #[case::missing_nested_field(
         vec![vec!["parent", "missing"]],
-        "field 'missing' not found in schema"
+        "field 'missing' not found in schema", None,
     )]
     #[case::traverse_primitive(
         vec![vec!["id", "child"]],
-        "intermediate field 'id' is not a struct or `file` type"
+        "intermediate field 'id' is not a struct or `file` type", None,
     )]
-    #[case::struct_as_leaf(vec![vec!["parent"]], "has unsupported type")]
+    #[case::struct_as_leaf(
+        vec![vec!["parent"]],
+        "CLUSTER BY is not supported because the following column(s): \
+         parent : struct<child: string> don't support data skipping.",
+        Some("DELTA_CLUSTERING_COLUMNS_DATATYPE_NOT_SUPPORTED"),
+    )]
     #[case::duplicate_nested_path(
         vec![vec!["parent", "child"], vec!["parent", "child"]],
-        "Duplicate clustering column"
+        "Found duplicate column(s): parent.child. The duplicate was found in CLUSTER BY.",
+        Some("DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY"),
     )]
     fn test_create_table_clustering_column_paths_validate_at_build(
         #[case] paths: Vec<Vec<&str>>,
         #[case] expected_message: &str,
+        #[case] condition: Option<&str>,
     ) {
         let (store, _test_engine, table_url) =
             test_utils::engine_store_setup("clustering_paths", None);
@@ -3952,7 +4168,16 @@ mod tests {
             )
         });
         let result = unsafe { create_table_txn_builder_build(builder, engine.shallow_copy()) };
-        assert_extern_result_error_contains(result, FFIKernelError::GenericError, expected_message);
+        match condition {
+            Some(condition) => {
+                assert_extern_result_delta_error(result, condition, expected_message)
+            }
+            None => assert_extern_result_error_contains(
+                result,
+                FFIKernelError::GenericError,
+                expected_message,
+            ),
+        }
         unsafe { free_engine(engine) };
     }
 
@@ -4508,7 +4733,10 @@ mod tests {
             ExternResult::Err(e) => {
                 // Clean up the error to prevent leaks
                 let error = unsafe { recover_error(e) };
-                assert_eq!(error.etype, FFIKernelError::TableAlreadyExistsAtPath);
+                assert_eq!(
+                    error.condition.as_deref(),
+                    Some("DELTA_TABLE_ALREADY_EXISTS")
+                );
                 assert!(
                     error.message.contains("already exists"),
                     "Expected 'already exists' error, got: {}",
@@ -4573,8 +4801,8 @@ mod tests {
             "test-engine/1.0",
             true,
         )
-        .build(&kernel_engine, Box::new(FileSystemCommitter::new()))?
-        .commit(&kernel_engine)?
+        .build(&kernel_engine)?
+        .commit(&kernel_engine, &FileSystemCommitter)?
         .unwrap_committed();
         let engine = engine_handle_for_store(store);
 
@@ -4766,7 +4994,7 @@ mod tests {
         let scan = snapshot.scan_builder().build()?;
         let scan_meta: Vec<_> = scan
             .scan_metadata(kernel_engine.as_ref())?
-            .collect::<KernelResult<_>>()?;
+            .collect::<Result<_, _>>()?;
         let total_selected: usize = scan_meta
             .iter()
             .map(|m| {
@@ -4810,7 +5038,7 @@ mod tests {
         let scan = snapshot.scan_builder().build()?;
         let scan_meta_items: Vec<_> = scan
             .scan_metadata(kernel_engine.as_ref())?
-            .collect::<KernelResult<_>>()?;
+            .collect::<Result<_, _>>()?;
         assert_eq!(scan_meta_items.len(), 1);
 
         let scan_meta = scan_meta_items.into_iter().next().unwrap();
@@ -4938,14 +5166,16 @@ mod tests {
         let mut add_txn = snapshot
             .clone()
             .update_table(UpdateTableOperation::Write, "test-engine/1.0", true)
-            .build(kernel_engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(kernel_engine.as_ref())?;
         let add_files_schema = add_txn.add_files_schema();
         let add_metadata = test_utils::create_add_files_metadata(
             add_files_schema,
             vec![(&data_file_path, parquet_len as i64, 1_000_000, Some(4))],
         )?;
-        add_txn.add_files(add_metadata);
-        let _ = add_txn.commit(kernel_engine.as_ref())?.unwrap_committed();
+        add_txn.stage_file_additions(add_metadata);
+        let _ = add_txn
+            .commit(kernel_engine.as_ref(), &FileSystemCommitter)?
+            .unwrap_committed();
 
         // Build and write a connector-authored DV file deleting rows 1 and 2 (ids 20, 30).
         let mut dv = KernelDeletionVector::new();
@@ -5037,8 +5267,8 @@ mod tests {
         let scan_after = snapshot.scan_builder().build()?;
         let total: usize = scan_after
             .execute(kernel_engine.clone())?
-            .map(|r| Ok::<_, delta_kernel::KernelError>(r?.len()))
-            .sum::<KernelResult<_>>()?;
+            .map(|r| r.map(|data| data.len()))
+            .sum::<delta_kernel::Result<_>>()?;
         assert_eq!(total, 2, "expected 2 surviving rows");
 
         unsafe {

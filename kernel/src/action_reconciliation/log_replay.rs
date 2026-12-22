@@ -36,8 +36,9 @@ use std::sync::{Arc, LazyLock};
 use url::Url;
 
 use crate::engine_data::{FilteredEngineData, GetData, RowVisitor, TypedGetData as _};
-use crate::log_replay::deduplicator::{Deduplicator as _, FileActionInfo};
-use crate::log_replay::{ActionsBatch, FileActionDeduplicator, FileActionKey, HasSelectionVector};
+use crate::log_replay::{
+    ActionsBatch, FileActionDeduplicator, FileActionInfo, FileActionKey, HasSelectionVector,
+};
 use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, column_name};
 use crate::utils::require;
 use crate::{KernelError, KernelResult, KernelResultIterator};
@@ -715,7 +716,9 @@ mod tests {
     use super::*;
     use crate::KernelError;
     use crate::arrow::array::StringArray;
-    use crate::unit_test_utils::{action_batch, parse_json_batch};
+    use crate::unit_test_utils::{
+        action_batch, assert_result_error_with_message, parse_json_batch,
+    };
 
     /// Helper function to create test batches from JSON strings
     fn create_batch(json_strings: Vec<&str>) -> KernelResult<ActionsBatch> {
@@ -1429,13 +1432,7 @@ mod tests {
         let getter = MockErrorGetData::default();
         let getters = vec![&getter as &dyn GetData<'_>; 5]; // Wrong count (should be 15)!
         let result = visitor.visit(1, &getters);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Wrong number of visitor getters")
-        );
+        assert_result_error_with_message(result, "Wrong number of visitor getters");
 
         // Test 2: Basic type mismatch errors using parameterized approach
         let test_cases = [
@@ -1461,12 +1458,7 @@ mod tests {
                 getters.iter().map(|g| g as &dyn GetData<'_>).collect();
             let result = visitor.visit(1, &getter_refs);
             assert!(result.is_err(), "Expected error for {field_name}");
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains(expected_error_text)
-            );
+            assert_result_error_with_message(result, expected_error_text);
         }
     }
 
@@ -1522,13 +1514,7 @@ mod tests {
         getters.push(&error_mock); // remove.deletionTimestamp - ERROR!
         getters.extend(defaults2.iter().map(|g| g as &dyn GetData<'_>));
         let result = visitor.visit(1, &getters);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("deletionTimestamp is not of type i64")
-        );
+        assert_result_error_with_message(result, "deletionTimestamp is not of type i64");
     }
 
     #[test]

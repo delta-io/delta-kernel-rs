@@ -224,6 +224,7 @@ use delta_kernel::committer::{
 use delta_kernel::engine::DelegatingEngine;
 use delta_kernel::engine::arrow_conversion::{TryFromKernel, TryIntoArrow};
 use delta_kernel::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
+pub use delta_kernel::engine::{CountingEngine, CountingHandler};
 use delta_kernel::expressions::Scalar;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::object_store::memory::InMemory;
@@ -1220,10 +1221,10 @@ pub async fn setup_test_tables(
     ])
 }
 
-pub fn read_scan(scan: &Scan, engine: Arc<dyn Engine>) -> KernelResult<Vec<RecordBatch>> {
+pub fn read_scan(scan: &Scan, engine: Arc<dyn Engine>) -> Result<Vec<RecordBatch>> {
     let scan_results = scan.execute(engine)?;
     scan_results
-        .map(EngineDataArrowExt::try_into_record_batch)
+        .map(|batch| batch.and_then(|batch| batch.try_into_record_batch().map_err(Into::into)))
         .try_collect()
 }
 
@@ -1308,7 +1309,7 @@ pub async fn insert_data_with<E: TaskExecutor>(
     if is_blind_append {
         builder = builder.with_blind_append();
     }
-    let mut txn = builder.build(engine.as_ref(), committer)?;
+    let mut txn = builder.build(engine.as_ref())?;
     txn.ack_column_defaults();
 
     let write_state = txn.write_state()?;
@@ -1316,12 +1317,12 @@ pub async fn insert_data_with<E: TaskExecutor>(
     let add_files_metadata = engine
         .write_parquet(&ArrowEngineData::new(batch), &write_context)
         .await?;
-    txn.add_files(add_files_metadata);
+    txn.stage_file_additions(add_files_metadata);
 
-    txn.commit(engine.as_ref())
+    txn.commit(engine.as_ref(), committer.as_ref())
 }
 
-/// Starts a `WRITE` transaction using the passed snapshot and a [`FileSystemCommitter`].
+/// Starts a `WRITE` transaction using the passed snapshot.
 pub fn begin_transaction(snapshot: Arc<Snapshot>, engine: &dyn Engine) -> Result<Transaction> {
     begin_transaction_with(
         snapshot,
@@ -1337,7 +1338,7 @@ pub fn begin_transaction(snapshot: Arc<Snapshot>, engine: &dyn Engine) -> Result
 /// `configure`.
 ///
 /// Uses `snapshot` as the read state and `engine` for build validation. Returns the built
-/// transaction using a [`FileSystemCommitter`], or an error if the configured intent is invalid.
+/// transaction, or an error if the configured intent is invalid.
 pub fn begin_transaction_with(
     snapshot: Arc<Snapshot>,
     engine: &dyn Engine,
@@ -1346,8 +1347,7 @@ pub fn begin_transaction_with(
     data_change: bool,
     configure: impl FnOnce(UpdateTableTransactionBuilder) -> UpdateTableTransactionBuilder,
 ) -> Result<Transaction> {
-    configure(snapshot.update_table(operation, engine_info, data_change))
-        .build(engine, Box::new(FileSystemCommitter::new()))
+    configure(snapshot.update_table(operation, engine_info, data_change)).build(engine)
 }
 
 /// A catalog [`Committer`] for tests: writes every commit directly to the published Delta log
@@ -1380,7 +1380,7 @@ impl Committer for TestCatalogCommitter {
     }
 }
 
-/// Load latest snapshot from `table_url` and start a transaction using a [`FileSystemCommitter`].
+/// Load latest snapshot from `table_url` and start a transaction.
 ///
 /// Convenience for the common test pattern of building a fresh snapshot just to start a
 /// transaction, when the snapshot itself is not needed afterward.
@@ -1631,6 +1631,20 @@ pub fn assert_schema_has_field(schema: &delta_kernel::schema::StructType, path: 
     resolve_field(schema, path).unwrap();
 }
 
+/// Asserts that the operation failed with the specified Delta condition.
+#[track_caller]
+pub fn assert_result_delta_error<T>(
+    result: delta_kernel::Result<T>,
+    expected: delta_kernel::DeltaErrorCondition,
+) {
+    match result {
+        Err(delta_kernel::Error::Delta(error)) => assert_eq!(error.condition(), expected),
+        Err(error) => panic!("Expected {expected:?}, got {error:?}"),
+        Ok(_) => panic!("Expected {expected:?}, got Ok"),
+    }
+}
+
+#[track_caller]
 pub fn assert_result_error_with_message<T, E: ToString>(res: KernelResult<T, E>, message: &str) {
     match res {
         Ok(_) => panic!("Expected error, but got Ok result"),
@@ -1788,7 +1802,7 @@ pub async fn write_batch_to_table(
     let mut txn = snapshot
         .clone()
         .update_table(UpdateTableOperation::Write, "DefaultEngine", true)
-        .build(engine, Box::new(FileSystemCommitter::new()))?;
+        .build(engine)?;
     txn.ack_column_defaults();
     let write_state = txn.write_state()?;
     let write_context = if txn.logical_partition_columns().is_empty() {
@@ -1806,8 +1820,8 @@ pub async fn write_batch_to_table(
     let add_meta = engine
         .write_parquet(&ArrowEngineData::new(data), &write_context)
         .await?;
-    txn.add_files(add_meta);
-    match txn.commit(engine)? {
+    txn.stage_file_additions(add_meta);
+    match txn.commit(engine, &FileSystemCommitter)? {
         delta_kernel::transaction::CommitResult::Committed(c) => Ok(c
             .post_commit_snapshot()
             .expect("Failed to get post_commit_snapshot")
@@ -2085,13 +2099,12 @@ pub fn create_table_and_load_snapshot(
     engine: &dyn Engine,
     properties: &[(&str, &str)],
 ) -> delta_kernel::Result<Arc<Snapshot>> {
-    use delta_kernel::committer::FileSystemCommitter;
     use delta_kernel::transaction::create_table::create_table;
 
     let _ = create_table(table_path, schema, "Test/1.0", true)
         .with_table_properties(properties.to_vec())
-        .build(engine, Box::new(FileSystemCommitter::new()))?
-        .commit(engine)?;
+        .build(engine)?
+        .commit(engine, &FileSystemCommitter)?;
 
     let table_url = delta_kernel::try_parse_uri(table_path)?;
     Snapshot::builder_for(table_url).build(engine)
@@ -2254,18 +2267,16 @@ pub fn remove_all_and_get_remove_actions(
     engine: &impl Engine,
 ) -> Result<Vec<serde_json::Value>> {
     let scan = snapshot.clone().scan_builder().build()?;
-    let all_scan_metadata: Vec<_> = scan
-        .scan_metadata(engine)?
-        .collect::<KernelResult<Vec<_>>>()?;
+    let all_scan_metadata: Vec<_> = scan.scan_metadata(engine)?.collect::<Result<Vec<_>>>()?;
 
     let mut txn = snapshot
         .clone()
         .update_table(UpdateTableOperation::Write, "DefaultEngine", true)
-        .build(engine, Box::new(FileSystemCommitter::new()))?;
+        .build(engine)?;
     for sm in all_scan_metadata {
-        txn.remove_files(sm.scan_files);
+        txn.stage_file_removals(sm.scan_files);
     }
-    let committed = match txn.commit(engine)? {
+    let committed = match txn.commit(engine, &FileSystemCommitter)? {
         CommitResult::Committed(c) => c,
         _ => panic!("Transaction should be committed"),
     };

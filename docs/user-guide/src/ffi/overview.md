@@ -245,7 +245,7 @@ feature is enabled; the rest are always available.
 | `free_update_table_txn_builder` | Release a builder without building it |
 | `update_table_txn_with_domain_metadata` / `update_table_txn_with_domain_metadata_removed` | Add or remove late-bound domain metadata on a built transaction |
 | `update_table_txn_add_files` | Append file-level write metadata to the transaction |
-| `update_table_txn_remove_files` | Register Remove actions for the files selected by a scan-metadata batch |
+| `update_table_txn_remove_files` | Stage the files selected by a scan-metadata batch for removal |
 | `update_table_txn_commit` | Commit the transaction and return a committed-transaction handle |
 | `free_update_table_txn` | Release the transaction handle without committing |
 | `committed_transaction_version` / `committed_transaction_post_commit_snapshot` | Inspect a committed transaction without consuming it. The returned snapshot is independently owned |
@@ -265,17 +265,18 @@ driver with `write_state_encode`, decode it on workers running the same Kernel v
 Builders and built contexts retain their own state reference, so callers may free the original
 state after creating them.
 
-Engines must append their own `<uuid>.parquet` filename (and any subdirectory
-layout) onto the returned table root. For partitioned tables, use
-[`get_write_dir`](https://docs.rs/delta_kernel_ffi/latest/delta_kernel_ffi/fn.get_write_dir.html)
-for the kernel-recommended subdirectory (Hive-style partition paths when column mapping is off, or
-a random 2-char prefix when column mapping is on). `get_write_path` returns the table root for
-unpartitioned writes.
+Use [`get_write_dir`](https://docs.rs/delta_kernel_ffi/latest/delta_kernel_ffi/fn.get_write_dir.html)
+and append your own `<uuid>.parquet` filename. If column mapping or `delta.randomizeFilePrefixes`
+is enabled, each call generates a random directory prefix. Reuse the file URL for the data write
+and its metadata. Otherwise Kernel returns a Hive-style directory for a partitioned table or the
+table root for an unpartitioned table. To get the table root directly, use `get_write_path`.
 
 | Function | Purpose |
 |----------|---------|
 | `update_table_txn_write_state` | Borrow a transaction and return owned, immutable write state |
 | `write_state_encode` / `write_state_decode` | Transport write state between processes using the same Kernel version |
+| `partition_value_map_new` / `free_partition_value_map` | Allocate or release the logical partition values passed to a partitioned write |
+| `partition_value_map_insert_*` | Insert typed partition values; `partition_value_map_insert_null` accepts `FfiTypeDescriptor` |
 | `write_context_builder` | Borrow write state and create a builder that retains its own state reference |
 | `write_context_builder_with_partition_values` / `write_context_builder_with_physical_partition_values` | Bind logical or physical partition values |
 | `write_context_builder_with_row_tracking_columns` / `write_context_builder_build` | Bind row-tracking columns and build the context |
@@ -283,7 +284,7 @@ unpartitioned writes.
 | `free_write_state` / `free_write_context_builder` | Release unused owned handles |
 | `update_table_txn_get_unpartitioned_write_context` | Get a `SharedWriteContext` covering all rows in the transaction |
 | `update_table_txn_get_partitioned_write_context` | Get a `SharedWriteContext` for one partition (requires a `PartitionValueMap`) |
-| `get_write_dir` | Return the recommended write subdirectory for a partitioned `SharedWriteContext` |
+| `get_write_dir` | Generate the directory URL for a data file |
 | `get_write_path` | Return the table root URL from a `SharedWriteContext` (engines append their own subdirectory and filename) |
 | `get_write_schema` | Return the logical (user-facing) write schema from a `SharedWriteContext` |
 | `free_write_context` | Release the write-context handle |
@@ -294,6 +295,7 @@ unpartitioned writes.
 |----------|---------|
 | `get_domain_metadata` | Look up the configuration string for a specific domain on a snapshot |
 | `visit_domain_metadata` | Iterate all domain metadata entries on a snapshot |
+| `visit_clustering_columns` | Visit logical and physical clustering columns with their `FfiTypeDescriptor` values |
 
 **Table creation**
 
@@ -332,8 +334,8 @@ Read a range of raw commits. Mirrors the Rust `CommitRange` API.
 | `commit_range_builder_with_end_version` / `commit_range_builder_with_log_tail` / `commit_range_builder_with_max_catalog_version` | Bound the range and supply the catalog log tail for catalog-managed tables |
 | `commit_range_builder_with_commit_range_validation` / `commit_range_builder_with_fail_on_data_loss` | Relax build-time validation and choose whether the commit-files iterator fails on missing versions |
 | `commit_range_builder_build` | Consume the builder and produce a `SharedCommitRange` |
+| `commit_range_builder_into_commit_files` | Consume a path-based builder with validation disabled to list commit files once in ascending order. Advance with `commit_range_commit_files_next` and release with `free_commit_files_iter`. |
 | `commit_range_commits` / `commit_range_commits_with_snapshot` / `commit_range_commits_next` | Iterate commits as `SharedCommitAction` handles; requires a range built with commit range validation |
-| `commit_range_commit_files` / `commit_range_commit_files_next` | Return an iterator of commit files |
 | `free_commit_range_builder` / `free_commit_range` / `free_commit_action` / `free_commit_actions_iter` / `free_commit_files_iter` | Release commit-range handles |
 
 **Change data feed (table changes)**
@@ -379,6 +381,15 @@ catalog-aware committer without implementing the committer trait from scratch.
 | `get_uc_committer` | Produce a `MutableCommitter` bound to a specific `table_id`, ready to pass to `update_table_txn_builder_build_with_committer` |
 | `free_uc_commit_client` / `free_uc_committer` | Release the corresponding handles |
 
+**Log compaction**
+
+Requires the `declarative-plans` feature and an engine from `get_plan_based_engine`. See
+[log compaction](../maintenance/checkpointing.md#log-compaction) for the Rust workflow.
+
+| Function | Purpose |
+|----------|---------|
+| `snapshot_compact_log` | Write a minor log compaction (`<start>.<end>.compacted.json`) for a version range and report the written file's metadata to a callback |
+
 **Expressions and predicates**
 
 Kernel's expression system is exposed through two parallel surfaces:
@@ -401,7 +412,8 @@ Most engines need only one of the two surfaces.
 | `visit_engine_expression` / `visit_engine_predicate` | Build a Kernel `SharedExpression` / `SharedPredicate` from an engine-side AST (Build surface) |
 | `visit_expression` / `visit_predicate` | Walk a Kernel expression or predicate with an `EngineExpressionVisitor` (Walk surface) |
 | `visit_expression_ref` / `visit_predicate_ref` | Walk a pre-interned expression or predicate reference (Walk surface) |
-| `visit_expression_column` / `visit_expression_struct` / `visit_expression_plus` / `visit_expression_literal_*` / ... | Builder functions the engine calls from inside `visit_engine_expression` to construct Kernel expression nodes; see `delta_kernel_ffi.h` for the full list |
+| `visit_expression_literal_null` | Build a typed-null expression from `FfiTypeDescriptor`, including decimal parameters or an interval family |
+| `visit_expression_column` / `visit_expression_struct` / `visit_expression_plus` / other `visit_expression_literal_*` | Builder functions the engine calls from inside `visit_engine_expression` to construct Kernel expression nodes; see `delta_kernel_ffi.h` for the full list |
 | `visit_predicate_eq` / `visit_predicate_and` / `visit_predicate_or` / ... | Builder functions the engine calls from inside `visit_engine_predicate` to construct Kernel predicate nodes |
 | `visit_expression_unknown` / `visit_predicate_unknown` | Builder helpers that bridge an opaque engine operator through Kernel unchanged |
 | `visit_kernel_opaque_expression_op_name` / `visit_kernel_opaque_predicate_op_name` | Inspect the name of an opaque op carried through by the above |

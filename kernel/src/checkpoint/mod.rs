@@ -1,6 +1,6 @@
 //! Checkpoint format types and APIs for **customized** Delta checkpoint writes, where the
 //! caller drives the write themselves. The entry point is [`Snapshot::create_checkpoint_writer`].
-//! [`SelectedCheckpointType`] describes the specification of a snapshot's selected checkpoint,
+//! [`SelectedCheckpointType`] describes selected checkpoints and requested writes by V1/V2 format,
 //! independently of the checkpoint write policy.
 //!
 //! If you want an all-in-one API that handles writing the checkpoint, use
@@ -142,6 +142,8 @@ use crate::{
 pub(crate) mod collation_stats;
 mod info;
 pub(crate) mod metrics;
+#[cfg(feature = "declarative-plans")]
+mod plan;
 mod sidecar;
 #[cfg(all(test, feature = "declarative-plans"))]
 mod spec_tests;

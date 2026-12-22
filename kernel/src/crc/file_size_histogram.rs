@@ -244,7 +244,8 @@ impl FileSizeHistogram {
     ///
     /// The delta may contain negative values (more files removed than added in a bin).
     /// Returns a new histogram whose file counts and total bytes are the sum of the two inputs.
-    /// Returns an error if any resulting bin would have negative file counts or total bytes.
+    /// Returns an error if any resulting bin would overflow or have negative file counts or total
+    /// bytes.
     pub(crate) fn try_apply_delta(
         &self,
         delta: &FileSizeHistogram,
@@ -257,8 +258,14 @@ impl FileSizeHistogram {
         let mut file_counts = Vec::with_capacity(len);
         let mut total_bytes = Vec::with_capacity(len);
         for i in 0..len {
-            let count = self.file_counts[i] + delta.file_counts[i];
-            let bytes = self.total_bytes[i] + delta.total_bytes[i];
+            let (Some(count), Some(bytes)) = (
+                self.file_counts[i].checked_add(delta.file_counts[i]),
+                self.total_bytes[i].checked_add(delta.total_bytes[i]),
+            ) else {
+                return Err(KernelError::internal_error(format!(
+                    "Merge would overflow the counts or bytes at bin {i}"
+                )));
+            };
             require!(
                 count >= 0 && bytes >= 0,
                 KernelError::internal_error(format!(
@@ -460,6 +467,22 @@ mod tests {
         let base = FileSizeHistogram::try_new(vec![0, 100], vec![2, 0], vec![50, 0]).unwrap();
         let delta = FileSizeHistogram::try_new(vec![0, 100], vec![-1, 0], vec![-100, 0]).unwrap();
         assert_result_error_with_message(base.try_apply_delta(&delta), "negative counts or bytes");
+    }
+
+    #[rstest]
+    #[case::count_overflow((i64::MAX, 0), (1, 0))]
+    #[case::bytes_overflow((0, i64::MAX), (0, 1))]
+    fn try_apply_delta_rejects_overflow(
+        #[case] (base_count, base_bytes): (i64, i64),
+        #[case] (delta_count, delta_bytes): (i64, i64),
+    ) {
+        let base =
+            FileSizeHistogram::try_new(vec![0, 100], vec![0, base_count], vec![0, base_bytes])
+                .unwrap();
+        let delta =
+            FileSizeHistogram::try_new(vec![0, 100], vec![0, delta_count], vec![0, delta_bytes])
+                .unwrap();
+        assert_result_error_with_message(base.try_apply_delta(&delta), "would overflow");
     }
 
     // ===== Serde =====

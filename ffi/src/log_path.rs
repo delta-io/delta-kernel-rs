@@ -62,11 +62,17 @@ impl FfiLogPath {
     /// Borrows file metadata from a parsed path. The returned location string remains valid
     /// only while `path` is alive and its location is unchanged.
     pub(crate) fn from_parsed(path: &ParsedLogPath) -> Self {
-        let location = path.location.location.as_str();
+        Self::from_file_meta(&path.location)
+    }
+
+    /// Borrows file metadata. The returned location string remains valid only while `meta` is
+    /// alive and unchanged.
+    pub(crate) fn from_file_meta(meta: &FileMeta) -> Self {
+        let location = meta.location.as_str();
         Self::new(
             kernel_string_slice!(location),
-            path.location.last_modified,
-            path.location.size,
+            meta.last_modified,
+            meta.size,
         )
     }
 

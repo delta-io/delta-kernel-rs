@@ -19,12 +19,15 @@ use delta_kernel::actions::deletion_vector_writer::{
 use delta_kernel::actions::{MAX_VALUES, MIN_VALUES};
 use delta_kernel::arrow::array::{Int32Array, StructArray};
 use delta_kernel::arrow::record_batch::RecordBatch;
+use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 #[cfg(feature = "declarative-plans")]
+use delta_kernel::engine::sync::SyncEngine;
+#[cfg(feature = "declarative-plans")]
 use delta_kernel::engine::sync::plan::SyncPlanExecutor;
 #[cfg(feature = "declarative-plans")]
-use delta_kernel::engine::{DelegatingEngine, PanicEngine};
+use delta_kernel::engine::{CountingEngine, DelegatingEngine};
 use delta_kernel::engine_data::FilteredEngineData;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{DynObjectStore, ObjectStore, ObjectStoreExt};
@@ -278,11 +281,11 @@ pub async fn write_data_and_check_result_and_stats(
 
     let add_files_metadata = futures::future::join_all(tasks).await.into_iter().flatten();
     for meta in add_files_metadata {
-        txn.add_files(meta?);
+        txn.stage_file_additions(meta?);
     }
 
     // commit!
-    match txn.commit(engine.as_ref())? {
+    match txn.commit(engine.as_ref(), &FileSystemCommitter)? {
         CommitResult::Committed(committed) => {
             assert_eq!(committed.commit_version(), expected_since_commit as Version);
             assert_eq!(
@@ -437,10 +440,7 @@ pub async fn create_dv_table_with_files(
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "test engine", true)
-        .build(
-            engine.as_ref(),
-            Box::new(delta_kernel::committer::FileSystemCommitter::new()),
-        )?;
+        .build(engine.as_ref())?;
 
     let add_files_schema = txn.add_files_schema();
 
@@ -470,9 +470,9 @@ pub async fn create_dv_table_with_files(
             &modifications,
         )))
     };
-    txn.add_files(metadata);
+    txn.stage_file_additions(metadata);
 
-    let _ = txn.commit(engine.as_ref())?;
+    let _ = txn.commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let paths: Vec<String> = file_paths.iter().map(|&s| s.to_string()).collect();
     Ok((store, engine, table_url, paths))
@@ -506,9 +506,7 @@ pub fn get_scan_files(
     engine: &dyn delta_kernel::Engine,
 ) -> delta_kernel::Result<Vec<FilteredEngineData>> {
     let scan = snapshot.scan_builder().build()?;
-    let all_scan_metadata: Vec<_> = scan
-        .scan_metadata(engine)?
-        .collect::<KernelResult<Vec<_>>>()?;
+    let all_scan_metadata: Vec<_> = scan.scan_metadata(engine)?.collect::<Result<Vec<_>, _>>()?;
 
     Ok(all_scan_metadata
         .into_iter()
@@ -544,10 +542,7 @@ pub fn create_dv_update_transaction(
     Snapshot::builder_for(table_url.clone())
         .build(engine)?
         .update_table(UpdateTableOperation::Delete, "test engine", true)
-        .build(
-            engine,
-            Box::new(delta_kernel::committer::FileSystemCommitter::new()),
-        )
+        .build(engine)
 }
 
 /// Writes a log compaction with the declarative planner when enabled, otherwise
@@ -564,7 +559,9 @@ pub fn write_log_compaction(
         let _ = engine;
         // Use file URL handling to preserve Windows drive letters in listed paths.
         let store = (snapshot.table_root().scheme() != "file").then_some(store);
-        let engine = DelegatingEngine::new(Arc::new(PanicEngine))
+        // Use a counting engine to ensure that the plan executor does all the I/O.
+        let inner = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
+        let engine = DelegatingEngine::new(Arc::new(inner))
             .with_plan_executor(Arc::new(SyncPlanExecutor::new(store)));
         Ok(snapshot.compact_log(&engine, start, end)?.location)
     }
