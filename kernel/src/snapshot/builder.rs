@@ -9,7 +9,7 @@ use crate::cancellation::CancellationTokenRef;
 use crate::engine::CancellableEngine;
 use crate::log_path::LogPath;
 use crate::log_segment::{LogSegment, validate_catalog_managed_log_tail};
-use crate::log_segment_files::CheckpointHandling;
+use crate::log_segment_files::{CheckpointHandling, DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE};
 use crate::metrics::events::SNAPSHOT_COMPLETED_SPAN;
 use crate::metrics::{MetricId, SnapshotLoadMetricContext, SnapshotLoadType};
 use crate::path::DELTA_LOG_DIR_WITH_SLASH;
@@ -455,6 +455,7 @@ impl<Mode> SnapshotBuilder<Mode> {
                         .map_err(KernelError::from)?,
                     log_tail,
                     effective_version,
+                    DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
                     metric_context.clone(),
                 )
                 .map_err(|error| {
