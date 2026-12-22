@@ -325,6 +325,59 @@ class FindingPublicationTest(unittest.TestCase):
                 self.assertEqual(record["findings"][0]["placement"], "conversation")
                 self.assertEqual(len(github.issues), 2)
 
+    def test_publisher_cli_reads_optional_stale_base_warning_file(self):
+        # GIVEN: CLI publication invoked with missing, blank, and populated warning files.
+        cases = (
+            ("missing", None, False),
+            ("blank", "\n", False),
+            ("note", "**Note (stale base):** Rebase onto `main`.\n", True),
+        )
+        for case_name, content, expect_note in cases:
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                paths = {
+                    name: root / name
+                    for name in (
+                        "report", "github-pr-patch", "pr-change-patch", "trusted-bot-logins",
+                        "output",
+                    )
+                }
+                paths["report"].write_text(json.dumps(report([])))
+                paths["trusted-bot-logins"].write_text('["github-actions"]')
+                paths["github-pr-patch"].write_text(DIFF)
+                paths["pr-change-patch"].write_text(DIFF)
+                warning_path = root / "stale_base_warning.txt"
+                if content is not None:
+                    warning_path.write_text(content, encoding="utf-8")
+                arguments = ["finding_publication.py"]
+                for name, path in paths.items():
+                    arguments.extend((f"--{name}", str(path)))
+                arguments.extend((
+                    "--review-base-sha", BASE_SHA, "--head-sha", HEAD_SHA, "--run-url", RUN_URL,
+                    "--repository", "example/project", "--pr-number", "1",
+                    "--stale-base-warning", str(warning_path),
+                ))
+                github = FakeGitHub()
+
+                # WHEN: running finding_publication.main().
+                with patch.object(sys, "argv", arguments), patch.object(
+                    finding_publication, "GitHub", return_value=github,
+                ):
+                    finding_publication.main()
+
+                # THEN: publication succeeds and renders the note only when non-empty.
+                record = json.loads(paths["output"].read_text())
+                self.assertTrue(record["complete"], record["errors"])
+                main_body = github.issues[0]["body"]
+                if expect_note:
+                    self.assertIn("**Note (stale base):** Rebase onto `main`.", main_body)
+                    self.assertLess(
+                        main_body.index("**Note (stale base):**"),
+                        main_body.index("<details><summary>Overall assessment"),
+                    )
+                else:
+                    self.assertNotIn("Note (stale base)", main_body)
+
     def test_invalid_runner_revisions_prevent_publication(self):
         for field in ("review_base_sha", "head_sha"):
             with self.subTest(field=field):

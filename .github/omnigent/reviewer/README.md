@@ -785,11 +785,12 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 | Runner file | Writer | Consumer and purpose |
 | --- | --- | --- |
 | `$RUNNER_TEMP/ai-review.jsonl` | Preparation through publication | [Actions summary](../review_metrics.py) reports input sizes, attempts, validated output length, finding counts, Check length and publication status, then deletes the file. |
-| `/tmp/pr_meta.json` | GitHub fetch step | Task builder and range resolver read original metadata/description and commit identities. |
+| `/tmp/pr_meta.json` | GitHub fetch step | Task builder, range resolver, and stale-base check read original metadata/description and commit identities. |
 | `/tmp/pr_history.json` | History fetch step | The selector checks completion markers. The formatter prepares untrusted history for all tasks. |
-| `/tmp/pr_diff.txt` | Selected-range fetch | Full PR patch for tasks, Docs verification, bounded hunk lookup and placement checks. |
+| `/tmp/pr_diff.txt` | Selected-range fetch | Full PR patch for tasks, Docs verification, bounded hunk lookup, placement checks, and stale-base check. |
 | `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison. `ai-verdict.yml` also fetches it for the verifier. |
 | `/tmp/review_scope.json` | Task builder | Dispatch, validation and publication read the review mode. |
+| `/tmp/stale_base_warning.txt` | Stale-base check step | Publication reads the optional stale-base note for the main comment; a missing or empty file omits it. |
 | `/tmp/orchestrator_task.md` | Task builder | Python loads the initial task text and invokes Omnigent in-process. |
 | `/tmp/child_task_pr_data.md` | Task builder | Dispatch hook appends shared PR task text to subagent assignments. |
 | `/tmp/child_task_root_guidance.md` | Task builder | Dispatch hook adds root text and the scoped list for the two maintainer roles. |
@@ -837,6 +838,9 @@ hidden bot identifiers are omitted from this example.
 ## 🤖 AI Review 🧐
 
 **🛑 2 Blockers · 🔧 1 Should Fix · 💡 2 Nits**
+
+<!-- Optional: present only when newer base-branch commits overlap the PR diff (or hit GitHub's 300-file Compare cap) -->
+**Note (stale base):** This PR is 7 commits behind `main` (`<short SHA>`), ...
 
 <details><summary>Overall assessment</summary>
 
