@@ -231,8 +231,7 @@ let stats = StatsOptions::all_struct()
     .with_collation_stats("icu.UNICODE_CI.75.1", [column_name!("name")]);
 ```
 
-With `StatsOptions::all()`, the bounds stay in the JSON statistics only, because that mode will be
-removed ([issue #3535](https://github.com/delta-io/delta-kernel-rs/issues/3535)).
+With `StatsOptions::all()`, the bounds stay in the JSON statistics only.
 
 [`StatsOptions::with_collation_stats`]: https://docs.rs/delta_kernel/latest/delta_kernel/scan/struct.StatsOptions.html#method.with_collation_stats
 

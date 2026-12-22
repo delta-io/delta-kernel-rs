@@ -1118,8 +1118,8 @@ pub(crate) fn build_stats_output_schemas(
         return Ok(None);
     };
     // Declarative metadata plans cannot return collation bounds in `StatsOptions::all()` mode, so
-    // that mode leaves them out of `stats_parsed`. The mode will be removed, so it is not worth
-    // supporting: <https://github.com/delta-io/delta-kernel-rs/issues/3535>.
+    // that mode leaves them out of `stats_parsed`.
+    // TODO(#3535): remove this check once combined JSON and struct stats requests are rejected.
     if !stats.synthesize_json {
         schemas =
             table_configuration.add_collation_stats_output(schemas, &stats.collation_stats)?;
