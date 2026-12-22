@@ -15,9 +15,10 @@ use crate::schema::{
 };
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, TableFeature, find_max_column_id_in_schema,
-    schema_has_column_mapping_metadata, strip_stray_column_mapping_metadata,
-    try_assign_flat_column_mapping_info, validate_column_mapping_id,
+    ColumnMappingMode, TableFeature, assign_nested_column_mapping_ids,
+    find_max_column_id_in_schema, schema_has_column_mapping_metadata,
+    strip_stray_column_mapping_metadata, try_assign_flat_column_mapping_info,
+    validate_column_mapping_id,
 };
 use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
 use crate::transforms::{SchemaTransform, transform_output_type};
@@ -204,10 +205,11 @@ pub(crate) fn apply_schema_operations(
                 // Preserving them can reuse a dropped column's historical identity.
                 let field = if cm_enabled {
                     let id = max_id.as_mut().ok_or_else(missing_max_column_id)?;
-                    // ALTER TABLE doesn't support icebergCompatV3 yet, so the new field never
-                    // gets `delta.columnMapping.nested.ids` here. Tracking issue:
+                    // Iceberg compatibility tables reject incremental changes, so missing nested
+                    // IDs are not assigned here. Tracking issue:
                     // <https://github.com/delta-io/delta-kernel-rs/issues/2492>
-                    try_assign_flat_column_mapping_info(&field, id)?
+                    let field = try_assign_flat_column_mapping_info(&field, id)?;
+                    assign_nested_column_mapping_ids(&field, id, false)?
                 } else {
                     // `evolve_table_config` strips column-mapping annotations introduced into a
                     // mapping-disabled table whose original schema had none. Existing residual
