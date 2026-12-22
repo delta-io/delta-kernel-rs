@@ -42,6 +42,10 @@ on:
         description: Force a full review after a redesign or substantial rework.
         type: boolean
         default: false
+      ignore_stack_scope:
+        description: Fall back to the GitHub base if stacked PR scope cannot be resolved.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -98,6 +102,7 @@ jobs:
       pr_number: ${{ steps.trigger.outputs.pr_number }}
       skip: ${{ steps.trigger.outputs.skip }}
       full_review: ${{ steps.trigger.outputs.full_review }}
+      ignore_stack_scope: ${{ steps.trigger.outputs.ignore_stack_scope }}
     steps:
       - name: Resolve trigger
         id: trigger
@@ -105,6 +110,7 @@ jobs:
           ACTOR: ${{ github.actor }}
           COMMENT_BODY: ${{ github.event.comment.body }}
           DISPATCH_FULL: ${{ inputs.full_review }}
+          DISPATCH_IGNORE_STACK: ${{ inputs.ignore_stack_scope }}
           DISPATCH_PR: ${{ inputs.pr }}
           EVENT_NAME: ${{ github.event_name }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
@@ -114,6 +120,7 @@ jobs:
           set -euo pipefail
 
           full_review=false
+          ignore_stack_scope=false
           skip=false
           auth_subject="$ACTOR"
           case "$EVENT_NAME" in
@@ -122,11 +129,31 @@ jobs:
               if [ -z "$command" ]; then
                 echo "::notice::Comment mentions '/review' but not as a command; skipping."
                 skip=true
-              elif [[ "$command" =~ ^[[:space:]]*/review[[:space:]]+full[[:space:]]*$ ]]; then
-                full_review=true
-              elif ! [[ "$command" =~ ^[[:space:]]*/review[[:space:]]*$ ]]; then
-                echo "::error::Use /review or /review full."
-                exit 1
+              else
+                command="${command//$'\r'/}"
+                read -ra tokens <<<"$command"
+                for opt in "${tokens[@]:1}"; do
+                  case "$opt" in
+                    full)
+                      if [ "$full_review" = "true" ]; then
+                        echo "::error::Use /review with optional flags: full, ignore-stack."
+                        exit 1
+                      fi
+                      full_review=true
+                      ;;
+                    ignore-stack)
+                      if [ "$ignore_stack_scope" = "true" ]; then
+                        echo "::error::Use /review with optional flags: full, ignore-stack."
+                        exit 1
+                      fi
+                      ignore_stack_scope=true
+                      ;;
+                    *)
+                      echo "::error::Use /review with optional flags: full, ignore-stack."
+                      exit 1
+                      ;;
+                  esac
+                done
               fi
               n="$ISSUE_NUMBER"
               ;;
@@ -136,6 +163,7 @@ jobs:
               ;;
             workflow_dispatch)
               full_review="${DISPATCH_FULL:-false}"
+              ignore_stack_scope="${DISPATCH_IGNORE_STACK:-false}"
               n="$DISPATCH_PR"
               ;;
             *)
@@ -150,6 +178,7 @@ jobs:
           fi
 
           echo "full_review=$full_review" >> "$GITHUB_OUTPUT"
+          echo "ignore_stack_scope=$ignore_stack_scope" >> "$GITHUB_OUTPUT"
           echo "skip=$skip" >> "$GITHUB_OUTPUT"
           echo "auth_subject=$auth_subject" >> "$GITHUB_OUTPUT"
           echo "pr_number=$n" >> "$GITHUB_OUTPUT"
@@ -946,6 +975,7 @@ jobs:
         env:
           REVIEW_METRICS: ${{ runner.temp }}/ai-review.jsonl
           FORCE_FULL_REVIEW: ${{ needs.authorize.outputs.full_review }}
+          IGNORE_STACK_SCOPE: ${{ needs.authorize.outputs.ignore_stack_scope }}
           GH_TOKEN: ${{ github.token }}
           OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
           PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
@@ -1014,14 +1044,33 @@ jobs:
           echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
           echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
           echo "head_repo=$head_repo" >> "$GITHUB_OUTPUT"
-          if ! review_base_sha="$(python3 .github/omnigent/review_scope.py \
-            --metadata /tmp/pr_meta.json --repository "$REPO" 2>/tmp/review-scope.log)"; then
+          scope_args=(--metadata /tmp/pr_meta.json --repository "$REPO" --fallback-output /tmp/review-scope-fallback.txt)
+          if [ "${IGNORE_STACK_SCOPE:-false}" = "true" ]; then
+            scope_args+=(--fallback-to-base)
+          fi
+          set +e
+          review_base_sha="$(python3 .github/omnigent/review_scope.py \
+            "${scope_args[@]}" 2>/tmp/review-scope.log)"
+          scope_status=$?
+          set -e
+          if [ "$scope_status" -ne 0 ]; then
             cat /tmp/review-scope.log
             cp /tmp/review-scope.log /tmp/check-summary.txt
-            echo "::error::Cannot select the PR review scope. Refresh the stack description or synchronize the stack; see diagnostics above."
+            if [ "$scope_status" -eq 3 ] && [ "${IGNORE_STACK_SCOPE:-false}" != "true" ]; then
+              printf '\n%s\n' \
+                'To review against the GitHub base anyway, comment `/review ignore-stack`; parent changes may appear in the diff.' \
+                >> /tmp/check-summary.txt
+              echo "::error::Cannot select the PR review scope. Refresh the stack description or synchronize the stack (or opt in with /review ignore-stack); see diagnostics above."
+            else
+              echo "::error::Cannot select the PR review scope; see diagnostics above."
+            fi
             exit 1
           fi
           cat /tmp/review-scope.log
+          scope_fallback="$(cat /tmp/review-scope-fallback.txt)"
+          if [ -n "$scope_fallback" ]; then
+            echo "::warning::Stack scope fallback: ${scope_fallback}. Reviewing PR diff against GitHub base."
+          fi
           gh api "repos/${REPO}/compare/${review_base_sha}...${head_sha}" \
             -H "Accept: application/vnd.github.v3.diff" \
             > /tmp/pr_diff.txt
@@ -1101,9 +1150,16 @@ jobs:
               metadata_hash=metadata_hash,
           )
           print(f"Review scope: {selection.mode} ({selection.reason}) {selection.scope}")
-          pathlib.Path("/tmp/review_scope.json").write_text(
-              json.dumps({"mode": selection.mode})
+          scope_fallback_path = pathlib.Path("/tmp/review-scope-fallback.txt")
+          scope_fallback = (
+              scope_fallback_path.read_text(encoding="utf-8").strip()
+              if scope_fallback_path.exists()
+              else ""
           )
+          scope_payload = {"mode": selection.mode}
+          if scope_fallback:
+              scope_payload["fallback_reason"] = scope_fallback
+          pathlib.Path("/tmp/review_scope.json").write_text(json.dumps(scope_payload))
           if github_output := os.environ.get("GITHUB_OUTPUT"):
               with open(github_output, "a", encoding="utf-8") as output:
                   print(f"metadata_hash={metadata_hash}", file=output)
@@ -1116,16 +1172,26 @@ jobs:
                       print("unchanged_clean=false", file=output)
           if selection.mode == "unchanged":
               sys.exit(0)
-          review_scope = (
-              "## Review scope\n"
-              "This PR is part of a stack. Review defects introduced by this child's changes. "
-              "Changes inherited from ancestor PRs are context only. Check effects on unchanged "
-              "callers and use source tools for surrounding code. "
-              "The parent relationship is author supplied; the boundary comes from GitHub "
-              "ancestry.\n\n"
-              if review_base_sha != pr_metadata["base"]["sha"]
-              else ""
-          )
+          if scope_fallback:
+              review_scope = (
+                  "## Review scope\n"
+                  f"Stack scope could not be resolved ({scope_fallback}). "
+                  "The diff base fell back to the GitHub base instead of the stack parent; "
+                  "commits from unmerged ancestor PRs may appear in the PR diff. "
+                  "Attribute a finding to this PR only when its own commits introduce or worsen "
+                  "it, and mark uncertain attribution as uncertain.\n\n"
+              )
+          elif review_base_sha != pr_metadata["base"]["sha"]:
+              review_scope = (
+                  "## Review scope\n"
+                  "This PR is part of a stack. Review defects introduced by this child's changes. "
+                  "Changes inherited from ancestor PRs are context only. Check effects on unchanged "
+                  "callers and use source tools for surrounding code. "
+                  "The parent relationship is author supplied; the boundary comes from GitHub "
+                  "ancestry.\n\n"
+              )
+          else:
+              review_scope = ""
           review_scope += f"## Repeat-review scope ({selection.mode})\n{selection.scope}\n\n"
           guidance_root = pathlib.Path(os.environ["GUIDANCE_SOURCE_ROOT"])
           revision = os.environ["GITHUB_SHA"]
@@ -1371,6 +1437,15 @@ jobs:
           review_base = os.environ["REVIEW_BASE_SHA"]
           head = os.environ["HEAD_SHA"]
           repository = os.environ["REPO"]
+          fallback_reason = (scope.get("fallback_reason") or "").strip()
+          if fallback_reason:
+              report["assessment"] = (
+                  f"Note: Could not scope review to stack parent ({fallback_reason}). "
+                  f"The diff base fell back to the GitHub base (review mode: {scope['mode']}); "
+                  "refresh the stack description or sync the stack to scope future reviews to "
+                  "child commits only.\n\n"
+                  + report["assessment"]
+              )
           if review_base != os.environ["GITHUB_BASE_SHA"]:
               report["assessment"] = (
                   f"Reviewed range: [`{review_base}...{head}`]"
