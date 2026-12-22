@@ -26,4 +26,4 @@ under test, or trivial getters/formatting helpers.
 
 **Basis:** [Testing guide](../../AGENTS/testing.md), `rule_07`, and Delta protocol
 [Last Checkpoint File Schema](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#last-checkpoint-file-schema)
-and [JSON checksum](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#last-checkpoint-file-schema).
+and [JSON checksum](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#json-checksum).
