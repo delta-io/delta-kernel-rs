@@ -332,12 +332,16 @@ impl TableChanges {
 
     /// Creates a row-tracking change feed using an already-loaded end snapshot.
     ///
-    /// `table_root` and `end_version` must match `end_snapshot`. `start_version` and
-    /// `end_version` are inclusive. An optional `start_snapshot` avoids loading that boundary;
-    /// its table root and version must match `table_root` and `start_version`. Otherwise,
-    /// `engine` loads the start state even when both bounds are the same. Commit discovery always
-    /// verifies the published range. The snapshots and the engines used for construction and
-    /// replay must refer to the same published table history.
+    /// `start_version` and `end_version` are inclusive. Each supplied snapshot must match its
+    /// requested version and `table_root`, which is normalized as in [`Snapshot::builder_for`].
+    /// Commit discovery always verifies the published range.
+    ///
+    /// The snapshots and the engines used for construction and replay must refer to the same
+    /// published table history. Supplying `start_snapshot` avoids loading the start state. If the
+    /// table is replaced at the same root, invalidate both cached snapshots. Data-only commits
+    /// can lack a table ID, so replay may miss a replacement when both snapshots are stale.
+    /// If the history is uncertain, pass `None` for `start_snapshot` to load the start state and
+    /// compare table IDs even when both versions are equal.
     ///
     /// `cancellation_token` scopes handler-backed construction and replay reads, not
     /// declarative snapshot plan execution or iteration over the buffered listing.
@@ -360,6 +364,7 @@ impl TableChanges {
         cancellation_token: Option<CancellationTokenRef>,
     ) -> Result<Self> {
         check_cancelled(cancellation_token.as_ref())?;
+        let table_root = try_parse_uri(table_root)?;
         require!(
             end_snapshot.table_root() == &table_root,
             KernelError::generic("CDF end snapshot belongs to a different table root").into()
@@ -1167,7 +1172,8 @@ mod tests {
                 })])
                 .await;
         }
-        let root = Url::from_directory_path(table.table_root()).unwrap();
+        // Omit the trailing slash so the input differs from the snapshot root on every platform.
+        let root = Url::from_file_path(table.table_root()).unwrap();
         let end = Snapshot::builder_for(root.as_str())
             .at_version(2)
             .build(engine.as_ref())
@@ -1182,7 +1188,7 @@ mod tests {
         let recording_engine = Arc::new(reads.engine());
         let changes = Arc::new(
             TableChanges::try_new_row_tracking_cdf_listing_with_end_snapshot(
-                root.clone(),
+                root,
                 recording_engine.as_ref(),
                 start,
                 2,
@@ -1193,6 +1199,7 @@ mod tests {
             .unwrap(),
         );
         assert!(Arc::ptr_eq(&changes.end_snapshot, &end));
+        assert_eq!(changes.table_root(), end.table_root());
         if retain_start {
             assert_eq!(*reads.events.lock().unwrap(), [Read::List]);
         } else {
@@ -1204,8 +1211,13 @@ mod tests {
             .try_collect()
             .unwrap();
         let legacy = Arc::new(
-            TableChanges::try_new_row_tracking_cdf_listing(root, engine.as_ref(), start, Some(2))
-                .unwrap(),
+            TableChanges::try_new_row_tracking_cdf_listing(
+                end.table_root().clone(),
+                engine.as_ref(),
+                start,
+                Some(2),
+            )
+            .unwrap(),
         );
         let expected: Vec<_> = legacy
             .scan_file_listing(engine, mode)
@@ -1243,8 +1255,9 @@ mod tests {
             .build(&SyncEngine::new())
             .unwrap();
         let reads = RecordingReads::new(None);
+        let other = LocalMockTable::new();
         let root = if wrong_root {
-            root.join("other/").unwrap()
+            Url::from_directory_path(other.table_root()).unwrap()
         } else {
             root
         };
