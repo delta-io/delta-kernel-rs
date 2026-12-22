@@ -2896,8 +2896,7 @@ async fn commit_cover_in_range_reads_required_commits_as_their_own_files(
 }
 
 #[tokio::test]
-async fn test_commit_cover_selects_zero_byte_compaction() {
-    // GIVEN: Five original commits and an empty compaction covering versions 1 through 4.
+async fn test_commit_cover_zero_byte_compaction_uses_commits() {
     let store = Arc::new(InMemory::new());
 
     let commit_data = bytes::Bytes::from("kernel-data");
@@ -2908,7 +2907,8 @@ async fn test_commit_cover_selects_zero_byte_compaction() {
             .await
             .expect("put commit");
     }
-    let compaction_path = compacted_log_path_for_versions(1, 4, "json");
+    // Write a 0-byte compaction file covering v0-v4
+    let compaction_path = compacted_log_path_for_versions(0, 4, "json");
     store
         .put(&compaction_path, bytes::Bytes::new().into())
         .await
@@ -2918,7 +2918,6 @@ async fn test_commit_cover_selects_zero_byte_compaction() {
     let table_root = Url::parse("memory:///").expect("valid url");
     let log_root = table_root.join("_delta_log/").unwrap();
 
-    // WHEN: Scan replay selects the files covering the listed log segment.
     let log_segment = LogSegment::for_snapshot_impl(
         engine.storage_handler().as_ref(),
         log_root.clone(),
@@ -2927,17 +2926,22 @@ async fn test_commit_cover_selects_zero_byte_compaction() {
         None,
     )
     .unwrap();
-    let cover = log_segment.find_commit_cover();
 
-    // THEN: The empty compaction covers its range alongside the initial commit.
     assert_eq!(
-        cover.iter().map(|file| file.location.clone()).collect_vec(),
-        expected_cover_locations(
-            &log_root,
-            &[ExpectedFile::Compaction(1, 4), ExpectedFile::Commit(0)]
-        )
+        log_segment.listed.ascending_compaction_files.len(),
+        0,
+        "0-byte compaction should have been filtered at listing time"
     );
-    assert_eq!(cover[0].size, 0);
+
+    let cover = log_segment.find_commit_cover();
+    assert_eq!(cover.len(), 5);
+    for (i, file) in cover.iter().enumerate() {
+        let expected_version = 4 - i as u64;
+        let expected_url = log_root
+            .join(&format!("{expected_version:020}.json"))
+            .unwrap();
+        assert_eq!(file.location, expected_url);
+    }
 }
 
 #[test]

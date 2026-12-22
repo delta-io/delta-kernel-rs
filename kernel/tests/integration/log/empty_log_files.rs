@@ -1,7 +1,8 @@
 //! Integration tests for snapshot loading with empty (0-byte) log files.
 //!
-//! Empty compactions and commits contribute no actions. Empty checkpoints are skipped, and empty
-//! CRC files do not prevent snapshot loading.
+//! Snapshot hints can retain empty compactions for replay. Storage discovery skips empty
+//! compactions and checkpoints. Empty commits contribute no actions, and empty CRC files do not
+//! prevent snapshot loading.
 
 use std::sync::Arc;
 
@@ -18,6 +19,29 @@ use test_utils::{add_commit, compacted_log_path_for_versions, delta_path_for_ver
 
 fn simple_schema() -> SchemaRef {
     schema_ref! { nullable "id": INTEGER }
+}
+
+#[tokio::test]
+async fn snapshot_loads_with_zero_byte_compaction() -> Result<(), Box<dyn std::error::Error>> {
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(2))
+        .with_schema(simple_schema())
+        .with_data(1, 1)
+        .build()?;
+
+    table
+        .store()
+        .put(
+            &compacted_log_path_for_versions(0, 2, "json"),
+            bytes::Bytes::new().into(),
+        )
+        .await?;
+
+    let engine = table.engine();
+    let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+    assert_eq!(snapshot.version(), 2);
+
+    Ok(())
 }
 
 #[rstest]

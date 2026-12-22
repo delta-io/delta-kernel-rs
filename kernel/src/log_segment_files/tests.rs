@@ -1066,12 +1066,12 @@ async fn test_zero_byte_commit_kept_in_listing() {
     assert_eq!(result.ascending_commit_files[2].location.size, 0);
 }
 
+// 0.4.compacted.json is 0 bytes -> skipped, individual commits v0-v4 used instead
 #[rstest]
 #[case::forward_list(false)]
 #[case::backward_scan(true)]
 #[tokio::test]
-async fn test_zero_byte_compaction_kept_in_listing(#[case] use_backward_scan: bool) {
-    // GIVEN: An empty compaction alongside the original commits for its range.
+async fn test_zero_byte_compaction_skipped_commits_used(#[case] use_backward_scan: bool) {
     let log_files = vec![
         (0, LogPathFileType::Commit, false),
         (1, LogPathFileType::Commit, false),
@@ -1086,7 +1086,6 @@ async fn test_zero_byte_compaction_kept_in_listing(#[case] use_backward_scan: bo
     ];
     let (storage, log_root) = create_storage_with_empty_files(log_files).await;
 
-    // WHEN: The log is collected through either listing strategy.
     let result = if use_backward_scan {
         LogSegmentFiles::list_with_backward_checkpoint_scan(storage.as_ref(), &log_root, vec![], 4)
             .unwrap()
@@ -1094,16 +1093,10 @@ async fn test_zero_byte_compaction_kept_in_listing(#[case] use_backward_scan: bo
         LogSegmentFiles::list(storage.as_ref(), &log_root, vec![], Some(0), Some(4)).unwrap()
     };
 
-    // THEN: The inventory retains the compaction and all its originals.
-    let [compaction] = result.ascending_compaction_files.as_slice() else {
-        panic!("expected one compaction in the listing");
-    };
-    assert_eq!(compaction.version, 0);
-    assert_eq!(
-        compaction.file_type,
-        LogPathFileType::CompactedCommit { hi: 4 }
+    assert!(
+        result.ascending_compaction_files.is_empty(),
+        "0-byte compaction should have been skipped"
     );
-    assert_eq!(compaction.location.size, 0);
     assert_eq!(result.ascending_commit_files.len(), 5);
     for (i, commit) in result.ascending_commit_files.iter().enumerate() {
         assert_eq!(commit.version, i as u64);

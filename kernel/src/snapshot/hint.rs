@@ -126,6 +126,9 @@ impl SnapshotHint {
     /// `publication_watermark` selects path-based inference or an explicit observation that may
     /// no longer be represented by a retained path.
     ///
+    /// Compaction files supplied in `log_paths` remain eligible for replay when their reported
+    /// size is zero. A valid empty compaction covers its version range without adding actions.
+    ///
     /// `checkpoint_type` is the spec of the checkpoint selected from `log_paths`, if known. Pass
     /// `None` when unknown. It is used only when the checkpoint's naming and the table protocol do
     /// not decide the type, and the checkpoint's contents replace it once discovery reads them.
@@ -165,6 +168,7 @@ impl SnapshotHint {
             0,
             None,
             CheckpointHandling::Adopt,
+            true, /* allow_empty_compactions */
         )?;
         match publication_watermark {
             PublicationWatermark::InferFromLogPaths => {}
