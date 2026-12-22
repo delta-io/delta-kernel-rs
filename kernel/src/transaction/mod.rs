@@ -19,11 +19,9 @@ use crate::expressions::ColumnName;
 use crate::log_segment::LogSegment;
 use crate::metrics::{CommitFailureReason, MetricId};
 use crate::path::{LogRoot, ParsedLogPath};
-use crate::scan::log_replay::STATS_NAME;
 #[cfg(feature = "declarative-plans")]
-use crate::scan::log_replay::{
-    BASE_ROW_ID_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME, DELETION_VECTOR_NAME,
-};
+use crate::scan::log_replay::DELETION_VECTOR_NAME;
+use crate::scan::log_replay::{BASE_ROW_ID_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME, STATS_NAME};
 pub use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, TAGS_NAME};
 use crate::schema::collation_utils::valid_versioned_collation_identifier;
 use crate::schema::void_utils::validate_schema_for_write;
@@ -205,6 +203,34 @@ fn add_files_schema_with(tags: bool, clustering_provider: bool) -> &'static Sche
         (false, true) => &CLUSTERING_PROVIDER_ADD_FILES_SCHEMA,
         (true, true) => &TAGS_AND_CLUSTERING_PROVIDER_ADD_FILES_SCHEMA,
     }
+}
+
+/// Requires non-null, non-negative `baseRowId` and `defaultRowCommitVersion`.
+/// Callers must verify that row tracking is enabled before invoking this function.
+fn validate_row_tracking_metadata(
+    path: &str,
+    base_row_id: Option<i64>,
+    default_row_commit_version: Option<i64>,
+) -> KernelResult<()> {
+    for (field, value) in [
+        (BASE_ROW_ID_NAME, base_row_id),
+        (DEFAULT_ROW_COMMIT_VERSION_NAME, default_row_commit_version),
+    ] {
+        let value = value.ok_or_else(|| {
+            KernelError::missing_data(format!(
+                "File '{path}' is missing required row-tracking field '{field}' \
+                 when row tracking is enabled"
+            ))
+        })?;
+        require!(
+            value >= 0,
+            KernelError::generic(format!(
+                "File '{path}' has negative row-tracking field '{field}': {value}; \
+                 {field} must be non-negative"
+            ))
+        );
+    }
+    Ok(())
 }
 
 /// Extend a schema with row tracking columns and return a new SchemaRef.
@@ -1825,6 +1851,32 @@ mod tests {
     use crate::{
         Error, EvaluationHandler, Expression, KernelError, KernelResultIterator, Result, Snapshot,
     };
+
+    #[rstest]
+    #[case::present(Some(10), Some(2), None)]
+    #[case::zero(Some(0), Some(0), None)]
+    #[case::missing_base_row_id(None, Some(2), Some("baseRowId"))]
+    #[case::missing_default_row_commit_version(Some(10), None, Some("defaultRowCommitVersion"))]
+    #[case::missing_both(None, None, Some("baseRowId"))]
+    #[case::negative_base_row_id(Some(-1), Some(2), Some("baseRowId must be non-negative"))]
+    #[case::negative_default_row_commit_version(
+        Some(10),
+        Some(-1),
+        Some("defaultRowCommitVersion must be non-negative"),
+    )]
+    fn row_tracking_metadata_requires_both_non_negative_fields(
+        #[case] base_row_id: Option<i64>,
+        #[case] default_row_commit_version: Option<i64>,
+        #[case] expected_error: Option<&str>,
+    ) {
+        let result =
+            validate_row_tracking_metadata("file.parquet", base_row_id, default_row_commit_version);
+        if let Some(expected_error) = expected_error {
+            assert_result_error_with_message(result, expected_error);
+        } else {
+            result.unwrap();
+        }
+    }
 
     #[rstest]
     fn transaction_constructor_initializes_all_defaults(

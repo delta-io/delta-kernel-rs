@@ -14,6 +14,7 @@ use precommit::{
 use prepare::CommitBatches;
 use tracing::instrument;
 
+use super::exec_mode::StagedDataChanges;
 use super::{
     CommitResult, Declarative, NonfileCommitActions, PostCommitInputs, Transaction, UpdateTable,
     add_files_schema_with,
@@ -324,16 +325,19 @@ impl<S> Transaction<S, Declarative> {
     fn file_action_checks(&self) -> KernelResult<CheckList> {
         let mut checks: CheckList = vec![
             Box::new(AddFileFieldsCheck),
-            Box::new(RemoveFileFieldsCheck {
-                validate_row_tracking: self
-                    .effective_table_config
-                    .is_feature_enabled(&TableFeature::RowTracking),
-            }),
-            Box::new(PartitionValuesCheck::new(
-                self.effective_table_config.physical_partition_columns(),
-            )?),
-            Box::new(DeletionVectorFieldsCheck),
+            Box::new(RemoveFileFieldsCheck),
         ];
+        if self.staged_data_changes.has_removes()
+            && self
+                .effective_table_config
+                .is_feature_enabled(&TableFeature::RowTracking)
+        {
+            checks.push(Box::new(precommit::RemoveRowTrackingCheck));
+        }
+        checks.push(Box::new(PartitionValuesCheck::new(
+            self.effective_table_config.physical_partition_columns(),
+        )?));
+        checks.push(Box::new(DeletionVectorFieldsCheck));
 
         if !self.skip_dedup_validation {
             checks.push(Box::new(FileActionUniquenessCheck));
@@ -538,7 +542,6 @@ mod tests {
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
     use crate::transaction::declarative::test_utils::stage_rows;
-    use crate::transaction::exec_mode::StagedDataChanges;
     use crate::transaction::test_utils::FailingCommitter;
     use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
 
@@ -1254,7 +1257,7 @@ mod tests {
         Some(-2),
         Some("negative row-tracking field 'defaultRowCommitVersion': -2")
     )]
-    fn remove_row_tracking_fields(
+    fn remove_rejects_invalid_row_tracking_fields_only_when_enabled(
         #[case] base_row_id: Option<i64>,
         #[case] default_row_commit_version: Option<i64>,
         #[case] error_when_enabled: Option<&str>,
@@ -1289,11 +1292,20 @@ mod tests {
         txn.stage_file_removals_ref(stage_rows(&executor, scan_row_schema(), [row])?)?;
 
         // WHEN: the transaction executes its pre-commit plan.
-        let result = txn.validate_file_actions(&executor, txn.stats_schema()?.as_ref(), None);
+        let result = txn.validate_file_actions(
+            &executor,
+            txn.stats_schema()?.as_ref(),
+            /* dv_updates */ None,
+        );
 
         // THEN: only enabled tables require both values to be present and non-negative.
         if let Some(message) = error_when_enabled.filter(|_| enabled) {
-            assert_result_error_with_message(result, message);
+            let error = result.unwrap_err();
+            let KernelError::InvalidTransactionState(detail) = error.without_backtrace() else {
+                panic!("Expected invalid transaction state, got {error}");
+            };
+            assert!(detail.contains("part.parquet"), "{detail}");
+            assert!(detail.contains(message), "{detail}");
         } else {
             result?;
         }

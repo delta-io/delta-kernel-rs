@@ -5,9 +5,9 @@ use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorSt
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use crate::expressions::{ColumnName, Expression, Predicate, col, column_name, lit, null_lit};
 use crate::plans::ir::nodes::{Agg, Aggregate, AggregateBuilder};
-use crate::row_tracking::validate_row_tracking_metadata;
 use crate::schema::{DataType, SchemaRef};
 use crate::transaction::stats_verifier::{self, column_types_for};
+use crate::transaction::validate_row_tracking_metadata;
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
 
@@ -88,19 +88,14 @@ impl StagedDataCheck for AddFileFieldsCheck {
     }
 }
 
-/// Checks each removal's path and size, and its row IDs when row tracking is enabled.
-#[derive(Default)]
-pub(in crate::transaction::declarative) struct RemoveFileFieldsCheck {
-    pub(in crate::transaction::declarative) validate_row_tracking: bool,
-}
+/// Requires every staged removal to have a nonempty path and a non-negative size.
+pub(in crate::transaction::declarative) struct RemoveFileFieldsCheck;
 
 /// The file fields retained when a remove fails validation.
 #[derive(ToSchema, TryFromStructData)]
 pub(in crate::transaction::declarative) struct RemoveFileFieldsError {
     path: Option<String>,
     size: Option<i64>,
-    base_row_id: Option<i64>,
-    default_row_commit_version: Option<i64>,
 }
 
 impl StagedDataCheck for RemoveFileFieldsCheck {
@@ -112,32 +107,15 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
         results.remove_fields.as_ref()
     }
 
-    /// Fails a removal with an invalid path, size or required row-tracking field.
+    /// Fails a removal with a missing or invalid path or size.
     ///
     /// ```text
     /// remove IS NOT NULL AND (
     ///     remove.path IS NULL OR remove.path = '' OR
-    ///     remove.size IS NULL OR remove.size < 0 OR
-    ///     (validate_row_tracking AND replacedDv IS NULL AND (
-    ///         remove.baseRowId IS NULL OR remove.baseRowId < 0 OR
-    ///         remove.defaultRowCommitVersion IS NULL OR remove.defaultRowCommitVersion < 0
-    ///     ))
+    ///     remove.size IS NULL OR remove.size < 0
     /// )
     /// ```
-    ///
-    /// `validate_row_tracking` is set when the table enables row tracking. DV replacements
-    /// validate the same scan metadata on the paired Add.
     fn project_error(&self) -> Expression {
-        let base = col!("remove.baseRowId");
-        let version = col!("remove.defaultRowCommitVersion");
-        let invalid_tracking = if self.validate_row_tracking {
-            Predicate::and(
-                col!("replacedDv").is_null(),
-                invalid_row_tracking(base.clone(), version.clone()),
-            )
-        } else {
-            Predicate::FALSE
-        };
         let is_failed = Predicate::and(
             Predicate::is_not_null(col!("remove")),
             Predicate::or_from([
@@ -145,11 +123,10 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
                 Predicate::eq(col!("remove.path"), lit("")),
                 Predicate::is_null(col!("remove.size")),
                 Predicate::lt(col!("remove.size"), lit(0i64)),
-                invalid_tracking,
             ]),
         );
         Expression::struct_with_nullability_from(
-            [col!("remove.path"), col!("remove.size"), base, version],
+            [col!("remove.path"), col!("remove.size")],
             Expression::from(is_failed),
         )
     }
@@ -176,9 +153,61 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
                 "RemoveFile {context} has negative size {size}; size must be non-negative"
             )));
         }
+        Err(invalid_summary("Field sample satisfies its check"))
+    }
+}
+
+/// Requires non-null, non-negative `baseRowId` and `defaultRowCommitVersion` on ordinary
+/// removals when row tracking is enabled.
+pub(in crate::transaction::declarative) struct RemoveRowTrackingCheck;
+
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct RemoveRowTrackingError {
+    path: Option<String>,
+    base_row_id: Option<i64>,
+    default_row_commit_version: Option<i64>,
+}
+
+impl StagedDataCheck for RemoveRowTrackingCheck {
+    type ErrorInfo = RemoveRowTrackingError;
+
+    const NAME: &'static str = "removeRowTracking";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.remove_row_tracking.as_ref()
+    }
+
+    /// DV replacements validate the same scan metadata on the paired Add.
+    ///
+    /// ```text
+    /// remove IS NOT NULL AND replacedDv IS NULL AND (
+    ///     remove.baseRowId IS NULL OR remove.baseRowId < 0 OR
+    ///     remove.defaultRowCommitVersion IS NULL OR remove.defaultRowCommitVersion < 0
+    /// )
+    /// ```
+    fn project_error(&self) -> Expression {
+        let base = col!("remove.baseRowId");
+        let version = col!("remove.defaultRowCommitVersion");
+        let is_failed = Predicate::and_from([
+            col!("remove").is_not_null(),
+            col!("replacedDv").is_null(),
+            invalid_row_tracking(base.clone(), version.clone()),
+        ]);
+        Expression::struct_with_nullability_from(
+            [col!("remove.path"), base, version],
+            Expression::from(is_failed),
+        )
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        let path = sample
+            .path
+            .as_deref()
+            .ok_or_else(|| invalid_summary("Removal has no path"))?;
         validate_row_tracking_metadata(path, sample.base_row_id, sample.default_row_commit_version)
             .err()
-            .ok_or_else(|| invalid_summary("Field sample satisfies its check"))
+            .map(KernelError::invalid_transaction_state)
+            .ok_or_else(|| invalid_summary("Row-tracking sample satisfies its check"))
     }
 }
 

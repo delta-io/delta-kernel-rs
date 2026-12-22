@@ -34,11 +34,12 @@ pub(super) use checks::{
     AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, ComputeNumDvUpdates,
     DeletionVectorFieldsCheck, DvRowTrackingCheck, FileActionUniquenessCheck,
     NoClusteringProviderCheck, NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
+    RemoveRowTrackingCheck,
 };
 use checks::{
     AddFileFieldsError, AppendOnlyError, ClusteringStatsError, DeletionVectorFieldsError,
     DvRowTrackingError, FileActionUniquenessError, NoClusteringProviderError, NumRecordsError,
-    PartitionValuesError, RemoveFileFieldsError,
+    PartitionValuesError, RemoveFileFieldsError, RemoveRowTrackingError,
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
@@ -69,6 +70,7 @@ pub(super) struct CheckResults {
     dv_row_tracking: Option<DvRowTrackingError>,
     add_fields: Option<AddFileFieldsError>,
     remove_fields: Option<RemoveFileFieldsError>,
+    remove_row_tracking: Option<RemoveRowTrackingError>,
     partition_values: Option<PartitionValuesError>,
     deletion_vector_fields: Option<DeletionVectorFieldsError>,
     file_action_uniqueness: Option<FileActionUniquenessError>,

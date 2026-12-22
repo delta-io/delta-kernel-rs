@@ -12,13 +12,13 @@ use super::{
 };
 use crate::engine_data::{FilteredEngineData, GetData, TypedGetData as _};
 use crate::expressions::column_name;
-use crate::row_tracking::validate_row_tracking_metadata;
 use crate::scan::log_replay::{
     BASE_ROW_ID_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME, FILE_CONSTANT_VALUES_NAME, PATH_NAME,
     SIZE_NAME,
 };
 use crate::scan::scan_row_schema;
 use crate::schema::ColumnNamesAndTypes;
+use crate::transaction::validate_row_tracking_metadata;
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
 
