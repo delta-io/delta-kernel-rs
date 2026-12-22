@@ -26,17 +26,17 @@ pub use deletion_vector_writer::{
     FfiDvWriterOutput, deletion_vector_add_indexes, dv_writer_finalize, dv_writer_write,
     free_deletion_vector, free_dv_writer, new_deletion_vector, new_dv_writer,
 };
-use delta_kernel::EngineData;
 use delta_kernel::committer::{Committer, FileSystemCommitter};
 use delta_kernel::schema::SchemaRef;
-use delta_kernel::transaction::create_table::{
-    CreateTableTransaction, CreateTableTransactionBuilder,
-};
+use delta_kernel::transaction::create_table::CreateTableTransactionBuilder;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{
-    CommittedTransaction, Transaction, UpdateTableOperation, UpdateTableTransactionBuilder,
+    CommitResult, CommittedTransaction, CreateTable, Transaction, UpdateTable,
+    UpdateTableOperation, UpdateTableTransactionBuilder,
 };
+use delta_kernel::{Engine, EngineData};
 use delta_kernel_ffi_macros::handle_descriptor;
+use derive_more::{Deref, DerefMut};
 pub use partition_value::{
     ExclusivePartitionValueMap, free_partition_value_map, partition_value_map_insert_binary,
     partition_value_map_insert_bool, partition_value_map_insert_byte,
@@ -110,6 +110,57 @@ pub struct ExclusiveCommittedTransaction;
 /// Handle for a mutable boxed committer that can be passed across FFI
 #[handle_descriptor(target = dyn Committer, mutable = true, sized = false)]
 pub struct MutableCommitter;
+
+/// A transaction paired with the committer its C caller chose when building it.
+///
+/// The C API binds the committer at build time and commits without one, so transaction handles
+/// carry both.
+#[derive(Deref, DerefMut)]
+pub struct FfiTransaction<STATE = UpdateTable> {
+    #[deref]
+    #[deref_mut]
+    transaction: Transaction<STATE>,
+    committer: Box<dyn Committer>,
+}
+
+/// The create-table counterpart of [`FfiTransaction`].
+pub type FfiCreateTableTransaction = FfiTransaction<CreateTable>;
+
+impl<STATE: 'static> FfiTransaction<STATE> {
+    fn new(transaction: Transaction<STATE>, committer: Box<dyn Committer>) -> Self {
+        Self {
+            transaction,
+            committer,
+        }
+    }
+
+    fn map(self, map: impl FnOnce(Transaction<STATE>) -> Transaction<STATE>) -> Self {
+        Self::new(map(self.transaction), self.committer)
+    }
+
+    fn try_map(
+        self,
+        map: impl FnOnce(Transaction<STATE>) -> KernelResult<Transaction<STATE>>,
+    ) -> KernelResult<Self> {
+        Ok(Self::new(map(self.transaction)?, self.committer))
+    }
+
+    fn with_operation_metrics(self, metrics: HashMap<String, Option<String>>) -> Self {
+        self.map(|txn| txn.with_operation_metrics(metrics))
+    }
+
+    fn with_commit_info(self, commit_info: Box<dyn EngineData>, schema: SchemaRef) -> Self {
+        self.map(|txn| txn.with_commit_info(commit_info, schema))
+    }
+
+    fn with_domain_metadata(self, domain: String, configuration: String) -> Self {
+        self.map(|txn| txn.with_domain_metadata(domain, configuration))
+    }
+
+    fn commit(self, engine: &dyn Engine) -> delta_kernel::Result<CommitResult<STATE>> {
+        self.transaction.commit(engine, self.committer.as_ref())
+    }
+}
 
 #[cfg(test)]
 use create_table::{collect_create_table_columns, create_table_txn_builder_with_data_layout_impl};
@@ -1632,12 +1683,10 @@ mod tests {
         });
 
         let result = unsafe { update_table_txn_commit(txn, engine.shallow_copy()) };
-        assert_extern_result_error_with_message(
+        assert_extern_result_delta_error(
             result,
-            FFIKernelError::GenericError,
-            Some(
-                "Generic delta kernel error: Metadata for domain dup already specified in this transaction",
-            ),
+            "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR",
+            "Internal error: two DomainMetadata actions within the same transaction have the same domain dup",
         );
 
         unsafe { free_engine(engine) };
@@ -4048,30 +4097,41 @@ mod tests {
     }
 
     #[rstest]
-    #[case::empty_path(vec![vec![]], "Column path cannot be empty")]
-    #[case::empty_segment(vec![vec![""]], "field '' not found in schema")]
-    #[case::missing_column(vec![vec!["missing"]], "field 'missing' not found in schema")]
-    #[case::duplicate_column(vec![vec!["id"], vec!["id"]], "Duplicate clustering column")]
+    #[case::empty_path(vec![vec![]], "Column path cannot be empty", None)]
+    #[case::empty_segment(vec![vec![""]], "field '' not found in schema", None)]
+    #[case::missing_column(vec![vec!["missing"]], "field 'missing' not found in schema", None)]
+    #[case::duplicate_column(
+        vec![vec!["id"], vec!["id"]],
+        "Found duplicate column(s): id. The duplicate was found in CLUSTER BY.",
+        Some("DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY"),
+    )]
     #[case::dotted_not_split(
         vec![vec!["parent.child"]],
-        "field 'parent.child' not found in schema"
+        "field 'parent.child' not found in schema", None,
     )]
     #[case::missing_nested_field(
         vec![vec!["parent", "missing"]],
-        "field 'missing' not found in schema"
+        "field 'missing' not found in schema", None,
     )]
     #[case::traverse_primitive(
         vec![vec!["id", "child"]],
-        "intermediate field 'id' is not a struct or `file` type"
+        "intermediate field 'id' is not a struct or `file` type", None,
     )]
-    #[case::struct_as_leaf(vec![vec!["parent"]], "has unsupported type")]
+    #[case::struct_as_leaf(
+        vec![vec!["parent"]],
+        "CLUSTER BY is not supported because the following column(s): \
+         parent : struct<child: string> don't support data skipping.",
+        Some("DELTA_CLUSTERING_COLUMNS_DATATYPE_NOT_SUPPORTED"),
+    )]
     #[case::duplicate_nested_path(
         vec![vec!["parent", "child"], vec!["parent", "child"]],
-        "Duplicate clustering column"
+        "Found duplicate column(s): parent.child. The duplicate was found in CLUSTER BY.",
+        Some("DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY"),
     )]
     fn test_create_table_clustering_column_paths_validate_at_build(
         #[case] paths: Vec<Vec<&str>>,
         #[case] expected_message: &str,
+        #[case] condition: Option<&str>,
     ) {
         let (store, _test_engine, table_url) =
             test_utils::engine_store_setup("clustering_paths", None);
@@ -4108,7 +4168,16 @@ mod tests {
             )
         });
         let result = unsafe { create_table_txn_builder_build(builder, engine.shallow_copy()) };
-        assert_extern_result_error_contains(result, FFIKernelError::GenericError, expected_message);
+        match condition {
+            Some(condition) => {
+                assert_extern_result_delta_error(result, condition, expected_message)
+            }
+            None => assert_extern_result_error_contains(
+                result,
+                FFIKernelError::GenericError,
+                expected_message,
+            ),
+        }
         unsafe { free_engine(engine) };
     }
 
@@ -4732,8 +4801,8 @@ mod tests {
             "test-engine/1.0",
             true,
         )
-        .build(&kernel_engine, Box::new(FileSystemCommitter::new()))?
-        .commit(&kernel_engine)?
+        .build(&kernel_engine)?
+        .commit(&kernel_engine, &FileSystemCommitter)?
         .unwrap_committed();
         let engine = engine_handle_for_store(store);
 
@@ -5097,14 +5166,16 @@ mod tests {
         let mut add_txn = snapshot
             .clone()
             .update_table(UpdateTableOperation::Write, "test-engine/1.0", true)
-            .build(kernel_engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(kernel_engine.as_ref())?;
         let add_files_schema = add_txn.add_files_schema();
         let add_metadata = test_utils::create_add_files_metadata(
             add_files_schema,
             vec![(&data_file_path, parquet_len as i64, 1_000_000, Some(4))],
         )?;
-        add_txn.add_files(add_metadata);
-        let _ = add_txn.commit(kernel_engine.as_ref())?.unwrap_committed();
+        add_txn.stage_file_additions(add_metadata);
+        let _ = add_txn
+            .commit(kernel_engine.as_ref(), &FileSystemCommitter)?
+            .unwrap_committed();
 
         // Build and write a connector-authored DV file deleting rows 1 and 2 (ids 20, 30).
         let mut dv = KernelDeletionVector::new();

@@ -61,13 +61,10 @@ pub struct WriteState {
     /// Logical partition column names in metadata-defined order.
     pub(super) logical_partition_columns: Vec<String>,
     pub(super) materialize_partition_columns: bool,
-    /// Resolved value of the `delta.randomizeFilePrefixes` table property. When true,
-    /// [`BoundWriteContext::write_dir`] emits a random alphanumeric prefix regardless of column
-    /// mapping mode.
+    /// When `delta.randomizeFilePrefixes` is true, [`BoundWriteContext::generate_write_dir`]
+    /// chooses a random prefix even with column mapping disabled.
     pub(super) randomize_file_prefixes: bool,
-    /// Resolved value of the `delta.randomPrefixLength` table property. Drives the length
-    /// of the random prefix in [`BoundWriteContext::write_dir`] for both the column mapping and
-    /// `randomizeFilePrefixes` paths.
+    /// Resolved value of `delta.randomPrefixLength` for all randomly prefixed directories.
     pub(super) random_prefix_length: NonZero<usize>,
     /// Value of the `delta.fileType.writeLocation` table property, validated only when
     /// [`BoundWriteContext::new_referenced_file_path`] uses it.
@@ -463,7 +460,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::committer::FileSystemCommitter;
     use crate::engine::sync::SyncEngine;
     use crate::schema::{MetadataValue, schema_ref};
     use crate::transaction::create_table::create_table;
@@ -508,7 +504,7 @@ mod tests {
         )
         .with_data_layout(DataLayout::partitioned(["year"]))
         .with_table_properties(properties)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+        .build(engine.as_ref())
         .unwrap();
 
         let mut write_state = txn.write_state().unwrap();
@@ -639,7 +635,7 @@ mod tests {
             &HashMap::from([(expected_partition_key.into(), Some("2024".into()))])
         );
 
-        let write_dir = decoded_context.write_dir().path().to_string();
+        let write_dir = decoded_context.generate_write_dir().path().to_string();
         if expect_random_prefix {
             let prefix = write_dir
                 .strip_prefix("/table/")
@@ -755,7 +751,7 @@ mod tests {
         let txn = create_table("memory:///case_sensitive_partitions", schema, "test", true)
             .with_data_layout(DataLayout::partitioned(["first", "second"]))
             .with_table_properties([("delta.columnMapping.mode", mode_property)])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         let state = WriteState::decode(&txn.write_state()?.encode()?)?;
 
         let physical_context = state

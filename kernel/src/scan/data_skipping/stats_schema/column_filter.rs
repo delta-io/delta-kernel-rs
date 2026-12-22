@@ -291,19 +291,19 @@ mod tests {
     use crate::table_properties::TableProperties;
 
     fn make_props_with_num_cols(n: u64) -> TableProperties {
-        [(
+        TableProperties::try_from_iter([(
             "delta.dataSkippingNumIndexedCols".to_string(),
             n.to_string(),
-        )]
-        .into()
+        )])
+        .unwrap()
     }
 
     fn make_props_with_stats_cols(cols: &str) -> TableProperties {
-        [(
+        TableProperties::try_from_iter([(
             "delta.dataSkippingStatsColumns".to_string(),
             cols.to_string(),
-        )]
-        .into()
+        )])
+        .unwrap()
     }
 
     /// Standard 3-column schema for required column tests: a (LONG), b (STRING), c (INTEGER)

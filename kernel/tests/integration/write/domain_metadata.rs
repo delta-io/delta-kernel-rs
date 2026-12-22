@@ -1,10 +1,10 @@
 //! Integration tests for domain metadata set/remove flows.
 
-use delta_kernel::Snapshot;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::object_store::ObjectStoreExt as _;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::transaction::UpdateTableOperation;
+use delta_kernel::{Error, KernelError, Snapshot};
 use itertools::Itertools;
 use rstest::rstest;
 use serde_json::Deserializer;
@@ -55,7 +55,7 @@ async fn test_set_domain_metadata_basic() -> Result<(), Box<dyn std::error::Erro
     // write context does not conflict with domain metadata
     let _write_context = txn.write_state()?.write_context_builder().build()?;
 
-    assert!(txn.commit(&engine)?.is_committed());
+    assert!(txn.commit(&engine, &FileSystemCommitter)?.is_committed());
 
     let commit_data = store
         .get(&Path::from(format!(
@@ -123,7 +123,7 @@ async fn test_set_domain_metadata_errors() -> Result<(), Box<dyn std::error::Err
     let txn = begin_transaction(snapshot.clone(), &engine)?;
     let res = txn
         .with_domain_metadata("delta.system".to_string(), "config".to_string())
-        .commit(&engine);
+        .commit(&engine, &FileSystemCommitter);
     assert_result_error_with_message(
         res,
         "Cannot modify domains that start with 'delta.' as those are system controlled",
@@ -134,10 +134,24 @@ async fn test_set_domain_metadata_errors() -> Result<(), Box<dyn std::error::Err
     let res = txn2
         .with_domain_metadata("app.config".to_string(), "v1".to_string())
         .with_domain_metadata("app.config".to_string(), "v2".to_string())
-        .commit(&engine);
-    assert_result_error_with_message(
-        res,
-        "Metadata for domain app.config already specified in this transaction",
+        .commit(&engine, &FileSystemCommitter);
+    let Error::Delta(error) = res.unwrap_err() else {
+        panic!("expected Delta error")
+    };
+    assert_eq!(
+        error.name(),
+        "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR"
+    );
+    assert_eq!(error.parameters()[0].value(), "app.config");
+    let source = error.try_into_kernel_error().unwrap();
+    assert!(matches!(
+        source.without_backtrace(),
+        KernelError::Generic(_)
+    ));
+    assert!(
+        source
+            .to_string()
+            .contains("Metadata for domain app.config already specified")
     );
 
     Ok(())
@@ -177,7 +191,7 @@ async fn test_set_domain_metadata_unsupported_writer_feature(
             .with_domain_metadata("app.other".to_string(), "other_config".to_string())
             .with_domain_metadata_removed("app.removed".to_string());
     }
-    let res = transaction.commit(&engine);
+    let res = transaction.commit(&engine, &FileSystemCommitter);
 
     // THEN: the Delta error names additions and removals and preserves the Unsupported cause.
     let error = res.unwrap_err();
@@ -310,7 +324,7 @@ async fn test_remove_domain_metadata_non_existent_domain() -> Result<(), Box<dyn
     let txn = load_and_begin_transaction(table_url.clone(), &engine)?;
     let _ = txn
         .with_domain_metadata_removed(domain.to_string())
-        .commit(&engine)?;
+        .commit(&engine, &FileSystemCommitter)?;
 
     let commit_data = store
         .get(&Path::from(format!(
@@ -366,7 +380,7 @@ async fn test_domain_metadata_set_remove_conflicts() -> Result<(), Box<dyn std::
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_domain_metadata("app.config", "v1")
         .with_domain_metadata_removed("app.config")
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap_err();
     assert!(
         err.to_string()
@@ -379,7 +393,7 @@ async fn test_domain_metadata_set_remove_conflicts() -> Result<(), Box<dyn std::
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_domain_metadata_removed("test.domain")
         .with_domain_metadata("test.domain", "v1")
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap_err();
     assert!(
         err.to_string()
@@ -392,7 +406,7 @@ async fn test_domain_metadata_set_remove_conflicts() -> Result<(), Box<dyn std::
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_domain_metadata_removed("another.domain")
         .with_domain_metadata_removed("another.domain")
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap_err();
     assert!(err.to_string().contains("removed more than once"));
 
@@ -441,7 +455,7 @@ async fn test_builder_domain_metadata_with_late_operation(
         true,
         |builder| builder.with_domain_metadata("app.other", "original"),
     )?
-    .commit(&engine)?
+    .commit(&engine, &FileSystemCommitter)?
     .unwrap_post_commit_snapshot();
     let transaction = begin_transaction_with(
         snapshot.clone(),
@@ -456,10 +470,21 @@ async fn test_builder_domain_metadata_with_late_operation(
     } else {
         transaction.with_domain_metadata(late_domain.to_string(), "late".to_string())
     };
-    let result = transaction.commit(&engine);
+    let result = transaction.commit(&engine, &FileSystemCommitter);
 
     if late_domain == "app.config" {
-        assert_result_error_with_message(result, "already specified in this transaction");
+        if remove {
+            assert_result_error_with_message(result, "already specified in this transaction");
+        } else {
+            let Error::Delta(error) = result.unwrap_err() else {
+                panic!("expected Delta error")
+            };
+            assert_eq!(
+                error.name(),
+                "DELTA_DUPLICATE_DOMAIN_METADATA_INTERNAL_ERROR"
+            );
+            assert_eq!(error.parameters()[0].value(), late_domain);
+        }
         let latest = Snapshot::builder_for(table_url).build(&engine)?;
         assert_eq!(latest.version(), snapshot.version());
         assert_eq!(
@@ -521,7 +546,7 @@ async fn test_domain_metadata_set_then_remove() -> Result<(), Box<dyn std::error
     let txn = load_and_begin_transaction(table_url.clone(), &engine)?;
     let _ = txn
         .with_domain_metadata(domain.to_string(), configuration.to_string())
-        .commit(&engine)?;
+        .commit(&engine, &FileSystemCommitter)?;
 
     // txn 2: remove the same domain metadata
     let _ = begin_transaction_with(
@@ -532,7 +557,7 @@ async fn test_domain_metadata_set_then_remove() -> Result<(), Box<dyn std::error
         true,
         |builder| builder.with_domain_metadata_removed(domain),
     )?
-    .commit(&engine)?;
+    .commit(&engine, &FileSystemCommitter)?;
 
     // verify removal commit preserves the previous configuration
     let commit_data = store

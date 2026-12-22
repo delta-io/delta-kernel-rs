@@ -27,18 +27,20 @@ async fn test_write_and_checkpoint_on_geospatial_table() -> delta_kernel::Result
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let snapshot = create_table(&table_path, schema, "Test/1.0", true)
         .with_table_properties([("delta.checkpoint.writeStatsAsStruct", "true")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
 
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
-    txn.add_files(create_add_files_metadata(
+        .build(engine.as_ref())?;
+    txn.stage_file_additions(create_add_files_metadata(
         txn.add_files_schema(),
         vec![("geo.parquet", 1024, 1_000_000, Some(3))],
     )?);
-    let snapshot = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+    let snapshot = txn
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
     snapshot.checkpoint(engine.as_ref(), None)?;
 
     let table_url = snapshot.table_root().clone();

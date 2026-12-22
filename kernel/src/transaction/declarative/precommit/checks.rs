@@ -1,9 +1,11 @@
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-use super::{CheckResults, StagedDataCheck, invalid_summary};
+use super::{CheckResults, DynStagedDataCheck, StagedDataCheck, invalid_summary};
+use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
-use crate::expressions::{ColumnName, Expression, Predicate, col, lit};
-use crate::schema::DataType;
+use crate::expressions::{ColumnName, Expression, Predicate, col, column_name, lit, null_lit};
+use crate::plans::ir::nodes::{Agg, Aggregate, AggregateBuilder};
+use crate::schema::{DataType, SchemaRef};
 use crate::transaction::stats_verifier::{self, column_types_for};
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
@@ -148,6 +150,219 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
     }
 }
 
+/// Validates required DV fields, storage types, non-negative values, and inline DV offsets.
+pub(in crate::transaction::declarative) struct DeletionVectorFieldsCheck;
+
+/// The file and reason its descriptor failed the DV field check.
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct DeletionVectorFieldsError {
+    path: Option<String>,
+    message: String,
+}
+
+impl StagedDataCheck for DeletionVectorFieldsCheck {
+    type ErrorInfo = DeletionVectorFieldsError;
+
+    const NAME: &'static str = "deletionVectorFields";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.deletion_vector_fields.as_ref()
+    }
+
+    // With dv = deletionVector, the failure predicate is:
+    // (dv IS NOT NULL OR this is a DV replacement Add) AND (
+    //   dv.storageType IS NULL OR dv.pathOrInlineDv IS NULL OR
+    //   dv.sizeInBytes IS NULL OR dv.cardinality IS NULL OR
+    //   dv.storageType NOT IN ('u', 'i', 'p') OR
+    //   dv.sizeInBytes < 0 OR dv.cardinality < 0 OR dv.offset < 0 OR
+    //   (replacement Add AND dv.cardinality < COALESCE(replacedDv.cardinality, 0)) OR
+    //   (dv.storageType = 'i' AND dv.offset IS NOT NULL)
+    // )
+    // The allowed storage types also include 'r' when adaptive-metadata-in-dev is enabled.
+    fn project_error(&self) -> Expression {
+        // Persisted path validation needs z85 decoding and URL parsing support in expressions.
+        let message = Expression::case_when(
+            [
+                (
+                    col!("deletionVector.storageType").is_null(),
+                    lit("missing required field 'storageType'"),
+                ),
+                (
+                    col!("deletionVector.pathOrInlineDv").is_null(),
+                    lit("missing required field 'pathOrInlineDv'"),
+                ),
+                (
+                    col!("deletionVector.sizeInBytes").is_null(),
+                    lit("missing required field 'sizeInBytes'"),
+                ),
+                (
+                    col!("deletionVector.cardinality").is_null(),
+                    lit("missing required field 'cardinality'"),
+                ),
+                (
+                    Predicate::not(Predicate::or_from([
+                        col!("deletionVector.storageType")
+                            .eq(lit(DeletionVectorStorageType::PersistedRelative)),
+                        col!("deletionVector.storageType")
+                            .eq(lit(DeletionVectorStorageType::Inline)),
+                        col!("deletionVector.storageType")
+                            .eq(lit(DeletionVectorStorageType::PersistedAbsolute)),
+                        #[cfg(feature = "adaptive-metadata-in-dev")]
+                        col!("deletionVector.storageType")
+                            .eq(lit(DeletionVectorStorageType::PersistedUnencodedRelative)),
+                    ])),
+                    lit("unsupported storageType"),
+                ),
+                (
+                    col!("deletionVector.sizeInBytes").lt(lit(0i32)),
+                    lit("size_in_bytes must be non-negative"),
+                ),
+                (
+                    col!("deletionVector.cardinality").lt(lit(0i64)),
+                    lit("cardinality must be non-negative"),
+                ),
+                (
+                    Predicate::and(
+                        is_dv_update_add(),
+                        col!("deletionVector.cardinality").lt(Expression::coalesce([
+                            col!("replacedDv.cardinality"),
+                            lit(0i64),
+                        ])),
+                    ),
+                    lit("replacement deletion vector cardinality must not decrease"),
+                ),
+                (
+                    col!("deletionVector.offset").lt(lit(0i32)),
+                    lit("offset must be non-negative"),
+                ),
+                (
+                    Predicate::and(
+                        col!("deletionVector.storageType")
+                            .eq(lit(DeletionVectorStorageType::Inline)),
+                        col!("deletionVector.offset").is_not_null(),
+                    ),
+                    lit("inline deletion vectors must not carry an offset"),
+                ),
+            ],
+            null_lit(DataType::STRING),
+        );
+        let failed = Predicate::and(
+            Predicate::or(col!("deletionVector").is_not_null(), is_dv_update_add()),
+            message.clone().is_not_null(),
+        );
+        Expression::struct_with_nullability_from([col!("path"), message], Expression::from(failed))
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        Ok(KernelError::deletion_vector(format!(
+            "DeletionVector {}: {}",
+            file_context(sample.path.as_deref()),
+            sample.message,
+        )))
+    }
+}
+
+/// Rejects repeated add/remove paths and an add/remove pair with the same file identity.
+/// File identity includes the DV's storage type, path or inline data, and optional offset.
+pub(in crate::transaction::declarative) struct FileActionUniquenessCheck;
+
+/// One failing path's action counts and deletion vector descriptors.
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct FileActionUniquenessError {
+    path: Option<String>,
+    num_adds: i64,
+    num_removes: i64,
+    add_dv: Option<DeletionVectorDescriptor>,
+    remove_dv: Option<DeletionVectorDescriptor>,
+}
+
+impl StagedDataCheck for FileActionUniquenessCheck {
+    type ErrorInfo = FileActionUniquenessError;
+
+    const NAME: &'static str = "fileActionUniqueness";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.file_action_uniqueness.as_ref()
+    }
+
+    fn aggregate(&self, input_schema: SchemaRef) -> Option<AggregateBuilder> {
+        Some(
+            Aggregate::group_by(input_schema, [column_name!("path")])
+                .aggregate_as(Agg::count(column_name!("add.path")), "numAdds")
+                .aggregate_as(Agg::count(column_name!("remove.path")), "numRemoves")
+                .aggregate_as(
+                    Agg::first_non_null(column_name!("add.deletionVector")),
+                    "addDv",
+                )
+                .aggregate_as(
+                    Agg::first_non_null(column_name!("remove.deletionVector")),
+                    "removeDv",
+                ),
+        )
+    }
+
+    // The failure predicate is:
+    // numAdds > 1 OR numRemoves > 1 OR (
+    //   numAdds > 0 AND numRemoves > 0 AND (
+    //     (addDv.storageType IS NULL AND removeDv.storageType IS NULL) OR
+    //     (addDv.storageType = removeDv.storageType AND
+    //      addDv.pathOrInlineDv = removeDv.pathOrInlineDv AND
+    //      addDv.offset IS NOT DISTINCT FROM removeDv.offset)
+    //   )
+    // )
+    fn project_error(&self) -> Expression {
+        let no_dvs = Predicate::and(
+            col!("addDv.storageType").is_null(),
+            col!("removeDv.storageType").is_null(),
+        );
+        let matching_dvs = Predicate::and_from([
+            col!("addDv.storageType").eq(col!("removeDv.storageType")),
+            col!("addDv.pathOrInlineDv").eq(col!("removeDv.pathOrInlineDv")),
+            Predicate::not(col!("addDv.offset").distinct(col!("removeDv.offset"))),
+        ]);
+        let same_identity = Predicate::and_from([
+            col!("numAdds").gt(lit(0i64)),
+            col!("numRemoves").gt(lit(0i64)),
+            Predicate::or(no_dvs, matching_dvs),
+        ]);
+        let failed = Predicate::or_from([
+            col!("numAdds").gt(lit(1i64)),
+            col!("numRemoves").gt(lit(1i64)),
+            same_identity,
+        ]);
+        Expression::struct_with_nullability_from(
+            [
+                col!("path"),
+                col!("numAdds"),
+                col!("numRemoves"),
+                col!("addDv"),
+                col!("removeDv"),
+            ],
+            Expression::from(failed),
+        )
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        let path = sample
+            .path
+            .as_deref()
+            .ok_or_else(|| invalid_summary("Duplicate file action has no path"))?;
+        let message = if sample.num_adds > 1 {
+            format!("Transaction contains multiple AddFile actions with the same path '{path}'")
+        } else if sample.num_removes > 1 {
+            format!("Transaction contains multiple RemoveFile actions with the same path '{path}'")
+        } else {
+            format!(
+                "Transaction contains AddFile and RemoveFile actions for path '{path}' \
+                 with the same DV identity (including both without a deletion vector): \
+                 add DV {:?}, remove DV {:?}",
+                sample.add_dv, sample.remove_dv,
+            )
+        };
+        Ok(KernelError::invalid_transaction_state(message))
+    }
+}
+
 /// Rejects every staged remove when selected for an append-only, data-changing transaction.
 /// The materialized error contains the remove `path`, which may be null.
 pub(in crate::transaction::declarative) struct AppendOnlyCheck;
@@ -182,9 +397,12 @@ impl StagedDataCheck for AppendOnlyCheck {
     }
 }
 
-/// Requires every staged add to have a non-null, non-negative `stats.numRecords` value.
+/// Requires a non-negative record count on replacement Adds or on all Adds when required.
 /// The materialized error contains the add `path` and the invalid `num_records` value.
-pub(in crate::transaction::declarative) struct NumRecordsCheck;
+pub(in crate::transaction::declarative) struct NumRecordsCheck {
+    pub(in crate::transaction::declarative) include_adds: bool,
+    pub(in crate::transaction::declarative) include_dvs: bool,
+}
 
 /// The file and record count retained when record-count validation fails.
 #[derive(ToSchema, TryFromStructData)]
@@ -203,13 +421,18 @@ impl StagedDataCheck for NumRecordsCheck {
     }
 
     fn project_error(&self) -> Expression {
-        let is_failed = Predicate::and(
-            Predicate::is_not_null(col!("add")),
+        let required = Expression::case_when(
+            [(col!("replacedDv").is_not_null(), lit(self.include_dvs))],
+            lit(self.include_adds),
+        );
+        let is_failed = Predicate::and_from([
+            col!("add").is_not_null(),
+            Predicate::from_expr(required),
             Predicate::or(
                 Predicate::is_null(col!("add.stats.numRecords")),
                 Predicate::lt(col!("add.stats.numRecords"), lit(0i64)),
             ),
-        );
+        ]);
         Expression::struct_with_nullability_from(
             [col!("add.path"), col!("add.stats.numRecords")],
             Expression::from(is_failed),
@@ -231,10 +454,11 @@ impl StagedDataCheck for NumRecordsCheck {
     }
 }
 
-/// Requires `nullCount` for every physical clustering column on each staged add. When `numRecords`
-/// is missing or differs from `nullCount`, it also requires both `minValues` and `maxValues`.
-/// The error retains one failing file/column pair: `path`, `num_records`, the physical `column`
-/// name, `null_count`, and `has_min` and `has_max` Booleans. It does not retain the bound values.
+/// Requires `nullCount` for every physical clustering column on each newly written Add. When
+/// `numRecords` is missing or differs from `nullCount`, it also requires both `minValues` and
+/// `maxValues`. The error retains one failing file/column pair: `path`, `num_records`, the physical
+/// `column` name, `null_count`, and `has_min` and `has_max` Booleans. It does not retain the bound
+/// values.
 pub(in crate::transaction::declarative) struct ClusteringStatsCheck {
     columns: Vec<ColumnName>,
 }
@@ -287,13 +511,15 @@ impl ClusteringStatsCheck {
             Predicate::is_null(stat(MIN_VALUES)),
             Predicate::is_null(stat(MAX_VALUES)),
         );
-        let is_failed = Predicate::and(
-            Predicate::is_not_null(col!("add")),
+        // TODO(#4631): Validate carried-over clustering stats using the original DV and bounds.
+        let is_failed = Predicate::and_from([
+            col!("add").is_not_null(),
+            col!("replacedDv").is_null(),
             Predicate::or(
                 Predicate::is_null(stat(NULL_COUNT)),
                 Predicate::and(needs_bounds, missing_bounds),
             ),
-        );
+        ]);
         Expression::struct_with_nullability_from(
             [
                 col!("add.path"),
@@ -347,6 +573,50 @@ impl StagedDataCheck for ClusteringStatsCheck {
             file_context(sample.path.as_deref()),
             missing.join(", "),
             column,
+        )))
+    }
+}
+
+/// Rejects staged adds that set `clusteringProvider` on a table without the `clustering` writer
+/// feature. The materialized error contains the add `path`, which may be null.
+pub(in crate::transaction::declarative) struct NoClusteringProviderCheck;
+
+/// The rejected add's path.
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct NoClusteringProviderError {
+    path: Option<String>,
+}
+
+impl StagedDataCheck for NoClusteringProviderCheck {
+    type ErrorInfo = NoClusteringProviderError;
+
+    const NAME: &'static str = "noClusteringProvider";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.no_clustering_provider.as_ref()
+    }
+
+    /// Fails an add that sets a `clusteringProvider` on a table without the `clustering` writer
+    /// feature. On such tables the provider must be NULL, so the failure condition is:
+    ///
+    /// ```text
+    /// add IS NOT NULL AND add.clusteringProvider IS NOT NULL
+    /// ```
+    ///
+    /// `add IS NOT NULL` selects add rows, because remove rows have a NULL `add`. A NULL or absent
+    /// provider passes.
+    fn project_error(&self) -> Expression {
+        let is_failed = Predicate::and(
+            Predicate::is_not_null(col!("add")),
+            Predicate::is_not_null(col!("add.clusteringProvider")),
+        );
+        Expression::struct_with_nullability_from([col!("add.path")], Expression::from(is_failed))
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        Ok(KernelError::invalid_transaction_state(format!(
+            "AddFile {} sets clusteringProvider, which requires the 'clustering' writer feature",
+            file_context(sample.path.as_deref())
         )))
     }
 }
@@ -435,6 +705,75 @@ impl StagedDataCheck for PartitionValuesCheck {
              partition columns [{expected}]"
         )))
     }
+}
+
+/// Requires replacement Adds to carry the existing file's row-tracking metadata.
+pub(in crate::transaction::declarative) struct DvRowTrackingCheck;
+
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct DvRowTrackingError {
+    path: Option<String>,
+}
+
+impl StagedDataCheck for DvRowTrackingCheck {
+    type ErrorInfo = DvRowTrackingError;
+    const NAME: &'static str = "dvRowTracking";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.dv_row_tracking.as_ref()
+    }
+
+    // replacedDv IS NOT NULL AND add IS NOT NULL AND (
+    //   add.baseRowId IS NULL OR add.baseRowId < 0 OR
+    //   add.defaultRowCommitVersion IS NULL OR add.defaultRowCommitVersion < 0
+    // )
+    fn project_error(&self) -> Expression {
+        let invalid = Predicate::or_from(
+            [col!("add.baseRowId"), col!("add.defaultRowCommitVersion")]
+                .into_iter()
+                .flat_map(|value| [value.clone().is_null(), value.lt(lit(0i64))]),
+        );
+        Expression::struct_with_nullability_from(
+            [col!("path")],
+            Expression::from(Predicate::and(is_dv_update_add(), invalid)),
+        )
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        Ok(KernelError::invalid_transaction_state(format!(
+            "DV update {} requires preserving pre-existing baseRowId and defaultRowCommitVersion",
+            file_context(sample.path.as_deref())
+        )))
+    }
+}
+
+/// Counts matched DV updates for post-commit reporting.
+pub(in crate::transaction::declarative) struct ComputeNumDvUpdates;
+
+impl DynStagedDataCheck for ComputeNumDvUpdates {
+    fn name(&self) -> &'static str {
+        "numDvUpdates"
+    }
+
+    fn aggregate(&self, input_schema: SchemaRef) -> Option<AggregateBuilder> {
+        Some(
+            Aggregate::ungrouped(input_schema)
+                .aggregate_as(Agg::count(column_name!("replacedDv")), "numDvActions"),
+        )
+    }
+
+    fn project_error(&self) -> Expression {
+        // Each match contributes exactly two marked rows, one Add and one Remove.
+        col!("numDvActions") / lit(2i64)
+    }
+
+    fn error(&self, _: &CheckResults) -> KernelResult<Option<KernelError>> {
+        Ok(None)
+    }
+}
+
+fn is_dv_update_add() -> Predicate {
+    Predicate::and(col!("add").is_not_null(), col!("replacedDv").is_not_null())
 }
 
 fn file_context(path: Option<&str>) -> String {

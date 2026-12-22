@@ -776,7 +776,7 @@ static DELETION_VECTORS_INFO: FeatureInfo = FeatureInfo {
     min_legacy_version: None,
     feature_requirements: &[],
     // The kernel can read DV-bearing tables and install connector-authored DV descriptors via
-    // `Transaction::update_deletion_vectors`, including through the FFI
+    // `Transaction::stage_deletion_vector_updates`, including through the FFI
     // `transaction_update_deletion_vectors` path.
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::EnabledIf(|props| {
@@ -849,17 +849,24 @@ static VARIANT_TYPE_PREVIEW_INFO: FeatureInfo = FeatureInfo {
 static VARIANT_SHREDDING_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    feature_requirements: &[],
+    feature_requirements: &[FeatureRequirement::Supported(TableFeature::VariantType)],
     kernel_support: KernelSupport::Supported,
-    enablement_check: EnablementCheck::AlwaysIfSupported,
+    enablement_check: EnablementCheck::EnabledIf(|props| {
+        props.enable_variant_shredding == Some(true)
+    }),
 };
 
+// Shredded variant data needs the variant type, so GA `variantShredding` requires GA `variantType`.
+// Preview shredding has no such requirement, so tables that list only the preview features still
+// load.
 static VARIANT_SHREDDING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
     feature_requirements: &[],
     kernel_support: KernelSupport::Supported,
-    enablement_check: EnablementCheck::AlwaysIfSupported,
+    enablement_check: EnablementCheck::EnabledIf(|props| {
+        props.enable_variant_shredding == Some(true)
+    }),
 };
 
 static FILE_TYPE_INFO: FeatureInfo = FeatureInfo {
@@ -1247,8 +1254,9 @@ pub(crate) fn check_reader_version_range(protocol: &Protocol) -> KernelResult<()
     );
     if protocol.min_reader_version() > MAX_VALID_READER_VERSION {
         return Err(KernelError::unsupported(format!(
-            "Unsupported minimum reader version {}",
-            protocol.min_reader_version()
+            "Unsupported minimum reader version {} (table minimum writer version {})",
+            protocol.min_reader_version(),
+            protocol.min_writer_version()
         )));
     }
     Ok(())
@@ -1434,6 +1442,23 @@ mod tests {
                 "expected Unsupported, got: {result:?}"
             ),
         }
+    }
+
+    #[rstest]
+    #[case::writer_v2(2)]
+    #[case::writer_v5(5)]
+    fn too_high_reader_version_error_reports_table_writer_version(#[case] writer: i32) {
+        let protocol = Protocol::try_new_legacy(4, writer).unwrap();
+        let expected =
+            format!("Unsupported minimum reader version 4 (table minimum writer version {writer})");
+        let error = check_reader_version_range(&protocol).expect_err("reader 4 must be rejected");
+        assert!(
+            matches!(
+                error.without_backtrace(),
+                KernelError::Unsupported(message) if *message == expected
+            ),
+            "expected Unsupported({expected:?}), got: {error:?}"
+        );
     }
 
     #[test]

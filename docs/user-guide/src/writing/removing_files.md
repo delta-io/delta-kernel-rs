@@ -18,7 +18,7 @@ Removing files follows these steps:
 2. Create a `Transaction` from the snapshot
 3. Build a `Scan` and call `scan_metadata()` to get file-level metadata
 4. Modify the selection vector to mark files for removal
-5. Pass the modified `FilteredEngineData` to `Transaction::remove_files()`
+5. Pass the modified `FilteredEngineData` to `Transaction::stage_file_removals()`
 6. Commit the transaction
 
 ```text
@@ -30,9 +30,9 @@ Snapshot ──> Scan ──> scan_metadata()
                           │
                     Modify selection vector
                           │
-                    txn.remove_files(modified_scan_files)
+                    txn.stage_file_removals(modified_scan_files)
                           │
-                    txn.commit(engine)
+                    txn.commit(engine, &committer)
 ```
 
 ## Getting file metadata with scan_metadata()
@@ -75,51 +75,32 @@ For full details on working with `scan_metadata()`, see
 > [!NOTE]
 > If your scan was built with a partition predicate (`ScanBuilder::with_predicate`), the
 > scan-row schema also includes a `partitionValues_parsed` field. Kernel drops that
-> field internally when transforming the rows for `remove_files()`, so you don't need
+> field internally when transforming the rows for `stage_file_removals()`, so you don't need
 > to handle it.
 
 ## Selecting files for removal
 
 `FilteredEngineData` pairs engine data with a boolean selection vector. Each
-`true` entry marks a row (file) as selected. When you pass a
-`FilteredEngineData` to `remove_files()`, Kernel removes every file whose
-corresponding selection vector entry is `true`.
+`true` entry marks a row (file) as selected. Rows beyond the end of the selection vector
+are also selected. When you pass a `FilteredEngineData` to `stage_file_removals()`,
+Kernel stages each selected file for removal.
 
-To control which files are removed, decompose the `FilteredEngineData` with
-`into_parts()`, modify the selection vector, and reassemble with
-`FilteredEngineData::try_new()`:
+To narrow the selection, use `into_parts()` to get the data and its selection vector.
+Extend the vector to the number of rows using `true` for implicit entries, then clear
+entries for files you want to keep. The [full example](#full-example) selects one active file.
 
-```rust,ignore
-let (data, mut selection_vector) = scan_files.into_parts();
-
-// Example: deselect all files, then select only the ones you want to remove
-for entry in selection_vector.iter_mut() {
-    *entry = false;
-}
-// Mark specific files for removal (e.g., based on your own logic)
-selection_vector[0] = true;
-
-let files_to_remove = FilteredEngineData::try_new(data, selection_vector)?;
-```
-
-## Calling remove_files()
+## Staging file removals
 
 Once you have a `FilteredEngineData` with the correct selection vector, pass
 it to the transaction:
 
 ```rust,ignore
-txn.remove_files(files_to_remove);
+txn.stage_file_removals(files_to_remove);
 ```
 
-The signature is:
-
-```rust,ignore
-pub fn remove_files(&mut self, remove_metadata: FilteredEngineData)
-```
-
-You can call `remove_files()` multiple times to remove files from different
-`scan_metadata()` batches. Each call appends to the transaction's list of
-pending removals.
+You can stage removals from multiple `scan_metadata()` batches in one transaction. When
+`commit()` returns `CommitResult::Committed`, the new table version excludes the selected
+files. The data files remain in storage.
 
 > [!NOTE]
 > Set `data_change` in the builder constructor. Use `true` when deleting records and `false` for
@@ -151,7 +132,7 @@ let snapshot = Snapshot::builder_for(url).build(&engine)?;
 let mut txn = snapshot
     .clone()
     .update_table(UpdateTableOperation::Delete, "my-app/1.0", /* data_change */ true)
-    .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    .build(&engine)?;
 
 // 3. Build a scan and get file metadata
 let scan = snapshot.scan_builder().build()?;
@@ -159,25 +140,23 @@ let scan = snapshot.scan_builder().build()?;
 for metadata in scan.scan_metadata(&engine)? {
     let metadata = metadata?;
 
-    // 4. Modify the selection vector to pick files for removal
+    // 4. Find the first active file, including any implicitly selected rows.
     let (data, mut selection_vector) = metadata.scan_files.into_parts();
-
-    // Deselect everything, then select only the first file
-    for entry in selection_vector.iter_mut() {
-        *entry = false;
-    }
-    if !selection_vector.is_empty() {
-        selection_vector[0] = true;
-    }
-
+    selection_vector.resize(data.len(), true);
+    let Some(first) = selection_vector.iter().position(|&selected| selected) else {
+        continue;
+    };
+    selection_vector.fill(false);
+    selection_vector[first] = true;
     let files_to_remove = FilteredEngineData::try_new(data, selection_vector)?;
 
-    // 5. Register the files for removal
-    txn.remove_files(files_to_remove);
+    // 5. Stage this file and stop scanning.
+    txn.stage_file_removals(files_to_remove);
+    break;
 }
 
 // 6. Commit the transaction
-match txn.commit(&engine)? {
+match txn.commit(&engine, &FileSystemCommitter)? {
     CommitResult::Committed(committed) => {
         println!("Committed version {}", committed.commit_version());
     }
@@ -203,7 +182,7 @@ match txn.commit(&engine)? {
 > attempt this, `commit()` returns an error. Use separate transactions: one to
 > add files, another to remove files.
 
-## Blind appends and remove_files()
+## Blind appends and file removals
 
 A transaction marked with `with_blind_append()` cannot remove files. Blind
 appends are optimized for the append-only case and reject any removals at

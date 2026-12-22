@@ -68,24 +68,19 @@ appropriate error types, preserve diagnostics, and check whether changed error v
  Treat adoption as a non-blocking follow-up rather than a required PR change.
  Identify the affected signatures and callers rather than assuming that migration is broad.
 
-## Output Format
+## Evidence for error findings
 
-Return candidate findings to the orchestrator, organized by severity: `Blocker`, `Should Fix`,
-or `Nit`. For each finding, provide:
-
-- **File and line:** the affected error site at the reviewed commit.
-- **Issue:** the triggering input or state and the concrete failure or maintenance cost.
-- **Evidence:** the relevant review criterion, error definitions, and caller conversions.
-- **Suggested fix:** a concrete change. For reuse, name the exact Delta condition or Rust variant.
-  Distinguish implemented constructors from catalog conditions that need code generation and a
-  constructor before use.
-- `Raised by: error-validity-reviewer`
+Identify the affected error site, trigger, relevant criterion, error definitions and caller
+conversions. For reuse, name the exact Delta condition or Rust variant. Distinguish implemented
+constructors from catalog conditions that need code generation and a constructor before use.
 
 A Blocker must identify a concrete correctness, diagnostic-loss, or compatibility problem, not
 an error-type preference alone. Delta error adoption and return-type preferences are non-blocking
 by themselves. For an optional return-type migration, explain the API benefit and migration scope.
 
-If no issues are found, say so briefly. Do not list correct error sites. Note any missing source
-or definitions that prevented a conclusion as coverage gaps, not findings.
+Do not list correct error sites. Record any missing source or definitions that prevented a
+conclusion in `coverage_gaps`.
 
 ${ci_environment}
+
+${reviewer_result}

@@ -245,7 +245,7 @@ feature is enabled; the rest are always available.
 | `free_update_table_txn_builder` | Release a builder without building it |
 | `update_table_txn_with_domain_metadata` / `update_table_txn_with_domain_metadata_removed` | Add or remove late-bound domain metadata on a built transaction |
 | `update_table_txn_add_files` | Append file-level write metadata to the transaction |
-| `update_table_txn_remove_files` | Register Remove actions for the files selected by a scan-metadata batch |
+| `update_table_txn_remove_files` | Stage the files selected by a scan-metadata batch for removal |
 | `update_table_txn_commit` | Commit the transaction and return a committed-transaction handle |
 | `free_update_table_txn` | Release the transaction handle without committing |
 | `committed_transaction_version` / `committed_transaction_post_commit_snapshot` | Inspect a committed transaction without consuming it. The returned snapshot is independently owned |
@@ -265,12 +265,11 @@ driver with `write_state_encode`, decode it on workers running the same Kernel v
 Builders and built contexts retain their own state reference, so callers may free the original
 state after creating them.
 
-Engines must append their own `<uuid>.parquet` filename (and any subdirectory
-layout) onto the returned table root. For partitioned tables, use
-[`get_write_dir`](https://docs.rs/delta_kernel_ffi/latest/delta_kernel_ffi/fn.get_write_dir.html)
-for the kernel-recommended subdirectory (Hive-style partition paths when column mapping is off, or
-a random 2-char prefix when column mapping is on). `get_write_path` returns the table root for
-unpartitioned writes.
+Use [`get_write_dir`](https://docs.rs/delta_kernel_ffi/latest/delta_kernel_ffi/fn.get_write_dir.html)
+and append your own `<uuid>.parquet` filename. If column mapping or `delta.randomizeFilePrefixes`
+is enabled, each call generates a random directory prefix. Reuse the file URL for the data write
+and its metadata. Otherwise Kernel returns a Hive-style directory for a partitioned table or the
+table root for an unpartitioned table. To get the table root directly, use `get_write_path`.
 
 | Function | Purpose |
 |----------|---------|
@@ -285,7 +284,7 @@ unpartitioned writes.
 | `free_write_state` / `free_write_context_builder` | Release unused owned handles |
 | `update_table_txn_get_unpartitioned_write_context` | Get a `SharedWriteContext` covering all rows in the transaction |
 | `update_table_txn_get_partitioned_write_context` | Get a `SharedWriteContext` for one partition (requires a `PartitionValueMap`) |
-| `get_write_dir` | Return the recommended write subdirectory for a partitioned `SharedWriteContext` |
+| `get_write_dir` | Generate the directory URL for a data file |
 | `get_write_path` | Return the table root URL from a `SharedWriteContext` (engines append their own subdirectory and filename) |
 | `get_write_schema` | Return the logical (user-facing) write schema from a `SharedWriteContext` |
 | `free_write_context` | Release the write-context handle |

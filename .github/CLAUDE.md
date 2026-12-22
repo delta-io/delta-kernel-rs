@@ -7,6 +7,12 @@ Workflow-authoring rules for GitHub Actions.
 For changes to `ai-review.yml`, reviewer helpers, instructions or dependencies, follow the
 [pre-merge testing guide](omnigent/TESTING.md). Automatic reviews use the default branch's reviewer.
 
+The `verify` and `approve` jobs in `ai-verdict.yml` run without installing Python packages.
+Keep review-only dependencies out of the paths these commands use. A top-level import in a
+shared helper runs before `verdict.py` selects a command. The
+[verdict import test](omnigent/tests/test_verdict.py) checks startup with installed packages
+disabled because `ai-review-config` installs PyYAML before running the suite.
+
 ## Triggers: restrict `push` to long-lived branches
 
 The CI trigger events:

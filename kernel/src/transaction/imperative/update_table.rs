@@ -7,37 +7,29 @@ use delta_kernel_derive::internal_api;
 use tracing::instrument;
 
 use super::{Imperative, Transaction, UpdateTable};
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::actions::BackReference;
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::{LOG_ADD_SCHEMA, NUM_RECORDS, TIGHT_BOUNDS};
 use crate::engine_data::{
     FilteredEngineData, FilteredRowVisitor, GetData, RowIndexIterator, TypedGetData,
 };
 use crate::error::KernelError;
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::expressions::null_lit;
-use crate::expressions::{
-    ArrayData, ColumnName, ExpressionStructPatchBuilder, Scalar, StructData, col, column_name, lit,
-};
+use crate::expressions::{ArrayData, ColumnName, Scalar, StructData, col, column_name};
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
-use crate::scan::log_replay::get_scan_metadata_transform_expr;
-use crate::scan::{ScanMetadata, restored_add_schema, scan_row_schema};
+use crate::scan::{ScanMetadata, scan_row_schema};
 use crate::schema::{ArrayType, SchemaRef, ToSchema, lazy_schema_ref};
-use crate::table_features::TableFeature;
+use crate::transaction::actions::build_dv_add_projection;
 use crate::{
     DataType, Engine, Error, Expression, KernelResult, KernelResultIterator, Result, ResultIterator,
 };
 
 impl Transaction<UpdateTable, Imperative> {
-    /// Remove files from the table in this transaction. This API generally enables the engine to
-    /// delete data (at file-level granularity) from the table. Note that this API can be called
-    /// multiple times to remove multiple batches.
+    /// Stages the files selected in a batch of scan metadata for removal from the table.
     ///
-    /// The expected schema for `remove_metadata` is given by [`scan_row_schema`]. It is expected
-    /// this will be the result of passing [`FilteredEngineData`] returned from a scan
-    /// with the selection vector modified to select rows for removal (selected rows in the
-    /// selection vector are the ones to be removed).
+    /// Each call appends a batch. A successful commit removes those files from the table's active
+    /// files. The data files remain in storage.
+    ///
+    /// Pass [`FilteredEngineData`] with the [`scan_row_schema`] from a scan. Narrow its selection
+    /// vector to the active rows whose files should be removed.
     /// When row tracking is enabled, selected rows must have non-null,
     /// non-negative `baseRowId` and `defaultRowCommitVersion` in `fileConstantValues`.
     /// Note: We only validate these fields when row tracking is enabled. When row tracking is
@@ -50,8 +42,8 @@ impl Transaction<UpdateTable, Imperative> {
     /// ```no_run
     /// # use std::sync::Arc;
     /// # use delta_kernel::Engine;
-    /// # use delta_kernel::snapshot::Snapshot;
     /// # use delta_kernel::committer::FileSystemCommitter;
+    /// # use delta_kernel::snapshot::Snapshot;
     /// # fn example(
     /// #     engine: Arc<dyn Engine>,
     /// #     table_url: url::Url,
@@ -65,26 +57,26 @@ impl Transaction<UpdateTable, Imperative> {
     ///         "my-app/1.0",
     ///         /* data_change */ true,
     ///     )
-    ///     .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    ///     .build(engine.as_ref())?;
     ///
     /// // Get file metadata from a scan
     /// let scan = snapshot.scan_builder().build()?;
     /// let scan_metadata = scan.scan_metadata(engine.as_ref())?;
     ///
-    /// // Remove specific files based on scan metadata
+    /// // Stage the selected files for removal
     /// for metadata in scan_metadata {
     ///     let metadata = metadata?;
     ///     // In practice, you would modify the selection vector to choose which files to remove
     ///     let files_to_remove = metadata.scan_files;
-    ///     txn.remove_files(files_to_remove);
+    ///     txn.stage_file_removals(files_to_remove);
     /// }
     ///
-    /// // Commit the transaction
-    /// txn.commit(engine.as_ref())?;
+    /// let result = txn.commit(engine.as_ref(), &FileSystemCommitter)?;
+    /// assert!(result.is_committed());
     /// # Ok(())
     /// # }
     /// ```
-    pub fn remove_files(&mut self, remove_metadata: FilteredEngineData) {
+    pub fn stage_file_removals(&mut self, remove_metadata: FilteredEngineData) {
         self.staged_data_changes
             .remove_files_metadata
             .push(remove_metadata.into());
@@ -97,7 +89,7 @@ impl Transaction<UpdateTable, Imperative> {
     /// Helper function to convert scan metadata iterator to filtered engine data iterator.
     ///
     /// This adapter extracts the `scan_files` field from each [`crate::scan::ScanMetadata`] item,
-    /// making it easy to pass scan results directly to `update_deletion_vectors`.
+    /// making it easy to pass scan results directly to `stage_deletion_vector_updates`.
     ///
     /// # Example
     ///
@@ -107,7 +99,7 @@ impl Transaction<UpdateTable, Imperative> {
     /// let mut dv_map = HashMap::new();
     /// // ... populate dv_map ...
     /// let files_iter = Transaction::scan_metadata_to_engine_data(metadata);
-    /// txn.update_deletion_vectors(dv_map, files_iter)?;
+    /// txn.stage_deletion_vector_updates(dv_map, files_iter)?;
     /// ```
     pub fn scan_metadata_to_engine_data(
         scan_metadata: impl ResultIterator<ScanMetadata>,
@@ -115,14 +107,10 @@ impl Transaction<UpdateTable, Imperative> {
         scan_metadata.map(|result| result.map(|metadata| metadata.scan_files))
     }
 
-    /// Update deletion vectors for files in the table.
+    /// Stages replacement deletion vector descriptors for files matched by path.
     ///
-    /// This method can be called multiple times to update deletion vectors for different sets of
-    /// files.
-    ///
-    /// This method takes a map of file paths to new deletion vector descriptors and an iterator
-    /// of scan file data. It joins the two together internally and will generate appropriate
-    /// remove/add actions on commit to update the deletion vectors.
+    /// This call consumes the scan iterator and retains matching rows for the commit, which emits
+    /// a remove/add action pair for each match. Call it again to stage updates for other files.
     ///
     /// Required AddFile fields on matched rows are validated at commit. Staging can therefore
     /// succeed for metadata that commit later rejects, including an empty path, negative size,
@@ -157,21 +145,17 @@ impl Transaction<UpdateTable, Imperative> {
     /// let mut txn = snapshot
     ///     .clone()
     ///     .update_table(UpdateTableOperation::Update, "my-app/1.0", /* data_change */ true)
-    ///     .build(engine, Box::new(FileSystemCommitter::new()))?;
+    ///     .build(engine)?;
     ///
     /// let scan = snapshot.scan_builder().build()?;
-    /// let files: Vec<FilteredEngineData> = scan.scan_metadata(engine)?
-    ///     .collect::<Result<Vec<_>, _>>()?
-    ///     .into_iter()
-    ///     .map(|sm| sm.scan_files)
-    ///     .collect();
+    /// let files = Transaction::scan_metadata_to_engine_data(scan.scan_metadata(engine)?);
     ///
     /// // Create map of file paths to new deletion vector descriptors
     /// let mut dv_map = HashMap::new();
     /// // ... populate dv_map with file paths and their new DV descriptors ...
     ///
-    /// txn.update_deletion_vectors(dv_map, files.into_iter())?;
-    /// txn.commit(engine)?;
+    /// txn.stage_deletion_vector_updates(dv_map, files)?;
+    /// assert!(txn.commit(engine, &FileSystemCommitter)?.is_committed());
     /// ```
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
@@ -181,16 +165,11 @@ impl Transaction<UpdateTable, Imperative> {
         fields(num_dv_updates = new_dv_descriptors.len()),
         err
     )]
-    pub(crate) fn update_deletion_vectors(
+    pub(crate) fn stage_deletion_vector_updates(
         &mut self,
         new_dv_descriptors: HashMap<String, DeletionVectorDescriptor>,
         existing_data_files: impl ResultIterator<FilteredEngineData>,
     ) -> Result<()> {
-        if self.is_create_table() {
-            return Err(Error::Kernel(KernelError::generic(
-                "Deletion vector operations require an existing table",
-            )));
-        }
         self.ensure_deletion_vectors_enabled()?;
 
         let mut matched_dv_files = 0;
@@ -246,22 +225,6 @@ impl Transaction<UpdateTable, Imperative> {
         self.staged_data_changes.num_dv_updates += matched_dv_files;
         Ok(())
     }
-
-    /// Verify the table has deletion vectors *enabled* (feature supported in both reader and
-    /// writer features AND the `delta.enableDeletionVectors` table property set to `true`).
-    fn ensure_deletion_vectors_enabled(&self) -> KernelResult<()> {
-        if !self
-            .effective_table_config
-            .is_feature_enabled(&TableFeature::DeletionVectors)
-        {
-            return Err(KernelError::unsupported(
-                "Deletion vector writes require reader version 3, writer version 7, the \
-                 'deletionVectors' feature in both reader and writer features, and the \
-                 `delta.enableDeletionVectors` table property set to `true`",
-            ));
-        }
-        Ok(())
-    }
 }
 
 fn selection_vector_for_matches(num_rows: usize, matched_file_indexes: &[usize]) -> Vec<bool> {
@@ -302,26 +265,6 @@ static INTERMEDIATE_DV_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// Returns the intermediate schema with deletion vector column appended to scan row schema.
 pub(super) fn intermediate_dv_schema() -> &'static SchemaRef {
     &INTERMEDIATE_DV_SCHEMA
-}
-
-/// Schema for scan row data with nullable statistics fields.
-/// Used when generating remove actions to ensure statistics can be null if missing.
-static NULLABLE_SCAN_ROWS_SCHEMA: LazyLock<SchemaRef> =
-    LazyLock::new(|| schema_with_all_fields_nullable(scan_row_schema().as_ref()).into());
-
-/// Returns the nullable scan row schema.
-fn nullable_scan_rows_schema() -> &'static SchemaRef {
-    &NULLABLE_SCAN_ROWS_SCHEMA
-}
-
-/// Schema for restored add actions with nullable statistics fields.
-/// Used when transforming scan data back to add actions with potentially missing statistics.
-static NULLABLE_RESTORED_ADD_SCHEMA: LazyLock<SchemaRef> =
-    LazyLock::new(|| schema_with_all_fields_nullable(restored_add_schema()).into());
-
-/// Returns the nullable restored add action schema.
-fn nullable_restored_add_schema() -> &'static SchemaRef {
-    &NULLABLE_RESTORED_ADD_SCHEMA
 }
 
 /// Schema for add actions that is nullable for use in transforms as as a workaround to avoid issues
@@ -402,61 +345,24 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     where
         T: Iterator<Item = Arc<FilteredEngineData>> + Send + 'static,
     {
-        let evaluation_handler = engine.evaluation_handler();
-        // Struct patch to replace the deletionVector field with the new DV/stats from
-        // NEW_DELETION_VECTOR_NAME/NEW_STATS_NAME, then drop the
-        // NEW_DELETION_VECTOR_NAME/NEW_STATS_NAME columns.
-        let with_new_dv_expr = Expression::struct_patch(
-            ExpressionStructPatchBuilder::new()
-                .replace("deletionVector", col!(NEW_DELETION_VECTOR_NAME))
-                .replace("stats", col!(NEW_STATS_NAME))
-                .drop(NEW_DELETION_VECTOR_NAME)
-                .drop(NEW_STATS_NAME),
-        )?;
-        // TODO(#3263): `file_metadata_batch` may contain `stats_parsed` and
-        // `partitionValues_parsed`; provide its full schema to both evaluators.
-        let with_new_dv_eval = evaluation_handler.new_expression_evaluator(
+        let add = build_dv_add_projection(
+            self.data_change,
+            col!(NEW_DELETION_VECTOR_NAME),
+            col!(NEW_STATS_NAME),
+        );
+        // TODO(#3263): Supply the full schema of `file_metadata_batch` to the evaluator.
+        // The batch may also contain `stats_parsed` and `partitionValues_parsed`.
+        let evaluator = engine.evaluation_handler().new_expression_evaluator(
             intermediate_dv_schema().clone(),
-            Arc::new(with_new_dv_expr),
-            nullable_scan_rows_schema().clone().into(),
-        )?;
-        let restored_add_eval = evaluation_handler.new_expression_evaluator(
-            nullable_scan_rows_schema().clone(),
-            get_scan_metadata_transform_expr(),
-            nullable_restored_add_schema().clone().into(),
-        )?;
-        #[cfg_attr(not(feature = "adaptive-metadata-in-dev"), allow(unused_mut))]
-        // The written add takes the transaction's `data_change`, not the scan row's stored value.
-        let mut add_patch = ExpressionStructPatchBuilder::new_nested(["add"])
-            .replace("dataChange", lit(self.data_change));
-        // Kernel does not populate adaptive-metadata-tree back references on writes, so emit a null
-        // to keep the produced struct aligned with the `backReference` field of LOG_ADD_SCHEMA.
-        #[cfg(feature = "adaptive-metadata-in-dev")]
-        {
-            add_patch = add_patch.append(null_lit(BackReference::to_schema()));
-        }
-        let with_data_change_patch = Expression::struct_patch(add_patch)?;
-        let with_data_change_expr = Arc::new(Expression::struct_from([with_data_change_patch]));
-        let with_data_change_eval = evaluation_handler.new_expression_evaluator(
-            nullable_restored_add_schema().clone(),
-            with_data_change_expr,
+            Arc::new(Expression::struct_from([add])),
             nullable_add_log_schema().clone().into(),
         )?;
-        Ok(file_metadata_batch.map(
-            move |file_metadata_batch| -> KernelResult<FilteredEngineData> {
-                let with_new_dv_data = with_new_dv_eval.evaluate(file_metadata_batch.data())?;
-
-                let as_partial_add_data = restored_add_eval.evaluate(with_new_dv_data.as_ref())?;
-
-                let with_data_change_data =
-                    with_data_change_eval.evaluate(as_partial_add_data.as_ref())?;
-
-                FilteredEngineData::try_new(
-                    with_data_change_data,
-                    file_metadata_batch.selection_vector().to_vec(),
-                )
-            },
-        ))
+        Ok(file_metadata_batch.map(move |batch| {
+            FilteredEngineData::try_new(
+                evaluator.evaluate(batch.data())?,
+                batch.selection_vector().to_vec(),
+            )
+        }))
     }
 }
 
@@ -485,7 +391,7 @@ impl DvUpdateEntry {
 }
 
 /// Visitor that matches file paths from scan data against new deletion vector descriptors.
-/// Used by update_deletion_vectors() to attach new DV descriptors to scan file metadata.
+/// Used by stage_deletion_vector_updates() to attach new DV descriptors to scan file metadata.
 #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
 struct DvMatchVisitor<'a> {
     /// Map from file path to the new deletion vector descriptor for that file
@@ -552,18 +458,18 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
                     getters[Self::STATS_INDEX].get_opt(row_index, "stats")?;
                 let stats = stats.ok_or_else(|| {
                     KernelError::generic(format!(
-                        "update_deletion_vectors: file {path} has no stats; \
+                        "stage_deletion_vector_updates: file {path} has no stats; \
                          deletion vectors require an accurate {NUM_RECORDS}"
                     ))
                 })?;
                 let mut parsed: serde_json::Value = serde_json::from_str(&stats).map_err(|e| {
                     KernelError::generic(format!(
-                        "update_deletion_vectors: stats for {path} is not valid JSON: {e}"
+                        "stage_deletion_vector_updates: stats for {path} is not valid JSON: {e}"
                     ))
                 })?;
                 let stats_obj = parsed.as_object_mut().ok_or_else(|| {
                     KernelError::generic(format!(
-                        "update_deletion_vectors: stats for {path} is not a JSON object"
+                        "stage_deletion_vector_updates: stats for {path} is not a JSON object"
                     ))
                 })?;
                 if stats_obj
@@ -572,7 +478,7 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
                     .is_none()
                 {
                     return Err(KernelError::generic(format!(
-                        "update_deletion_vectors: stats for {path} is missing {NUM_RECORDS} \
+                        "stage_deletion_vector_updates: stats for {path} is missing {NUM_RECORDS} \
                          or it is not a non-negative integer"
                     )));
                 }
@@ -589,7 +495,8 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
                     stats_obj.insert(TIGHT_BOUNDS.to_string(), serde_json::Value::Bool(false));
                     serde_json::to_string(&parsed).map_err(|e| {
                         KernelError::generic(format!(
-                            "update_deletion_vectors: failed to re-serialize stats for {path}: {e}"
+                            "stage_deletion_vector_updates: failed to re-serialize stats \
+                             for {path}: {e}"
                         ))
                     })?
                 };

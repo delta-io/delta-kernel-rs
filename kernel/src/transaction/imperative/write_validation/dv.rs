@@ -118,6 +118,8 @@ impl Validation for MandatoryDvUpdateValidation {
             path,
             MODIFICATION_TIME_NAME,
         )?;
+        // TODO: Require row metadata for DV replacements whenever row tracking is supported
+        // and not suspended, even before enablement.
         if self.row_tracking_enablement == RowTrackingEnablement::Enabled {
             validate_row_tracking_metadata(
                 path,
