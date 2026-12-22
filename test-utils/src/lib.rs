@@ -1294,7 +1294,7 @@ pub async fn insert_data<M: TransactionTestHelper, E: TaskExecutor>(
     engine: &Arc<DefaultEngine<E>>,
     columns: Vec<ArrayRef>,
 ) -> Result<CommitResult<UpdateTable, M>> {
-    insert_data_with_in(
+    insert_data_with(
         helper,
         snapshot,
         engine,
@@ -1322,31 +1322,7 @@ pub async fn insert_data_and_load<M: TransactionTestHelper, E: TaskExecutor>(
 /// Like [`insert_data`] but with the `committer` and the commit's `operation`, `data_change`, and
 /// blind-append flag configurable. Pass [`TestCatalogCommitter`] for catalog-managed tables.
 #[allow(clippy::too_many_arguments)]
-pub async fn insert_data_with<E: TaskExecutor>(
-    snapshot: Arc<Snapshot>,
-    engine: &Arc<DefaultEngine<E>>,
-    columns: Vec<ArrayRef>,
-    committer: Box<dyn Committer>,
-    operation: &str,
-    data_change: bool,
-    is_blind_append: bool,
-) -> Result<CommitResult> {
-    insert_data_with_in(
-        &delta_kernel::transaction::Imperative::default(),
-        snapshot,
-        engine,
-        columns,
-        committer,
-        operation,
-        data_change,
-        is_blind_append,
-    )
-    .await
-}
-
-/// Runs [`insert_data_with`] with the selected transaction mode.
-#[allow(clippy::too_many_arguments)]
-pub async fn insert_data_with_in<M: TransactionTestHelper, E: TaskExecutor>(
+pub async fn insert_data_with<M: TransactionTestHelper, E: TaskExecutor>(
     helper: &M,
     snapshot: Arc<Snapshot>,
     engine: &Arc<DefaultEngine<E>>,

@@ -16,7 +16,7 @@ use test_utils::delta_kernel_default_engine::executor::TaskExecutor;
 use test_utils::rstest_reuse::apply;
 use test_utils::{
     CapturingReporter, TestCatalogCommitter, TransactionTestHelper, add_commit, engine_store_setup,
-    insert_data_with_in, install_thread_local_metrics_reporter, test_all_txn_modes,
+    insert_data_with, install_thread_local_metrics_reporter, test_all_txn_modes,
     test_table_setup_mt,
 };
 
@@ -45,7 +45,7 @@ async fn test_metric_events_carry_table_type(
 
     // Given: a table (path-based or catalog-managed) with one appended row.
     create_simple_table(&helper, engine.as_ref(), &table_path, catalog_managed)?;
-    insert_data_with_in(
+    insert_data_with(
         &helper,
         build_snapshot(0)?,
         &engine,

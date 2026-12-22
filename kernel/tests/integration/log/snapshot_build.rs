@@ -31,7 +31,7 @@ use test_utils::rstest_reuse::apply;
 use test_utils::table_builder::{LogState, TestTableBuilder};
 use test_utils::{
     TestCatalogCommitter, TransactionTestHelper, add_commit, assert_result_error_with_message,
-    engine_store_setup, insert_data_with_in, read_scan, test_all_txn_modes, test_table_setup_mt,
+    engine_store_setup, insert_data_with, read_scan, test_all_txn_modes, test_table_setup_mt,
 };
 
 /// The newest version of the table built by [`setup_multi_version_table`].
@@ -71,7 +71,7 @@ async fn append_row<E: TaskExecutor>(
     value: i32,
 ) -> delta_kernel::Result<Arc<Snapshot>> {
     let column: ArrayRef = Arc::new(Int32Array::from(vec![value]));
-    Ok(insert_data_with_in(
+    Ok(insert_data_with(
         helper,
         snapshot,
         engine,

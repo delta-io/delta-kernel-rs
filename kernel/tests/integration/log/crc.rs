@@ -35,8 +35,8 @@ use test_utils::rstest_reuse::apply;
 use test_utils::{
     CapturingReporter, CountingEngine, TransactionTestHelper, add_commit,
     assert_result_error_with_message, begin_transaction_with, copy_directory, insert_data,
-    insert_data_with_in, install_thread_local_metrics_reporter, read_actions_from_commit,
-    read_scan, test_all_txn_modes, test_table_setup, test_table_setup_mt,
+    insert_data_with, install_thread_local_metrics_reporter, read_actions_from_commit, read_scan,
+    test_all_txn_modes, test_table_setup, test_table_setup_mt,
 };
 use url::Url;
 
@@ -1572,7 +1572,7 @@ async fn test_write_checksum_rejects_file_actions_with_unsafe_operation(
     if with_checkpoint {
         snap = snap.checkpoint(engine.as_ref(), None)?.1;
     }
-    insert_data_with_in(
+    insert_data_with(
         &helper,
         snap,
         &engine,

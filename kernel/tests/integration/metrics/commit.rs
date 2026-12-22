@@ -18,8 +18,8 @@ use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::rstest_reuse::apply;
 use test_utils::{
     TransactionTestHelper, add_file_metadata, assert_result_error_with_message,
-    begin_transaction_with, insert_data, insert_data_with_in,
-    install_thread_local_metrics_reporter, test_table_setup_mt,
+    begin_transaction_with, insert_data, insert_data_with, install_thread_local_metrics_reporter,
+    test_table_setup_mt,
 };
 use url::Url;
 
@@ -87,7 +87,7 @@ async fn commit_append_emits_success_metrics(
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let snap = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
-    insert_data_with_in(
+    insert_data_with(
         &helper,
         snap,
         &engine,
@@ -366,7 +366,7 @@ async fn commit_success_carries_table_type(
         builder
     };
     let snapshot = builder.build(engine.as_ref())?;
-    insert_data_with_in(
+    insert_data_with(
         &helper,
         snapshot,
         &engine,
