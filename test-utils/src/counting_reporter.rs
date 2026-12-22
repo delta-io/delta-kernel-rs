@@ -594,28 +594,35 @@ mod tests {
     }
 
     fn report_storage_calls(reporter: &CountingReporter) {
+        // Distinct totals catch events routed to the wrong counter.
         reporter.report(MetricEvent::StorageHeadCompleted(StorageHeadCompleted {
             ctx: MetricContext::new(MetricId::new()),
             duration: dur(),
             success: false,
         }));
-        reporter.report(MetricEvent::StoragePutCompleted(StoragePutCompleted {
-            ctx: MetricContext::new(MetricId::new()),
-            duration: dur(),
-            success: false,
-            payload_bytes: 7,
-        }));
-        reporter.report(MetricEvent::StorageDeleteCompleted(
-            StorageDeleteCompleted {
+        for _ in 0..2 {
+            reporter.report(MetricEvent::StoragePutCompleted(StoragePutCompleted {
                 ctx: MetricContext::new(MetricId::new()),
                 duration: dur(),
                 success: false,
-            },
-        ));
-        reporter.report(MetricEvent::StorageCopyCompleted(StorageCopyCompleted {
-            ctx: MetricContext::new(MetricId::new()),
-            duration: dur(),
-        }));
+                payload_bytes: 7,
+            }));
+        }
+        for _ in 0..3 {
+            reporter.report(MetricEvent::StorageDeleteCompleted(
+                StorageDeleteCompleted {
+                    ctx: MetricContext::new(MetricId::new()),
+                    duration: dur(),
+                    success: false,
+                },
+            ));
+        }
+        for _ in 0..4 {
+            reporter.report(MetricEvent::StorageCopyCompleted(StorageCopyCompleted {
+                ctx: MetricContext::new(MetricId::new()),
+                duration: dur(),
+            }));
+        }
     }
 
     #[test]
@@ -623,9 +630,9 @@ mod tests {
         let reporter = CountingReporter::new();
         report_storage_calls(&reporter);
         assert_eq!(reporter.head_calls.get(), 1);
-        assert_eq!(reporter.put_calls.get(), 1);
-        assert_eq!(reporter.delete_calls.get(), 1);
-        assert_eq!(reporter.copy_calls.get(), 1);
+        assert_eq!(reporter.put_calls.get(), 2);
+        assert_eq!(reporter.delete_calls.get(), 3);
+        assert_eq!(reporter.copy_calls.get(), 4);
     }
 
     #[rstest]

@@ -2003,14 +2003,14 @@ mod tests {
         });
     }
 
-    #[test]
-    fn from_kernel_storage_head_and_delete_preserve_outcomes() {
+    #[rstest]
+    fn from_kernel_storage_preserves_outcomes(#[values(false, true)] success: bool) {
         let id = kernel::MetricId::new();
         let duration = Duration::from_nanos(17);
         let head = kernel::MetricEvent::StorageHeadCompleted(kernel::StorageHeadCompleted {
             ctx: kernel::MetricContext::new(id),
             duration,
-            success: false,
+            success,
         });
         with_ffi_event(&head, |ffi| {
             let MetricEvent::StorageHeadCompleted(e) = ffi else {
@@ -2018,13 +2018,13 @@ mod tests {
             };
             assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
             assert_eq!(e.duration_ns, 17);
-            assert!(!e.success);
+            assert_eq!(e.success, success);
         });
 
         let delete = kernel::MetricEvent::StorageDeleteCompleted(kernel::StorageDeleteCompleted {
             ctx: kernel::MetricContext::new(id),
             duration,
-            success: true,
+            success,
         });
         with_ffi_event(&delete, |ffi| {
             let MetricEvent::StorageDeleteCompleted(e) = ffi else {
@@ -2032,17 +2032,13 @@ mod tests {
             };
             assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
             assert_eq!(e.duration_ns, 17);
-            assert!(e.success);
+            assert_eq!(e.success, success);
         });
-    }
 
-    #[test]
-    fn from_kernel_storage_put_preserves_failed_payload() {
-        let id = kernel::MetricId::new();
         let event = kernel::MetricEvent::StoragePutCompleted(kernel::StoragePutCompleted {
             ctx: kernel::MetricContext::new(id),
-            duration: Duration::from_nanos(13),
-            success: false,
+            duration,
+            success,
             payload_bytes: 42,
         });
         with_ffi_event(&event, |ffi| {
@@ -2050,8 +2046,8 @@ mod tests {
                 panic!("expected StoragePutCompleted");
             };
             assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
-            assert_eq!(e.duration_ns, 13);
-            assert!(!e.success);
+            assert_eq!(e.duration_ns, 17);
+            assert_eq!(e.success, success);
             assert_eq!(e.payload_bytes, 42);
         });
     }

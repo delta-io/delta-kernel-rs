@@ -131,7 +131,7 @@ pub use metered_parquet::MeteredParquetHandler;
 pub use metered_storage::MeteredStorageHandler;
 pub(crate) use precounted_metrics_iterator::PrecountedMetricsIterator;
 pub use reporter::{LoggingMetricsReporter, MetricsReporter, ReportGeneratorLayer};
-pub(crate) use streaming_metrics_iterator::{MetricsIterator, emit_storage_span};
+use streaming_metrics_iterator::{MetricsIterator, StorageFields, emit_storage_span};
 use tracing::Subscriber;
 use tracing_subscriber::layer::{Layered, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;

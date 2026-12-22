@@ -173,7 +173,9 @@ They do not inherit a snapshot or request correlation ID. CRC read events share 
 snapshot build's operation and correlation IDs.
 
 `MeteredStorageHandler` measures the entire handler call. You won't see individual
-requests or retries within that call. Only calls through `StorageHandler::put`
+requests or retries within that call. Only HEAD, PUT, and DELETE report whether
+the handler returned `Ok`. You can't infer success from a LIST, READ, or COPY
+event alone. Only calls through `StorageHandler::put`
 produce `StoragePutCompleted`. For example, `DefaultJsonHandler` writes directly
 to the object store, so its JSON writes don't produce this event.
 

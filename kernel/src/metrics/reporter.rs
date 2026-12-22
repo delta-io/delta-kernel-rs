@@ -375,8 +375,8 @@ mod tests {
         DeclarativeCheckpointWriteOutcome, DeclarativeCheckpointWriteReport,
         LastCheckpointReadOutcome, MetadataPlanningReport, MetricContext, MetricEvent, MetricId,
         PublishOutcome, PublishPhaseOutcome, ReplayBase, ScanPlanOutcome, ScanPlanReport,
-        WithMetricsReporterLayer as _, emit_declarative_checkpoint_write_completed,
-        emit_scan_plan_completed,
+        StorageFields, WithMetricsReporterLayer as _, emit_declarative_checkpoint_write_completed,
+        emit_scan_plan_completed, emit_storage_span,
     };
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::schema_ref;
@@ -837,13 +837,25 @@ mod tests {
         }
     }
 
+    fn emit_counts(id: MetricId, name: &'static str, num_files: u64, bytes_read: u64) {
+        emit_storage_span(
+            id,
+            name,
+            Duration::ZERO,
+            StorageFields::Counts {
+                num_files,
+                bytes_read,
+            },
+        );
+    }
+
     #[rstest::rstest]
     #[case::json(crate::metrics::emit_json_read_completed, false)]
     #[case::parquet(crate::metrics::emit_parquet_read_completed, false)]
-    #[case::list(|id, n, b| crate::metrics::emit_storage_span(id, "list_completed", Duration::ZERO, n, b), false)]
-    #[case::read(|id, n, b| crate::metrics::emit_storage_span(id, "read_completed", Duration::ZERO, n, b), false)]
-    #[case::copy(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), false)]
-    #[case::copy_with_context(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), true)]
+    #[case::list(|id, n, b| emit_counts(id, "list_completed", n, b), false)]
+    #[case::read(|id, n, b| emit_counts(id, "read_completed", n, b), false)]
+    #[case::copy(|id, n, b| emit_counts(id, "copy_completed", n, b), false)]
+    #[case::copy_with_context(|id, n, b| emit_counts(id, "copy_completed", n, b), true)]
     fn handler_events_and_logging_preserve_context(
         #[case] emit: fn(MetricId, u64, u64),
         #[case] with_context: bool,

@@ -14,7 +14,7 @@ use crate::metrics::events::{
     StorageCopyCompleted, StorageDeleteCompleted, StorageHeadCompleted, StorageListCompleted,
     StoragePutCompleted, StorageReadCompleted,
 };
-use crate::metrics::{MetricId, MetricsIterator, emit_storage_span};
+use crate::metrics::{MetricId, MetricsIterator, StorageFields, emit_storage_span};
 use crate::{
     CancellationTokenRef, FileMeta, FileSlice, KernelResult, KernelResultIterator, StorageHandler,
 };
@@ -56,8 +56,10 @@ fn emit_small_read_span(operation_id: MetricId, start: Instant, result: &KernelR
         operation_id,
         StorageReadCompleted::NAME,
         start.elapsed(),
-        num_files,
-        bytes_read,
+        StorageFields::Counts {
+            num_files,
+            bytes_read,
+        },
     );
 }
 
@@ -161,8 +163,10 @@ impl StorageHandler for MeteredStorageHandler {
             operation_id,
             StorageCopyCompleted::NAME,
             start.elapsed(),
-            0,
-            0,
+            StorageFields::Counts {
+                num_files: 0,
+                bytes_read: 0,
+            },
         );
         result
     }
@@ -199,16 +203,14 @@ fn metered_call<T>(
     let operation_id = MetricId::new();
     let start = Instant::now();
     let result = call();
-    let duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    let _span = tracing::span!(
-        tracing::Level::INFO,
-        crate::metrics::events::STORAGE_SPAN,
-        operation_id = %operation_id,
-        report = tracing::field::Empty,
-        name = name,
-        success = result.is_ok(),
-        payload_bytes = payload_bytes,
-        duration_ns = duration_ns,
+    emit_storage_span(
+        operation_id,
+        name,
+        start.elapsed(),
+        StorageFields::Outcome {
+            success: result.is_ok(),
+            payload_bytes,
+        },
     );
     result
 }
@@ -216,14 +218,19 @@ fn metered_call<T>(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use super::*;
+    use crate::KernelError;
     use crate::metrics::MetricEvent;
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 
+    const CALL_DELAY: Duration = Duration::from_millis(1);
+
     /// Storage handler that returns N preconfigured FileMeta / byte slices.
-    #[derive(Debug)]
+    #[derive(Debug, Default)]
     struct StubStorageHandler {
+        expected_overwrite: bool,
         list_results: Vec<FileMeta>,
         read_results: Vec<Bytes>,
     }
@@ -252,16 +259,17 @@ mod tests {
 
         fn put(&self, path: &Url, data: Bytes, overwrite: bool) -> KernelResult<()> {
             assert_eq!(data, "abc");
-            assert!(!overwrite);
+            assert_eq!(overwrite, self.expected_overwrite);
             self.head(path).map(|_| ())
         }
 
         fn head(&self, path: &Url) -> KernelResult<FileMeta> {
+            std::thread::sleep(CALL_DELAY);
             self.list_results
                 .iter()
                 .find(|file| &file.location == path)
                 .cloned()
-                .ok_or_else(|| crate::KernelError::generic("missing file"))
+                .ok_or_else(|| KernelError::file_not_found(path))
         }
 
         fn delete(&self, path: &Url) -> KernelResult<()> {
@@ -272,7 +280,10 @@ mod tests {
     #[rstest::rstest]
     #[case::success(true)]
     #[case::failure(false)]
-    fn storage_calls_report_once_and_preserve_results(#[case] success: bool) {
+    fn storage_calls_report_once_and_preserve_results(
+        #[case] success: bool,
+        #[values(false, true)] overwrite: bool,
+    ) {
         // GIVEN: The inner handler only succeeds for a known path.
         let (reporter, _guard) = install_capture();
         let file = fake_file_meta("known");
@@ -283,17 +294,14 @@ mod tests {
         };
         let storage = MeteredStorageHandler::new(Arc::new(StubStorageHandler {
             list_results: vec![file],
+            expected_overwrite: overwrite,
             read_results: vec![],
         }));
 
         // WHEN: Each operation runs once.
         let start = Instant::now();
         let head = storage.head(&path);
-        let put = storage.put(
-            &path,
-            Bytes::from_static(b"abc"),
-            false, /* overwrite */
-        );
+        let put = storage.put(&path, Bytes::from_static(b"abc"), overwrite);
         let delete = storage.delete(&path);
         let elapsed = start.elapsed();
 
@@ -304,7 +312,9 @@ mod tests {
             delete.unwrap();
         } else {
             for err in [head.unwrap_err(), put.unwrap_err(), delete.unwrap_err()] {
-                assert!(err.to_string().contains("missing file"));
+                assert!(
+                    matches!(err.without_backtrace(), KernelError::FileNotFound(p) if p == path.as_str())
+                );
             }
         }
         let events = reporter.events();
@@ -325,8 +335,50 @@ mod tests {
             assert!(event.to_string().contains(&format!("success={success}")));
         }
         assert!(events[1].to_string().contains("payload_bytes=3"));
+        for duration in [h.duration, p.duration, d.duration] {
+            assert!(duration >= CALL_DELAY);
+        }
         assert!(h.duration + p.duration + d.duration <= elapsed);
         assert_eq!([h.success, p.success, d.success], [success; 3]);
+    }
+
+    #[test]
+    fn storage_outcomes_require_success_and_put_size() {
+        // GIVEN: Spans missing either the handler outcome or the PUT size.
+        let (reporter, _guard) = install_capture();
+        for name in [
+            StorageHeadCompleted::NAME,
+            StorageDeleteCompleted::NAME,
+            StoragePutCompleted::NAME,
+        ] {
+            drop(tracing::info_span!(
+                crate::metrics::events::STORAGE_SPAN,
+                report = tracing::field::Empty,
+                name,
+                payload_bytes = 0_u64
+            ));
+        }
+        // WHEN: A missing PUT size and a zero-byte PUT both report failure.
+        for payload_bytes in [None, Some(0)] {
+            emit_storage_span(
+                MetricId::new(),
+                StoragePutCompleted::NAME,
+                Duration::ZERO,
+                StorageFields::Outcome {
+                    success: false,
+                    payload_bytes,
+                },
+            );
+        }
+        // THEN: Only the fully specified event reaches the reporter.
+        assert!(matches!(
+            reporter.events().as_slice(),
+            [MetricEvent::StoragePutCompleted(StoragePutCompleted {
+                success: false,
+                payload_bytes: 0,
+                ..
+            })]
+        ));
     }
 
     fn fake_url() -> Url {
@@ -355,7 +407,7 @@ mod tests {
                 fake_file_meta("00000000000000000000.json"),
                 fake_file_meta("00000000000000000001.json"),
             ],
-            read_results: vec![],
+            ..Default::default()
         });
         let storage = MeteredStorageHandler::new(inner);
 
@@ -378,8 +430,8 @@ mod tests {
     fn read_files_emits_storage_read_completed() {
         let (reporter, _guard) = install_capture();
         let inner: Arc<dyn StorageHandler> = Arc::new(StubStorageHandler {
-            list_results: vec![],
             read_results: vec![Bytes::from(vec![0u8; 32]), Bytes::from(vec![0u8; 8])],
+            ..Default::default()
         });
         let storage = MeteredStorageHandler::new(inner);
 
@@ -402,10 +454,7 @@ mod tests {
     #[test]
     fn copy_atomic_emits_storage_copy_completed() {
         let (reporter, _guard) = install_capture();
-        let inner: Arc<dyn StorageHandler> = Arc::new(StubStorageHandler {
-            list_results: vec![],
-            read_results: vec![],
-        });
+        let inner: Arc<dyn StorageHandler> = Arc::new(StubStorageHandler::default());
         let storage = MeteredStorageHandler::new(inner);
 
         storage.copy_atomic(&fake_url(), &fake_url()).unwrap();
@@ -421,10 +470,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "wraps another MeteredStorageHandler")]
     fn new_panics_on_double_wrap() {
-        let inner: Arc<dyn StorageHandler> = Arc::new(StubStorageHandler {
-            list_results: vec![],
-            read_results: vec![],
-        });
+        let inner: Arc<dyn StorageHandler> = Arc::new(StubStorageHandler::default());
         let once: Arc<dyn StorageHandler> = Arc::new(MeteredStorageHandler::new(inner));
         let _twice = MeteredStorageHandler::new(once);
     }
@@ -529,6 +575,7 @@ mod tests {
         let inner: Arc<dyn StorageHandler> = Arc::new(StubStorageHandler {
             list_results: vec![fake_file_meta("00000000000000000000.json")],
             read_results: vec![Bytes::from(vec![0u8; 4])],
+            ..Default::default()
         });
         let storage = MeteredStorageHandler::new(inner);
 

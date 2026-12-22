@@ -62,21 +62,42 @@ impl<I, T> Drop for MetricsIterator<I, T> {
             self.operation_id,
             self.name,
             self.start.elapsed(),
-            self.num_files,
-            self.bytes_read,
+            StorageFields::Counts {
+                num_files: self.num_files,
+                bytes_read: self.bytes_read,
+            },
         );
     }
 }
 
-/// Emit a one-shot `"storage"` span describing a completed operation. Use when the
-/// operation does not return an iterator (e.g. `copy_atomic`).
-pub(crate) fn emit_storage_span(
+pub(super) enum StorageFields {
+    Counts {
+        num_files: u64,
+        bytes_read: u64,
+    },
+    Outcome {
+        success: bool,
+        payload_bytes: Option<u64>,
+    },
+}
+
+/// Emit one storage span with the fields specific to the completed operation.
+pub(super) fn emit_storage_span(
     operation_id: MetricId,
     name: &'static str,
     elapsed: std::time::Duration,
-    num_files: u64,
-    bytes_read: u64,
+    fields: StorageFields,
 ) {
+    let (num_files, bytes_read, success, payload_bytes) = match fields {
+        StorageFields::Counts {
+            num_files,
+            bytes_read,
+        } => (Some(num_files), Some(bytes_read), None, None),
+        StorageFields::Outcome {
+            success,
+            payload_bytes,
+        } => (None, None, Some(success), payload_bytes),
+    };
     // Storage ops > 584 years (u64::MAX nanos) imply a bug, not a metric we care about.
     let duration_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
     let _span = tracing::span!(
@@ -87,6 +108,8 @@ pub(crate) fn emit_storage_span(
         name = name,
         num_files = num_files,
         bytes_read = bytes_read,
+        success = success,
+        payload_bytes = payload_bytes,
         duration_ns = duration_ns,
     );
 }

@@ -2613,7 +2613,7 @@ impl Visit for ScanMetadataCompletedAttrs {
 pub(crate) const STORAGE_SPAN: &str = "storage";
 
 /// Build the appropriate storage `MetricEvent` from the span attributes. Returns `None` if the
-/// `name` field is missing or unknown.
+/// operation is unknown or a required outcome or payload size is missing.
 pub(crate) fn storage_metric_from_attrs(attrs: &Attributes<'_>) -> Option<MetricEvent> {
     let mut v = StorageAttrs::default();
     attrs.record(&mut v);
@@ -2638,19 +2638,19 @@ pub(crate) fn storage_metric_from_attrs(attrs: &Attributes<'_>) -> Option<Metric
         StorageKind::Head => Some(MetricEvent::StorageHeadCompleted(StorageHeadCompleted {
             ctx,
             duration,
-            success: v.success,
+            success: v.success?,
         })),
         StorageKind::Put => Some(MetricEvent::StoragePutCompleted(StoragePutCompleted {
             ctx,
             duration,
-            success: v.success,
-            payload_bytes: v.payload_bytes,
+            success: v.success?,
+            payload_bytes: v.payload_bytes?,
         })),
         StorageKind::Delete => Some(MetricEvent::StorageDeleteCompleted(
             StorageDeleteCompleted {
                 ctx,
                 duration,
-                success: v.success,
+                success: v.success?,
             },
         )),
         StorageKind::Unknown => None,
@@ -2671,8 +2671,8 @@ enum StorageKind {
 
 #[derive(Default)]
 struct StorageAttrs {
-    success: bool,
-    payload_bytes: u64,
+    success: Option<bool>,
+    payload_bytes: Option<u64>,
     kind: StorageKind,
     num_files: u64,
     bytes_read: u64,
@@ -2682,7 +2682,7 @@ struct StorageAttrs {
 impl Visit for StorageAttrs {
     fn record_bool(&mut self, field: &Field, value: bool) {
         if field.name() == "success" {
-            self.success = value;
+            self.success = Some(value);
         }
     }
 
@@ -2707,7 +2707,7 @@ impl Visit for StorageAttrs {
         match field.name() {
             "num_files" => self.num_files = value,
             "bytes_read" => self.bytes_read = value,
-            "payload_bytes" => self.payload_bytes = value,
+            "payload_bytes" => self.payload_bytes = Some(value),
             "duration_ns" => self.duration_ns = value,
             _ => {}
         }
