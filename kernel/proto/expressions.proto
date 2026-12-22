@@ -260,6 +260,13 @@ message JunctionPredicate {
   repeated Predicate preds = 2;
 }
 
+// TRUE when `bitmap`, a serialized Iceberg Mumbling bitmap, contains `value`, a LONG. See
+// delta_kernel::expressions::MumblingBitmapContainsPredicate for NULL and out-of-range semantics.
+message MumblingBitmapContainsPredicate {
+  bytes bitmap = 1;
+  Expression value = 2;
+}
+
 message Predicate {
   oneof kind {
     Expression boolean_expression = 1;
@@ -269,6 +276,7 @@ message Predicate {
     JunctionPredicate junction = 5;
     OpaquePredicate opaque = 6;
     string unknown = 7;
+    MumblingBitmapContainsPredicate mumbling_bitmap_contains = 8;
   }
 }
 
