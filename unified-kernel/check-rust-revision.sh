@@ -10,14 +10,17 @@ if [[ ! -f "$rev_file" ]]; then
   exit 1
 fi
 
-revision="$(tr -d '\r\n' < "$rev_file")"
+revision="$(<"$rev_file")"
 if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
-  echo "unified-kernel/rust-kernel-revision must contain a 40-char lowercase hex commit SHA, got '$revision'." >&2
+  echo "unified-kernel/rust-kernel-revision must contain a 40-char lowercase hex commit SHA," \
+    "got '$revision'." >&2
   exit 1
 fi
 
-if ! git -C "$repo_dir" rev-parse --verify --quiet --end-of-options "${revision}^{commit}" >/dev/null; then
-  echo "unified-kernel/rust-kernel-revision ($revision) does not resolve to a commit in this repository." >&2
+if ! git -C "$repo_dir" rev-parse --verify --quiet --end-of-options \
+  "${revision}^{commit}" >/dev/null; then
+  echo "unified-kernel/rust-kernel-revision ($revision) does not resolve to a commit" \
+    "in this repository." >&2
   exit 1
 fi
 
@@ -27,13 +30,16 @@ if [[ -n "$base_sha" ]]; then
     echo "BASE_SHA must be a 40-char lowercase hex commit SHA, got '$base_sha'." >&2
     exit 1
   fi
-  if ! git -C "$repo_dir" rev-parse --verify --quiet --end-of-options "${base_sha}^{commit}" >/dev/null; then
+  if ! git -C "$repo_dir" rev-parse --verify --quiet --end-of-options \
+    "${base_sha}^{commit}" >/dev/null; then
     echo "BASE_SHA ($base_sha) does not resolve to a commit in this repository." >&2
     exit 1
   fi
   if ! git -C "$repo_dir" merge-base --is-ancestor "$revision" "$base_sha"; then
-    echo "unified-kernel/rust-kernel-revision ($revision) is not an ancestor of base ($base_sha)." >&2
-    echo "Pin a commit already on the target branch; PR-branch commits become unreachable after squash-merge." >&2
+    echo "unified-kernel/rust-kernel-revision ($revision) is not an ancestor of base" \
+      "($base_sha)." >&2
+    echo "Pin a commit already on the target branch; PR-branch commits become unreachable" \
+      "after squash-merge." >&2
     exit 1
   fi
 fi

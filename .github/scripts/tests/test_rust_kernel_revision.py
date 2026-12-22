@@ -92,22 +92,36 @@ class RustKernelRevisionCheckTest(unittest.TestCase):
     def test_rejects_malformed_or_missing_sha(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             script, ancestor_sha, base_sha, _ = self._make_repo(Path(directory))
-            for bad, expected_err in (
-                (ancestor_sha[:12], "40-char lowercase hex"),
-                ("main\n", "40-char lowercase hex"),
-                ("", "40-char lowercase hex"),
+            split_sha = f"{ancestor_sha[:20]}\n{ancestor_sha[20:]}\n"
+            for bad, base in (
+                (ancestor_sha[:12], base_sha),
+                ("main\n", base_sha),
+                ("", ""),
+                (f"{ancestor_sha}\r\n", base_sha),
+                (split_sha, base_sha),
             ):
-                with self.subTest(bad=bad):
-                    result = self._run_check(script, bad, base_sha=base_sha)
+                with self.subTest(bad=bad, has_base=bool(base)):
+                    result = self._run_check(script, bad, base_sha=base)
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(expected_err, result.stderr)
+                    self.assertIn("40-char lowercase hex", result.stderr)
 
-    def test_rejects_unresolvable_revision_without_base_sha(self) -> None:
+    def test_rejects_unresolvable_revision_with_and_without_base_sha(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            script, _, _, _ = self._make_repo(Path(directory))
-            result = self._run_check(script, "0" * 40 + "\n", base_sha="")
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("does not resolve to a commit", result.stderr)
+            script, _, base_sha, _ = self._make_repo(Path(directory))
+            for base in ("", base_sha):
+                with self.subTest(has_base=bool(base)):
+                    result = self._run_check(script, "0" * 40 + "\n", base_sha=base)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("does not resolve to a commit", result.stderr)
+
+    def test_rejects_non_hex_base_sha_values(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            script, ancestor_sha, base_sha, _ = self._make_repo(Path(directory))
+            for bad_base in ("main", base_sha[:12], base_sha.upper()):
+                with self.subTest(bad_base=bad_base):
+                    result = self._run_check(script, f"{ancestor_sha}\n", base_sha=bad_base)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("BASE_SHA must be a 40-char lowercase hex", result.stderr)
 
     def test_rejects_unresolvable_base_sha_with_distinct_message(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -125,12 +139,16 @@ class RustKernelRevisionCheckTest(unittest.TestCase):
 
     def test_build_workflow_runs_revision_check_before_native_build(self) -> None:
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/build.yml").read_text())
-        steps = workflow["jobs"]["unified-kernel"]["steps"]
+        job = workflow["jobs"]["unified-kernel"]
+        self.assertEqual(job["defaults"]["run"]["working-directory"], "unified-kernel")
+        steps = job["steps"]
         names = [step.get("name") for step in steps]
         check_idx = names.index("Validate pinned Rust kernel revision")
         build_idx = names.index("Build native libraries and run C ABI tests")
         self.assertLess(check_idx, build_idx)
         check_step = steps[check_idx]
+        self.assertNotIn("if", check_step)
+        self.assertFalse(check_step.get("continue-on-error", False))
         self.assertEqual(check_step["run"], "./check-rust-revision.sh")
         self.assertEqual(
             check_step["env"]["BASE_SHA"],
