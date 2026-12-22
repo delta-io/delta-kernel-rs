@@ -1,23 +1,30 @@
-//! Execution-mode adapters and committers for shared transaction unit tests.
+//! Execution-mode adapters for unit and integration tests.
 //!
-//! Apply `test_all_txn_modes` to a test with a `helper: impl TransactionTestHelper` argument. Keep
-//! its state alive from staging through commit so declarative inputs remain available.
+//! Keep a mode's staging state alive from the first staged input through the commit or retry.
 
+#[cfg(test)]
 use std::backtrace::Backtrace;
+use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rstest_reuse::template;
+#[cfg(test)]
+pub(super) use test_utils::test_all_txn_modes;
 
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
+#[cfg(test)]
 use crate::arrow::array::{RecordBatch, new_null_array};
-use crate::committer::{
-    CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata,
-};
+use crate::committer::Committer;
+#[cfg(test)]
+use crate::committer::{CommitMetadata, CommitResponse, FileSystemCommitter, PublishMetadata};
 #[cfg(feature = "declarative-plans")]
 use crate::engine::DelegatingEngine;
 #[cfg(feature = "declarative-plans")]
 use crate::engine::arrow_conversion::TryFromArrow;
+#[cfg(test)]
 use crate::engine::arrow_conversion::TryIntoArrow;
+#[cfg(test)]
 use crate::engine::arrow_data::ArrowEngineData;
 #[cfg(feature = "declarative-plans")]
 use crate::engine::arrow_data::EngineDataArrowExt;
@@ -28,28 +35,34 @@ use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::engine_data::FilteredEngineData;
 use crate::object_store::DynObjectStore;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::RelationRef;
+use crate::plans::{PlanBuilder, PlanExecutor, RelationRef};
 #[cfg(feature = "declarative-plans")]
-use crate::schema::StructType;
+use crate::scan::log_replay::scan_row_schema_with_parsed_columns;
+#[cfg(any(test, feature = "declarative-plans"))]
 use crate::schema::schema_ref;
+#[cfg(feature = "declarative-plans")]
+use crate::schema::{StructType, ToSchema};
 #[cfg(feature = "declarative-plans")]
 use crate::transaction::Declarative;
 use crate::transaction::{
     CommitResult, CreateTable, ExecutionMode, Imperative, Transaction, TransactionBuilder,
     TransactionType, UpdateTable,
 };
+#[cfg(test)]
 use crate::unit_test_utils::create_valid_add_file_batch;
-use crate::{
-    Engine, EngineData, KernelError, KernelResult, KernelResultIterator, Result, Snapshot,
-    SnapshotRef,
-};
+use crate::{Engine, EngineData, KernelResult, Result, ResultIterator};
+#[cfg(test)]
+use crate::{KernelError, KernelResultIterator, Snapshot, SnapshotRef};
 
 /// Runs transaction scenarios against either opaque batches or retained relations.
-pub(super) trait TransactionTestHelper: ExecutionMode {
+pub trait TransactionTestHelper: ExecutionMode + Sync {
+    /// Whether file additions and removals are staged as schema-checked relations.
+    fn uses_relations(&self) -> bool;
+
     /// State that keeps staged inputs available through commit.
     type State;
 
-    /// Creates staging state; use `None` for local files and `Some(store)` for other storage.
+    /// Creates staging state using `None` for local files or `Some(store)` for other storage.
     fn new_state(&self, store: Option<Arc<DynObjectStore>>) -> Self::State;
 
     /// Builds the configured transaction in this execution mode.
@@ -75,7 +88,17 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
         state: &Self::State,
     ) -> KernelResult<()>;
 
+    /// Stages new deletion vectors against the selected scan-file rows.
+    fn update_deletion_vectors(
+        &self,
+        txn: &mut Transaction<UpdateTable, Self>,
+        descriptors: HashMap<String, DeletionVectorDescriptor>,
+        files: impl ResultIterator<FilteredEngineData>,
+        state: &Self::State,
+    ) -> Result<()>;
+
     /// Checks the post-commit snapshot against a reload and returns it for further assertions.
+    #[cfg(test)]
     fn commit_and_reload<S: std::fmt::Debug + 'static>(
         &self,
         txn: Transaction<S, Self>,
@@ -114,6 +137,10 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
 impl TransactionTestHelper for Imperative {
     type State = ();
 
+    fn uses_relations(&self) -> bool {
+        false
+    }
+
     fn new_state(&self, _store: Option<Arc<DynObjectStore>>) {}
 
     fn build_txn<T: TestTransactionType>(
@@ -144,6 +171,16 @@ impl TransactionTestHelper for Imperative {
         Ok(())
     }
 
+    fn update_deletion_vectors(
+        &self,
+        txn: &mut Transaction<UpdateTable, Self>,
+        descriptors: HashMap<String, DeletionVectorDescriptor>,
+        files: impl ResultIterator<FilteredEngineData>,
+        _state: &Self::State,
+    ) -> Result<()> {
+        txn.stage_deletion_vector_updates(descriptors, files)
+    }
+
     fn commit<S: 'static>(
         &self,
         txn: Transaction<S, Self>,
@@ -151,13 +188,17 @@ impl TransactionTestHelper for Imperative {
         committer: &dyn Committer,
         _state: &Self::State,
     ) -> Result<CommitResult<S, Self>> {
-        txn.commit(engine, committer)
+        txn.commit(engine, committer).inspect(check_commit_version)
     }
 }
 
 #[cfg(feature = "declarative-plans")]
 impl TransactionTestHelper for Declarative {
     type State = SyncPlanExecutor;
+
+    fn uses_relations(&self) -> bool {
+        true
+    }
 
     fn new_state(&self, store: Option<Arc<DynObjectStore>>) -> Self::State {
         SyncPlanExecutor::new(store)
@@ -177,8 +218,7 @@ impl TransactionTestHelper for Declarative {
         metadata: Box<dyn EngineData>,
         state: &Self::State,
     ) -> KernelResult<()> {
-        txn.stage_file_additions_ref(retain_metadata(state, "adds", metadata)?)?;
-        Ok(())
+        txn.stage_file_additions_ref(retain_metadata(state, "adds", metadata)?)
     }
 
     fn stage_file_removals(
@@ -187,11 +227,44 @@ impl TransactionTestHelper for Declarative {
         metadata: FilteredEngineData,
         state: &Self::State,
     ) -> KernelResult<()> {
-        txn.stage_file_removals_ref(retain_metadata(
-            state,
-            "removes",
-            metadata.apply_selection_vector()?,
-        )?)?;
+        let selected = metadata.apply_selection_vector()?;
+        txn.stage_file_removals_ref(retain_metadata(state, "removes", selected)?)
+    }
+
+    fn update_deletion_vectors(
+        &self,
+        txn: &mut Transaction<UpdateTable, Self>,
+        descriptors: HashMap<String, DeletionVectorDescriptor>,
+        files: impl ResultIterator<FilteredEngineData>,
+        state: &Self::State,
+    ) -> Result<()> {
+        let descriptor_schema = schema_ref! {
+            not_null "path": STRING,
+            not_null "deletionVector": (DeletionVectorDescriptor::to_schema()),
+        };
+        let rows = descriptors
+            .into_iter()
+            .map(|(path, dv)| vec![path.into(), dv.into()])
+            .collect();
+        let descriptors = PlanBuilder::values(descriptor_schema, rows)?;
+        let descriptors = state.execute_and_retain("descriptors", descriptors.build()?)?;
+        let mut scan_batches = Vec::new();
+        for batch in files {
+            let retained = retain_metadata(state, "dv_files", batch?.apply_selection_vector()?)?;
+            scan_batches.push(PlanBuilder::relation_source(retained));
+        }
+        let files = if scan_batches.is_empty() {
+            let schema = scan_row_schema_with_parsed_columns(
+                true, /* include_json_stats */
+                Some(txn.stats_schema()?),
+                /* partition_schema */ None,
+            )?;
+            PlanBuilder::values(schema, vec![])?
+        } else {
+            PlanBuilder::union_all(scan_batches)?
+        };
+        let files = state.execute_and_retain("dv_files", files.build()?)?;
+        txn.stage_deletion_vector_updates_ref(descriptors, files)?;
         Ok(())
     }
 
@@ -209,11 +282,23 @@ impl TransactionTestHelper for Declarative {
             .with_parquet_handler(engine.parquet_handler())
             .with_plan_executor(Arc::new(state.clone()));
         txn.commit_declarative(&commit_engine, committer)
+            .inspect(check_commit_version)
+    }
+}
+
+fn check_commit_version<S, M: ExecutionMode>(result: &CommitResult<S, M>) {
+    if let CommitResult::Committed(committed) = result {
+        assert_eq!(
+            committed
+                .post_commit_snapshot()
+                .map(|snapshot| snapshot.version()),
+            Some(committed.commit_version()),
+        );
     }
 }
 
 /// Dispatches generic test construction to each transaction type's specialized builder.
-pub(super) trait TestTransactionType: TransactionType + Sized {
+pub trait TestTransactionType: TransactionType + Sized {
     /// Builds the transaction using the selected execution mode.
     fn build<M: ExecutionMode>(
         builder: TransactionBuilder<Self, M>,
@@ -240,26 +325,6 @@ impl TestTransactionType for UpdateTable {
 }
 
 #[cfg(feature = "declarative-plans")]
-#[template]
-#[rstest]
-fn test_all_txn_modes(
-    #[values(
-        crate::transaction::Imperative::default(),
-        crate::transaction::Declarative::default()
-    )]
-    helper: impl TransactionTestHelper,
-) {
-}
-
-#[cfg(not(feature = "declarative-plans"))]
-#[template]
-#[rstest]
-fn test_all_txn_modes(
-    #[values(crate::transaction::Imperative::default())] helper: impl TransactionTestHelper,
-) {
-}
-
-#[cfg(feature = "declarative-plans")]
 fn retain_metadata(
     state: &SyncPlanExecutor,
     name: &str,
@@ -271,6 +336,7 @@ fn retain_metadata(
 }
 
 /// Stages a valid add whose null statistics use the transaction's complete statistics schema.
+#[cfg(test)]
 pub(super) fn add_dummy_file<S: 'static, M: TransactionTestHelper>(
     helper: &M,
     txn: &mut Transaction<S, M>,
@@ -284,6 +350,7 @@ pub(super) fn add_dummy_file<S: 'static, M: TransactionTestHelper>(
 }
 
 /// Builds one valid add using the transaction's statistics schema.
+#[cfg(test)]
 pub(super) fn dummy_add_file<S, M: ExecutionMode>(
     txn: &Transaction<S, M>,
 ) -> KernelResult<RecordBatch> {
@@ -309,6 +376,7 @@ pub(super) fn dummy_add_file<S, M: ExecutionMode>(
 }
 
 /// Fails submissions with a chosen error and can allow an explicit retry to succeed.
+#[cfg(test)]
 pub(super) struct FailingCommitter {
     pub(super) calls: Arc<AtomicUsize>,
     with_backtrace: bool,
@@ -316,6 +384,7 @@ pub(super) struct FailingCommitter {
     fail_once: bool,
 }
 
+#[cfg(test)]
 impl FailingCommitter {
     /// Returns an I/O error on submission, optionally wrapped in a backtrace.
     pub(super) fn io(with_backtrace: bool) -> Self {
@@ -365,6 +434,7 @@ impl FailingCommitter {
     }
 }
 
+#[cfg(test)]
 impl Committer for FailingCommitter {
     fn commit(
         &self,
