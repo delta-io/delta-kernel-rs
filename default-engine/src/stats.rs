@@ -80,6 +80,12 @@ fn truncate_max_string(s: &str) -> Option<Cow<'_, str>> {
     let char_indices: Vec<(usize, char)> =
         s.char_indices().take(STRING_EXPANSION_LIMIT + 1).collect();
 
+    // A string can exceed 32 bytes and still fit in 32 chars. With fewer than 32 chars,
+    // the search below would be empty and we'd lose the exact max.
+    if char_indices.len() <= STRING_PREFIX_LENGTH {
+        return Some(Cow::Borrowed(s));
+    }
+
     // We can expand up to STRING_EXPANSION_LIMIT chars looking for a valid truncation point
     let max_chars = char_indices.len().min(STRING_EXPANSION_LIMIT);
 
@@ -1347,6 +1353,26 @@ mod tests {
         let s32 = "a".repeat(32);
         assert_eq!(truncate_max_string(&s32).as_deref(), Some(s32.as_str()));
 
+        // At most 32 chars but more than 32 bytes - no truncation
+        let short_multibyte = "é".repeat(20);
+        assert_eq!(
+            truncate_max_string(&short_multibyte).as_deref(),
+            Some(short_multibyte.as_str())
+        );
+        let s32_multibyte = format!("{}é", "a".repeat(31));
+        assert_eq!(
+            truncate_max_string(&s32_multibyte).as_deref(),
+            Some(s32_multibyte.as_str())
+        );
+
+        // Just over the limit, replace the 33rd character with the tie-breaker.
+        let s33_multibyte = "é".repeat(33);
+        let expected = format!("{}\u{10FFFF}", "é".repeat(32));
+        assert_eq!(
+            truncate_max_string(&s33_multibyte).as_deref(),
+            Some(expected.as_str())
+        );
+
         // Long ASCII string - truncated with 0x7F tie-breaker
         // The 33rd char ('a') is < 0x7F, so we use 0x7F
         let s50 = "a".repeat(50);
@@ -2210,13 +2236,12 @@ mod tests {
         Some("a".repeat(32)),
         Some(format!("{}\x7F", "b".repeat(32)))
     )]
-    // Over 32 bytes but under 32 chars: `truncate_max_string` gates on byte length but searches for
-    // the truncation point by char count, so the range is empty and no max is published.
-    #[case::no_max_bound_published(
+    // Over 32 bytes but under 32 chars: no truncation, so the max is the whole string.
+    #[case::multibyte_max_untruncated(
         "\u{6f22}".repeat(11),
         "a".to_string(),
         Some("a".to_string()),
-        None
+        Some("\u{6f22}".repeat(11))
     )]
     #[case::multibyte_min(
         "a".repeat(32),
