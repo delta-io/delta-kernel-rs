@@ -17,8 +17,8 @@
 //! Kernel matches the fields of the two schemas by column mapping ID, so the table must
 //! use column mapping. [`SchemaDiff`] finds the changes, [`validate_schema_diff`] checks
 //! them, and [`AnnotationReconciler`] keeps the Delta-managed annotations of fields that
-//! stay. Before the diff, [`ColumnMappingAssigner`] gives an ID and a physical name to each
-//! field that has neither, and rejects a field that has only one.
+//! stay. Before the diff, [`ColumnMappingAssigner`] gives new fields their IDs and physical
+//! names.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -115,8 +115,8 @@ pub(crate) fn evolve_to_target_schema(
 
 // === ID assignment ===
 
-/// Gives a column mapping ID and a physical name to each field that has neither. A field
-/// that has only one of them causes an error.
+/// Gives a column mapping ID and a physical name to each field that has neither. Fails on a
+/// field that has only one of them.
 struct ColumnMappingAssigner {
     max_id: i64,
 }
@@ -133,8 +133,8 @@ impl<'a> SchemaTransform<'a> for ColumnMappingAssigner {
         match (id, physical_name) {
             (Some(_), Some(_)) => self.recurse_into_struct_field(field),
             (None, None) => {
-                // The assignment also covers the fields in the subtree. A partial annotation in
-                // the subtree must cause an error, so examine the subtree first.
+                // The assignment below covers the whole subtree, so first reject a nested field
+                // that has only one of the two annotations.
                 try_for_each_field(field, &mut |nested| {
                     let ExistingColumnMappingAnnotations { id, physical_name } =
                         nested.validate_and_extract_existing_column_mapping_annotations()?;
@@ -154,13 +154,13 @@ impl<'a> SchemaTransform<'a> for ColumnMappingAssigner {
     }
 
     fn transform_variant(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
-        // The fields in a variant do not have column mapping annotations.
+        // Variant fields have no column mapping annotations.
         Ok(Cow::Borrowed(stype))
     }
 
     fn transform_file(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
-        // The starting `max_id` covers the reserved sub-field IDs of a supplied `file` column.
-        // A new `file` column reserves its IDs in `try_assign_flat_column_mapping_info`.
+        // The sub-field IDs of a `file` column are already reserved: by the starting `max_id`
+        // for a supplied column, and by `try_assign_flat_column_mapping_info` for a new one.
         Ok(Cow::Borrowed(stype))
     }
 }
@@ -306,8 +306,7 @@ fn evolve_schema(
         );
         Ok(())
     })?;
-    // Start above all IDs in the target, so that a new ID is not equal to an ID that the caller
-    // supplied.
+    // Start above every ID in the target, so new IDs can't collide with supplied ones.
     let mut assigner = ColumnMappingAssigner {
         max_id: context
             .current_max_column_id
@@ -403,7 +402,7 @@ fn validate_added_field_annotations(
             context.current_max_column_id
         ))
     );
-    // `ColumnMappingAssigner` makes sure that the field has a physical name.
+    // `ColumnMappingAssigner` already gave every field a physical name.
     let physical = field.physical_name(context.column_mapping_mode);
     require!(
         !context.current_physical_names.contains(physical),
