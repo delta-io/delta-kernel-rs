@@ -10,7 +10,7 @@ use delta_kernel::snapshot::{SnapshotHint, SnapshotHintFreshness};
 
 use super::{FfiSnapshotHint, FfiSnapshotHintFreshness};
 use crate::delta_types::{CheckpointBacking, CrcBacking, MetadataBacking, ProtocolBacking};
-use crate::log_path::FfiLogPath;
+use crate::log_path::LogPathBacking;
 use crate::{FfiSlice, optional_pointer};
 
 /// Calls `visitor` once with a complete borrowed C-layout view of `hint`.
@@ -44,12 +44,13 @@ pub fn with_snapshot_hint<T>(
         .chain(&files.ascending_compaction_files)
         .chain(files.latest_commit_file.iter())
         .chain(files.latest_crc_file.iter())
+        .map(LogPathBacking::new)
         .collect();
     // Replay paths form long ordered runs. An adaptive sort merges retained checkpoint and
     // latest-file entries into those runs before adjacent deduplication.
-    paths.sort_by_key(|path| path.location.url().as_str());
-    paths.dedup_by_key(|path| path.location.url().as_str());
-    let paths: Vec<_> = paths.into_iter().map(FfiLogPath::from_parsed).collect();
+    paths.sort_by(|left, right| left.location().cmp(right.location()));
+    paths.dedup_by(|left, right| left.location() == right.location());
+    let path_views: Vec<_> = paths.iter().map(LogPathBacking::as_ffi).collect();
     let protocol = ProtocolBacking::new(hint.protocol());
     let metadata = MetadataBacking::new(hint.metadata());
     let checkpoint = hint
@@ -65,7 +66,7 @@ pub fn with_snapshot_hint<T>(
             SnapshotHintFreshness::Latest => FfiSnapshotHintFreshness::Latest,
             SnapshotHintFreshness::Unverified => FfiSnapshotHintFreshness::Unverified,
         },
-        log_paths: unsafe { FfiSlice::new_unsafe(&paths) },
+        log_paths: unsafe { FfiSlice::new_unsafe(&path_views) },
         protocol: protocol.as_ffi(),
         metadata: metadata.as_ffi(),
         last_checkpoint: optional_pointer(checkpoint_view.as_ref()),
