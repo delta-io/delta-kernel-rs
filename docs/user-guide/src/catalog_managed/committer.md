@@ -100,6 +100,12 @@ pub enum CommitResponse {
 Return `Committed` with the `FileMeta` of the staged commit file on success. Return
 `Conflict` with the attempted version if another writer already committed that version.
 
+A committer that resends a write internally must not return `Conflict` for its own repeated
+request. Return an IO error instead, so Kernel reports a retryable result. A resent write can
+still make the transaction's own commit the first winner. See the
+[`ConflictView`
+rustdoc](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.ConflictView.html).
+
 ## Implementing a catalog committer
 
 The typical implementation follows four steps. Steps 1 and 2 form the body of
@@ -159,8 +165,10 @@ Unity Catalog committer includes the filename from the generated URL in its
 ```
 
 Map your catalog's "another writer won this version" error to `CommitResponse::Conflict { version:
-commit_metadata.version() }` rather than propagating it as an `Err`. Return other errors as
-`Err(...)`. Kernel classifies only `KernelError::IOError` as retryable (surfaced as
+commit_metadata.version() }` rather than propagating it as an `Err`. Implement
+`get_winning_commits` as well, so that Kernel can list the winners for the `ConflictView`. Without
+it, a conflict makes `commit` return `KernelError::ConflictWinnersUnavailable`. Return other
+errors as `Err(...)`. Kernel classifies only `KernelError::IOError` as retryable (surfaced as
 `CommitResult::Retryable`); return `IOError` for transient storage failures and other variants for
 everything else. Do not disguise non-I/O errors as `IOError` to opt into retry semantics.
 
@@ -211,7 +219,8 @@ catalog's client type and fill in the ratification logic:
 ```rust,ignore
 // Imports elided for brevity. In addition to the ones below, you will need
 // Committer, CommitMetadata, CommitResponse, PublishMetadata, KernelResult,
-// FilteredEngineData, and Engine from delta_kernel.
+// FilteredEngineData, Engine, Version, and WinningCommits from delta_kernel, and Url from the
+// url crate.
 use delta_kernel::{KernelError, FileMeta};
 
 pub struct MyCatalogCommitter {
@@ -251,6 +260,18 @@ impl Committer for MyCatalogCommitter {
                 written_size,
             ),
         })
+    }
+
+    fn get_winning_commits(
+        &self,
+        _engine: &dyn Engine,
+        _table_root: &Url,
+        _conflict_version: Version,
+    ) -> delta_kernel::Result<WinningCommits> {
+        // Sketch: list the ratified commits from the catalog, merge them with the published
+        // files from `conflict_version`, and return the range through the latest catalog
+        // version. Follow the range rules in `Committer::get_winning_commits`.
+        Err(KernelError::unsupported("list the winning commits from MyCatalogClient").into())
     }
 
     fn is_catalog_committer(&self) -> bool {

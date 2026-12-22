@@ -58,10 +58,13 @@ struct CommitBatches {
 // =============================================================================
 impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// Consume the transaction and commit it to the table. The result is a result of
-    /// [CommitResult] with the following semantics:
-    /// - Ok(CommitResult) for either success or a recoverable error (includes the failed
-    ///   transaction in case of a conflict so the user can retry, etc.)
-    /// - Err(KernelError) indicates a non-retryable error (e.g. logic/validation error).
+    /// [`CommitResult`] with the following semantics:
+    /// - Ok(CommitResult) for success, a conflict, or a retryable IO error. A conflict gives a
+    ///   [`ConflictView`](crate::transaction::ConflictView) with the winning commits. A retryable
+    ///   error gives the transaction.
+    /// - Err(Error) indicates a non-retryable error (e.g. logic/validation error). It also covers a
+    ///   failure to list the winning commits of a conflict. For when the transaction is not
+    ///   committed, see [`Committer::commit`].
     ///
     /// `committer` performs the atomic commit. Catalog-managed tables require a catalog committer
     /// and path-based tables a non-catalog one, such as [`FileSystemCommitter`]. A retry of a
@@ -152,6 +155,8 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             checkpoint_action,
         };
         self.translate_commit_result(
+            engine,
+            committer,
             commit_response,
             post_commit_inputs,
             prepare_duration,
