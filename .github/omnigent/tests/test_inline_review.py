@@ -249,6 +249,26 @@ class InlineReviewTest(unittest.TestCase):
         for redundant in ("### Blocker 1", "AI_REVIEW_START_", "AI_REVIEW_INLINE_", '"findings":'):
             self.assertNotIn(redundant, contract)
 
+    def test_test_coverage_reviewer_includes_boundary_contract_pinning(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        instructions = " ".join(
+            _configured_prompt(reviewer_dir / "agents/test-coverage-reviewer/config.yaml").split()
+        )
+        for requirement in (
+            "Boundary-contract pinning**: apply `rule_18`.",
+            "### rule_18: missing test coverage for wire and contract boundaries",
+            "invoke the actual C entry point",
+            "assert distinct field values or callbacks",
+            "omits the `checksum` key",
+            "Equivalent wire encodings when the contract permits them",
+            "changes affecting data files, stats, or reads",
+            "empty metadata transaction",
+            "intentionally metadata-only protocol or `create_table` tests",
+            "cannot match unrelated sibling errors",
+        ):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, instructions)
+
     def test_error_reviewer_is_registered_with_capacity_for_the_primary_roster(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
         config = yaml.safe_load((reviewer_dir / "config.yaml").read_text())
