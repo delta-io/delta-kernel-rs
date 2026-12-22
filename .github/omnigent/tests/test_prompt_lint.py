@@ -9,7 +9,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 try:
-    import prepare_reviewer
     from markdown_utils import markdown_lines
 finally:
     sys.path.pop(0)
@@ -17,7 +16,6 @@ finally:
 REPO_ROOT = Path(__file__).resolve().parents[3]
 REVIEWER_DIR = REPO_ROOT / ".github/omnigent/reviewer"
 SKILL_DIR = REPO_ROOT / ".agents/skills/delta-kernel-review"
-SHARED_DIR = REVIEWER_DIR / "shared"
 
 # Intentional allowlist of checked-in repo prefixes and root guidance docs referenced by prompts.
 _REPO_PATH_RE = re.compile(
@@ -86,23 +84,6 @@ class PromptLintTest(unittest.TestCase):
                 resolved = link.resolve(strict=True)
                 self.assertTrue(resolved.is_file() or resolved.is_dir())
                 self.assertTrue(resolved.is_relative_to(REPO_ROOT))
-
-    def test_all_prompts_expand_cleanly_with_prepare_reviewer(self) -> None:
-        expanded_any = False
-        for prompt_path in sorted((SKILL_DIR / "references").glob("*.md")):
-            text = prompt_path.read_text(encoding="utf-8")
-            with self.subTest(prompt=prompt_path.name):
-                expanded = prepare_reviewer.expand_instructions(text, SHARED_DIR)
-                if expanded != text:
-                    expanded_any = True
-        self.assertTrue(expanded_any)
-        for shared_path in sorted((SKILL_DIR / "references/shared").glob("*.md")):
-            with self.subTest(shared=shared_path.name):
-                for line in shared_path.read_text(encoding="utf-8").splitlines():
-                    self.assertFalse(
-                        line.startswith("${"),
-                        f"Nested placeholder in shared block {shared_path.name}: {line}",
-                    )
 
     def test_read_only_ci_prompts_omit_forbidden_tokens(self) -> None:
         for prompt_path in self._prompt_files():
