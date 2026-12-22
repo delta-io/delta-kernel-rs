@@ -617,6 +617,7 @@ extern "C" fn copy_hint_paths(context: NullableCvoid, hint: *const FfiSnapshotHi
 
 fn assert_exported_paths_and_round_trip(snapshot: Handle<SharedSnapshot>) {
     let source = unsafe { snapshot.as_ref() };
+    assert_rust_view_round_trip(source);
     let table_root = source.table_root().as_str().to_owned();
     let expected_segment = source.log_segment().clone();
     let expected_crc = source.crc_at_version().cloned();
@@ -815,12 +816,50 @@ fn rebuild_through_visitor(
     snapshot: &Handle<SharedSnapshot>,
     engine: &Handle<SharedExternEngine>,
 ) -> Handle<SharedSnapshot> {
+    assert_rust_view_round_trip(unsafe { snapshot.as_ref() });
     let builder = ok_or_panic(install_through_visitor(
         snapshot,
         test_builder(engine),
         engine,
     ));
     unsafe { ok_or_panic(snapshot_builder_build(builder)) }
+}
+
+fn assert_rust_view_round_trip(source: &Snapshot) {
+    // Given retained state, the Rust-level view needs neither FFI handles nor engine I/O.
+    let original = source.to_snapshot_hint().unwrap();
+    let copied = with_snapshot_hint(&original, |view| unsafe {
+        view.try_to_kernel(source.table_root().as_str())
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(copied.version(), original.version());
+    assert_eq!(copied.freshness(), original.freshness());
+    assert_eq!(
+        copied.publication_watermark(),
+        original.publication_watermark()
+    );
+    assert_eq!(copied.checkpoint_type(), original.checkpoint_type());
+    assert_eq!(copied.metadata(), original.metadata());
+    assert_eq!(copied.protocol(), original.protocol());
+    assert_eq!(
+        copied.last_checkpoint_hint(),
+        original.last_checkpoint_hint()
+    );
+    assert_eq!(copied.crc(), original.crc());
+
+    // When the exported view and its temporary backing are gone, the owned copy still rebuilds.
+    drop(original);
+    let rebuilt = Snapshot::builder_for(source.table_root())
+        .at_version(source.version())
+        .with_snapshot_hint(copied)
+        .build(&PanicEngine)
+        .unwrap();
+
+    // Then the reconstructed snapshot keeps the original replay files and CRC state.
+    assert_eq!(rebuilt.log_segment(), source.log_segment());
+    assert_eq!(rebuilt.crc_at_version(), source.crc_at_version());
+    assert_eq!(rebuilt.is_built_as_latest(), source.is_built_as_latest());
 }
 
 #[rstest::rstest]

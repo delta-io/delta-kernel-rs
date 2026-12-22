@@ -8,16 +8,22 @@ use delta_kernel::KernelError;
 use delta_kernel::KernelResult;
 use delta_kernel::snapshot::{SnapshotHint, SnapshotHintFreshness};
 
-use super::{FfiSnapshotHint, FfiSnapshotHintFreshness, SnapshotHintVisitor};
+use super::{FfiSnapshotHint, FfiSnapshotHintFreshness};
 use crate::delta_types::{CheckpointBacking, CrcBacking, MetadataBacking, ProtocolBacking};
 use crate::log_path::FfiLogPath;
-use crate::{FfiSlice, NullableCvoid, optional_pointer};
+use crate::{FfiSlice, optional_pointer};
 
-pub(super) fn visit(
+/// Calls `visitor` once with a complete borrowed C-layout view of `hint`.
+///
+/// The view and every nested pointer are valid only until `visitor` returns. Copy any values
+/// retained afterward. This uses the same representation and validation as
+/// [`super::snapshot_to_snapshot_hint`] without requiring FFI engine or snapshot handles.
+///
+/// cbindgen:ignore
+pub fn with_snapshot_hint<T>(
     hint: &SnapshotHint,
-    context: NullableCvoid,
-    visitor: SnapshotHintVisitor,
-) -> KernelResult<()> {
+    visitor: impl FnOnce(&FfiSnapshotHint) -> T,
+) -> KernelResult<T> {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     if hint.crc().is_some_and(|crc| {
         crc.last_manifest_commit().is_some()
@@ -66,6 +72,5 @@ pub(super) fn visit(
         publication_watermark: hint.publication_watermark().into(),
         checkpoint_type: hint.checkpoint_type().map(Into::into).into(),
     };
-    visitor(context, &value);
-    Ok(())
+    Ok(visitor(&value))
 }

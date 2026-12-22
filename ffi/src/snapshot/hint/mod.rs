@@ -15,6 +15,7 @@ use crate::panic::catch_panic;
 use crate::{NullableCvoid, OptionalValue, SharedExternEngine, SharedSnapshot};
 
 mod export;
+pub use export::with_snapshot_hint;
 
 /// Exports retained snapshot state through one callback without engine I/O.
 ///
@@ -45,7 +46,7 @@ pub unsafe extern "C" fn snapshot_to_snapshot_hint(
         let snapshot = unsafe { snapshot.as_ref() };
         snapshot
             .to_snapshot_hint()
-            .and_then(|hint| export::visit(&hint, context, visitor))
+            .and_then(|hint| with_snapshot_hint(&hint, |value| visitor(context, value)))
             .map(|()| true)
     });
     unsafe { result.into_extern_result(&engine.as_ref()) }
@@ -132,6 +133,52 @@ impl From<FfiSnapshotHintFreshness> for SnapshotHintFreshness {
     }
 }
 
+impl FfiSnapshotHint {
+    /// Copies this borrowed view into an owned hint for `table_root`.
+    ///
+    /// Uses the same field conversion and validation as [`snapshot_builder_with_snapshot_hint`].
+    /// No borrowed storage is retained on success or error.
+    ///
+    /// # Safety
+    ///
+    /// Every enum must have a valid tag. Every selected pointer must be aligned and address
+    /// initialized storage for its declared element count, valid for this call.
+    pub unsafe fn try_to_kernel(&self, table_root: &str) -> KernelResult<SnapshotHint> {
+        let freshness = self.freshness.into();
+        let log_paths = unsafe { self.log_paths.log_paths() }
+            .map_err(|source| invalid_with_source("supplied log paths are invalid", source))?;
+        let protocol = unsafe { self.protocol.try_to_kernel() }
+            .map_err(|source| invalid_with_source("supplied protocol is invalid", source))?;
+        let metadata = unsafe { self.metadata.try_to_kernel() }
+            .map_err(|source| invalid_with_source("supplied metadata is invalid", source))?;
+        let last_checkpoint_hint = unsafe { self.last_checkpoint.as_ref() }
+            .map(|checkpoint| unsafe { checkpoint.try_to_kernel() })
+            .transpose()
+            .map_err(|source| {
+                invalid_with_source("supplied _last_checkpoint is invalid", source)
+            })?;
+        let crc = unsafe { self.crc.as_ref() }
+            .map(|crc_value| unsafe { crc_value.try_to_kernel() })
+            .map(|result| result.map_err(invalid_crc))
+            .transpose()?
+            .map(std::sync::Arc::new);
+        SnapshotHint::try_new(
+            table_root,
+            self.version,
+            self.publication_watermark.into(),
+            log_paths,
+            protocol,
+            metadata,
+            last_checkpoint_hint,
+            crc,
+            freshness,
+            Option::<&FfiSelectedCheckpointType>::from(&self.checkpoint_type)
+                .copied()
+                .map(Into::into),
+        )
+    }
+}
+
 unsafe fn snapshot_builder_with_snapshot_hint_impl(
     builder: &mut FfiSnapshotBuilder,
     value: &FfiSnapshotHint,
@@ -141,37 +188,9 @@ unsafe fn snapshot_builder_with_snapshot_hint_impl(
             "snapshot hints cannot be set on builders created by get_snapshot_builder_from",
         ));
     };
-    let freshness = value.freshness.into();
-    let log_paths = unsafe { value.log_paths.log_paths() }
-        .map_err(|source| invalid_with_source("supplied log paths are invalid", source))?;
-    let protocol = unsafe { value.protocol.try_to_kernel() }
-        .map_err(|source| invalid_with_source("supplied protocol is invalid", source))?;
-    let metadata = unsafe { value.metadata.try_to_kernel() }
-        .map_err(|source| invalid_with_source("supplied metadata is invalid", source))?;
-    let last_checkpoint_hint = unsafe { value.last_checkpoint.as_ref() }
-        .map(|checkpoint| unsafe { checkpoint.try_to_kernel() })
-        .transpose()
-        .map_err(|source| invalid_with_source("supplied _last_checkpoint is invalid", source))?;
-    let crc = unsafe { value.crc.as_ref() }
-        .map(|crc_value| unsafe { crc_value.try_to_kernel() })
-        .map(|result| result.map_err(invalid_crc))
-        .transpose()?
-        .map(std::sync::Arc::new);
-    let snapshot_hint = SnapshotHint::try_new(
-        table_root,
-        value.version,
-        value.publication_watermark.into(),
-        log_paths,
-        protocol,
-        metadata,
-        last_checkpoint_hint,
-        crc,
-        freshness,
-        Option::<&FfiSelectedCheckpointType>::from(&value.checkpoint_type)
-            .copied()
-            .map(Into::into),
-    )?;
-    builder.snapshot_hint = Some(Box::new(snapshot_hint));
+    builder.snapshot_hint = Some(Box::new(unsafe {
+        value.try_to_kernel(table_root.as_str())
+    }?));
     Ok(())
 }
 

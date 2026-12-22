@@ -59,10 +59,17 @@ pub unsafe extern "C" fn snapshot_log_segment(
     visitor: LogSegmentVisitor,
 ) {
     let snapshot = unsafe { snapshot.as_ref() };
-    visit(snapshot.log_segment(), context, visitor);
+    with_log_segment(snapshot.log_segment(), |segment| visitor(context, segment));
 }
 
-fn visit(segment: &LogSegment, context: NullableCvoid, visitor: LogSegmentVisitor) {
+/// Calls `visitor` once with a borrowed C-layout view of the retained log segment.
+///
+/// The view and every nested pointer expire when `visitor` returns. Copy any retained values
+/// during the callback. This uses the same representation as [`snapshot_log_segment`] without
+/// requiring a snapshot handle.
+///
+/// cbindgen:ignore
+pub fn with_log_segment<T>(segment: &LogSegment, visitor: impl FnOnce(&FfiLogSegment) -> T) -> T {
     let files = &segment.listed;
     let commits: Vec<_> = files
         .ascending_commit_files
@@ -97,7 +104,7 @@ fn visit(segment: &LogSegment, context: NullableCvoid, visitor: LogSegmentVisito
         latest_crc_file: optional_pointer(latest_crc.as_ref()),
         max_published_version: files.max_published_version.into(),
     };
-    visitor(context, &value);
+    visitor(&value)
 }
 
 #[cfg(all(test, feature = "default-engine-base"))]
@@ -120,7 +127,7 @@ mod tests {
     use super::*;
     use crate::{TryFromStringSlice, free_snapshot};
 
-    #[derive(Default)]
+    #[derive(Default, Debug, PartialEq)]
     struct CapturedLogSegment {
         visits: usize,
         root: String,
@@ -191,6 +198,11 @@ mod tests {
         let expected_latest = files.latest_commit_file.as_ref().map(expected_file);
         let expected_crc = files.latest_crc_file.as_ref().map(expected_file);
         let expected_published = files.max_published_version;
+        // The Rust borrowed-view helper and the C callback expose identical owned copies.
+        let mut direct = CapturedLogSegment::default();
+        with_log_segment(segment, |value| {
+            capture(Some(NonNull::from(&mut direct).cast()), value);
+        });
         let snapshot: Handle<SharedSnapshot> = Arc::new(snapshot).into();
         let mut captured = CapturedLogSegment::default();
         unsafe {
@@ -204,6 +216,7 @@ mod tests {
             free_snapshot(snapshot);
         }
         assert_eq!(captured.visits, 1);
+        assert_eq!(captured, direct);
         assert_eq!(captured.root, root.as_str());
         assert_eq!(captured.version, 3);
         assert_eq!(captured.checkpoint_version, checkpoint);

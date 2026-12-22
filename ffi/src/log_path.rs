@@ -27,11 +27,11 @@ impl LogPathArray {
 #[repr(C)]
 pub struct FfiLogPath {
     /// URL location of the log file
-    location: KernelStringSlice,
+    pub location: KernelStringSlice,
     /// Last modified time as milliseconds since unix epoch
-    last_modified: i64,
+    pub last_modified: i64,
     /// Size in bytes of the log file
-    size: u64,
+    pub size: u64,
 }
 
 impl FfiLogPath {
