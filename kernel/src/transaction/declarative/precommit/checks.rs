@@ -112,11 +112,25 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
         results.remove_fields.as_ref()
     }
 
+    /// Fails a removal with an invalid path, size or required row-tracking field.
+    ///
+    /// ```text
+    /// remove IS NOT NULL AND (
+    ///     remove.path IS NULL OR remove.path = '' OR
+    ///     remove.size IS NULL OR remove.size < 0 OR
+    ///     (validate_row_tracking AND replacedDv IS NULL AND (
+    ///         remove.baseRowId IS NULL OR remove.baseRowId < 0 OR
+    ///         remove.defaultRowCommitVersion IS NULL OR remove.defaultRowCommitVersion < 0
+    ///     ))
+    /// )
+    /// ```
+    ///
+    /// `validate_row_tracking` is set when the table enables row tracking. DV replacements
+    /// validate the same scan metadata on the paired Add.
     fn project_error(&self) -> Expression {
         let base = col!("remove.baseRowId");
         let version = col!("remove.defaultRowCommitVersion");
         let invalid_tracking = if self.validate_row_tracking {
-            // DV replacements validate the same scan metadata on the paired Add.
             Predicate::and(
                 col!("replacedDv").is_null(),
                 invalid_row_tracking(base.clone(), version.clone()),

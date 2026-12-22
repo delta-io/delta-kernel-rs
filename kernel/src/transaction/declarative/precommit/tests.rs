@@ -1075,13 +1075,9 @@ fn invalid_dv_fields_reject_staged_actions(
     ];
     // Nullable input fields let malformed descriptors reach the row check instead of failing JSON
     // parsing on the schema's nullability constraints.
-    let schema = schema_ref! {
-        ..(add_schema(STATS_SCHEMA.clone()).fields()),
-        nullable "deletionVector": {
-            ..(DeletionVectorDescriptor::to_schema().fields().map(|field|
-                StructField::nullable(field.name(), field.data_type().clone()))),
-        },
-    };
+    let schema = Arc::new(schema_with_all_fields_nullable(
+        &file_action_with_dv_schema(),
+    ));
     let source = stage_rows(&executor, schema, rows)?;
     let (adds, removes) = if is_add {
         (vec![source], vec![])
@@ -1212,6 +1208,7 @@ const OTHER_DV_PATH: &str = "00000000000000000001";
 fn file_action_with_dv_schema() -> SchemaRef {
     schema_ref! {
         ..(add_schema(STATS_SCHEMA.clone()).fields()),
+        (scan_row_schema().field("fileConstantValues").unwrap()),
         nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
     }
 }

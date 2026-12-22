@@ -22,7 +22,7 @@ use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::{NUM_RECORDS, TIGHT_BOUNDS};
 use crate::committer::{CommitMetadata, CommitResponse, Committer};
 use crate::crc::FileStatsDelta;
-use crate::expressions::{Expression, col, column_name, null_lit};
+use crate::expressions::{Expression, col, column_name, lit, null_lit};
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt as _, RelationRef};
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
@@ -267,9 +267,8 @@ impl<S> Transaction<S, Declarative> {
         let remove = Arc::new(Expression::struct_from([
             null_lit(schema.field_at(&column_name!("add"))?.data_type().clone()),
             build_remove_projection(
-                self.commit_timestamp,
-                self.data_change,
-                false,
+                lit(self.commit_timestamp),
+                lit(self.data_change),
                 stats,
                 dv_descriptor.clone(),
             ),
