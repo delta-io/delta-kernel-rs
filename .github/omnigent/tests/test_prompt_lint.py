@@ -58,7 +58,8 @@ class PromptLintTest(unittest.TestCase):
     def test_extract_repo_paths_detects_missing_paths_and_skips_fences(self) -> None:
         # GIVEN: sample text with valid, line-suffixed, trailing-slash, wildcard, missing, fenced.
         sample = (
-            "Read `AGENTS.md`, `kernel/tests/`, `kernel/src/*.rs`, and `kernel/src/error.rs:10-20`.\n"
+            "Read `AGENTS.md`, `kernel/tests/`, `kernel/src/*.rs`, "
+            "and `kernel/src/error.rs:10-20`.\n"
             "Missing `kernel/src/does_not_exist.rs`.\n"
             "```text\n`kernel/src/fenced_example.rs`\n```\n"
         )
@@ -88,13 +89,20 @@ class PromptLintTest(unittest.TestCase):
 
     def test_all_prompts_expand_cleanly_with_prepare_reviewer(self) -> None:
         expanded_any = False
-        for prompt_path in self._prompt_files():
+        for prompt_path in sorted((SKILL_DIR / "references").glob("*.md")):
             text = prompt_path.read_text(encoding="utf-8")
             with self.subTest(prompt=prompt_path.name):
                 expanded = prepare_reviewer.expand_instructions(text, SHARED_DIR)
                 if expanded != text:
                     expanded_any = True
         self.assertTrue(expanded_any)
+        for shared_path in sorted((SKILL_DIR / "references/shared").glob("*.md")):
+            with self.subTest(shared=shared_path.name):
+                for line in shared_path.read_text(encoding="utf-8").splitlines():
+                    self.assertFalse(
+                        line.startswith("${"),
+                        f"Nested placeholder in shared block {shared_path.name}: {line}",
+                    )
 
     def test_read_only_ci_prompts_omit_forbidden_tokens(self) -> None:
         for prompt_path in self._prompt_files():
