@@ -119,7 +119,7 @@ arrow-expression = ["need-arrow", "dep:chrono-tz"]
 schema-diff = []
 
 # Declarative plan IR (experimental).
-declarative-plans = ["internal-api", "dep:prost", "dep:prost-build"]
+declarative-plans = ["test_utils/declarative-plans", "internal-api", "dep:prost", "dep:prost-build"]
 
 # Experimental, temporary feature flag guarding the in-progress declarative plans for change data
 # feed. The APIs it enables may change without notice.

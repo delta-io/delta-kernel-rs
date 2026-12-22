@@ -69,8 +69,8 @@ mod domain_metadata;
 mod exec_mode;
 mod imperative;
 mod operation;
-#[cfg(test)]
-mod test_utils;
+#[cfg(any(test, all(feature = "test-utils", feature = "default-engine-base")))]
+pub mod test_utils;
 pub(crate) use operation::CommitOperation;
 pub use operation::UpdateTableOperation;
 #[cfg(feature = "adaptive-metadata-in-dev")]
