@@ -834,8 +834,8 @@ async fn with_schema_rejects_widening_a_partition_column() -> Result<()> {
             ("delta.columnMapping.mode", "name"),
             ("delta.enableTypeWidening", "true"),
         ])
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     let v0: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
 
@@ -862,8 +862,8 @@ async fn with_schema_widens_clustering_column() -> Result<()> {
             ("delta.columnMapping.mode", "name"),
             ("delta.enableTypeWidening", "true"),
         ])
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     let v0: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
 

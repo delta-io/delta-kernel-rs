@@ -276,10 +276,7 @@ type TypeChanges = HashMap<i64, Vec<serde_json::Value>>;
 
 /// Validates each change in `diff` and stops at the first error. Returns the new
 /// `delta.typeChanges` entries.
-fn validate_schema_diff(
-    context: &EvolutionContext<'_>,
-    diff: &SchemaDiff,
-) -> Result<TypeChanges> {
+fn validate_schema_diff(context: &EvolutionContext<'_>, diff: &SchemaDiff) -> Result<TypeChanges> {
     // The diff lists have no fixed order. Sort them so that the same target gives the same error.
     let mut updated: Vec<_> = diff.updated_fields.iter().collect();
     updated.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1572,7 +1569,11 @@ mod tests {
             },
             before_path: column("c"),
             path: column("c"),
-            changes: vec![FieldChangeKind::TypeChanged],
+            changes: vec![FieldChangeKind::TypeChanged {
+                position: vec![],
+                before: DataType::INTEGER,
+                after: DataType::LONG,
+            }],
         };
 
         // WHEN: the column is widened
