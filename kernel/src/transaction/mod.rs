@@ -643,7 +643,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         self.effective_table_config
             .stats_schema_builder()
             .with_required_physical_columns(self.physical_clustering_columns.as_deref())
-            .with_collation_stats(Some(&collations))
+            .with_collation_stats(&collations)
             .build()
     }
 
@@ -2344,7 +2344,7 @@ mod tests {
             let collations = BTreeMap::from([("ICU.en_US.72".to_owned(), txn.stats_columns())]);
             txn.effective_table_config
                 .stats_schema_builder()
-                .with_collation_stats(Some(&collations))
+                .with_collation_stats(&collations)
                 .build()?
         } else {
             txn.stats_schema_with_collations(&["ICU.en_US.72".into()])?
