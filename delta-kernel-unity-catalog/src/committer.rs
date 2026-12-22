@@ -9,9 +9,10 @@ use delta_kernel::committer::{
 };
 #[cfg(feature = "declarative-plans")]
 use delta_kernel::plans::RelationRef;
+use delta_kernel::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY;
 use delta_kernel::{
     Engine, FileMeta, FilteredEngineData, KernelError as DeltaError, KernelResult,
-    KernelResultIterator, WinningCommit, WinningCommits,
+    KernelResultIterator, Result, WinningCommit, WinningCommits,
 };
 use tracing::{debug, info};
 use unity_catalog_delta_client_api::{
@@ -20,8 +21,8 @@ use unity_catalog_delta_client_api::{
 };
 
 use crate::constants::{
-    CATALOG_MANAGED_FEATURE, CLUSTERING_DOMAIN_NAME, ENABLE_IN_COMMIT_TIMESTAMPS,
-    IN_COMMIT_TIMESTAMP_FEATURE, UC_TABLE_ID_KEY, VACUUM_PROTOCOL_CHECK_FEATURE,
+    CATALOG_MANAGED_FEATURE, CLUSTERING_DOMAIN_NAME, IN_COMMIT_TIMESTAMP_FEATURE, UC_TABLE_ID_KEY,
+    VACUUM_PROTOCOL_CHECK_FEATURE,
 };
 use crate::errors;
 
@@ -110,43 +111,43 @@ impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
 
     /// Validates that protocol features and metadata properties are correct for a UC
     /// catalog-managed table.
-    fn validate_catalog_managed_state(&self, commit_metadata: &CommitMetadata) -> KernelResult<()> {
+    fn validate_catalog_managed_state(&self, commit_metadata: &CommitMetadata) -> Result<()> {
         require!(
             commit_metadata.commit_type() != CommitType::UpgradeToCatalogManaged,
-            errors::upgrade_downgrade_unsupported("upgrade")
+            errors::upgrade_downgrade_unsupported("upgrade").into()
         );
         require!(
             commit_metadata.commit_type() != CommitType::DowngradeToPathBased,
-            errors::upgrade_downgrade_unsupported("downgrade")
+            errors::upgrade_downgrade_unsupported("downgrade").into()
         );
         require!(
             Self::has_catalog_managed_feature(commit_metadata),
-            errors::missing_feature(CATALOG_MANAGED_FEATURE)
+            errors::missing_feature(CATALOG_MANAGED_FEATURE).into()
         );
         // UC mandates vacuumProtocolCheck for its catalog-managed tables.
         require!(
             commit_metadata.has_writer_feature(VACUUM_PROTOCOL_CHECK_FEATURE)
                 && commit_metadata.has_reader_feature(VACUUM_PROTOCOL_CHECK_FEATURE),
-            errors::missing_feature(VACUUM_PROTOCOL_CHECK_FEATURE)
+            errors::missing_feature(VACUUM_PROTOCOL_CHECK_FEATURE).into()
         );
         require!(
             commit_metadata.has_writer_feature(IN_COMMIT_TIMESTAMP_FEATURE),
-            errors::missing_feature(IN_COMMIT_TIMESTAMP_FEATURE)
+            errors::missing_feature(IN_COMMIT_TIMESTAMP_FEATURE).into()
         );
 
         let config = commit_metadata
             .metadata_configuration()
             .ok_or_else(errors::missing_metadata_configuration)?;
         let table_id = config
-            .get(UC_TABLE_ID_KEY)
+            .get_raw(UC_TABLE_ID_KEY)
             .ok_or_else(|| errors::missing_property(UC_TABLE_ID_KEY))?;
         require!(
-            table_id == &self.table_id,
-            errors::table_id_mismatch(&self.table_id, table_id)
+            table_id == self.table_id,
+            errors::table_id_mismatch(&self.table_id, table_id).into()
         );
         require!(
-            config.get(ENABLE_IN_COMMIT_TIMESTAMPS).map(String::as_str) == Some("true"),
-            errors::ict_not_enabled()
+            config.get_effective(&ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY)?,
+            errors::ict_not_enabled().into()
         );
         Ok(())
     }
@@ -175,7 +176,7 @@ impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
         &self,
         commit_metadata: &CommitMetadata,
         write: impl FnOnce(&url::Url) -> KernelResult<FileMeta>,
-    ) -> KernelResult<CommitResponse> {
+    ) -> Result<CommitResponse> {
         debug_assert!(
             commit_metadata.version() == 0,
             "commit_version_0 called with version {}",
@@ -197,7 +198,7 @@ impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
                 info!("version 0 commit conflict: commit file already exists");
                 Ok(CommitResponse::Conflict { version: 0 })
             }
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -207,7 +208,7 @@ impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
         &self,
         commit_metadata: CommitMetadata,
         write: impl FnOnce(&url::Url) -> KernelResult<FileMeta>,
-    ) -> KernelResult<CommitResponse>
+    ) -> Result<CommitResponse>
     where
         C: 'static,
     {
@@ -260,7 +261,7 @@ impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
                     version: commit_metadata.version(),
                 })
             }
-            Err(e) => Err(DeltaError::Generic(format!("UC update_table error: {e}"))),
+            Err(e) => Err(DeltaError::Generic(format!("UC update_table error: {e}")).into()),
         }
     }
 }
@@ -277,7 +278,7 @@ impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for UCCommitter
         engine: &dyn Engine,
         actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
         commit_metadata: CommitMetadata,
-    ) -> KernelResult<CommitResponse> {
+    ) -> Result<CommitResponse> {
         if commit_metadata.version() == 0 {
             return self.commit_version_0(&commit_metadata, |path| {
                 let file_size =
@@ -305,7 +306,7 @@ impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for UCCommitter
         engine: &dyn Engine,
         actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         commit_metadata: CommitMetadata,
-    ) -> KernelResult<CommitResponse> {
+    ) -> Result<CommitResponse> {
         let executor = engine.require_plan_executor()?;
         if commit_metadata.version() == 0 {
             return self.commit_version_0(&commit_metadata, |path| {
@@ -451,10 +452,13 @@ fn staged_commit_file_name(path: &url::Url) -> KernelResult<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::backtrace::Backtrace;
     use std::collections::HashMap;
     use std::error::Error as _;
     use std::fs;
     use std::future::Future;
+    use std::io::Error as IoError;
+    use std::ptr::{eq as ptr_eq, from_ref};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -472,13 +476,14 @@ mod tests {
     use delta_kernel::plans::{PlanBuilder, PlanExecutor};
     #[cfg(feature = "declarative-plans")]
     use delta_kernel::schema::schema_ref;
+    use delta_kernel::table_properties::{InvalidBoolean, TablePropertyError};
     use delta_kernel::{
-        EngineData, EvaluationHandler, FilteredEngineData, JsonHandler, ParquetHandler,
+        EngineData, Error, EvaluationHandler, FilteredEngineData, JsonHandler, ParquetHandler,
         StorageHandler, Version,
     };
     use delta_kernel_default_engine::DefaultEngine;
     use rstest::rstest;
-    use unity_catalog_delta_client_api::error::Result;
+    use unity_catalog_delta_client_api::error::Result as ApiResult;
     use unity_catalog_delta_client_api::{InMemoryUpdateTableClient, LoadTableResponse, TableData};
     use url::Url;
 
@@ -533,7 +538,7 @@ mod tests {
             _: &str,
             _: &str,
             _: &str,
-        ) -> impl Future<Output = Result<LoadTableResponse>> {
+        ) -> impl Future<Output = ApiResult<LoadTableResponse>> {
             assert!(
                 !self.panic_on_construction,
                 "Catalog future construction panicked"
@@ -556,7 +561,7 @@ mod tests {
             &self,
             _: &TableIdentifier,
             request: UpdateTableRequest,
-        ) -> impl Future<Output = Result<()>> {
+        ) -> impl Future<Output = ApiResult<()>> {
             assert!(
                 !self.panic_on_construction,
                 "Catalog future construction panicked"
@@ -652,7 +657,7 @@ mod tests {
         engine: &dyn Engine,
         style: CommitStyle,
         commit_metadata: CommitMetadata,
-    ) -> delta_kernel::KernelResult<CommitResponse> {
+    ) -> Result<CommitResponse> {
         commit_with_values(committer, engine, style, commit_metadata, &["value"])
     }
 
@@ -662,7 +667,7 @@ mod tests {
         style: CommitStyle,
         commit_metadata: CommitMetadata,
         values: &[&str],
-    ) -> delta_kernel::KernelResult<CommitResponse> {
+    ) -> Result<CommitResponse> {
         match style {
             CommitStyle::Imperative => {
                 let actions = values.iter().map(|value| {
@@ -723,8 +728,8 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(
-            error.without_backtrace(),
-            DeltaError::Unsupported(_)
+            &error,
+            Error::Kernel(error) if matches!(error.without_backtrace(), DeltaError::Unsupported(_))
         ));
         assert!(committer.table_client.requests.lock().unwrap().is_empty());
         assert_eq!(fs::read_dir(table_dir.path()).unwrap().count(), 0);
@@ -1072,7 +1077,6 @@ mod tests {
                 catalog_managed_commit_metadata(root, 1),
             )
             .map(|_| ())
-            .map_err(delta_kernel::Error::from)
         };
 
         // THEN: construction stays inside the same panic boundary as polling the future.
@@ -1318,6 +1322,46 @@ mod tests {
     }
 
     #[rstest]
+    #[case::io(false)]
+    #[case::backtraced_io(true)]
+    fn commit_version_0_preserves_write_error(#[case] with_backtrace: bool) {
+        // GIVEN: valid catalog metadata and a write failure with an owned diagnostic source.
+        let metadata = catalog_managed_commit_metadata(Url::parse("memory:///").unwrap(), 0);
+        let committer = test_committer();
+        let source = IoError::other("commit write failed");
+        let original_source = from_ref(source.get_ref().unwrap());
+        let error = DeltaError::IOError(source);
+        let error = if with_backtrace {
+            DeltaError::Backtraced {
+                source: Box::new(error),
+                backtrace: Box::new(Backtrace::force_capture()),
+            }
+        } else {
+            error
+        };
+
+        // WHEN: the version-zero write fails before a commit response can be produced.
+        let error = committer
+            .commit_version_0(&metadata, |_| Err(error))
+            .unwrap_err();
+
+        // THEN: the public envelope preserves the I/O classification, source and backtrace.
+        let Error::Kernel(error) = error else {
+            panic!("expected a Kernel I/O error");
+        };
+        assert_eq!(
+            matches!(&error, DeltaError::Backtraced { .. }),
+            with_backtrace
+        );
+        let DeltaError::IOError(source) = error.without_backtrace() else {
+            panic!("expected the original I/O failure, got {error:?}");
+        };
+        assert!(ptr_eq(source.get_ref().unwrap(), original_source));
+        assert_eq!(source.to_string(), "commit write failed");
+        assert!(committer.table_client.requests.lock().unwrap().is_empty());
+    }
+
+    #[rstest]
     #[case::imperative(CommitStyle::Imperative)]
     #[cfg_attr(
         feature = "declarative-plans",
@@ -1401,30 +1445,80 @@ mod tests {
         feature = "declarative-plans",
         case::declarative(CommitStyle::Declarative)
     )]
-    fn commit_version_0_rejects_missing_ict_enablement(#[case] style: CommitStyle) {
+    fn commit_version_0_requires_valid_ict_enablement(
+        #[case] style: CommitStyle,
+        #[values(
+            (None, false),
+            (Some("true"), true),
+            (Some("TRUE"), false),
+            (Some("TrUe"), false),
+            (Some("false"), false),
+            (Some("FALSE"), false),
+            (Some("invalid"), false),
+        )]
+        setting: (Option<&str>, bool),
+    ) {
+        // GIVEN: catalog-managed metadata has a possibly missing or malformed ICT setting.
+        let (value, should_succeed) = setting;
         let tmp_dir = tempfile::tempdir().unwrap();
         let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
-        // Has features and tableId but missing delta.enableInCommitTimestamps=true
+        let mut properties = HashMap::from([(
+            "io.unitycatalog.tableId".to_string(),
+            "test-table-id".to_string(),
+        )]);
+        if let Some(value) = value {
+            properties.insert(
+                ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY.key().to_string(),
+                value.to_string(),
+            );
+        }
         let commit_metadata = CommitMetadata::new_unchecked_with(
             table_root,
             0,
             vec!["catalogManaged", "vacuumProtocolCheck"],
             vec!["catalogManaged", "inCommitTimestamp", "vacuumProtocolCheck"],
-            HashMap::from([(
-                "io.unitycatalog.tableId".to_string(),
-                "test-table-id".to_string(),
-            )]),
+            properties,
         )
         .unwrap();
         let committer = test_committer();
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
         fs::create_dir_all(tmp_dir.path().join("_delta_log")).unwrap();
 
-        let err = commit_with_style(&committer, &engine, style, commit_metadata).unwrap_err();
-        assert!(
-            err.to_string().contains("enableInCommitTimestamps"),
-            "expected ICT enablement error, got: {err}"
-        );
+        // WHEN: either commit API validates the catalog-managed state.
+        let result = commit_with_style(&committer, &engine, style, commit_metadata);
+
+        // THEN: all enabled spellings succeed; absent, disabled, and invalid values fail.
+        if should_succeed {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("enableInCommitTimestamps"),
+                "expected ICT enablement error, got: {error}"
+            );
+            if let Some(expected_cause) =
+                value.and_then(|value| ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY.parse(value).err())
+            {
+                let Error::Kernel(DeltaError::InvalidTableProperty { source }) = &error else {
+                    panic!("expected a typed property error, got: {error:?}");
+                };
+                let context = source.downcast_ref::<TablePropertyError>().unwrap();
+                assert_eq!(context.key, ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY.key());
+                assert_eq!(Some(context.value.as_str()), value);
+                let actual = context.source.as_ref().source().unwrap();
+                let expected = expected_cause.source().unwrap();
+                assert!(actual.is::<InvalidBoolean>());
+                assert!(expected.is::<InvalidBoolean>());
+                assert_eq!(actual.to_string(), expected.to_string());
+            }
+            assert_eq!(
+                fs::read_dir(tmp_dir.path().join("_delta_log"))
+                    .unwrap()
+                    .count(),
+                0
+            );
+            assert!(committer.table_client.requests.lock().unwrap().is_empty());
+        }
     }
 
     #[rstest]
@@ -1466,7 +1560,9 @@ mod tests {
 
         let err =
             commit_with_style(&test_committer(), &engine, style, commit_metadata).unwrap_err();
-        assert!(matches!(err.without_backtrace(), DeltaError::Generic(_)));
+        assert!(
+            matches!(&err, Error::Kernel(error) if matches!(error.without_backtrace(), DeltaError::Generic(_)))
+        );
         assert!(
             err.to_string().contains("multi-threaded"),
             "expected a multi-threaded-runtime error, got: {err}"

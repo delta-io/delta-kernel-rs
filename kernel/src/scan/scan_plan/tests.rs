@@ -34,8 +34,8 @@ use crate::scan::{PartitionValuesOptions, Scan, StatsOptions, StructStats};
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
     commit_files, create_adaptive_metadata_table,
 };
-use crate::unit_test_utils::{assert_scan_plan_metrics, load_test_table};
-use crate::{Engine, Error, KernelResult, PredicateRef, Result, Snapshot, Version};
+use crate::unit_test_utils::{assert_kernel_error, assert_scan_plan_metrics, load_test_table};
+use crate::{Engine, KernelResult, PredicateRef, Result, Snapshot, Version};
 
 // Normalizes metadata for comparison: the imperative path splits fields between the data batch
 // and fileConstantValues, while the declarative path returns them in an add struct.
@@ -107,14 +107,15 @@ fn imperative_metadata(scan: Scan, engine: &dyn Engine) -> Result<Vec<RecordBatc
     Ok(batches)
 }
 
-pub(super) fn declarative_metadata(
-    scan: &Scan,
-    engine: &dyn Engine,
-) -> KernelResult<Vec<RecordBatch>> {
+pub(super) fn declarative_metadata(scan: &Scan, engine: &dyn Engine) -> Result<Vec<RecordBatch>> {
     let Some(plan) = scan.declarative_metadata_scan_plan(engine)? else {
         return Ok(vec![]);
     };
-    let output_schema: ArrowSchema = plan.schema.as_ref().try_into_arrow()?;
+    let output_schema: ArrowSchema = plan
+        .schema
+        .as_ref()
+        .try_into_arrow()
+        .map_err(KernelError::from)?;
     let batches = engine
         .plan_executor()
         .unwrap()
@@ -742,7 +743,7 @@ fn declarative_json_only_disables_metadata_pruning(
             .with_partition_values(partitions.clone())
             .with_predicate(predicate)
             .build()?;
-        Ok::<_, Error>(declarative_metadata(&scan, &engine)?)
+        declarative_metadata(&scan, &engine)
     };
     let baseline = metadata(StatsOptions::json_only(), None)?;
     assert_eq!(metadata_row_count(&baseline), 4);
@@ -1583,7 +1584,10 @@ fn test_declarative_metadata_scan_plan_no_executor_returns_unsupported() -> Resu
     )
     .unwrap_err();
 
-    assert!(matches!(err, KernelError::Unsupported(_)));
+    assert!(matches!(
+        assert_kernel_error(&err).without_backtrace(),
+        KernelError::Unsupported(_)
+    ));
 
     let scan = snapshot
         .scan_builder()

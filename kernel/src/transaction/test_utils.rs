@@ -65,7 +65,7 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
         txn: &mut Transaction<S, Self>,
         metadata: Box<dyn EngineData>,
         state: &Self::State,
-    ) -> KernelResult<()>;
+    ) -> Result<()>;
 
     /// Stages only the selected scan-metadata rows for removal.
     fn stage_file_removals(
@@ -129,7 +129,7 @@ impl TransactionTestHelper for Imperative {
         txn: &mut Transaction<S, Self>,
         metadata: Box<dyn EngineData>,
         _state: &Self::State,
-    ) -> KernelResult<()> {
+    ) -> Result<()> {
         txn.stage_file_additions(metadata);
         Ok(())
     }
@@ -176,7 +176,7 @@ impl TransactionTestHelper for Declarative {
         txn: &mut Transaction<S, Self>,
         metadata: Box<dyn EngineData>,
         state: &Self::State,
-    ) -> KernelResult<()> {
+    ) -> Result<()> {
         txn.stage_file_additions_ref(retain_metadata(state, "adds", metadata)?)?;
         Ok(())
     }
@@ -275,7 +275,7 @@ pub(super) fn add_dummy_file<S: 'static, M: TransactionTestHelper>(
     helper: &M,
     txn: &mut Transaction<S, M>,
     state: &M::State,
-) -> KernelResult<()> {
+) -> Result<()> {
     helper.stage_file_additions(
         txn,
         Box::new(ArrowEngineData::new(dummy_add_file(txn)?)),
@@ -284,16 +284,18 @@ pub(super) fn add_dummy_file<S: 'static, M: TransactionTestHelper>(
 }
 
 /// Builds one valid add using the transaction's statistics schema.
-pub(super) fn dummy_add_file<S, M: ExecutionMode>(
-    txn: &Transaction<S, M>,
-) -> KernelResult<RecordBatch> {
+pub(super) fn dummy_add_file<S, M: ExecutionMode>(txn: &Transaction<S, M>) -> Result<RecordBatch> {
     let batch = create_valid_add_file_batch(false);
     let schema = schema_ref! {
         ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
         nullable "stats": (txn.stats_schema()?),
     };
-    let arrow_schema: Arc<crate::arrow::datatypes::Schema> =
-        Arc::new(schema.as_ref().try_into_arrow()?);
+    let arrow_schema: Arc<crate::arrow::datatypes::Schema> = Arc::new(
+        schema
+            .as_ref()
+            .try_into_arrow()
+            .map_err(KernelError::from)?,
+    );
     let columns = arrow_schema
         .fields()
         .iter()
@@ -305,7 +307,7 @@ pub(super) fn dummy_add_file<S, M: ExecutionMode>(
             }
         })
         .collect();
-    RecordBatch::try_new(arrow_schema, columns).map_err(KernelError::from)
+    Ok(RecordBatch::try_new(arrow_schema, columns).map_err(KernelError::from)?)
 }
 
 /// Fails submissions with a chosen error and can allow an explicit retry to succeed.
@@ -341,10 +343,7 @@ impl FailingCommitter {
         self
     }
 
-    fn submit(
-        &self,
-        commit: impl FnOnce() -> KernelResult<CommitResponse>,
-    ) -> KernelResult<CommitResponse> {
+    fn submit(&self, commit: impl FnOnce() -> Result<CommitResponse>) -> Result<CommitResponse> {
         let attempt = self.calls.fetch_add(1, Ordering::Relaxed);
         if self.fail_once && attempt > 0 {
             return commit();
@@ -361,7 +360,8 @@ impl FailingCommitter {
             }
         } else {
             error
-        })
+        }
+        .into())
     }
 }
 
@@ -371,7 +371,7 @@ impl Committer for FailingCommitter {
         engine: &dyn Engine,
         actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
         metadata: CommitMetadata,
-    ) -> KernelResult<CommitResponse> {
+    ) -> Result<CommitResponse> {
         self.submit(|| FileSystemCommitter::new().commit(engine, actions, metadata))
     }
 
@@ -381,7 +381,7 @@ impl Committer for FailingCommitter {
         engine: &dyn Engine,
         actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         metadata: CommitMetadata,
-    ) -> KernelResult<CommitResponse> {
+    ) -> Result<CommitResponse> {
         self.submit(|| FileSystemCommitter::new().commit_declarative(engine, actions, metadata))
     }
 

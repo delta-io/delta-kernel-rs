@@ -82,7 +82,9 @@ async fn precancelled_snapshot_reader_yields_cancelled() -> delta_kernel::Result
         .reader()
         .with_cancellation_token(token)
         .get_app_id_version("missing-app", &engine);
-    assert!(matches!(result, Err(KernelError::Cancelled)));
+    assert!(
+        matches!(&result, Err(Error::Kernel(error)) if matches!(error.without_backtrace(), KernelError::Cancelled))
+    );
     assert_eq!(
         snapshot
             .reader()

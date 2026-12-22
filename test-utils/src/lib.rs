@@ -1360,7 +1360,7 @@ impl Committer for TestCatalogCommitter {
         engine: &dyn Engine,
         actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
         commit_metadata: CommitMetadata,
-    ) -> KernelResult<CommitResponse> {
+    ) -> Result<CommitResponse> {
         let path = commit_metadata.published_commit_path()?;
         let written_size =
             engine

@@ -78,7 +78,9 @@ use crate::table_configuration::{InCommitTimestampEnablement, TableConfiguration
 use crate::table_features::{Operation, TableFeature, physical_to_logical_column_name_and_type};
 #[cfg(feature = "check-constraints-in-dev")]
 use crate::table_properties::CheckConstraint;
-use crate::table_properties::TableProperties;
+#[cfg(feature = "declarative-plans")]
+use crate::table_properties::{CHECKPOINT_RETENTION_DURATION, LOG_RETENTION_DURATION};
+use crate::table_properties::{MIN_READER_VERSION, MIN_WRITER_VERSION, TableProperties};
 use crate::transaction::{UpdateTableOperation, UpdateTableTransactionBuilder};
 use crate::utils::require;
 use crate::{
@@ -211,8 +213,8 @@ impl std::fmt::Debug for Snapshot {
 
 /// Build a [`KernelError::ChecksumWriteUnsupported`] for a resolution root that could not yield a
 /// writable CRC. `reason` completes the sentence "Cannot resolve a CRC to write: ...".
-fn unresolved_crc(reason: &str) -> KernelError {
-    KernelError::ChecksumWriteUnsupported(format!("Cannot resolve a CRC to write: {reason}"))
+fn unresolved_crc(reason: &str) -> Error {
+    KernelError::ChecksumWriteUnsupported(format!("Cannot resolve a CRC to write: {reason}")).into()
 }
 
 /// Table configuration, validated [`SnapshotCrc`], and (under AMT) checkpoint-action resolution
@@ -314,7 +316,7 @@ impl Snapshot {
     ) -> Result<SnapshotCrc> {
         table_configuration.ensure_operation_supported(Operation::SnapshotLoad)?;
         require!(
-            !table_configuration.is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+            !table_configuration.is_feature_supported(&TableFeature::AdaptiveMetadataPreview)
                 || log_segment.has_complete_original_commits(),
             KernelError::unsupported("compaction-only hints for adaptive metadata tables").into()
         );
@@ -646,18 +648,21 @@ impl Snapshot {
             Some((crc, crc_source)) => PmResolution::from_crc(crc, *crc_source),
             None => log_segment
                 .read_protocol_metadata_opt(engine, base_crc.as_ref())
-                .map_err(|error| {
-                    match (error.without_backtrace(), log_segment.checkpoint_version) {
-                        (KernelError::FileNotFound(_), Some(checkpoint)) => {
-                            Error::Delta(DeltaError::log_file_not_found(
-                                log_segment.end_version,
-                                checkpoint,
-                                &log_segment.log_root,
-                                Some(Box::new(error)),
-                            ))
-                        }
-                        _ => Error::Kernel(error),
+                .map_err(|error| match (&error, log_segment.checkpoint_version) {
+                    (Error::Kernel(kernel_error), Some(checkpoint))
+                        if matches!(
+                            kernel_error.without_backtrace(),
+                            KernelError::FileNotFound(_)
+                        ) =>
+                    {
+                        Error::Delta(DeltaError::log_file_not_found(
+                            log_segment.end_version,
+                            checkpoint,
+                            &log_segment.log_root,
+                            Some(Box::new(error)),
+                        ))
                     }
+                    _ => error,
                 })
                 .inspect_err(|_| {
                     emit_protocol_metadata_load_failure(metric_context, pm_start.elapsed())
@@ -979,7 +984,10 @@ impl Snapshot {
         size
     }
 
-    /// Get the [`TableProperties`] for this [`Snapshot`].
+    /// Returns the table properties at this snapshot's version.
+    ///
+    /// Typed access parses and caches requested values and errors; defaults apply only when a
+    /// value is absent. Unknown keys retain their original values.
     pub fn table_properties(&self) -> &TableProperties {
         self.table_configuration().table_properties()
     }
@@ -992,7 +1000,7 @@ impl Snapshot {
     /// instead.
     #[cfg(feature = "check-constraints-in-dev")]
     pub fn check_constraints(&self) -> &[CheckConstraint] {
-        &self.table_properties().check_constraints
+        self.table_configuration().check_constraints()
     }
 
     /// The table's [`GeneratedColumn`]s at this snapshot's version, in schema order. Empty when
@@ -1032,11 +1040,11 @@ impl Snapshot {
 
         let mut properties = HashMap::from([
             (
-                "delta.minReaderVersion".into(),
+                MIN_READER_VERSION.into(),
                 protocol.min_reader_version().to_string(),
             ),
             (
-                "delta.minWriterVersion".into(),
+                MIN_WRITER_VERSION.into(),
                 protocol.min_writer_version().to_string(),
             ),
         ]);
@@ -1063,7 +1071,7 @@ impl Snapshot {
     /// and application-specific properties (e.g., `io.unitycatalog.tableId`).
     #[allow(unused)]
     #[internal_api]
-    pub(crate) fn metadata_configuration(&self) -> &HashMap<String, String> {
+    pub(crate) fn metadata_configuration(&self) -> &TableProperties {
         self.table_configuration().metadata().configuration()
     }
 
@@ -1088,11 +1096,7 @@ impl Snapshot {
         err,
         fields(report, operation_id = %MetricId::new(), from_cache, found)
     )]
-    fn get_app_id_version(
-        &self,
-        application_id: &str,
-        engine: &dyn Engine,
-    ) -> KernelResult<Option<i64>> {
+    fn get_app_id_version(&self, application_id: &str, engine: &dyn Engine) -> Result<Option<i64>> {
         fn record_metric(from_cache: bool, found: bool) {
             let span = tracing::Span::current();
             span.record("from_cache", from_cache);
@@ -1462,7 +1466,7 @@ impl Snapshot {
     /// - `Ok(None)` - ICT is not enabled
     /// - `Err(...)` - ICT is enabled but cannot be read, or enablement version is invalid
     #[instrument(parent = &self.span, name = "snap.get_ict", skip_all, err)]
-    fn get_in_commit_timestamp(&self, engine: &dyn Engine) -> KernelResult<Option<i64>> {
+    fn get_in_commit_timestamp(&self, engine: &dyn Engine) -> Result<Option<i64>> {
         // Get ICT enablement info and check if we should read ICT for this version
         let enablement = self
             .table_configuration()
@@ -1484,7 +1488,8 @@ impl Snapshot {
                 "Invalid state: snapshot at version {} has ICT enablement version {} in the future",
                 self.version(),
                 enablement_version
-            )));
+            ))
+            .into());
         }
 
         // Fast path: serve ICT from CRC if available at this version.
@@ -1495,7 +1500,8 @@ impl Snapshot {
                     return Err(KernelError::generic(format!(
                         "In-Commit Timestamp not found in CRC file at version {}",
                         self.version()
-                    )));
+                    ))
+                    .into());
                 }
             }
         }
@@ -1504,6 +1510,7 @@ impl Snapshot {
         self.latest_commit_file()?
             .read_in_commit_timestamp(engine)
             .map(Some)
+            .map_err(Into::into)
     }
 
     /// The `lastManifestCommit` (adaptiveMetadata) as of this snapshot's version: the latest
@@ -1534,7 +1541,7 @@ impl Snapshot {
     /// Whether the snapshot's table has adaptive metadata enabled.
     pub(crate) fn has_adaptive_metadata(&self) -> bool {
         self.table_configuration()
-            .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+            .is_feature_supported(&TableFeature::AdaptiveMetadataPreview)
     }
 
     /// Reads the In-Commit Timestamp and `lastManifestCommit` from this version's commit file,
@@ -1568,7 +1575,7 @@ impl Snapshot {
     ///
     /// [`get_in_commit_timestamp`]: Self::get_in_commit_timestamp
     #[instrument(parent = &self.span, name = "snap.get_ts", skip_all, err)]
-    fn get_timestamp(&self, engine: &dyn Engine) -> KernelResult<i64> {
+    fn get_timestamp(&self, engine: &dyn Engine) -> Result<i64> {
         match self
             .table_configuration()
             .in_commit_timestamp_enablement()?
@@ -1583,6 +1590,7 @@ impl Snapshot {
                         but get_in_commit_timestamp returned None",
                         self.version()
                     ))
+                    .into()
                 })
             }
         }
@@ -1756,7 +1764,7 @@ impl Snapshot {
         self.table_configuration().ensure_read_write_supported()?;
         if self
             .table_configuration()
-            .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+            .is_feature_supported(&TableFeature::AdaptiveMetadataPreview)
         {
             return Err(KernelError::unsupported(
                 "Declarative log compaction does not support adaptiveMetadata",
@@ -1787,10 +1795,8 @@ impl Snapshot {
                     Err(Error::Delta(DeltaError::truncated_transaction_log(
                         path.clone(),
                         end_version,
-                        config.get("delta.logRetentionDuration").map(String::as_str),
-                        config
-                            .get("delta.checkpointRetentionDuration")
-                            .map(String::as_str),
+                        config.get_raw(LOG_RETENTION_DURATION),
+                        config.get_raw(CHECKPOINT_RETENTION_DURATION),
                         Some(Box::new(error)),
                     )))
                 }
@@ -1872,7 +1878,8 @@ impl Snapshot {
                 tracing::Span::current().record("bytes_written", bytes_written);
                 Ok((ChecksumWriteResult::Written, new_snapshot))
             }
-            Err(KernelError::FileAlreadyExists(_)) => {
+            Err(error) if matches!(&error, Error::Kernel(kernel_error) if matches!(kernel_error.without_backtrace(), KernelError::FileAlreadyExists(_))) =>
+            {
                 info!(
                     "Another writer beat us to writing CRC file at {}",
                     crc_path.location
@@ -1881,7 +1888,7 @@ impl Snapshot {
                     .record("outcome", ChecksumWriteOutcome::AlreadyExists.as_ref());
                 Ok((ChecksumWriteResult::AlreadyExists, Arc::clone(self)))
             }
-            Err(e) => Err(Error::Kernel(e)),
+            Err(error) => Err(error),
         }
     }
 
@@ -1906,7 +1913,7 @@ impl Snapshot {
         &self,
         engine: &dyn Engine,
         write_span: &tracing::Span,
-    ) -> KernelResult<Arc<Crc>> {
+    ) -> Result<Arc<Crc>> {
         let span = tracing::Span::current();
         let record_root = |root: &str, mode: ChecksumWriteResolutionMode| {
             span.record("root", root);
@@ -1951,7 +1958,7 @@ impl Snapshot {
                 #[cfg(feature = "adaptive-metadata-in-dev")]
                 if self
                     .table_configuration()
-                    .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+                    .is_feature_supported(&TableFeature::AdaptiveMetadataPreview)
                 {
                     let (in_commit_timestamp, last_manifest_commit) =
                         self.read_ict_and_last_manifest_commit(engine)?;
@@ -1996,7 +2003,7 @@ impl Snapshot {
             .filter(|first| first.version > 0)
             .filter(|_| {
                 self.table_configuration()
-                    .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+                    .is_feature_supported(&TableFeature::AdaptiveMetadataPreview)
             })
         {
             span.record("root", "content_tree");
@@ -2147,7 +2154,8 @@ impl Snapshot {
 
         let info = match write_result {
             Ok(info) => info,
-            Err(KernelError::FileAlreadyExists(_)) => {
+            Err(error) if matches!(&error, Error::Kernel(kernel_error) if matches!(kernel_error.without_backtrace(), KernelError::FileAlreadyExists(_))) =>
+            {
                 // NOTE: Per write_parquet_file's documentation, it should silently overwrite
                 // existing files, so we log a warning but still return the correct result.
                 warn!(
@@ -2158,7 +2166,7 @@ impl Snapshot {
                 span.record("outcome", CheckpointWriteOutcome::AlreadyExists.as_ref());
                 return Ok((CheckpointWriteResult::AlreadyExists, Arc::clone(self)));
             }
-            Err(e) => return Err(Error::Kernel(e)),
+            Err(error) => return Err(error),
         };
 
         // Freeze duration before hint publication. ReportGeneratorLayer waits for the final API
@@ -2380,6 +2388,7 @@ async fn commit(
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::error::Error as StdError;
     use std::num::NonZeroU64;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -2402,10 +2411,11 @@ mod tests {
     use crate::engine::sync::SyncEngine;
     use crate::last_checkpoint_hint::LastCheckpointHint;
     use crate::log_segment::LogSegment;
-    use crate::log_segment_files::LogSegmentFiles;
+    use crate::log_segment_files::{DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE, LogSegmentFiles};
     use crate::metrics::PublishPhaseOutcome::{Fail, Success};
     use crate::metrics::{
-        MetricEvent, PublishCompleted, PublishOutcome, PublishPhaseOutcome, TableType,
+        MetricEvent, PublishCompleted, PublishOutcome, PublishPhaseOutcome,
+        SnapshotLoadMetricContext, TableType,
     };
     use crate::object_store::ObjectStoreExt as _;
     use crate::object_store::memory::InMemory;
@@ -2420,11 +2430,12 @@ mod tests {
     use crate::transaction::create_table::create_table;
     use crate::unit_test_utils::{
         Action, CapturingReporter, MockProtocolBuilder, MockTableConfigurationBuilder,
-        assert_result_error_with_message, create_log_path, install_thread_local_metrics_reporter,
-        metadata_action, serialize_actions, string_array_to_engine_data,
+        assert_kernel_error, assert_result_error_with_message, create_log_path,
+        install_thread_local_metrics_reporter, metadata_action, serialize_actions,
+        string_array_to_engine_data,
     };
     use crate::utils::FoldWithOption as _;
-    use crate::{FilteredEngineData, KernelError, Result};
+    use crate::{DeltaErrorCondition, Error, FilteredEngineData, KernelError, Result};
 
     /// Records publication requests and can fail before or after writing the first destination.
     #[derive(Default)]
@@ -2440,7 +2451,7 @@ mod tests {
             _: &dyn Engine,
             _: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
             _: CommitMetadata,
-        ) -> KernelResult<CommitResponse> {
+        ) -> Result<CommitResponse> {
             panic!("publication must not commit a transaction")
         }
 
@@ -3756,7 +3767,10 @@ mod tests {
         )?;
 
         let result = snapshot_no_commit.get_in_commit_timestamp(&engine);
-        assert!(matches!(result, Err(KernelError::MissingVersion(0))));
+        assert!(matches!(
+            assert_kernel_error(&result.unwrap_err()).without_backtrace(),
+            KernelError::MissingVersion(0)
+        ));
 
         Ok(())
     }
@@ -3927,8 +3941,89 @@ mod tests {
         )?;
 
         let result = snapshot_no_commit.get_timestamp(&engine);
-        assert!(matches!(result, Err(KernelError::MissingVersion(0))));
+        assert!(matches!(
+            assert_kernel_error(&result.unwrap_err()).without_backtrace(),
+            KernelError::MissingVersion(0)
+        ));
 
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::without_checkpoint(None)]
+    #[case::with_checkpoint(Some(1))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn snapshot_preserves_missing_commit_source_after_listing(
+        #[case] checkpoint_version: Option<Version>,
+    ) -> KernelResult<(), Box<dyn StdError>> {
+        // GIVEN: a listed snapshot range with or without a checkpoint replay base.
+        let table = TestTableBuilder::new()
+            .with_log_state(
+                LogState::with_latest_version(2).maybe_with_checkpoint_at(checkpoint_version),
+            )
+            .build()?;
+        let engine = SyncEngine::new_with_store(table.store().clone());
+        let table_root = Url::parse(table.table_root()).map_err(KernelError::from)?;
+        let log_root = table_root.join("_delta_log/").map_err(KernelError::from)?;
+        let context = SnapshotLoadMetricContext::for_test();
+        let segment = LogSegment::for_snapshot(
+            engine.storage_handler().as_ref(),
+            log_root.clone(),
+            /* log_tail */ vec![],
+            /* time_travel_version */ None,
+            DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+            context.clone(),
+        )?;
+        assert_eq!(segment.checkpoint_version, checkpoint_version);
+        let missing_commit = segment
+            .listed
+            .ascending_commit_files
+            .last()
+            .unwrap()
+            .location
+            .location
+            .clone();
+
+        // WHEN: a commit disappears after listing but before protocol/metadata replay.
+        engine.storage_handler().delete(&missing_commit)?;
+        let error = Snapshot::try_new_from_log_segment(
+            table_root,
+            segment,
+            &engine,
+            context,
+            IncrementalReplay::Disabled,
+            true, /* built_as_latest */
+        )
+        .unwrap_err();
+
+        // THEN: checkpoint context is added without losing the original typed read failure.
+        let source = if let Some(checkpoint_version) = checkpoint_version {
+            let Error::Delta(delta) = &error else {
+                panic!("expected a Delta log-file error, got {error:?}");
+            };
+            assert_eq!(delta.condition(), DeltaErrorCondition::DeltaLogFileNotFound);
+            let checkpoint_version = checkpoint_version.to_string();
+            assert_eq!(
+                delta
+                    .parameters()
+                    .iter()
+                    .map(|p| (p.name(), p.value()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("version", "2"),
+                    ("checkpointVersion", checkpoint_version.as_str()),
+                    ("logPath", log_root.as_str()),
+                ]
+            );
+            delta.source().unwrap().downcast_ref::<Error>().unwrap()
+        } else {
+            &error
+        };
+        assert!(matches!(
+            assert_kernel_error(source).without_backtrace(),
+            KernelError::FileNotFound(path)
+                if path.contains(missing_commit.path().trim_start_matches('/'))
+        ));
         Ok(())
     }
 
@@ -3965,7 +4060,10 @@ mod tests {
 
         let result = snapshot.get_timestamp(&engine);
         assert!(
-            matches!(&result, Err(KernelError::FileNotFound(_))),
+            matches!(
+                assert_kernel_error(result.as_ref().unwrap_err()).without_backtrace(),
+                KernelError::FileNotFound(_)
+            ),
             "expected FileNotFound, got {result:?}"
         );
 
@@ -4150,11 +4248,8 @@ mod tests {
 
         let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
         let config = snapshot.metadata_configuration();
-        assert_eq!(
-            config.get("io.unitycatalog.tableId"),
-            Some(&"abc-123".to_string())
-        );
-        assert_eq!(config.get("myapp.setting"), Some(&"value".to_string()));
+        assert_eq!(config.get_raw("io.unitycatalog.tableId"), Some("abc-123"));
+        assert_eq!(config.get_raw("myapp.setting"), Some("value"));
     }
 
     /// `physical_differs` records whether column mapping is expected to rename the column: with

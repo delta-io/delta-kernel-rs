@@ -15,7 +15,10 @@ use delta_kernel::last_checkpoint_hint::{LastCheckpointHint, LastCheckpointV2};
 use delta_kernel::metrics::{MetricEvent, SnapshotLoadType};
 use delta_kernel::path::{LogPathFileType, ParsedLogPath};
 use delta_kernel::snapshot::{IncrementalReplay, PublicationWatermark, Snapshot};
-use delta_kernel::{FileMeta, FileSlice, KernelResult, KernelResultIterator, StorageHandler};
+use delta_kernel::{
+    DeltaError, DeltaErrorCondition, FileMeta, FileSlice, KernelResult, KernelResultIterator,
+    StorageHandler,
+};
 use test_utils::table_builder::{LogState, TestTableBuilder};
 use test_utils::{CapturingReporter, CountingEngine, TestCatalogCommitter};
 use url::Url;
@@ -1440,19 +1443,35 @@ fn exported_hint_rejects_cross_table_paths_at_install_and_version_mismatch_at_bu
     }
 }
 
-#[test]
-fn invalid_crc_preserves_source() {
-    let error = invalid_crc(KernelError::internal_error("invalid CRC state"));
-    let KernelError::SnapshotHint(source) = error else {
-        panic!("expected SnapshotHint")
-    };
-    assert!(
-        source
-            .source()
-            .expect("connector error must preserve its source")
-            .to_string()
-            .contains("invalid CRC state")
-    );
+#[rstest::rstest]
+#[case::kernel(KernelError::internal_error("invalid CRC state").into())]
+#[case::delta(DeltaError::invalid_version(
+    -1,
+    Some(Box::new(KernelError::internal_error("invalid CRC state"))),
+).into())]
+fn invalid_crc_preserves_source(#[case] error: Error) {
+    // GIVEN: CRC validation fails with a Kernel error or a Delta error with a diagnostic cause.
+    let is_delta = matches!(&error, Error::Delta(_));
+
+    // WHEN: the snapshot-hint boundary adds its CRC context.
+    let error = invalid_crc(error);
+
+    // THEN: Kernel errors keep their hint context, and Delta errors retain their classification.
+    assert_eq!(matches!(&error, Error::Delta(_)), is_delta);
+    let source = match &error {
+        Error::Kernel(KernelError::SnapshotHint(source)) => source.source(),
+        Error::Delta(error) => {
+            assert_eq!(error.condition(), DeltaErrorCondition::DeltaVersionInvalid);
+            let source = error
+                .source()
+                .expect("Delta error must preserve its source");
+            assert!(source.downcast_ref::<KernelError>().is_some());
+            Some(source)
+        }
+        error => panic!("unexpected error: {error:?}"),
+    }
+    .expect("CRC error must preserve its source");
+    assert!(source.to_string().contains("invalid CRC state"));
 }
 
 #[derive(Clone, Copy)]

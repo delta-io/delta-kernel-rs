@@ -75,7 +75,7 @@ async fn test_create_clustered_table(
         })
         .build(engine.as_ref())?;
 
-    let stats_cols = txn.stats_columns();
+    let stats_cols = txn.stats_columns()?;
     for col in &expected_cols {
         assert!(
             stats_cols.contains(col),
@@ -331,7 +331,7 @@ async fn test_clustering_stats_columns_within_limit() -> delta_kernel::Result<()
         .build(engine.as_ref())?;
 
     // Verify stats_columns includes the clustering column
-    let stats_cols = txn.stats_columns();
+    let stats_cols = txn.stats_columns()?;
     assert!(
         stats_cols.iter().any(|c| c.to_string() == "col5"),
         "Clustering column col5 should be in stats columns"
@@ -356,7 +356,7 @@ async fn test_clustering_stats_columns_beyond_limit() -> delta_kernel::Result<()
         .build(engine.as_ref())?;
 
     // Verify stats_columns includes the clustering column even beyond limit
-    let stats_cols = txn.stats_columns();
+    let stats_cols = txn.stats_columns()?;
     assert!(
         stats_cols.iter().any(|c| c.to_string() == "col35"),
         "Clustering column col35 should be in stats columns even beyond DEFAULT_NUM_INDEXED_COLS"

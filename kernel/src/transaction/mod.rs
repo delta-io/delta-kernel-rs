@@ -14,7 +14,7 @@ use crate::committer::{
     CommitMetadata, CommitProtocolMetadata, CommitResponse, CommitType, Committer,
 };
 use crate::crc::{CrcDelta, FileStatsDelta};
-use crate::error::{DeltaError, KernelError};
+use crate::error::{DeltaError, Error, KernelError};
 use crate::expressions::ColumnName;
 use crate::log_segment::LogSegment;
 use crate::metrics::{CommitFailureReason, MetricId};
@@ -446,10 +446,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// connector must do before writing to a table with constraints.
     #[cfg(feature = "check-constraints-in-dev")]
     pub fn check_constraints(&self) -> &[CheckConstraint] {
-        &self
-            .effective_table_config
-            .table_properties()
-            .check_constraints
+        self.effective_table_config.check_constraints()
     }
 
     /// Acknowledges that the connector enforces this table's CHECK constraints.
@@ -620,7 +617,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// in statistics, regardless of `dataSkippingStatsColumns` or `dataSkippingNumIndexedCols`
     /// settings.
     #[allow(unused)]
-    pub fn stats_schema(&self) -> KernelResult<SchemaRef> {
+    pub fn stats_schema(&self) -> Result<SchemaRef> {
         self.effective_table_config
             .stats_schema_builder()
             .with_required_physical_columns(self.physical_clustering_columns.as_deref())
@@ -647,7 +644,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     pub fn stats_schema_with_collations(
         &self,
         collation_identifiers: &[String],
-    ) -> KernelResult<SchemaRef> {
+    ) -> Result<SchemaRef> {
         let mut seen = HashSet::new();
         for identifier in collation_identifiers {
             require!(
@@ -656,18 +653,20 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                     "Invalid statistics collation '{identifier}': \
                      expected non-binary Provider.Name.Version"
                 ))
+                .into()
             );
             require!(
                 seen.insert(identifier.to_ascii_lowercase()),
                 KernelError::stats_validation(format!(
                     "Duplicate statistics collation '{identifier}'"
                 ))
+                .into()
             );
         }
         if collation_identifiers.is_empty() {
             return self.stats_schema();
         }
-        let columns = self.stats_columns();
+        let columns = self.stats_columns()?;
         let collations: BTreeMap<_, _> = collation_identifiers
             .iter()
             .map(|identifier| (identifier.clone(), columns.clone()))
@@ -691,7 +690,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// Per the Delta protocol, clustering columns are always included in statistics,
     /// regardless of `dataSkippingStatsColumns` or `dataSkippingNumIndexedCols` settings.
     #[allow(unused)]
-    pub fn stats_columns(&self) -> Vec<ColumnName> {
+    pub fn stats_columns(&self) -> Result<Vec<ColumnName>> {
         self.effective_table_config
             .physical_stats_column_names(self.physical_clustering_columns.as_deref())
     }
@@ -724,10 +723,10 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// # Errors
     ///
     /// Propagates any error from [`StructField::column_default`].
-    pub fn top_level_column_defaults(&self) -> KernelResult<HashMap<String, ColumnDefault<'_>>> {
+    pub fn top_level_column_defaults(&self) -> Result<HashMap<String, ColumnDefault<'_>>> {
         if !self
             .effective_table_config
-            .is_feature_enabled(&TableFeature::AllowColumnDefaults)
+            .is_feature_enabled(&TableFeature::AllowColumnDefaults)?
         {
             tracing::info!(
                 "allowColumnDefaults is not enabled; the schema may contain orphaned column-default metadata"
@@ -787,8 +786,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         // revisit caching if transaction construction becomes immutable.
         Ok(Arc::new(WriteState::new(
             &self.effective_table_config,
-            self.stats_columns(),
-        )))
+            self.stats_columns()?,
+        )?))
     }
 }
 
@@ -1013,10 +1012,10 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     /// Reject file actions on a commit to an `icebergNativeV4-preview` table.
     #[cfg(feature = "adaptive-metadata-in-dev")]
-    fn validate_iceberg_native_v4_semantics(&self) -> KernelResult<()> {
+    fn validate_iceberg_native_v4_semantics(&self) -> Result<()> {
         if !self
             .effective_table_config
-            .is_feature_enabled(&TableFeature::IcebergNativeV4Preview)
+            .is_feature_enabled(&TableFeature::IcebergNativeV4Preview)?
         {
             return Ok(());
         }
@@ -1025,6 +1024,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             KernelError::invalid_transaction_state(
                 "commits to icebergNativeV4-preview tables cannot include file actions"
             )
+            .into()
         );
         Ok(())
     }
@@ -1037,7 +1037,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         engine: &dyn Engine,
         commit_version: Version,
         dm_changes: &[DomainMetadata],
-    ) -> KernelResult<Option<CheckpointAction>> {
+    ) -> Result<Option<CheckpointAction>> {
         let Some(ManifestWrite::RootFile(root_manifest_file)) = &self.manifest_write else {
             return Ok(None);
         };
@@ -1053,7 +1053,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     fn is_adaptive_metadata_enabled(&self) -> bool {
         self.effective_table_config
-            .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+            .is_feature_supported(&TableFeature::AdaptiveMetadataPreview)
     }
 
     /// Sets the adaptiveMetadata `dataChange` and `lastManifestCommit` fields on `commit_info` when
@@ -1130,17 +1130,18 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     /// Rejects write-state creation when a table declares column defaults and the connector has
     /// not acknowledged handling them.
-    fn ensure_column_defaults_acknowledged(&self) -> KernelResult<()> {
+    fn ensure_column_defaults_acknowledged(&self) -> Result<()> {
         require!(
             self.column_defaults_acknowledged
                 || !self
                     .effective_table_config
-                    .is_feature_enabled(&TableFeature::AllowColumnDefaults)
+                    .is_feature_enabled(&TableFeature::AllowColumnDefaults)?
                 || !self.effective_table_config.has_column_with_default(),
             KernelError::invalid_transaction_state(
                 "Writing data to a table with column defaults requires calling \
                  Transaction::ack_column_defaults() first",
             )
+            .into()
         );
         Ok(())
     }
@@ -1174,10 +1175,10 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         Ok(())
     }
 
-    fn ensure_row_tracking_preservation_acknowledged(&self) -> KernelResult<()> {
+    fn ensure_row_tracking_preservation_acknowledged(&self) -> Result<()> {
         if !self
             .effective_table_config
-            .is_feature_enabled(&TableFeature::RowTracking)
+            .is_feature_enabled(&TableFeature::RowTracking)?
         {
             return Ok(());
         }
@@ -1188,6 +1189,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                  Row IDs for copied or updated rows and stable Row Commit Versions for copied \
                  rows. See Transaction::ack_row_tracking_preservation() for more details",
             )
+            .into()
         );
         Ok(())
     }
@@ -1262,10 +1264,10 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// Returns `None` if ICT is not enabled on the table. A feature being in the protocol
     /// (`is_feature_supported`) is not sufficient -- the `delta.enableInCommitTimestamps`
     /// property must also be `true` (`is_feature_enabled`).
-    fn get_in_commit_timestamp(&self, engine: &dyn Engine) -> KernelResult<Option<i64>> {
+    fn get_in_commit_timestamp(&self, engine: &dyn Engine) -> Result<Option<i64>> {
         let has_ict = self
             .effective_table_config
-            .is_feature_enabled(&TableFeature::InCommitTimestamp);
+            .is_feature_enabled(&TableFeature::InCommitTimestamp)?;
 
         if !has_ict {
             return Ok(None);
@@ -1360,7 +1362,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         if !self.is_create_table() && self.staged_data_changes.has_adds() && self.data_change {
             let cdf_enabled = self
                 .effective_table_config
-                .is_feature_enabled(&TableFeature::ChangeDataFeed);
+                .is_feature_enabled(&TableFeature::ChangeDataFeed)?;
             require!(
                 !cdf_enabled,
                 KernelError::generic(
@@ -1376,7 +1378,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     /// Generate non-file commit actions as in-memory structs, that can then be encoded into the
     /// committable format (e.g EngineData)
-    fn prepare_nonfile_actions(&self, engine: &dyn Engine) -> KernelResult<NonfileCommitActions> {
+    fn prepare_nonfile_actions(&self, engine: &dyn Engine) -> Result<NonfileCommitActions> {
         let set_transactions = self.set_transactions.clone();
         let in_commit_timestamp = self.get_in_commit_timestamp(engine)?;
         let mut kernel_commit_info = CommitInfo::new(
@@ -1399,7 +1401,11 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         if !self.is_create_table()
             && self
                 .effective_table_config
-                .is_feature_enabled(&TableFeature::RowTracking)
+                .is_feature_supported(&TableFeature::RowTracking)
+            && (!self.has_data_file_actions()
+                || self
+                    .effective_table_config
+                    .is_feature_enabled(&TableFeature::RowTracking)?)
         {
             kernel_commit_info.set_row_tracking_preserved();
         }
@@ -1424,7 +1430,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// the post-commit snapshot retains any base CRC without advancing it.
     fn translate_commit_result(
         self,
-        commit_response: KernelResult<CommitResponse>,
+        commit_response: Result<CommitResponse>,
         post_commit_inputs: PostCommitInputs,
         prepare_duration: Duration,
         committer_duration: Duration,
@@ -1465,12 +1471,13 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             }
             // TODO: we may want to be more or less selective about what is retryable (this is tied
             // to the idea of "what kind of Errors should write_json_file return?")
-            Err(e) if matches!(e.without_backtrace(), KernelError::IOError(_)) => {
+            Err(e) if matches!(&e, Error::Kernel(error) if matches!(error.without_backtrace(), KernelError::IOError(_))) =>
+            {
                 tracing::Span::current()
                     .record("failure_reason", CommitFailureReason::RetryableIo.as_ref());
                 Ok(CommitResult::Retryable(self.into_retryable(e)))
             }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e),
         }
     }
 
@@ -1639,7 +1646,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         }
     }
 
-    fn into_retryable(self, error: KernelError) -> RetryableTransaction<STATE, MODE> {
+    fn into_retryable(self, error: Error) -> RetryableTransaction<STATE, MODE> {
         RetryableTransaction {
             transaction: self,
             error,
@@ -1662,7 +1669,7 @@ pub struct PostCommitStats {
 
 /// The result of attempting to commit this transaction. If the commit was
 /// successful/conflicted/retryable, the result is Ok(CommitResult), otherwise, if a nonrecoverable
-/// error occurred, the result is Err(KernelError).
+/// error occurred, the result is `Err`.
 ///
 /// The commit result can be one of the following:
 /// - [`CommitResult::Committed`]: the transaction was successfully committed. [PostCommitStats] and
@@ -1782,7 +1789,7 @@ pub struct RetryableTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imper
     /// The transaction that failed to commit due to a retryable error.
     pub transaction: Transaction<STATE, MODE>,
     /// Transient error that caused the commit to fail.
-    pub error: KernelError,
+    pub error: Error,
 }
 
 #[cfg(test)]
@@ -1796,7 +1803,9 @@ mod tests {
 
     use std::cell::Cell;
     use std::collections::HashMap;
+    use std::error::Error as _;
     use std::path::PathBuf;
+    use std::ptr::{eq as ptr_eq, from_ref};
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
 
@@ -1839,7 +1848,7 @@ mod tests {
         dummy_add_file, test_all_txn_modes,
     };
     use crate::unit_test_utils::{
-        CapturingReporter, MockProtocolBuilder, MockTableConfigurationBuilder,
+        CapturingReporter, MockProtocolBuilder, MockTableConfigurationBuilder, assert_kernel_error,
         assert_result_error_with_message, copy_test_table, create_valid_add_file_batch,
         install_thread_local_metrics_reporter, load_test_table, string_array_to_engine_data,
         test_schema_flat, test_schema_nested, test_schema_with_array, test_schema_with_map,
@@ -1849,7 +1858,8 @@ mod tests {
         adaptive_metadata_table_configuration, test_schema_flat_with_column_mapping,
     };
     use crate::{
-        Error, EvaluationHandler, Expression, KernelError, KernelResultIterator, Result, Snapshot,
+        DeltaErrorCondition, Error, EvaluationHandler, Expression, KernelError,
+        KernelResultIterator, Result, Snapshot,
     };
 
     #[rstest]
@@ -2069,7 +2079,7 @@ mod tests {
             _engine: &dyn Engine,
             _actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
             _commit_metadata: CommitMetadata,
-        ) -> KernelResult<CommitResponse> {
+        ) -> Result<CommitResponse> {
             // This won't be reached in tests — the validation error fires before commit.
             Ok(CommitResponse::Conflict { version: 0 })
         }
@@ -2407,7 +2417,8 @@ mod tests {
 
         // WHEN: either entry point builds collation bounds at each indexed-column boundary.
         let actual = if use_shared_builder {
-            let collations = BTreeMap::from([("ICU.en_US.72".to_owned(), txn.stats_columns())]);
+            let collations =
+                BTreeMap::from([("ICU.en_US.72".to_owned(), txn.stats_columns().unwrap())]);
             txn.effective_table_config
                 .stats_schema_builder()
                 .with_collation_stats(&collations)
@@ -3665,7 +3676,10 @@ mod tests {
         );
         if let CommitResult::Retryable(retryable) = result {
             assert_eq!(
-                matches!(retryable.error, KernelError::Backtraced { .. }),
+                matches!(
+                    assert_kernel_error(&retryable.error),
+                    KernelError::Backtraced { .. }
+                ),
                 with_backtrace
             );
             assert!(
@@ -4026,7 +4040,7 @@ mod tests {
             _engine: &dyn Engine,
             _actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
             commit_metadata: CommitMetadata,
-        ) -> KernelResult<CommitResponse> {
+        ) -> Result<CommitResponse> {
             *self.captured.lock().unwrap() = Some(commit_metadata.in_commit_timestamp());
             Ok(CommitResponse::Conflict {
                 version: commit_metadata.version(),
@@ -4038,7 +4052,7 @@ mod tests {
             _engine: &dyn Engine,
             _actions: Box<dyn Iterator<Item = crate::plans::RelationRef> + '_>,
             commit_metadata: CommitMetadata,
-        ) -> KernelResult<CommitResponse> {
+        ) -> Result<CommitResponse> {
             *self.captured.lock().unwrap() = Some(commit_metadata.in_commit_timestamp());
             Ok(CommitResponse::Conflict {
                 version: commit_metadata.version(),
@@ -4144,11 +4158,15 @@ mod tests {
 
     #[apply(test_all_txn_modes)]
     #[case::conflict(Ok(CommitResponse::Conflict { version: 1 }))]
-    #[case::retryable(Err(KernelError::IOError(std::io::Error::other("submission failed"))))]
-    #[case::terminal(Err(KernelError::generic("submission failed")))]
+    #[case::retryable(Err(KernelError::IOError(std::io::Error::other("submission failed")).into()))]
+    #[case::terminal(Err(KernelError::generic("submission failed").into()))]
+    #[case::delta(Err(DeltaError::invalid_version(
+        -1,
+        Some(Box::new(KernelError::IOError(std::io::Error::other("submission failed")))),
+    ).into()))]
     fn failed_submissions_skip_file_statistics(
         helper: impl TransactionTestHelper,
-        #[case] response: KernelResult<CommitResponse>,
+        #[case] response: Result<CommitResponse>,
     ) -> Result<()> {
         // GIVEN: A transaction with a submission that did not report success.
         let (engine, txn, _tempdir) =
@@ -4162,6 +4180,10 @@ mod tests {
             checkpoint_action: None,
         };
         let computed = Cell::new(false);
+        let delta_source = match &response {
+            Err(Error::Delta(error)) => error.source().map(from_ref),
+            _ => None,
+        };
 
         // WHEN: The response is translated with a file-statistics computation available.
         let result = txn.translate_commit_result(
@@ -4178,6 +4200,14 @@ mod tests {
         // THEN: Recoverable and terminal failures perform no post-commit statistics work.
         assert!(!matches!(result, Ok(CommitResult::Committed(_))));
         assert!(!computed.get());
+        if let Some(expected_source) = delta_source {
+            let Error::Delta(error) = result.unwrap_err() else {
+                panic!("expected the original Delta error");
+            };
+            // An I/O diagnostic source must not make a Delta error retryable.
+            assert_eq!(error.condition(), DeltaErrorCondition::DeltaVersionInvalid);
+            assert!(ptr_eq(error.source().unwrap(), expected_source));
+        }
         Ok(())
     }
 
@@ -4334,11 +4364,14 @@ mod tests {
 
         // THEN: The original error and staged inputs remain usable for an explicit retry.
         assert!(matches!(
-            retryable.error.without_backtrace(),
+            assert_kernel_error(&retryable.error).without_backtrace(),
             KernelError::IOError(_)
         ));
         assert_eq!(
-            matches!(retryable.error, KernelError::Backtraced { .. }),
+            matches!(
+                assert_kernel_error(&retryable.error),
+                KernelError::Backtraced { .. }
+            ),
             with_backtrace
         );
         assert!(retryable.transaction.staged_data_changes.has_adds());

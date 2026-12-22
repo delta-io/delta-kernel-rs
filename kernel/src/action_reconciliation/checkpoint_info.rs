@@ -315,7 +315,8 @@ mod tests {
     use crate::plans::{IoOperation, Operation, PlanResult};
     use crate::schema::{DataType, SchemaStructPatchBuilder, StructField, schema, schema_ref};
     use crate::unit_test_utils::{
-        copy_test_table, create_log_path, create_log_path_with_size, load_test_table,
+        assert_kernel_error, copy_test_table, create_log_path, create_log_path_with_size,
+        load_test_table,
     };
     use crate::{Engine, KernelError, KernelResult, Result, Snapshot};
 
@@ -1149,14 +1150,17 @@ mod tests {
             let waiting_engine = &without_executor;
             scope.spawn(move || {
                 started_tx.send(()).unwrap();
-                let result = (|| {
+                let result: Result<_> = (|| {
                     if waiting_scan {
                         assert!(
                             scan.declarative_metadata_scan_plan(waiting_engine)?
                                 .is_some()
                         );
                     }
-                    snapshot.reader().get_checkpoint_info(waiting_engine)
+                    snapshot
+                        .reader()
+                        .get_checkpoint_info(waiting_engine)
+                        .map_err(Into::into)
                 })();
                 done_tx.send(result).unwrap();
             });
@@ -1377,7 +1381,11 @@ mod tests {
             if scan_first {
                 scan.declarative_metadata_scan_plan(&engine).map(|_| ())
             } else {
-                snapshot.reader().get_checkpoint_info(&engine).map(|_| ())
+                snapshot
+                    .reader()
+                    .get_checkpoint_info(&engine)
+                    .map(|_| ())
+                    .map_err(Into::into)
             }
         };
         // When: the first access panics and the getter retries.
@@ -1508,15 +1516,28 @@ mod tests {
             let error = if scan_first {
                 scan.declarative_metadata_scan_plan(&engine).unwrap_err()
             } else {
-                snapshot.reader().get_checkpoint_info(&engine).unwrap_err()
+                snapshot
+                    .reader()
+                    .get_checkpoint_info(&engine)
+                    .unwrap_err()
+                    .into()
             };
 
             // Then: the specific error is returned before I/O and no result is cached.
             if sidecar_bytes < 0 {
-                assert!(matches!(error, KernelError::Generic(_)), "{error}");
+                assert!(
+                    matches!(
+                        assert_kernel_error(&error).without_backtrace(),
+                        KernelError::Generic(_)
+                    ),
+                    "{error}"
+                );
             } else {
                 assert!(
-                    matches!(error, KernelError::InvalidCheckpoint(_)),
+                    matches!(
+                        assert_kernel_error(&error).without_backtrace(),
+                        KernelError::InvalidCheckpoint(_)
+                    ),
                     "{error}"
                 );
             }
@@ -1777,7 +1798,7 @@ mod tests {
             assert_eq!(metrics.root_footer_calls, 0);
             assert_eq!(metrics.sidecar_footer_calls, 0);
             assert_eq!(metrics.metadata_query_calls, 1);
-            resolved.result.unwrap_err()
+            resolved.result.unwrap_err().into()
         };
 
         // Then: the partial result is discarded, so the getter can retry the complete read.

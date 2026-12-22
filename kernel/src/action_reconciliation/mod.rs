@@ -19,8 +19,11 @@
 //! - **Transaction Retention**: Calculates when expired app ids can be cleaned up
 use std::time::Duration;
 
-use crate::table_properties::TableProperties;
-use crate::{KernelError, KernelResult};
+use crate::table_properties::{
+    DELETED_FILE_RETENTION_DURATION_PROPERTY, SET_TRANSACTION_RETENTION_DURATION_PROPERTY,
+    TableProperties,
+};
+use crate::{KernelError, KernelResult, Result};
 
 #[cfg(feature = "declarative-plans")]
 pub(crate) mod checkpoint_info;
@@ -58,13 +61,16 @@ pub(crate) trait RetentionCalculator {
     /// `deletion_timestamp` field format for comparison.
     ///
     /// Note: The default retention period is 7 days, matching delta-spark's behavior.
-    fn deleted_file_retention_timestamp(&self) -> KernelResult<i64> {
-        let retention_duration = self.table_properties().deleted_file_retention_duration;
+    fn deleted_file_retention_timestamp(&self) -> Result<i64> {
+        let retention_duration = self
+            .table_properties()
+            .get(&DELETED_FILE_RETENTION_DURATION_PROPERTY)?;
 
         deleted_file_retention_timestamp_with_time(
             retention_duration,
             crate::utils::current_time_duration()?,
         )
+        .map_err(Into::into)
     }
 
     /// Calculate the transaction expiration timestamp
@@ -80,7 +86,7 @@ pub(crate) trait RetentionCalculator {
     /// # Errors
     /// Returns an error if the current system time cannot be obtained or if the retention
     /// duration exceeds the maximum representable value for i64.
-    fn get_transaction_expiration_timestamp(&self) -> KernelResult<Option<i64>> {
+    fn get_transaction_expiration_timestamp(&self) -> Result<Option<i64>> {
         calculate_transaction_expiration_timestamp(self.table_properties())
     }
 }
@@ -120,9 +126,9 @@ pub(crate) fn deleted_file_retention_timestamp_with_time(
 /// Returns None if set_transaction_retention_duration is not set.
 pub(crate) fn calculate_transaction_expiration_timestamp(
     table_properties: &TableProperties,
-) -> KernelResult<Option<i64>> {
+) -> Result<Option<i64>> {
     table_properties
-        .set_transaction_retention_duration
+        .get(&SET_TRANSACTION_RETENTION_DURATION_PROPERTY)?
         .map(|duration| -> KernelResult<i64> {
             let now_ms = crate::utils::current_time_ms()?;
 
@@ -133,6 +139,7 @@ pub(crate) fn calculate_transaction_expiration_timestamp(
             Ok(now_ms - expiration_ms)
         })
         .transpose()
+        .map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -191,18 +198,20 @@ mod tests {
     }
 
     #[test]
-    fn test_calculate_transaction_expiration_timestamp() -> KernelResult<()> {
+    fn test_calculate_transaction_expiration_timestamp() -> Result<()> {
         // No set_transaction_retention_duration
-        let properties = TableProperties::default();
-        let result = calculate_transaction_expiration_timestamp(&properties)?;
+        let properties = std::collections::HashMap::new();
+        let result =
+            calculate_transaction_expiration_timestamp(&TableProperties::new(properties.clone()))?;
         assert_eq!(result, None);
 
         // Test with set_transaction_retention_duration
-        let properties = TableProperties {
-            set_transaction_retention_duration: Some(Duration::from_secs(3600)), // 1 hour
-            ..Default::default()
-        };
-        let result = calculate_transaction_expiration_timestamp(&properties)?;
+        let properties = std::collections::HashMap::from([(
+            "delta.setTransactionRetentionDuration".into(),
+            "1 hour".into(),
+        )]);
+        let result =
+            calculate_transaction_expiration_timestamp(&TableProperties::new(properties.clone()))?;
         assert!(result.is_some());
 
         // The result should be current time minus 1 hour (approximately)
@@ -221,15 +230,13 @@ mod tests {
     #[test]
     fn test_calculate_transaction_expiration_timestamp_edge_cases() {
         // Test with very large retention duration that would overflow
-        let properties = TableProperties {
-            set_transaction_retention_duration: Some(Duration::from_secs(u64::MAX)),
-            ..Default::default()
-        };
-        let result = calculate_transaction_expiration_timestamp(&properties);
-        assert_result_error_with_message(
-            result,
-            "Retention duration exceeds i64 millisecond range",
-        );
+        let properties = std::collections::HashMap::from([(
+            "delta.setTransactionRetentionDuration".into(),
+            "18446744073709551615 seconds".into(),
+        )]);
+        let result =
+            calculate_transaction_expiration_timestamp(&TableProperties::new(properties.clone()));
+        assert_result_error_with_message(result, "18446744073709551615 seconds");
     }
 
     // Mock implementation of RetentionCalculator for testing trait methods
@@ -245,10 +252,10 @@ mod tests {
     }
 
     #[test]
-    fn test_retention_calculator_trait_deleted_file_retention_timestamp() -> KernelResult<()> {
+    fn test_retention_calculator_trait_deleted_file_retention_timestamp() -> Result<()> {
         // Test with default retention
-        let properties = TableProperties::default();
-        let calculator = MockRetentionCalculator::new(properties);
+        let properties = std::collections::HashMap::new();
+        let calculator = MockRetentionCalculator::new(TableProperties::new(properties));
         let result = calculator.deleted_file_retention_timestamp()?;
 
         // Should be current time minus 7 days (approximately)
@@ -259,11 +266,11 @@ mod tests {
         assert!(result > now_ms - seven_days_ms - 1000); // Allow a small 1 second buffer
 
         // Test with custom retention
-        let properties = TableProperties {
-            deleted_file_retention_duration: Some(Duration::from_secs(1800)), // 30 minutes
-            ..Default::default()
-        };
-        let calculator = MockRetentionCalculator::new(properties);
+        let properties = std::collections::HashMap::from([(
+            "delta.deletedFileRetentionDuration".into(),
+            "30 minutes".into(),
+        )]);
+        let calculator = MockRetentionCalculator::new(TableProperties::new(properties));
         let result = calculator.deleted_file_retention_timestamp()?;
 
         let thirty_minutes_ms = 30 * 60 * 1000;
@@ -274,19 +281,19 @@ mod tests {
     }
 
     #[test]
-    fn test_retention_calculator_trait_get_transaction_expiration_timestamp() -> KernelResult<()> {
+    fn test_retention_calculator_trait_get_transaction_expiration_timestamp() -> Result<()> {
         // Test with no transaction retention
-        let properties = TableProperties::default();
-        let calculator = MockRetentionCalculator::new(properties);
+        let properties = std::collections::HashMap::new();
+        let calculator = MockRetentionCalculator::new(TableProperties::new(properties));
         let result = calculator.get_transaction_expiration_timestamp()?;
         assert_eq!(result, None);
 
         // Test with transaction retention
-        let properties = TableProperties {
-            set_transaction_retention_duration: Some(Duration::from_secs(7200)), // 2 hours
-            ..Default::default()
-        };
-        let calculator = MockRetentionCalculator::new(properties);
+        let properties = std::collections::HashMap::from([(
+            "delta.setTransactionRetentionDuration".into(),
+            "2 hours".into(),
+        )]);
+        let calculator = MockRetentionCalculator::new(TableProperties::new(properties));
         let result = calculator.get_transaction_expiration_timestamp()?;
         assert!(result.is_some());
 

@@ -1,7 +1,9 @@
 //! Integration tests for [`Snapshot`] build semantics.
 
 use std::collections::HashMap;
+use std::error::Error as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use delta_kernel::arrow::array::{ArrayRef, Int32Array};
 use delta_kernel::arrow::util::pretty::pretty_format_batches;
@@ -18,7 +20,11 @@ use delta_kernel::snapshot::{
     CheckpointWriteResult, ChecksumWriteResult, IncrementalReplay, SnapshotBuilder,
 };
 use delta_kernel::table_changes::TableChanges;
-use delta_kernel::table_properties::ParseIntervalError;
+use delta_kernel::table_features::TableFeature;
+use delta_kernel::table_properties::{
+    DELETED_FILE_RETENTION_DURATION_PROPERTY, LOG_RETENTION_DURATION_PROPERTY, ParseIntervalError,
+    SET_TRANSACTION_RETENTION_DURATION_PROPERTY, TableProperty, TablePropertyError,
+};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::{
     Engine, Error, KernelError, KernelResult, Result as DeltaResult, Snapshot, Version,
@@ -433,7 +439,7 @@ async fn load_only_snapshot_rejects_metadata_reads_and_log_maintenance(
 #[case(Some(true), Some(false), false)]
 #[case(Some(true), Some(true), true)]
 #[tokio::test]
-async fn row_tracking_configuration_rejects_only_enabled_and_suspended(
+async fn row_tracking_enablement_rejects_only_enabled_and_suspended(
     #[case] enabled: Option<bool>,
     #[case] suspended: Option<bool>,
     #[case] expect_error: bool,
@@ -463,19 +469,26 @@ async fn row_tracking_configuration_rejects_only_enabled_and_suspended(
     metadata["metaData"]["configuration"] = json!(configuration);
     add_commit(table_url.as_str(), store.as_ref(), 1, metadata.to_string()).await?;
 
-    // === Version 1 loads successfully unless row tracking is both enabled and suspended ===
+    // WHEN: version 1 is loaded and its row-tracking state is requested.
     let result = if incremental {
         Snapshot::builder_from(base).build(&engine)
     } else {
         Snapshot::builder_for(table_url).build(&engine)
     };
+    let snapshot = result?;
+    assert_eq!(snapshot.version(), 1);
+    let enabled_state = snapshot
+        .table_configuration()
+        .is_feature_enabled(&TableFeature::RowTracking);
+
+    // THEN: the feature check rejects the inconsistent pair; snapshot loading remains possible.
     if expect_error {
         assert_result_error_with_message(
-            result,
+            enabled_state,
             "Row tracking cannot be enabled and suspended at the same time",
         );
     } else {
-        assert_eq!(result.unwrap().version(), 1);
+        assert_eq!(enabled_state?, enabled.unwrap_or(false));
     }
     Ok(())
 }
@@ -739,21 +752,22 @@ async fn checkpoint_free_snapshot_requires_all_commits_after_its_base(
     "interval 1 day 1 nanosecond foo", Some(ParseIntervalError::ParseIntError("foo".into()))
 )]
 #[case::valid_control("interval 7 days", None)]
-#[case::valid_compound_nanoseconds("interval 1 day 1 nanosecond", None)]
-#[case::valid_signed_nanoseconds("1 microsecond -999 nanoseconds", None)]
+#[case::compound_nanoseconds("interval 1 day 1 nanosecond", None)]
+#[case::signed_nanoseconds("1 microsecond -999 nanoseconds", None)]
 #[case::valid_fractional_seconds("interval 0.0000011 seconds", None)]
 #[case::valid_large_weeks("interval 100000000 weeks", None)]
 #[tokio::test]
-async fn snapshot_and_history_validate_retention_properties(
+async fn snapshot_and_history_preserve_retention_for_typed_validation(
     #[values(
-        "delta.deletedFileRetentionDuration",
-        "delta.logRetentionDuration",
-        "delta.setTransactionRetentionDuration"
+        &DELETED_FILE_RETENTION_DURATION_PROPERTY,
+        &LOG_RETENTION_DURATION_PROPERTY,
+        &SET_TRANSACTION_RETENTION_DURATION_PROPERTY
     )]
-    key: &str,
+    property: &'static TableProperty<Duration>,
     #[case] value: &str,
     #[case] reason: Option<ParseIntervalError>,
 ) -> DeltaResult<()> {
+    let key = property.key();
     // GIVEN: valid CDF-enabled metadata at v0, followed by a replacement retention value at v1
     let (store, engine, table_url) = engine_store_setup("invalid_retention", None);
     let engine = Arc::new(engine);
@@ -790,25 +804,36 @@ async fn snapshot_and_history_validate_retention_properties(
         .build(engine.as_ref());
     let refreshed = Snapshot::builder_from(base.clone()).build(engine.as_ref());
 
-    // THEN: every invalid load preserves its typed parser diagnostic. Valid controls open.
-    let expected = reason.map(|reason| ParseIntervalError::InvalidProperty {
-        key: key.into(),
-        value: value.into(),
-        source: Box::new(reason),
-    });
+    // THEN: loading preserves the value; typed access reports invalid values without defaults.
     for result in [latest, explicit, refreshed] {
-        if let Some(expected) = &expected {
-            let error = result.expect_err("snapshot accepted an invalid retention interval");
+        let snapshot = result?;
+        assert_eq!(snapshot.metadata_configuration().get_raw(key), Some(value));
+        let properties = snapshot.table_properties();
+        let parsed = properties.get(property);
+        if let Some(reason) = &reason {
+            let error = parsed.expect_err("typed access accepted an invalid retention interval");
             let Error::Kernel(kernel_error) = &error else {
-                panic!("unexpected snapshot error: {error}");
+                panic!("expected a kernel property error, got {error:?}");
             };
-            let KernelError::ParseIntervalError(parse_error) = kernel_error.without_backtrace()
+            let KernelError::InvalidTableProperty { source } = kernel_error.without_backtrace()
             else {
-                panic!("unexpected snapshot error: {error}");
+                panic!("expected InvalidTableProperty, got {error:?}");
             };
-            assert_eq!(parse_error, expected);
+            let error = source.downcast_ref::<TablePropertyError>().unwrap();
+            assert_eq!(error.key, key);
+            assert_eq!(error.value, value);
+            assert_eq!(
+                error
+                    .source
+                    .as_ref()
+                    .source()
+                    .unwrap()
+                    .downcast_ref::<ParseIntervalError>()
+                    .unwrap(),
+                reason
+            );
         } else {
-            assert_eq!(result?.metadata_configuration()[key], value);
+            assert!(parsed?.is_some());
         }
     }
 
@@ -823,7 +848,10 @@ async fn snapshot_and_history_validate_retention_properties(
     ] {
         let snapshot = result?;
         assert_eq!(snapshot.version(), 2);
-        assert_eq!(snapshot.metadata_configuration()[key], "interval 30 days");
+        assert_eq!(
+            snapshot.metadata_configuration().get_raw(key),
+            Some("interval 30 days")
+        );
     }
     let scan = TableChanges::try_new(table_url.as_str(), engine.as_ref(), 0, Some(2))?
         .into_scan_builder()
@@ -856,21 +884,9 @@ async fn snapshot_and_history_validate_retention_properties(
         ),
     ];
 
-    // THEN: malformed v1 fails history processing. Fully valid histories succeed.
+    // THEN: historical operations succeed without consuming unrelated retention values.
     for (operation, result) in results {
-        if let Some(expected) = &expected {
-            let error = result.expect_err("history accepted a malformed retention property");
-            let Error::Kernel(kernel_error) = &error else {
-                panic!("unexpected {operation} error: {error}");
-            };
-            let KernelError::ParseIntervalError(parse_error) = kernel_error.without_backtrace()
-            else {
-                panic!("unexpected {operation} error: {error}");
-            };
-            assert_eq!(parse_error, expected, "{operation}");
-        } else {
-            result?;
-        }
+        result.unwrap_or_else(|error| panic!("{operation}: {error}"));
     }
     Ok(())
 }

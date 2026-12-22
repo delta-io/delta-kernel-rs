@@ -438,7 +438,7 @@ async fn every_commit_reports_whether_row_tracking_is_enabled_as_of_it() {
     let row_tracking = Vec::from_iter(
         summaries
             .iter()
-            .map(|summary| summary.table_state().is_row_tracking_enabled()),
+            .map(|summary| summary.table_state().is_row_tracking_enabled().unwrap()),
     );
     assert_eq!(row_tracking, [true, true, false, true]);
 }
@@ -972,7 +972,7 @@ fn adaptive_metadata_table_config() -> TableConfiguration {
     let table_config = MockTableConfigurationBuilder::new()
         .with_protocol(protocol)
         .build();
-    assert!(table_config.is_feature_enabled(&TableFeature::AdaptiveMetadataPreview));
+    assert!(table_config.is_feature_supported(&TableFeature::AdaptiveMetadataPreview));
     table_config
 }
 

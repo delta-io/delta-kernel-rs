@@ -710,10 +710,7 @@ fn typed_metadata_preserves_non_empty_optional_and_container_fields() {
     assert_eq!(actual.description(), Some("description"));
     assert_eq!(actual.created_time(), Some(123));
     assert_eq!(actual.partition_columns(), &["p"]);
-    assert_eq!(
-        actual.configuration().get("key").map(String::as_str),
-        Some("value")
-    );
+    assert_eq!(actual.configuration().get_raw("key"), Some("value"));
 }
 
 #[rstest::rstest]

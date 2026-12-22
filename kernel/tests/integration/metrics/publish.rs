@@ -5,7 +5,8 @@ use std::sync::Arc;
 use delta_kernel::committer::{CommitMetadata, CommitResponse, Committer, PublishMetadata};
 use delta_kernel::metrics::{MetricEvent, PublishOutcome, PublishPhaseOutcome, TableType};
 use delta_kernel::{
-    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, LogPath, Snapshot,
+    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, LogPath, Result,
+    Snapshot,
 };
 use test_utils::{
     CapturingReporter, TestCatalogCommitter, add_staged_commit, engine_store_setup,
@@ -22,7 +23,7 @@ impl Committer for PublishingCommitter {
         engine: &dyn Engine,
         actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
         metadata: CommitMetadata,
-    ) -> KernelResult<CommitResponse> {
+    ) -> Result<CommitResponse> {
         TestCatalogCommitter.commit(engine, actions, metadata)
     }
 

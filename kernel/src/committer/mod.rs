@@ -43,7 +43,7 @@ use url::Url;
 use crate::plans::RelationRef;
 pub use crate::winning_commits::{list_published_commits, merge_published_and_ratified_commits};
 use crate::{
-    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Version,
+    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Result, Version,
     WinningCommits,
 };
 
@@ -76,7 +76,7 @@ pub trait Committer: Send {
         engine: &dyn Engine,
         actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
         commit_metadata: CommitMetadata,
-    ) -> KernelResult<CommitResponse>;
+    ) -> Result<CommitResponse>;
 
     /// Commits `actions`, at the version in `commit_metadata`, using the engine's plan executor.
     ///
@@ -91,10 +91,8 @@ pub trait Committer: Send {
         _engine: &dyn Engine,
         _actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         _commit_metadata: CommitMetadata,
-    ) -> KernelResult<CommitResponse> {
-        Err(KernelError::unsupported(
-            "This committer does not support declarative commits",
-        ))
+    ) -> Result<CommitResponse> {
+        Err(KernelError::unsupported("This committer does not support declarative commits").into())
     }
 
     /// Fetches winning commits starting at a confirmed conflict's rejected version.

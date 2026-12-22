@@ -7,6 +7,9 @@ use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::schema::{MetadataColumnSpec, schema_ref};
+use delta_kernel::table_properties::{
+    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PROPERTY, MATERIALIZED_ROW_ID_COLUMN_NAME_PROPERTY,
+};
 use delta_kernel::transaction::create_table::create_table as kernel_create_table;
 use delta_kernel::transaction::{RowTrackingMetadataColumns, UpdateTableOperation};
 use delta_kernel::{Engine, KernelResult, Snapshot};
@@ -878,13 +881,11 @@ async fn write_context_maps_row_tracking_metadata_to_physical(
     // === Assert physical schema and data ===
     let physical_row_id_name = source_snapshot
         .table_properties()
-        .materialized_row_id_column_name
-        .as_deref()
+        .get(&MATERIALIZED_ROW_ID_COLUMN_NAME_PROPERTY)?
         .expect("row-tracking table must have a materialized Row ID column name");
     let physical_row_commit_version_name = source_snapshot
         .table_properties()
-        .materialized_row_commit_version_column_name
-        .as_deref()
+        .get(&MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PROPERTY)?
         .expect("row-tracking table must have a materialized Row Commit Version column name");
     let expected_physical_names: Vec<_> = write_context
         .physical_data_schema()
@@ -900,13 +901,16 @@ async fn write_context_maps_row_tracking_metadata_to_physical(
     assert_eq!(actual_physical_names, expected_physical_names);
     assert_eq!(
         expected_physical_names[1..],
-        [physical_row_id_name, physical_row_commit_version_name]
+        [
+            physical_row_id_name.as_str(),
+            physical_row_commit_version_name.as_str()
+        ]
     );
     let physical_rows = collect_rows(
         std::slice::from_ref(&physical_batch),
         expected_physical_names[0],
-        physical_row_id_name,
-        physical_row_commit_version_name,
+        &physical_row_id_name,
+        &physical_row_commit_version_name,
     );
     assert_eq!(physical_rows, expected_rows);
 

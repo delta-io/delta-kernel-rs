@@ -26,7 +26,7 @@ use crate::object_store::path::Path;
 use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use crate::schema::{DataType, StructType, schema, schema_ref};
 use crate::unit_test_utils::Action;
-use crate::{Engine, EngineData, KernelError, KernelResult, Result, Snapshot};
+use crate::{Engine, EngineData, KernelError, Result, Snapshot};
 
 struct CheckpointParts {
     sidecar_files: Vec<Url>,
@@ -42,7 +42,7 @@ fn generate_checkpoint_parts(
     writer: &CheckpointWriter,
     engine: &dyn Engine,
     file_actions_per_sidecar_hint: usize,
-) -> KernelResult<CheckpointParts> {
+) -> Result<CheckpointParts> {
     let (data_iter, output_schema) =
         writer.checkpoint_data_with_schema(engine, Default::default())?;
     let iter_state = data_iter.state();
@@ -54,7 +54,12 @@ fn generate_checkpoint_parts(
         Default::default(),
     )?;
 
-    let sidecars_base = writer.snapshot.log_segment().log_root.join("_sidecars/")?;
+    let sidecars_base = writer
+        .snapshot
+        .log_segment()
+        .log_root
+        .join("_sidecars/")
+        .map_err(KernelError::from)?;
     let mut sidecar_files = Vec::new();
     let mut sidecar_index = 1usize;
     loop {
@@ -62,7 +67,9 @@ fn generate_checkpoint_parts(
             SingleSidecarDataIterator::new(splitter.clone(), file_actions_per_sidecar_hint)?
                 .peekable();
         if single_sidecar_iter.peek().is_some() {
-            let sidecar_url = sidecars_base.join(&format!("sidecar_{sidecar_index}.parquet"))?;
+            let sidecar_url = sidecars_base
+                .join(&format!("sidecar_{sidecar_index}.parquet"))
+                .map_err(KernelError::from)?;
             engine
                 .parquet_handler()
                 .write_parquet_file(sidecar_url.clone(), Box::new(single_sidecar_iter))?;

@@ -29,7 +29,7 @@ use delta_kernel::expressions::ColumnName;
 use delta_kernel::last_checkpoint_hint::{HintAction, LastCheckpointHint, LastCheckpointV2};
 use delta_kernel::snapshot::PublicationWatermark;
 use delta_kernel::table_features::TableFeature;
-use delta_kernel::{KernelError, KernelResult, Version};
+use delta_kernel::{KernelError, KernelResult, Result, Version};
 
 use crate::{
     FfiFileStats, FfiSlice, KernelI64Slice, KernelStringSlice, OptionalValue, kernel_string_slice,
@@ -207,7 +207,9 @@ impl<'a> MetadataBacking<'a> {
                 .iter()
                 .map(|value| kernel_string_slice!(value))
                 .collect(),
-            configuration: unsafe { FfiStringMapEntry::from_map_unsafe(source.configuration()) },
+            configuration: unsafe {
+                FfiStringMapEntry::from_entries_unsafe(source.configuration().iter())
+            },
         }
     }
 
@@ -975,8 +977,25 @@ impl FfiStringMapEntry {
     ///
     /// The map must remain valid and unmodified for every use of the returned entries.
     pub(crate) unsafe fn from_map_unsafe(values: &HashMap<String, String>) -> Vec<Self> {
+        unsafe {
+            Self::from_entries_unsafe(
+                values
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )
+        }
+    }
+
+    /// Creates entries borrowing each key and value without copying their bytes.
+    ///
+    /// # Safety
+    ///
+    /// All keys and values must remain valid and unmodified for every use of the returned entries.
+    pub(crate) unsafe fn from_entries_unsafe<'a>(
+        values: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Vec<Self> {
         values
-            .iter()
+            .into_iter()
             .map(|(key, value)| Self {
                 key: kernel_string_slice!(key),
                 value: kernel_string_slice!(value),
@@ -1394,7 +1413,7 @@ impl FfiDeletedRecordCountsHistogram {
 }
 
 impl FfiCrc {
-    pub(crate) unsafe fn try_to_kernel(&self) -> KernelResult<Crc> {
+    pub(crate) unsafe fn try_to_kernel(&self) -> Result<Crc> {
         let txn_id = Option::<&KernelStringSlice>::from(&self.txn_id)
             .map(|value| unsafe { value.try_to_string() })
             .transpose()?;

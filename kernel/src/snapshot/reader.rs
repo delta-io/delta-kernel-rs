@@ -13,7 +13,7 @@ use crate::clustering::ClusteringColumnInfo;
 use crate::engine::CancellableEngine;
 use crate::expressions::ColumnName;
 use crate::log_segment::DomainMetadataMap;
-use crate::{CancellationTokenRef, Engine, KernelResult};
+use crate::{CancellationTokenRef, Engine, KernelError, KernelResult, Result};
 
 /// Reads snapshot metadata with an optional cancellation token.
 ///
@@ -39,12 +39,12 @@ use crate::{CancellationTokenRef, Engine, KernelResult};
 /// nor its token, so callers can use different readers on the same snapshot.
 ///
 /// ```no_run
-/// # use delta_kernel::{CancellationTokenRef, Engine, KernelResult, Snapshot};
+/// # use delta_kernel::{CancellationTokenRef, Engine, Result, Snapshot};
 /// # fn read_metadata(
 /// #     snapshot: &Snapshot,
 /// #     engine: &dyn Engine,
 /// #     token: CancellationTokenRef,
-/// # ) -> KernelResult<()> {
+/// # ) -> Result<()> {
 /// // Read synchronously with the engine's normal behavior.
 /// let domain = snapshot.reader().get_domain_metadata("my-domain", engine)?;
 /// // Share an operation's cancellation scope across related metadata reads.
@@ -133,7 +133,7 @@ impl<'a> SnapshotReader<'a> {
     ///
     /// Each call replaces the reader's token binding. Passing `None` clears an existing binding.
     ///
-    /// Reads return [`crate::KernelError::Cancelled`] when the engine observes cancellation.
+    /// Reads report [`KernelError::Cancelled`] when the engine observes cancellation.
     /// The original token is forwarded unchanged, and getters remain synchronous. This does not
     /// affect snapshot construction, scans, or other readers created from the same snapshot.
     ///
@@ -162,7 +162,7 @@ impl<'a> SnapshotReader<'a> {
         &self,
         application_id: &str,
         engine: &dyn Engine,
-    ) -> KernelResult<Option<i64>> {
+    ) -> Result<Option<i64>> {
         self.read(engine, |snapshot, engine| {
             snapshot.get_app_id_version(application_id, engine)
         })
@@ -201,7 +201,7 @@ impl<'a> SnapshotReader<'a> {
     /// Uses the In-Commit Timestamp (ICT) when enabled, reading commit JSON through `engine` if
     /// needed; otherwise returns the retained commit-file modification time. Returns missing
     /// commit, invalid ICT configuration, read, or cancellation errors.
-    pub fn get_timestamp(&self, engine: &dyn Engine) -> KernelResult<i64> {
+    pub fn get_timestamp(&self, engine: &dyn Engine) -> Result<i64> {
         self.read(engine, Snapshot::get_timestamp)
     }
 
@@ -297,7 +297,7 @@ impl<'a> SnapshotReader<'a> {
     /// commit, invalid or missing ICT, read, or cancellation errors.
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     #[internal_api]
-    pub(crate) fn get_in_commit_timestamp(&self, engine: &dyn Engine) -> KernelResult<Option<i64>> {
+    pub(crate) fn get_in_commit_timestamp(&self, engine: &dyn Engine) -> Result<Option<i64>> {
         self.read(engine, Snapshot::get_in_commit_timestamp)
     }
 
@@ -314,7 +314,7 @@ impl<'a> SnapshotReader<'a> {
     fn ensure_checkpoint_info_supported(&self) -> KernelResult<()> {
         #[cfg(feature = "adaptive-metadata-in-dev")]
         if self.snapshot.has_adaptive_metadata() {
-            return Err(crate::KernelError::unsupported(
+            return Err(KernelError::unsupported(
                 "Checkpoint info does not support adaptive metadata",
             ));
         }
@@ -322,11 +322,14 @@ impl<'a> SnapshotReader<'a> {
     }
 
     /// Binds this reader's token for one getter while leaving the shared snapshot unchanged.
-    fn read<T>(
+    fn read<T, E>(
         &self,
         engine: &dyn Engine,
-        operation: impl FnOnce(&Snapshot, &dyn Engine) -> KernelResult<T>,
-    ) -> KernelResult<T> {
+        operation: impl FnOnce(&Snapshot, &dyn Engine) -> KernelResult<T, E>,
+    ) -> KernelResult<T, E>
+    where
+        E: From<KernelError>,
+    {
         // Log replay ignores the adaptive metadata `checkpoint` action. Writer-only load-only
         // features are rejected too, because load does not check their requirements.
         self.snapshot

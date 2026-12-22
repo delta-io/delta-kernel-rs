@@ -16,6 +16,7 @@ use crate::schema::{
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::schema::{StructField, schema};
+use crate::table_properties::TableProperties;
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
 
@@ -651,7 +652,7 @@ pub(crate) fn visit_metadata_at<'a>(
         schema_string: schema_string.into(),
         partition_columns,
         created_time,
-        configuration,
+        configuration: TableProperties::new(configuration).into(),
     }))
 }
 
@@ -1515,7 +1516,7 @@ mod tests {
             schema_string: r#"{"type":"struct","fields":[{"name":"value","type":"integer","nullable":true,"metadata":{}}]}"#.to_string().into(),
             partition_columns: Vec::new(),
             created_time: Some(1677811175819),
-            configuration,
+            configuration: TableProperties::new(configuration).into(),
         };
         assert_eq!(parsed, expected);
         Ok(())

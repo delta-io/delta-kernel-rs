@@ -740,7 +740,7 @@ pub unsafe extern "C" fn update_table_txn_stats_schema_with_collations(
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<crate::SharedSchema>> {
     let engine = unsafe { engine.as_ref() };
-    let result = crate::panic::catch_panic(|| -> KernelResult<_> {
+    let result = crate::panic::catch_panic(|| -> Result<_> {
         let txn = unsafe { txn.as_ref() }
             .ok_or_else(|| delta_kernel::KernelError::generic("transaction must not be null"))?;
         let collations = unsafe { collations.try_to_strings() }?;

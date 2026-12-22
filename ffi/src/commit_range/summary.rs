@@ -259,13 +259,16 @@ struct CommitSummariesBacking<'a> {
 }
 
 impl<'a> CommitSummariesBacking<'a> {
-    fn try_new(summaries: &'a [CommitSummary]) -> KernelResult<Self> {
+    fn try_new(summaries: &'a [CommitSummary]) -> Result<Self> {
         let summaries: Vec<_> = summaries
             .iter()
             .map(SummaryBacking::try_new)
             .collect::<KernelResult<_>>()?;
         Ok(Self {
-            records: summaries.iter().map(SummaryBacking::as_ffi).collect(),
+            records: summaries
+                .iter()
+                .map(SummaryBacking::as_ffi)
+                .collect::<Result<_>>()?,
             _summaries: summaries,
         })
     }
@@ -309,14 +312,14 @@ impl<'a> SummaryBacking<'a> {
     }
 
     /// Returns a record borrowing this backing storage and its source.
-    fn as_ffi(&self) -> FfiCommitSummary {
+    fn as_ffi(&self) -> Result<FfiCommitSummary> {
         let state = self.source.table_state();
-        FfiCommitSummary {
+        Ok(FfiCommitSummary {
             version: self.source.version(),
             timestamp: self.source.timestamp(),
             partition_columns: unsafe { FfiSlice::new_unsafe(&self.partition_columns) },
             partition_columns_changed: self.source.partition_columns_changed(),
-            row_tracking_enabled: state.is_row_tracking_enabled(),
+            row_tracking_enabled: state.is_row_tracking_enabled()?,
             schema_changes: unsafe { FfiSlice::new_unsafe(&self.schema_changes) },
             has_data_change: self.source.has_data_change().into(),
             num_added_files: self.source.num_added_files().into(),
@@ -331,7 +334,7 @@ impl<'a> SummaryBacking<'a> {
                 .as_deref()
                 .map(|metrics| unsafe { FfiSlice::new_unsafe(metrics) })
                 .into(),
-        }
+        })
     }
 }
 
@@ -413,6 +416,7 @@ mod tests {
     use delta_kernel::engine::sync::SyncEngine;
     use delta_kernel::expressions::ColumnName;
     use delta_kernel::object_store::memory::InMemory;
+    use rstest::rstest;
     use test_utils::add_commit;
 
     use super::*;
@@ -834,12 +838,36 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::duplicate_metadata(
+        [ADD_COLUMN, ADD_COLUMN].join("\n"),
+        FFIKernelError::InvalidProtocolError,
+        "commit v=2: found 2 metaData actions"
+    )]
+    #[case::malformed_row_tracking(
+        UNPARTITION_WITHOUT_ROW_TRACKING.replace(
+            r#""configuration":{}"#,
+            r#""configuration":{"delta.enableRowTracking":"broken"}"#,
+        ),
+        FFIKernelError::GenericError,
+        "Invalid value 'broken' for table property 'delta.enableRowTracking'"
+    )]
     #[tokio::test]
-    async fn range_with_an_invalid_later_commit_calls_no_visitor() {
-        // GIVEN: the range over versions 1 and 2, whose version 1 is valid and whose version 2
-        // holds two metaData actions
-        let invalid = [ADD_COLUMN, ADD_COLUMN].join("\n");
-        let (engine, range) = setup(&[CREATE, WRITE, &invalid], 1).await;
+    async fn range_with_an_invalid_later_commit_calls_no_visitor(
+        #[case] invalid: String,
+        #[case] error_type: FFIKernelError,
+        #[case] message: &str,
+    ) {
+        // GIVEN: version 1 is valid and version 2 has invalid actions or a malformed property.
+        let (engine, range) = setup(
+            &[
+                CREATE_PARTITIONED_WITH_ROW_TRACKING,
+                WRITE_PARTITION,
+                &invalid,
+            ],
+            1,
+        )
+        .await;
 
         // WHEN: the range is summarized
         let (result, visits) = summarize(&range, &engine, Some(state_at(&engine, 0)));
@@ -847,11 +875,7 @@ mod tests {
         // THEN: the call fails before it calls the visitor, which does not receive the summary
         // of version 1 either
         assert!(visits.calls.is_empty());
-        assert_extern_result_error_contains(
-            result,
-            FFIKernelError::InvalidProtocolError,
-            "commit v=2: found 2 metaData actions",
-        );
+        assert_extern_result_error_contains(result, error_type, message);
         unsafe {
             free_commit_range(range);
             free_engine(engine);

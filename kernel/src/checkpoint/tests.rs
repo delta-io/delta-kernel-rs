@@ -57,20 +57,22 @@ fn checkpoint_batches(
     writer: &CheckpointWriter,
     engine: &SyncEngine,
     declarative: bool,
-) -> KernelResult<Vec<RecordBatch>> {
+) -> Result<Vec<RecordBatch>> {
     #[cfg(feature = "declarative-plans")]
     if declarative {
         return crate::unit_test_utils::plans::execute_plan(
             engine,
             writer.declarative_checkpoint_data_plan(engine)?,
-        );
+        )
+        .map_err(Into::into);
     }
     #[cfg(not(feature = "declarative-plans"))]
     let _ = declarative;
     writer
         .checkpoint_data(engine)?
         .map(|batch| batch?.apply_selection_vector()?.try_into_record_batch())
-        .collect()
+        .collect::<KernelResult<_>>()
+        .map_err(Into::into)
 }
 
 fn write_v1_checkpoint(

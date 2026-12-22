@@ -13,7 +13,7 @@
 //! update_table_txn_get_unpartitioned_write_context(txn, engine)
 //! ```
 
-use delta_kernel::KernelResult;
+use delta_kernel::Result;
 use delta_kernel::transaction::Transaction;
 
 use crate::error::{ExternResult, IntoExternResult};
@@ -87,7 +87,7 @@ fn visit_top_level_column_defaults_impl(
     txn: &Transaction,
     engine_context: NullableCvoid,
     visitor: ColumnDefaultVisitor,
-) -> KernelResult<usize> {
+) -> Result<usize> {
     let defaults = txn.top_level_column_defaults()?;
     for (name, column_default) in &defaults {
         let name = name.as_str();

@@ -400,7 +400,7 @@ impl StatsOptions {
     pub(crate) fn json_synthesis_schema(
         &self,
         config: &TableConfiguration,
-    ) -> KernelResult<Option<SchemaRef>> {
+    ) -> Result<Option<SchemaRef>> {
         if !self.synthesize_json {
             return Ok(None);
         }
@@ -1570,10 +1570,7 @@ impl Scan {
         fields(enable_call_frame),
         err
     )]
-    pub fn declarative_metadata_scan_plan(
-        &self,
-        engine: &dyn Engine,
-    ) -> KernelResult<Option<Plan>> {
+    pub fn declarative_metadata_scan_plan(&self, engine: &dyn Engine) -> Result<Option<Plan>> {
         let start = Instant::now();
         let metadata = self.snapshot.table_configuration().metadata();
         let mut report = ScanPlanReport {
@@ -1607,7 +1604,7 @@ impl Scan {
         &self,
         engine: &dyn Engine,
         report: &mut ScanPlanReport,
-    ) -> KernelResult<Option<Plan>> {
+    ) -> Result<Option<Plan>> {
         // TODO(#3609): Support connector-supplied timezone in declarative metadata scans.
         require!(
             !table_requires_timestamp_timezone_support(
@@ -1619,6 +1616,7 @@ impl Scan {
                  declarative_metadata_scan_plan on tables with TIMESTAMP partition columns; \
                  use scan_metadata instead"
             )
+            .into()
         );
         #[cfg(feature = "adaptive-metadata-in-dev")]
         if let Some(checkpoint) = self.snapshot.latest_checkpoint_action(engine)? {
@@ -1626,7 +1624,8 @@ impl Scan {
                 "declarative_metadata_scan_plan does not yet read the adaptiveMetadata \
                  checkpoint action at version {}",
                 checkpoint.version()
-            )));
+            ))
+            .into());
         }
 
         // A statically-unsatisfiable predicate (e.g. `x > 10 AND FALSE`) skips the whole table.
@@ -1643,7 +1642,7 @@ impl Scan {
         report.metadata_planning = planner.report();
         report.metadata_planning.replay_base = Some(replay_base);
         report.metadata_planning.base_version = base_version;
-        result
+        result.map_err(Into::into)
     }
 
     #[cfg(feature = "declarative-plans")]

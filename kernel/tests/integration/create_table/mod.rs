@@ -28,7 +28,10 @@ use delta_kernel::table_features::{
     TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
 };
 use delta_kernel::table_properties::{
-    ParquetCompressionCodec, ParseIntervalError, TableProperties,
+    CHECKPOINT_WRITE_STATS_AS_JSON_PROPERTY, CHECKPOINT_WRITE_STATS_AS_STRUCT_PROPERTY,
+    DELETED_FILE_RETENTION_DURATION_PROPERTY, ENABLE_CHANGE_DATA_FEED_PROPERTY,
+    LOG_RETENTION_DURATION_PROPERTY, PARQUET_COMPRESSION_CODEC_PROPERTY, ParquetCompressionCodec,
+    ParseIntervalError, SET_TRANSACTION_RETENTION_DURATION_PROPERTY,
 };
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::{CreateTableTransaction, create_table};
@@ -100,7 +103,7 @@ async fn test_create_simple_table() -> delta_kernel::Result<()> {
     assert!(protocol.writer_features().is_some_and(|f| f.is_empty()));
 
     // Verify no table properties are set via public API
-    assert_eq!(snapshot.table_properties(), &TableProperties::default());
+    assert!(snapshot.table_properties().is_empty());
 
     // Verify schema field names
     let field_names: Vec<_> = snapshot
@@ -156,7 +159,10 @@ async fn create_table_validates_cdf_column_names(
             .unwrap_post_commit_snapshot();
         assert!(snapshot.schema().contains(column_name));
         assert_eq!(
-            snapshot.table_properties().enable_change_data_feed,
+            snapshot
+                .table_properties()
+                .get(&ENABLE_CHANGE_DATA_FEED_PROPERTY)
+                .unwrap(),
             cdf_enabled.map(|v| v == "true")
         );
     }
@@ -369,7 +375,7 @@ async fn test_create_table_empty_schema_checkpoint_round_trip(
         .table_configuration()
         .metadata()
         .configuration()
-        .get("delta.columnMapping.maxColumnId")
+        .get_raw("delta.columnMapping.maxColumnId")
         .and_then(|v| v.parse::<i64>().ok());
     assert_eq!(max_id, cm_mode.map(|_| 0));
 
@@ -726,7 +732,7 @@ fn test_create_table_with_feature_signal(
         "{feature_name} should be supported"
     );
     assert_eq!(
-        table_config.is_feature_enabled(&feature),
+        table_config.is_feature_enabled(&feature).unwrap(),
         enabled_when_supported,
         "{feature_name}: is_feature_enabled should be {enabled_when_supported}"
     );
@@ -902,11 +908,13 @@ fn test_compound_retention_round_trips_after_create_and_update() -> delta_kernel
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let properties = snapshot.table_properties();
     assert_eq!(
-        properties.log_retention_duration,
+        properties.get(&LOG_RETENTION_DURATION_PROPERTY).unwrap(),
         Some(Duration::from_secs(30 * 86_400))
     );
     assert_eq!(
-        properties.deleted_file_retention_duration,
+        properties
+            .get(&DELETED_FILE_RETENTION_DURATION_PROPERTY)
+            .unwrap(),
         Some(Duration::from_secs(169 * 3_600))
     );
 
@@ -928,11 +936,15 @@ fn test_compound_retention_round_trips_after_create_and_update() -> delta_kernel
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let properties = snapshot.table_properties();
     assert_eq!(
-        properties.deleted_file_retention_duration,
+        properties
+            .get(&DELETED_FILE_RETENTION_DURATION_PROPERTY)
+            .unwrap(),
         Some(Duration::from_secs(191 * 3_600))
     );
     assert_eq!(
-        properties.set_transaction_retention_duration,
+        properties
+            .get(&SET_TRANSACTION_RETENTION_DURATION_PROPERTY)
+            .unwrap(),
         Some(Duration::new(60, 123_456_000))
     );
     Ok(())
@@ -1034,20 +1046,30 @@ fn test_create_and_alter_retention_ordering_uses_whole_milliseconds(
     ];
     let assert_precision = |snapshot: &Snapshot| {
         assert_eq!(
-            snapshot.table_properties().log_retention_duration,
+            snapshot
+                .table_properties()
+                .get(&LOG_RETENTION_DURATION_PROPERTY)
+                .unwrap(),
             Some(Duration::from_micros(log_micros))
         );
         assert_eq!(
-            snapshot.table_properties().deleted_file_retention_duration,
+            snapshot
+                .table_properties()
+                .get(&DELETED_FILE_RETENTION_DURATION_PROPERTY)
+                .unwrap(),
             Some(Duration::from_micros(deleted_micros))
         );
         assert_eq!(
-            snapshot.metadata_configuration()["delta.logRetentionDuration"],
-            log
+            snapshot
+                .metadata_configuration()
+                .get_raw("delta.logRetentionDuration"),
+            Some(log.as_str())
         );
         assert_eq!(
-            snapshot.metadata_configuration()["delta.deletedFileRetentionDuration"],
-            deleted
+            snapshot
+                .metadata_configuration()
+                .get_raw("delta.deletedFileRetentionDuration"),
+            Some(deleted.as_str())
         );
     };
 
@@ -1106,9 +1128,12 @@ fn test_create_table_with_checkpoint_stats_properties(
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let tp = snapshot.table_properties();
-    assert_eq!(tp.checkpoint_write_stats_as_json, Some(write_stats_as_json));
     assert_eq!(
-        tp.checkpoint_write_stats_as_struct,
+        tp.get(&CHECKPOINT_WRITE_STATS_AS_JSON_PROPERTY).unwrap(),
+        Some(write_stats_as_json)
+    );
+    assert_eq!(
+        tp.get(&CHECKPOINT_WRITE_STATS_AS_STRUCT_PROPERTY).unwrap(),
         Some(write_stats_as_struct)
     );
 
@@ -1146,13 +1171,19 @@ fn create_table_compression_codec_round_trips(
             .table_configuration()
             .metadata()
             .configuration()
-            .get(property),
-        Some(&value)
+            .get_raw(property),
+        Some(value.as_str())
     );
     let properties = snapshot.table_properties();
-    assert_eq!(properties.parquet_compression_codec, Some(expected));
-    assert_eq!(properties.compression_codec_or_default(), expected);
-    assert!(!properties.unknown_properties.contains_key(property));
+    assert_eq!(
+        properties.get(&PARQUET_COMPRESSION_CODEC_PROPERTY).unwrap(),
+        Some(expected)
+    );
+    assert_eq!(
+        properties.get_or_default(&PARQUET_COMPRESSION_CODEC_PROPERTY)?,
+        Some(expected)
+    );
+    assert!(!properties.unknown_properties().contains_key(property));
 
     Ok(())
 }
@@ -1207,7 +1238,7 @@ fn test_create_table_with_enablement_property(
         "{property}={value}: feature supported should be {expect_enabled}"
     );
     assert_eq!(
-        table_config.is_feature_enabled(&feature),
+        table_config.is_feature_enabled(&feature).unwrap(),
         expect_enabled,
         "{property}={value}: feature enabled should be {expect_enabled}"
     );

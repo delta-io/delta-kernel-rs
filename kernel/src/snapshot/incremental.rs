@@ -1023,8 +1023,7 @@ mod tests {
         assert_eq!(
             updated
                 .metadata_configuration()
-                .get("skip_new_checkpoints")
-                .map(String::as_str),
+                .get_raw("skip_new_checkpoints"),
             Some("true")
         );
         assert_eq!(
@@ -1915,7 +1914,7 @@ mod tests {
         assert_eq!(
             snapshot_v3
                 .table_properties()
-                .unknown_properties
+                .unknown_properties()
                 .get("delta.myKey"),
             Some(&"myValue".to_string())
         );
@@ -1938,7 +1937,7 @@ mod tests {
         assert_eq!(
             updated
                 .table_properties()
-                .unknown_properties
+                .unknown_properties()
                 .get("delta.myKey"),
             Some(&"myValue".to_string())
         );
@@ -2002,7 +2001,7 @@ mod tests {
         assert_eq!(
             snapshot_v3
                 .table_properties()
-                .unknown_properties
+                .unknown_properties()
                 .get("delta.myKey"),
             Some(&"myValue".to_string())
         );
@@ -2026,7 +2025,7 @@ mod tests {
         assert_eq!(
             updated
                 .table_properties()
-                .unknown_properties
+                .unknown_properties()
                 .get("delta.myKey"),
             Some(&"myValue".to_string())
         );

@@ -1,35 +1,24 @@
 //! Shared registry of known `delta.*` table properties for CREATE and UPDATE.
 //!
-//! Canonical names, create/update access, and value validators live here so both builders share
-//! case-insensitive key matching and value checks. Feature signals (`delta.feature.*`) are handled
-//! by create-table separately and are rejected on update.
+//! Both builders share authoring policy, case-insensitive key matching, and value validators.
+//! The property catalog supplies canonical keys and retention defaults; this registry determines
+//! which values each builder can set. Feature signals (`delta.feature.*`) are handled by
+//! create-table separately and are rejected on update.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
-use super::deserialize::{parse_bool, parse_column_names, parse_positive_int};
+use super::catalog::*;
+use super::collection::TableProperties;
+use super::definition::{TableProperty, parse_retention_interval};
 use super::interval::{ParseIntervalError, parse_interval};
 use super::{
-    APPEND_ONLY, AUTO_COMPACT, CHECKPOINT_INTERVAL, CHECKPOINT_POLICY,
-    CHECKPOINT_WRITE_STATS_AS_JSON, CHECKPOINT_WRITE_STATS_AS_STRUCT, COLUMN_MAPPING_MAX_COLUMN_ID,
-    COLUMN_MAPPING_MODE, CheckpointPolicy, DATA_SKIPPING_NUM_INDEXED_COLS,
-    DATA_SKIPPING_STATS_COLUMNS, DELETED_FILE_RETENTION_DURATION, DELTA_PROPERTY_PREFIX,
-    DataSkippingNumIndexedCols, ENABLE_CHANGE_DATA_FEED, ENABLE_DELETION_VECTORS,
-    ENABLE_EXPIRED_LOG_CLEANUP, ENABLE_ICEBERG_COMPAT_V1, ENABLE_ICEBERG_COMPAT_V2,
-    ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4, ENABLE_IN_COMMIT_TIMESTAMPS,
-    ENABLE_ROW_TRACKING, ENABLE_TYPE_WIDENING, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
-    IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, ISOLATION_LEVEL, LOG_RETENTION_DURATION,
-    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME, OPTIMIZE_WRITE,
-    PARQUET_COMPRESSION_CODEC, PARQUET_FORMAT_VERSION, ParquetCompressionCodec,
-    RANDOM_PREFIX_LENGTH, RANDOMIZE_FILE_PREFIXES, ROW_TRACKING_SUSPENDED,
-    SET_TRANSACTION_RETENTION_DURATION, TARGET_FILE_SIZE, TUNE_FILE_SIZES_FOR_REWRITES,
+    DELETED_FILE_RETENTION_DURATION, DELTA_PROPERTY_PREFIX, LOG_RETENTION_DURATION,
     strip_check_constraint_prefix,
 };
-use crate::table_features::{ColumnMappingMode, SET_TABLE_FEATURE_SUPPORTED_PREFIX};
+use crate::table_features::SET_TABLE_FEATURE_SUPPORTED_PREFIX;
 use crate::{KernelError, KernelResult};
-
-/// Spark / protocol defaults used when a retention key is absent from the table properties.
-pub(crate) const DEFAULT_LOG_RETENTION_DURATION: &str = "interval 30 days";
-pub(crate) const DEFAULT_DELETED_FILE_RETENTION_DURATION: &str = "interval 1 week";
 
 #[derive(Debug)]
 enum InvalidPropertyError {
@@ -39,6 +28,24 @@ enum InvalidPropertyError {
 
 /// Checks the supplied property value.
 type PropertyValidator = fn(&str) -> Result<(), InvalidPropertyError>;
+
+impl From<ParseIntervalError> for InvalidPropertyError {
+    fn from(value: ParseIntervalError) -> Self {
+        Self::InvalidInterval(value)
+    }
+}
+
+// Write validation discards the parsed value while sharing the typed definition's parser.
+macro_rules! validated_property {
+    ($access:ident, $property:ident) => {
+        $access($property.key(), |value| {
+            $property
+                .parse(value)
+                .map(|_| ())
+                .map_err(|_| InvalidPropertyError::InvalidValue)
+        })
+    };
+}
 
 /// Determines which table builders may set a property and how they check the supplied value.
 #[derive(Clone, Copy)]
@@ -84,61 +91,67 @@ const fn recognized(key: &'static str) -> TablePropertyDef {
 }
 
 const EDITABLE_CONFIG_PROPERTIES: &[TablePropertyDef] = &[
-    editable(CHECKPOINT_WRITE_STATS_AS_JSON, validate_bool),
-    editable(CHECKPOINT_WRITE_STATS_AS_STRUCT, validate_bool),
+    validated_property!(editable, CHECKPOINT_WRITE_STATS_AS_JSON_PROPERTY),
+    validated_property!(editable, CHECKPOINT_WRITE_STATS_AS_STRUCT_PROPERTY),
+    validated_property!(editable, DATA_SKIPPING_NUM_INDEXED_COLS_PROPERTY),
+    validated_property!(editable, DATA_SKIPPING_STATS_COLUMNS_PROPERTY),
+    editable(LOG_RETENTION_DURATION_PROPERTY.key(), validate_interval),
     editable(
-        DATA_SKIPPING_NUM_INDEXED_COLS,
-        validate_data_skipping_num_indexed_cols,
+        DELETED_FILE_RETENTION_DURATION_PROPERTY.key(),
+        validate_interval,
     ),
-    editable(DATA_SKIPPING_STATS_COLUMNS, validate_column_names),
-    editable(LOG_RETENTION_DURATION, validate_interval),
-    editable(DELETED_FILE_RETENTION_DURATION, validate_interval),
-    editable(ENABLE_EXPIRED_LOG_CLEANUP, validate_bool),
-    editable(CHECKPOINT_INTERVAL, validate_positive_int),
-    editable(PARQUET_COMPRESSION_CODEC, validate_compression_codec),
-    editable(SET_TRANSACTION_RETENTION_DURATION, validate_interval),
-    editable(PARQUET_FORMAT_VERSION, validate_parquet_format_version),
+    validated_property!(editable, ENABLE_EXPIRED_LOG_CLEANUP_PROPERTY),
+    validated_property!(editable, CHECKPOINT_INTERVAL_PROPERTY),
+    validated_property!(editable, PARQUET_COMPRESSION_CODEC_PROPERTY),
+    editable(
+        SET_TRANSACTION_RETENTION_DURATION_PROPERTY.key(),
+        validate_interval,
+    ),
+    editable(
+        PARQUET_FORMAT_VERSION_PROPERTY.key(),
+        validate_parquet_format_version,
+    ),
 ];
 
 /// Feature-enablement properties accepted on CREATE. UPDATE rejects them until protocol
 /// preparation can upgrade the table.
 const FEATURE_ENABLEMENT_PROPERTIES: &[TablePropertyDef] = &[
-    create_only(APPEND_ONLY, validate_bool),
-    create_only(COLUMN_MAPPING_MODE, validate_column_mapping_mode),
-    create_only(ENABLE_CHANGE_DATA_FEED, validate_bool),
-    create_only(ENABLE_DELETION_VECTORS, validate_bool),
-    create_only(ENABLE_TYPE_WIDENING, validate_bool),
-    create_only(ENABLE_ICEBERG_COMPAT_V2, validate_bool),
-    create_only(ENABLE_ICEBERG_COMPAT_V3, validate_bool),
+    validated_property!(create_only, APPEND_ONLY_PROPERTY),
+    validated_property!(create_only, COLUMN_MAPPING_MODE_PROPERTY),
+    validated_property!(create_only, ENABLE_CHANGE_DATA_FEED_PROPERTY),
+    validated_property!(create_only, ENABLE_DELETION_VECTORS_PROPERTY),
+    validated_property!(create_only, ENABLE_TYPE_WIDENING_PROPERTY),
+    validated_property!(create_only, ENABLE_ICEBERG_COMPAT_V2_PROPERTY),
+    validated_property!(create_only, ENABLE_ICEBERG_COMPAT_V3_PROPERTY),
     #[cfg(feature = "adaptive-metadata-in-dev")]
-    create_only(ENABLE_ICEBERG_NATIVE_V4, validate_bool),
-    create_only(CHECKPOINT_POLICY, validate_checkpoint_policy),
-    create_only(ENABLE_ROW_TRACKING, validate_bool),
-    create_only(ENABLE_IN_COMMIT_TIMESTAMPS, validate_bool),
+    validated_property!(create_only, ENABLE_ICEBERG_NATIVE_V4_PROPERTY),
+    validated_property!(create_only, CHECKPOINT_POLICY_PROPERTY),
+    validated_property!(create_only, ENABLE_ROW_TRACKING_PROPERTY),
+    validated_property!(create_only, ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY),
     // Known enablement keys that CREATE does not accept today.
-    recognized(ENABLE_ICEBERG_COMPAT_V1),
+    recognized(ENABLE_ICEBERG_COMPAT_V1_PROPERTY.key()),
     #[cfg(not(feature = "adaptive-metadata-in-dev"))]
-    recognized(ENABLE_ICEBERG_NATIVE_V4),
+    recognized(ENABLE_ICEBERG_NATIVE_V4_PROPERTY.key()),
 ];
 
 /// Kernel-managed keys. Writers must not set these directly.
 const KERNEL_MANAGED_PROPERTIES: &[TablePropertyDef] = &[
-    recognized(COLUMN_MAPPING_MAX_COLUMN_ID),
-    recognized(MATERIALIZED_ROW_ID_COLUMN_NAME),
-    recognized(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME),
-    recognized(IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION),
-    recognized(IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP),
-    recognized(ROW_TRACKING_SUSPENDED),
+    recognized(COLUMN_MAPPING_MAX_COLUMN_ID_PROPERTY.key()),
+    recognized(MATERIALIZED_ROW_ID_COLUMN_NAME_PROPERTY.key()),
+    recognized(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PROPERTY.key()),
+    recognized(IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION_PROPERTY.key()),
+    recognized(IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP_PROPERTY.key()),
+    recognized(ROW_TRACKING_SUSPENDED_PROPERTY.key()),
 ];
 
 const OTHER_RECOGNIZED_PROPERTIES: &[TablePropertyDef] = &[
-    recognized(AUTO_COMPACT),
-    recognized(OPTIMIZE_WRITE),
-    recognized(ISOLATION_LEVEL),
-    recognized(RANDOMIZE_FILE_PREFIXES),
-    recognized(RANDOM_PREFIX_LENGTH),
-    recognized(TARGET_FILE_SIZE),
-    recognized(TUNE_FILE_SIZES_FOR_REWRITES),
+    recognized(AUTO_COMPACT_PROPERTY.key()),
+    recognized(OPTIMIZE_WRITE_PROPERTY.key()),
+    recognized(ISOLATION_LEVEL_PROPERTY.key()),
+    recognized(RANDOMIZE_FILE_PREFIXES_PROPERTY.key()),
+    recognized(RANDOM_PREFIX_LENGTH_PROPERTY.key()),
+    recognized(TARGET_FILE_SIZE_PROPERTY.key()),
+    recognized(TUNE_FILE_SIZES_FOR_REWRITES_PROPERTY.key()),
 ];
 
 /// All known `delta.*` properties, grouped by ownership.
@@ -186,6 +199,11 @@ pub(crate) fn canonicalize_property_batch_for_update(
     canonicalize_property_batch(batch, PropertySetOperation::Update)
 }
 
+/// Resolves an editable UPDATE key without parsing a value.
+pub(crate) fn canonicalize_property_key_for_update(key: String) -> KernelResult<String> {
+    canonicalize_property_key(key, PropertySetOperation::Update)
+}
+
 /// Validates the values of merged, canonicalized CREATE properties.
 pub(crate) fn validate_property_values_for_create(
     properties: &HashMap<String, String>,
@@ -213,26 +231,37 @@ pub(crate) fn validate_log_and_deleted_file_retention(
 }
 
 /// UPDATE variant of [`validate_log_and_deleted_file_retention`] that checks the retention pair
-/// resulting from applying `validated_adds` on top of `existing`.
+/// resulting from applying additions and removals to `existing`.
 ///
-/// Runs when the update sets either log or deleted-file retention. Unchanged values in the pair
+/// Runs when the update changes either log or deleted-file retention. Unchanged values in the pair
 /// may use syntax supported for stored intervals.
-pub(crate) fn validate_retention_for_property_adds(
-    existing: &HashMap<String, String>,
+pub(crate) fn validate_retention_for_property_changes(
+    existing: &TableProperties,
     validated_adds: &HashMap<String, String>,
+    removals: &HashSet<String>,
 ) -> KernelResult<()> {
-    let sets_log = validated_adds.contains_key(LOG_RETENTION_DURATION);
-    let sets_deleted = validated_adds.contains_key(DELETED_FILE_RETENTION_DURATION);
+    let sets_log = validated_adds.contains_key(LOG_RETENTION_DURATION)
+        || removals.contains(LOG_RETENTION_DURATION);
+    let sets_deleted = validated_adds.contains_key(DELETED_FILE_RETENTION_DURATION)
+        || removals.contains(DELETED_FILE_RETENTION_DURATION);
     if !sets_log && !sets_deleted {
         return Ok(());
     }
 
-    let mut resulting = existing.clone();
-    resulting.extend(
-        validated_adds
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone())),
-    );
+    let resulting = [LOG_RETENTION_DURATION, DELETED_FILE_RETENTION_DURATION]
+        .into_iter()
+        .filter_map(|key| {
+            validated_adds
+                .get(key)
+                .map(String::as_str)
+                .or_else(|| {
+                    (!removals.contains(key))
+                        .then(|| existing.get_raw(key))
+                        .flatten()
+                })
+                .map(|value| (key.to_owned(), value.to_owned()))
+        })
+        .collect();
     check_log_and_deleted_file_retention(&resulting, PropertySetOperation::Update)
 }
 
@@ -426,35 +455,34 @@ fn canonicalize_property_batch(
 }
 
 /// Checks that log retention is at least deleted-file retention, resolving absent keys to the
-/// protocol defaults. Errors are built for `operation`.
+/// definition defaults. Errors are built for `operation`.
 fn check_log_and_deleted_file_retention(
     table_properties: &HashMap<String, String>,
     operation: PropertySetOperation,
 ) -> KernelResult<()> {
     let (log_raw, log) = retention_or_default(
         table_properties,
-        LOG_RETENTION_DURATION,
-        DEFAULT_LOG_RETENTION_DURATION,
+        &LOG_RETENTION_DURATION_PROPERTY,
         operation,
     )?;
     let (deleted_raw, deleted) = retention_or_default(
         table_properties,
-        DELETED_FILE_RETENTION_DURATION,
-        DEFAULT_DELETED_FILE_RETENTION_DURATION,
+        &DELETED_FILE_RETENTION_DURATION_PROPERTY,
         operation,
     )?;
 
     if log.as_millis() < deleted.as_millis() {
-        let log_present = table_properties.contains_key(LOG_RETENTION_DURATION);
-        let message = if log_present {
+        let log_label = retention_value_label(log_raw, log);
+        let deleted_label = retention_value_label(deleted_raw, deleted);
+        let message = if log_raw.is_some() {
             format!(
-                "The table property {LOG_RETENTION_DURATION}({log_raw}) needs to be greater than \
-                 or equal to {DELETED_FILE_RETENTION_DURATION}({deleted_raw})."
+                "The table property {LOG_RETENTION_DURATION}({log_label}) needs to be greater than \
+                 or equal to {DELETED_FILE_RETENTION_DURATION}({deleted_label})."
             )
         } else {
             format!(
-                "The table property {DELETED_FILE_RETENTION_DURATION}({deleted_raw}) needs to be \
-                 less than or equal to {LOG_RETENTION_DURATION}({log_raw})."
+                "The table property {DELETED_FILE_RETENTION_DURATION}({deleted_label}) needs to be \
+                 less than or equal to {LOG_RETENTION_DURATION}({log_label})."
             )
         };
         return Err(operation.error(message));
@@ -462,66 +490,42 @@ fn check_log_and_deleted_file_retention(
     Ok(())
 }
 
-fn retention_or_default(
-    table_properties: &HashMap<String, String>,
-    key: &str,
-    default: &str,
+fn retention_or_default<'a>(
+    table_properties: &'a HashMap<String, String>,
+    property: &TableProperty<Duration>,
     operation: PropertySetOperation,
-) -> KernelResult<(String, std::time::Duration)> {
-    let Some(raw) = table_properties.get(key) else {
-        let duration = parse_interval(default, false).map_err(|error| {
+) -> KernelResult<(Option<&'a str>, Duration)> {
+    let Some(raw) = table_properties.get(property.key()).map(String::as_str) else {
+        let duration = property.default_value().ok_or_else(|| {
             KernelError::internal_error(format!(
-                "invalid built-in retention default '{default}': {error}"
+                "retention property '{}' has no default",
+                property.key()
             ))
         })?;
-        return Ok((default.to_string(), duration));
+        return Ok((None, duration));
     };
-    // Newly supplied values were validated without nanos. An unchanged stored partner may
-    // contain nanosecond components, so allow those when comparing the resulting pair.
-    let duration = parse_interval(raw, true).map_err(|error| {
-        operation.invalid_value(key, raw, InvalidPropertyError::InvalidInterval(error))
+    let duration = parse_retention_interval(raw).map_err(|error| {
+        operation.invalid_value(
+            property.key(),
+            raw,
+            InvalidPropertyError::InvalidInterval(error),
+        )
     })?;
-    Ok((raw.clone(), duration))
+    Ok((Some(raw), duration))
 }
 
+fn retention_value_label(raw: Option<&str>, value: Duration) -> Cow<'_, str> {
+    raw.map(Cow::Borrowed)
+        .unwrap_or_else(|| format!("{} seconds", value.as_secs()).into())
+}
+
+// Authored retention and Parquet settings use stricter grammars than stored values.
 fn validate_interval(value: &str) -> Result<(), InvalidPropertyError> {
     parse_interval(value, false)
         .map(|_| ())
         .map_err(InvalidPropertyError::InvalidInterval)
 }
 
-fn validate_bool(value: &str) -> Result<(), InvalidPropertyError> {
-    parse_bool(value)
-        .map(|_| ())
-        .ok_or(InvalidPropertyError::InvalidValue)
-}
-
-fn validate_positive_int(value: &str) -> Result<(), InvalidPropertyError> {
-    parse_positive_int(value)
-        .map(|_| ())
-        .ok_or(InvalidPropertyError::InvalidValue)
-}
-
-fn validate_column_names(value: &str) -> Result<(), InvalidPropertyError> {
-    parse_column_names(value)
-        .map(|_| ())
-        .ok_or(InvalidPropertyError::InvalidValue)
-}
-
-fn validate_data_skipping_num_indexed_cols(value: &str) -> Result<(), InvalidPropertyError> {
-    DataSkippingNumIndexedCols::try_from(value)
-        .map(|_| ())
-        .map_err(|_| InvalidPropertyError::InvalidValue)
-}
-
-fn validate_compression_codec(value: &str) -> Result<(), InvalidPropertyError> {
-    value
-        .parse::<ParquetCompressionCodec>()
-        .map(|_| ())
-        .map_err(|_| InvalidPropertyError::InvalidValue)
-}
-
-/// Accepts protocol values `"1.0.0"` and `"2.MINOR.PATCH"` with numeric MINOR/PATCH.
 fn validate_parquet_format_version(value: &str) -> Result<(), InvalidPropertyError> {
     if value == "1.0.0" {
         return Ok(());
@@ -540,30 +544,28 @@ fn validate_parquet_format_version(value: &str) -> Result<(), InvalidPropertyErr
     }
 }
 
-fn validate_column_mapping_mode(value: &str) -> Result<(), InvalidPropertyError> {
-    value
-        .parse::<ColumnMappingMode>()
-        .map(|_| ())
-        .map_err(|_| InvalidPropertyError::InvalidValue)
-}
-
-fn validate_checkpoint_policy(value: &str) -> Result<(), InvalidPropertyError> {
-    value
-        .parse::<CheckpointPolicy>()
-        .map(|_| ())
-        .map_err(|_| InvalidPropertyError::InvalidValue)
-}
-
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
 
+    use super::super::*;
     use super::*;
+    use crate::table_properties::SET_TRANSACTION_RETENTION_DURATION_PROPERTY;
 
     #[rstest]
     #[case::user_prop("app.owner", "kernel", "app.owner")]
     #[case::canonical("delta.checkpointInterval", "10", "delta.checkpointInterval")]
     #[case::case_insensitive("DELTA.checkpointInterval", "10", "delta.checkpointInterval")]
+    #[case::stats_json(
+        "DELTA.CHECKPOINT.WRITESTATSASJSON",
+        "false",
+        "delta.checkpoint.writeStatsAsJson"
+    )]
+    #[case::log_retention(
+        "DELTA.LOGRETENTIONDURATION",
+        "interval 30 days",
+        "delta.logRetentionDuration"
+    )]
     #[case::compression_codec(
         "delta.parquet.compression.codec",
         "zstd",
@@ -613,6 +615,16 @@ mod tests {
     #[rstest]
     #[case::user_prop("app.owner", "kernel", "app.owner")]
     #[case::case_insensitive("DELTA.checkpointInterval", "10", "delta.checkpointInterval")]
+    #[case::stats_json(
+        "DELTA.CHECKPOINT.WRITESTATSASJSON",
+        "false",
+        "delta.checkpoint.writeStatsAsJson"
+    )]
+    #[case::log_retention(
+        "DELTA.LOGRETENTIONDURATION",
+        "interval 30 days",
+        "delta.logRetentionDuration"
+    )]
     #[case::feature_enablement(
         "DELTA.enableDeletionVectors",
         "true",
@@ -638,6 +650,7 @@ mod tests {
 
     #[rstest]
     #[case::unknown("delta.unknownProperty", "true", "Unknown configuration key")]
+    #[case::protocol_version("delta.minReaderVersion", "1", "Unknown configuration key")]
     #[case::not_editable("delta.appendOnly", "true", "Cannot modify the table property")]
     #[case::feature_enablement(
         "delta.enableChangeDataFeed",
@@ -663,6 +676,16 @@ mod tests {
         "delta.enableExpiredLogCleanup",
         "yes",
         "Invalid value 'yes' for table property"
+    )]
+    #[case::invalid_stats_json(
+        "delta.checkpoint.writeStatsAsJson",
+        "yes",
+        "Invalid value 'yes' for table property 'delta.checkpoint.writeStatsAsJson'"
+    )]
+    #[case::nanosecond_log_retention(
+        "delta.logRetentionDuration",
+        "1000 nanoseconds",
+        "Unknown interval unit 'nanoseconds'"
     )]
     #[case::invalid_interval(
         "delta.checkpointInterval",
@@ -712,12 +735,27 @@ mod tests {
         "true",
         "Setting delta property 'delta.unknownProperty' is not supported during CREATE TABLE"
     )]
+    #[case::protocol_version(
+        "delta.minWriterVersion",
+        "2",
+        "Setting delta property 'delta.minWriterVersion' is not supported during CREATE TABLE"
+    )]
     #[case::kernel_managed(
         "delta.columnMapping.maxColumnId",
         "20",
         "Setting delta property 'delta.columnMapping.maxColumnId' is not supported during CREATE TABLE"
     )]
     #[case::invalid_bool("delta.enableDeletionVectors", "yes", "Invalid value 'yes' for")]
+    #[case::invalid_stats_json(
+        "delta.checkpoint.writeStatsAsJson",
+        "yes",
+        "Invalid value 'yes' for 'delta.checkpoint.writeStatsAsJson'"
+    )]
+    #[case::nanosecond_log_retention(
+        "delta.logRetentionDuration",
+        "1000 nanoseconds",
+        "Unknown interval unit 'nanoseconds'"
+    )]
     #[case::invalid_interval(
         "delta.checkpointInterval",
         "abc",
@@ -727,6 +765,31 @@ mod tests {
         "delta.constraints.positive_id",
         "id > 0",
         "Setting CHECK constraint property"
+    )]
+    #[case::column_mapping_mode(
+        "delta.columnMapping.mode",
+        "invalid",
+        "Invalid value 'invalid' for 'delta.columnMapping.mode'"
+    )]
+    #[case::checkpoint_policy(
+        "delta.checkpointPolicy",
+        "invalid",
+        "Invalid value 'invalid' for 'delta.checkpointPolicy'"
+    )]
+    #[case::compression_codec(
+        "delta.parquet.compression.codec",
+        "invalid",
+        "Invalid value 'invalid' for 'delta.parquet.compression.codec'"
+    )]
+    #[case::parquet_version(
+        "delta.parquet.format.version",
+        "3.0.0",
+        "Invalid value '3.0.0' for 'delta.parquet.format.version'"
+    )]
+    #[case::stats_columns(
+        "delta.dataSkippingStatsColumns",
+        "`unterminated",
+        "Invalid value '`unterminated' for 'delta.dataSkippingStatsColumns'"
     )]
     fn create_rejects_unsupported_or_invalid(
         #[case] key: &str,
@@ -813,6 +876,27 @@ mod tests {
     }
 
     #[test]
+    fn required_retention_without_a_stored_value_or_default_reports_the_key() {
+        // GIVEN: an absent retention property whose definition supplies no default.
+        let properties = HashMap::new();
+        let property = &SET_TRANSACTION_RETENTION_DURATION_PROPERTY;
+
+        // WHEN: retention validation requires an effective value from that definition.
+        let error =
+            retention_or_default(&properties, property, PropertySetOperation::Create).unwrap_err();
+
+        // THEN: a definition error identifies the missing property without panicking.
+        assert!(
+            matches!(
+                error.without_backtrace(),
+                KernelError::InternalError(message)
+                    if message.contains(property.key()) && message.contains("has no default")
+            ),
+            "error={error}"
+        );
+    }
+
+    #[test]
     fn retention_check_accepts_defaults_and_valid_pairs() {
         validate_log_and_deleted_file_retention(&HashMap::new()).unwrap();
         validate_log_and_deleted_file_retention(&HashMap::from([
@@ -826,6 +910,14 @@ mod tests {
             ),
         ]))
         .unwrap();
+    }
+
+    #[test]
+    fn create_validation_does_not_insert_absent_defaults() {
+        let properties = canonicalize_property_batch_for_create(HashMap::new()).unwrap();
+        validate_property_values_for_create(&properties).unwrap();
+        validate_log_and_deleted_file_retention(&properties).unwrap();
+        assert!(properties.is_empty());
     }
 
     #[rstest]
@@ -850,7 +942,12 @@ mod tests {
             accepted
         );
         assert_eq!(
-            validate_retention_for_property_adds(&HashMap::new(), &properties).is_ok(),
+            validate_retention_for_property_changes(
+                &TableProperties::default(),
+                &properties,
+                &HashSet::new()
+            )
+            .is_ok(),
             accepted
         );
     }
@@ -872,15 +969,59 @@ mod tests {
 
     #[test]
     fn update_retention_check_skips_when_no_retention_key_is_set() {
-        let existing = HashMap::from([
+        let existing = TableProperties::from(HashMap::from([
             (LOG_RETENTION_DURATION.to_string(), "2 weeks".to_string()),
             (
                 DELETED_FILE_RETENTION_DURATION.to_string(),
                 "INTERVAL 30 DAYS".to_string(),
             ),
-        ]);
+        ]));
         let adds = HashMap::from([("app.owner".to_string(), "kernel".to_string())]);
-        validate_retention_for_property_adds(&existing, &adds).unwrap();
+        validate_retention_for_property_changes(&existing, &adds, &HashSet::new()).unwrap();
+    }
+
+    #[rstest]
+    #[case::remove_malformed_log("invalid", "interval 7 days", LOG_RETENTION_DURATION, true)]
+    #[case::removing_log_exposes_invalid_partner(
+        "invalid",
+        "invalid",
+        LOG_RETENTION_DURATION,
+        false
+    )]
+    #[case::removing_log_violates_pair(
+        "interval 90 days",
+        "interval 60 days",
+        LOG_RETENTION_DURATION,
+        false
+    )]
+    #[case::remove_malformed_deleted(
+        "interval 30 days",
+        "invalid",
+        DELETED_FILE_RETENTION_DURATION,
+        true
+    )]
+    fn retention_check_uses_values_after_removal(
+        #[case] log: &str,
+        #[case] deleted: &str,
+        #[case] removed: &str,
+        #[case] accepted: bool,
+    ) {
+        let existing = TableProperties::from(HashMap::from([
+            (LOG_RETENTION_DURATION.to_owned(), log.to_owned()),
+            (
+                DELETED_FILE_RETENTION_DURATION.to_owned(),
+                deleted.to_owned(),
+            ),
+        ]));
+        assert_eq!(
+            validate_retention_for_property_changes(
+                &existing,
+                &HashMap::new(),
+                &HashSet::from([removed.to_owned()]),
+            )
+            .is_ok(),
+            accepted
+        );
     }
 
     #[rstest]
@@ -913,9 +1054,13 @@ mod tests {
         } else {
             LOG_RETENTION_DURATION
         };
-        let existing = HashMap::from([(existing_key.to_string(), existing_value.to_string())]);
+        let existing = TableProperties::from(HashMap::from([(
+            existing_key.to_string(),
+            existing_value.to_string(),
+        )]));
         let adds = HashMap::from([(key_being_set.to_string(), new_value.to_string())]);
-        let error = validate_retention_for_property_adds(&existing, &adds).unwrap_err();
+        let error =
+            validate_retention_for_property_changes(&existing, &adds, &HashSet::new()).unwrap_err();
         assert!(
             matches!(
                 error.without_backtrace(),
@@ -954,15 +1099,16 @@ mod tests {
 
     #[test]
     fn update_retention_check_uses_existing_log_when_only_deleted_is_set() {
-        let existing = HashMap::from([(
+        let existing = TableProperties::from(HashMap::from([(
             LOG_RETENTION_DURATION.to_string(),
             "interval 3 days".to_string(),
-        )]);
+        )]));
         let adds = HashMap::from([(
             DELETED_FILE_RETENTION_DURATION.to_string(),
             "interval 7 days".to_string(),
         )]);
-        let error = validate_retention_for_property_adds(&existing, &adds).unwrap_err();
+        let error =
+            validate_retention_for_property_changes(&existing, &adds, &HashSet::new()).unwrap_err();
         assert!(
             matches!(
                 error.without_backtrace(),
@@ -1007,7 +1153,7 @@ mod tests {
         #[case] new_log_value: &str,
         #[case] expect_ok: bool,
     ) {
-        let existing: HashMap<String, String> = existing
+        let existing: TableProperties = existing
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect();
@@ -1015,24 +1161,37 @@ mod tests {
             LOG_RETENTION_DURATION.to_string(),
             new_log_value.to_string(),
         )]);
-        let result = validate_retention_for_property_adds(&existing, &adds);
+        let result = validate_retention_for_property_changes(&existing, &adds, &HashSet::new());
         if expect_ok {
             result.unwrap();
         } else {
             let error = result.unwrap_err();
             let expected_deleted = existing
-                .get(DELETED_FILE_RETENTION_DURATION)
-                .map(String::as_str)
-                .unwrap_or(DEFAULT_DELETED_FILE_RETENTION_DURATION);
-            assert!(
-                matches!(
-                    error.without_backtrace(),
-                    KernelError::InvalidTransactionState(message)
-                    if message.contains("needs to be greater than or equal to")
-                        && message.contains(expected_deleted)
-                ),
-                "error={error}"
-            );
+                .get_raw(DELETED_FILE_RETENTION_DURATION)
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| {
+                    format!(
+                        "{} seconds",
+                        DELETED_FILE_RETENTION_DURATION_PROPERTY
+                            .default_value()
+                            .unwrap()
+                            .as_secs()
+                    )
+                    .into()
+                });
+            if expected_deleted.contains("nanoseconds") {
+                assert!(error.to_string().contains("nanoseconds"), "error={error}");
+            } else {
+                assert!(
+                    matches!(
+                        error.without_backtrace(),
+                        KernelError::InvalidTransactionState(message)
+                        if message.contains("needs to be greater than or equal to")
+                            && message.contains(expected_deleted.as_ref())
+                    ),
+                    "error={error}"
+                );
+            }
         }
     }
 

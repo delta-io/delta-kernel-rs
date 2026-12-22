@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use super::catalog::{is_known_stored_property, validate_known_properties};
 use super::definition::{TableProperty, TablePropertyError};
-use crate::{Error, KernelError, Result};
+use crate::expressions::Scalar;
+use crate::schema::DataType;
+use crate::schema::derive_macro_utils::ToDataType;
+use crate::{Error, KernelError, KernelResult, Result};
 
 /// Stored table properties with lazy, cached typed access.
 ///
@@ -28,8 +31,17 @@ use crate::{Error, KernelError, Result};
 /// [`TablePropertyError`] preserving the property key, raw input, and typed parser error.
 ///
 /// Cloning copies raw configuration and starts with empty parse and unknown-property caches.
-/// Operation-specific requirements are checked by consumers; [`Self::validate_known`] explicitly
-/// audits stored values.
+/// Snapshots share this collection through metadata. Operation-specific requirements are checked
+/// by consumers; [`Self::validate_known`] explicitly audits stored values.
+///
+/// ```
+/// use std::collections::HashMap;
+/// use delta_kernel::table_properties::{APPEND_ONLY_PROPERTY, TableProperties};
+///
+/// let properties = TableProperties::new(HashMap::from([("delta.appendOnly".to_owned(), "true".to_owned())]));
+/// assert_eq!(properties.get(&APPEND_ONLY_PROPERTY)?, Some(true));
+/// # Ok::<(), delta_kernel::Error>(())
+/// ```
 #[derive(Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct TableProperties {
@@ -98,6 +110,29 @@ impl<K: Into<String>, V: Into<String>> FromIterator<(K, V)> for TableProperties 
                 .collect(),
             unknown: OnceLock::new(),
         }
+    }
+}
+
+// Metadata stores Arc<TableProperties> so snapshots share parsed values. These adapters keep
+// Metadata's derived schema and Scalar encoding identical to HashMap<String, String>.
+impl ToDataType for Arc<TableProperties> {
+    fn to_data_type() -> DataType {
+        HashMap::<String, String>::to_data_type()
+    }
+}
+
+impl From<Arc<TableProperties>> for Scalar {
+    fn from(properties: Arc<TableProperties>) -> Self {
+        HashMap::<String, String>::from(Arc::unwrap_or_clone(properties)).into()
+    }
+}
+
+impl TryFrom<Scalar> for Arc<TableProperties> {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        HashMap::<String, String>::try_from(value)
+            .map(|configuration| Arc::new(TableProperties::new(configuration)))
     }
 }
 
@@ -292,6 +327,8 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::actions::Metadata;
+    use crate::table_properties::ParquetCompressionCodec::Uncompressed;
     use crate::table_properties::catalog::*;
     use crate::table_properties::definition::{
         InvalidBoolean, InvalidPropertyValue, parse_boolean, parse_nonnegative_u64,
@@ -714,6 +751,143 @@ mod tests {
         }
     }
 
+    #[test]
+    fn metadata_updates_invalidate_caches_without_changing_the_source() {
+        // GIVEN: shared metadata with initialized value and unknown-property caches.
+        let original = Metadata::default()
+            .with_configuration_entry(APPEND_ONLY_PROPERTY.key(), "true")
+            .with_configuration_entry("custom.key", "raw");
+        assert_eq!(
+            original
+                .table_properties()
+                .get(&APPEND_ONLY_PROPERTY)
+                .unwrap(),
+            Some(true)
+        );
+        let unknown = original.table_properties().unknown_properties();
+        let cloned = original.clone();
+        assert!(std::ptr::eq(
+            original.table_properties(),
+            cloned.table_properties()
+        ));
+        assert!(std::ptr::eq(
+            unknown,
+            cloned.table_properties().unknown_properties()
+        ));
+
+        // WHEN: a clone changes a cached property and adds an unknown entry.
+        let changed = cloned
+            .with_configuration_entry(APPEND_ONLY_PROPERTY.key(), "invalid")
+            .with_configuration_entry("custom.new", "new raw");
+
+        // THEN: the changed version reports the new error and unknown set; the source stays valid.
+        assert_eq!(
+            assert_table_property_error::<InvalidBoolean>(
+                &changed
+                    .table_properties()
+                    .get(&APPEND_ONLY_PROPERTY)
+                    .unwrap_err()
+            )
+            .value,
+            "invalid"
+        );
+        assert!(
+            changed
+                .table_properties()
+                .unknown_properties()
+                .contains_key("custom.new")
+        );
+        assert_eq!(
+            original
+                .table_properties()
+                .get(&APPEND_ONLY_PROPERTY)
+                .unwrap(),
+            Some(true)
+        );
+        assert!(
+            !original
+                .table_properties()
+                .unknown_properties()
+                .contains_key("custom.new")
+        );
+
+        // WHEN: removing the invalid property creates another metadata version.
+        let removed =
+            changed.with_configuration_keys_unset([APPEND_ONLY_PROPERTY.key(), "custom.new"]);
+
+        // THEN: stored access observes absence and defaulted access resolves the defined default.
+        assert_eq!(
+            removed
+                .table_properties()
+                .get(&APPEND_ONLY_PROPERTY)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            removed
+                .table_properties()
+                .get_or_default(&APPEND_ONLY_PROPERTY)
+                .unwrap(),
+            Some(false)
+        );
+        assert!(
+            !removed
+                .table_properties()
+                .unknown_properties()
+                .contains_key("custom.new")
+        );
+    }
+
+    #[test]
+    fn metadata_serialization_preserves_raw_values_after_cached_access() {
+        // GIVEN: metadata with an alias, a malformed known value, and an unknown property.
+        let metadata = Metadata::default()
+            .with_configuration_entry(PARQUET_COMPRESSION_CODEC_PROPERTY.key(), "NONE")
+            .with_configuration_entry(LOG_RETENTION_DURATION_PROPERTY.key(), "broken interval")
+            .with_configuration_entry("custom.key", "raw value");
+        let properties = metadata.table_properties();
+        assert_eq!(
+            properties.get(&PARQUET_COMPRESSION_CODEC_PROPERTY).unwrap(),
+            Some(Uncompressed)
+        );
+        assert!(properties.get(&LOG_RETENTION_DURATION_PROPERTY).is_err());
+        properties.unknown_properties();
+
+        // WHEN: the populated caches cross the JSON and scalar metadata boundaries.
+        let json = serde_json::to_value(&metadata).unwrap();
+        assert_eq!(
+            json["configuration"],
+            serde_json::to_value(HashMap::from(properties.clone())).unwrap()
+        );
+        let json_roundtrip: Metadata = serde_json::from_value(json).unwrap();
+        let scalar_roundtrip = Metadata::try_from(Scalar::from(metadata.clone())).unwrap();
+        let binary_roundtrip =
+            bincode::deserialize(&bincode::serialize(&metadata).unwrap()).unwrap();
+
+        // THEN: serialization retains the exact raw map and reconstructed metadata can parse
+        // lazily.
+        for decoded in [json_roundtrip, scalar_roundtrip, binary_roundtrip] {
+            assert_eq!(decoded.configuration(), metadata.configuration());
+            assert_eq!(
+                decoded
+                    .table_properties()
+                    .get(&PARQUET_COMPRESSION_CODEC_PROPERTY)
+                    .unwrap(),
+                Some(Uncompressed)
+            );
+            assert_eq!(
+                assert_table_property_error::<ParseIntervalError>(
+                    &decoded
+                        .table_properties()
+                        .get(&LOG_RETENTION_DURATION_PROPERTY)
+                        .unwrap_err()
+                )
+                .value,
+                "broken interval"
+            );
+        }
+    }
+
     #[rstest]
     #[case::valid("true", Ok(Some(true)))]
     #[case::invalid("invalid", Err(InvalidBoolean))]
@@ -740,33 +914,50 @@ mod tests {
             expected
         );
 
-        // WHEN: cached properties pass through the raw configuration's JSON encoding.
+        // WHEN: cached properties pass through metadata's JSON and scalar encodings.
         let json = serde_json::to_value(&properties).unwrap();
         assert_eq!(json, serde_json::to_value(&configuration).unwrap());
-        let decoded = serde_json::from_value::<TableProperties>(json).unwrap();
+        let shared = Arc::new(properties);
+        let scalar = Scalar::from(shared.clone());
+        let decoded = [
+            serde_json::from_value::<TableProperties>(json).unwrap(),
+            Arc::unwrap_or_clone(Arc::<TableProperties>::try_from(scalar).unwrap()),
+        ];
 
-        // THEN: the encoding preserves the raw map, including invalid and opaque values.
-        assert_eq!(decoded, properties);
-        assert_eq!(decoded.len(), configuration.len());
-        assert!(decoded.contains_key(PROPERTY.key()));
-        assert!(!decoded.contains_key("missing"));
-        assert_eq!(decoded.get_raw(PROPERTY.key()), Some(raw));
-        assert_eq!(decoded.get_raw("missing"), None);
-        assert_eq!(decoded.iter().len(), configuration.len());
+        // THEN: each encoding preserves the raw map, including invalid and opaque values.
         assert_eq!(
-            decoded.iter().collect::<HashMap<_, _>>(),
-            configuration
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str()))
-                .collect(),
+            Arc::<TableProperties>::to_data_type(),
+            HashMap::<String, String>::to_data_type(),
         );
+        for decoded in decoded {
+            assert_eq!(&decoded, shared.as_ref());
+            assert_eq!(decoded.len(), configuration.len());
+            assert!(decoded.contains_key(PROPERTY.key()));
+            assert!(!decoded.contains_key("missing"));
+            assert_eq!(decoded.get_raw(PROPERTY.key()), Some(raw));
+            assert_eq!(decoded.get_raw("missing"), None);
+            assert_eq!(decoded.iter().len(), configuration.len());
+            assert_eq!(
+                decoded.iter().collect::<HashMap<_, _>>(),
+                configuration
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str()))
+                    .collect(),
+            );
+            assert_eq!(
+                decoded
+                    .get(&PROPERTY)
+                    .map_err(|error| { assert_error_source::<InvalidBoolean>(&error).clone() }),
+                expected
+            );
+            assert_eq!(HashMap::<String, String>::from(decoded), configuration);
+        }
         assert_eq!(
-            decoded
+            shared
                 .get(&PROPERTY)
                 .map_err(|error| assert_error_source::<InvalidBoolean>(&error).clone()),
             expected
         );
-        assert_eq!(HashMap::<String, String>::from(decoded), configuration);
     }
 
     #[rstest]

@@ -46,8 +46,8 @@ pub(crate) use writer::try_write_crc_file;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::LastManifestCommit;
 use crate::actions::{Add, DomainMetadata, Metadata, Protocol, SetTransaction};
-use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
-use crate::{KernelError, KernelResult, Version};
+use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY;
+use crate::{Error, KernelError, KernelResult, Result, Version};
 
 // ============================================================================
 // Crc: in-memory representation
@@ -141,7 +141,7 @@ impl Crc {
         #[cfg(feature = "adaptive-metadata-in-dev")] last_manifest_commit_opt: Option<
             LastManifestCommit,
         >,
-    ) -> KernelResult<Self> {
+    ) -> Result<Self> {
         let crc = Self {
             version,
             metadata,
@@ -299,8 +299,8 @@ impl Crc {
     ///
     /// Returns an error for malformed JSON or invalid counts, statistics, or histogram fields.
     #[internal_api]
-    pub(crate) fn try_from_json_bytes(bytes: &[u8], version: Version) -> KernelResult<Self> {
-        let raw: CrcRaw = serde_json::from_slice(bytes)?;
+    pub(crate) fn try_from_json_bytes(bytes: &[u8], version: Version) -> Result<Self> {
+        let raw: CrcRaw = serde_json::from_slice(bytes).map_err(KernelError::from)?;
         // Per the Delta protocol spec, numMetadata and numProtocol MUST be 1 in any CRC file.
         // Reject malformed files at the deserialization boundary so callers can trust the value.
         for (name, value) in [
@@ -310,7 +310,8 @@ impl Crc {
             if value != 1 {
                 return Err(KernelError::generic(format!(
                     "CRC file has invalid {name}: expected 1, got {value}"
-                )));
+                ))
+                .into());
             }
         }
         for (name, value) in [
@@ -320,7 +321,8 @@ impl Crc {
             if value < 0 {
                 return Err(KernelError::generic(format!(
                     "CRC file has invalid {name}: expected a non-negative value, got {value}"
-                )));
+                ))
+                .into());
             }
         }
         let file_stats_state = FileStatsState::Complete(FileStats::try_new(
@@ -357,14 +359,15 @@ impl Crc {
 
 /// Fails for non-`Complete` file stats: a degraded CRC has no well-defined on-disk shape.
 impl TryFrom<&Crc> for CrcRaw {
-    type Error = KernelError;
-    fn try_from(crc: &Crc) -> KernelResult<Self> {
+    type Error = Error;
+    fn try_from(crc: &Crc) -> Result<Self> {
         crc.validate()?;
         let FileStatsState::Complete(stats) = &crc.file_stats_state else {
             return Err(KernelError::ChecksumWriteUnsupported(format!(
                 "Cannot serialize CRC with {:?} file stats",
                 crc.file_stats_state
-            )));
+            ))
+            .into());
         };
         Ok(CrcRaw {
             txn_id: None,
@@ -433,7 +436,7 @@ where
 }
 
 impl Crc {
-    fn validate(&self) -> KernelResult<()> {
+    fn validate(&self) -> Result<()> {
         for (name, value) in [
             ("numDeletedRecordsOpt", self.num_deleted_records_opt),
             ("numDeletionVectorsOpt", self.num_deletion_vectors_opt),
@@ -441,19 +444,20 @@ impl Crc {
             if value.is_some_and(|value| value < 0) {
                 return Err(KernelError::generic(format!(
                     "CRC file has invalid {name}: expected a non-negative value"
-                )));
+                ))
+                .into());
             }
         }
         if self
             .metadata
             .configuration()
-            .get(ENABLE_IN_COMMIT_TIMESTAMPS)
-            .is_some_and(|value| value == "true")
+            .get_effective(&ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY)?
             && self.in_commit_timestamp_opt.is_none()
         {
             return Err(KernelError::generic(
                 "CRC file is missing inCommitTimestampOpt for an ICT-enabled table",
-            ));
+            )
+            .into());
         }
 
         if let Some(files) = &self.all_files {
@@ -462,13 +466,15 @@ impl Crc {
                 return Err(KernelError::generic(format!(
                     "allFiles contains duplicate path {}",
                     add.path
-                )));
+                ))
+                .into());
             }
             if let Some(add) = files.iter().find(|add| add.size < 0) {
                 return Err(KernelError::generic(format!(
                     "allFiles contains negative file size {} for {}",
                     add.size, add.path
-                )));
+                ))
+                .into());
             }
         }
 
@@ -492,7 +498,8 @@ impl Crc {
                     return Err(KernelError::generic(format!(
                         "allFiles/numFiles mismatch: {file_count} != {}",
                         stats.num_files
-                    )));
+                    ))
+                    .into());
                 }
                 let table_size =
                     checked_sum("allFiles table size", files.iter().map(|add| add.size))?;
@@ -500,7 +507,8 @@ impl Crc {
                     return Err(KernelError::generic(format!(
                         "allFiles/tableSizeBytes mismatch: {table_size} != {}",
                         stats.table_size_bytes
-                    )));
+                    ))
+                    .into());
                 }
                 if let Some(histogram) = &stats.file_size_histogram {
                     let mut derived = FileSizeHistogram::create_empty_with_boundaries(
@@ -512,7 +520,8 @@ impl Crc {
                     if &derived != histogram {
                         return Err(KernelError::generic(
                             "allFiles/fileSizeHistogram bins do not match",
-                        ));
+                        )
+                        .into());
                     }
                 }
             }
@@ -549,7 +558,8 @@ impl Crc {
                 if expected.is_some_and(|expected| expected != actual) {
                     return Err(KernelError::generic(format!(
                         "allFiles/{name} mismatch: derived {actual}"
-                    )));
+                    ))
+                    .into());
                 }
             }
             if self
@@ -559,7 +569,8 @@ impl Crc {
             {
                 return Err(KernelError::generic(
                     "allFiles/deletedRecordCountsHistogramOpt bins do not match",
-                ));
+                )
+                .into());
             }
         }
 
@@ -734,13 +745,16 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        Crc, CrcRaw, DeletedRecordCountsHistogram, DomainMetadataState,
-        ENABLE_IN_COMMIT_TIMESTAMPS, FileStats, FileStatsState, SetTransactionState,
+        Crc, CrcRaw, DeletedRecordCountsHistogram, DomainMetadataState, FileStats, FileStatsState,
+        SetTransactionState,
     };
+    use crate::KernelError;
     #[cfg(feature = "adaptive-metadata-in-dev")]
     use crate::actions::LastManifestCommit;
     use crate::actions::{Add, DomainMetadata, Protocol, SetTransaction};
     use crate::table_features::TableFeature;
+    use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
+    use crate::unit_test_utils::assert_kernel_error;
 
     /// A minimal valid protocol for round-trip tests. `Protocol::default()` is `(0, 0)`, which
     /// `try_new` rejects, so a default protocol can't round-trip through serde (deserialization
@@ -1673,25 +1687,33 @@ mod tests {
         Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap();
     }
 
-    #[test]
-    fn de_ict_enabled_metadata_requires_crc_timestamp() {
+    #[rstest]
+    #[case::enabled("true", Some("inCommitTimestampOpt"))]
+    #[case::uppercase_invalid("TRUE", Some("delta.enableInCommitTimestamps"))]
+    #[case::mixed_case_invalid("True", Some("delta.enableInCommitTimestamps"))]
+    #[case::disabled("false", None)]
+    #[case::uppercase_invalid_false("FALSE", Some("delta.enableInCommitTimestamps"))]
+    #[case::invalid("invalid", Some("delta.enableInCommitTimestamps"))]
+    #[case::whitespace(" true ", Some("delta.enableInCommitTimestamps"))]
+    fn de_ict_enablement_controls_crc_timestamp_requirement(
+        #[case] raw: &str,
+        #[case] expected_error: Option<&str>,
+    ) {
+        // GIVEN: the CRC has a stored ICT setting and no timestamp.
         let mut crc: serde_json::Value =
             serde_json::from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
-        crc["metadata"]["configuration"]["delta.enableInCommitTimestamps"] =
-            serde_json::json!("true");
-        let error = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap_err();
-        assert!(
-            error.to_string().contains("inCommitTimestampOpt"),
-            "{error}"
-        );
-    }
+        crc["metadata"]["configuration"][ENABLE_IN_COMMIT_TIMESTAMPS] = serde_json::json!(raw);
 
-    #[test]
-    fn de_ict_enablement_value_is_case_sensitive() {
-        let mut crc: serde_json::Value =
-            serde_json::from_str(&crc_json_with_counts(0, 0, 1, 1)).unwrap();
-        crc["metadata"]["configuration"][ENABLE_IN_COMMIT_TIMESTAMPS] = serde_json::json!("True");
-        Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap();
+        // WHEN: deserialization validates the CRC's state.
+        let result = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0);
+
+        // THEN: enabled values require a timestamp, and invalid settings report their property.
+        if let Some(expected_error) = expected_error {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains(expected_error), "{error}");
+        } else {
+            result.unwrap();
+        }
     }
 
     // ===== protocol validation on the CRC deserialization path =====
@@ -1762,7 +1784,10 @@ mod tests {
         };
         let err = CrcRaw::try_from(&crc).unwrap_err();
         assert!(
-            matches!(err, crate::KernelError::ChecksumWriteUnsupported(_)),
+            matches!(
+                assert_kernel_error(&err).without_backtrace(),
+                KernelError::ChecksumWriteUnsupported(_)
+            ),
             "expected ChecksumWriteUnsupported, got: {err:?}"
         );
     }

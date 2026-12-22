@@ -102,12 +102,6 @@ impl CommitAction {
                 this.table_root.clone(),
                 this.version(),
             )?),
-            (None, Some(metadata)) => {
-                // Partial ranges and descending iteration may not have a protocol.
-                // Still reject invalid retention properties before exposing the commit.
-                metadata.parse_table_properties()?;
-                None
-            }
             _ => None,
         };
         this.protocol_validation(&table_config)?;
@@ -187,7 +181,7 @@ impl CommitAction {
         &mut self,
         table_config: &Option<TableConfiguration>,
         extracted_ict: Option<i64>,
-    ) -> KernelResult<()> {
+    ) -> Result<()> {
         self.timestamp = resolve_commit_timestamp(
             self.version(),
             self.log_path.location.last_modified,
@@ -229,7 +223,7 @@ pub(super) fn resolve_commit_timestamp(
     last_modified: i64,
     table_config: Option<&TableConfiguration>,
     extracted_ict: Option<i64>,
-) -> KernelResult<i64> {
+) -> Result<i64> {
     let Some(table_config) = table_config else {
         return Ok(extracted_ict.unwrap_or(last_modified));
     };
@@ -250,6 +244,7 @@ pub(super) fn resolve_commit_timestamp(
                 "in-commit timestamp is enabled but missing ICT timestamp field in commit",
             ),
         )
+        .into()
     })
 }
 

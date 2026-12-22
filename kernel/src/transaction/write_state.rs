@@ -15,7 +15,10 @@ use crate::schema::{SchemaRef, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{ColumnMappingMode, TableFeature};
 use crate::table_properties::{
-    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME,
+    FILE_TYPE_WRITE_LOCATION_PROPERTY, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PROPERTY, MATERIALIZED_ROW_ID_COLUMN_NAME,
+    MATERIALIZED_ROW_ID_COLUMN_NAME_PROPERTY, RANDOM_PREFIX_LENGTH_PROPERTY,
+    RANDOMIZE_FILE_PREFIXES_PROPERTY,
 };
 use crate::utils::require;
 use crate::{DataType, Expression, KernelError, KernelResult, Result};
@@ -390,28 +393,36 @@ impl WriteState {
         Ok(Arc::new(wire.write_state))
     }
 
-    pub(super) fn new(table_config: &TableConfiguration, stats_columns: Vec<ColumnName>) -> Self {
+    pub(super) fn new(
+        table_config: &TableConfiguration,
+        stats_columns: Vec<ColumnName>,
+    ) -> Result<Self> {
         let props = table_config.table_properties();
-        Self {
+        Ok(Self {
             table_root: table_config.table_root().clone(),
             full_logical_schema: table_config.logical_schema(),
             base_logical_data_schema: table_config.logical_schema_without_partition_columns(),
-            base_physical_data_schema: table_config.physical_write_schema(),
-            materialized_row_id_column_name: props.materialized_row_id_column_name.clone(),
+            base_physical_data_schema: table_config.physical_write_schema()?,
+            materialized_row_id_column_name: props
+                .get(&MATERIALIZED_ROW_ID_COLUMN_NAME_PROPERTY)?,
             materialized_row_commit_version_column_name: props
-                .materialized_row_commit_version_column_name
-                .clone(),
-            row_tracking_enabled: table_config.is_feature_enabled(&TableFeature::RowTracking),
+                .get(&MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME_PROPERTY)?,
+            row_tracking_enabled: table_config.is_feature_enabled(&TableFeature::RowTracking)?,
             iceberg_compat_v3_enabled: table_config
-                .is_feature_enabled(&TableFeature::IcebergCompatV3),
+                .is_feature_enabled(&TableFeature::IcebergCompatV3)?,
             column_mapping_mode: table_config.column_mapping_mode(),
             stats_columns,
             logical_partition_columns: table_config.logical_partition_columns().to_vec(),
-            materialize_partition_columns: table_config.should_materialize_partition_columns(),
-            randomize_file_prefixes: props.should_randomize_file_prefixes(),
-            random_prefix_length: props.random_prefix_length(),
-            file_type_write_location: props.file_type_write_location.clone(),
-        }
+            materialize_partition_columns: table_config.should_materialize_partition_columns()?,
+            randomize_file_prefixes: props.get_effective(&RANDOMIZE_FILE_PREFIXES_PROPERTY)?,
+            random_prefix_length: usize::try_from(
+                props.get_effective(&RANDOM_PREFIX_LENGTH_PROPERTY)?.get(),
+            )
+            .ok()
+            .and_then(NonZero::new)
+            .ok_or_else(|| KernelError::generic("Invalid random prefix length"))?,
+            file_type_write_location: props.get(&FILE_TYPE_WRITE_LOCATION_PROPERTY)?,
+        })
     }
 
     fn generate_logical_to_physical(

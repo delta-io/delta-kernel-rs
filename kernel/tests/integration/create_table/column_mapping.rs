@@ -90,7 +90,9 @@ pub(super) fn assert_column_mapping_config(snapshot: &Snapshot, expected_mode: C
                 "Protocol should support columnMapping feature"
             );
             assert!(
-                table_config.is_feature_enabled(&TableFeature::ColumnMapping),
+                table_config
+                    .is_feature_enabled(&TableFeature::ColumnMapping)
+                    .unwrap(),
                 "ColumnMapping feature should be enabled"
             );
 
@@ -103,9 +105,7 @@ pub(super) fn assert_column_mapping_config(snapshot: &Snapshot, expected_mode: C
             let max_id_str = expected_max_id.to_string();
             let config = table_config.metadata().configuration();
             assert_eq!(
-                config
-                    .get("delta.columnMapping.maxColumnId")
-                    .map(|s| s.as_str()),
+                config.get_raw("delta.columnMapping.maxColumnId"),
                 Some(max_id_str.as_str()),
                 "maxColumnId should equal the largest column mapping id in the schema ({expected_max_id})"
             );
@@ -114,7 +114,7 @@ pub(super) fn assert_column_mapping_config(snapshot: &Snapshot, expected_mode: C
             // No maxColumnId property
             let config = table_config.metadata().configuration();
             assert!(
-                config.get("delta.columnMapping.maxColumnId").is_none(),
+                config.get_raw("delta.columnMapping.maxColumnId").is_none(),
                 "maxColumnId should not be present when column mapping mode is None"
             );
 

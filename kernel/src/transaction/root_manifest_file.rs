@@ -8,7 +8,7 @@ use crate::error::KernelError;
 use crate::log_segment::DomainMetadataMap;
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
-use crate::{Engine, FileMeta, KernelResult, Version, version_as_i64};
+use crate::{Engine, FileMeta, KernelResult, Result, Version, version_as_i64};
 
 /// A pointer to an on-disk root manifest file to be committed as the table's content root via a
 /// `checkpoint` action.
@@ -38,7 +38,7 @@ impl RootManifestFile {
         table_config: &TableConfiguration,
         dm_changes: &[DomainMetadata],
         set_transactions: &[SetTransaction],
-    ) -> KernelResult<CheckpointAction> {
+    ) -> Result<CheckpointAction> {
         let (mut domain_metadata, mut transactions) = self.scan_non_content_metadata(engine)?;
 
         // Domains can be tombstoned, so merging applies removals. The transactions map is keyed by
@@ -240,13 +240,13 @@ mod tests {
     fn compute_at_latest(engine: &SyncEngine, table_root: &url::Url) -> Result<CheckpointAction> {
         let snapshot = Snapshot::builder_for(table_root.clone()).build(engine)?;
         let manifest = root_manifest(table_root, "metadata/root.parquet", 2048, snapshot.clone());
-        Ok(manifest.compute_checkpoint_action(
+        manifest.compute_checkpoint_action(
             engine,
             snapshot.version() + 1,
             snapshot.table_configuration(),
             &[],
             &[],
-        )?)
+        )
     }
 
     #[rstest]

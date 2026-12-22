@@ -151,10 +151,10 @@ struct MetadataInfo<'a> {
     selected_row_index_col_name: Option<&'a String>,
     /// the materializedRowIdColumnName extracted from the table config if row ids are requested,
     /// or None if they are not requested
-    materialized_row_id_column_name: Option<&'a String>,
+    materialized_row_id_column_name: Option<&'a str>,
     /// the materializedRowCommitVersionColumnName extracted from the table config if row commit
     /// versions are requested, or None if they are not requested
-    materialized_row_commit_version_column_name: Option<&'a String>,
+    materialized_row_commit_version_column_name: Option<&'a str>,
 }
 
 /// This validates that we have sensible metadata columns, and that the requested metadata is
@@ -165,7 +165,7 @@ struct MetadataInfo<'a> {
 fn validate_metadata_columns<'a>(
     logical_schema: &'a SchemaRef,
     table_configuration: &'a TableConfiguration,
-) -> KernelResult<MetadataInfo<'a>> {
+) -> Result<MetadataInfo<'a>> {
     let mut metadata_info = MetadataInfo::default();
     let partition_columns = table_configuration.logical_partition_columns();
     for metadata_column in logical_schema.metadata_columns() {
@@ -174,35 +174,37 @@ fn validate_metadata_columns<'a>(
             return Err(KernelError::Schema(format!(
                 "Metadata column names must not match partition columns: {}",
                 metadata_column.name()
-            )));
+            ))
+            .into());
         }
         match metadata_column.get_metadata_column_spec() {
             Some(MetadataColumnSpec::RowIndex) => {
                 metadata_info.selected_row_index_col_name = Some(metadata_column.name());
             }
             Some(MetadataColumnSpec::RowId) => {
-                if table_configuration.table_properties().enable_row_tracking != Some(true) {
-                    return Err(KernelError::unsupported(
-                        "Row ids are not enabled on this table",
-                    ));
+                if !table_configuration.is_feature_enabled(&TableFeature::RowTracking)? {
+                    return Err(
+                        KernelError::unsupported("Row ids are not enabled on this table").into(),
+                    );
                 }
                 let row_id_col = table_configuration
                     .metadata()
                     .configuration()
-                    .get("delta.rowTracking.materializedRowIdColumnName")
+                    .get_raw("delta.rowTracking.materializedRowIdColumnName")
                     .ok_or(KernelError::generic("No delta.rowTracking.materializedRowIdColumnName key found in metadata configuration"))?;
                 metadata_info.materialized_row_id_column_name = Some(row_id_col);
             }
             Some(MetadataColumnSpec::RowCommitVersion) => {
-                if !table_configuration.is_feature_enabled(&TableFeature::RowTracking) {
+                if !table_configuration.is_feature_enabled(&TableFeature::RowTracking)? {
                     return Err(KernelError::unsupported(
                         "Row commit versions are not enabled on this table",
-                    ));
+                    )
+                    .into());
                 }
                 let row_commit_version_col = table_configuration
-                    .table_properties()
-                    .materialized_row_commit_version_column_name
-                    .as_ref()
+                    .metadata()
+                    .configuration()
+                    .get_raw(crate::table_properties::MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME)
                     .ok_or(KernelError::generic(
                         "No delta.rowTracking.materializedRowCommitVersionColumnName key found in \
                          metadata configuration",
@@ -232,7 +234,7 @@ fn build_data_skipping_schemas(
     predicate_column_names_logical: &[ColumnName],
     requested_physical_stats_columns: Option<&[ColumnName]>,
     table_configuration: &TableConfiguration,
-) -> KernelResult<(Option<SchemaRef>, Option<SchemaRef>)> {
+) -> Result<(Option<SchemaRef>, Option<SchemaRef>)> {
     // Narrow the table's typed partition schema to the columns the predicate references. The
     // DataSkippingFilter only needs partition columns that appear in the predicate, and the
     // shared helper forces every field nullable (MapToStruct can yield null for a missing key).
@@ -259,7 +261,7 @@ fn build_data_skipping_schemas(
     // `nullCount` whenever it emits min/max; this check relies on that implementation property.
     let build_stats_schema = |required: Option<&[ColumnName]>,
                               requested: Option<&[ColumnName]>|
-     -> KernelResult<Option<SchemaRef>> {
+     -> Result<Option<SchemaRef>> {
         // Collation bounds alone never yield a stats schema (see the `nullCount` check below).
         let collation_stats =
             table_configuration.physical_collation_stats(&stats.collation_stats, true);
@@ -529,7 +531,8 @@ impl StateInfo {
             if matches!(physical_predicate, PhysicalPredicate::Some(_, _))
                 || !matches!(stats.struct_stats, StructStats::None)
             {
-                table_configuration.physical_stats_columns_set(requested_physical_stats_columns_ref)
+                table_configuration
+                    .physical_stats_columns_set(requested_physical_stats_columns_ref)?
             } else {
                 HashSet::new()
             };
@@ -1348,6 +1351,34 @@ pub(crate) mod tests {
             true, // we did request row indexes
             "some_row_id_col",
             "row_index",
+        );
+    }
+
+    #[rstest]
+    fn row_tracking_metadata_rejects_enabled_and_suspended(
+        #[values(MetadataColumnSpec::RowId, MetadataColumnSpec::RowCommitVersion)]
+        spec: MetadataColumnSpec,
+    ) {
+        // GIVEN: row tracking is both enabled and suspended in stored metadata.
+        let properties = get_string_map(&[
+            ("delta.enableRowTracking", "true"),
+            ("delta.rowTrackingSuspended", "true"),
+        ]);
+
+        // WHEN: a scan requests a row-tracking metadata column.
+        let result = get_state_info(
+            schema_ref! { nullable "id": STRING },
+            vec![],
+            None,
+            ROW_TRACKING_FEATURES,
+            properties,
+            vec![("metadata", spec)],
+        );
+
+        // THEN: the shared enablement check rejects the inconsistent state.
+        assert_result_error_with_message(
+            result,
+            "Row tracking cannot be enabled and suspended at the same time",
         );
     }
 
