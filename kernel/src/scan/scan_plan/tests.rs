@@ -323,9 +323,11 @@ fn declarative_metadata_resolves_complete_sidecar_lists(
         .nodes
         .iter()
         .flat_map(|node| match &node.op {
-            Operator::ScanParquet(scan) => {
-                scan.files.iter().map(|file| file.meta.clone()).collect()
-            }
+            Operator::ScanParquet(scan) => scan
+                .files
+                .iter()
+                .map(|file| file.meta.to_file_meta())
+                .collect(),
             _ => vec![],
         })
         .collect();
@@ -1252,7 +1254,7 @@ async fn scan_compaction_selection_uses_snapshot_table_feature(
             plan.nodes.iter().any(|node| match &node.op {
                 Operator::ScanJson(scan) => scan.files.iter().any(|file| file
                     .meta
-                    .location
+                    .url()
                     .path()
                     .ends_with(".compacted.json")),
                 _ => false,
@@ -1309,7 +1311,7 @@ fn declarative_metadata_reconciles_checkpoint_with_later_commits(
             Operator::ScanJson(scan) =>
                 scan.files
                     .iter()
-                    .any(|f| f.meta.location.path().ends_with(".compacted.json")),
+                    .any(|f| f.meta.url().path().ends_with(".compacted.json")),
             _ => false,
         }),
         compact

@@ -162,7 +162,7 @@ async fn replay_selects_latest_action_without_retention(
             _ => None,
         })
         .flatten()
-        .map(|file| file.meta.size)
+        .map(|file| file.meta.size())
         .sum();
     assert_eq!(report.total_json_bytes, expected_bytes);
     assert_eq!(report.total_parquet_bytes, parquet_bytes);

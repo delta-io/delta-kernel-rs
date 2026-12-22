@@ -158,7 +158,7 @@ mod tests {
                 Operator::ScanJson(scan) => scan.files.as_slice(),
                 _ => &[],
             })
-            .map(|file| file.meta.location.to_string())
+            .map(|file| file.meta.url_text().into_owned())
             .collect();
         assert_eq!(json_paths, commits[(version + 1) as usize..]);
 

@@ -87,13 +87,14 @@ impl ArrowFilePlanExecutor {
         let data = files
             .into_iter()
             .map(move |file| {
+                let meta = FileMeta::from(file.meta);
                 let range_file = RangeFile {
                     io: io.clone(),
-                    meta: file.meta.clone(),
+                    meta: meta.clone(),
                 };
-                let location = file.meta.location.to_string();
-                let small = file.meta.size <= READ_SIZE;
-                let whole = || read_file(io.as_ref(), &file.meta, None);
+                let location = meta.location.to_string();
+                let small = meta.size <= READ_SIZE;
+                let whole = || read_file(io.as_ref(), &meta, None);
                 let batches: Box<dyn KernelResultIterator<ArrowEngineData>> = if parquet {
                     if small {
                         Box::new(parquet_batches(

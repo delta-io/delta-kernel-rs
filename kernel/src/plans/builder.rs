@@ -967,7 +967,7 @@ mod tests {
     /// A single-file scan with one file constant `"p1"` for the `part` column.
     fn one_constant_file(path: &str) -> ScanFile {
         ScanFile {
-            meta: test_file(path),
+            meta: test_file(path).into(),
             file_constants: vec!["p1".into()],
         }
     }

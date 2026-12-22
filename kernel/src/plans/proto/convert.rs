@@ -20,7 +20,7 @@ use crate::expressions::{
 };
 use crate::plans::ir::nodes::{
     Agg, Aggregate, DynamicScan, FileType, Filter, Operator, PrefixSum, Project, RelationRef,
-    ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
+    ScanFile, ScanFileMeta, ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation};
@@ -161,6 +161,16 @@ impl From<&Operator> for proto_plan::Operator {
             Operator::UnionAll(_) => Op::UnionAll(proto_plan::UnionAllNode {}),
         };
         proto_plan::Operator { op: Some(op) }
+    }
+}
+
+impl From<&ScanFileMeta> for proto_plan::FileMeta {
+    fn from(meta: &ScanFileMeta) -> Self {
+        proto_plan::FileMeta {
+            location: meta.url_text().into_owned(),
+            last_modified: meta.last_modified(),
+            size: meta.size(),
+        }
     }
 }
 
@@ -1130,10 +1140,11 @@ mod tests {
         DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
         IndirectDataSkippingPredicateEvaluator,
     };
+    use crate::path::ListingDirectory;
     use crate::plans::ir::nodes::{
         Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, Operator, PrefixSum,
-        Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, UnionAll,
-        Values, WriteJson, WriteParquet,
+        Project, RelationRef, ScanFile, ScanFileMeta, ScanJson, ScanParquet, SemiJoin, StatsAgg,
+        UnionAll, Values, WriteJson, WriteParquet,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::{
@@ -1596,14 +1607,31 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn from_scan_file() {
-        let scan_file = ScanFile {
-            meta: sample_file_meta(),
+    #[rstest::rstest]
+    fn from_scan_file(#[values(false, true)] compact: bool) {
+        // Given equivalent parsed and shared-directory scan metadata.
+        let file = sample_file_meta();
+        let expected = proto_plan::FileMeta::from(&file);
+        let meta = if compact {
+            let directory = ListingDirectory::new("memory:///table/").unwrap();
+            ScanFileMeta::from_listed(
+                directory
+                    .file("part-0.parquet", file.last_modified, file.size)
+                    .unwrap(),
+            )
+        } else {
+            file.into()
+        };
+        let original = ScanFile {
+            meta,
             file_constants: vec![Scalar::Integer(1), Scalar::String("x".into())],
         };
+        // When a cloned plan outlives its original scan metadata.
+        let scan_file = original.clone();
+        drop(original);
         let proto = proto_plan::ScanFile::from(&scan_file);
-        assert!(proto.meta.is_some());
+        // Then location, byte size, timestamp and literal values are preserved.
+        assert_eq!(proto.meta, Some(expected));
         assert_eq!(proto.file_constants.len(), 2);
     }
 

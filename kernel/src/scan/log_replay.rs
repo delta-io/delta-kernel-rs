@@ -2319,7 +2319,7 @@ mod tests {
         let checkpoint_info = test_checkpoint_info();
         let invalid_internal_state = InternalScanState {
             logical_schema: schema.clone(),
-            physical_schema: schema.into(),
+            physical_schema: schema,
             predicate_schema: None, // Missing!
             transform_spec: None,
             column_mapping_mode: ColumnMappingMode::None,
@@ -2353,7 +2353,7 @@ mod tests {
         let schema: SchemaRef = schema_ref! { nullable "id": INTEGER };
         let invalid_internal_state = InternalScanState {
             logical_schema: schema.clone(),
-            physical_schema: schema.into(),
+            physical_schema: schema,
             predicate_schema: None,
             transform_spec: None,
             column_mapping_mode: ColumnMappingMode::None,

@@ -94,11 +94,11 @@ fn json_scan_is_lazy_and_keeps_file_row_order_and_constants() {
     );
     let files = vec![
         ScanFile {
-            meta: first.clone(),
+            meta: first.clone().into(),
             file_constants: vec![10_i64.into()],
         },
         ScanFile {
-            meta: second.clone(),
+            meta: second.clone().into(),
             file_constants: vec![20_i64.into()],
         },
     ];
@@ -379,7 +379,7 @@ fn snappy_parquet_projection_constants_row_indexes_and_footer(#[values(false, tr
         .unwrap(),
     );
     let scan = ScanFile {
-        meta: meta.clone(),
+        meta: meta.clone().into(),
         file_constants: vec![12_i64.into()],
     };
     let plan = PlanBuilder::scan_parquet(vec![scan], &["version"], schema)
