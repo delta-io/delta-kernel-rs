@@ -80,7 +80,8 @@ fn truncate_max_string(s: &str) -> Option<Cow<'_, str>> {
     let char_indices: Vec<(usize, char)> =
         s.char_indices().take(STRING_EXPANSION_LIMIT + 1).collect();
 
-    // The byte-length check above lets through strings of at most 32 multi-byte chars.
+    // A string can exceed 32 bytes and still fit in 32 chars. With fewer than 32 chars,
+    // the search below would be empty and we'd lose the exact max.
     if char_indices.len() <= STRING_PREFIX_LENGTH {
         return Some(Cow::Borrowed(s));
     }
@@ -1362,6 +1363,14 @@ mod tests {
         assert_eq!(
             truncate_max_string(&s32_multibyte).as_deref(),
             Some(s32_multibyte.as_str())
+        );
+
+        // Just over the limit, replace the 33rd character with the tie-breaker.
+        let s33_multibyte = "é".repeat(33);
+        let expected = format!("{}\u{10FFFF}", "é".repeat(32));
+        assert_eq!(
+            truncate_max_string(&s33_multibyte).as_deref(),
+            Some(expected.as_str())
         );
 
         // Long ASCII string - truncated with 0x7F tie-breaker
