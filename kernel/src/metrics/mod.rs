@@ -61,10 +61,11 @@
 //!
 //! # Handler Metrics
 //!
-//! Storage, JSON, and Parquet handler operations emit one event per read or copy operation.
+//! Metered handlers report storage operations and JSON and Parquet reads.
 //! An operation that returns an iterator fires its event when the iterator is exhausted or
 //! dropped. An operation that returns no iterator fires when the call returns. The events are
-//! `StorageListCompleted` / `StorageReadCompleted` / `StorageCopyCompleted` for storage,
+//! `StorageListCompleted` / `StorageReadCompleted` / `StorageCopyCompleted` /
+//! `StorageHeadCompleted` / `StoragePutCompleted` / `StorageDeleteCompleted` for storage,
 //! `JsonReadCompleted` for `JsonHandler::read_json_files`, and `ParquetReadCompleted`
 //! for `ParquetHandler::read_parquet_files`. `DefaultEngine` wraps its three handlers
 //! in [`MeteredStorageHandler`], [`MeteredJsonHandler`], and [`MeteredParquetHandler`]
@@ -73,11 +74,6 @@
 //!
 //! These metrics are standalone and track aggregate handler performance without
 //! correlating to specific Snapshot/Transaction operations.
-//!
-//! REST stores can also emit [`RestRequestCompleted`] per operation by setting
-//! `with_metrics_correlation_id` on the store or `metrics.correlation_id` on the FFI builder.
-//! Use one ID per request and a reporter visible to the asynchronous I/O workers. These
-//! measurements overlap the handler metrics above. Aggregate the two layers separately.
 //!
 //! [`Engine`]: crate::Engine
 
@@ -118,9 +114,9 @@ pub use events::{
     LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricEvent, MetricId,
     ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
     ProtocolMetadataSource, PublishCompleted, PublishOutcome, PublishPhaseMetrics,
-    PublishPhaseOutcome, RestOperation, RestRequestCompleted, ScanMetadataCompleted,
-    SetTransactionLoadSuccess, SnapshotBuildFailure, SnapshotBuildSuccess,
-    SnapshotLoadMetricContext, SnapshotLoadType, StorageCopyCompleted, StorageListCompleted,
+    PublishPhaseOutcome, ScanMetadataCompleted, SetTransactionLoadSuccess, SnapshotBuildFailure,
+    SnapshotBuildSuccess, SnapshotLoadMetricContext, SnapshotLoadType, StorageCopyCompleted,
+    StorageDeleteCompleted, StorageHeadCompleted, StorageListCompleted, StoragePutCompleted,
     StorageReadCompleted, TableType, TransactionCommitFailure, TransactionCommitSuccess,
     emit_json_read_completed, emit_parquet_read_completed,
 };

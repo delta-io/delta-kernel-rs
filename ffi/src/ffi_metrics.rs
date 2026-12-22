@@ -834,17 +834,29 @@ pub struct StorageCopyCompleted {
     pub duration_ns: u64,
 }
 
-/// REST store measurement. All slices are borrowed for the callback only.
-/// See [`delta_kernel::metrics::RestRequestCompleted`] for timing and byte semantics.
+/// A storage metadata lookup completed. `success` records whether the handler returned `Ok`.
 #[repr(C)]
-pub struct RestRequestCompleted {
+pub struct StorageHeadCompleted {
     pub ctx: MetricContext,
-    /// One of get, head, list, put or delete.
-    pub operation: KernelStringSlice,
     pub duration_ns: u64,
-    pub backoff_ns: u64,
-    pub attempts: u64,
+    pub success: bool,
+}
+
+/// A storage put completed. `success` records whether the handler returned `Ok`.
+#[repr(C)]
+pub struct StoragePutCompleted {
+    pub ctx: MetricContext,
+    pub duration_ns: u64,
+    pub success: bool,
+    /// Bytes submitted to the handler, including on failure.
     pub payload_bytes: u64,
+}
+
+/// A storage delete completed. `success` records whether the handler returned `Ok`.
+#[repr(C)]
+pub struct StorageDeleteCompleted {
+    pub ctx: MetricContext,
+    pub duration_ns: u64,
     pub success: bool,
 }
 
@@ -885,7 +897,9 @@ pub enum MetricEvent {
     DeclarativeCheckpointWriteCompleted(DeclarativeCheckpointWriteReport),
     /// Completion of a publish API invocation, including no-ops and errors.
     PublishCompleted(PublishCompleted),
-    RestRequestCompleted(RestRequestCompleted),
+    StorageHeadCompleted(StorageHeadCompleted),
+    StoragePutCompleted(StoragePutCompleted),
+    StorageDeleteCompleted(StorageDeleteCompleted),
 }
 
 fn duration_ns(duration: std::time::Duration) -> u64 {
@@ -1200,24 +1214,41 @@ impl MetricEvent {
                 num_files: *num_files,
                 bytes_read: *bytes_read,
             }),
-            K::RestRequestCompleted(event) => Self::RestRequestCompleted(RestRequestCompleted {
-                ctx: (&event.ctx).into(),
-                operation: {
-                    let label = event.operation.as_ref();
-                    kernel_string_slice!(label)
-                },
-                duration_ns: duration_ns(event.duration),
-                backoff_ns: duration_ns(event.backoff),
-                attempts: event.attempts,
-                payload_bytes: event.payload_bytes,
-                success: event.success,
-            }),
             K::StorageCopyCompleted(kernel::StorageCopyCompleted { ctx, duration }) => {
                 Self::StorageCopyCompleted(StorageCopyCompleted {
                     ctx: ctx.into(),
                     duration_ns: duration_ns(*duration),
                 })
             }
+            K::StorageHeadCompleted(kernel::StorageHeadCompleted {
+                ctx,
+                duration,
+                success,
+            }) => Self::StorageHeadCompleted(StorageHeadCompleted {
+                ctx: ctx.into(),
+                duration_ns: duration_ns(*duration),
+                success: *success,
+            }),
+            K::StoragePutCompleted(kernel::StoragePutCompleted {
+                ctx,
+                duration,
+                success,
+                payload_bytes,
+            }) => Self::StoragePutCompleted(StoragePutCompleted {
+                ctx: ctx.into(),
+                duration_ns: duration_ns(*duration),
+                success: *success,
+                payload_bytes: *payload_bytes,
+            }),
+            K::StorageDeleteCompleted(kernel::StorageDeleteCompleted {
+                ctx,
+                duration,
+                success,
+            }) => Self::StorageDeleteCompleted(StorageDeleteCompleted {
+                ctx: ctx.into(),
+                duration_ns: duration_ns(*duration),
+                success: *success,
+            }),
             K::CheckpointWriteSuccess(kernel::CheckpointWriteSuccess {
                 ctx,
                 version,
@@ -1282,44 +1313,6 @@ mod tests {
 
     use super::*;
     use crate::TryFromStringSlice;
-
-    #[test]
-    fn rest_metrics_preserve_request_context_and_retry_costs() {
-        // GIVEN: a failed REST request with one retry.
-        let ctx = kernel::MetricContext {
-            correlation_id: Some("request".into()),
-            ..kernel::MetricContext::new(kernel::MetricId::new())
-        };
-        let event = kernel::MetricEvent::RestRequestCompleted(kernel::RestRequestCompleted {
-            ctx: ctx.clone(),
-            operation: kernel::RestOperation::Put,
-            duration: Duration::from_nanos(99),
-            backoff: Duration::from_nanos(41),
-            attempts: 2,
-            payload_bytes: 123,
-            success: false,
-        });
-
-        // WHEN: the bridge converts the event during the callback.
-        with_ffi_event(&event, |event| {
-            let MetricEvent::RestRequestCompleted(report) = event else {
-                panic!("expected RestRequestCompleted");
-            };
-            // THEN: the callback can attribute the request and account for its payload and retries.
-            assert_eq!(report.ctx.operation_id.bytes, ctx.operation_id.as_bytes());
-            let id: Option<&KernelStringSlice> = (&report.ctx.correlation_id).into();
-            // SAFETY: both slices borrow from the live source event.
-            unsafe {
-                let operation: &str =
-                    TryFromStringSlice::try_from_slice(&report.operation).unwrap();
-                let request: &str = TryFromStringSlice::try_from_slice(id.unwrap()).unwrap();
-                assert_eq!((operation, request), ("put", "request"));
-            }
-            assert_eq!((report.duration_ns, report.backoff_ns), (99, 41));
-            assert_eq!((report.attempts, report.payload_bytes), (2, 123));
-            assert!(!report.success);
-        });
-    }
 
     #[rstest]
     #[case(kernel::CrcReadFailureReason::NotFound, CrcReadFailureReason::NotFound)]
@@ -2004,6 +1997,26 @@ mod tests {
             };
             assert_eq!(event.resolution_mode, expected_mode);
             assert_eq!(event.duration_ns, expected_duration_ns);
+        });
+    }
+
+    #[test]
+    fn from_kernel_storage_put_preserves_failed_payload() {
+        let id = kernel::MetricId::new();
+        let event = kernel::MetricEvent::StoragePutCompleted(kernel::StoragePutCompleted {
+            ctx: kernel::MetricContext::new(id),
+            duration: Duration::from_nanos(13),
+            success: false,
+            payload_bytes: 42,
+        });
+        with_ffi_event(&event, |ffi| {
+            let MetricEvent::StoragePutCompleted(e) = ffi else {
+                panic!("expected StoragePutCompleted");
+            };
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
+            assert_eq!(e.duration_ns, 13);
+            assert!(!e.success);
+            assert_eq!(e.payload_bytes, 42);
         });
     }
 

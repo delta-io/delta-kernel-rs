@@ -10,15 +10,17 @@ use std::time::Instant;
 use bytes::Bytes;
 use url::Url;
 
-use crate::metrics::events::{StorageCopyCompleted, StorageListCompleted, StorageReadCompleted};
+use crate::metrics::events::{
+    StorageCopyCompleted, StorageDeleteCompleted, StorageHeadCompleted, StorageListCompleted,
+    StoragePutCompleted, StorageReadCompleted,
+};
 use crate::metrics::{MetricId, MetricsIterator, emit_storage_span};
 use crate::{
     CancellationTokenRef, FileMeta, FileSlice, KernelResult, KernelResultIterator, StorageHandler,
 };
 
 /// Decorator over an engine-provided `Arc<dyn StorageHandler>` that emits the kernel's
-/// standard `"storage"` spans on operations that produce metrics. `put`, `head`, and `delete`
-/// are pass-through and emit nothing.
+/// standard `"storage"` spans for each handler operation.
 pub struct MeteredStorageHandler {
     inner: Arc<dyn StorageHandler>,
 }
@@ -57,6 +59,29 @@ fn emit_small_read_span(operation_id: MetricId, start: Instant, result: &KernelR
         num_files,
         bytes_read,
     );
+}
+
+/// Report one handler call, including failures. Only put carries a payload.
+fn metered_call<T>(
+    name: &'static str,
+    payload_bytes: Option<u64>,
+    call: impl FnOnce() -> KernelResult<T>,
+) -> KernelResult<T> {
+    let operation_id = MetricId::new();
+    let start = Instant::now();
+    let result = call();
+    let duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let _span = tracing::span!(
+        tracing::Level::INFO,
+        crate::metrics::events::STORAGE_SPAN,
+        operation_id = %operation_id,
+        report = tracing::field::Empty,
+        name = name,
+        success = result.is_ok(),
+        payload_bytes = payload_bytes,
+        duration_ns = duration_ns,
+    );
+    result
 }
 
 impl StorageHandler for MeteredStorageHandler {
@@ -166,15 +191,19 @@ impl StorageHandler for MeteredStorageHandler {
     }
 
     fn put(&self, path: &Url, data: Bytes, overwrite: bool) -> KernelResult<()> {
-        self.inner.put(path, data, overwrite)
+        metered_call(StoragePutCompleted::NAME, Some(data.len() as u64), || {
+            self.inner.put(path, data, overwrite)
+        })
     }
 
     fn head(&self, path: &Url) -> KernelResult<FileMeta> {
-        self.inner.head(path)
+        metered_call(StorageHeadCompleted::NAME, None, || self.inner.head(path))
     }
 
     fn delete(&self, path: &Url) -> KernelResult<()> {
-        self.inner.delete(path)
+        metered_call(StorageDeleteCompleted::NAME, None, || {
+            self.inner.delete(path)
+        })
     }
 }
 
@@ -215,16 +244,77 @@ mod tests {
             Ok(())
         }
 
-        fn put(&self, _path: &Url, _data: Bytes, _overwrite: bool) -> KernelResult<()> {
-            Ok(())
+        fn put(&self, path: &Url, data: Bytes, overwrite: bool) -> KernelResult<()> {
+            assert_eq!(data, "abc");
+            assert!(!overwrite);
+            self.head(path).map(|_| ())
         }
 
-        fn head(&self, _path: &Url) -> KernelResult<FileMeta> {
-            unreachable!("not exercised in these tests")
+        fn head(&self, path: &Url) -> KernelResult<FileMeta> {
+            self.list_results
+                .iter()
+                .find(|file| &file.location == path)
+                .cloned()
+                .ok_or_else(|| crate::KernelError::generic("missing file"))
         }
 
-        fn delete(&self, _path: &Url) -> KernelResult<()> {
-            Ok(())
+        fn delete(&self, path: &Url) -> KernelResult<()> {
+            self.head(path).map(|_| ())
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::success(true)]
+    #[case::failure(false)]
+    fn storage_calls_report_once_and_preserve_results(#[case] success: bool) {
+        // GIVEN: The inner handler only succeeds for a known path.
+        let (reporter, _guard) = install_capture();
+        let file = fake_file_meta("known");
+        let path = if success {
+            file.location.clone()
+        } else {
+            fake_url()
+        };
+        let storage = MeteredStorageHandler::new(Arc::new(StubStorageHandler {
+            list_results: vec![file],
+            read_results: vec![],
+        }));
+
+        // WHEN: Each operation runs once.
+        let start = Instant::now();
+        let head = storage.head(&path);
+        let put = storage.put(&path, Bytes::from_static(b"abc"), false);
+        let delete = storage.delete(&path);
+        let elapsed = start.elapsed();
+
+        // THEN: The caller receives the original results and one event per operation.
+        if success {
+            assert_eq!(head.unwrap().location, path);
+            put.unwrap();
+            delete.unwrap();
+        } else {
+            for err in [head.unwrap_err(), put.unwrap_err(), delete.unwrap_err()] {
+                assert!(err.to_string().contains("missing file"));
+            }
+        }
+        let events = reporter.events();
+        let [
+            MetricEvent::StorageHeadCompleted(h),
+            MetricEvent::StoragePutCompleted(p),
+            MetricEvent::StorageDeleteCompleted(d),
+        ] = events.as_slice()
+        else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert_eq!(p.payload_bytes, 3);
+        for (ctx, duration, ok) in [
+            (&h.ctx, h.duration, h.success),
+            (&p.ctx, p.duration, p.success),
+            (&d.ctx, d.duration, d.success),
+        ] {
+            assert_ne!(ctx.operation_id.as_bytes(), [0; 16]);
+            assert!(duration <= elapsed);
+            assert_eq!(ok, success);
         }
     }
 

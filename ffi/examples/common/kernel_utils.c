@@ -707,24 +707,39 @@ void print_metric(MetricEvent event) {
     PM_END;
     return;
 
-  case MetricEventRestRequestCompleted:
-    PM_START(RestRequestCompleted);
-    RestRequestCompleted rest = event.rest_request_completed;
-    print_metric_context(&rest.ctx);
-    PM_SLICE(rest, operation);
-    PM_U64(rest, duration_ns);
-    PM_U64(rest, backoff_ns);
-    PM_U64(rest, attempts);
-    PM_U64(rest, payload_bytes);
-    PM_BOOL(rest, success);
-    PM_END;
-    return;
-
   case MetricEventStorageCopyCompleted:
     PM_START(MetricEventStorageCopyCompleted);
     StorageCopyCompleted scc = event.storage_copy_completed;
     print_metric_context(&scc.ctx);
     PM_U64(scc, duration_ns);
+    PM_END;
+    return;
+
+  case MetricEventStorageHeadCompleted:
+    PM_START(MetricEventStorageHeadCompleted);
+    StorageHeadCompleted shc = event.storage_head_completed;
+    print_metric_context(&shc.ctx);
+    PM_U64(shc, duration_ns);
+    PM_BOOL(shc, success);
+    PM_END;
+    return;
+
+  case MetricEventStoragePutCompleted:
+    PM_START(MetricEventStoragePutCompleted);
+    StoragePutCompleted spc = event.storage_put_completed;
+    print_metric_context(&spc.ctx);
+    PM_U64(spc, duration_ns);
+    PM_BOOL(spc, success);
+    PM_U64(spc, payload_bytes);
+    PM_END;
+    return;
+
+  case MetricEventStorageDeleteCompleted:
+    PM_START(MetricEventStorageDeleteCompleted);
+    StorageDeleteCompleted sdc = event.storage_delete_completed;
+    print_metric_context(&sdc.ctx);
+    PM_U64(sdc, duration_ns);
+    PM_BOOL(sdc, success);
     PM_END;
     return;
 
