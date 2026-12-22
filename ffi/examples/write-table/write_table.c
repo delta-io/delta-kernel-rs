@@ -15,7 +15,8 @@
 //
 // The target table must already exist (e.g. created by the `create-table` example).
 //
-// Commits an empty transaction against an existing table and prints the committed version.
+// Commits an empty transaction against an existing table, prints the committed version, and
+// writes the version checksum (CRC) file for it.
 // Adding files is omitted because constructing the Arrow batch needs an Arrow C builder.
 
 int main(int argc, char* argv[]) {
@@ -140,12 +141,12 @@ int main(int argc, char* argv[]) {
   // === Read post-commit snapshot directly from the CommittedTransaction ===
   // Avoids a fresh snapshot load: the kernel hands back the already-built snapshot
   // for the post-commit version.
+  HandleSharedSnapshot snap;
   struct OptionalValueHandleSharedSnapshot post_commit =
       committed_transaction_post_commit_snapshot(&committed);
   if (post_commit.tag == SomeHandleSharedSnapshot) {
-    HandleSharedSnapshot snap = post_commit.some;
+    snap = post_commit.some;
     printf("Post-commit snapshot version: %" PRIu64 "\n", version(snap));
-    free_snapshot(snap);
   } else {
     printf("No post-commit snapshot available; loading via snapshot builder.\n");
     ExternResultHandleExclusiveSnapshotBuilder snapshot_builder_res =
@@ -166,10 +167,29 @@ int main(int argc, char* argv[]) {
       free_engine(engine);
       return 1;
     }
-    HandleSharedSnapshot loaded = snap_res.ok;
-    printf("Snapshot version after commit: %" PRIu64 "\n", version(loaded));
-    free_snapshot(loaded);
+    snap = snap_res.ok;
+    printf("Snapshot version after commit: %" PRIu64 "\n", version(snap));
   }
+
+  // === Write the version checksum (CRC) file for the committed version ===
+  // Writers should do this after every commit. The CRC is a best-effort optimization for readers,
+  // so a failure is reported but does not fail the write.
+  ExternResultFfiChecksumWriteResult checksum_res = snapshot_write_checksum(snap, engine);
+  if (checksum_res.tag == OkFfiChecksumWriteResult) {
+    FfiChecksumWriteResult checksum = checksum_res.ok;
+    if (checksum.tag == FfiChecksumWriteResultWritten) {
+      printf("Checksum: written at version %" PRIu64 "\n", version(checksum.written));
+      free_snapshot(checksum.written);
+    } else {
+      printf("Checksum: already exists at version %" PRIu64 "\n",
+             version(checksum.already_exists));
+      free_snapshot(checksum.already_exists);
+    }
+  } else {
+    print_error("Checksum write failed.", (Error*)checksum_res.err);
+    free_error((Error*)checksum_res.err);
+  }
+  free_snapshot(snap);
 
   free_committed_transaction(committed);
   free_engine(engine);
