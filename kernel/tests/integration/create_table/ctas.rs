@@ -221,8 +221,8 @@ async fn run_ctas_test(
             builder = builder.with_data_layout(DataLayout::clustered(["row_number"]));
         }
         let result = builder
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-            .commit(engine.as_ref())?;
+            .build(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?;
         match result {
             CommitResult::Committed(c) => c
                 .post_commit_snapshot()
@@ -259,15 +259,15 @@ async fn run_ctas_test(
     if tgt_clustered {
         tgt_builder = tgt_builder.with_data_layout(DataLayout::clustered(["row_number"]));
     }
-    let mut tgt_txn = tgt_builder.build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    let mut tgt_txn = tgt_builder.build(engine.as_ref())?;
 
     let write_context = tgt_txn.write_state()?.write_context_builder().build()?;
     let add_meta = engine
         .write_parquet(&ArrowEngineData::new(source_data), &write_context)
         .await?;
-    tgt_txn.add_files(add_meta);
+    tgt_txn.stage_file_additions(add_meta);
 
-    let commit_result = tgt_txn.commit(engine.as_ref())?;
+    let commit_result = tgt_txn.commit(engine.as_ref(), &FileSystemCommitter)?;
     let tgt_snapshot = match commit_result {
         CommitResult::Committed(c) => c
             .post_commit_snapshot()

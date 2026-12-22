@@ -1,4 +1,4 @@
-"""Resolve the commit boundary for an individual PR in a git stack."""
+"""Interpret GitStack descriptions for review ranges and model input."""
 
 from __future__ import annotations
 
@@ -18,6 +18,16 @@ _STACK_HEADING = re.compile(
     re.IGNORECASE,
 )
 _HORIZONTAL_RULE = re.compile(r" {0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})")
+_PR_LINK = r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+"
+_INCREMENTAL_LINK = re.compile(
+    rf"Use this \[link\]\({_PR_LINK}/files(?:/[0-9a-f.]+)?\) "
+    r"to review (?:this PR's )?incremental changes\."
+)
+_STACK_ITEM = re.compile(
+    rf"[ \t]*[-*] \[[^\]\n]+\]\({_PR_LINK}\)"
+    rf"(?: \[\[Files changed\]\({_PR_LINK}/files(?:/[0-9a-f.]+)?\)\])?"
+    r"(?: \[(?:MERGED|CLOSED)\])?(?: (?:<-|←|-) _?this PR_?| _?\(this PR\)_?)?"
+)
 _LOG = logging.getLogger(__name__)
 
 
@@ -50,12 +60,7 @@ def resolve_review_base(
         _LOG.info("Review scope: %s; GitHub base %s", reason, github_base)
         return github_base
 
-    parent_link = re.search(
-        rf"\]\(https://github\.com/{re.escape(repository)}/pull/([0-9]+)\)", entry[1]
-    )
-    if parent_link is None:
-        raise ValueError("stack parent has no PR link; refresh the stack description")
-    parent_number = parent_link[1]
+    parent_number = _parent_number(entry[1], repository)
     parent = get_json(f"repos/{repository}/pulls/{parent_number}")
     parent_head = _validate_sha(parent["head"]["sha"], "stack parent")
     if parent_head == github_base:
@@ -107,6 +112,58 @@ def resolve_review_base(
         )
     _LOG.info("Review scope: inherited parent PR #%s head %s", parent_number, review_base)
     return review_base
+
+
+def strip_stack_navigation(body: str) -> str:
+    """Remove a complete generated leading GitStack block before building review tasks.
+
+    Preserve the original description if the block contains unrecognized text or has no divider.
+    Commit-range selection uses the original description separately.
+    """
+    lines = body.splitlines(keepends=True)
+    first = 0
+    while first < len(lines) and not lines[first].strip():
+        first += 1
+    if first == len(lines) or not _STACK_HEADING.fullmatch(lines[first].strip()):
+        return body
+    has_item = False
+    has_generated_link = False
+    for index in range(first + 1, len(lines)):
+        line = lines[index].rstrip("\r\n")
+        if not line.strip():
+            continue
+        if re.fullmatch(r"\s*-{3,}\s*", line):
+            if has_item and has_generated_link:
+                return "".join(lines[index + 1:]).lstrip("\r\n")
+            return body
+        if _INCREMENTAL_LINK.fullmatch(line):
+            has_generated_link = True
+        elif _STACK_ITEM.fullmatch(line):
+            has_item = True
+            has_generated_link |= "[[Files changed]" in line
+        elif not re.fullmatch(r"[ \t]*[-*] stack/[^\s]+", line):
+            return body
+    return body
+
+
+def declared_parent_number(body: str, repository: str, pr_number: int) -> int | None:
+    """Return the parent PR number the description's git-stack list declares, if any.
+
+    Raise ValueError for a malformed or ambiguous stack description.
+    """
+    entry = _stack_entry(body, repository, pr_number)
+    if entry is None or entry[1] is None:
+        return None
+    return int(_parent_number(entry[1], repository))
+
+
+def _parent_number(parent_entry: str, repository: str) -> str:
+    link = re.search(
+        rf"\]\(https://github\.com/{re.escape(repository)}/pull/([0-9]+)\)", parent_entry
+    )
+    if link is None:
+        raise ValueError("stack parent has no PR link; refresh the stack description")
+    return link[1]
 
 
 def _stack_entry(body: str, repository: str, number: int) -> tuple[str, str | None] | None:

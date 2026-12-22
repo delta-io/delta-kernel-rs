@@ -45,7 +45,7 @@ snapshot.update_table(..)     start the transaction
 txn.check_constraints()       discover the constraints and compile them in your evaluator
 txn.ack_check_constraints()   acknowledge that your connector enforces them
 txn.write_state()             fails on a constrained table without the acknowledgement
-  validate, write, add_files  for each batch
+  validate, write, stage      for each batch
 txn.commit(..)                fails on a constrained table without the acknowledgement
 ```
 
@@ -109,7 +109,7 @@ async fn append_with_check_constraints(
     // 1. Start the transaction.
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "my-app/1.0", /* data_change */ true)
-        .build(engine, Box::new(FileSystemCommitter::new()))?;
+        .build(engine)?;
 
     // 2. Discover the constraints and compile each one before writing anything.
     let mut checks = Vec::new();
@@ -140,11 +140,11 @@ async fn append_with_check_constraints(
         }
         let data = ArrowEngineData::new(batch);
         let file_metadata = engine.write_parquet(&data, &write_context).await?;
-        txn.add_files(file_metadata);
+        txn.stage_file_additions(file_metadata);
     }
 
     // 5. Commit every validated file.
-    txn.commit(engine)
+    txn.commit(engine, &FileSystemCommitter)
 }
 ```
 

@@ -40,7 +40,7 @@ use test_utils::{insert_data_with, read_scan};
 use unity_catalog_delta_client_api::{
     CreateStagingTableRequest, LoadTableResponse, TableIdentifier,
 };
-use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient, UCUpdateTableRestClient};
+use unity_catalog_delta_rest_client::{ClientConfig, LoadTableClient, UCDeltaTableClient};
 use url::Url;
 
 /// Returns `(server_url, token)` from the environment, or `None` to signal the caller to skip.
@@ -192,7 +192,7 @@ async fn live_create_table() {
     let mut disk_props = get_required_properties_for_disk(&resp.table_id);
     disk_props.insert("delta.enableRowTracking".to_string(), "true".to_string());
     let committer = Box::new(UCCommitter::new(
-        Arc::new(UCUpdateTableRestClient::new(client_config(&url, &token)).expect("update client")),
+        Arc::new(uc_client.clone()),
         resp.table_id.clone(),
         TableIdentifier::new(catalog.clone(), schema_name.clone(), name.to_string()),
     ));
@@ -206,9 +206,9 @@ async fn live_create_table() {
     .with_data_layout(DataLayout::Clustered {
         columns: vec![column_name!("name"), column_name!("address", "city")],
     })
-    .build(engine.as_ref(), committer)
+    .build(engine.as_ref())
     .expect("failed to build create-table transaction")
-    .commit(engine.as_ref())
+    .commit(engine.as_ref(), committer.as_ref())
     .expect("failed to commit create-table transaction")
     .unwrap_committed();
 
@@ -267,8 +267,8 @@ async fn live_create_table() {
     );
 
     // ===== Step 8: Append 3 rows through the connector write path, then scan them back =====
-    let uc = client(&url, &token);
-    let pre = uc
+    let uc_client = client(&url, &token);
+    let pre = uc_client
         .load_table(&catalog, &schema_name, name)
         .await
         .expect("load_table before append failed");
@@ -287,7 +287,7 @@ async fn live_create_table() {
         ),
     ]));
     let append_committer = Box::new(UCCommitter::new(
-        Arc::new(UCUpdateTableRestClient::new(client_config(&url, &token)).expect("update client")),
+        Arc::new(uc_client.clone()),
         resp.table_id.clone(),
         TableIdentifier::new(catalog.clone(), schema_name.clone(), name.to_string()),
     ));
@@ -304,7 +304,7 @@ async fn live_create_table() {
     .expect("append failed")
     .unwrap_committed();
 
-    let post = uc
+    let post = uc_client
         .load_table(&catalog, &schema_name, name)
         .await
         .expect("load_table after append failed");

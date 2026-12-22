@@ -6,7 +6,7 @@ use delta_kernel::expressions::column_name;
 use delta_kernel::schema::{DataType, schema_ref};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
-use test_utils::test_table_setup;
+use test_utils::{assert_result_error_with_message, test_table_setup};
 
 #[rstest::rstest]
 fn test_create_table_rejects_interval_clustering(
@@ -36,8 +36,8 @@ fn test_create_table_rejects_interval_clustering(
         .with_data_layout(DataLayout::Clustered {
             columns: vec![clustering_column],
         })
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
-    test_utils::assert_result_error_with_message(result, "unsupported type");
+        .build(engine.as_ref());
+    assert_result_error_with_message(result, "don't support data skipping");
     Ok(())
 }
 
@@ -86,8 +86,8 @@ mod supported {
 
         let _ = create_table(&table_path, schema.clone(), "Test/1.0", true)
             .with_table_properties(cm_properties(cm_mode))
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-            .commit(engine.as_ref())?;
+            .build(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?;
 
         let table_url = delta_kernel::try_parse_uri(&table_path)?;
         let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;

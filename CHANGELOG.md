@@ -1,5 +1,1029 @@
 # Changelog
 
+## [v0.32.0](https://github.com/delta-io/delta-kernel-rs/tree/v0.32.0/) (2026-12-16)
+
+[Full Changelog](https://github.com/delta-io/delta-kernel-rs/compare/v0.31.0...v0.32.0)
+
+### 🏗️ Breaking changes
+
+1. Replace the removed two-phase scan APIs ([#4469]).
+   - Use `Scan::scan_metadata`, or enable `declarative-plans` and let your executor parallelize
+     `declarative_metadata_scan_plan`. Remove `parallel_scan_metadata`, its public phase-state
+     types, and `ScanType` / `ScanMetadataCompleted.scan_type` handling.
+     `scan::log_replay::ScanLogReplayProcessor` is now crate-private. There is no wire-compatible
+     replacement for `SerializableScanState`.
+2. Update transaction and history error handling ([#4261], [#4403]).
+   - `Transaction::write_state`, `BoundWriteContextBuilder::build`, and `get_earliest_commit` now
+     return `delta_kernel::Result`, not `KernelResult`. Update explicit wrapper signatures and
+     handle `Error::Delta` as well as `Error::Kernel`. `LogHistoryError::Internal.source` now boxes
+     the top-level `Error`.
+   - Migrated transaction/partition validation failures use Delta conditions instead of prior
+     Kernel variants and messages. An empty parsed history listing without ratified commits reports
+     `DELTA_PATH_DOES_NOT_EXIST`. Match conditions rather than parsing old error strings; not every
+     failure has migrated to a Delta condition.
+3. Execute declarative checkpoints through the writer ([#4168], [#3976]).
+   - With `declarative-plans`, replace `declarative_checkpoint_plan` plus caller execution with
+     `writer.write_declarative_checkpoint(engine)?`. It writes and validates V1 output, then
+     atomically writes `_last_checkpoint`; do not execute a second write. Supply an executor with
+     atomic byte-write support and handle the top-level error. A hint failure can leave the
+     checkpoint file behind: inspect/reload state before retrying, rather than assuming rollback.
+     Hint publication is skipped if the writer's snapshot already records a newer hint; this is
+     not a fresh check for concurrent hint updates.
+4. Remove calls to the experimental public declarative transaction stub ([#4304]).
+   - `Transaction::commit_declarative` is now crate-private while its validation is completed.
+     Use imperative transactions; enabling `internal-api` does not restore this entry point.
+     The separate feature-gated `Committer::commit_declarative` hook remains available.
+5. Refresh fixed scan-row schemas and positional visitors ([#4125]).
+   - `fileConstantValues` appends nullable `dataChange`. Derive layouts from `scan_row_schema()`
+     and preserve nulls. This is the replayed Add action's stored value, not an immutable file
+     property or the transaction's write intent.
+6. Update metric event matching and snapshot reports ([#4361], [#4353], [#4134]).
+   - The exhaustive `MetricEvent` enum adds `PublishCompleted` and
+     `DeclarativeCheckpointWriteCompleted`, even without declarative execution enabled.
+     `SnapshotBuildSuccess` and `SnapshotBuildFailure` gain `checkpoint_hint_outcome`; update full
+     construction/destructuring. Publication counters alone do not establish successful publication.
+7. Adapt independently versioned Unity Catalog consumers ([#4344], [#4450], [#4346], [#4467]).
+   - Replace `UCUpdateTableRestClient` with `UCDeltaTableClient`. Import `LoadTableClient` for
+     `load_table`, pass borrowed `&str` names, and handle API errors rather than REST errors.
+     Custom `UCCommitter<C>` clients must implement both `UpdateTableClient` and `LoadTableClient`.
+   - Update exhaustive API `Error` matches for service-unavailable, invalid-request, and confirmed
+     commit-version-conflict variants. These crates retain their own release/version lines.
+8. Replace removed expression/scalar Serde implementations ([#4469]).
+   - Direct Serde bounds and JSON transport/persistence for expressions, predicates, scalar values,
+     struct patches, and `DecimalType` need a connector-owned representation. Declarative executors
+     can use the protobuf representation where supported, with explicit version/node handling;
+     there is no default-feature drop-in replacement. `DataType`, `StructType`, and `ColumnName`
+     serialization remain. Replace `CastOptions::is_default()` with
+     `options == CastOptions::default()`; `MapToStructOptions::is_default()` remains available.
+9. Identify Parquet batches by provenance, not input position ([#4444]).
+   - `ParquetHandler::read_parquet_files` no longer guarantees cross-file order; batches may
+     interleave across files. Per-file row/batch order and file boundaries remain intact. Request
+     `_file` with `MetadataColumnSpec::FilePath`, and impose ordering when needed rather than
+     zipping batches with the input file list. The default engine emits files in open-completion
+     order.
+10. Move retained-plan execution onto `PlanExecutor` and pass engines to declarative committers
+    ([#4445], [#4502]).
+    - Under `declarative-plans`, replace `ScopedPlanExecutor`, `ScopedSyncPlanExecutor`, and
+      `get_scoped()` with `PlanExecutor::execute_and_retain` and explicit lifetime management.
+      The default implementation is unsupported: provide an override when retaining relations.
+      Keep underlying data valid until all consuming plans finish; dropping a `RelationRef`
+      does not itself guarantee release.
+    - `Committer::commit_declarative` now takes `&dyn Engine`, not a scoped executor. Update calls
+      and overrides, obtaining the executor through `engine.require_plan_executor()` before commit
+      side effects. Engine handlers and executor must resolve URLs to the same backend; repeated
+      executor access must retain visibility of previously retained relations.
+11. Update declarative write builders, executor translations, and protobuf bindings ([#4431],
+    [#4335]).
+    - Call `write_json(inputs, WriteJson::new(path).with_overwrite(...).with_ordered(...))`.
+      Replace `WriteJson.schema` with `write_schema` / `output_schema`; optional `stats_agg`
+      adds ordered aggregate fields after file metadata. Compute JSON and Parquet write statistics
+      before creating/replacing the destination, so aggregate failure cannot leave a commit file.
+      Align JSON input fields at every nesting level: previously accepted nested reordering is now
+      rejected. Input schemas must also agree in nullability and metadata.
+    - Honor optional `WriteParquet` compression and data-page settings. Preserve absence separately
+      from a present unspecified/unknown protobuf enum, which must be rejected. Regenerate bindings
+      for `WriteJsonNode.write_schema`, its output/stat fields, and top-level `StatsAgg` names.
+12. Handle new expression/plan variants and structured CAST protobuf ([#4343], [#4263], [#4356]).
+    - Update exhaustive `Expression` matches for `Map`, and feature-gated plan `Operator` matches
+      for `InnerJoin`. The Arrow map evaluator currently supports only STRING keys and values.
+      `InnerJoin` is a null-safe, unique-key join, not a general many-to-many SQL join.
+    - Protobuf CAST is a structured node instead of an unknown-expression string; update consumers
+      for child, target type, and Safe/Strict mode, rejecting unknown modes. Unknown-field tolerance
+      alone does not make an executor semantically compatible.
+13. Regenerate FFI headers and bindings for changed C layouts ([#3991], [#4469], [#4134],
+    [#4353], [#4361]).
+    - Replace numeric null-type tags and separate decimal parameters with `FfiTypeDescriptor` in
+      both expression visitor directions, `ClusteringColumnVisitor`, and
+      `partition_value_map_insert_null`. Initialize the active union payload; an invalid Rust enum
+      tag is undefined behavior, not a recoverable unknown tag.
+    - Rebuild metric consumers for the changed by-value `MetricEvent` union and nested snapshot /
+      scan payloads. Old headers are not ABI-compatible with this library.
+14. Consume a range builder for FFI commit-file listings ([#4386]).
+    - Replace `commit_range_commit_files(range, engine)` with
+      `commit_range_builder_into_commit_files(builder)`. Use an ascending path-based builder with
+      range validation disabled. The builder is consumed on success and error: do not reuse/free it.
+      Handle lazy errors from `commit_range_commit_files_next` and always free the iterator,
+      including on early exit; the first iteration error is terminal.
+    - With Rust `internal-api`, replace `CommitRange::commit_files` with the ascending builder's
+      `with_commit_range_validation(false).into_commit_files(engine)`. Set `with_end_version` for
+      fixed bounds. Listing is lazy, does not pin latest up front, and exhaustion does not establish
+      that missing endpoints exist. Normal validated range APIs are unchanged.
+15. Replace `test-utils`' removed `PanicEngine` with `CountingEngine` ([#4032]).
+    - Supply an inner `Arc<dyn Engine>` and choose `new_no_io` or `new_only_storage_io` as needed.
+      These check delegated handler operations, including evaluation/plan operations, not handler
+      accessor calls. Account for assertion/drop-time checks rather than accessor-time panics.
+
+### 🚀 Features / new APIs
+
+1. Decode built-in Delta actions from struct rows ([#3968])
+2. Add partition-value checks to the internal declarative precommit plan ([#4142])
+3. Serialize safe and strict cast expressions ([#4356])
+4. Recover missing checkpoint hints while preserving the observed/requested tip; fail rather than
+   silently rolling back when required history is unavailable. Fresh snapshots need a complete
+   checkpoint or contiguous original history from zero, not compaction files alone ([#4134])
+5. Execute V1 checkpoint plans with last checkpoint hints ([#4168])
+6. Add experimental `CommitRange::commit_summaries` and `Snapshot::table_state` behind
+   `declarative-cdf-in-dev` (implies `declarative-plans`), not a complete CDF reader. Supply
+   same-table state at `start_version - 1`, or `None` for start zero; unknown facts stay optional
+   ([#4341])
+7. Expose stored add dataChange in scan metadata rows ([#4125])
+8. Implement internal declarative transaction commits; public transactions remain imperative
+   ([#4304])
+9. Detect fields that move to a different parent in SchemaDiff ([#4328])
+10. Expose experimental FFI commit summaries behind `declarative-cdf-in-dev`, which implies
+    `declarative-plans`; this is not complete CDF execution ([#4342])
+11. Support geospatial writes behind `geo-type-in-dev`; geospatial partitions remain unsupported
+    ([#3756])
+12. Recognize released/dev adaptiveMetadata and icebergNativeV4 names for snapshot loading only;
+    recognition does not enable scans or writes ([#3988])
+13. Stream commit file listings from a range builder ([#4386])
+14. Stream grouped Parquet reads through the Hadoop plan executor ([#4439])
+15. Add validated commit discovery with log tails ([#4098])
+16. Add internal AMT `clusteringProvider` decoding groundwork; production table metadata field-ID
+    wiring remains pending (#4049) ([#4061])
+17. Add typed map expressions ([#4343])
+18. Support empty clustering keys. With `internal-api`, extend CREATE clustering system metadata
+    through `transform_clustering_metadata`, preserving physical keys and their order ([#4099])
+19. Let opaque predicates skip files with collation bounds ([#4009])
+20. Report declarative checkpoint write metrics ([#4353])
+21. Add physical options to single-file parquet writes ([#4335])
+22. Report `snapshot.publish` metrics ([#4361])
+23. Add a null-safe, unique-key `InnerJoin` plan operator under `declarative-plans` ([#4263])
+24. Add FFI `snapshot_compact_log` under `declarative-plans`; requires an engine plan executor
+    ([#4360])
+25. Add ungated `delta_kernel::file_namer::FileNamer`, shared by writers and executor tasks
+    ([#4339])
+26. Relax cross-file ordering for ParquetHandler::read_parquet_files ([#4444])
+27. Trace checkpoint stats projection for file listings ([#4388])
+28. Expose typed collation statistics schemas ([#4253]). Connectors compute collation bounds and
+    conservative opaque rewrites; built-in comparisons stay binary. Bounds are not output
+    `stats_parsed` or declarative metadata-plan pruning.
+29. Add unity catalog table-loading client trait ([#4450])
+30. Migrate transaction validation failures to delta errors ([#4261])
+31. Return aggregate statistics from WriteJson ([#4431])
+32. Classify confirmed uc commit version conflicts ([#4346])
+33. Discover filesystem winning commits; the new committer method defaults to unsupported and
+    does not automatically rebase or retry a transaction ([#4347])
+34. Add ungated `WinningCommit` / `WinningCommits` root exports and UC winning-commit discovery
+    ([#4467])
+35. Add clustering-provider validation to the internal declarative precommit path ([#4420])
+36. Add `with_schema` behind `schema-diff` for mapped target schemas retaining every existing
+    column/ID; support reorder and nullability relaxation ([#4329]). Accept nullable column
+    additions with caller-supplied fresh mapping IDs and physical names, raising `maxColumnId`.
+    Drops, renames, type changes, and defaults or generated annotations on added fields remain
+    unsupported. Callers must avoid historically used physical names; Kernel checks only the
+    current schema and row-tracking names ([#4465])
+37. With `default-engine-base`, share an FFI runtime using `get_multithreaded_task_executor` and
+    `builder_with_task_executor`. Retain the executor through configured builders, engines, and
+    derived handles, then `free_task_executor` at controlled shutdown. The last runtime-reference
+    release must occur off executor threads and outside any Tokio async context ([#4251])
+38. Decode `FileMeta` from `StructData` / `Scalar`, with an ungated `ToSchema` implementation.
+    Its field is `lastModified`; rename plan output's `last_modified` before typed decoding
+    ([#3976])
+39. Support opt-in `#[schema_snake_case]` across schema/struct-data derives; default camelCase is
+    unchanged ([#4233]). Reverse derive accepts `#[allow_null_container_values]` for dropping null
+    entries from native non-null-valued string maps, preserving absent optional maps. Typed engine
+    rows can retain null string-map values when the native value type permits them ([#3968]).
+
+### 🐛 Bug Fixes
+
+1. Preserve native errors for compacted snapshot hints ([#4363])
+2. Read the footer of classic-named checkpoints ([#4384])
+3. Parse column mapping mode case-insensitively ([#4379])
+4. Catch panics in remaining fallible FFI exports ([#4451])
+5. Inherit a null AMT leaf firstRowId only for live entries ([#4106])
+6. Classify empty history listings as missing paths ([#4403])
+7. Use snake_case parquet field names for AMT content entries ([#4233])
+8. Use checked sum in incremental CRC file count / bytes ([#4366])
+9. Return one IN result per row for a literal in a literal array ([#4364])
+
+### 📚 Documentation
+
+1. Clarify input guarantees for kernel-produced plans ([#4355])
+2. Fix timestamp literal documentation [NFC]  ([#4144])
+3. Clarify API naming and rustdoc conventions ([#4498])
+
+### ⚡ Performance
+
+1. Skip building the variant schema for non-variant parquet fields ([#4434])
+2. Skip filtering when CASE WHEN selects all remaining rows ([#4436])
+3. Build one AMT leaf entry converter per read ([#4438])
+
+### 🚜 Refactor
+
+1. Consume typed plan outputs in checkpoint and precommit ([#3976])
+2. Move declarative transactions into module directory ([#4362])
+3. Bundle checkpoint read options into CheckpointReadOptions ([#3857])
+4. Remove ScopedPlanExecutor and clarify lifetime management ([#4445])
+5. Consolidate unity catalog rest clients ([#4344])
+6. Remove cross-file order assumption from AMT leaf reader ([#4442])
+7. Use nullable type descriptors across FFI ([#3991])
+8. Ignore AMT manifest deletion vector positions past the leaf end ([#4426])
+9. Mark manifest DV removals and select AMT entries with expressions ([#3893])
+10. Extract retention interval parsing ([#4483])
+11. Describe AMT root and leaf manifest reads with one ManifestKind ([#4181])
+12. Rename the types of SchemaDiff ([#4411])
+13. Pass engines to declarative committers; see the migration guidance above ([#4502])
+
+### 🧪 Testing
+
+1. Add CountingEngine and remove PanicEngine ([#4032])
+
+### ⚙️ Chores/CI
+
+1. Import the unified kernel to this repository ([#4358])
+2. Enable verified merge queue result reuse ([#4423])
+3. Add error validity reviewer to kernel ai review ([#4377])
+4. Remove two-phase distributed log replay ([#4469])
+5. Introduce ast-grep for local lint fixes ([#4479])
+6. Add ast-grep rewrite for test error assertions ([#4496])
+7. Add Unified Kernel JMH benchmark suite ([#4499])
+8. Route incremental review patches by role and report input sizes ([#4506])
+9. Prioritize AI review history and report omitted findings ([#4507])
+10. Select trusted review guidance from changed paths ([#4508])
+11. Add opt-in verification of resolved AI review feedback before automated approval ([#4257])
+12. Run Unified Kernel JMH benchmarks alongside Rust from `/bench`, with combined regression
+    reporting ([#4501])
+
+
+[#4032]: https://github.com/delta-io/delta-kernel-rs/pull/4032
+[#4257]: https://github.com/delta-io/delta-kernel-rs/pull/4257
+[#3968]: https://github.com/delta-io/delta-kernel-rs/pull/3968
+[#3976]: https://github.com/delta-io/delta-kernel-rs/pull/3976
+[#4358]: https://github.com/delta-io/delta-kernel-rs/pull/4358
+[#4142]: https://github.com/delta-io/delta-kernel-rs/pull/4142
+[#4362]: https://github.com/delta-io/delta-kernel-rs/pull/4362
+[#4356]: https://github.com/delta-io/delta-kernel-rs/pull/4356
+[#4363]: https://github.com/delta-io/delta-kernel-rs/pull/4363
+[#4134]: https://github.com/delta-io/delta-kernel-rs/pull/4134
+[#4168]: https://github.com/delta-io/delta-kernel-rs/pull/4168
+[#4341]: https://github.com/delta-io/delta-kernel-rs/pull/4341
+[#4125]: https://github.com/delta-io/delta-kernel-rs/pull/4125
+[#4355]: https://github.com/delta-io/delta-kernel-rs/pull/4355
+[#4304]: https://github.com/delta-io/delta-kernel-rs/pull/4304
+[#4384]: https://github.com/delta-io/delta-kernel-rs/pull/4384
+[#4144]: https://github.com/delta-io/delta-kernel-rs/pull/4144
+[#3857]: https://github.com/delta-io/delta-kernel-rs/pull/3857
+[#4328]: https://github.com/delta-io/delta-kernel-rs/pull/4328
+[#4342]: https://github.com/delta-io/delta-kernel-rs/pull/4342
+[#3756]: https://github.com/delta-io/delta-kernel-rs/pull/3756
+[#3988]: https://github.com/delta-io/delta-kernel-rs/pull/3988
+[#4386]: https://github.com/delta-io/delta-kernel-rs/pull/4386
+[#4439]: https://github.com/delta-io/delta-kernel-rs/pull/4439
+[#4379]: https://github.com/delta-io/delta-kernel-rs/pull/4379
+[#4451]: https://github.com/delta-io/delta-kernel-rs/pull/4451
+[#4106]: https://github.com/delta-io/delta-kernel-rs/pull/4106
+[#4098]: https://github.com/delta-io/delta-kernel-rs/pull/4098
+[#4445]: https://github.com/delta-io/delta-kernel-rs/pull/4445
+[#4061]: https://github.com/delta-io/delta-kernel-rs/pull/4061
+[#4344]: https://github.com/delta-io/delta-kernel-rs/pull/4344
+[#4343]: https://github.com/delta-io/delta-kernel-rs/pull/4343
+[#4423]: https://github.com/delta-io/delta-kernel-rs/pull/4423
+[#4099]: https://github.com/delta-io/delta-kernel-rs/pull/4099
+[#4377]: https://github.com/delta-io/delta-kernel-rs/pull/4377
+[#4009]: https://github.com/delta-io/delta-kernel-rs/pull/4009
+[#4353]: https://github.com/delta-io/delta-kernel-rs/pull/4353
+[#4403]: https://github.com/delta-io/delta-kernel-rs/pull/4403
+[#4335]: https://github.com/delta-io/delta-kernel-rs/pull/4335
+[#4361]: https://github.com/delta-io/delta-kernel-rs/pull/4361
+[#4263]: https://github.com/delta-io/delta-kernel-rs/pull/4263
+[#4434]: https://github.com/delta-io/delta-kernel-rs/pull/4434
+[#4233]: https://github.com/delta-io/delta-kernel-rs/pull/4233
+[#4360]: https://github.com/delta-io/delta-kernel-rs/pull/4360
+[#4339]: https://github.com/delta-io/delta-kernel-rs/pull/4339
+[#4442]: https://github.com/delta-io/delta-kernel-rs/pull/4442
+[#4444]: https://github.com/delta-io/delta-kernel-rs/pull/4444
+[#3991]: https://github.com/delta-io/delta-kernel-rs/pull/3991
+[#4469]: https://github.com/delta-io/delta-kernel-rs/pull/4469
+[#4388]: https://github.com/delta-io/delta-kernel-rs/pull/4388
+[#4436]: https://github.com/delta-io/delta-kernel-rs/pull/4436
+[#4426]: https://github.com/delta-io/delta-kernel-rs/pull/4426
+[#4253]: https://github.com/delta-io/delta-kernel-rs/pull/4253
+[#4450]: https://github.com/delta-io/delta-kernel-rs/pull/4450
+[#3893]: https://github.com/delta-io/delta-kernel-rs/pull/3893
+[#4261]: https://github.com/delta-io/delta-kernel-rs/pull/4261
+[#4431]: https://github.com/delta-io/delta-kernel-rs/pull/4431
+[#4346]: https://github.com/delta-io/delta-kernel-rs/pull/4346
+[#4366]: https://github.com/delta-io/delta-kernel-rs/pull/4366
+[#4347]: https://github.com/delta-io/delta-kernel-rs/pull/4347
+[#4467]: https://github.com/delta-io/delta-kernel-rs/pull/4467
+[#4420]: https://github.com/delta-io/delta-kernel-rs/pull/4420
+[#4438]: https://github.com/delta-io/delta-kernel-rs/pull/4438
+[#4483]: https://github.com/delta-io/delta-kernel-rs/pull/4483
+[#4364]: https://github.com/delta-io/delta-kernel-rs/pull/4364
+[#4479]: https://github.com/delta-io/delta-kernel-rs/pull/4479
+[#4496]: https://github.com/delta-io/delta-kernel-rs/pull/4496
+[#4499]: https://github.com/delta-io/delta-kernel-rs/pull/4499
+[#4506]: https://github.com/delta-io/delta-kernel-rs/pull/4506
+[#4329]: https://github.com/delta-io/delta-kernel-rs/pull/4329
+[#4507]: https://github.com/delta-io/delta-kernel-rs/pull/4507
+[#4508]: https://github.com/delta-io/delta-kernel-rs/pull/4508
+[#4465]: https://github.com/delta-io/delta-kernel-rs/pull/4465
+[#4501]: https://github.com/delta-io/delta-kernel-rs/pull/4501
+[#4181]: https://github.com/delta-io/delta-kernel-rs/pull/4181
+[#4411]: https://github.com/delta-io/delta-kernel-rs/pull/4411
+[#4251]: https://github.com/delta-io/delta-kernel-rs/pull/4251
+[#4502]: https://github.com/delta-io/delta-kernel-rs/pull/4502
+[#4498]: https://github.com/delta-io/delta-kernel-rs/pull/4498
+
+
+## [v0.31.0](https://github.com/delta-io/delta-kernel-rs/tree/v0.31.0/) (2026-12-04)
+
+[Full Changelog](https://github.com/delta-io/delta-kernel-rs/compare/v0.30.0...v0.31.0)
+
+
+### 🏗️ Breaking changes
+
+1. Build Kernel with Rust 1.95 or newer ([#3805]), ([#3793])
+    - Update the compiler in builds and CI. Kernel moved from Rust edition 2021 to 2024.
+2. Propagate `delta_kernel::Result` through snapshot, scan, and transaction callers ([#3827]),
+   ([#3862]), ([#3964])
+    - Snapshot construction, scan execution, deletion-vector reads, and affected commit and
+      change-data-feed APIs can return `Error::Delta` as well as `Error::Kernel`. Update enclosing
+      signatures and iterator item types when propagating errors.
+    - Classify failures by Delta condition. For example, a missing table at the latest version
+      yields `DELTA_PATH_DOES_NOT_EXIST`, and a missing required log file can yield
+      `DELTA_LOG_FILE_NOT_FOUND`. Inspect the source chain for an underlying Kernel error.
+3. Update result iterator signatures ([#3662])
+    - Replace `KernelResultIteratorStatic<T>` with `Box<dyn KernelResultIterator<T>>` and
+      `KernelResultIterator<'a, T>` with `Box<dyn KernelResultIterator<T> + 'a>`. Apply the same
+      change to `ResultIterator` for streams that yield the top-level error. Unboxed streams can use
+      `impl KernelResultIterator<T>` or `impl ResultIterator<T>`. Custom iterator implementations
+      must satisfy `Send`.
+4. Honor the exclusive upper bound on storage listings ([#3776])
+    - Add `end: Option<&Url>` to `StorageHandler::list_from` and any override of
+      `list_from_with_cancellation`. Pass `None` for the previous unbounded listing. With
+      `Some(end)`, yield only entries whose percent-decoded URL paths sort strictly before `end`.
+5. Read snapshot metadata through `SnapshotReader` ([#3654])
+    - Replace `snapshot.get_timestamp(engine)` with `snapshot.reader().get_timestamp(engine)`. Move
+      `get_app_id_version`, `get_domain_metadata`, and `get_row_tracking_high_water_mark` to the
+      reader in the same way.
+6. Update snapshot hints and catalog version handling ([#3591]), ([#3938])
+    - Remove matches on `SnapshotHintError::LatestVersionConflict`. An explicit-version read can use
+      its hint when the catalog supplies a newer maximum version. Supply the maximum catalog version
+      for a latest catalog-managed read or when passing staged paths via `with_log_tail`.
+    - C callers constructing `FfiSnapshotHint` must initialize `checkpoint_type`. Use
+      `NoneFfiSelectedCheckpointType` when unknown. Zero-initializing this field produces an invalid
+      payload. With `internal-api`, pass `None` to the new checkpoint-type argument of
+      `SnapshotHint::try_new` when unknown.
+7. Account for destination metadata reads when publishing catalog commits ([#3837]), ([#3927])
+    - `Snapshot::publish` returns a snapshot whose commit references and exported hint point to the
+      published files. Kernel calls `StorageHandler::head` on those files, including
+      already-published commits. If that lookup fails after publication, retry with the original
+      snapshot.
+8. Update commit-range and change-data-feed callers ([#3669]), ([#3839])
+    - `CommitRangeBuilder::build` consumes the builder. Create a fresh builder for each range.
+    - `TableChanges::try_new` accepts `impl AsRef<str>`. Pass an existing `Url` directly if a
+      previous `.into()` call now has an ambiguous target type. Local table paths must resolve to an
+      existing directory.
+9. Obtain `ScanMetadata` batches from the scan ([#3912])
+    - Replace external `ScanMetadata` struct literals with batches returned by
+      `Scan::scan_metadata`. The batch records the source of `partitionValues_parsed` in a private
+      field. Read it with `partition_values_source()`.
+10. Update field metadata maps and struct scalar construction ([#3593]), ([#4045])
+    - `StructField::metadata` uses `MetadataKey` keys. Convert string keys with `.into()` when
+      inserting directly. Existing `&str` lookups still work.
+    - Pass a `SchemaRef` to `StructData::try_new`. `StructData::fields()` returns an iterator. Use
+      `data.schema().field_at_index(i)` when you need a field by position.
+11. Carry the qualifier in year-month and day-time intervals ([#3529]), ([#3791])
+    - Match `PrimitiveType::IntervalYearMonth(qualifier)` and
+      `PrimitiveType::IntervalDayTime(qualifier)`. Their scalar variants now hold
+      `IntervalYearMonthData` and `IntervalDayTimeData`. Read the signed count with `months()` or
+      `micros()`.
+    - Construct values with `Scalar::interval_year_month(months, qualifier)?` or
+      `Scalar::interval_day_time(micros, qualifier)?`. The count must represent whole units of the
+      qualifier's least significant field. Update serialized scalar payloads to include `ty`
+      alongside `months` or `micros`.
+12. Handle the `file` schema variant ([#3486])
+    - Add an arm for `DataType::File` to exhaustive matches even when the connector does not enable
+      `fileType-preview` on its tables. The FFI schema visitor exposes the file's physical struct.
+13. Validate collation annotations and preserve collation-aware filtering ([#3522]), ([#3424])
+    - Handle `ColumnMetadataKey::Collations` in exhaustive matches. CREATE and ALTER require
+      `__COLLATIONS` paths to identify strings and identifiers to use unversioned `Provider.Name`
+      form. Omit the default `SPARK.UTF8_BINARY` annotation.
+    - Kernel evaluates string predicates with binary semantics. For collated columns, pass a pruning
+      predicate that retains every possible match and apply the original collation-aware row filter
+      in the connector.
+14. Handle new expression and predicate variants ([#2611]), ([#3883]), ([#3884]), ([#3891]),
+    ([#4028])
+    - Extend exhaustive matches to handle `Expression::CaseWhen`,
+      `Predicate::MumblingBitmapContains`, `UnaryPredicateOp::HasUriScheme`,
+      `UnaryExpressionOp::UriEncodeFileLocation`, `UnaryExpressionOp::MapLen`, and
+      `BinaryPredicateOp::MapHasKey`.
+    - Add the `visit_case_when`, `visit_has_uri_scheme`, `visit_uri_encode_file_location`,
+      `visit_map_len`, and `visit_map_has_key` callbacks to `EngineExpressionVisitor`. CASE WHEN
+      supplies ordered lists of conditions and results, plus a single ELSE expression.
+15. Update JSON and cast expressions ([#3859]), ([#3890])
+    - Use `UnaryExpressionOp::TO_JSON` for the previous millisecond timestamp precision. Match
+      `ToJson { full_precision_timestamps }` in Rust and accept the new precision flag in the FFI
+      `visit_to_json` callback. Complete `CastExpression` literals need
+      `options: CastOptions::default()` for safe casts.
+16. Preserve NULL root structs during expression evaluation ([#4026]), ([#4068])
+    - `ParseJson` of a SQL NULL or JSON `null` yields a NULL struct. When expanding a NULL root
+      struct into output columns, custom evaluators must propagate NULL to every child and return an
+      error if an output field is non-nullable.
+17. Update table property literals and validate CREATE and UPDATE inputs ([#3581]), ([#3962]),
+    ([#3984])
+    - Add `enable_iceberg_native_v4` and `file_type_write_location` to complete `TableProperties`
+      literals, or use `..Default::default()`. Include `..` in patterns that ignore the new fields.
+    - CREATE now checks write support and canonicalizes recognized `delta.*` keys
+      case-insensitively. Supply valid values and a single spelling per key in a batch. Mixed-case
+      feature signals now enable the feature.
+    - Use a single lowercase interval such as `interval 7 days` for retention properties. CREATE and
+      updates that set either duration require log retention to be at least deleted-file retention.
+    - With `adaptive-metadata-in-dev`, enable Iceberg native V4 on CREATE with
+      `delta.enableIcebergNativeV4=true`. A `supported` feature signal alone can fail the
+      write-support check. Choose compatible table properties and widen `BYTE` or `SHORT` columns to
+      a supported type.
+18. Use typed or unreserved update operation names ([#3778]), ([#3823])
+    - Replace `UpdateTableOperation::Custom("REORG".into())` with `UpdateTableOperation::Reorg`.
+      Custom operation names recognized by Kernel's checksum replay policy are reserved.
+19. Validate files staged for a commit ([#3150]), ([#3418])
+    - Stage at most one Add and one Remove per path. An Add and a Remove for the same path must have
+      different deletion-vector IDs. Use `without_dedup_validation` only when the connector enforces
+      these rules.
+    - When row tracking is enabled, provide nonnegative `baseRowId` and `defaultRowCommitVersion`
+      for removed files and deletion-vector updates.
+20. Create and write tables with generated columns ([#3684]), ([#3685])
+    - CREATE rejects top-level fields with `delta.generationExpression` metadata. Use another Delta
+      writer to create a table with generated columns.
+    - For writes to an existing table, discover the generated columns with `generated_columns()`,
+      compute omitted values, and validate the expressions for every written row. Call
+      `ack_generated_columns()` before `write_state` or commit.
+21. Update Rust and C metric reporters ([#4234]), ([#4124]), ([#3972]), ([#4116])
+    - Read shared IDs through `event.context()` in Rust or `ctx` in C payloads. Copy any borrowed C
+      strings before the callback returns. `CrcReadFailure` carries a payload with a reason, and
+      snapshot-build, log-segment, and protocol/metadata failures include elapsed time.
+    - Custom JSON and Parquet handlers must allocate a `MetricId` when a read starts and pass it to
+      `emit_json_read_completed` or `emit_parquet_read_completed` when the iterator finishes or
+      drops.
+22. Extend exhaustive `MetricEvent` matches ([#3160]), ([#3824]), ([#3825]), ([#3989])
+    - Handle checkpoint-hint reads, checkpoint and checksum write successes and failures, and
+      `ScanPlanGenerationCompleted`. Rebuild C bindings for the new event and payload layouts.
+23. Rebuild FFI bindings with separate Kernel and Delta error allocators ([#3758]), ([#4006])
+    - Replace the single error allocator with an `ErrorAllocators` table. Its Kernel and Delta
+      callbacks receive borrowed `KernelErrorInfo` or `DeltaErrorInfo` and return a connector-owned
+      pointer in `ExternResult::Err`. Copy any diagnostics you retain, including source messages and
+      the optional Delta backtrace. Regenerate headers and rebuild C callers.
+24. Visit snapshot metadata through its borrowed FFI view ([#3723])
+    - Replace `snapshot_get_metadata`, `visit_metadata`, and `free_metadata` with
+      `snapshot_visit_metadata`. Read the configuration and format options from the borrowed
+      `FfiMetadata` view and copy anything you retain before the callback returns.
+25. Pass scan statistics and clustering columns as paths over FFI ([#3649]), ([#3730])
+    - Pass the engine and a pointer to `FfiStatsOptions` to `scan_builder_with_stats` and handle its
+      `ExternResult`. The input builder is consumed even on error.
+    - Pass `FfiColumnNameArray` to `create_table_txn_builder_with_clustering_columns`. Supply nested
+      names as arrays of literal path segments for both APIs.
+
+### Experimental and internal API migration
+
+- With `declarative-plans`, implement `EngineData::is_null` with one logical null flag per row,
+for the selected column itself. Do not combine ancestor null masks; callers must check parent structs separately. C callers must pass `FfiPlanExecutorCapabilities` to
+  `get_plan_executor`. Pass `Full` to retain declarative protocol and metadata replay, or `IoOnly`
+  for imperative replay ([#3959]), ([#3977]).
+- Extend declarative executors for `Operator::PrefixSum`, `Operator::WriteParquet`, and
+  `Agg::FirstNonNull`. Seed prefix sums with `start` (zero by default) and pass `None` to
+  `PlanBuilder::prefix_sum` for that default. Aggregate `SUM` requires a `LONG` operand ([#3105]),
+  ([#3803]), ([#3822]), ([#3928]).
+- Replace the parallel `SemiJoin` probe and build key arrays with `keys: Vec<JoinKey>`. Each pair
+  must have matching supported types. Update protobuf consumers to read `SemiJoinNode.keys` at field
+  4 and regenerate serialized join plans ([#4184]).
+- With `internal-api`, pass a cancellation-aware engine to log-replay and listing helpers that
+  previously accepted a separate token. Replace `ParsedLogPath::try_from` with `ParsedLogPath::new`,
+  which returns `Option` ([#3659]), ([#3664]).
+- With `adaptive-metadata-in-dev`, standalone V1 and V2 checkpoints are rejected for
+  adaptive-metadata tables. When supplying a root manifest for a checkpoint action, include every
+  file change through the transaction's read snapshot, including intervening log commits ([#3673]),
+  ([#3783]).
+- For `fileType-preview` reads, each non-NULL `file` value must supply `uri` or `inline`. Set `size`
+  and `offset` only with `uri`, supply `size` whenever `offset` is set, and use nonnegative values
+  for both ([#3722]).
+- With `check-constraints-in-dev`, inspect `check_constraints()` on the transaction. Reject rows for
+  which a CHECK expression evaluates to false or NULL, including partition values, before calling
+  `ack_check_constraints()` and obtaining write state or committing ([#3425]).
+
+### 🚀 Features / new APIs
+
+1. Write  lastManifestCommit to CommitInfo and CRC ([#3551])
+2. Align manifest_info field ids with updated v4 spec ([#3423])
+3. Expose snapshot log segment statistics ([#3624])
+4. Add leaf reader conversion code ([#3355])
+5. Expose serde on deletion-vector metadata ([#3597])
+6. Declarative commit API on Committer ([#3676])
+7. Add AMT LeafRef and TrackingInfo getter parsing ([#3565])
+8. Add AMT manifest read schemas ([#3590])
+9. Read AMT root manifest into Add actions ([#3567])
+10. Read AMT leaf manifests ([#3568])
+11. Honor timezone in partition values ([#3670])
+12. Add declarative transaction staging APIs ([#3690])
+13. Add timezone support to incremental scans ([#3671])
+14. Add Mumbling bitmap decoder ([#3381])
+15. Add LogPath::from_commit_filename for published catalog commits ([#3681])
+16. Expose commit range commit files over ffi ([#3680])
+17. Add ActionProjector for aligning action batches to a read schema ([#3656])
+18. Preserve versioned collation stats through checkpoints ([#3523])
+19. Generate selected delta error conditions with xtask ([#3605])
+20. Write per-file tags and clusteringProvider on Add actions ([#3709])
+21. Implement Manifest Deletion Vectors  ([#3718])
+22. Expose scan snapshot through ffi ([#3754])
+23. Add delta error infrastructure ([#3630])
+24. Read AMT checkpoint sidecar files ([#3658])
+25. Expose retained snapshot log segments over ffi ([#3760])
+26. Support checkpointProtection with feature flag ([#3763])
+27. Passthrough the DV on Add ([#3716])
+28. Expose Metadata and StructType mutators under internal-api ([#3786])
+29. Write `file` columns with the Parquet FILE annotation and sub-field ids ([#3717])
+30. Support reading Add actions from AMT checkpoint ([#3639])
+31. Scan AMT tables from their latest checkpoint action ([#3640])
+32. Read protocol and metadata from AMT checkpoint actions ([#3641])
+33. Read set transactions from AMT checkpoint actions ([#3642])
+34. Expose kernel deletion vector serialization through ffi ([#3531])
+35. Read domain metadata from AMT checkpoint actions ([#3643])
+36. Support struct construction in expr! ([#3799])
+37. Collect statistics for `file` sub-fields and make them addressable ([#3820])
+38. Add columnar AMT content_stats to Delta stats pivot ([#3527])
+39. Plan selected action reads and metadata representations ([#3848])
+40. Add shared action replay and migrate metadata scans ([#3813])
+41. URL-encode AMT tree paths into add.path ([#3644])
+42. Cache and expose snapshot checkpoint metadata ([#3831])
+43. Build AMT content_stats read schemas narrowed to requested stats ([#3804])
+44. Resolve file uris against the table root ([#3880])
+45. Expose correlation IDs in C builders ([#3973])
+46. Allow adding/overwriting table properties ([#3832])
+47. Report checkpoint processing and output metrics ([#3952])
+48. Support checkpoint protection without a feature flag ([#3980])
+49. Add debug logging for snapshot construction ([#3919])
+50. Add declarative pre-commit validation ([#3870])
+51. Write minor log compactions with action replay ([#3814])
+52. Support live updates to the FFI logging level ([#4047])
+53. Set missing lastManifestCommit during P&M replay ([#3563])
+54. Allow removing table properties ([#3861])
+55. *(ffi)* Add shared unwind containment helper ([#4059])
+56. Decode typed plan outputs through struct conversion ([#3957])
+57. Skip AMT leaf manifests via Delta stats from root content_stats ([#3950])
+58. Collect checkpoint discovery metrics ([#4072])
+59. Collect metadata planner input metrics ([#4073])
+60. Allow geospatial types in the IcebergCompatV3 type check ([#4128])
+61. Separate out-of-scope review findings ([#3942])
+62. Extract owned kernel errors from delta errors ([#4126])
+63. Review small PR updates incrementally ([#3941])
+64. Derive enum rows and named result collections ([#3967])
+65. Support scans from compaction-only snapshot hints ([#4013])
+66. Implement declarative transaction action preparation ([#4165])
+67. Expose transaction log integrity Delta error ([#4274])
+68. Expose nullable json parser through internal-api ([#4277])
+69. Plan single-part V1 checkpoints using shared action replay ([#3816])
+70. Self-standing transaction iterators ([#4303])
+
+### 🐛 Bug Fixes
+
+1. Restore transaction id ffi setters ([#3668])
+2. Align AMT manifest schema with the Iceberg v4 spec ([#3618])
+3. Handle ListView/LargeListView in reorder_struct_array ([#3340])
+4. Respect parquet timestamp units when skipping row groups ([#3700])
+5. Treat invariants as enabled only when the schema uses it ([#3727])
+6. String stats corner case that truncated to 31 chars instead of 32 ([#3736])
+7. Preserve crc file stats across metadata-only commits ([#3713])
+8. Align AMT content_stats layout with the Iceberg v4 spec ([#3787])
+9. Allow parquet compression codec during table creation ([#3629])
+10. Read deletion vectors from Puffin-framed files ([#3836])
+11. Resolve NeedsCast at apply_schema leaves so timestamp stats survive ([#3215])
+12. Support using `lastManifestCommit` in plan based P&M replay ([#3534])
+13. Clear inherited latest claims for newer catalog bounds ([#3779])
+14. Accept second-precision fixed offsets in reader timezones ([#3873])
+15. Listing percent encoding ([#3520])
+16. Accept compacted paths alongside snapshot hint commits ([#3909])
+17. Raise the schema recursion limit to 1000 ([#3868])
+18. Keep LargeList and ListView arrays when applying a schema ([#3826])
+19. Restore CI compatibility with Rust 1.100 ([#3932])
+20. User guide build no longer nukes existing build files ([#3945])
+21. Preserve empty struct length when propagating null masks ([#3958])
+22. Decode parquet decimal statistics with the column's scale ([#3874])
+23. Report call frames for history lookups ([#3971])
+24. Re-enable log compaction reads ([#3869])
+25. Reject empty and leading-'/' relative AMT manifest locations ([#3850])
+26. Drop log compactions that start at or before the checkpoint ([#3981])
+27. Fall back from incremental scan when an AMT manifest commit is in range ([#3576])
+28. Handle omitted schema field metadata and nullability ([#3978])
+29. Preserve unpublished commit limit errors in uc rest client ([#3987])
+30. Use fixed offsets for short reader timezone ids ([#4014])
+31. Scope automated reviews to individual stacked PRs ([#3689])
+32. Carry AMT entry tags into tree-sourced add actions ([#4011])
+33. Report AMT snapshots without a CRC as checksum-write unsupported ([#3595])
+34. *(ffi)* Catch unwinds in snapshots and scans ([#4058])
+35. Rank log compaction P&M at its end version during replay ([#3651])
+36. Align relaxed CommitRange commit-file iteration with DeltaLog ([#4078])
+37. Write a null AMT specId for unpartitioned files ([#4105])
+38. Correct kernel reviewer protocol and evidence rules ([#3939])
+39. Ignore legacy byte-array footer bounds in row group skipping ([#3979])
+40. Parse delta.isolationLevel in any letter case ([#4053])
+41. Validate declarative transaction staging schemas ([#4280])
+42. Preserve numbered review rule citations ([#4300])
+
+### 📚 Documentation
+
+1. Remove `errors` from documentation requirements ([#3704])
+2. Guide agents toward concise doc comments ([#3616])
+3. Clarify documentation ownership ([#3777])
+4. Define documentation ownership ([#3416])
+5. Point agents at iceberg v4 specs for content_tree changes ([#3986])
+6. Fix stale statements in agent docs ([#3999])
+7. Remove duplicated content from agent docs ([#4000])
+8. Split root AGENTS.md into rules and on-demand references ([#4001])
+9. Move FFI flows and design notes out of ffi/AGENTS.md ([#4002])
+10. Explain AI review roles, messages and input limits ([#4129])
+11. Clarify plan executor nullability responsibilities ([#4155])
+12. Point architecture and test reviewers to project guides ([#4150])
+13. Allow AI-drafted PR descriptions and improve review context ([#4133])
+14. Require given/when/then comments in nontrivial tests ([#4149])
+15. Document pre-merge omnigent testing ([#4136])
+
+### ⚡ Performance
+
+1. Use CRC allFiles in metadata scan plans ([#3488])
+2. Avoid temporary deep copies when building physical schemas ([#3569])
+3. Aggregate file statistics incrementally ([#3767])
+4. Share schema JSON between metadata clones ([#3794])
+5. Reuse cached physical schemas for full-table scans ([#3719])
+6. Skip filtering when the selection vector selects all rows ([#3790])
+7. Defer derived schemas and reuse scan allocations ([#3795])
+8. Share fields in partition-filtered schemas ([#3579])
+9. Read lastManifestCommit during imperative P&M replay ([#3599])
+
+### 🚜 Refactor
+
+1. Bind snapshot cancellation with a private kernel engine ([#3596])
+2. Rename the write validation structs for clarify ([#3701])
+3. Move read table root into ReadContext ([#3706])
+4. Move imperative transaction logic into its own module ([#3720])
+5. Factor log-segment commit-cover and checkpoint-schema helpers ([#3655])
+6. Factor out parsing txn and domain-metadata extraction  ([#3657])
+7. Unify metadata planning and disable pruning for JSON stats ([#3503])
+8. Mirror kernel snapshot module layout in ffi ([#3768])
+9. LastManifestCommit inconsistency helpers ([#3747])
+10. P&M replay result helpers ([#3748])
+11. Make StatsLeafWalker drive a visitor with struct boundary hooks ([#3562])
+12. Clean up TLS-related cfg gating in rest client builder ([#3806])
+13. Commit cover over a version range ([#3749])
+14. Use infix expression macros across kernel ([#3800])
+15. Move metadata planning into modules ([#3810])
+16. Batch transaction action encoding ([#3867])
+17. Drop a number of log lines to trace ([#3866])
+18. Extract scan metadata planning without changing behavior ([#3815])
+19. Drive content_stats sub-field selection from a STATS table ([#3864])
+20. Read root-manifest commit state through snapshot getters ([#3821])
+21. Fold P&M replay batches with PmCandidate::merge ([#3607])
+22. Read P&M replay batches through a PmReader strategy ([#3949])
+23. Rename `CheckpointShape` to `CheckpointInfo` ([#4054])
+24. Cast AMT deletion vector offset and size strictly ([#3906])
+25. Extract single-file storage read ([#4056])
+
+### 🧪 Testing
+
+1. Cover udt column mapping reads ([#3632])
+2. Add AMT manifest test writer ([#3564])
+3. Restore orphaned stats verifier and v1 checkpoint tests ([#3696])
+4. Cover kernel engine cancellation contracts ([#3653])
+5. Verify schema generated by derive macro ([#3510])
+6. Share AMT protocol/metadata and commitInfo  helpers ([#3688])
+7. Share AMT manifest-commit test fixtures ([#3745])
+8. AMT P&M replay test fixtures ([#3746])
+9. Cover more `file` validation paths and predicates on `file` sub-fields ([#3788])
+10. Cover nested nullability in parquet reads ([#3844])
+11. Cover presigned Parquet reads ([#3840])
+12. Validate numeric expression operand types ([#3841])
+13. Share custom test engines ([#3847])
+14. Remove legacy DAT reader ([#3455])
+15. Speed up bottleneck Miri tests 17x by mocking table setup ([#3877])
+16. Run the AMT P&M replay tests through shared engine-generic helpers ([#3922])
+17. Extract RelaxedCounter into the kernel crate ([#4004])
+18. Simplify empty log file fixtures ([#3992])
+19. Make SyncEngine the ordinary in-memory test engine ([#4005])
+20. Simplify checkpoint metrics fixtures ([#3993])
+21. Simplify log segment test inputs ([#3994])
+22. Share exact action commit helpers ([#3995])
+23. Load an icebergCompatV3 table configuration with geospatial columns ([#4131])
+
+### ⚙️ Chores/CI
+
+1. Prepare delta-kernel-unity-catalog 0.2.0 release ([#3652])
+2. Track `CheckpointAction` through `lastManifestCommit` ([#3661])
+3. Prepare kernel 0.30.1 release ([#3712])
+4. Allow trusted users to run AI reviews ([#3515])
+5. Apply unsafe_op_in_unsafe_fn lint ([#3732])
+6. Apply unsafe_attr_outside_unsafe lint ([#3733])
+7. Format with style edition 2024 ahead of edition 2024 upgrade ([#3734])
+8. Add precise RPIT capture bounds ahead of edition 2024 ([#3781])
+9. Update rust tls dependencies for emudhra advisories ([#3792])
+10. Add auto-close workflow ([#3798])
+11. Reuse compiler queries across miri tests ([#3797])
+12. Record per-test times and runner details ([#3875])
+13. Strengthen AI review contract checks ([#3933])
+14. Repair Miri dependency caching ([#3876])
+15. Run Miri on five shards ([#3908])
+16. Remove datafusion executor ([#3990])
+17. Restore dependency cache reuse for stable-toolchain jobs ([#4012])
+18. Upgrade omnigent and set reviewer reasoning effort to medium ([#4018])
+19. Run omnigent dispatch guards before the task hook ([#4074])
+20. Run all omnigent reviewer tests and fix file reads ([#4075])
+21. Store shared omnigent reviewer instructions once ([#4076])
+22. Fix omnigent instructions and supply project guidance ([#4077])
+23. Publish every final AI review finding as a PR comment ([#4113])
+24. Cache DAT workloads and harden download retries ([#4173])
+25. Report AI review input truncation and failures ([#4114])
+26. Fix cancellation check in AI review workflow ([#4237])
+27. Make inline the only ai review output ([#4176])
+28. Migrate protocol review criteria to numbered rules ([#4232])
+29. Load complete ai review tasks from files ([#4239])
+30. Package ai reviewer prompts as a reusable skill ([#4248])
+31. Observe merge queue reuse of verified PR results by default ([#4247])
+32. Use the native OpenAI Responses URL for AI Gateway reviews ([#4301])
+
+
+[#3652]: https://github.com/delta-io/delta-kernel-rs/pull/3652
+[#3649]: https://github.com/delta-io/delta-kernel-rs/pull/3649
+[#3551]: https://github.com/delta-io/delta-kernel-rs/pull/3551
+[#3423]: https://github.com/delta-io/delta-kernel-rs/pull/3423
+[#3624]: https://github.com/delta-io/delta-kernel-rs/pull/3624
+[#3668]: https://github.com/delta-io/delta-kernel-rs/pull/3668
+[#3355]: https://github.com/delta-io/delta-kernel-rs/pull/3355
+[#3632]: https://github.com/delta-io/delta-kernel-rs/pull/3632
+[#3597]: https://github.com/delta-io/delta-kernel-rs/pull/3597
+[#3522]: https://github.com/delta-io/delta-kernel-rs/pull/3522
+[#3564]: https://github.com/delta-io/delta-kernel-rs/pull/3564
+[#3618]: https://github.com/delta-io/delta-kernel-rs/pull/3618
+[#3673]: https://github.com/delta-io/delta-kernel-rs/pull/3673
+[#3661]: https://github.com/delta-io/delta-kernel-rs/pull/3661
+[#3596]: https://github.com/delta-io/delta-kernel-rs/pull/3596
+[#3676]: https://github.com/delta-io/delta-kernel-rs/pull/3676
+[#3565]: https://github.com/delta-io/delta-kernel-rs/pull/3565
+[#3590]: https://github.com/delta-io/delta-kernel-rs/pull/3590
+[#3567]: https://github.com/delta-io/delta-kernel-rs/pull/3567
+[#3568]: https://github.com/delta-io/delta-kernel-rs/pull/3568
+[#3670]: https://github.com/delta-io/delta-kernel-rs/pull/3670
+[#3696]: https://github.com/delta-io/delta-kernel-rs/pull/3696
+[#3662]: https://github.com/delta-io/delta-kernel-rs/pull/3662
+[#3653]: https://github.com/delta-io/delta-kernel-rs/pull/3653
+[#3425]: https://github.com/delta-io/delta-kernel-rs/pull/3425
+[#3486]: https://github.com/delta-io/delta-kernel-rs/pull/3486
+[#3669]: https://github.com/delta-io/delta-kernel-rs/pull/3669
+[#3690]: https://github.com/delta-io/delta-kernel-rs/pull/3690
+[#3712]: https://github.com/delta-io/delta-kernel-rs/pull/3712
+[#3671]: https://github.com/delta-io/delta-kernel-rs/pull/3671
+[#3701]: https://github.com/delta-io/delta-kernel-rs/pull/3701
+[#3515]: https://github.com/delta-io/delta-kernel-rs/pull/3515
+[#3381]: https://github.com/delta-io/delta-kernel-rs/pull/3381
+[#3706]: https://github.com/delta-io/delta-kernel-rs/pull/3706
+[#3681]: https://github.com/delta-io/delta-kernel-rs/pull/3681
+[#3340]: https://github.com/delta-io/delta-kernel-rs/pull/3340
+[#3680]: https://github.com/delta-io/delta-kernel-rs/pull/3680
+[#3659]: https://github.com/delta-io/delta-kernel-rs/pull/3659
+[#3700]: https://github.com/delta-io/delta-kernel-rs/pull/3700
+[#3720]: https://github.com/delta-io/delta-kernel-rs/pull/3720
+[#3664]: https://github.com/delta-io/delta-kernel-rs/pull/3664
+[#3727]: https://github.com/delta-io/delta-kernel-rs/pull/3727
+[#3723]: https://github.com/delta-io/delta-kernel-rs/pull/3723
+[#3704]: https://github.com/delta-io/delta-kernel-rs/pull/3704
+[#3655]: https://github.com/delta-io/delta-kernel-rs/pull/3655
+[#3510]: https://github.com/delta-io/delta-kernel-rs/pull/3510
+[#3730]: https://github.com/delta-io/delta-kernel-rs/pull/3730
+[#3656]: https://github.com/delta-io/delta-kernel-rs/pull/3656
+[#3105]: https://github.com/delta-io/delta-kernel-rs/pull/3105
+[#3657]: https://github.com/delta-io/delta-kernel-rs/pull/3657
+[#3523]: https://github.com/delta-io/delta-kernel-rs/pull/3523
+[#3605]: https://github.com/delta-io/delta-kernel-rs/pull/3605
+[#3736]: https://github.com/delta-io/delta-kernel-rs/pull/3736
+[#3709]: https://github.com/delta-io/delta-kernel-rs/pull/3709
+[#3503]: https://github.com/delta-io/delta-kernel-rs/pull/3503
+[#3718]: https://github.com/delta-io/delta-kernel-rs/pull/3718
+[#3754]: https://github.com/delta-io/delta-kernel-rs/pull/3754
+[#3150]: https://github.com/delta-io/delta-kernel-rs/pull/3150
+[#3488]: https://github.com/delta-io/delta-kernel-rs/pull/3488
+[#3630]: https://github.com/delta-io/delta-kernel-rs/pull/3630
+[#3732]: https://github.com/delta-io/delta-kernel-rs/pull/3732
+[#3733]: https://github.com/delta-io/delta-kernel-rs/pull/3733
+[#3658]: https://github.com/delta-io/delta-kernel-rs/pull/3658
+[#3654]: https://github.com/delta-io/delta-kernel-rs/pull/3654
+[#3760]: https://github.com/delta-io/delta-kernel-rs/pull/3760
+[#3688]: https://github.com/delta-io/delta-kernel-rs/pull/3688
+[#3713]: https://github.com/delta-io/delta-kernel-rs/pull/3713
+[#3722]: https://github.com/delta-io/delta-kernel-rs/pull/3722
+[#3768]: https://github.com/delta-io/delta-kernel-rs/pull/3768
+[#3684]: https://github.com/delta-io/delta-kernel-rs/pull/3684
+[#3616]: https://github.com/delta-io/delta-kernel-rs/pull/3616
+[#3734]: https://github.com/delta-io/delta-kernel-rs/pull/3734
+[#3763]: https://github.com/delta-io/delta-kernel-rs/pull/3763
+[#3778]: https://github.com/delta-io/delta-kernel-rs/pull/3778
+[#3418]: https://github.com/delta-io/delta-kernel-rs/pull/3418
+[#3745]: https://github.com/delta-io/delta-kernel-rs/pull/3745
+[#3716]: https://github.com/delta-io/delta-kernel-rs/pull/3716
+[#3746]: https://github.com/delta-io/delta-kernel-rs/pull/3746
+[#3786]: https://github.com/delta-io/delta-kernel-rs/pull/3786
+[#3717]: https://github.com/delta-io/delta-kernel-rs/pull/3717
+[#3781]: https://github.com/delta-io/delta-kernel-rs/pull/3781
+[#3529]: https://github.com/delta-io/delta-kernel-rs/pull/3529
+[#3747]: https://github.com/delta-io/delta-kernel-rs/pull/3747
+[#3748]: https://github.com/delta-io/delta-kernel-rs/pull/3748
+[#3569]: https://github.com/delta-io/delta-kernel-rs/pull/3569
+[#3788]: https://github.com/delta-io/delta-kernel-rs/pull/3788
+[#3792]: https://github.com/delta-io/delta-kernel-rs/pull/3792
+[#3793]: https://github.com/delta-io/delta-kernel-rs/pull/3793
+[#3787]: https://github.com/delta-io/delta-kernel-rs/pull/3787
+[#3424]: https://github.com/delta-io/delta-kernel-rs/pull/3424
+[#3581]: https://github.com/delta-io/delta-kernel-rs/pull/3581
+[#3777]: https://github.com/delta-io/delta-kernel-rs/pull/3777
+[#3758]: https://github.com/delta-io/delta-kernel-rs/pull/3758
+[#3639]: https://github.com/delta-io/delta-kernel-rs/pull/3639
+[#3685]: https://github.com/delta-io/delta-kernel-rs/pull/3685
+[#2611]: https://github.com/delta-io/delta-kernel-rs/pull/2611
+[#3798]: https://github.com/delta-io/delta-kernel-rs/pull/3798
+[#3767]: https://github.com/delta-io/delta-kernel-rs/pull/3767
+[#3640]: https://github.com/delta-io/delta-kernel-rs/pull/3640
+[#3794]: https://github.com/delta-io/delta-kernel-rs/pull/3794
+[#3641]: https://github.com/delta-io/delta-kernel-rs/pull/3641
+[#3642]: https://github.com/delta-io/delta-kernel-rs/pull/3642
+[#3629]: https://github.com/delta-io/delta-kernel-rs/pull/3629
+[#3531]: https://github.com/delta-io/delta-kernel-rs/pull/3531
+[#3562]: https://github.com/delta-io/delta-kernel-rs/pull/3562
+[#3593]: https://github.com/delta-io/delta-kernel-rs/pull/3593
+[#3806]: https://github.com/delta-io/delta-kernel-rs/pull/3806
+[#3643]: https://github.com/delta-io/delta-kernel-rs/pull/3643
+[#3749]: https://github.com/delta-io/delta-kernel-rs/pull/3749
+[#3800]: https://github.com/delta-io/delta-kernel-rs/pull/3800
+[#3799]: https://github.com/delta-io/delta-kernel-rs/pull/3799
+[#3810]: https://github.com/delta-io/delta-kernel-rs/pull/3810
+[#3844]: https://github.com/delta-io/delta-kernel-rs/pull/3844
+[#3840]: https://github.com/delta-io/delta-kernel-rs/pull/3840
+[#3839]: https://github.com/delta-io/delta-kernel-rs/pull/3839
+[#3836]: https://github.com/delta-io/delta-kernel-rs/pull/3836
+[#3215]: https://github.com/delta-io/delta-kernel-rs/pull/3215
+[#3591]: https://github.com/delta-io/delta-kernel-rs/pull/3591
+[#3827]: https://github.com/delta-io/delta-kernel-rs/pull/3827
+[#3534]: https://github.com/delta-io/delta-kernel-rs/pull/3534
+[#3805]: https://github.com/delta-io/delta-kernel-rs/pull/3805
+[#3867]: https://github.com/delta-io/delta-kernel-rs/pull/3867
+[#3841]: https://github.com/delta-io/delta-kernel-rs/pull/3841
+[#3779]: https://github.com/delta-io/delta-kernel-rs/pull/3779
+[#3820]: https://github.com/delta-io/delta-kernel-rs/pull/3820
+[#3822]: https://github.com/delta-io/delta-kernel-rs/pull/3822
+[#3847]: https://github.com/delta-io/delta-kernel-rs/pull/3847
+[#3797]: https://github.com/delta-io/delta-kernel-rs/pull/3797
+[#3825]: https://github.com/delta-io/delta-kernel-rs/pull/3825
+[#3783]: https://github.com/delta-io/delta-kernel-rs/pull/3783
+[#3837]: https://github.com/delta-io/delta-kernel-rs/pull/3837
+[#3873]: https://github.com/delta-io/delta-kernel-rs/pull/3873
+[#3527]: https://github.com/delta-io/delta-kernel-rs/pull/3527
+[#3823]: https://github.com/delta-io/delta-kernel-rs/pull/3823
+[#3520]: https://github.com/delta-io/delta-kernel-rs/pull/3520
+[#3824]: https://github.com/delta-io/delta-kernel-rs/pull/3824
+[#3866]: https://github.com/delta-io/delta-kernel-rs/pull/3866
+[#3909]: https://github.com/delta-io/delta-kernel-rs/pull/3909
+[#3815]: https://github.com/delta-io/delta-kernel-rs/pull/3815
+[#3455]: https://github.com/delta-io/delta-kernel-rs/pull/3455
+[#3416]: https://github.com/delta-io/delta-kernel-rs/pull/3416
+[#3791]: https://github.com/delta-io/delta-kernel-rs/pull/3791
+[#3868]: https://github.com/delta-io/delta-kernel-rs/pull/3868
+[#3848]: https://github.com/delta-io/delta-kernel-rs/pull/3848
+[#3719]: https://github.com/delta-io/delta-kernel-rs/pull/3719
+[#3826]: https://github.com/delta-io/delta-kernel-rs/pull/3826
+[#3875]: https://github.com/delta-io/delta-kernel-rs/pull/3875
+[#3864]: https://github.com/delta-io/delta-kernel-rs/pull/3864
+[#3790]: https://github.com/delta-io/delta-kernel-rs/pull/3790
+[#3813]: https://github.com/delta-io/delta-kernel-rs/pull/3813
+[#3932]: https://github.com/delta-io/delta-kernel-rs/pull/3932
+[#3795]: https://github.com/delta-io/delta-kernel-rs/pull/3795
+[#3927]: https://github.com/delta-io/delta-kernel-rs/pull/3927
+[#3644]: https://github.com/delta-io/delta-kernel-rs/pull/3644
+[#3160]: https://github.com/delta-io/delta-kernel-rs/pull/3160
+[#3933]: https://github.com/delta-io/delta-kernel-rs/pull/3933
+[#3579]: https://github.com/delta-io/delta-kernel-rs/pull/3579
+[#3831]: https://github.com/delta-io/delta-kernel-rs/pull/3831
+[#3862]: https://github.com/delta-io/delta-kernel-rs/pull/3862
+[#3804]: https://github.com/delta-io/delta-kernel-rs/pull/3804
+[#3945]: https://github.com/delta-io/delta-kernel-rs/pull/3945
+[#3958]: https://github.com/delta-io/delta-kernel-rs/pull/3958
+[#3821]: https://github.com/delta-io/delta-kernel-rs/pull/3821
+[#3874]: https://github.com/delta-io/delta-kernel-rs/pull/3874
+[#3876]: https://github.com/delta-io/delta-kernel-rs/pull/3876
+[#3971]: https://github.com/delta-io/delta-kernel-rs/pull/3971
+[#3880]: https://github.com/delta-io/delta-kernel-rs/pull/3880
+[#3973]: https://github.com/delta-io/delta-kernel-rs/pull/3973
+[#3877]: https://github.com/delta-io/delta-kernel-rs/pull/3877
+[#3972]: https://github.com/delta-io/delta-kernel-rs/pull/3972
+[#3908]: https://github.com/delta-io/delta-kernel-rs/pull/3908
+[#3869]: https://github.com/delta-io/delta-kernel-rs/pull/3869
+[#3850]: https://github.com/delta-io/delta-kernel-rs/pull/3850
+[#3981]: https://github.com/delta-io/delta-kernel-rs/pull/3981
+[#3607]: https://github.com/delta-io/delta-kernel-rs/pull/3607
+[#3990]: https://github.com/delta-io/delta-kernel-rs/pull/3990
+[#3986]: https://github.com/delta-io/delta-kernel-rs/pull/3986
+[#3832]: https://github.com/delta-io/delta-kernel-rs/pull/3832
+[#3922]: https://github.com/delta-io/delta-kernel-rs/pull/3922
+[#4004]: https://github.com/delta-io/delta-kernel-rs/pull/4004
+[#3576]: https://github.com/delta-io/delta-kernel-rs/pull/3576
+[#3992]: https://github.com/delta-io/delta-kernel-rs/pull/3992
+[#3978]: https://github.com/delta-io/delta-kernel-rs/pull/3978
+[#3949]: https://github.com/delta-io/delta-kernel-rs/pull/3949
+[#4005]: https://github.com/delta-io/delta-kernel-rs/pull/4005
+[#4012]: https://github.com/delta-io/delta-kernel-rs/pull/4012
+[#3952]: https://github.com/delta-io/delta-kernel-rs/pull/3952
+[#3987]: https://github.com/delta-io/delta-kernel-rs/pull/3987
+[#3993]: https://github.com/delta-io/delta-kernel-rs/pull/3993
+[#3999]: https://github.com/delta-io/delta-kernel-rs/pull/3999
+[#3994]: https://github.com/delta-io/delta-kernel-rs/pull/3994
+[#3995]: https://github.com/delta-io/delta-kernel-rs/pull/3995
+[#4000]: https://github.com/delta-io/delta-kernel-rs/pull/4000
+[#3912]: https://github.com/delta-io/delta-kernel-rs/pull/3912
+[#4001]: https://github.com/delta-io/delta-kernel-rs/pull/4001
+[#4014]: https://github.com/delta-io/delta-kernel-rs/pull/4014
+[#4002]: https://github.com/delta-io/delta-kernel-rs/pull/4002
+[#3859]: https://github.com/delta-io/delta-kernel-rs/pull/3859
+[#3980]: https://github.com/delta-io/delta-kernel-rs/pull/3980
+[#3919]: https://github.com/delta-io/delta-kernel-rs/pull/3919
+[#3776]: https://github.com/delta-io/delta-kernel-rs/pull/3776
+[#3870]: https://github.com/delta-io/delta-kernel-rs/pull/3870
+[#4018]: https://github.com/delta-io/delta-kernel-rs/pull/4018
+[#4026]: https://github.com/delta-io/delta-kernel-rs/pull/4026
+[#3599]: https://github.com/delta-io/delta-kernel-rs/pull/3599
+[#3962]: https://github.com/delta-io/delta-kernel-rs/pull/3962
+[#3814]: https://github.com/delta-io/delta-kernel-rs/pull/3814
+[#4054]: https://github.com/delta-io/delta-kernel-rs/pull/4054
+[#3938]: https://github.com/delta-io/delta-kernel-rs/pull/3938
+[#4047]: https://github.com/delta-io/delta-kernel-rs/pull/4047
+[#4045]: https://github.com/delta-io/delta-kernel-rs/pull/4045
+[#3563]: https://github.com/delta-io/delta-kernel-rs/pull/3563
+[#3883]: https://github.com/delta-io/delta-kernel-rs/pull/3883
+[#3884]: https://github.com/delta-io/delta-kernel-rs/pull/3884
+[#3689]: https://github.com/delta-io/delta-kernel-rs/pull/3689
+[#3861]: https://github.com/delta-io/delta-kernel-rs/pull/3861
+[#4074]: https://github.com/delta-io/delta-kernel-rs/pull/4074
+[#4075]: https://github.com/delta-io/delta-kernel-rs/pull/4075
+[#4076]: https://github.com/delta-io/delta-kernel-rs/pull/4076
+[#4077]: https://github.com/delta-io/delta-kernel-rs/pull/4077
+[#4011]: https://github.com/delta-io/delta-kernel-rs/pull/4011
+[#3595]: https://github.com/delta-io/delta-kernel-rs/pull/3595
+[#4059]: https://github.com/delta-io/delta-kernel-rs/pull/4059
+[#4058]: https://github.com/delta-io/delta-kernel-rs/pull/4058
+[#3651]: https://github.com/delta-io/delta-kernel-rs/pull/3651
+[#3977]: https://github.com/delta-io/delta-kernel-rs/pull/3977
+[#4068]: https://github.com/delta-io/delta-kernel-rs/pull/4068
+[#3957]: https://github.com/delta-io/delta-kernel-rs/pull/3957
+[#3928]: https://github.com/delta-io/delta-kernel-rs/pull/3928
+[#4006]: https://github.com/delta-io/delta-kernel-rs/pull/4006
+[#3950]: https://github.com/delta-io/delta-kernel-rs/pull/3950
+[#4072]: https://github.com/delta-io/delta-kernel-rs/pull/4072
+[#4073]: https://github.com/delta-io/delta-kernel-rs/pull/4073
+[#4128]: https://github.com/delta-io/delta-kernel-rs/pull/4128
+[#4078]: https://github.com/delta-io/delta-kernel-rs/pull/4078
+[#4116]: https://github.com/delta-io/delta-kernel-rs/pull/4116
+[#4129]: https://github.com/delta-io/delta-kernel-rs/pull/4129
+[#3989]: https://github.com/delta-io/delta-kernel-rs/pull/3989
+[#4113]: https://github.com/delta-io/delta-kernel-rs/pull/4113
+[#3959]: https://github.com/delta-io/delta-kernel-rs/pull/3959
+[#4105]: https://github.com/delta-io/delta-kernel-rs/pull/4105
+[#4124]: https://github.com/delta-io/delta-kernel-rs/pull/4124
+[#3939]: https://github.com/delta-io/delta-kernel-rs/pull/3939
+[#4155]: https://github.com/delta-io/delta-kernel-rs/pull/4155
+[#4150]: https://github.com/delta-io/delta-kernel-rs/pull/4150
+[#3942]: https://github.com/delta-io/delta-kernel-rs/pull/3942
+[#4126]: https://github.com/delta-io/delta-kernel-rs/pull/4126
+[#3941]: https://github.com/delta-io/delta-kernel-rs/pull/3941
+[#4173]: https://github.com/delta-io/delta-kernel-rs/pull/4173
+[#4133]: https://github.com/delta-io/delta-kernel-rs/pull/4133
+[#4149]: https://github.com/delta-io/delta-kernel-rs/pull/4149
+[#3890]: https://github.com/delta-io/delta-kernel-rs/pull/3890
+[#3906]: https://github.com/delta-io/delta-kernel-rs/pull/3906
+[#4028]: https://github.com/delta-io/delta-kernel-rs/pull/4028
+[#3979]: https://github.com/delta-io/delta-kernel-rs/pull/3979
+[#4114]: https://github.com/delta-io/delta-kernel-rs/pull/4114
+[#4237]: https://github.com/delta-io/delta-kernel-rs/pull/4237
+[#4176]: https://github.com/delta-io/delta-kernel-rs/pull/4176
+[#3967]: https://github.com/delta-io/delta-kernel-rs/pull/3967
+[#4136]: https://github.com/delta-io/delta-kernel-rs/pull/4136
+[#4053]: https://github.com/delta-io/delta-kernel-rs/pull/4053
+[#3964]: https://github.com/delta-io/delta-kernel-rs/pull/3964
+[#4232]: https://github.com/delta-io/delta-kernel-rs/pull/4232
+[#4239]: https://github.com/delta-io/delta-kernel-rs/pull/4239
+[#4013]: https://github.com/delta-io/delta-kernel-rs/pull/4013
+[#4131]: https://github.com/delta-io/delta-kernel-rs/pull/4131
+[#4184]: https://github.com/delta-io/delta-kernel-rs/pull/4184
+[#4248]: https://github.com/delta-io/delta-kernel-rs/pull/4248
+[#4247]: https://github.com/delta-io/delta-kernel-rs/pull/4247
+[#4165]: https://github.com/delta-io/delta-kernel-rs/pull/4165
+[#3891]: https://github.com/delta-io/delta-kernel-rs/pull/3891
+[#4274]: https://github.com/delta-io/delta-kernel-rs/pull/4274
+[#4234]: https://github.com/delta-io/delta-kernel-rs/pull/4234
+[#4277]: https://github.com/delta-io/delta-kernel-rs/pull/4277
+[#3816]: https://github.com/delta-io/delta-kernel-rs/pull/3816
+[#4280]: https://github.com/delta-io/delta-kernel-rs/pull/4280
+[#4301]: https://github.com/delta-io/delta-kernel-rs/pull/4301
+[#4300]: https://github.com/delta-io/delta-kernel-rs/pull/4300
+[#4303]: https://github.com/delta-io/delta-kernel-rs/pull/4303
+[#4056]: https://github.com/delta-io/delta-kernel-rs/pull/4056
+[#3984]: https://github.com/delta-io/delta-kernel-rs/pull/3984
+[#3803]: https://github.com/delta-io/delta-kernel-rs/pull/3803
+
+
 ## [v0.30.1](https://github.com/delta-io/delta-kernel-rs/tree/v0.30.1/) (2026-10-23)
 
 [Full Changelog](https://github.com/delta-io/delta-kernel-rs/compare/v0.30.0...v0.30.1)

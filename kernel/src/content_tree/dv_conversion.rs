@@ -10,8 +10,10 @@ use crate::content_tree::{
     DeletionVectorInfo, KEY_METADATA, LOCATION,
 };
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
-use crate::expressions::{ArrayData, Expression, Scalar, expr, lit};
-use crate::schema::{ArrayType, ColumnName, DataType, SchemaRef, column_name, lazy_schema_ref};
+use crate::expressions::{ArrayData, Expression, Scalar, lit, null_lit};
+use crate::schema::{
+    ArrayType, ColumnName, DataType, SchemaRef, ToSchema as _, column_name, lazy_schema_ref,
+};
 use crate::{EngineData, KernelError, KernelResult};
 
 /// Extracts deletion vector content from a DeletionVectorDescriptor.
@@ -83,38 +85,44 @@ pub(crate) static ADD_DV_HELPER_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 };
 
 /// Builds `Add.deletionVector` (schema [`DeletionVectorDescriptor::to_schema`]) from a content
-/// entry's `deletionVector` column plus the [`ADD_DV_HELPER_SCHEMA`] columns: the inverse of
+/// entry's `deletion_vector` column plus the [`ADD_DV_HELPER_SCHEMA`] columns: the inverse of
 /// [`extract_deletion_vector_content`].
 ///
 /// The descriptor is null for every entry [`AddDeletionVectorColumns`] pushed as null, and is
-/// otherwise built from the entry validated by [`AddDeletionVectorColumns::try_push`]. A relative
-/// location becomes a `PersistedUnencodedRelative` (`'r'`) descriptor; an absolute one becomes
-/// `PersistedAbsolute` (`'p'`).
+/// otherwise built from the entry validated by [`AddDeletionVectorColumns::try_push`]. Evaluation
+/// fails if any entry with a deletion vector, including one the caller drops, has an offset or
+/// Delta size that does not fit the descriptor's i32 fields. A relative location becomes a
+/// `PersistedUnencodedRelative` (`'r'`) descriptor; an absolute one becomes `PersistedAbsolute`
+/// (`'p'`).
 pub(crate) fn add_deletion_vector_expression() -> Expression {
     let dv_field = |field: &str| Expression::column([DV_INFO, field]);
     // Only the storage type and an absolute location's percent-encoding need per-row work, so only
     // they come from helper columns; every other field passes through.
-    Expression::struct_with_nullability_from(
+    let descriptor = Expression::struct_with_nullability_from(
         [
             Expression::column([DV_STORAGE_TYPE_HELPER]),
             Expression::coalesce([
                 Expression::column([DV_ABSOLUTE_PATH_HELPER]),
                 dv_field(LOCATION),
             ]),
-            // TODO(#3750): use a cast that fails on overflow. Until then these would null out an
-            // out-of-range value, which `try_push` rejects up front.
-            Expression::cast(dv_field(DV_INFO_OFFSET), DataType::INTEGER),
+            Expression::cast_strict(dv_field(DV_INFO_OFFSET), DataType::INTEGER),
             // Undo the +8 framing of `extract_deletion_vector_content`.
-            Expression::cast(
+            Expression::cast_strict(
                 dv_field(DV_INFO_SIZE_IN_BYTES) - lit(8i64),
                 DataType::INTEGER,
             ),
             dv_field(DV_INFO_CARDINALITY),
         ],
-        // Keyed off the storage type helper, not `deletionVector`: row visitors read leaves
+        // Keyed off the storage type helper, not `deletion_vector`: row visitors read leaves
         // without the parent's null mask, so the descriptor must be null exactly where its
         // `storageType` leaf is, including for entries the caller drops.
-        expr!(is_not_null(path(DV_STORAGE_TYPE_HELPER))),
+        Expression::from(Expression::column([DV_STORAGE_TYPE_HELPER]).is_not_null()),
+    );
+    // Engines need not null out the leaves of a null `deletion_vector` struct, and CASE evaluates a
+    // branch only on the rows it selects, so the strict casts see only real deletion vectors.
+    Expression::case_when(
+        [(Expression::column([DV_INFO]).is_not_null(), descriptor)],
+        null_lit(DeletionVectorDescriptor::to_schema()),
     )
 }
 
@@ -127,7 +135,7 @@ pub(crate) struct AddDeletionVectorColumns {
 }
 
 impl AddDeletionVectorColumns {
-    /// Validates the next entry's AMT `deletionVector` struct, read from `getters` in
+    /// Validates the next entry's AMT `deletion_vector` struct, read from `getters` in
     /// [`DV_INFO_COLUMNS`] order, and appends its row. Returns whether the entry has a deletion
     /// vector; a null struct appends a null row.
     pub(crate) fn try_push<'a>(
@@ -143,7 +151,7 @@ impl AddDeletionVectorColumns {
             )));
         }
         // `location` is a required field of the struct, so it reads null iff the whole
-        // `deletionVector` struct is null.
+        // `deletion_vector` struct is null.
         let Some(location) = getters[0].get_opt(row, LOCATION)? else {
             self.push_null();
             return Ok(false);
@@ -188,22 +196,20 @@ impl AddDeletionVectorColumns {
         if has_key_metadata {
             return Err(KernelError::unsupported(format!(
                 "Encrypted deletion vectors are not supported (deletion vector '{location}' has \
-                 keyMetadata)"
+                 {KEY_METADATA})"
             )));
         }
         let invalid = |message: String| {
             KernelError::DeletionVector(format!("Deletion vector '{location}' {message}"))
         };
-        // The expression casts these into the descriptor's i32 fields, so they must fit.
-        if i32::try_from(offset).is_err() || offset < 0 {
-            return Err(invalid(format!(
-                "offset {offset} is not a non-negative i32"
-            )));
+        // The descriptor's strict casts reject values too large for its i32 fields, but not
+        // negative ones.
+        if offset < 0 {
+            return Err(invalid(format!("offset {offset} is negative")));
         }
-        let delta_size = size_in_bytes.checked_sub(8);
-        if delta_size.is_none_or(|size| size < 0 || i32::try_from(size).is_err()) {
+        if size_in_bytes < 8 {
             return Err(invalid(format!(
-                "sizeInBytes {size_in_bytes} is not a valid Iceberg blob size"
+                "{DV_INFO_SIZE_IN_BYTES} {size_in_bytes} is not a valid Iceberg blob size"
             )));
         }
         if cardinality < 0 {
@@ -841,7 +847,7 @@ mod tests {
     }
 
     /// Converts `info` back to the descriptor its `Add` carries, through
-    /// [`add_deletion_vector_expression`] over a batch of the entry's `deletionVector` column and
+    /// [`add_deletion_vector_expression`] over a batch of the entry's `deletion_vector` column and
     /// the helper columns. A trailing DV-less row checks that the descriptor (and so each of its
     /// leaves) is null there.
     fn descriptor_from_info(info: &DeletionVectorInfo) -> KernelResult<DeletionVectorDescriptor> {
@@ -1002,16 +1008,16 @@ mod tests {
         "not a valid Iceberg blob size"
     )]
     #[case::size_overflow(
-        DeletionVectorInfo { size_in_bytes: i64::from(i32::MAX) + 9, ..test_dv_info() },
-        "not a valid Iceberg blob size"
+        DeletionVectorInfo { size_in_bytes: i64::from(i32::MAX) + 10, ..test_dv_info() },
+        "Strict cast of Int64 to integer failed: Cast error: Can't cast value 2147483649"
     )]
     #[case::negative_offset(
         DeletionVectorInfo { offset: -1, ..test_dv_info() },
-        "offset -1 is not a non-negative i32"
+        "offset -1 is negative"
     )]
     #[case::offset_overflow(
         DeletionVectorInfo { offset: i64::from(i32::MAX) + 1, ..test_dv_info() },
-        "is not a non-negative i32"
+        "Strict cast of Int64 to integer failed: Cast error: Can't cast value 2147483648"
     )]
     #[case::negative_cardinality(
         DeletionVectorInfo { cardinality: -1, ..test_dv_info() },

@@ -19,6 +19,8 @@ use crate::ExclusiveEngineData;
 #[cfg(feature = "default-engine-base")]
 use crate::error::ErrorAllocators;
 #[cfg(feature = "default-engine-base")]
+use crate::panic::catch_panic;
+#[cfg(feature = "default-engine-base")]
 use crate::{ExternResult, IntoExternResult, SharedExternEngine};
 
 /// Get the number of rows in an engine data
@@ -107,9 +109,11 @@ pub unsafe extern "C" fn get_raw_arrow_data(
     data: Handle<ExclusiveEngineData>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<*mut ArrowFFIData> {
-    // TODO(frj): This consumes the handle. Is that what we really want?
-    let data = unsafe { data.into_inner() };
-    let result = get_raw_arrow_data_impl(data);
+    let result = catch_panic(|| {
+        // TODO(frj): This consumes the handle. Is that what we really want?
+        let data = unsafe { data.into_inner() };
+        get_raw_arrow_data_impl(data)
+    });
     unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
@@ -166,10 +170,8 @@ pub unsafe extern "C" fn get_engine_data(
     schema: &FFI_ArrowSchema,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<Handle<ExclusiveEngineData>> {
-    unsafe {
-        let result = get_engine_data_impl(array, schema);
-        result.into_extern_result(&*error_allocators)
-    }
+    let result = catch_panic(|| unsafe { get_engine_data_impl(array, schema) });
+    unsafe { result.into_extern_result(&*error_allocators) }
 }
 
 #[cfg(feature = "default-engine-base")]

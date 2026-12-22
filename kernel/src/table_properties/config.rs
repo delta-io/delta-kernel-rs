@@ -1,16 +1,22 @@
-//! Registry of known `delta.*` table properties: canonical names, editability on
-//! existing-table updates, and value validators for property-set APIs.
+//! Shared registry of known `delta.*` table properties for CREATE and UPDATE.
+//!
+//! Canonical names, create/update access, and value validators live here so both builders share
+//! case-insensitive key matching and value checks. Feature signals (`delta.feature.*`) are handled
+//! by create-table separately and are rejected on update.
 
-use super::deserialize::{parse_bool, parse_column_names, parse_interval, parse_positive_int};
+use std::collections::HashMap;
+
+use super::deserialize::{parse_bool, parse_column_names, parse_positive_int};
+use super::interval::{ParseIntervalError, parse_interval};
 use super::{
     APPEND_ONLY, AUTO_COMPACT, CHECKPOINT_INTERVAL, CHECKPOINT_POLICY,
     CHECKPOINT_WRITE_STATS_AS_JSON, CHECKPOINT_WRITE_STATS_AS_STRUCT, COLUMN_MAPPING_MAX_COLUMN_ID,
-    COLUMN_MAPPING_MODE, DATA_SKIPPING_NUM_INDEXED_COLS, DATA_SKIPPING_STATS_COLUMNS,
-    DELETED_FILE_RETENTION_DURATION, DELTA_PROPERTY_PREFIX, DataSkippingNumIndexedCols,
-    ENABLE_CHANGE_DATA_FEED, ENABLE_DELETION_VECTORS, ENABLE_EXPIRED_LOG_CLEANUP,
-    ENABLE_ICEBERG_COMPAT_V1, ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3,
-    ENABLE_ICEBERG_NATIVE_V4, ENABLE_IN_COMMIT_TIMESTAMPS, ENABLE_ROW_TRACKING,
-    ENABLE_TYPE_WIDENING, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
+    COLUMN_MAPPING_MODE, CheckpointPolicy, DATA_SKIPPING_NUM_INDEXED_COLS,
+    DATA_SKIPPING_STATS_COLUMNS, DELETED_FILE_RETENTION_DURATION, DELTA_PROPERTY_PREFIX,
+    DataSkippingNumIndexedCols, ENABLE_CHANGE_DATA_FEED, ENABLE_DELETION_VECTORS,
+    ENABLE_EXPIRED_LOG_CLEANUP, ENABLE_ICEBERG_COMPAT_V1, ENABLE_ICEBERG_COMPAT_V2,
+    ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4, ENABLE_IN_COMMIT_TIMESTAMPS,
+    ENABLE_ROW_TRACKING, ENABLE_TYPE_WIDENING, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
     IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, ISOLATION_LEVEL, LOG_RETENTION_DURATION,
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME, OPTIMIZE_WRITE,
     PARQUET_COMPRESSION_CODEC, PARQUET_FORMAT_VERSION, ParquetCompressionCodec,
@@ -18,70 +24,62 @@ use super::{
     SET_TRANSACTION_RETENTION_DURATION, TARGET_FILE_SIZE, TUNE_FILE_SIZES_FOR_REWRITES,
     strip_check_constraint_prefix,
 };
-use crate::table_features::SET_TABLE_FEATURE_SUPPORTED_PREFIX;
+use crate::table_features::{ColumnMappingMode, SET_TABLE_FEATURE_SUPPORTED_PREFIX};
 use crate::{KernelError, KernelResult};
+
+/// Spark / protocol defaults used when a retention key is absent from the table properties.
+pub(crate) const DEFAULT_LOG_RETENTION_DURATION: &str = "interval 30 days";
+pub(crate) const DEFAULT_DELETED_FILE_RETENTION_DURATION: &str = "interval 1 week";
+
+#[derive(Debug)]
+enum InvalidPropertyError {
+    InvalidValue,
+    InvalidInterval(ParseIntervalError),
+}
+
+/// Checks the supplied property value.
+type PropertyValidator = fn(&str) -> Result<(), InvalidPropertyError>;
+
+/// Determines which table builders may set a property and how they check the supplied value.
+#[derive(Clone, Copy)]
+enum PropertyAccess {
+    /// Both the create-table and existing-table builders validate and accept this property.
+    Editable(PropertyValidator),
+    /// The create-table builder validates and accepts this property. An existing-table update
+    /// would also need to prepare the protocol for the requested feature.
+    CreateOnly(PropertyValidator),
+    /// Known to kernel but not settable through property APIs. Either kernel owns the value (for
+    /// example `delta.columnMapping.maxColumnId`, which kernel advances itself when columns are
+    /// added) or kernel does not yet support the behavior the key controls (for example
+    /// `delta.autoOptimize.autoCompact`).
+    Recognized,
+}
 
 /// Definition of one recognized `delta.*` table property.
 #[derive(Clone, Copy)]
 struct TablePropertyDef {
     key: &'static str,
-    /// Returns `true` when `value` is syntactically valid. `None` means the property is
-    /// recognized but not editable, so values are never validated.
-    validate: Option<fn(&str) -> bool>,
+    access: PropertyAccess,
 }
 
-const fn editable(key: &'static str, validate: fn(&str) -> bool) -> TablePropertyDef {
+const fn editable(key: &'static str, validate: PropertyValidator) -> TablePropertyDef {
     TablePropertyDef {
         key,
-        validate: Some(validate),
+        access: PropertyAccess::Editable(validate),
+    }
+}
+
+const fn create_only(key: &'static str, validate: PropertyValidator) -> TablePropertyDef {
+    TablePropertyDef {
+        key,
+        access: PropertyAccess::CreateOnly(validate),
     }
 }
 
 const fn recognized(key: &'static str) -> TablePropertyDef {
     TablePropertyDef {
         key,
-        validate: None,
-    }
-}
-
-fn validate_bool(value: &str) -> bool {
-    parse_bool(value).is_some()
-}
-
-fn validate_positive_int(value: &str) -> bool {
-    parse_positive_int(value).is_some()
-}
-
-fn validate_interval(value: &str) -> bool {
-    parse_interval(value).is_some()
-}
-
-fn validate_column_names(value: &str) -> bool {
-    parse_column_names(value).is_some()
-}
-
-fn validate_data_skipping_num_indexed_cols(value: &str) -> bool {
-    DataSkippingNumIndexedCols::try_from(value).is_ok()
-}
-
-fn validate_compression_codec(value: &str) -> bool {
-    value.parse::<ParquetCompressionCodec>().is_ok()
-}
-
-/// Accepts protocol values `"1.0.0"` and `"2.MINOR.PATCH"` with numeric MINOR/PATCH.
-fn validate_parquet_format_version(value: &str) -> bool {
-    if value == "1.0.0" {
-        return true;
-    }
-    let mut parts = value.split('.');
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some("2"), Some(minor), Some(patch), None) => {
-            !minor.is_empty()
-                && !patch.is_empty()
-                && minor.chars().all(|c| c.is_ascii_digit())
-                && patch.chars().all(|c| c.is_ascii_digit())
-        }
-        _ => false,
+        access: PropertyAccess::Recognized,
     }
 }
 
@@ -102,23 +100,28 @@ const EDITABLE_CONFIG_PROPERTIES: &[TablePropertyDef] = &[
     editable(PARQUET_FORMAT_VERSION, validate_parquet_format_version),
 ];
 
-/// TODO: change these to editable once protocol-preparation code is added
+/// Feature-enablement properties accepted on CREATE. UPDATE rejects them until protocol
+/// preparation can upgrade the table.
 const FEATURE_ENABLEMENT_PROPERTIES: &[TablePropertyDef] = &[
-    recognized(APPEND_ONLY),
-    recognized(COLUMN_MAPPING_MODE),
-    recognized(ENABLE_CHANGE_DATA_FEED),
-    recognized(ENABLE_DELETION_VECTORS),
-    recognized(ENABLE_TYPE_WIDENING),
+    create_only(APPEND_ONLY, validate_bool),
+    create_only(COLUMN_MAPPING_MODE, validate_column_mapping_mode),
+    create_only(ENABLE_CHANGE_DATA_FEED, validate_bool),
+    create_only(ENABLE_DELETION_VECTORS, validate_bool),
+    create_only(ENABLE_TYPE_WIDENING, validate_bool),
+    create_only(ENABLE_ICEBERG_COMPAT_V2, validate_bool),
+    create_only(ENABLE_ICEBERG_COMPAT_V3, validate_bool),
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    create_only(ENABLE_ICEBERG_NATIVE_V4, validate_bool),
+    create_only(CHECKPOINT_POLICY, validate_checkpoint_policy),
+    create_only(ENABLE_ROW_TRACKING, validate_bool),
+    create_only(ENABLE_IN_COMMIT_TIMESTAMPS, validate_bool),
+    // Known enablement keys that CREATE does not accept today.
     recognized(ENABLE_ICEBERG_COMPAT_V1),
-    recognized(ENABLE_ICEBERG_COMPAT_V2),
-    recognized(ENABLE_ICEBERG_COMPAT_V3),
+    #[cfg(not(feature = "adaptive-metadata-in-dev"))]
     recognized(ENABLE_ICEBERG_NATIVE_V4),
-    recognized(CHECKPOINT_POLICY),
-    recognized(ENABLE_ROW_TRACKING),
-    recognized(ENABLE_IN_COMMIT_TIMESTAMPS),
 ];
 
-/// TODO: ICT version/timestamp remain non-editable here until ICT protocol-preparation is added
+/// Kernel-managed keys. Writers must not set these directly.
 const KERNEL_MANAGED_PROPERTIES: &[TablePropertyDef] = &[
     recognized(COLUMN_MAPPING_MAX_COLUMN_ID),
     recognized(MATERIALIZED_ROW_ID_COLUMN_NAME),
@@ -138,13 +141,145 @@ const OTHER_RECOGNIZED_PROPERTIES: &[TablePropertyDef] = &[
     recognized(TUNE_FILE_SIZES_FOR_REWRITES),
 ];
 
-/// All known `delta.*` properties, grouped by editability / ownership.
+/// All known `delta.*` properties, grouped by ownership.
 const KNOWN_DELTA_PROPERTY_GROUPS: &[&[TablePropertyDef]] = &[
     EDITABLE_CONFIG_PROPERTIES,
     FEATURE_ENABLEMENT_PROPERTIES,
     KERNEL_MANAGED_PROPERTIES,
     OTHER_RECOGNIZED_PROPERTIES,
 ];
+
+pub(crate) fn is_delta_property_key(key: &str) -> bool {
+    key.get(..DELTA_PROPERTY_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(DELTA_PROPERTY_PREFIX))
+}
+
+/// Returns `true` when `key` is a `delta.feature.*` signal (case-insensitive prefix).
+pub(crate) fn is_table_feature_signal_key(key: &str) -> bool {
+    key.get(..SET_TABLE_FEATURE_SUPPORTED_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SET_TABLE_FEATURE_SUPPORTED_PREFIX))
+}
+
+/// Strips a case-insensitive `delta.feature.` prefix, returning the feature name.
+pub(crate) fn strip_table_feature_signal_prefix(key: &str) -> Option<&str> {
+    is_table_feature_signal_key(key).then(|| &key[SET_TABLE_FEATURE_SUPPORTED_PREFIX.len()..])
+}
+
+/// Canonicalizes the keys of one batch of CREATE properties (one `with_table_properties` call)
+/// without validating values.
+///
+/// Rejects keys CREATE may not set. Two entries for the same `delta.*` key (including exact
+/// duplicates and case variants) are rejected. Duplicate non-`delta.*` keys keep the last value.
+/// Callers merge batches in call order so a later batch overrides an earlier one for the same
+/// canonical key, then check the merged result with [`validate_property_values_for_create`].
+pub(crate) fn canonicalize_property_batch_for_create(
+    batch: impl IntoIterator<Item = (String, String)>,
+) -> KernelResult<HashMap<String, String>> {
+    canonicalize_property_batch(batch, PropertySetOperation::Create)
+}
+
+/// UPDATE variant of [`canonicalize_property_batch_for_create`] for one
+/// `with_table_properties_added` call.
+pub(crate) fn canonicalize_property_batch_for_update(
+    batch: impl IntoIterator<Item = (String, String)>,
+) -> KernelResult<HashMap<String, String>> {
+    canonicalize_property_batch(batch, PropertySetOperation::Update)
+}
+
+/// Validates the values of merged, canonicalized CREATE properties.
+pub(crate) fn validate_property_values_for_create(
+    properties: &HashMap<String, String>,
+) -> KernelResult<()> {
+    validate_property_values(properties, PropertySetOperation::Create)
+}
+
+/// Validates the values of merged, canonicalized UPDATE properties.
+pub(crate) fn validate_property_values_for_update(
+    properties: &HashMap<String, String>,
+) -> KernelResult<()> {
+    validate_property_values(properties, PropertySetOperation::Update)
+}
+
+/// Rejects `table_properties` where log retention is shorter in whole milliseconds than
+/// deleted-file retention, as in Delta Spark's
+/// `validateTombstoneAndLogRetentionDurationCompatibility`.
+///
+/// Absent keys use the defaults (`interval 30 days` and `interval 1 week`).
+/// Run after [`validate_property_values_for_create`].
+pub(crate) fn validate_log_and_deleted_file_retention(
+    table_properties: &HashMap<String, String>,
+) -> KernelResult<()> {
+    check_log_and_deleted_file_retention(table_properties, PropertySetOperation::Create)
+}
+
+/// UPDATE variant of [`validate_log_and_deleted_file_retention`] that checks the retention pair
+/// resulting from applying `validated_adds` on top of `existing`.
+///
+/// Runs when the update sets either log or deleted-file retention. Unchanged values in the pair
+/// may use syntax supported for stored intervals.
+pub(crate) fn validate_retention_for_property_adds(
+    existing: &HashMap<String, String>,
+    validated_adds: &HashMap<String, String>,
+) -> KernelResult<()> {
+    let sets_log = validated_adds.contains_key(LOG_RETENTION_DURATION);
+    let sets_deleted = validated_adds.contains_key(DELETED_FILE_RETENTION_DURATION);
+    if !sets_log && !sets_deleted {
+        return Ok(());
+    }
+
+    let mut resulting = existing.clone();
+    resulting.extend(
+        validated_adds
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    check_log_and_deleted_file_retention(&resulting, PropertySetOperation::Update)
+}
+
+// === Helpers ===
+
+#[derive(Clone, Copy)]
+enum PropertySetOperation {
+    Create,
+    Update,
+}
+
+impl PropertySetOperation {
+    /// Builds the error kind that matches the operation: generic for CREATE, invalid transaction
+    /// state for an update of an existing table.
+    fn error(self, message: String) -> KernelError {
+        match self {
+            Self::Create => KernelError::generic(message),
+            Self::Update => KernelError::invalid_transaction_state(message),
+        }
+    }
+
+    /// Error for a recognized `delta.*` key that this operation may not set.
+    fn cannot_set(self, key: &str) -> KernelError {
+        self.error(match self {
+            Self::Create => {
+                format!("Setting delta property '{key}' is not supported during CREATE TABLE")
+            }
+            Self::Update => format!("Cannot modify the table property '{key}'"),
+        })
+    }
+
+    /// Preserves interval diagnostics so callers can identify parse failures without matching text.
+    fn invalid_value(self, key: &str, value: &str, error: InvalidPropertyError) -> KernelError {
+        if let InvalidPropertyError::InvalidInterval(source) = error {
+            return ParseIntervalError::InvalidProperty {
+                key: key.to_owned(),
+                value: value.to_owned(),
+                source: Box::new(source),
+            }
+            .into();
+        }
+        self.error(match self {
+            Self::Create => format!("Invalid value '{value}' for '{key}'"),
+            Self::Update => format!("Invalid value '{value}' for table property '{key}'"),
+        })
+    }
+}
 
 fn find_property_def(key: &str) -> Option<&'static TablePropertyDef> {
     KNOWN_DELTA_PROPERTY_GROUPS
@@ -153,14 +288,109 @@ fn find_property_def(key: &str) -> Option<&'static TablePropertyDef> {
         .find(|def| key.eq_ignore_ascii_case(def.key))
 }
 
-pub(crate) fn is_delta_property_key(key: &str) -> bool {
-    key.get(..DELTA_PROPERTY_PREFIX.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(DELTA_PROPERTY_PREFIX))
+/// Resolves `key` to its canonical spelling, rejecting `delta.*` keys that `operation` may not set.
+fn canonicalize_property_key(key: String, operation: PropertySetOperation) -> KernelResult<String> {
+    if !is_delta_property_key(&key) {
+        return Ok(key);
+    }
+
+    if strip_check_constraint_prefix(&key.to_ascii_lowercase()).is_some() {
+        return Err(match operation {
+            PropertySetOperation::Create => operation.error(format!(
+                "Setting CHECK constraint property '{key}' is not supported during CREATE TABLE"
+            )),
+            PropertySetOperation::Update => operation.cannot_set(&key),
+        });
+    }
+
+    if is_table_feature_signal_key(&key) {
+        return Err(operation.error(match operation {
+            PropertySetOperation::Create => {
+                format!("Feature signal '{key}' must be handled before property normalization")
+            }
+            PropertySetOperation::Update => {
+                format!("Protocol changes via '{key}' are not supported on existing tables")
+            }
+        }));
+    }
+
+    let Some(def) = find_property_def(&key) else {
+        return Err(match operation {
+            PropertySetOperation::Create => operation.cannot_set(&key),
+            PropertySetOperation::Update => {
+                operation.error(format!("Unknown configuration key '{key}'"))
+            }
+        });
+    };
+
+    property_validator(def, operation)
+        .map(|_| def.key.to_string())
+        .ok_or_else(|| operation.cannot_set(def.key))
 }
 
-fn is_table_feature_signal_key(key: &str) -> bool {
-    key.get(..SET_TABLE_FEATURE_SUPPORTED_PREFIX.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SET_TABLE_FEATURE_SUPPORTED_PREFIX))
+/// Returns the value validator for `def` when `operation` may set it.
+fn property_validator(
+    def: &TablePropertyDef,
+    operation: PropertySetOperation,
+) -> Option<PropertyValidator> {
+    match (operation, def.access) {
+        (
+            PropertySetOperation::Create,
+            PropertyAccess::Editable(validate) | PropertyAccess::CreateOnly(validate),
+        )
+        | (PropertySetOperation::Update, PropertyAccess::Editable(validate)) => Some(validate),
+        _ => None,
+    }
+}
+
+/// Validates the value of an already canonical `key`. Non-`delta.*` keys accept any value.
+fn validate_property_value(
+    key: &str,
+    value: &str,
+    operation: PropertySetOperation,
+) -> KernelResult<()> {
+    if !is_delta_property_key(key) {
+        return Ok(());
+    }
+    let validator = find_property_def(key)
+        .and_then(|def| property_validator(def, operation))
+        .ok_or_else(|| operation.cannot_set(key))?;
+    validator(value).map_err(|error| operation.invalid_value(key, value, error))
+}
+
+fn validate_property_values(
+    properties: &HashMap<String, String>,
+    operation: PropertySetOperation,
+) -> KernelResult<()> {
+    properties
+        .iter()
+        .try_for_each(|(key, value)| validate_property_value(key, value, operation))
+}
+
+#[cfg(test)]
+fn validate_and_normalize_property(
+    key: impl Into<String>,
+    value: impl Into<String>,
+    operation: PropertySetOperation,
+) -> KernelResult<(String, String)> {
+    let key = canonicalize_property_key(key.into(), operation)?;
+    let value = value.into();
+    validate_property_value(&key, &value, operation)?;
+    Ok((key, value))
+}
+
+/// Validates and normalizes a single property for CREATE TABLE.
+///
+/// Non-`delta.*` application properties pass through with their original key casing. Allowed
+/// `delta.*` keys (config and feature-enablement) are rewritten to their canonical form and
+/// value-validated. Unknown `delta.*` keys, kernel-managed keys, CHECK constraints, and malformed
+/// values are rejected. Feature signals must be partitioned out before calling this.
+#[cfg(test)]
+fn validate_and_normalize_property_for_create(
+    key: impl Into<String>,
+    value: impl Into<String>,
+) -> KernelResult<(String, String)> {
+    validate_and_normalize_property(key, value, PropertySetOperation::Create)
 }
 
 /// Validates and normalizes a single property for an existing-table update.
@@ -169,50 +399,159 @@ fn is_table_feature_signal_key(key: &str) -> bool {
 /// editable `delta.*` keys are rewritten to their canonical form and value-validated. Unknown
 /// `delta.*` keys, non-editable keys, CHECK constraints, feature signals, and malformed values are
 /// rejected.
-pub(crate) fn validate_and_normalize_property_for_update(
+#[cfg(test)]
+fn validate_and_normalize_property_for_update(
     key: impl Into<String>,
     value: impl Into<String>,
 ) -> KernelResult<(String, String)> {
-    let key = key.into();
-    let value = value.into();
+    validate_and_normalize_property(key, value, PropertySetOperation::Update)
+}
 
-    if !is_delta_property_key(&key) {
-        return Ok((key, value));
+fn canonicalize_property_batch(
+    batch: impl IntoIterator<Item = (String, String)>,
+    operation: PropertySetOperation,
+) -> KernelResult<HashMap<String, String>> {
+    let mut normalized = HashMap::new();
+    for (key, value) in batch {
+        let canonical = canonicalize_property_key(key, operation)?;
+        if normalized.insert(canonical.clone(), value).is_some()
+            && is_delta_property_key(&canonical)
+        {
+            return Err(operation.error(format!(
+                "Conflicting spellings of table property '{canonical}' in the same request"
+            )));
+        }
     }
+    Ok(normalized)
+}
 
-    if strip_check_constraint_prefix(&key.to_ascii_lowercase()).is_some() {
-        return Err(KernelError::invalid_transaction_state(format!(
-            "Cannot modify the table property '{key}'"
-        )));
+/// Checks that log retention is at least deleted-file retention, resolving absent keys to the
+/// protocol defaults. Errors are built for `operation`.
+fn check_log_and_deleted_file_retention(
+    table_properties: &HashMap<String, String>,
+    operation: PropertySetOperation,
+) -> KernelResult<()> {
+    let (log_raw, log) = retention_or_default(
+        table_properties,
+        LOG_RETENTION_DURATION,
+        DEFAULT_LOG_RETENTION_DURATION,
+        operation,
+    )?;
+    let (deleted_raw, deleted) = retention_or_default(
+        table_properties,
+        DELETED_FILE_RETENTION_DURATION,
+        DEFAULT_DELETED_FILE_RETENTION_DURATION,
+        operation,
+    )?;
+
+    if log.as_millis() < deleted.as_millis() {
+        let log_present = table_properties.contains_key(LOG_RETENTION_DURATION);
+        let message = if log_present {
+            format!(
+                "The table property {LOG_RETENTION_DURATION}({log_raw}) needs to be greater than \
+                 or equal to {DELETED_FILE_RETENTION_DURATION}({deleted_raw})."
+            )
+        } else {
+            format!(
+                "The table property {DELETED_FILE_RETENTION_DURATION}({deleted_raw}) needs to be \
+                 less than or equal to {LOG_RETENTION_DURATION}({log_raw})."
+            )
+        };
+        return Err(operation.error(message));
     }
+    Ok(())
+}
 
-    if is_table_feature_signal_key(&key) {
-        return Err(KernelError::invalid_transaction_state(format!(
-            "Protocol changes via '{key}' are not supported on existing tables"
-        )));
-    }
-
-    let Some(def) = find_property_def(&key) else {
-        return Err(KernelError::invalid_transaction_state(format!(
-            "Unknown configuration key '{key}'"
-        )));
+fn retention_or_default(
+    table_properties: &HashMap<String, String>,
+    key: &str,
+    default: &str,
+    operation: PropertySetOperation,
+) -> KernelResult<(String, std::time::Duration)> {
+    let Some(raw) = table_properties.get(key) else {
+        let duration = parse_interval(default, false).map_err(|error| {
+            KernelError::internal_error(format!(
+                "invalid built-in retention default '{default}': {error}"
+            ))
+        })?;
+        return Ok((default.to_string(), duration));
     };
+    // Newly supplied values were validated without nanos. An unchanged stored partner may
+    // contain nanosecond components, so allow those when comparing the resulting pair.
+    let duration = parse_interval(raw, true).map_err(|error| {
+        operation.invalid_value(key, raw, InvalidPropertyError::InvalidInterval(error))
+    })?;
+    Ok((raw.clone(), duration))
+}
 
-    let Some(validate) = def.validate else {
-        return Err(KernelError::invalid_transaction_state(format!(
-            "Cannot modify the table property '{}'",
-            def.key
-        )));
-    };
+fn validate_interval(value: &str) -> Result<(), InvalidPropertyError> {
+    parse_interval(value, false)
+        .map(|_| ())
+        .map_err(InvalidPropertyError::InvalidInterval)
+}
 
-    if !validate(&value) {
-        return Err(KernelError::invalid_transaction_state(format!(
-            "Invalid value '{value}' for table property '{}'",
-            def.key
-        )));
+fn validate_bool(value: &str) -> Result<(), InvalidPropertyError> {
+    parse_bool(value)
+        .map(|_| ())
+        .ok_or(InvalidPropertyError::InvalidValue)
+}
+
+fn validate_positive_int(value: &str) -> Result<(), InvalidPropertyError> {
+    parse_positive_int(value)
+        .map(|_| ())
+        .ok_or(InvalidPropertyError::InvalidValue)
+}
+
+fn validate_column_names(value: &str) -> Result<(), InvalidPropertyError> {
+    parse_column_names(value)
+        .map(|_| ())
+        .ok_or(InvalidPropertyError::InvalidValue)
+}
+
+fn validate_data_skipping_num_indexed_cols(value: &str) -> Result<(), InvalidPropertyError> {
+    DataSkippingNumIndexedCols::try_from(value)
+        .map(|_| ())
+        .map_err(|_| InvalidPropertyError::InvalidValue)
+}
+
+fn validate_compression_codec(value: &str) -> Result<(), InvalidPropertyError> {
+    value
+        .parse::<ParquetCompressionCodec>()
+        .map(|_| ())
+        .map_err(|_| InvalidPropertyError::InvalidValue)
+}
+
+/// Accepts protocol values `"1.0.0"` and `"2.MINOR.PATCH"` with numeric MINOR/PATCH.
+fn validate_parquet_format_version(value: &str) -> Result<(), InvalidPropertyError> {
+    if value == "1.0.0" {
+        return Ok(());
     }
+    let mut parts = value.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("2"), Some(minor), Some(patch), None)
+            if !minor.is_empty()
+                && !patch.is_empty()
+                && minor.chars().all(|c| c.is_ascii_digit())
+                && patch.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            Ok(())
+        }
+        _ => Err(InvalidPropertyError::InvalidValue),
+    }
+}
 
-    Ok((def.key.to_string(), value))
+fn validate_column_mapping_mode(value: &str) -> Result<(), InvalidPropertyError> {
+    value
+        .parse::<ColumnMappingMode>()
+        .map(|_| ())
+        .map_err(|_| InvalidPropertyError::InvalidValue)
+}
+
+fn validate_checkpoint_policy(value: &str) -> Result<(), InvalidPropertyError> {
+    value
+        .parse::<CheckpointPolicy>()
+        .map(|_| ())
+        .map_err(|_| InvalidPropertyError::InvalidValue)
 }
 
 #[cfg(test)]
@@ -255,13 +594,44 @@ mod tests {
         "2.12.0",
         "delta.parquet.format.version"
     )]
-    fn accepts_editable_and_user_properties(
+    #[case::compound_interval(
+        "delta.deletedFileRetentionDuration",
+        "interval 7 days 24 hours",
+        "delta.deletedFileRetentionDuration"
+    )]
+    fn update_accepts_editable_and_user_properties(
         #[case] key: &str,
         #[case] value: &str,
         #[case] expected_key: &str,
     ) {
         let (canonical, out_value) =
             validate_and_normalize_property_for_update(key, value).unwrap();
+        assert_eq!(canonical, expected_key);
+        assert_eq!(out_value, value);
+    }
+
+    #[rstest]
+    #[case::user_prop("app.owner", "kernel", "app.owner")]
+    #[case::case_insensitive("DELTA.checkpointInterval", "10", "delta.checkpointInterval")]
+    #[case::feature_enablement(
+        "DELTA.enableDeletionVectors",
+        "true",
+        "delta.enableDeletionVectors"
+    )]
+    #[case::column_mapping("delta.columnMapping.mode", "id", "delta.columnMapping.mode")]
+    #[case::checkpoint_policy("delta.checkpointPolicy", "v2", "delta.checkpointPolicy")]
+    #[case::compound_interval(
+        "delta.deletedFileRetentionDuration",
+        "interval 7 days 24 hours",
+        "delta.deletedFileRetentionDuration"
+    )]
+    fn create_accepts_allowed_and_user_properties(
+        #[case] key: &str,
+        #[case] value: &str,
+        #[case] expected_key: &str,
+    ) {
+        let (canonical, out_value) =
+            validate_and_normalize_property_for_create(key, value).unwrap();
         assert_eq!(canonical, expected_key);
         assert_eq!(out_value, value);
     }
@@ -299,6 +669,11 @@ mod tests {
         "not-a-number",
         "Invalid value 'not-a-number' for table property"
     )]
+    #[case::trailing_interval_garbage(
+        "delta.logRetentionDuration",
+        "interval 7 days foo",
+        "Invalid value 'interval 7 days foo' for table property"
+    )]
     #[case::invalid_set_transaction_retention(
         "delta.setTransactionRetentionDuration",
         "not-an-interval",
@@ -319,7 +694,7 @@ mod tests {
         "many",
         "Invalid value 'many' for table property"
     )]
-    fn rejects_unsupported_or_invalid(
+    fn update_rejects_unsupported_or_invalid(
         #[case] key: &str,
         #[case] value: &str,
         #[case] expected: &str,
@@ -331,24 +706,42 @@ mod tests {
         );
     }
 
-    /// Config-only keys that `create_table` accepts without protocol enablement. Keep these
-    /// editable on update so create and update do not drift on shared configuration keys.
-    const CREATE_TABLE_CONFIG_ONLY_PROPERTIES: &[&str] = &[
-        CHECKPOINT_WRITE_STATS_AS_JSON,
-        CHECKPOINT_WRITE_STATS_AS_STRUCT,
-        DATA_SKIPPING_NUM_INDEXED_COLS,
-        DATA_SKIPPING_STATS_COLUMNS,
-        SET_TRANSACTION_RETENTION_DURATION,
-        PARQUET_FORMAT_VERSION,
-        PARQUET_COMPRESSION_CODEC,
-        LOG_RETENTION_DURATION,
-        DELETED_FILE_RETENTION_DURATION,
-        ENABLE_EXPIRED_LOG_CLEANUP,
-        CHECKPOINT_INTERVAL,
-    ];
+    #[rstest]
+    #[case::unknown(
+        "delta.unknownProperty",
+        "true",
+        "Setting delta property 'delta.unknownProperty' is not supported during CREATE TABLE"
+    )]
+    #[case::kernel_managed(
+        "delta.columnMapping.maxColumnId",
+        "20",
+        "Setting delta property 'delta.columnMapping.maxColumnId' is not supported during CREATE TABLE"
+    )]
+    #[case::invalid_bool("delta.enableDeletionVectors", "yes", "Invalid value 'yes' for")]
+    #[case::invalid_interval(
+        "delta.checkpointInterval",
+        "abc",
+        "Invalid value 'abc' for 'delta.checkpointInterval'"
+    )]
+    #[case::constraint(
+        "delta.constraints.positive_id",
+        "id > 0",
+        "Setting CHECK constraint property"
+    )]
+    fn create_rejects_unsupported_or_invalid(
+        #[case] key: &str,
+        #[case] value: &str,
+        #[case] expected: &str,
+    ) {
+        let error = validate_and_normalize_property_for_create(key, value).unwrap_err();
+        assert!(
+            error.to_string().contains(expected),
+            "error={error}, expected substring={expected}"
+        );
+    }
 
     #[test]
-    fn editable_keys_include_create_table_config_only_properties() {
+    fn create_and_update_agree_on_config_only_keys() {
         let mut editable: Vec<&str> = EDITABLE_CONFIG_PROPERTIES
             .iter()
             .map(|def| def.key)
@@ -371,30 +764,39 @@ mod tests {
             ]
         );
 
-        for key in CREATE_TABLE_CONFIG_ONLY_PROPERTIES {
-            assert!(
-                EDITABLE_CONFIG_PROPERTIES.iter().any(|def| def.key == *key),
-                "{key} is accepted by create_table as config-only but is not editable on update"
-            );
+        for def in EDITABLE_CONFIG_PROPERTIES {
+            assert!(matches!(def.access, PropertyAccess::Editable(_)));
+            let (canonical, _) =
+                validate_and_normalize_property_for_create(def.key, sample_value(def)).unwrap();
+            assert_eq!(canonical, def.key);
+            let (canonical, _) =
+                validate_and_normalize_property_for_update(def.key, sample_value(def)).unwrap();
+            assert_eq!(canonical, def.key);
         }
     }
 
-    /// Every recognized non-editable key must resolve through `find_property_def` and reject with
-    /// "Cannot modify" (not "Unknown"), including case-insensitive spellings.
+    fn sample_value(def: &TablePropertyDef) -> &'static str {
+        match def.key {
+            PARQUET_FORMAT_VERSION => "1.0.0",
+            PARQUET_COMPRESSION_CODEC => "zstd",
+            DATA_SKIPPING_NUM_INDEXED_COLS => "-1",
+            DATA_SKIPPING_STATS_COLUMNS => "a",
+            LOG_RETENTION_DURATION
+            | DELETED_FILE_RETENTION_DURATION
+            | SET_TRANSACTION_RETENTION_DURATION => "interval 1 days",
+            CHECKPOINT_INTERVAL => "10",
+            _ => "true",
+        }
+    }
+
     #[test]
-    fn rejects_every_non_editable_recognized_key() {
+    fn update_rejects_every_non_editable_recognized_key() {
         let non_editable = FEATURE_ENABLEMENT_PROPERTIES
             .iter()
             .chain(KERNEL_MANAGED_PROPERTIES.iter())
             .chain(OTHER_RECOGNIZED_PROPERTIES.iter());
 
         for def in non_editable {
-            assert!(
-                def.validate.is_none(),
-                "expected non-editable registry entry for {}",
-                def.key
-            );
-
             for key in [def.key.to_string(), def.key.to_ascii_uppercase()] {
                 let error = validate_and_normalize_property_for_update(&key, "true").unwrap_err();
                 let message = error.to_string();
@@ -408,5 +810,262 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn retention_check_accepts_defaults_and_valid_pairs() {
+        validate_log_and_deleted_file_retention(&HashMap::new()).unwrap();
+        validate_log_and_deleted_file_retention(&HashMap::from([
+            (
+                LOG_RETENTION_DURATION.to_string(),
+                "interval 30 days".to_string(),
+            ),
+            (
+                DELETED_FILE_RETENTION_DURATION.to_string(),
+                "interval 7 days".to_string(),
+            ),
+        ]))
+        .unwrap();
+    }
+
+    #[rstest]
+    #[case::same_millisecond("interval 1000 microseconds", "interval 1001 microseconds", true)]
+    #[case::equal("interval 1001 microseconds", "interval 1001 microseconds", true)]
+    #[case::longer("interval 1001 microseconds", "interval 1000 microseconds", true)]
+    #[case::different_millisecond("999 microseconds", "1000 microseconds", false)]
+    fn retention_ordering_compares_whole_milliseconds(
+        #[case] log_retention: &str,
+        #[case] deleted_file_retention: &str,
+        #[case] accepted: bool,
+    ) {
+        let properties = HashMap::from([
+            (LOG_RETENTION_DURATION.to_owned(), log_retention.to_owned()),
+            (
+                DELETED_FILE_RETENTION_DURATION.to_owned(),
+                deleted_file_retention.to_owned(),
+            ),
+        ]);
+        assert_eq!(
+            validate_log_and_deleted_file_retention(&properties).is_ok(),
+            accepted
+        );
+        assert_eq!(
+            validate_retention_for_property_adds(&HashMap::new(), &properties).is_ok(),
+            accepted
+        );
+    }
+
+    #[test]
+    fn retention_check_rejects_deleted_longer_than_default_log() {
+        let error = validate_log_and_deleted_file_retention(&HashMap::from([(
+            DELETED_FILE_RETENTION_DURATION.to_string(),
+            "interval 60 days".to_string(),
+        )]))
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("needs to be less than or equal to"),
+            "error={error}"
+        );
+    }
+
+    #[test]
+    fn update_retention_check_skips_when_no_retention_key_is_set() {
+        let existing = HashMap::from([
+            (LOG_RETENTION_DURATION.to_string(), "2 weeks".to_string()),
+            (
+                DELETED_FILE_RETENTION_DURATION.to_string(),
+                "INTERVAL 30 DAYS".to_string(),
+            ),
+        ]);
+        let adds = HashMap::from([("app.owner".to_string(), "kernel".to_string())]);
+        validate_retention_for_property_adds(&existing, &adds).unwrap();
+    }
+
+    #[rstest]
+    #[case::invalid_log(
+        "two weeks",
+        DELETED_FILE_RETENTION_DURATION,
+        "interval 20 days",
+        "Unable to parse 'two' as a number"
+    )]
+    #[case::invalid_deleted(
+        "interval 60 days 1 month",
+        LOG_RETENTION_DURATION,
+        "interval 30 days",
+        "Unsupported interval 'interval 60 days 1 month'"
+    )]
+    #[case::trailing_garbage(
+        "interval 7 days foo",
+        DELETED_FILE_RETENTION_DURATION,
+        "interval 1 day",
+        "Unable to parse 'foo' as a number"
+    )]
+    fn update_retention_check_rejects_unparseable_existing_untouched_side(
+        #[case] existing_value: &str,
+        #[case] key_being_set: &str,
+        #[case] new_value: &str,
+        #[case] reason: &str,
+    ) {
+        let existing_key = if key_being_set == LOG_RETENTION_DURATION {
+            DELETED_FILE_RETENTION_DURATION
+        } else {
+            LOG_RETENTION_DURATION
+        };
+        let existing = HashMap::from([(existing_key.to_string(), existing_value.to_string())]);
+        let adds = HashMap::from([(key_being_set.to_string(), new_value.to_string())]);
+        let error = validate_retention_for_property_adds(&existing, &adds).unwrap_err();
+        assert!(
+            matches!(
+                error.without_backtrace(),
+                KernelError::ParseIntervalError(ParseIntervalError::InvalidProperty {
+                    key, value, source,
+                }) if key == existing_key && value == existing_value && source.to_string() == reason
+            ),
+            "error={error}"
+        );
+    }
+
+    #[test]
+    fn batch_canonicalization_rejects_conflicting_delta_spellings_but_keeps_last_user_value() {
+        for operation in [
+            canonicalize_property_batch_for_create,
+            canonicalize_property_batch_for_update,
+        ] {
+            let error = operation([
+                ("DELTA.checkpointInterval".to_string(), "10".to_string()),
+                ("delta.checkpointInterval".to_string(), "20".to_string()),
+            ])
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("Conflicting spellings"),
+                "error={error}"
+            );
+
+            let normalized = operation([
+                ("app.owner".to_string(), "a".to_string()),
+                ("app.owner".to_string(), "b".to_string()),
+            ])
+            .unwrap();
+            assert_eq!(normalized["app.owner"], "b");
+        }
+    }
+
+    #[test]
+    fn update_retention_check_uses_existing_log_when_only_deleted_is_set() {
+        let existing = HashMap::from([(
+            LOG_RETENTION_DURATION.to_string(),
+            "interval 3 days".to_string(),
+        )]);
+        let adds = HashMap::from([(
+            DELETED_FILE_RETENTION_DURATION.to_string(),
+            "interval 7 days".to_string(),
+        )]);
+        let error = validate_retention_for_property_adds(&existing, &adds).unwrap_err();
+        assert!(
+            matches!(
+                error.without_backtrace(),
+                KernelError::InvalidTransactionState(message)
+                if message.contains("needs to be greater than or equal to")
+            ),
+            "error={error}"
+        );
+    }
+
+    #[rstest]
+    #[case::short_log_against_default_deleted(&[], "interval 3 days", false)]
+    #[case::long_log_against_default_deleted(&[], "interval 10 days", true)]
+    #[case::short_log_against_stored_compound_deleted(
+        &[(DELETED_FILE_RETENTION_DURATION, "interval 7 days 24 hours")],
+        "interval 7 days",
+        false
+    )]
+    #[case::equal_log_against_stored_compound_deleted(
+        &[(DELETED_FILE_RETENTION_DURATION, "interval 7 days 24 hours")],
+        "interval 8 days",
+        true
+    )]
+    #[case::same_millisecond_as_stored_nanoseconds(
+        &[(DELETED_FILE_RETENTION_DURATION, "interval 5 nanoseconds")], "0 seconds", true
+    )]
+    #[case::longer_than_stored_nanoseconds(
+        &[(DELETED_FILE_RETENTION_DURATION, "interval 5 nanoseconds")], "1 microsecond", true
+    )]
+    #[case::replaces_prefixless_stored_log(
+        &[(LOG_RETENTION_DURATION, "2 weeks")],
+        "interval 30 days",
+        true
+    )]
+    #[case::replaces_unparseable_stored_log(
+        &[(LOG_RETENTION_DURATION, "two weeks")],
+        "interval 30 days",
+        true
+    )]
+    fn update_retention_check_when_setting_log_retention(
+        #[case] existing: &[(&str, &str)],
+        #[case] new_log_value: &str,
+        #[case] expect_ok: bool,
+    ) {
+        let existing: HashMap<String, String> = existing
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let adds = HashMap::from([(
+            LOG_RETENTION_DURATION.to_string(),
+            new_log_value.to_string(),
+        )]);
+        let result = validate_retention_for_property_adds(&existing, &adds);
+        if expect_ok {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            let expected_deleted = existing
+                .get(DELETED_FILE_RETENTION_DURATION)
+                .map(String::as_str)
+                .unwrap_or(DEFAULT_DELETED_FILE_RETENTION_DURATION);
+            assert!(
+                matches!(
+                    error.without_backtrace(),
+                    KernelError::InvalidTransactionState(message)
+                    if message.contains("needs to be greater than or equal to")
+                        && message.contains(expected_deleted)
+                ),
+                "error={error}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_retention_check_uses_generic_error() {
+        let error = validate_log_and_deleted_file_retention(&HashMap::from([
+            (
+                LOG_RETENTION_DURATION.to_string(),
+                "interval 1 days".to_string(),
+            ),
+            (
+                DELETED_FILE_RETENTION_DURATION.to_string(),
+                "interval 7 days".to_string(),
+            ),
+        ]))
+        .unwrap_err();
+        assert!(
+            matches!(
+                error.without_backtrace(),
+                KernelError::Generic(message)
+                if message.contains("needs to be greater than or equal to")
+            ),
+            "error={error}"
+        );
+    }
+
+    #[test]
+    fn batch_canonicalization_defers_value_validation_to_merged_properties() {
+        let batch = [("delta.checkpointInterval".to_string(), "abc".to_string())];
+        let canonical = canonicalize_property_batch_for_create(batch.clone()).unwrap();
+        assert_eq!(canonical["delta.checkpointInterval"], "abc");
+        validate_property_values_for_create(&canonical).unwrap_err();
+        let canonical = canonicalize_property_batch_for_update(batch).unwrap();
+        validate_property_values_for_update(&canonical).unwrap_err();
     }
 }

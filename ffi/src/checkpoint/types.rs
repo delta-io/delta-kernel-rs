@@ -2,7 +2,7 @@
 
 use delta_kernel::checkpoint::SelectedCheckpointType;
 
-/// The selected checkpoint's specification. See [`SelectedCheckpointType`].
+/// The selected or requested checkpoint's specification. See [`SelectedCheckpointType`].
 ///
 /// cbindgen:prefix-with-name=true
 #[derive(Debug, Clone, Copy, PartialEq)]

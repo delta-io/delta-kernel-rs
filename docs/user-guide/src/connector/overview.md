@@ -91,7 +91,7 @@ From a snapshot, you can:
 |-----------|-----------|-------------------------------|
 | Get schema and metadata | `snapshot.schema()`, `snapshot.table_properties()` | Table schema discovery |
 | Read data | `snapshot.scan_builder()` | Scan / PartitionReader |
-| Write data | `snapshot.update_table(UpdateTableOperation::Write, engine_info, true).build(&engine, committer)` | Writer / Committer |
+| Write data | `snapshot.update_table(UpdateTableOperation::Write, engine_info, true).build(&engine)`, then `txn.commit(&engine, &committer)` | Writer / Committer |
 | Checkpoint | `snapshot.create_checkpoint_writer(&engine)` | Maintenance task |
 
 ## What your connector does vs. what Kernel does
@@ -160,8 +160,8 @@ Building a connector typically involves these steps:
      [Appending data](../writing/append.md)
 
 4. **Handle distribution** (if your engine is distributed):
-   - Serialize scan metadata and transaction state to ship to workers
-   - Collect results from workers and commit on the driver
+   - Send selected file metadata to workers for reads
+   - Send write state to workers and commit their results on the driver
    - See [Advanced reads with scan_metadata()](../reading/scan_metadata.md)
 
 ## What's next

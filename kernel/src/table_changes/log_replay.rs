@@ -2,6 +2,7 @@
 //! the metadata needed to generate the Change Data Feed.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::slice;
 use std::sync::{Arc, LazyLock};
 
@@ -25,8 +26,8 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::{Operation, TableFeature, format_features};
 use crate::utils::require;
 use crate::{
-    Engine, EngineData, Error, KernelError, KernelResult, KernelResultIterator, PredicateRef,
-    Result, RowVisitor,
+    DeltaError, Engine, EngineData, Error, KernelError, KernelResult, KernelResultIterator,
+    PredicateRef, Result, ResultIterator, RowVisitor, Version,
 };
 
 #[cfg(test)]
@@ -61,8 +62,9 @@ pub(crate) fn table_changes_action_iter<I>(
     read_configuration: &TableChangesReadConfiguration,
     commit_files: I,
     physical_predicate: Option<(PredicateRef, SchemaRef)>,
+    range: RangeInclusive<Version>,
     mode: CdfMode,
-) -> Result<impl Iterator<Item = Result<TableChangesScanMetadata>> + Send + use<I>>
+) -> Result<impl ResultIterator<TableChangesScanMetadata> + use<I>>
 where
     I: IntoIterator<Item = ParsedLogPath>,
     I::IntoIter: Send,
@@ -87,13 +89,21 @@ where
     let result = commit_files
         .into_iter()
         .map(move |commit_file| -> Result<_> {
+            let version = commit_file.version;
             let scanner = LogReplayScanner::try_new(
                 engine.as_ref(),
                 &mut current_configuration,
                 commit_file,
                 &read_configuration,
+                range.clone(),
                 mode,
-            )?;
+            )
+            .map_err(|error| match error {
+                Error::Delta(error) => {
+                    Error::Delta(error.with_context(format!("commit v={version}")))
+                }
+                other => other,
+            })?;
             Ok(scanner.into_scan_batches(engine.clone(), filter.clone())?)
         }) //Iterator-Result-Iterator-Result
         .flatten_ok() // Iterator-Result-Result
@@ -168,6 +178,7 @@ impl LogReplayScanner {
         table_configuration: &mut TableConfiguration,
         commit_file: ParsedLogPath,
         read_configuration: &TableChangesReadConfiguration,
+        range: RangeInclusive<Version>,
         mode: CdfMode,
     ) -> Result<Self> {
         let read_schema = read_configuration.schema();
@@ -218,6 +229,9 @@ impl LogReplayScanner {
             let protocol_opt = Protocol::try_new_from_data(actions.as_ref())?;
             let has_protocol_update = protocol_opt.is_some();
 
+            let was_row_tracking_enabled =
+                table_configuration.is_feature_enabled(&TableFeature::RowTracking);
+
             // Update table configuration with any new Protocol or Metadata from this commit
             if has_metadata_update || has_protocol_update {
                 *table_configuration = TableConfiguration::try_new_from(
@@ -246,13 +260,20 @@ impl LogReplayScanner {
                 let candidate_schema = table_configuration.logical_schema_ref();
                 require!(
                     mode.schemas_compatible(candidate_schema, read_schema),
-                    Error::Kernel(
-                        KernelError::change_data_feed_incompatible_schema_at_version(
-                            read_schema,
-                            candidate_schema,
-                            commit_file.version
-                        )
-                    )
+                    Error::Delta(DeltaError::change_data_feed_incompatible_schema_change(
+                        *range.start(),
+                        *range.end(),
+                        read_schema,
+                        *range.end(),
+                        commit_file.version,
+                        Some(Box::new(
+                            KernelError::change_data_feed_incompatible_schema_at_version(
+                                read_schema,
+                                candidate_schema,
+                                commit_file.version,
+                            )
+                        )),
+                    ))
                 );
                 read_configuration.ensure_partition_columns_compatible(
                     table_configuration,
@@ -263,7 +284,16 @@ impl LogReplayScanner {
             if has_metadata_update {
                 require!(
                     table_configuration.is_feature_enabled(&mode.required_feature()),
-                    Error::Kernel(mode.feature_disabled_error(commit_file.version))
+                    if mode == CdfMode::RowTracking && was_row_tracking_enabled {
+                        Error::Delta(DeltaError::row_tracking_disabled_in_range(
+                            commit_file.version,
+                            Some(Box::new(KernelError::row_tracking_change_feed_unsupported(
+                                commit_file.version,
+                            ))),
+                        ))
+                    } else {
+                        Error::Kernel(mode.feature_disabled_error(commit_file.version))
+                    }
                 );
             }
 

@@ -9,9 +9,9 @@ use tracing::{trace, warn};
 
 use crate::expressions::{
     BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp, CaseWhenExpression,
-    ColumnName, Expression as Expr, JunctionPredicate, JunctionPredicateOp, OpaqueExpression,
-    OpaqueExpressionOpRef, OpaquePredicate, OpaquePredicateOpRef, Predicate as Pred, Scalar,
-    UnaryPredicate, UnaryPredicateOp,
+    CastMode, ColumnName, Expression as Expr, JunctionPredicate, JunctionPredicateOp,
+    OpaqueExpression, OpaqueExpressionOpRef, OpaquePredicate, OpaquePredicateOpRef,
+    Predicate as Pred, Scalar, UnaryPredicate, UnaryPredicateOp,
 };
 use crate::schema::DataType;
 
@@ -131,6 +131,7 @@ pub trait KernelPredicateEvaluator {
     /// operator for `<value> op CAST(<col>)`). Unsupported by default so a cast never drives file
     /// pruning. A per-row evaluator that resolves the column to its exact value can override it; a
     /// range-based evaluator can only do so soundly when the cast preserves order over the range.
+    /// Only called for [`CastMode::Safe`] casts, so a value that fails to cast is NULL.
     fn eval_pred_cast(
         &self,
         _op: BinaryPredicateOp,
@@ -212,6 +213,7 @@ pub trait KernelPredicateEvaluator {
             | Expr::StructPatch(_)
             | Expr::Unary(_)
             | Expr::Binary(_)
+            | Expr::Map(_)
             | Expr::Variadic(_)
             | Expr::ParseJson(_)
             | Expr::MapToStruct(_)
@@ -245,6 +247,7 @@ pub trait KernelPredicateEvaluator {
                 | Expr::StructPatch(_)
                 | Expr::Unary(_)
                 | Expr::Binary(_)
+                | Expr::Map(_)
                 | Expr::Variadic(_)
                 | Expr::Opaque(_)
                 | Expr::ParseJson { .. }
@@ -327,6 +330,7 @@ pub trait KernelPredicateEvaluator {
                 Equal => self.eval_pred_eq(col, val, inverted),
                 Distinct => self.eval_pred_distinct(col, val, inverted),
                 In => self.eval_pred_in(col, val, inverted),
+                MapHasKey => None,
             },
             (Literal(val), Column(col)) => match op {
                 // NOTE: The column has to be on the left, so e.g. `10 < x` becomes `x > 10`
@@ -335,22 +339,29 @@ pub trait KernelPredicateEvaluator {
                 Equal => self.eval_pred_eq(col, val, inverted),
                 Distinct => self.eval_pred_distinct(col, val, inverted),
                 In => None, // arg order is semantically important
+                MapHasKey => None,
             },
-            (Cast(c), Literal(val)) => match c.expr.as_ref() {
-                Column(col) => self.eval_pred_cast(op, col, &c.target, val, inverted),
-                _ => None,
-            },
-            (Literal(val), Cast(c)) => match c.expr.as_ref() {
-                // Commute so the cast column is on the left.
-                Column(col) => match op {
-                    LessThan => self.eval_pred_cast(GreaterThan, col, &c.target, val, inverted),
-                    GreaterThan => self.eval_pred_cast(LessThan, col, &c.target, val, inverted),
-                    Equal => self.eval_pred_cast(Equal, col, &c.target, val, inverted),
-                    Distinct => self.eval_pred_cast(Distinct, col, &c.target, val, inverted),
-                    In => None, // arg order is semantically important
-                },
-                _ => None,
-            },
+            // Only safe casts are evaluated: `eval_pred_cast` assumes a failed cast is NULL.
+            (Cast(c), Literal(val)) if c.options.mode() == CastMode::Safe => {
+                match c.expr.as_ref() {
+                    Column(col) => self.eval_pred_cast(op, col, &c.target, val, inverted),
+                    _ => None,
+                }
+            }
+            (Literal(val), Cast(c)) if c.options.mode() == CastMode::Safe => {
+                match c.expr.as_ref() {
+                    // Commute so the cast column is on the left.
+                    Column(col) => match op {
+                        LessThan => self.eval_pred_cast(GreaterThan, col, &c.target, val, inverted),
+                        GreaterThan => self.eval_pred_cast(LessThan, col, &c.target, val, inverted),
+                        Equal => self.eval_pred_cast(Equal, col, &c.target, val, inverted),
+                        Distinct => self.eval_pred_cast(Distinct, col, &c.target, val, inverted),
+                        In => None, // arg order is semantically important
+                        MapHasKey => None,
+                    },
+                    _ => None,
+                }
+            }
             _ => {
                 trace!("Unsupported binary operand(s): {left:?} {op:?} {right:?}");
                 None
@@ -383,6 +394,8 @@ pub trait KernelPredicateEvaluator {
             Junction(JunctionPredicate { op, preds }) => {
                 self.eval_pred_junction(*op, preds, inverted)
             }
+            // Bitmap lookups never drive data skipping.
+            MumblingBitmapContains(_) => None,
             Opaque(OpaquePredicate { op, exprs }) => self.eval_pred_opaque(op, exprs, inverted),
             Unknown(_) => None, // not supported by definition
         }
@@ -610,7 +623,7 @@ impl KernelPredicateEvaluatorDefaults {
             Equal => Self::partial_cmp_scalars(Ordering::Equal, left, right, inverted),
             LessThan => Self::partial_cmp_scalars(Ordering::Less, left, right, inverted),
             GreaterThan => Self::partial_cmp_scalars(Ordering::Greater, left, right, inverted),
-            Distinct | In => {
+            Distinct | In | MapHasKey => {
                 trace!("Unsupported binary operator: {left:?} {op:?} {right:?}");
                 None
             }
@@ -703,12 +716,16 @@ impl<R: ResolveColumnAsScalar> DefaultKernelPredicateEvaluator<R> {
             }
             Expr::CaseWhen(case_when) => self.eval_expr(self.select_case_when_branch(case_when)?),
             Expr::Variadic(_) => None, // TODO
+            // Scalar MAP evaluation is unsupported.
+            Expr::Map(_) => None,
             Expr::Opaque(OpaqueExpression { op, exprs }) => op
                 .eval_expr_scalar(&|expr| self.eval_expr(expr), exprs)
                 .inspect_err(|err| {
                     warn!("Failed to evaluate {:?}: {err:?}", op.as_ref());
                 })
                 .ok(),
+            // Only safe casts are evaluated: a strict cast fails rather than yielding NULL.
+            Expr::Cast(c) if c.options.mode() == CastMode::Strict => None,
             Expr::Cast(c) => cast_scalar(self.eval_expr(&c.expr)?, &c.target),
             // ParseJson and MapToStruct produce structured output, not scalar values
             Expr::ParseJson(_) | Expr::MapToStruct(_) => None,
@@ -886,6 +903,29 @@ pub trait DataSkippingPredicateEvaluator {
 
     /// Retrieves the maximum value of a column, if it exists and has the requested type.
     fn get_max_stat(&self, col: &ColumnName, data_type: &DataType) -> Option<Self::ColumnStat>;
+
+    /// Retrieves the minimum value of a STRING column under `collation`, the versioned
+    /// `provider.name.version` identifier that writers record the bound under, if it exists.
+    ///
+    /// On `None`, a collation-aware rewrite must abstain rather than fall back to
+    /// [`Self::get_min_stat`], whose bounds follow UTF-8 byte order.
+    fn get_min_stat_with_collation(
+        &self,
+        _col: &ColumnName,
+        _collation: &str,
+    ) -> Option<Self::ColumnStat> {
+        None
+    }
+
+    /// Retrieves the maximum value of a STRING column under `collation`, if it exists. See
+    /// [`Self::get_min_stat_with_collation`].
+    fn get_max_stat_with_collation(
+        &self,
+        _col: &ColumnName,
+        _collation: &str,
+    ) -> Option<Self::ColumnStat> {
+        None
+    }
 
     /// Retrieves the null count of a column, if it exists.
     fn get_nullcount_stat(&self, col: &ColumnName) -> Option<Self::ColumnStat>;

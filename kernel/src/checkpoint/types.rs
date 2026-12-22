@@ -4,11 +4,11 @@ use crate::actions::Protocol;
 use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::table_features::TableFeature;
 
-/// The specification followed by a snapshot's selected checkpoint.
+/// The V1/V2 specification of a selected checkpoint or requested checkpoint write.
 ///
-/// This describes the selected checkpoint, independently of the table's configured checkpoint
-/// policy. With `declarative-plans`, [`crate::snapshot::SnapshotReader`] resolves it through
-/// `get_checkpoint_type` or returns it as part of complete checkpoint information.
+/// This is independent of the table's configured checkpoint policy. With `declarative-plans`,
+/// [`crate::snapshot::SnapshotReader`] resolves the selected type through `get_checkpoint_type`
+/// or returns it as part of complete checkpoint information.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectedCheckpointType {
     /// The checkpoint follows the V1 specification.
@@ -18,6 +18,15 @@ pub enum SelectedCheckpointType {
 }
 
 impl SelectedCheckpointType {
+    /// Returns the checkpoint type fixed by its filename, or `None` when other evidence is needed.
+    pub(crate) fn from_filename(path: &ParsedLogPath) -> Option<Self> {
+        match path.file_type {
+            LogPathFileType::UuidCheckpoint => Some(Self::V2),
+            LogPathFileType::MultiPartCheckpoint { .. } => Some(Self::V1),
+            _ => None,
+        }
+    }
+
     /// The type the Delta protocol fixes without reading the checkpoint, or `None` when its
     /// contents decide.
     ///
@@ -27,13 +36,12 @@ impl SelectedCheckpointType {
         path: &ParsedLogPath,
         protocol: &Protocol,
     ) -> Option<Self> {
-        match path.file_type {
-            LogPathFileType::UuidCheckpoint => Some(Self::V2),
-            LogPathFileType::MultiPartCheckpoint { .. } => Some(Self::V1),
+        match Self::from_filename(path) {
+            Some(checkpoint_type) => Some(checkpoint_type),
             // TODO(#4057): this is the snapshot's protocol, not the one the checkpoint was written
             // under, so a V2 checkpoint selected after the table drops v2Checkpoint reports V1.
-            _ if !protocol.has_table_feature(&TableFeature::V2Checkpoint) => Some(Self::V1),
-            _ => None,
+            None if !protocol.has_table_feature(&TableFeature::V2Checkpoint) => Some(Self::V1),
+            None => None,
         }
     }
 
@@ -42,12 +50,11 @@ impl SelectedCheckpointType {
     /// `checkpointMetadata` action.
     #[cfg(feature = "declarative-plans")]
     pub(crate) fn from_contents(path: &ParsedLogPath, has_checkpoint_metadata: bool) -> Self {
-        match path.file_type {
-            LogPathFileType::UuidCheckpoint => Self::V2,
-            LogPathFileType::MultiPartCheckpoint { .. } => Self::V1,
-            _ if has_checkpoint_metadata => Self::V2,
-            _ => Self::V1,
-        }
+        Self::from_filename(path).unwrap_or(if has_checkpoint_metadata {
+            Self::V2
+        } else {
+            Self::V1
+        })
     }
 }
 
@@ -68,7 +75,9 @@ mod tests {
     #[cfg(feature = "declarative-plans")]
     use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
     #[cfg(feature = "declarative-plans")]
-    use crate::engine::PanicEngine;
+    use crate::engine::sync::SyncEngine;
+    #[cfg(feature = "declarative-plans")]
+    use crate::engine::{CountingEngine, DelegatingEngine};
 
     const CLASSIC: &str = "00000000000000000000.checkpoint.parquet";
     const MULTI_PART: &str = "00000000000000000000.checkpoint.0000000001.0000000002.parquet";
@@ -158,7 +167,11 @@ mod tests {
             .with_data(2, 2)
             .build()
             .unwrap();
-        let engine = crate::engine::sync::SyncEngine::new_with_store(table.store().clone());
+        let engine = SyncEngine::new_with_store(table.store().clone());
+        // Without a plan executor, reading the checkpoint to discover its type fails.
+        let no_io = CountingEngine::new_no_io(Arc::new(
+            DelegatingEngine::new(Arc::new(SyncEngine::new())).without_plan_executor(),
+        ));
         let snapshot = Snapshot::builder_for(table.table_root())
             .at_version(2)
             .build(&engine)
@@ -169,12 +182,9 @@ mod tests {
         assert_eq!(snapshot.known_checkpoint_type(), early_type);
         assert!(snapshot.cached_checkpoint_info().is_none());
         if early_type.is_some() {
-            assert_eq!(
-                reader.get_checkpoint_type(&PanicEngine).unwrap(),
-                early_type
-            );
+            assert_eq!(reader.get_checkpoint_type(&no_io).unwrap(), early_type);
         } else {
-            assert!(reader.get_checkpoint_type(&PanicEngine).is_err());
+            assert!(reader.get_checkpoint_type(&no_io).is_err());
         }
         assert!(snapshot.cached_checkpoint_info().is_none());
 
@@ -193,15 +203,15 @@ mod tests {
         let info = reader.get_checkpoint_info(&engine).unwrap().unwrap();
         // Then all readers share a definite type without further engine access.
         assert_eq!(info.checkpoint_type(), written_type);
-        assert_eq!(reader.get_checkpoint_type(&PanicEngine).unwrap(), expected);
-        let cached = reader.get_checkpoint_info(&PanicEngine).unwrap().unwrap();
+        assert_eq!(reader.get_checkpoint_type(&no_io).unwrap(), expected);
+        let cached = reader.get_checkpoint_info(&no_io).unwrap().unwrap();
         assert!(Arc::ptr_eq(&info, &cached));
 
         // When the snapshot loaded from storage is rebuilt from its hint or advanced.
         let hint = snapshot.to_snapshot_hint().unwrap();
         let hinted = Snapshot::builder_for(table.table_root())
             .with_snapshot_hint(hint)
-            .build(&PanicEngine)
+            .build(&no_io)
             .unwrap();
         let updated = Snapshot::builder_from(snapshot.clone())
             .build(&engine)
@@ -209,7 +219,7 @@ mod tests {
         // Then the snapshot hint carries the resolved type, so it survives without rediscovery.
         assert_eq!(hinted.known_checkpoint_type(), expected);
         assert_eq!(
-            hinted.reader().get_checkpoint_type(&PanicEngine).unwrap(),
+            hinted.reader().get_checkpoint_type(&no_io).unwrap(),
             expected
         );
         // And an incremental update reusing the same checkpoint keeps the resolved type.
@@ -220,7 +230,7 @@ mod tests {
         );
         assert!(updated.cached_checkpoint_info().is_none());
         assert_eq!(
-            updated.reader().get_checkpoint_type(&PanicEngine).unwrap(),
+            updated.reader().get_checkpoint_type(&no_io).unwrap(),
             expected
         );
 
@@ -231,10 +241,7 @@ mod tests {
         let (_, checkpointed) = snapshot.checkpoint(&engine, spec.as_ref()).unwrap();
         // Then the writer's type is available without checkpoint discovery.
         assert_eq!(
-            checkpointed
-                .reader()
-                .get_checkpoint_type(&PanicEngine)
-                .unwrap(),
+            checkpointed.reader().get_checkpoint_type(&no_io).unwrap(),
             expected
         );
         assert!(checkpointed.cached_checkpoint_info().is_none());

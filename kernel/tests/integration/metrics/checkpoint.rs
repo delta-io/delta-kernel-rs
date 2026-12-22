@@ -29,7 +29,9 @@ use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
 use test_utils::table_builder::{FeatureSet, LogState, TestTable, TestTableBuilder};
-use test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
+use test_utils::{
+    CapturingReporter, assert_result_error_with_message, install_thread_local_metrics_reporter,
+};
 use url::Url;
 
 use crate::common::write_utils::get_scan_files;
@@ -83,12 +85,12 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
     let snapshot = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
     let mut transaction = snapshot
         .update_table(UpdateTableOperation::Write, "checkpoint-metrics-test", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build(engine.as_ref())?;
     for files in get_scan_files(first_data, engine.as_ref())? {
-        transaction.remove_files(files);
+        transaction.stage_file_removals(files);
     }
     let snapshot = transaction
-        .commit(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
 
     let (result, checkpointed) = snapshot.checkpoint(engine.as_ref(), spec.as_ref())?;
@@ -101,7 +103,7 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
         panic!("expected CheckpointWriteSuccess");
     };
     assert_eq!(event.mode, mode);
-    let operation_id = event.operation_id;
+    let operation_id = event.ctx.operation_id;
     assert_ne!(operation_id.as_bytes(), [0; 16]);
     assert_eq!(event.version, snapshot.version());
     let processing = &event.processing_stats;
@@ -185,7 +187,7 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
     };
     assert_eq!(event.outcome, CheckpointWriteOutcome::AlreadyExists);
     assert_eq!(event.mode, CheckpointWriteMode::NotAttempted);
-    assert_ne!(event.operation_id, operation_id);
+    assert_ne!(event.ctx.operation_id, operation_id);
     assert_eq!(event.version, snapshot.version());
     assert_eq!(event.processing_stats, CheckpointProcessingStats::default());
     assert_eq!(event.output_stats, CheckpointOutputStats::default());
@@ -261,7 +263,7 @@ async fn invalid_checkpoint_spec_reports_error_without_selecting_mode(
         panic!("expected CheckpointWriteFailure");
     };
     assert_eq!(event.mode, CheckpointWriteMode::NotAttempted);
-    assert_ne!(event.operation_id.as_bytes(), [0; 16]);
+    assert_ne!(event.ctx.operation_id.as_bytes(), [0; 16]);
     assert_eq!(event.version, snapshot.version());
     assert_eq!(event.processing_stats, CheckpointProcessingStats::default());
     assert_eq!(event.output_stats, CheckpointOutputStats::default());
@@ -381,7 +383,7 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
                 &event.processing_stats,
                 &event.output_stats,
                 event.duration,
-                event.operation_id,
+                event.ctx.operation_id,
             )
         }
         MetricEvent::CheckpointWriteFailure(event) if fail_setup || fail_after.is_some() => {
@@ -396,7 +398,7 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
                 &event.processing_stats,
                 &event.output_stats,
                 event.duration,
-                event.operation_id,
+                event.ctx.operation_id,
             )
         }
         event => panic!("unexpected checkpoint event: {event:?}"),
@@ -417,7 +419,7 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
     let MetricEvent::CheckpointWriteSuccess(event) = &events[1] else {
         panic!("expected successful retry");
     };
-    assert_ne!(event.operation_id, operation_id);
+    assert_ne!(event.ctx.operation_id, operation_id);
     assert_eq!(event.processing_stats.num_actions_from_log_tail, 5);
     assert_eq!(event.processing_stats.num_actions_from_checkpoint, 0);
     Ok(())
@@ -614,12 +616,7 @@ async fn checkpoint_retains_successful_sidecar_output_after_write_failure(
     assert_eq!(events.len(), 1);
     let (processing, output, duration) = match (&events[0], error) {
         (MetricEvent::CheckpointWriteFailure(event), InjectedWriteError::Generic) => {
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("injected checkpoint write failure")
-            );
+            assert_result_error_with_message(result, "injected checkpoint write failure");
             (&event.processing_stats, &event.output_stats, event.duration)
         }
         (MetricEvent::CheckpointWriteSuccess(event), InjectedWriteError::AlreadyExists) => {
@@ -756,8 +753,8 @@ async fn json_checkpoint_input_is_accounted_by_source_role(
     let snapshot = Snapshot::builder_for(table_root).build(inner.as_ref())?;
     let snapshot = snapshot
         .update_table(UpdateTableOperation::Write, "checkpoint-metrics-test", true)
-        .build(inner.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(inner.as_ref())?
+        .build(inner.as_ref())?
+        .commit(inner.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
     let mut engine =
         ControlledCheckpointEngine::new(inner, Duration::ZERO, None, Duration::ZERO, false);
@@ -781,12 +778,7 @@ async fn json_checkpoint_input_is_accounted_by_source_role(
         }
         MetricEvent::CheckpointWriteFailure(event) => {
             assert!(fail_setup);
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("injected input setup failure")
-            );
+            assert_result_error_with_message(result, "injected input setup failure");
             (&event.processing_stats, &event.output_stats, event.duration)
         }
         event => panic!("unexpected checkpoint event: {event:?}"),
