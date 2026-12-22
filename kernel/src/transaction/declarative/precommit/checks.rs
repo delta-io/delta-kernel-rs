@@ -206,7 +206,12 @@ impl StagedDataCheck for RemoveRowTrackingCheck {
             .ok_or_else(|| invalid_summary("Removal has no path"))?;
         validate_row_tracking_metadata(path, sample.base_row_id, sample.default_row_commit_version)
             .err()
-            .map(KernelError::invalid_transaction_state)
+            .map(|error| match error.without_backtrace() {
+                KernelError::MissingData(message) => {
+                    KernelError::invalid_transaction_state(message)
+                }
+                _ => error,
+            })
             .ok_or_else(|| invalid_summary("Row-tracking sample satisfies its check"))
     }
 }
@@ -230,16 +235,21 @@ impl StagedDataCheck for DeletionVectorFieldsCheck {
         results.deletion_vector_fields.as_ref()
     }
 
-    // With dv = deletionVector, the failure predicate is:
-    // (dv IS NOT NULL OR this is a DV replacement Add) AND (
-    //   dv.storageType IS NULL OR dv.pathOrInlineDv IS NULL OR
-    //   dv.sizeInBytes IS NULL OR dv.cardinality IS NULL OR
-    //   dv.storageType NOT IN ('u', 'i', 'p') OR
-    //   dv.sizeInBytes < 0 OR dv.cardinality < 0 OR dv.offset < 0 OR
-    //   (replacement Add AND dv.cardinality < COALESCE(replacedDv.cardinality, 0)) OR
-    //   (dv.storageType = 'i' AND dv.offset IS NOT NULL)
-    // )
-    // The allowed storage types also include 'r' when adaptive-metadata-in-dev is enabled.
+    /// Fails an invalid deletion vector (`dv`) or a replacement Add with no deletion vector.
+    /// A replacement Add has both `add` and `replacedDv` set.
+    ///
+    /// ```text
+    /// (dv IS NOT NULL OR isReplacementAdd) AND (
+    ///     dv.storageType IS NULL OR dv.pathOrInlineDv IS NULL OR
+    ///     dv.sizeInBytes IS NULL OR dv.cardinality IS NULL OR
+    ///     dv.storageType NOT IN ('u', 'i', 'p') OR
+    ///     dv.sizeInBytes < 0 OR dv.cardinality < 0 OR dv.offset < 0 OR
+    ///     (isReplacementAdd AND dv.cardinality < COALESCE(replacedDv.cardinality, 0)) OR
+    ///     (dv.storageType = 'i' AND dv.offset IS NOT NULL)
+    /// )
+    /// ```
+    ///
+    /// The allowed storage types also include `'r'` when `adaptive-metadata-in-dev` is enabled.
     fn project_error(&self) -> Expression {
         // Persisted path validation needs z85 decoding and URL parsing support in expressions.
         let message = Expression::case_when(
@@ -362,15 +372,18 @@ impl StagedDataCheck for FileActionUniquenessCheck {
         )
     }
 
-    // The failure predicate is:
-    // numAdds > 1 OR numRemoves > 1 OR (
-    //   numAdds > 0 AND numRemoves > 0 AND (
-    //     (addDv.storageType IS NULL AND removeDv.storageType IS NULL) OR
-    //     (addDv.storageType = removeDv.storageType AND
-    //      addDv.pathOrInlineDv = removeDv.pathOrInlineDv AND
-    //      addDv.offset IS NOT DISTINCT FROM removeDv.offset)
-    //   )
-    // )
+    /// Fails a path with duplicate actions or an Add and Remove for the same file identity.
+    ///
+    /// ```text
+    /// numAdds > 1 OR numRemoves > 1 OR (
+    ///     numAdds > 0 AND numRemoves > 0 AND (
+    ///         (addDv.storageType IS NULL AND removeDv.storageType IS NULL) OR
+    ///         (addDv.storageType = removeDv.storageType AND
+    ///          addDv.pathOrInlineDv = removeDv.pathOrInlineDv AND
+    ///          addDv.offset IS NOT DISTINCT FROM removeDv.offset)
+    ///     )
+    /// )
+    /// ```
     fn project_error(&self) -> Expression {
         let no_dvs = Predicate::and(
             col!("addDv.storageType").is_null(),
@@ -784,10 +797,14 @@ impl StagedDataCheck for DvRowTrackingCheck {
         results.dv_row_tracking.as_ref()
     }
 
-    // replacedDv IS NOT NULL AND add IS NOT NULL AND (
-    //   add.baseRowId IS NULL OR add.baseRowId < 0 OR
-    //   add.defaultRowCommitVersion IS NULL OR add.defaultRowCommitVersion < 0
-    // )
+    /// Fails a DV replacement Add with missing or negative row-tracking fields.
+    ///
+    /// ```text
+    /// replacedDv IS NOT NULL AND add IS NOT NULL AND (
+    ///     add.baseRowId IS NULL OR add.baseRowId < 0 OR
+    ///     add.defaultRowCommitVersion IS NULL OR add.defaultRowCommitVersion < 0
+    /// )
+    /// ```
     fn project_error(&self) -> Expression {
         let invalid =
             invalid_row_tracking(col!("add.baseRowId"), col!("add.defaultRowCommitVersion"));

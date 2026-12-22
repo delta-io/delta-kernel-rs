@@ -224,7 +224,7 @@ fn validate_row_tracking_metadata(
         })?;
         require!(
             value >= 0,
-            KernelError::generic(format!(
+            KernelError::invalid_transaction_state(format!(
                 "File '{path}' has negative row-tracking field '{field}': {value}; \
                  {field} must be non-negative"
             ))
@@ -1872,7 +1872,14 @@ mod tests {
         let result =
             validate_row_tracking_metadata("file.parquet", base_row_id, default_row_commit_version);
         if let Some(expected_error) = expected_error {
-            assert_result_error_with_message(result, expected_error);
+            let error = result.unwrap_err();
+            let missing = base_row_id.is_none() || default_row_commit_version.is_none();
+            let message = match error.without_backtrace() {
+                KernelError::MissingData(message) if missing => message,
+                KernelError::InvalidTransactionState(message) if !missing => message,
+                _ => panic!("Unexpected row-tracking error: {error}"),
+            };
+            assert!(message.contains(expected_error), "{message}");
         } else {
             result.unwrap();
         }
