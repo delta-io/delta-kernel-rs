@@ -7,23 +7,26 @@ use crate::action_reconciliation::file_metadata::{
     PARTITION_VALUES_PARSED_FIELD as PARTITION_VALUES_PARSED, STATS_FIELD as STATS,
 };
 use crate::actions::{
-    ADD_FIELD, ADD_NAME, ADD_SCHEMA, Add, NUM_RECORDS, REMOVE_NAME, STATS_PARSED,
-    get_all_actions_schema,
+    ADD_FIELD, ADD_NAME, ADD_SCHEMA, Add, COLLATION_STATS, NUM_RECORDS, REMOVE_NAME, STATS_PARSED,
+    TIGHT_BOUNDS, get_all_actions_schema,
 };
 use crate::checkpoint::CheckpointInfo;
 use crate::checkpoint::collation_stats::source_collation_stats;
 use crate::expressions::{
-    ColumnName, Expression as Expr, Predicate, UnaryExpressionOp, col, column_name, expr,
+    ColumnName, Expression as Expr, Predicate, UnaryExpressionOp, col, column_name, expr, lit,
+    null_lit,
 };
 use crate::log_segment::LogSegment;
 use crate::metrics::{MetadataPlanningReport, ReplayBase};
+use crate::plans::RelationRef;
 use crate::scan::{PartitionValuesOptions, StatsOptions, map_to_struct_options};
+use crate::schema::compare::data_types_equal_ignoring_metadata;
 use crate::schema::{
     CheckpointFieldKind, DataType, SchemaRef, SchemaStructPatchBuilder, StructField, StructType,
 };
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::utils::FoldWithOption as _;
-use crate::{KernelError, KernelResult, PlanBuilder, Version};
+use crate::{KernelError, KernelResult, PlanBuilder, Version, version_as_i64};
 
 const IS_ADD: &str = "is_add";
 
@@ -174,6 +177,101 @@ impl<'a> MetadataPlanner<'a> {
         })
     }
 
+    /// Normalizes a complete live-add relation without reading its rows into Kernel.
+    /// Returns `None` when its retained statistics cannot serve the requested output.
+    pub(crate) fn relation_adds(
+        &self,
+        version: Version,
+        relation: RelationRef,
+    ) -> KernelResult<Option<PlanBuilder>> {
+        let schema = relation.schema().clone();
+        let add = schema
+            .field(ADD_NAME)
+            .ok_or_else(|| KernelError::schema("metadata relation must contain an 'add' struct"))?;
+        let DataType::Struct(add) = add.data_type() else {
+            return Err(KernelError::schema(
+                "metadata relation 'add' must be a struct",
+            ));
+        };
+        // These are required action payloads even when a permissive read schema marks them
+        // nullable.
+        for field in ADD_SCHEMA.fields().filter(|field| {
+            matches!(
+                field.name().as_str(),
+                "path" | "size" | "partitionValues" | "modificationTime" | "dataChange"
+            )
+        }) {
+            let source = add.field(field.name()).ok_or_else(|| {
+                KernelError::schema(format!(
+                    "metadata relation is missing required field 'add.{}'",
+                    field.name(),
+                ))
+            })?;
+            if !data_types_equal_ignoring_metadata(source.data_type(), field.data_type()) {
+                return Err(KernelError::schema(format!(
+                    "metadata relation field 'add.{}' has type {}, expected {}",
+                    field.name(),
+                    source.data_type(),
+                    field.data_type(),
+                )));
+            }
+        }
+        let has_json = match add.field(STATS).map(StructField::data_type) {
+            Some(data_type) if data_type == &DataType::STRING => true,
+            None => false,
+            Some(_) => {
+                return Err(KernelError::schema(
+                    "metadata relation 'add.stats' must be STRING",
+                ));
+            }
+        };
+        let native = match add.field(STATS_PARSED).map(StructField::data_type) {
+            Some(DataType::Struct(stats)) => Some(stats.as_ref()),
+            None => None,
+            Some(_) => {
+                return Err(KernelError::schema(
+                    "metadata relation 'add.stats_parsed' must be a struct",
+                ));
+            }
+        };
+        let native_serves_output = native.is_some_and(|native| {
+            native.contains(NUM_RECORDS)
+                && self.stats_schema.as_ref().is_none_or(|required| {
+                    relation_fields_cover(native, required, true /* file_level */)
+                })
+        });
+        let needs_stats = self.stats.synthesize_json || self.stats_schema.is_some();
+        if self.read_collations
+            && !has_json
+            && native.is_none_or(|stats| !stats.contains(COLLATION_STATS))
+        {
+            return Ok(None);
+        }
+        if needs_stats && !has_json && !native_serves_output {
+            return Ok(None);
+        }
+        let mut planner = self.clone();
+        if has_json && !native_serves_output {
+            planner.prefer_reading_json_over_structured_stats = true;
+        }
+        planner
+            .build_metadata_plan(ActionSource::Relation, Some(&schema), |required| {
+                let version = version_as_i64(version)?;
+                let fields = required
+                    .fields()
+                    .map(|field| {
+                        if field.name() == VERSION {
+                            Ok(lit(version))
+                        } else {
+                            relation_field(&schema, field, &column_name!(ADD_NAME))
+                        }
+                    })
+                    .collect::<KernelResult<Vec<_>>>()?;
+                PlanBuilder::relation_source(relation).project(Expr::struct_from(fields), required)
+            })
+            .map(Some)
+    }
+
     /// Builds checkpoint actions for the replay intent, reading tombstones only when requested.
     /// Returns an empty relation when no checkpoint exists.
     ///
@@ -207,8 +305,10 @@ impl<'a> MetadataPlanner<'a> {
         self.report.base_version = self.segment.checkpoint_version;
         let checkpoint_info = self.checkpoint_info.as_deref();
         let mut report = std::mem::take(&mut self.report);
-        let result =
-            self.build_metadata_plan(ActionSource::Checkpoint, checkpoint_info, |schema| {
+        let result = self.build_metadata_plan(
+            ActionSource::Checkpoint,
+            checkpoint_info.map(|info| info.leaf_checkpoint_schema.as_ref()),
+            |schema| {
                 sources::checkpoint_actions(
                     self.segment,
                     checkpoint_info,
@@ -216,7 +316,8 @@ impl<'a> MetadataPlanner<'a> {
                     schema,
                     &mut report,
                 )
-            });
+            },
+        );
         self.report = report;
         result
     }
@@ -265,11 +366,11 @@ impl<'a> MetadataPlanner<'a> {
     fn build_metadata_plan(
         &self,
         source: ActionSource,
-        checkpoint_info: Option<&CheckpointInfo>,
+        source_schema: Option<&StructType>,
         read_source: impl FnOnce(SchemaRef) -> KernelResult<PlanBuilder>,
     ) -> KernelResult<PlanBuilder> {
         let (read_schema, current_stats_kind, has_struct_partitions) =
-            self.read_schema(source, checkpoint_info)?;
+            self.read_schema(source, source_schema)?;
         let (key_field, key_expr) = self.actions.key(source)?;
         let plan = read_source(read_schema)?
             .filter(self.actions.predicate_from_source(source))?
@@ -302,7 +403,7 @@ impl<'a> MetadataPlanner<'a> {
     fn read_schema(
         &self,
         source: ActionSource,
-        checkpoint_info: Option<&CheckpointInfo>,
+        source_schema: Option<&StructType>,
     ) -> KernelResult<(SchemaRef, StatsKind, bool)> {
         let selected = self.actions.schema(source)?;
         let action_patch =
@@ -316,9 +417,7 @@ impl<'a> MetadataPlanner<'a> {
                 false,
             ));
         }
-        let file_schema = checkpoint_info
-            .map(|checkpoint_info| checkpoint_info.leaf_checkpoint_schema.as_ref())
-            .unwrap_or(get_all_actions_schema());
+        let file_schema = source_schema.unwrap_or(get_all_actions_schema());
         let add_field = file_schema.field(ADD_NAME).unwrap_or(&ADD_FIELD);
         let file_add_schema = match add_field.data_type() {
             DataType::Struct(add) => add,
@@ -386,12 +485,18 @@ impl<'a> MetadataPlanner<'a> {
             get_type_of(PARTITION_VALUES_PARSED),
         ) {
             (Some(required), Some(DataType::Struct(native)))
-                if LogSegment::structs_have_compatible_types(
-                    native,
-                    required,
-                    PARTITION_VALUES_PARSED,
-                    CheckpointFieldKind::PartitionValues,
-                ) =>
+                if match source {
+                    // A retained projection can omit values still available in the string map.
+                    ActionSource::Relation => {
+                        relation_fields_cover(native, required, false /* file_level */)
+                    }
+                    _ => LogSegment::structs_have_compatible_types(
+                        native,
+                        required,
+                        PARTITION_VALUES_PARSED,
+                        CheckpointFieldKind::PartitionValues,
+                    ),
+                } =>
             {
                 let field = StructField::nullable(PARTITION_VALUES_PARSED, required.clone());
                 (patch.insert_after(PARTITION_VALUES, field), true)
@@ -604,5 +709,97 @@ fn get_parsed_stats_field(
             )),
         },
         StatsKind::None | StatsKind::Json => Ok(None),
+    }
+}
+
+/// Checks retained field coverage before choosing native structured metadata.
+fn relation_fields_cover(input: &StructType, output: &StructType, file_level: bool) -> bool {
+    output.fields().all(|field| {
+        let Some(source) = input.field(field.name()) else {
+            // Older metadata readers can omit this optional file-level tightness flag.
+            return file_level && field.name() == TIGHT_BOUNDS;
+        };
+        match (source.data_type(), field.data_type()) {
+            (DataType::Struct(source), DataType::Struct(target)) => {
+                relation_fields_cover(source, target, false /* file_level */)
+            }
+            (source, target) => data_types_equal_ignoring_metadata(source, target),
+        }
+    })
+}
+
+/// Projects declared relation fields by name, retaining null structs and optional metadata.
+fn relation_field(
+    input: &StructType,
+    field: &StructField,
+    path: &ColumnName,
+) -> KernelResult<Expr> {
+    let Some(source) = input.field(field.name()) else {
+        return if field.is_nullable() {
+            Ok(null_lit(field.data_type().clone()))
+        } else {
+            Err(KernelError::schema(format!(
+                "metadata relation is missing required field '{path}'",
+            )))
+        };
+    };
+    match (source.data_type(), field.data_type()) {
+        (DataType::Struct(source), DataType::Struct(target)) => {
+            let fields = target
+                .fields()
+                .map(|field| {
+                    let child = path.join(&ColumnName::new([field.name()]));
+                    relation_field(source, field, &child)
+                })
+                .collect::<KernelResult<Vec<_>>>()?;
+            Ok(Expr::struct_with_nullability_from(
+                fields,
+                Expr::from_pred(Expr::column(path.clone()).is_not_null()),
+            ))
+        }
+        (source, target) if data_types_equal_ignoring_metadata(source, target) => {
+            Ok(Expr::column(path.clone()))
+        }
+        (source, target) => Err(KernelError::schema(format!(
+            "metadata relation field '{path}' has type {source}, expected {target}",
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::schema::{ArrayType, MapType, schema};
+
+    #[rstest]
+    #[case::array(|schema| DataType::from(ArrayType::new(schema, true)))]
+    #[case::map(|schema| DataType::from(MapType::new(DataType::STRING, schema, true)))]
+    #[case::variant(|schema| DataType::Variant(Box::new(schema)))]
+    #[case::file(|schema| DataType::File(Box::new(schema)))]
+    fn relation_projection_checks_order_inside_non_struct_containers(
+        #[case] wrap: fn(StructType) -> DataType,
+        #[values(false, true)] reordered: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: collection/wrapper cells whose nested fields have equal names and types.
+        let target = schema! { nullable "x": LONG, nullable "y": LONG };
+        let source = if reordered {
+            schema! { nullable "y": LONG, nullable "x": LONG }
+        } else {
+            target.clone()
+        };
+        let input = StructType::try_new([StructField::nullable("cell", wrap(source))])?;
+        let output = StructType::try_new([StructField::nullable("cell", wrap(target))])?;
+
+        // WHEN: metadata normalization checks native coverage and constructs its projection.
+        let covered = relation_fields_cover(&input, &output, false /* file_level */);
+        let projected =
+            relation_field(&input, output.field("cell").unwrap(), &column_name!("cell"));
+
+        // THEN: unsupported nested reordering cannot relabel positional values silently.
+        assert_eq!(covered, !reordered);
+        assert_eq!(projected.is_ok(), !reordered);
+        Ok(())
     }
 }

@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
+use ::test_utils::add_commit;
 use ::test_utils::table_builder::{
     DataLayoutConfig, FeatureSet, LogState, TableConfig, TestTableBuilder, checkpoint_json_stats,
     checkpoint_struct_stats, no_checkpoint_stats,
 };
 use rstest::rstest;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::*;
+use crate::actions::{Add, LOG_ADD_SCHEMA};
 use crate::arrow::array::{Array, ArrayRef, BooleanArray, StringArray, StructArray};
 use crate::arrow::compute::filter_record_batch;
 use crate::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
@@ -15,6 +17,7 @@ use crate::arrow::json::WriterBuilder;
 use crate::arrow::json::writer::JsonArray;
 use crate::arrow::record_batch::RecordBatch;
 use crate::arrow::util::pretty::pretty_format_batches;
+use crate::crc::Crc;
 use crate::engine::DelegatingEngine;
 use crate::engine::arrow_conversion::TryIntoArrow as _;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
@@ -27,9 +30,11 @@ use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::object_store::path::Path;
-use crate::plans::Operation as PlanOperation;
 use crate::plans::ir::nodes::Operator;
+use crate::plans::{Operation as PlanOperation, Plan, PlanBuilder, RelationRef};
 use crate::scan::{PartitionValuesOptions, Scan, StatsOptions, StructStats};
+use crate::schema::{SchemaRef, StructType};
+use crate::struct_patch::project_struct_preserving_nulls;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
     commit_files, create_adaptive_metadata_table,
@@ -114,6 +119,10 @@ pub(super) fn declarative_metadata(
     let Some(plan) = scan.declarative_metadata_scan_plan(engine)? else {
         return Ok(vec![]);
     };
+    declarative_plan_metadata(plan, engine)
+}
+
+fn declarative_plan_metadata(plan: Plan, engine: &dyn Engine) -> KernelResult<Vec<RecordBatch>> {
     let output_schema: ArrowSchema = plan.schema.as_ref().try_into_arrow()?;
     let batches = engine
         .plan_executor()
@@ -146,6 +155,644 @@ pub(super) fn declarative_metadata(
         )?);
     }
     Ok(projected)
+}
+
+#[rstest]
+#[case::commits(false, false, false)]
+#[case::checkpoint(true, false, false)]
+#[case::sidecars(true, true, false)]
+#[case::crc(false, false, true)]
+#[tokio::test]
+async fn relation_refresh_reuses_reordered_rows_through_add_remove_and_replacement(
+    #[case] checkpoint: bool,
+    #[case] sidecars: bool,
+    #[case] crc: bool,
+    #[values("none", "name", "id")] mapping: &str,
+    #[values(DataLayoutConfig::Unpartitioned, DataLayoutConfig::PartitionedAllTypes)]
+    layout: DataLayoutConfig,
+    #[values(false, true)] native_stats: bool,
+) -> Result<()> {
+    // GIVEN: a complete relation from one base source, independent of its producing scan.
+    let mut log = LogState::with_latest_version(2);
+    if checkpoint {
+        log = log.with_checkpoint_at([1]);
+    }
+    if sidecars {
+        log = log.with_sidecars_if_enabled(Some(1));
+    }
+    let mut features = FeatureSet::new().column_mapping(mapping);
+    if sidecars {
+        features = features.v2_checkpoint();
+    }
+    let table = TestTableBuilder::new()
+        .with_log_state(log)
+        .with_features(features)
+        .with_table_config(checkpoint_struct_stats())
+        .with_data_layout(layout)
+        .with_data(2, 3)
+        .build()
+        .expect("metadata refresh fixture");
+    let engine = SyncEngine::new_with_store(table.store().clone());
+    let executor = engine.plan_executor().unwrap();
+    let base = Snapshot::builder_for(table.table_root())
+        .at_version(1)
+        .build(&engine)?;
+    let produce = |snapshot: Arc<Snapshot>| -> Result<Plan> {
+        let producer = snapshot
+            .scan_builder()
+            .with_stats(StatsOptions::all())
+            .with_partition_values(PartitionValuesOptions::with_struct())
+            .build()?;
+        Ok(producer.declarative_metadata_scan_plan(&engine)?.unwrap())
+    };
+    let produced = executor.execute_and_retain("base-source", produce(base.clone())?)?;
+    let batches = executor
+        .execute_plan(PlanBuilder::relation_source(produced.clone()).build()?)?
+        .into_data()?
+        .map(|batch| batch?.try_into_record_batch())
+        .collect::<KernelResult<Vec<_>>>()?;
+    let mut writer = WriterBuilder::new()
+        .with_explicit_nulls(true)
+        .build::<_, JsonArray>(Vec::new());
+    writer
+        .write_batches(&batches.iter().collect::<Vec<_>>())
+        .map_err(KernelError::from)?;
+    writer.finish().map_err(KernelError::from)?;
+    let rows: Vec<Value> =
+        serde_json::from_slice(&writer.into_inner()).map_err(KernelError::from)?;
+    let produced = if crc {
+        // Populate a complete allFiles CRC; checksum writes retain aggregate metadata only.
+        let all_files = rows
+            .iter()
+            .map(|row| serde_json::from_value::<Add>(row[ADD_NAME].clone()))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(KernelError::from)?;
+        let base = Arc::new(Snapshot::new_with_crc(
+            base.log_segment().clone(),
+            base.table_configuration().clone(),
+            Some(Arc::new(Crc {
+                version: 1,
+                all_files: Some(all_files),
+                ..Default::default()
+            })),
+            false, /* built_as_latest */
+            false, /* skipped_new_checkpoints */
+        )?);
+        let plan = produce(base)?;
+        assert!(
+            plan.nodes
+                .iter()
+                .any(|node| matches!(node.op, Operator::Values(_)))
+        );
+        assert!(
+            plan.nodes
+                .iter()
+                .all(|node| !matches!(node.op, Operator::ScanJson(_) | Operator::ScanParquet(_)))
+        );
+        executor.execute_and_retain("crc-base-source", plan)?
+    } else {
+        produced
+    };
+    let removed = rows[0][ADD_NAME]["path"].clone();
+    let mut replacement = rows[1][ADD_NAME].clone();
+    let payload = replacement.as_object_mut().unwrap();
+    payload.remove(STATS_PARSED);
+    payload.remove(PARTITION_VALUES_PARSED);
+    payload.insert("tags".into(), json!({ "refresh": "replacement" }));
+    payload.insert("dataChange".into(), json!(false));
+    let input = reordered_refresh_input(produced, native_stats)?;
+    let mut relation = executor.execute_and_retain("reordered-base", input)?;
+    let mut base_version = 1;
+
+    for target_version in 2..=4 {
+        // WHEN: the tail adds a file, removes a cached file, then replaces a surviving Add.
+        if target_version == 3 {
+            add_commit(
+                table.table_root(),
+                table.store().as_ref(),
+                3,
+                json!({ "remove": { "path": removed, "dataChange": false } }).to_string(),
+            )
+            .await
+            .expect("fixture remove commit");
+        } else if target_version == 4 {
+            add_commit(
+                table.table_root(),
+                table.store().as_ref(),
+                4,
+                json!({ "add": replacement }).to_string(),
+            )
+            .await
+            .expect("fixture replacement commit");
+        }
+        let target = Snapshot::builder_for(table.table_root())
+            .at_version(target_version)
+            .build(&engine)?;
+        let plan = target
+            .clone()
+            .plan_metadata_refresh(
+                &engine,
+                base_version,
+                relation.clone(),
+                StatsOptions::all_struct(),
+                PartitionValuesOptions::with_struct(),
+            )?
+            .expect("the relation and complete tail support incremental refresh");
+
+        // THEN: the plan reads the retained relation and only this interval's JSON commit.
+        let mut relation_sources = 0;
+        let mut commits = Vec::new();
+        for node in &plan.nodes {
+            match &node.op {
+                Operator::RelationSource(source) => {
+                    assert_eq!(source.id(), relation.id());
+                    relation_sources += 1;
+                }
+                Operator::ScanJson(scan) => {
+                    commits.extend(scan.files.iter().map(|file| file.meta.location.to_string()));
+                }
+                Operator::ScanParquet(_) => panic!("refresh must not read a checkpoint"),
+                _ => {}
+            }
+        }
+        assert_eq!(relation_sources, 1);
+        assert_eq!(commits.len(), 1);
+        assert!(commits[0].ends_with(&format!("{target_version:020}.json")));
+
+        // THEN: each retained result matches an independent imperative reconstruction and
+        // becomes the next input without recreating the producer or its configuration.
+        relation = executor.execute_and_retain("refreshed", plan)?;
+        let actual = declarative_plan_metadata(
+            PlanBuilder::relation_source(relation.clone()).build()?,
+            &engine,
+        )?;
+        let expected = imperative_metadata(
+            target
+                .scan_builder()
+                .with_stats(StatsOptions::all_struct())
+                .with_partition_values(PartitionValuesOptions::with_struct())
+                .build()?,
+            &engine,
+        )?;
+        assert_metadata_eq(&actual, &without_columns(&expected, &[STATS])?, "refresh")?;
+        base_version = target_version;
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::inline("i")]
+#[case::relative("u")]
+#[case::absolute("p")]
+#[tokio::test]
+async fn relation_refresh_reconciles_deletion_vector_identities_and_null_parents(
+    #[case] storage: &str,
+) -> Result<()> {
+    // GIVEN: one path with separate live Adds for no DV and two distinct DV identities.
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(0))
+        .with_features(FeatureSet::new().deletion_vectors())
+        .build()
+        .expect("DV relation fixture");
+    let engine = SyncEngine::new_with_store(table.store().clone());
+    let executor = engine.plan_executor().unwrap();
+    let (path, offset) = match storage {
+        "i" => (
+            "^Bg9^0rr910000000000iXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L",
+            None,
+        ),
+        "u" => ("vBn[lx{q8@P<9BNH/isA", Some(1)),
+        "p" => ("file:///deletion_vector.bin", Some(1)),
+        _ => panic!("DV storage case"),
+    };
+    let first = json!({
+        "storageType": storage,
+        "pathOrInlineDv": path,
+        "offset": offset,
+        "sizeInBytes": 44,
+        "cardinality": 6,
+    });
+    let mut second = first.clone();
+    if storage == "i" {
+        second["pathOrInlineDv"] = json!("");
+        second["sizeInBytes"] = json!(0);
+        second["cardinality"] = json!(0);
+    } else {
+        second["offset"] = json!(37);
+    }
+    let add = |dv: Value, marker: &str| {
+        json!({
+            "add": {
+                "path": "same.parquet",
+                "partitionValues": {},
+                "size": 100,
+                "modificationTime": 1,
+                "dataChange": false,
+                "stats": "{\"numRecords\":10}",
+                "deletionVector": dv,
+                "tags": { "marker": marker },
+            }
+        })
+    };
+    let actions = [
+        add(Value::Null, "without-dv"),
+        add(first.clone(), "first"),
+        add(second.clone(), "second"),
+    ];
+    add_commit(
+        table.table_root(),
+        table.store().as_ref(),
+        1,
+        actions
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .await
+    .expect("DV fixture base commit");
+    let base = Snapshot::builder_for(table.table_root()).build(&engine)?;
+    let produced = base
+        .scan_builder()
+        .with_stats(StatsOptions::none())
+        .build()?
+        .declarative_metadata_scan_plan(&engine)?
+        .unwrap();
+    let produced = executor.execute_and_retain("dv-base", produced)?;
+    let reordered = reordered_refresh_input(produced, false /* native_stats */)?;
+    let mut relation = executor.execute_and_retain("dv-reordered", reordered)?;
+    for version in 2..=3 {
+        // WHEN: one DV is removed and another replaced; the next commit removes only the no-DV
+        // Add. Nullable parents and all identity fields must survive relation normalization.
+        let removed_dv = if version == 2 {
+            first.clone()
+        } else {
+            Value::Null
+        };
+        let mut actions = vec![json!({
+            "remove": {
+                "path": "same.parquet",
+                "dataChange": false,
+                "deletionVector": removed_dv,
+            }
+        })];
+        if version == 2 {
+            actions.push(add(second.clone(), "replacement"));
+        }
+        add_commit(
+            table.table_root(),
+            table.store().as_ref(),
+            version,
+            actions
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .await
+        .expect("DV fixture tail commit");
+        let target = Snapshot::builder_for(table.table_root()).build(&engine)?;
+        let plan = target
+            .clone()
+            .plan_metadata_refresh(
+                &engine,
+                version - 1,
+                relation,
+                StatsOptions::none(),
+                PartitionValuesOptions::default(),
+            )?
+            .expect("DV metadata relation and tail are usable");
+        relation = executor.execute_and_retain("dv-refreshed", plan)?;
+
+        // THEN: refresh preserves the other identities and each winning Add's full descriptor.
+        let actual = declarative_plan_metadata(
+            PlanBuilder::relation_source(relation.clone()).build()?,
+            &engine,
+        )?;
+        let expected = imperative_metadata(
+            target
+                .scan_builder()
+                .with_stats(StatsOptions::none())
+                .build()?,
+            &engine,
+        )?;
+        assert_eq!(metadata_row_count(&actual), (4 - version) as usize);
+        assert_metadata_eq(
+            &actual,
+            &without_columns(&expected, &[STATS])?,
+            "DV refresh",
+        )?;
+    }
+    Ok(())
+}
+
+fn reordered_refresh_input(relation: RelationRef, native_stats: bool) -> KernelResult<Plan> {
+    let DataType::Struct(add) = relation.schema().field(ADD_NAME).unwrap().data_type() else {
+        panic!("add schema");
+    };
+    let omitted = if native_stats { STATS } else { STATS_PARSED };
+    let mut fields: Vec<_> = add
+        .fields()
+        .filter(|field| field.name() != omitted)
+        .cloned()
+        .collect();
+    for field in &mut fields {
+        if field.name() == STATS_PARSED || field.name() == "deletionVector" {
+            let DataType::Struct(stats) = field.data_type() else {
+                panic!("nested metadata schema");
+            };
+            let mut children: Vec<_> = stats.fields().cloned().collect();
+            children.reverse();
+            field.data_type = StructType::try_new(children)?.into();
+        }
+    }
+    fields.reverse();
+    let add = StructType::try_new(fields)?;
+    let expression = Expr::struct_from([
+        project_struct_preserving_nulls([ADD_NAME], &add),
+        lit("extra field"),
+    ]);
+    let schema = schema_ref! {
+        nullable ADD_NAME: (add),
+        nullable "source_marker": STRING,
+    };
+    PlanBuilder::relation_source(relation)
+        .project(expression, schema)?
+        .build()
+}
+
+#[rstest]
+#[case::partial_native_partitions(PARTITION_VALUES_PARSED, true)]
+#[case::partial_native_statistics_with_json(STATS_PARSED, true)]
+#[case::partial_native_statistics_without_json(STATS_PARSED, false)]
+fn relation_refresh_recovers_partial_native_fields_from_complete_source_values(
+    #[case] native_field: &str,
+    #[case] retain_json: bool,
+    #[values("none", "name", "id")] mapping: &str,
+) -> Result<()> {
+    // GIVEN: actual retained rows whose structured metadata omits a requested field.
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(1))
+        .with_features(FeatureSet::new().column_mapping(mapping))
+        .with_data_layout(DataLayoutConfig::PartitionedAllTypes)
+        .build()
+        .expect("partial metadata relation fixture");
+    let engine = SyncEngine::new_with_store(table.store().clone());
+    let executor = engine.plan_executor().unwrap();
+    let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+    let producer = snapshot
+        .clone()
+        .scan_builder()
+        .with_stats(StatsOptions::all())
+        .with_partition_values(PartitionValuesOptions::with_struct())
+        .build()?
+        .declarative_metadata_scan_plan(&engine)?
+        .unwrap();
+    let produced = executor.execute_and_retain("complete-native", producer)?;
+    let DataType::Struct(add) = produced.schema().field(ADD_NAME).unwrap().data_type() else {
+        panic!("add schema");
+    };
+    let DataType::Struct(native) = add.field(native_field).unwrap().data_type() else {
+        panic!("native metadata schema");
+    };
+    let omitted = if native_field == STATS_PARSED {
+        "minValues"
+    } else {
+        native.fields().next().unwrap().name()
+    };
+    let partial = PlanBuilder::relation_source(produced.clone())
+        .project_patch(|patch| {
+            let patch = patch.drop_at([ADD_NAME, native_field], omitted);
+            if retain_json {
+                patch
+            } else {
+                patch.drop_at([ADD_NAME], STATS)
+            }
+        })?
+        .build()?;
+    let partial = executor.execute_and_retain("partial-native", partial)?;
+
+    // WHEN: the current request needs the complete structured output.
+    let plan = snapshot.clone().plan_metadata_refresh(
+        &engine,
+        1,
+        partial,
+        StatsOptions::all_struct(),
+        PartitionValuesOptions::with_struct(),
+    )?;
+
+    // THEN: complete source JSON/maps supply missing native fields; missing statistics without
+    // an alternative representation explicitly request a rebuild.
+    let should_rebuild = native_field == STATS_PARSED && !retain_json;
+    let Some(plan) = plan else {
+        assert!(should_rebuild);
+        return Ok(());
+    };
+    assert!(!should_rebuild);
+    let actual = declarative_plan_metadata(plan, &engine)?;
+    let expected = imperative_metadata(
+        snapshot
+            .scan_builder()
+            .with_stats(StatsOptions::all_struct())
+            .with_partition_values(PartitionValuesOptions::with_struct())
+            .build()?,
+        &engine,
+    )?;
+    assert_metadata_eq(
+        &actual,
+        &without_columns(&expected, &[STATS])?,
+        "partial native",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn relation_refresh_keeps_typed_empty_and_same_version_inputs_and_surfaces_eviction() -> Result<()>
+{
+    // GIVEN: a typed empty relation at version zero, with no producing Scan.
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(1))
+        .build()
+        .expect("empty relation fixture");
+    let engine = SyncEngine::new_with_store(table.store().clone());
+    let executor = engine.plan_executor().unwrap();
+    let mut relation = executor.execute_and_retain(
+        "empty-base",
+        PlanBuilder::values(LOG_ADD_SCHEMA.clone(), vec![])?.build()?,
+    )?;
+    for version in 0..=1 {
+        // WHEN: the same version is requested, followed by a version containing an Add.
+        let target = Snapshot::builder_for(table.table_root())
+            .at_version(version)
+            .build(&engine)?;
+        let plan = target
+            .clone()
+            .plan_metadata_refresh(
+                &engine,
+                0,
+                relation,
+                StatsOptions::none(),
+                PartitionValuesOptions::default(),
+            )?
+            .expect("empty input is a usable relation, not a rebuild signal");
+        assert!(plan.schema.contains(ADD_NAME));
+        relation = executor.execute_and_retain("empty-refreshed", plan)?;
+
+        // THEN: the retained result has the same live files as independent reconstruction.
+        let actual = declarative_plan_metadata(
+            PlanBuilder::relation_source(relation.clone()).build()?,
+            &engine,
+        )?;
+        let expected = imperative_metadata(
+            target
+                .clone()
+                .scan_builder()
+                .with_stats(StatsOptions::none())
+                .build()?,
+            &engine,
+        )?;
+        assert_metadata_eq(
+            &actual,
+            &without_columns(&expected, &[STATS])?,
+            "empty refresh",
+        )?;
+
+        // WHEN: the caller supplies a correctly described relation ID that cannot resolve.
+        let missing = RelationRef::new("unresolved", LOG_ADD_SCHEMA.clone());
+        let unresolved = target
+            .plan_metadata_refresh(
+                &engine,
+                version,
+                missing,
+                StatsOptions::none(),
+                PartitionValuesOptions::default(),
+            )?
+            .expect("planning must not mask a missing relation as a rebuild");
+        let error = executor.execute_plan(unresolved).err().unwrap();
+        // THEN: execution propagates the unresolved ID instead of silently rebuilding.
+        assert!(error.to_string().contains("unknown relation id"));
+    }
+    Ok(())
+}
+
+#[rstest]
+fn relation_refresh_rejects_missing_action_fields_before_tail_fallback(
+    #[values("path", "size", "partitionValues", "modificationTime", "dataChange")] absent: &str,
+    #[values(1, 2)] base_version: Version,
+) -> Result<()> {
+    // GIVEN: a relation missing a required action field; one base also predates the checkpoint.
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(2).with_checkpoint_at([2]))
+        .build()
+        .expect("required-field fixture");
+    let engine = SyncEngine::new_with_store(table.store().clone());
+    let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+    let add = StructType::try_new(
+        ADD_SCHEMA
+            .fields()
+            .filter(|field| field.name() != absent)
+            .cloned(),
+    )?;
+    let relation = RelationRef::new("invalid", schema_ref! { nullable ADD_NAME: (add) });
+
+    // WHEN: metadata refresh validates this input.
+    let error = snapshot
+        .plan_metadata_refresh(
+            &engine,
+            base_version,
+            relation,
+            StatsOptions::none(),
+            PartitionValuesOptions::default(),
+        )
+        .unwrap_err();
+
+    // THEN: malformed input is an error independently of tail availability.
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("required field 'add.{absent}'"))
+    );
+    Ok(())
+}
+
+#[test]
+fn relation_refresh_distinguishes_missing_stats_future_versions_and_invalid_types() -> Result<()> {
+    // GIVEN: a valid Add relation that retained no statistics.
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(1).with_checkpoint_at([1]))
+        .build()
+        .expect("relation eligibility fixture");
+    let engine = SyncEngine::new_with_store(table.store().clone());
+    let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+    let add = StructType::try_new(
+        ADD_SCHEMA
+            .fields()
+            .filter(|field| field.name() != STATS)
+            .cloned(),
+    )?;
+    let schema: SchemaRef = schema_ref! { nullable ADD_NAME: (add) };
+    let input = RelationRef::new("without-stats", schema);
+
+    // WHEN: the current request needs information unavailable from those rows.
+    let plan = snapshot.clone().plan_metadata_refresh(
+        &engine,
+        1,
+        input.clone(),
+        StatsOptions::all_struct(),
+        PartitionValuesOptions::default(),
+    )?;
+    // THEN: it explicitly requests rebuilding rather than inventing statistics.
+    assert!(plan.is_none());
+
+    // WHEN: complete action metadata predates the selected checkpoint and the segment lacks its
+    // tail.
+    let plan = snapshot.clone().plan_metadata_refresh(
+        &engine,
+        0,
+        RelationRef::new("older-than-checkpoint", LOG_ADD_SCHEMA.clone()),
+        StatsOptions::none(),
+        PartitionValuesOptions::default(),
+    )?;
+    // THEN: valid metadata with an unavailable interval also explicitly requests a rebuild.
+    assert!(plan.is_none());
+
+    // WHEN: the relation claims a version newer than the target snapshot.
+    let error = snapshot
+        .clone()
+        .plan_metadata_refresh(
+            &engine,
+            2,
+            input,
+            StatsOptions::all_struct(),
+            PartitionValuesOptions::default(),
+        )
+        .unwrap_err();
+    // THEN: the bad version is an error, rather than a statistics or tail miss.
+    assert!(error.to_string().contains("newer than snapshot"));
+
+    // WHEN: a core field has the wrong type, even on a base older than the checkpoint.
+    let mut fields: Vec<_> = ADD_SCHEMA.fields().cloned().collect();
+    fields
+        .iter_mut()
+        .find(|field| field.name() == "size")
+        .unwrap()
+        .data_type = DataType::STRING;
+    let invalid = RelationRef::new(
+        "wrong-type",
+        schema_ref! { nullable ADD_NAME: (StructType::try_new(fields)?) },
+    );
+    let error = snapshot
+        .plan_metadata_refresh(
+            &engine,
+            0,
+            invalid,
+            StatsOptions::none(),
+            PartitionValuesOptions::default(),
+        )
+        .unwrap_err();
+    // THEN: schema validation is not hidden by rebuild eligibility.
+    assert!(error.to_string().contains("'add.size' has type"));
+    Ok(())
 }
 
 pub(super) fn metadata_row_count(batches: &[RecordBatch]) -> usize {

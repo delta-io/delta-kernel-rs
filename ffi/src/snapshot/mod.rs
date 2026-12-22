@@ -2,6 +2,8 @@
 
 mod builder;
 pub mod hint;
+#[cfg(feature = "declarative-plans")]
+mod metadata_refresh;
 
 pub use builder::{
     ExclusiveSnapshotBuilder, FfiIncrementalReplay, FfiSnapshotBuilder, free_snapshot_builder,
@@ -10,3 +12,5 @@ pub use builder::{
     snapshot_builder_with_log_tail, snapshot_builder_with_max_catalog_version,
     snapshot_builder_with_version,
 };
+#[cfg(feature = "declarative-plans")]
+pub use metadata_refresh::snapshot_plan_metadata_refresh;
