@@ -24,14 +24,19 @@ use itertools::Itertools;
 use rstest::rstest;
 use serde_json::Deserializer;
 use tempfile::tempdir;
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    create_add_files_metadata, create_table, create_table_and_load_snapshot, engine_store_setup,
-    test_read, test_table_setup, write_batch_to_table,
+    TransactionTestHelper, add_file_metadata, begin_transaction_with, create_table,
+    create_table_and_load_snapshot, engine_store_setup, load_and_begin_transaction_with,
+    test_all_txn_modes, test_read, test_table_setup, write_batch_to_table,
 };
 use url::Url;
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_append_timestamp_ntz() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_append_timestamp_ntz(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     // setup tracing
     let _ = tracing_subscriber::fmt::try_init();
 
@@ -39,6 +44,7 @@ async fn test_append_timestamp_ntz() -> Result<(), Box<dyn std::error::Error>> {
     let schema = schema_ref! { nullable "ts_ntz": TIMESTAMP_NTZ };
 
     let (store, engine, table_location) = engine_store_setup("test_table_timestamp_ntz", None);
+    let state = helper.new_state(Some(store.clone()));
     let table_url = create_table(
         store.clone(),
         table_location,
@@ -50,7 +56,8 @@ async fn test_append_timestamp_ntz() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
 
-    let mut txn = test_utils::load_and_begin_transaction_with(
+    let mut txn = load_and_begin_transaction_with(
+        &helper,
         table_url.clone(),
         &engine,
         UpdateTableOperation::Write,
@@ -83,11 +90,12 @@ async fn test_append_timestamp_ntz() -> Result<(), Box<dyn std::error::Error>> {
         .write_parquet(&ArrowEngineData::new(data.clone()), &write_context)
         .await?;
 
-    txn.stage_file_additions(add_files_metadata);
+    helper.stage_file_additions(&mut txn, add_files_metadata, &state)?;
 
     // Commit the transaction
     assert!(
-        txn.commit(engine.as_ref(), &FileSystemCommitter)?
+        helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
             .is_committed()
     );
 
@@ -129,14 +137,17 @@ async fn test_append_timestamp_ntz() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_append_timestamp_stats_are_millisecond_truncated()
--> Result<(), Box<dyn std::error::Error>> {
+async fn test_append_timestamp_stats_are_millisecond_truncated(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
     let schema = schema_ref! { nullable "ts": TIMESTAMP };
 
     let (store, engine, table_location) = engine_store_setup("test_table_timestamp_stats", None);
+    let state = helper.new_state(Some(store.clone()));
     let table_url = create_table(
         store.clone(),
         table_location,
@@ -148,7 +159,8 @@ async fn test_append_timestamp_stats_are_millisecond_truncated()
     )
     .await?;
 
-    let mut txn = test_utils::load_and_begin_transaction_with(
+    let mut txn = load_and_begin_transaction_with(
+        &helper,
         table_url.clone(),
         &engine,
         UpdateTableOperation::Write,
@@ -171,9 +183,10 @@ async fn test_append_timestamp_stats_are_millisecond_truncated()
     let add_files_metadata = engine
         .write_parquet(&ArrowEngineData::new(data.clone()), &write_context)
         .await?;
-    txn.stage_file_additions(add_files_metadata);
+    helper.stage_file_additions(&mut txn, add_files_metadata, &state)?;
     assert!(
-        txn.commit(engine.as_ref(), &FileSystemCommitter)?
+        helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
             .is_committed()
     );
 
@@ -197,13 +210,15 @@ async fn test_append_timestamp_stats_are_millisecond_truncated()
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::shredding_preview(vec!["variantType", "variantShredding-preview"])]
 #[case::shredding(vec!["variantType", "variantShredding"])]
 #[tokio::test]
 async fn test_append_variant(
+    helper: impl TransactionTestHelper,
     #[case] features: Vec<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let state = helper.new_state(None);
     // setup tracing
     let _ = tracing_subscriber::fmt::try_init();
     fn unshredded_variant_schema_flipped() -> DataType {
@@ -252,7 +267,8 @@ async fn test_append_variant(
     )
     .await?;
 
-    let mut txn = test_utils::load_and_begin_transaction_with(
+    let mut txn = load_and_begin_transaction_with(
+        &helper,
         table_url.clone(),
         &engine,
         UpdateTableOperation::Write,
@@ -354,11 +370,12 @@ async fn test_append_variant(
         .write_parquet_file(Box::new(ArrowEngineData::new(data.clone())), &write_context)
         .await?;
 
-    txn.stage_file_additions(add_files_metadata);
+    helper.stage_file_additions(&mut txn, add_files_metadata, &state)?;
 
     // Commit the transaction
     assert!(
-        txn.commit(engine.as_ref(), &FileSystemCommitter)?
+        helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
             .is_committed()
     );
 
@@ -419,8 +436,12 @@ async fn test_append_variant(
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_shredded_variant_read_rejection() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_shredded_variant_read_rejection(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let state = helper.new_state(None);
     // Ensure that shredded variants are rejected by the default engine's parquet reader
 
     // setup tracing
@@ -454,7 +475,8 @@ async fn test_shredded_variant_read_rejection() -> Result<(), Box<dyn std::error
     )
     .await?;
 
-    let mut txn = test_utils::load_and_begin_transaction_with(
+    let mut txn = load_and_begin_transaction_with(
+        &helper,
         table_url.clone(),
         &engine,
         UpdateTableOperation::Write,
@@ -518,11 +540,12 @@ async fn test_shredded_variant_read_rejection() -> Result<(), Box<dyn std::error
         .write_parquet_file(Box::new(ArrowEngineData::new(data.clone())), &write_context)
         .await?;
 
-    txn.stage_file_additions(add_files_metadata);
+    helper.stage_file_additions(&mut txn, add_files_metadata, &state)?;
 
     // Commit the transaction
     assert!(
-        txn.commit(engine.as_ref(), &FileSystemCommitter)?
+        helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
             .is_committed()
     );
 
@@ -568,7 +591,7 @@ async fn test_shredded_variant_read_rejection() -> Result<(), Box<dyn std::error
 ///    NOT NULL column fails at batch construction, before the engine is invoked.
 ///
 /// See [#2465](https://github.com/delta-io/delta-kernel-rs/issues/2465).
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::integer(DataType::INTEGER)]
 #[case::long(DataType::LONG)]
 #[case::string(DataType::STRING)]
@@ -578,16 +601,20 @@ async fn test_shredded_variant_read_rejection() -> Result<(), Box<dyn std::error
 #[case::decimal(DataType::decimal(10, 2).unwrap())]
 #[tokio::test]
 async fn test_not_null_data_column_rejects_null_in_batch(
+    helper: impl TransactionTestHelper,
     #[case] data_type: DataType,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let state = helper.new_state(None);
     let _ = tracing_subscriber::fmt::try_init();
 
     // Create a table with a NOT NULL column.
     let schema = schema_ref! { not_null "c": (data_type.clone()) };
     let (_tmp_dir, table_path, engine) = test_table_setup()?;
-    let _ = kernel_create_table(&table_path, schema.clone(), "test/1.0", true)
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?;
+    let txn = helper.build_txn(
+        kernel_create_table(&table_path, schema.clone(), "test/1.0", true),
+        engine.as_ref(),
+    )?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     // The non-null schema auto-enables the `invariants` writer feature.
@@ -600,7 +627,8 @@ async fn test_not_null_data_column_rejects_null_in_batch(
         "non-null schema must auto-enable the `invariants` writer feature",
     );
 
-    let txn = test_utils::begin_transaction_with(
+    let txn = begin_transaction_with(
+        &helper,
         snapshot,
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -640,9 +668,10 @@ async fn test_not_null_data_column_rejects_null_in_batch(
 /// Writes columns of each Arrow list type (a list of strings, a list of structs, and a list inside
 /// a struct) through the logical-to-physical transform and reads them back. The batch is sliced so
 /// every list's first offset is non-zero.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[tokio::test]
 async fn test_write_columns_of_each_arrow_list_type(
+    helper: impl TransactionTestHelper,
     #[values(
         ArrowDataType::List,
         ArrowDataType::LargeList,
@@ -659,6 +688,7 @@ async fn test_write_columns_of_each_arrow_list_type(
     };
     let (_tmp_dir, table_path, engine) = test_table_setup()?;
     let snapshot = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema,
         engine.as_ref(),
@@ -714,7 +744,14 @@ async fn test_write_columns_of_each_arrow_list_type(
     ])?
     .slice(1, 3);
 
-    write_batch_to_table(&snapshot, engine.as_ref(), data.clone(), HashMap::new()).await?;
+    write_batch_to_table(
+        &helper,
+        &snapshot,
+        engine.as_ref(),
+        data.clone(),
+        HashMap::new(),
+    )
+    .await?;
 
     test_read(&ArrowEngineData::new(data), snapshot.table_root(), engine)?;
     Ok(())
@@ -724,8 +761,12 @@ async fn test_write_columns_of_each_arrow_list_type(
 
 /// Helper to create a table with a given schema and attempt a commit with dummy add_files.
 /// Returns the commit error (panics if commit succeeds).
-async fn try_write_with_void_schema(schema: SchemaRef) -> delta_kernel::Error {
+async fn try_write_with_void_schema<M: TransactionTestHelper>(
+    helper: &M,
+    schema: SchemaRef,
+) -> delta_kernel::Error {
     let (store, engine, table_location) = engine_store_setup("void_write_test", None);
+    let state = helper.new_state(Some(store.clone()));
     let table_url = create_table(store, table_location, schema, &[], false, vec![], vec![])
         .await
         .expect("table creation should succeed");
@@ -733,22 +774,25 @@ async fn try_write_with_void_schema(schema: SchemaRef) -> delta_kernel::Error {
     let snapshot = Snapshot::builder_for(table_url)
         .build(engine.as_ref())
         .expect("snapshot should build");
-    let mut txn = snapshot
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref())
+    let mut txn = helper
+        .build_txn(
+            snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+            engine.as_ref(),
+        )
         .expect("transaction should create");
 
     // Add dummy file metadata to trigger write validation
-    let add_schema = txn.add_files_schema().clone();
-    let metadata =
-        create_add_files_metadata(&add_schema, vec![("file.parquet", 100, 1000, Some(1))])
-            .expect("metadata creation should succeed");
-    txn.stage_file_additions(metadata);
-    txn.commit(engine.as_ref(), &FileSystemCommitter)
+    let metadata = add_file_metadata(&txn, vec![("file.parquet", 100, 1000, Some(1))])
+        .expect("metadata creation should succeed");
+    helper
+        .stage_file_additions(&mut txn, metadata, &state)
+        .unwrap();
+    helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)
         .expect_err("commit should fail for invalid void schema")
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::void_array_element(
     schema_ref! {
         nullable "id": INTEGER,
@@ -817,11 +861,12 @@ async fn try_write_with_void_schema(schema: SchemaRef) -> delta_kernel::Error {
 )]
 #[tokio::test]
 async fn write_rejects_invalid_void_placement(
+    helper: impl TransactionTestHelper,
     #[case] schema: SchemaRef,
     #[case] expected_msg: &str,
 ) {
     let empty_schema = schema.num_fields() == 0;
-    let err = try_write_with_void_schema(schema).await;
+    let err = try_write_with_void_schema(&helper, schema).await;
     if empty_schema {
         let delta_kernel::Error::Delta(ref error) = err else {
             panic!("expected Delta error")
@@ -845,7 +890,7 @@ async fn write_rejects_invalid_void_placement(
 // Requesting write state must reject invalid schemas before any Parquet is written.
 // Keep the all-void case because stripping void fields would otherwise produce an empty physical
 // schema; commit-time validation remains defense-in-depth.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::unpartitioned_void_array(
     "void_fail_fast_unpartitioned_array",
     vec![],
@@ -866,6 +911,7 @@ async fn write_rejects_invalid_void_placement(
 )]
 #[tokio::test]
 async fn write_state_creation_fails_fast_on_invalid_void_schema(
+    helper: impl TransactionTestHelper,
     #[case] test_name: &str,
     #[case] partition_columns: Vec<&str>,
     #[case] schema: SchemaRef,
@@ -887,9 +933,11 @@ async fn write_state_creation_fails_fast_on_invalid_void_schema(
     let snapshot = Snapshot::builder_for(table_url)
         .build(engine.as_ref())
         .expect("snapshot should build");
-    let txn = snapshot
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref())
+    let txn = helper
+        .build_txn(
+            snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+            engine.as_ref(),
+        )
         .expect("transaction should create");
 
     let err = txn
@@ -901,9 +949,11 @@ async fn write_state_creation_fails_fast_on_invalid_void_schema(
     );
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn write_context_excludes_void_from_physical_schema() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn write_context_excludes_void_from_physical_schema(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     let schema = schema_ref! {
         nullable "id": INTEGER,
         nullable "v": VOID,
@@ -921,9 +971,10 @@ async fn write_context_excludes_void_from_physical_schema() -> Result<(), Box<dy
         assert!(logical.field("v").is_some());
     }
 
-    let txn = snapshot
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref())?;
+    let txn = helper.build_txn(
+        snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+        engine.as_ref(),
+    )?;
 
     let wc = txn.write_state()?.write_context_builder().build()?;
     let physical = wc.physical_data_schema();
@@ -939,23 +990,27 @@ async fn write_context_excludes_void_from_physical_schema() -> Result<(), Box<dy
 
 // Metadata-only operations should always succeed, even for schemas that are
 // invalid for data writes (void-in-array, void-in-map, all-void structs).
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn metadata_only_commit_with_void_in_array_succeeds() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn metadata_only_commit_with_void_in_array_succeeds(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     let schema = schema_ref! {
         nullable "id": INTEGER,
         nullable "arr": [ nullable VOID ],
     };
     let (store, engine, table_location) = engine_store_setup("void_metadata_test", None);
+    let state = helper.new_state(Some(store.clone()));
     let table_url = create_table(store, table_location, schema, &[], false, vec![], vec![]).await?;
     let engine = Arc::new(engine);
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
-    let txn = snapshot
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref())?;
+    let txn = helper.build_txn(
+        snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+        engine.as_ref(),
+    )?;
 
     // Commit with NO add_files — this is a metadata-only operation and should succeed
-    let result = txn.commit(engine.as_ref(), &FileSystemCommitter);
+    let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state);
     assert!(
         result.is_ok(),
         "Metadata-only commit on void-in-array schema should succeed, got: {:?}",
@@ -968,9 +1023,11 @@ async fn metadata_only_commit_with_void_in_array_succeeds() -> Result<(), Box<dy
 // Verify that nested void fields inside structs are excluded from the physical schema.
 // Schema: {id: int, s: struct<a: int, b: void>}
 // Physical: {id: int, s: struct<a: int>}
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn write_context_excludes_nested_void_from_physical_schema()
--> Result<(), Box<dyn std::error::Error>> {
+async fn write_context_excludes_nested_void_from_physical_schema(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     let schema = schema_ref! {
         nullable "id": INTEGER,
         nullable "s": {
@@ -996,9 +1053,10 @@ async fn write_context_excludes_nested_void_from_physical_schema()
         }
     }
 
-    let txn = snapshot
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref())?;
+    let txn = helper.build_txn(
+        snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+        engine.as_ref(),
+    )?;
     let wc = txn.write_state()?.write_context_builder().build()?;
     let physical = wc.physical_data_schema();
 
@@ -1022,8 +1080,11 @@ async fn write_context_excludes_nested_void_from_physical_schema()
 // Verify that the logical_to_physical transform drops nested void fields from structs.
 // The transform expression should contain a nested transform that drops the void sub-field,
 // matching the physical schema which has void stripped recursively.
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn write_transform_drops_nested_void_fields() -> Result<(), Box<dyn std::error::Error>> {
+async fn write_transform_drops_nested_void_fields(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     let schema = schema_ref! {
         nullable "id": INTEGER,
         nullable "s": {
@@ -1036,9 +1097,10 @@ async fn write_transform_drops_nested_void_fields() -> Result<(), Box<dyn std::e
     let engine = Arc::new(engine);
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
-    let txn = snapshot
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref())?;
+    let txn = helper.build_txn(
+        snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+        engine.as_ref(),
+    )?;
     let wc = txn.write_state()?.write_context_builder().build()?;
 
     // The transform expression should mention dropping "b" inside the struct

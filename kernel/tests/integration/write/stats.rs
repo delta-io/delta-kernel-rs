@@ -15,9 +15,11 @@ use delta_kernel::expressions::{ColumnName, expr};
 use delta_kernel::schema::{DataType, StructType, schema_ref};
 use delta_kernel::table_features::{ColumnMappingMode, get_any_level_column_physical_name};
 use delta_kernel::{Predicate as Pred, Snapshot};
+use rstest::rstest;
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    create_table_and_load_snapshot, read_actions_from_commit, test_table_setup,
-    test_table_setup_mt, write_batch_to_table,
+    TransactionTestHelper, create_table_and_load_snapshot, read_actions_from_commit,
+    test_all_txn_modes, test_table_setup, test_table_setup_mt, write_batch_to_table,
 };
 use url::Url;
 
@@ -118,9 +120,10 @@ fn complex_type_batch(schema: &StructType, ids: &[i64], nulls: Option<&[bool]>) 
 /// statistics for those columns while excluding them from minValues/maxValues. Then writes a
 /// second file and scans with a predicate to verify data skipping works e2e. Parameterized
 /// over column mapping mode and whether a checkpoint is taken before the scan.
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_stats_for_complex_type_columns(
+    helper: impl TransactionTestHelper,
     #[values(
         ColumnMappingMode::None,
         ColumnMappingMode::Id,
@@ -145,6 +148,7 @@ async fn test_write_stats_for_complex_type_columns(
     };
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let snapshot = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema.clone(),
         engine.as_ref(),
@@ -177,7 +181,7 @@ async fn test_write_stats_for_complex_type_columns(
     // Batch 1: ids [1,2,3] with one null per complex column
     let batch1 = complex_type_batch(&schema, &[1, 2, 3], Some(&[true, false, true]));
     let _snapshot =
-        write_batch_to_table(&snapshot, engine.as_ref(), batch1, HashMap::new()).await?;
+        write_batch_to_table(&helper, &snapshot, engine.as_ref(), batch1, HashMap::new()).await?;
 
     // Read the commit and verify stats use correct (physical) column names
     let add_actions = read_actions_from_commit(&table_url, 1, "add")?;
@@ -216,7 +220,7 @@ async fn test_write_stats_for_complex_type_columns(
     let batch2 = complex_type_batch(&schema, &[10, 11, 12], None);
     let snapshot2 = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let snapshot2 =
-        write_batch_to_table(&snapshot2, engine.as_ref(), batch2, HashMap::new()).await?;
+        write_batch_to_table(&helper, &snapshot2, engine.as_ref(), batch2, HashMap::new()).await?;
 
     // Optionally checkpoint to verify stats survive the checkpoint round-trip
     let scan_snapshot = if use_checkpoint {
@@ -265,9 +269,11 @@ async fn test_write_stats_for_complex_type_columns(
 /// Schema: (id: long, data: struct<name: string, tags: array<string>, props: map<string, long>>).
 /// With numIndexedCols=3, the first 3 leaf columns (id, data.name, data.tags) get stats. The
 /// 4th leaf (data.props) is excluded because the limit is reached.
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_write_stats_nested_complex_types_respect_column_limit()
--> Result<(), Box<dyn std::error::Error>> {
+async fn test_write_stats_nested_complex_types_respect_column_limit(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
     let schema = schema_ref! {
@@ -282,7 +288,7 @@ async fn test_write_stats_nested_complex_types_respect_column_limit()
     let (_tmp_dir, table_path, engine) = test_table_setup()?;
     let table_url = Url::from_directory_path(&table_path).unwrap();
     let snapshot =
-        create_table_and_load_snapshot(&table_path, schema.clone(), engine.as_ref(), &[])?;
+        create_table_and_load_snapshot(&helper, &table_path, schema.clone(), engine.as_ref(), &[])?;
     let snapshot = set_table_properties(
         &table_path,
         &table_url,
@@ -366,7 +372,8 @@ async fn test_write_stats_nested_complex_types_respect_column_limit()
         ],
     )?;
 
-    let _snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+    let _snapshot =
+        write_batch_to_table(&helper, &snapshot, engine.as_ref(), batch, HashMap::new()).await?;
 
     // Version 0=create, 1=set properties, 2=data write
     let add_actions = read_actions_from_commit(&table_url, 2, "add")?;

@@ -26,9 +26,11 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    assert_result_error_with_message, create_table_and_load_snapshot, read_actions_from_commit,
-    read_scan, test_table_setup, write_batch_to_table,
+    TransactionTestHelper, assert_result_error_with_message, create_table_and_load_snapshot,
+    read_actions_from_commit, read_scan, test_all_txn_modes, test_table_setup,
+    write_batch_to_table,
 };
 
 type TestEngine = Arc<DefaultEngine<TokioBackgroundExecutor>>;
@@ -96,29 +98,40 @@ fn with_data_type(field: &StructField, data_type: impl Into<DataType>) -> Struct
     }
 }
 
-fn build_alter(
+fn build_alter<M: TransactionTestHelper>(
+    helper: &M,
     snapshot: &SnapshotRef,
     schema: StructType,
     engine: &dyn Engine,
-) -> Result<Transaction<UpdateTable>> {
-    snapshot
-        .clone()
-        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
-        .with_schema(Arc::new(schema))
-        .build(engine)
+) -> Result<Transaction<UpdateTable, M>> {
+    helper.build_txn(
+        snapshot
+            .clone()
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_schema(Arc::new(schema)),
+        engine,
+    )
 }
 
-fn alter_to(
+fn alter_to<M: TransactionTestHelper>(
+    helper: &M,
     snapshot: &SnapshotRef,
     schema: StructType,
     engine: &dyn Engine,
 ) -> Result<SnapshotRef> {
-    Ok(build_alter(snapshot, schema, engine)?
-        .commit(engine, &FileSystemCommitter)?
+    let state = helper.new_state(None);
+    Ok(helper
+        .commit(
+            build_alter(helper, snapshot, schema, engine)?,
+            engine,
+            &FileSystemCommitter,
+            &state,
+        )?
         .unwrap_post_commit_snapshot())
 }
 
-async fn write_ids(
+async fn write_ids<M: TransactionTestHelper>(
+    helper: &M,
     snapshot: &SnapshotRef,
     engine: &TestEngine,
     ids: Vec<i32>,
@@ -148,7 +161,7 @@ async fn write_ids(
         columns.push(new_null_array(field.data_type(), num_rows));
     }
     let batch = RecordBatch::try_new(arrow_schema, columns).map_err(KernelError::from)?;
-    write_batch_to_table(snapshot, engine.as_ref(), batch, HashMap::new()).await
+    write_batch_to_table(helper, snapshot, engine.as_ref(), batch, HashMap::new()).await
 }
 
 fn read_all(snapshot: &SnapshotRef, engine: &TestEngine) -> Result<Vec<RecordBatch>> {
@@ -156,7 +169,8 @@ fn read_all(snapshot: &SnapshotRef, engine: &TestEngine) -> Result<Vec<RecordBat
     test_utils::read_scan(&scan, engine.clone())
 }
 
-fn cm_table(
+fn cm_table<M: TransactionTestHelper>(
+    helper: &M,
     table_path: &str,
     engine: &dyn Engine,
     cm_mode: &str,
@@ -164,16 +178,18 @@ fn cm_table(
 ) -> Result<SnapshotRef> {
     let mut properties = vec![("delta.columnMapping.mode", cm_mode)];
     properties.extend_from_slice(extra_properties);
-    create_table_and_load_snapshot(table_path, base_schema(), engine, &properties)
+    create_table_and_load_snapshot(helper, table_path, base_schema(), engine, &properties)
 }
 
 /// Commits a `Write` that sets `target`, if given, and writes `rows`, one JSON object per line.
-async fn write_rows(
+async fn write_rows<M: TransactionTestHelper>(
+    helper: &M,
     snapshot: &SnapshotRef,
     engine: &TestEngine,
     target: Option<StructType>,
     rows: &str,
 ) -> Result<SnapshotRef> {
+    let state = helper.new_state(None);
     let mut builder =
         snapshot
             .clone()
@@ -181,7 +197,7 @@ async fn write_rows(
     if let Some(target) = target {
         builder = builder.with_schema(Arc::new(target));
     }
-    let mut txn = builder.build(engine.as_ref())?;
+    let mut txn = helper.build_txn(builder, engine.as_ref())?;
     let context = txn.write_state()?.write_context_builder().build()?;
     let arrow_schema: ArrowSchemaRef = Arc::new(
         context
@@ -199,9 +215,9 @@ async fn write_rows(
     let adds = engine
         .write_parquet(&ArrowEngineData::new(batch), &context)
         .await?;
-    txn.stage_file_additions(adds);
-    Ok(txn
-        .commit(engine.as_ref(), &FileSystemCommitter)?
+    helper.stage_file_additions(&mut txn, adds, &state)?;
+    Ok(helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot())
 }
 
@@ -238,15 +254,16 @@ fn parse_rows(rows: &[&str]) -> Vec<Value> {
 
 // === Successful evolution ===
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[tokio::test]
 async fn with_schema_adds_drops_and_renames_in_one_commit(
+    helper: impl TransactionTestHelper,
     #[values("name", "id")] cm_mode: &str,
 ) -> Result<()> {
     // GIVEN: a table with data. The data file has null values in `extra` and `s`.
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let v0 = cm_table(&table_path, engine.as_ref(), cm_mode, &[])?;
-    let v1 = write_ids(&v0, &engine, vec![1, 2]).await?;
+    let v0 = cm_table(&helper, &table_path, engine.as_ref(), cm_mode, &[])?;
+    let v1 = write_ids(&helper, &v0, &engine, vec![1, 2]).await?;
     let old_max = max_column_id(&v1);
 
     // WHEN: one commit renames `name` to `full_name`, drops `extra`, adds a top-level column, a
@@ -274,7 +291,7 @@ async fn with_schema_adds_drops_and_renames_in_one_commit(
         new_field("q", DataType::STRING, true, old_max + 5),
     ])?;
     let target = with_field_appended(&target, new_field("t", children, true, old_max + 3));
-    let v2 = alter_to(&v1, target.clone(), engine.as_ref())?;
+    let v2 = alter_to(&helper, &v1, target.clone(), engine.as_ref())?;
 
     // THEN: the new schema is in the commit and in a fresh snapshot, and `maxColumnId` covers the
     // new IDs
@@ -319,39 +336,45 @@ async fn with_schema_adds_drops_and_renames_in_one_commit(
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn with_schema_during_write_exposes_new_schema_to_write_state() -> Result<()> {
+async fn with_schema_during_write_exposes_new_schema_to_write_state(
+    helper: impl TransactionTestHelper,
+) -> Result<()> {
+    let state = helper.new_state(None);
     // GIVEN: a table and a target schema with a new column
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let v0 = cm_table(&table_path, engine.as_ref(), "name", &[])?;
+    let v0 = cm_table(&helper, &table_path, engine.as_ref(), "name", &[])?;
     let target = with_field_appended(
         &v0.schema(),
         new_field("country", DataType::STRING, true, max_column_id(&v0) + 1),
     );
 
     // WHEN: a data operation sets the target schema
-    let txn = v0
-        .clone()
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .with_schema(Arc::new(target))
-        .build(engine.as_ref())?;
+    let txn = helper.build_txn(
+        v0.clone()
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_schema(Arc::new(target)),
+        engine.as_ref(),
+    )?;
 
     // THEN: the write context and the committed snapshot have the new column
     let write_context = txn.write_state()?.write_context_builder().build()?;
     assert!(write_context.logical_data_schema().contains("country"));
-    let post = txn
-        .commit(engine.as_ref(), &FileSystemCommitter)?
+    let post = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
     assert!(post.schema().contains("country"));
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::field("id", r#"{"id": null, "arr": [2], "m": {"a": 2}}"#)]
 #[case::array_element("arr", r#"{"id": 2, "arr": [null], "m": {"a": 2}}"#)]
 #[case::map_value("m", r#"{"id": 2, "arr": [2], "m": {"a": null}}"#)]
 #[tokio::test]
 async fn with_schema_relaxing_nullability_writes_metadata_in_a_data_operation(
+    helper: impl TransactionTestHelper,
     #[case] column: &str,
     #[case] new_row: &str,
 ) -> Result<()> {
@@ -367,13 +390,14 @@ async fn with_schema_relaxing_nullability_writes_metadata_in_a_data_operation(
         ),
     ])?);
     let v0 = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema,
         engine.as_ref(),
         &[("delta.columnMapping.mode", "name")],
     )?;
     let old_row = r#"{"id": 1, "arr": [1], "m": {"a": 1}}"#;
-    let v1 = write_rows(&v0, &engine, None, old_row).await?;
+    let v1 = write_rows(&helper, &v0, &engine, None, old_row).await?;
 
     // WHEN: a data operation makes `column` nullable and writes a row with a null there
     let target = map_field(&v1.schema(), column, |field| match field.data_type() {
@@ -387,7 +411,7 @@ async fn with_schema_relaxing_nullability_writes_metadata_in_a_data_operation(
             ..field.clone()
         },
     });
-    let post = write_rows(&v1, &engine, Some(target.clone()), new_row).await?;
+    let post = write_rows(&helper, &v1, &engine, Some(target.clone()), new_row).await?;
 
     // THEN: the commit has a Metadata action, a fresh snapshot has the nullable type, and both
     // rows read back
@@ -404,8 +428,11 @@ async fn with_schema_relaxing_nullability_writes_metadata_in_a_data_operation(
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn with_schema_relaxes_nullability_and_rejects_tightening() -> Result<()> {
+async fn with_schema_relaxes_nullability_and_rejects_tightening(
+    helper: impl TransactionTestHelper,
+) -> Result<()> {
     // GIVEN: a table with a required column and an array that cannot hold null elements
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = Arc::new(StructType::try_new([
@@ -413,6 +440,7 @@ async fn with_schema_relaxes_nullability_and_rejects_tightening() -> Result<()> 
         StructField::nullable("arr", ArrayType::new(DataType::INTEGER, false)),
     ])?);
     let v0 = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema,
         engine.as_ref(),
@@ -429,7 +457,7 @@ async fn with_schema_relaxes_nullability_and_rejects_tightening() -> Result<()> 
             _ => with_data_type(field, ArrayType::new(DataType::INTEGER, true)),
         })
     });
-    let v1 = alter_to(&v0, target, engine.as_ref())?;
+    let v1 = alter_to(&helper, &v0, target, engine.as_ref())?;
 
     // THEN: the commit and a fresh snapshot have the nullable types
     let fresh: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -446,19 +474,24 @@ async fn with_schema_relaxes_nullability_and_rejects_tightening() -> Result<()> 
     let tightened = map_field(&v1.schema(), "arr", |field| {
         with_data_type(field, ArrayType::new(DataType::INTEGER, false))
     });
-    assert_result_error_with_message(build_alter(&v1, tightened, engine.as_ref()), "non-nullable");
+    assert_result_error_with_message(
+        build_alter(&helper, &v1, tightened, engine.as_ref()),
+        "non-nullable",
+    );
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::paths_omitted(None, None)]
 #[case::paths_with_the_new_name(Some("d"), None)]
 #[case::paths_with_the_old_name(Some("c"), Some("__COLLATIONS"))]
 #[tokio::test]
 async fn with_schema_renames_a_collated_column(
+    helper: impl TransactionTestHelper,
     #[case] target_path: Option<&str>,
     #[case] error_contains: Option<&str>,
 ) -> Result<()> {
+    let state = helper.new_state(None);
     // GIVEN: a table with a collated string column `c`
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let collated = StructField::nullable("c", DataType::STRING).add_metadata([(
@@ -470,6 +503,7 @@ async fn with_schema_renames_a_collated_column(
         collated,
     ])?);
     let v0 = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema,
         engine.as_ref(),
@@ -491,15 +525,15 @@ async fn with_schema_renames_a_collated_column(
             None => renamed,
         }
     });
-    let result = build_alter(&v0, target, engine.as_ref());
+    let result = build_alter(&helper, &v0, target, engine.as_ref());
 
     // THEN: the paths use the new name in a fresh snapshot, or the old name is rejected
     if let Some(message) = error_contains {
         assert_result_error_with_message(result, message);
         return Ok(());
     }
-    result?
-        .commit(engine.as_ref(), &FileSystemCommitter)?
+    helper
+        .commit(result?, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
     let fresh: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     assert_eq!(
@@ -512,15 +546,17 @@ async fn with_schema_renames_a_collated_column(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::rename_the_column(Some("t"), None, None)]
 #[case::rename_a_nested_field(None, Some("b"), Some("__CHAR_VARCHAR_TYPE_STRING"))]
 #[tokio::test]
 async fn with_schema_keeps_the_nested_fields_of_a_char_varchar_column(
+    helper: impl TransactionTestHelper,
     #[case] new_name: Option<&str>,
     #[case] new_nested_name: Option<&str>,
     #[case] error_contains: Option<&str>,
 ) -> Result<()> {
+    let state = helper.new_state(None);
     // GIVEN: a struct column `s` whose `__CHAR_VARCHAR_TYPE_STRING` names its nested field `a`
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let type_string = ("__CHAR_VARCHAR_TYPE_STRING", "struct<a:varchar(5)>");
@@ -530,6 +566,7 @@ async fn with_schema_keeps_the_nested_fields_of_a_char_varchar_column(
         StructField::nullable("s", inner).add_metadata([type_string]),
     ])?);
     let v0 = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema,
         engine.as_ref(),
@@ -547,15 +584,15 @@ async fn with_schema_keeps_the_nested_fields_of_a_char_varchar_column(
         };
         with_data_type(field, inner).with_name(new_name.unwrap_or("s"))
     });
-    let result = build_alter(&v0, target, engine.as_ref());
+    let result = build_alter(&helper, &v0, target, engine.as_ref());
 
     // THEN: a rename of `s` keeps the annotation, and a rename of `a` is rejected
     if let Some(message) = error_contains {
         assert_result_error_with_message(result, message);
         return Ok(());
     }
-    result?
-        .commit(engine.as_ref(), &FileSystemCommitter)?
+    helper
+        .commit(result?, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
     let fresh: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     assert_eq!(
@@ -568,11 +605,12 @@ async fn with_schema_keeps_the_nested_fields_of_a_char_varchar_column(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::file(DataType::file_type())]
 #[case::variant(DataType::unshredded_variant())]
 #[tokio::test]
 async fn with_schema_keeps_a_file_or_variant_column_and_adds_a_field(
+    helper: impl TransactionTestHelper,
     #[case] column_type: DataType,
 ) -> Result<()> {
     // GIVEN: a table with a column `f` of `column_type`
@@ -582,6 +620,7 @@ async fn with_schema_keeps_a_file_or_variant_column_and_adds_a_field(
         StructField::nullable("f", column_type),
     ])?);
     let v0 = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema,
         engine.as_ref(),
@@ -593,7 +632,7 @@ async fn with_schema_keeps_a_file_or_variant_column_and_adds_a_field(
         &v0.schema(),
         new_field("c", DataType::STRING, true, max_column_id(&v0) + 1),
     );
-    let v1 = alter_to(&v0, target, engine.as_ref())?;
+    let v1 = alter_to(&helper, &v0, target, engine.as_ref())?;
 
     // THEN: `f` does not change and the new field exists
     assert_eq!(v1.schema().field("f"), v0.schema().field("f"));
@@ -601,26 +640,30 @@ async fn with_schema_keeps_a_file_or_variant_column_and_adds_a_field(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::alter_table(UpdateTableOperation::AlterTable, false, true)]
 #[case::write(UpdateTableOperation::Write, true, false)]
 #[tokio::test]
 async fn with_schema_with_the_current_schema_writes_metadata_only_for_alter_table(
+    helper: impl TransactionTestHelper,
     #[case] operation: UpdateTableOperation,
     #[case] data_change: bool,
     #[case] expect_metadata: bool,
 ) -> Result<()> {
+    let state = helper.new_state(None);
     // GIVEN: a table
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let v0 = cm_table(&table_path, engine.as_ref(), "name", &[])?;
+    let v0 = cm_table(&helper, &table_path, engine.as_ref(), "name", &[])?;
 
     // WHEN: a transaction sets the schema that the table already has
-    let post = v0
-        .clone()
-        .update_table(operation, "test-engine", data_change)
-        .with_schema(v0.schema())
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?
+    let txn = helper.build_txn(
+        v0.clone()
+            .update_table(operation, "test-engine", data_change)
+            .with_schema(v0.schema()),
+        engine.as_ref(),
+    )?;
+    let post = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
 
     // THEN: only ALTER TABLE writes a Metadata action
@@ -686,7 +729,7 @@ fn field_paths_in_order(schema: &StructType) -> Vec<String> {
     out
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::top_level(DataType::INTEGER, |x, _| json!(x))]
 #[case::nested_struct(xy_struct().into(), |x, y| json!({"x": x, "y": y}))]
 #[case::array_element(ArrayType::new(xy_struct(), true).into(), |x, y| json!([{"x": x, "y": y}]))]
@@ -696,6 +739,7 @@ fn field_paths_in_order(schema: &StructType) -> Vec<String> {
 )]
 #[tokio::test]
 async fn with_schema_reordering_fields_writes_metadata_in_a_data_operation(
+    helper: impl TransactionTestHelper,
     #[case] column_type: DataType,
     #[case] value: fn(i32, i32) -> Value,
 ) -> Result<()> {
@@ -714,13 +758,14 @@ async fn with_schema_reordering_fields_writes_metadata_in_a_data_operation(
         .chain(file),
     )?);
     let v0 = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema,
         engine.as_ref(),
         &[("delta.columnMapping.mode", "name")],
     )?;
     let old_row = json!({"id": 1, "c": value(1, 2)}).to_string();
-    let v1 = write_rows(&v0, &engine, None, &old_row).await?;
+    let v1 = write_rows(&helper, &v0, &engine, None, &old_row).await?;
 
     // WHEN: a data operation sets the same fields in a different order and writes a row. For a
     // struct column, only the fields inside the struct change order.
@@ -735,7 +780,7 @@ async fn with_schema_reordering_fields_writes_metadata_in_a_data_operation(
         })
     };
     let new_row = json!({"id": 2, "c": value(3, 4)}).to_string();
-    let post = write_rows(&v1, &engine, Some(reordered.clone()), &new_row).await?;
+    let post = write_rows(&helper, &v1, &engine, Some(reordered.clone()), &new_row).await?;
 
     // THEN: the commit has a Metadata action, a fresh snapshot has the new order, and each row
     // reads back with its own values
@@ -902,17 +947,18 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
     })
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::top_level(false, "c")]
 #[case::nested(true, "s.c")]
 #[tokio::test]
 async fn with_schema_rejects_non_nullable_additions(
+    helper: impl TransactionTestHelper,
     #[case] nested: bool,
     #[case] expected_path: &str,
 ) -> Result<()> {
     // GIVEN: The target adds a required column to an existing struct or to the table root.
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = cm_table(&table_path, engine.as_ref(), "name", &[])?;
+    let snapshot = cm_table(&helper, &table_path, engine.as_ref(), "name", &[])?;
     let added = new_field(
         "c",
         DataType::STRING,
@@ -930,7 +976,7 @@ async fn with_schema_rejects_non_nullable_additions(
         with_field_appended(&snapshot.schema(), added)
     };
     // WHEN: The builder validates the replacement schema.
-    let error = build_alter(&snapshot, target, engine.as_ref()).unwrap_err();
+    let error = build_alter(&helper, &snapshot, target, engine.as_ref()).unwrap_err();
     // THEN: The catalog parameter and original diagnostic identify the full logical path.
     let Error::Delta(error) = error else {
         panic!("expected Delta error")
@@ -950,7 +996,7 @@ async fn with_schema_rejects_non_nullable_additions(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::add_metadata_column(add_metadata_column, "cannot have metadata columns")]
 #[case::add_timestamp_ntz_without_feature(add_timestamp_ntz_without_feature, "timestampNtz")]
 #[case::add_id_above_32_bits(add_id_above_32_bits, "32-bit")]
@@ -970,17 +1016,21 @@ async fn with_schema_rejects_non_nullable_additions(
 #[case::change_physical_name(change_physical_name, "inconsistent physical names")]
 #[tokio::test]
 async fn with_schema_rejects_invalid_target(
+    helper: impl TransactionTestHelper,
     #[case] make_target: fn(&StructType, i64) -> StructType,
     #[case] error_contains: &str,
 ) -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let v0 = cm_table(&table_path, engine.as_ref(), "name", &[])?;
+    let v0 = cm_table(&helper, &table_path, engine.as_ref(), "name", &[])?;
     let target = make_target(&v0.schema(), max_column_id(&v0));
-    assert_result_error_with_message(build_alter(&v0, target, engine.as_ref()), error_contains);
+    assert_result_error_with_message(
+        build_alter(&helper, &v0, target, engine.as_ref()),
+        error_contains,
+    );
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::drop_partition_column(
     DataLayout::partitioned(["name"]),
     None,
@@ -999,17 +1049,22 @@ async fn with_schema_rejects_invalid_target(
 )]
 #[tokio::test]
 async fn with_schema_rejects_dropping_or_renaming_a_layout_column(
+    helper: impl TransactionTestHelper,
     #[case] layout: DataLayout,
     #[case] rename_to: Option<&str>,
     #[case] error_contains: &str,
 ) -> Result<()> {
+    let state = helper.new_state(None);
     // GIVEN: a table partitioned or clustered by `name` or by `s.a`
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    create_table(&table_path, base_schema(), "Test/1.0", true)
-        .with_data_layout(layout.clone())
-        .with_table_properties([("delta.columnMapping.mode", "name")])
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?
+    let txn = helper.build_txn(
+        create_table(&table_path, base_schema(), "Test/1.0", true)
+            .with_data_layout(layout.clone())
+            .with_table_properties([("delta.columnMapping.mode", "name")]),
+        engine.as_ref(),
+    )?;
+    helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
     let v0: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
 
@@ -1026,25 +1081,33 @@ async fn with_schema_rejects_dropping_or_renaming_a_layout_column(
     });
 
     // THEN: the change is rejected
-    assert_result_error_with_message(build_alter(&v0, target, engine.as_ref()), error_contains);
+    assert_result_error_with_message(
+        build_alter(&helper, &v0, target, engine.as_ref()),
+        error_contains,
+    );
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn with_schema_renames_a_clustering_column() -> Result<()> {
+async fn with_schema_renames_a_clustering_column(helper: impl TransactionTestHelper) -> Result<()> {
+    let state = helper.new_state(None);
     // GIVEN: a table clustered by `name`
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    create_table(&table_path, base_schema(), "Test/1.0", true)
-        .with_data_layout(DataLayout::clustered(["name"]))
-        .with_table_properties([("delta.columnMapping.mode", "name")])
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?
+    let txn = helper.build_txn(
+        create_table(&table_path, base_schema(), "Test/1.0", true)
+            .with_data_layout(DataLayout::clustered(["name"]))
+            .with_table_properties([("delta.columnMapping.mode", "name")]),
+        engine.as_ref(),
+    )?;
+    helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
     let v0: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
 
     // WHEN: `name` is renamed
     let target = map_field(&v0.schema(), "name", |field| field.with_name("full_name"));
-    let v1 = alter_to(&v0, target, engine.as_ref())?;
+    let v1 = alter_to(&helper, &v0, target, engine.as_ref())?;
 
     // THEN: the rename commits without a new clustering domain. The clustering columns use
     // physical names, so they do not change.
@@ -1053,17 +1116,19 @@ async fn with_schema_renames_a_clustering_column() -> Result<()> {
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::drop(None, &["name"])]
 #[case::rename(Some("renamed"), &["name", "renamed"])]
 #[tokio::test]
 async fn with_schema_updates_stats_columns_on_drop_or_rename(
+    helper: impl TransactionTestHelper,
     #[case] rename_to: Option<&str>,
     #[case] expected: &[&str],
 ) -> Result<()> {
     // GIVEN: a table whose `delta.dataSkippingStatsColumns` names `name` and `extra`
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let v0 = cm_table(
+        &helper,
         &table_path,
         engine.as_ref(),
         "name",
@@ -1077,7 +1142,7 @@ async fn with_schema_updates_stats_columns_on_drop_or_rename(
         }
         rename_to.map(|name| field.with_name(name))
     });
-    let v1 = alter_to(&v0, target, engine.as_ref())?;
+    let v1 = alter_to(&helper, &v0, target, engine.as_ref())?;
 
     // THEN: the same commit updates the property to follow the column
     let expected: Vec<_> = expected
@@ -1091,11 +1156,15 @@ async fn with_schema_updates_stats_columns_on_drop_or_rename(
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn with_schema_rejects_a_column_name_reserved_for_change_data_feed() -> Result<()> {
+async fn with_schema_rejects_a_column_name_reserved_for_change_data_feed(
+    helper: impl TransactionTestHelper,
+) -> Result<()> {
     // GIVEN: a table with Change Data Feed enabled
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let v0 = cm_table(
+        &helper,
         &table_path,
         engine.as_ref(),
         "name",
@@ -1115,17 +1184,21 @@ async fn with_schema_rejects_a_column_name_reserved_for_change_data_feed() -> Re
 
     // THEN: the name is rejected
     assert_result_error_with_message(
-        build_alter(&v0, target, engine.as_ref()),
+        build_alter(&helper, &v0, target, engine.as_ref()),
         "reserved for Change Data Feed",
     );
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn with_schema_rejects_a_physical_name_used_by_row_tracking() -> Result<()> {
+async fn with_schema_rejects_a_physical_name_used_by_row_tracking(
+    helper: impl TransactionTestHelper,
+) -> Result<()> {
     // GIVEN: a table with row tracking
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let v0 = cm_table(
+        &helper,
         &table_path,
         engine.as_ref(),
         "name",
@@ -1145,32 +1218,41 @@ async fn with_schema_rejects_a_physical_name_used_by_row_tracking() -> Result<()
     let target = with_field_appended(&v0.schema(), field);
 
     // THEN: the physical name is rejected
-    assert_result_error_with_message(build_alter(&v0, target, engine.as_ref()), "already used");
+    assert_result_error_with_message(
+        build_alter(&helper, &v0, target, engine.as_ref()),
+        "already used",
+    );
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn with_schema_requires_column_mapping() -> Result<()> {
+async fn with_schema_requires_column_mapping(helper: impl TransactionTestHelper) -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let v0 = create_table_and_load_snapshot(&table_path, base_schema(), engine.as_ref(), &[])?;
+    let v0 =
+        create_table_and_load_snapshot(&helper, &table_path, base_schema(), engine.as_ref(), &[])?;
     let target = with_field_appended(&v0.schema(), StructField::nullable("c", DataType::STRING));
     assert_result_error_with_message(
-        build_alter(&v0, target, engine.as_ref()),
+        build_alter(&helper, &v0, target, engine.as_ref()),
         "requires column mapping",
     );
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn with_schema_cannot_be_combined_with_add_column() -> Result<()> {
+async fn with_schema_cannot_be_combined_with_add_column(
+    helper: impl TransactionTestHelper,
+) -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let v0 = cm_table(&table_path, engine.as_ref(), "name", &[])?;
-    let result = v0
-        .clone()
-        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
-        .with_schema(v0.schema())
-        .add_column(StructField::nullable("c", DataType::STRING))
-        .build(engine.as_ref());
+    let v0 = cm_table(&helper, &table_path, engine.as_ref(), "name", &[])?;
+    let result = helper.build_txn(
+        v0.clone()
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_schema(v0.schema())
+            .add_column(StructField::nullable("c", DataType::STRING)),
+        engine.as_ref(),
+    );
     assert_result_error_with_message(result, "cannot be combined");
     Ok(())
 }

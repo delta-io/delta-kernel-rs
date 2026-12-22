@@ -8,11 +8,14 @@ use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::schema::{MetadataColumnSpec, schema_ref};
 use delta_kernel::transaction::create_table::create_table as kernel_create_table;
-use delta_kernel::transaction::{RowTrackingMetadataColumns, UpdateTableOperation};
+use delta_kernel::transaction::{Imperative, RowTrackingMetadataColumns, UpdateTableOperation};
 use delta_kernel::{Engine, KernelResult, Snapshot};
+use rstest::rstest;
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    assert_result_error_with_message, insert_data, into_record_batch, read_scan, test_table_setup,
-    test_table_setup_mt,
+    TransactionTestHelper, assert_result_error_with_message, create_table_and_load_snapshot,
+    insert_data, insert_data_and_load, into_record_batch, read_scan, test_all_txn_modes,
+    test_table_setup, test_table_setup_mt,
 };
 
 use crate::common::read_utils::read_row_tracking_scan;
@@ -73,27 +76,32 @@ mod row_tracking_preservation {
         Ok(())
     }
 
-    #[rstest::rstest]
+    #[apply(test_all_txn_modes)]
     #[case::enabled(CommitInfoTagTestCase::Enabled)]
     #[case::supported(CommitInfoTagTestCase::Supported)]
     #[case::suspended(CommitInfoTagTestCase::Suspended)]
     #[tokio::test]
     async fn insert_commit_info_preservation_tag_requires_row_tracking_enabled(
+        helper: impl TransactionTestHelper,
         #[case] test_case: CommitInfoTagTestCase,
     ) -> delta_kernel::Result<()> {
+        let state = helper.new_state(None);
         // === Create a table in the requested Row Tracking state ===
         let (_temp_dir, table_path, engine) = test_table_setup()?;
         let table_url = Url::from_directory_path(&table_path).unwrap();
-        let snapshot = kernel_create_table(
-            table_path.as_str(),
-            schema_ref! { nullable "number": INTEGER },
-            "Test/1.0",
-            true,
-        )
-        .with_table_properties(test_case.create_table_properties().iter().copied())
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?
-        .unwrap_post_commit_snapshot();
+        let txn = helper.build_txn(
+            kernel_create_table(
+                table_path.as_str(),
+                schema_ref! { nullable "number": INTEGER },
+                "Test/1.0",
+                true,
+            )
+            .with_table_properties(test_case.create_table_properties().iter().copied()),
+            engine.as_ref(),
+        )?;
+        let snapshot = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+            .unwrap_post_commit_snapshot();
         let snapshot = if test_case == CommitInfoTagTestCase::Suspended {
             set_table_properties(
                 &table_path,
@@ -108,6 +116,7 @@ mod row_tracking_preservation {
 
         // === Insert data and validate the preservation tag ===
         let commit_version = insert_data(
+            &helper,
             snapshot,
             &engine,
             vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
@@ -119,45 +128,60 @@ mod row_tracking_preservation {
         Ok(())
     }
 
-    #[test]
-    fn create_table_does_not_emit_row_tracking_preservation_tag() -> delta_kernel::Result<()> {
+    #[apply(test_all_txn_modes)]
+    fn create_table_does_not_emit_row_tracking_preservation_tag(
+        helper: impl TransactionTestHelper,
+    ) -> delta_kernel::Result<()> {
+        let state = helper.new_state(None);
         let (_temp_dir, table_path, engine) = test_table_setup()?;
         let table_url = Url::from_directory_path(&table_path).unwrap();
-        let commit_version = kernel_create_table(
-            table_path.as_str(),
-            schema_ref! { nullable "number": INTEGER },
-            "Test/1.0",
-            true,
-        )
-        .with_table_properties([("delta.enableRowTracking", "true")])
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?
-        .unwrap_committed()
-        .commit_version();
+        let txn = helper.build_txn(
+            kernel_create_table(
+                table_path.as_str(),
+                schema_ref! { nullable "number": INTEGER },
+                "Test/1.0",
+                true,
+            )
+            .with_table_properties([("delta.enableRowTracking", "true")]),
+            engine.as_ref(),
+        )?;
+        let commit_version = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+            .unwrap_committed()
+            .commit_version();
 
         assert_row_tracking_preserved_tag(&table_url, commit_version, None)?;
         Ok(())
     }
 
-    #[test]
-    fn alter_table_emits_row_tracking_preservation_tag() -> delta_kernel::Result<()> {
+    #[apply(test_all_txn_modes)]
+    fn alter_table_emits_row_tracking_preservation_tag(
+        helper: impl TransactionTestHelper,
+    ) -> delta_kernel::Result<()> {
+        let state = helper.new_state(None);
         let (_temp_dir, table_path, engine) = test_table_setup()?;
         let table_url = Url::from_directory_path(&table_path).unwrap();
-        let snapshot = kernel_create_table(
-            table_path.as_str(),
-            schema_ref! { nullable "number": INTEGER },
-            "Test/1.0",
-            true,
-        )
-        .with_table_properties([("delta.enableRowTracking", "true")])
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?
-        .unwrap_post_commit_snapshot();
-        let commit_version = snapshot
-            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
-            .add_column(StructField::nullable("added", DataType::INTEGER))
-            .build(engine.as_ref())?
-            .commit(engine.as_ref(), &FileSystemCommitter)?
+        let txn = helper.build_txn(
+            kernel_create_table(
+                table_path.as_str(),
+                schema_ref! { nullable "number": INTEGER },
+                "Test/1.0",
+                true,
+            )
+            .with_table_properties([("delta.enableRowTracking", "true")]),
+            engine.as_ref(),
+        )?;
+        let snapshot = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+            .unwrap_post_commit_snapshot();
+        let txn = helper.build_txn(
+            snapshot
+                .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+                .add_column(StructField::nullable("added", DataType::INTEGER)),
+            engine.as_ref(),
+        )?;
+        let commit_version = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
             .unwrap_committed()
             .commit_version();
 
@@ -165,49 +189,81 @@ mod row_tracking_preservation {
         Ok(())
     }
 
-    #[rstest::rstest]
+    // Declarative commits do not accept connector-supplied commit info.
+    #[apply(test_utils::skip_declarative)]
     #[case::connector_commit_info_with_tags(ConnectorCommitInfoTestCase::PopulatedTags)]
     #[case::connector_commit_info_without_tags(ConnectorCommitInfoTestCase::MissingTagsField)]
     #[case::connector_commit_info_with_null_tags(ConnectorCommitInfoTestCase::NullTagsMap)]
     fn commit_info_preservation_tag_merges_connector_commit_info(
+        helper: impl TransactionTestHelper,
         #[case] test_case: ConnectorCommitInfoTestCase,
-        #[values(false, true)] set_commit_info_after_build: bool,
     ) -> delta_kernel::Result<()> {
-        // === Create a Row Tracking table ===
-        let (_temp_dir, table_path, engine) = test_table_setup()?;
+        let state = helper.new_state(None);
+        let (_dir, table_url, engine, snapshot) = create_row_tracking_table(&helper)?;
+        let (batch, schema) = test_case.connector_commit_info()?;
+        let txn = helper.build_txn(
+            snapshot
+                .update_table(UpdateTableOperation::Write, "test-engine", true)
+                .with_commit_info(Box::new(ArrowEngineData::new(batch)), schema),
+            engine.as_ref(),
+        )?;
+        let committed = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+            .unwrap_committed();
+        assert_connector_commit_info(&table_url, committed.commit_version(), test_case)
+    }
+
+    // The post-build commit info setter is specific to imperative transactions.
+    #[apply(test_utils::skip_declarative)]
+    #[case::connector_commit_info_with_tags(ConnectorCommitInfoTestCase::PopulatedTags)]
+    #[case::connector_commit_info_without_tags(ConnectorCommitInfoTestCase::MissingTagsField)]
+    #[case::connector_commit_info_with_null_tags(ConnectorCommitInfoTestCase::NullTagsMap)]
+    fn commit_info_after_build_merges_preservation_tag(
+        helper: Imperative,
+        #[case] test_case: ConnectorCommitInfoTestCase,
+    ) -> delta_kernel::Result<()> {
+        let (_dir, table_url, engine, snapshot) = create_row_tracking_table(&helper)?;
+        let (batch, schema) = test_case.connector_commit_info()?;
+        let txn = helper
+            .build_txn(
+                snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+                engine.as_ref(),
+            )?
+            .with_commit_info(Box::new(ArrowEngineData::new(batch)), schema);
+        let committed = helper
+            .commit(
+                txn,
+                engine.as_ref(),
+                &FileSystemCommitter,
+                &helper.new_state(None),
+            )?
+            .unwrap_committed();
+        assert_connector_commit_info(&table_url, committed.commit_version(), test_case)
+    }
+
+    type RowTrackingTable = (tempfile::TempDir, Url, Arc<dyn Engine>, Arc<Snapshot>);
+
+    fn create_row_tracking_table<M: TransactionTestHelper>(
+        helper: &M,
+    ) -> delta_kernel::Result<RowTrackingTable> {
+        let (temp_dir, table_path, engine) = test_table_setup()?;
         let table_url = Url::from_directory_path(&table_path).unwrap();
-        let snapshot = kernel_create_table(
-            table_path.as_str(),
+        let snapshot = create_table_and_load_snapshot(
+            helper,
+            &table_path,
             schema_ref! { nullable "number": INTEGER },
-            "Test/1.0",
-            true,
-        )
-        .with_table_properties([("delta.enableRowTracking", "true")])
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?
-        .unwrap_post_commit_snapshot();
+            engine.as_ref(),
+            &[("delta.enableRowTracking", "true")],
+        )?;
+        Ok((temp_dir, table_url, engine, snapshot))
+    }
 
-        // === Commit with connector-provided CommitInfo ===
-        let (connector_commit_info, connector_commit_info_schema) =
-            test_case.connector_commit_info()?;
-        let commit_info = Box::new(ArrowEngineData::new(connector_commit_info));
-        let builder = snapshot.update_table(UpdateTableOperation::Write, "test-engine", true);
-        let txn = if set_commit_info_after_build {
-            builder
-                .build(engine.as_ref())?
-                .with_commit_info(commit_info, connector_commit_info_schema)
-        } else {
-            builder
-                .with_commit_info(commit_info, connector_commit_info_schema)
-                .build(engine.as_ref())?
-        };
-        let commit_version = txn
-            .commit(engine.as_ref(), &FileSystemCommitter)?
-            .unwrap_committed()
-            .commit_version();
-
-        // === Validate the merged CommitInfo ===
-        let commit_infos = read_actions_from_commit(&table_url, commit_version, "commitInfo")?;
+    fn assert_connector_commit_info(
+        table_url: &Url,
+        commit_version: u64,
+        test_case: ConnectorCommitInfoTestCase,
+    ) -> delta_kernel::Result<()> {
+        let commit_infos = read_actions_from_commit(table_url, commit_version, "commitInfo")?;
         assert_eq!(commit_infos.len(), 1);
         let committed_commit_info = &commit_infos[0];
         assert_eq!(
@@ -332,7 +388,7 @@ mod row_tracking_preservation {
         }
     }
 
-    #[rstest::rstest]
+    #[apply(test_all_txn_modes)]
     #[case::enabled_without_acknowledgment(RemoveTestCase::EnabledUnacknowledged)]
     #[case::enabled_with_acknowledgment(RemoveTestCase::EnabledAcknowledged)]
     #[case::supported_without_acknowledgment(RemoveTestCase::SupportedUnacknowledged)]
@@ -348,16 +404,21 @@ mod row_tracking_preservation {
     )]
     #[tokio::test(flavor = "multi_thread")]
     async fn remove_files_requires_row_tracking_preservation_acknowledgment(
+        helper: impl TransactionTestHelper,
         #[case] test_case: RemoveTestCase,
     ) -> delta_kernel::Result<()> {
+        let state = helper.new_state(None);
         // === Create the table and insert data ===
         let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
         let schema = schema_ref! { nullable "number": INTEGER };
         let table_url = Url::from_directory_path(&table_path).unwrap();
-        kernel_create_table(table_path.as_str(), schema.clone(), "Test/1.0", true)
-            .with_table_properties(test_case.create_table_properties().iter().copied())
-            .build(engine.as_ref())?
-            .commit(engine.as_ref(), &FileSystemCommitter)?
+        let txn = helper.build_txn(
+            kernel_create_table(table_path.as_str(), schema.clone(), "Test/1.0", true)
+                .with_table_properties(test_case.create_table_properties().iter().copied()),
+            engine.as_ref(),
+        )?;
+        helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
             .unwrap_committed();
 
         let initial_snapshot = if test_case == RemoveTestCase::SuspendedUnacknowledged {
@@ -372,6 +433,7 @@ mod row_tracking_preservation {
             Snapshot::builder_for(&table_path).build(engine.as_ref())?
         };
         insert_data(
+            &helper,
             initial_snapshot,
             &engine,
             vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
@@ -387,10 +449,11 @@ mod row_tracking_preservation {
             .next()
             .unwrap()?
             .scan_files;
-        let mut txn = snapshot
-            .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(engine.as_ref())?;
-        txn.stage_file_removals(scan_files);
+        let mut txn = helper.build_txn(
+            snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+            engine.as_ref(),
+        )?;
+        helper.stage_file_removals(&mut txn, scan_files, &state)?;
         if test_case.acknowledges_preservation() {
             txn.ack_row_tracking_preservation();
         }
@@ -398,12 +461,12 @@ mod row_tracking_preservation {
         // === Commit and verify the result ===
         if let Some(expected_error) = test_case.expects_error() {
             assert_result_error_with_message(
-                txn.commit(engine.as_ref(), &FileSystemCommitter),
+                helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state),
                 expected_error,
             );
         } else {
-            let snapshot = txn
-                .commit(engine.as_ref(), &FileSystemCommitter)?
+            let snapshot = helper
+                .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
                 .unwrap_post_commit_snapshot();
             let scan = snapshot.scan_builder().build()?;
             let row_count: usize = read_scan(&scan, engine)?
@@ -415,9 +478,12 @@ mod row_tracking_preservation {
         Ok(())
     }
 
+    #[apply(test_all_txn_modes)]
     #[tokio::test]
-    async fn deletion_vector_update_requires_preservation_acknowledgment()
-    -> delta_kernel::Result<()> {
+    async fn deletion_vector_update_requires_preservation_acknowledgment(
+        helper: impl TransactionTestHelper,
+    ) -> delta_kernel::Result<()> {
+        let state = helper.new_state(None);
         // === Create a Row Tracking table with deletion vectors and insert data ===
         let tmp_dir = tempfile::tempdir().map_err(delta_kernel::KernelError::from)?;
         let (_schema, table_url, engine, store) = setup_number_table_with_features(
@@ -428,16 +494,16 @@ mod row_tracking_preservation {
         )
         .await?;
         let snapshot = Snapshot::builder_for(&table_url).build(engine.as_ref())?;
-        let snapshot = insert_data(
+        let snapshot = insert_data_and_load(
+            &helper,
             snapshot,
             &engine,
             vec![Arc::new(Int32Array::from(vec![1, 2]))],
         )
-        .await?
-        .unwrap_post_commit_snapshot();
+        .await?;
 
         // === Stage a deletion-vector update without preservation acknowledgment ===
-        let mut txn = create_dv_update_transaction(&table_url, engine.as_ref())?;
+        let mut txn = create_dv_update_transaction(&helper, &table_url, engine.as_ref())?;
         let write_context = txn.write_state()?.write_context_builder().build()?;
         let mut deletion_vector = KernelDeletionVector::new();
         deletion_vector.add_deleted_row_indexes([0]);
@@ -446,22 +512,24 @@ mod row_tracking_preservation {
         let file_path = read_add_infos(snapshot.as_ref(), engine.as_ref())?[0]
             .path
             .clone();
-        txn.stage_deletion_vector_updates(
+        helper.update_deletion_vectors(
+            &mut txn,
             HashMap::from([(file_path, descriptor)]),
             get_scan_files(snapshot, engine.as_ref())?
                 .into_iter()
                 .map(Ok),
+            &state,
         )?;
 
         // === Verify the commit is rejected ===
         assert_result_error_with_message(
-            txn.commit(engine.as_ref(), &FileSystemCommitter),
+            helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state),
             "Transaction::ack_row_tracking_preservation()",
         );
         Ok(())
     }
 
-    #[rstest::rstest]
+    #[apply(test_all_txn_modes)]
     #[case::minimum_feature_set(&[("delta.enableRowTracking", "true")])]
     #[case::maximum_feature_set(&[
         ("delta.columnMapping.mode", "name"),
@@ -476,30 +544,35 @@ mod row_tracking_preservation {
     ])]
     #[tokio::test(flavor = "multi_thread")]
     async fn optimize_preserves_row_tracking_metadata_in_data_and_checkpoint(
+        helper: impl TransactionTestHelper,
         #[case] table_properties: &[(&str, &str)],
     ) -> delta_kernel::Result<()> {
+        let state = helper.new_state(None);
         // === Write two source files ===
         let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
         let schema = schema_ref! { nullable "number": INTEGER };
-        let snapshot = kernel_create_table(table_path.as_str(), schema, "Test/1.0", true)
-            .with_table_properties(table_properties.iter().copied())
-            .build(engine.as_ref())?
-            .commit(engine.as_ref(), &FileSystemCommitter)?
+        let txn = helper.build_txn(
+            kernel_create_table(table_path.as_str(), schema, "Test/1.0", true)
+                .with_table_properties(table_properties.iter().copied()),
+            engine.as_ref(),
+        )?;
+        let snapshot = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
             .unwrap_post_commit_snapshot();
-        let snapshot = insert_data(
+        let snapshot = insert_data_and_load(
+            &helper,
             snapshot,
             &engine,
             vec![Arc::new(Int32Array::from(vec![10, 20]))],
         )
-        .await?
-        .unwrap_post_commit_snapshot();
-        let source_snapshot = insert_data(
+        .await?;
+        let source_snapshot = insert_data_and_load(
+            &helper,
             snapshot,
             &engine,
             vec![Arc::new(Int32Array::from(vec![30, 40, 50]))],
         )
-        .await?
-        .unwrap_post_commit_snapshot();
+        .await?;
 
         // === Read and merge the source files ===
         let source_batches = read_row_tracking_scan(
@@ -529,7 +602,8 @@ mod row_tracking_preservation {
 
         // === Rewrite the rows into one file ===
         let optimized_snapshot =
-            rewrite_preserving_row_tracking(source_snapshot, &engine, merged_batch).await?;
+            rewrite_preserving_row_tracking(&helper, source_snapshot, &engine, merged_batch)
+                .await?;
         let optimize_version = optimized_snapshot.version();
 
         let optimized_batches = read_row_tracking_scan(
@@ -580,38 +654,46 @@ mod row_tracking_preservation {
         Ok(())
     }
 
+    #[apply(test_all_txn_modes)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn optimize_preserves_row_tracking_metadata_after_deletion_vector_update()
-    -> delta_kernel::Result<()> {
+    async fn optimize_preserves_row_tracking_metadata_after_deletion_vector_update(
+        helper: impl TransactionTestHelper,
+    ) -> delta_kernel::Result<()> {
+        let state = helper.new_state(None);
         // === Write the source file ===
         let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
         let table_url = Url::from_directory_path(&table_path).unwrap();
-        let snapshot = kernel_create_table(
-            table_path.as_str(),
-            schema_ref! { nullable "number": INTEGER },
-            "Test/1.0",
-            true,
-        )
-        .with_table_properties([
-            ("delta.enableDeletionVectors", "true"),
-            ("delta.enableRowTracking", "true"),
-        ])
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?
-        .unwrap_post_commit_snapshot();
-        let source_snapshot = insert_data(
+        let txn = helper.build_txn(
+            kernel_create_table(
+                table_path.as_str(),
+                schema_ref! { nullable "number": INTEGER },
+                "Test/1.0",
+                true,
+            )
+            .with_table_properties([
+                ("delta.enableDeletionVectors", "true"),
+                ("delta.enableRowTracking", "true"),
+            ]),
+            engine.as_ref(),
+        )?;
+        let snapshot = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+            .unwrap_post_commit_snapshot();
+        let source_snapshot = insert_data_and_load(
+            &helper,
             snapshot,
             &engine,
             vec![Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50]))],
         )
-        .await?
-        .unwrap_post_commit_snapshot();
+        .await?;
 
         // === Delete rows 20 and 40 with a deletion vector ===
-        let mut txn = source_snapshot
-            .clone()
-            .update_table(UpdateTableOperation::Delete, "test-engine", true)
-            .build(engine.as_ref())?;
+        let mut txn = helper.build_txn(
+            source_snapshot
+                .clone()
+                .update_table(UpdateTableOperation::Delete, "test-engine", true),
+            engine.as_ref(),
+        )?;
         let write_context = txn.write_state()?.write_context_builder().build()?;
         let mut deletion_vector = KernelDeletionVector::new();
         deletion_vector.add_deleted_row_indexes([1, 3]);
@@ -623,15 +705,17 @@ mod row_tracking_preservation {
         let file_path = read_add_infos(source_snapshot.as_ref(), engine.as_ref())?[0]
             .path
             .clone();
-        txn.stage_deletion_vector_updates(
+        helper.update_deletion_vectors(
+            &mut txn,
             HashMap::from([(file_path, descriptor)]),
             get_scan_files(source_snapshot, engine.as_ref())?
                 .into_iter()
                 .map(Ok),
+            &state,
         )?;
         txn.ack_row_tracking_preservation();
-        let deletion_vector_snapshot = txn
-            .commit(engine.as_ref(), &FileSystemCommitter)?
+        let deletion_vector_snapshot = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
             .unwrap_post_commit_snapshot();
 
         // === Read and merge the surviving rows ===
@@ -661,9 +745,13 @@ mod row_tracking_preservation {
         );
 
         // === Rewrite the surviving rows into a file without a deletion vector ===
-        let optimized_snapshot =
-            rewrite_preserving_row_tracking(deletion_vector_snapshot, &engine, merged_batch)
-                .await?;
+        let optimized_snapshot = rewrite_preserving_row_tracking(
+            &helper,
+            deletion_vector_snapshot,
+            &engine,
+            merged_batch,
+        )
+        .await?;
 
         // === Verify the OPTIMIZE result ===
         let optimized_batches = read_row_tracking_scan(
@@ -681,15 +769,18 @@ mod row_tracking_preservation {
         Ok(())
     }
 
-    async fn rewrite_preserving_row_tracking(
+    async fn rewrite_preserving_row_tracking<M: TransactionTestHelper>(
+        helper: &M,
         snapshot: Arc<Snapshot>,
         engine: &Arc<DefaultEngine<TokioMultiThreadExecutor>>,
         batch: RecordBatch,
     ) -> delta_kernel::Result<Arc<Snapshot>> {
+        let state = helper.new_state(None);
         let source_files = get_scan_files(snapshot.clone(), engine.as_ref())?;
-        let mut txn = snapshot
-            .update_table(UpdateTableOperation::Optimize, "test-engine", false)
-            .build(engine.as_ref())?;
+        let mut txn = helper.build_txn(
+            snapshot.update_table(UpdateTableOperation::Optimize, "test-engine", false),
+            engine.as_ref(),
+        )?;
         let write_context = txn
             .write_state()?
             .write_context_builder()
@@ -698,17 +789,19 @@ mod row_tracking_preservation {
                 row_commit_version_col_name: Some("row_commit_version"),
             })
             .build()?;
-        txn.stage_file_additions(
+        helper.stage_file_additions(
+            &mut txn,
             engine
                 .write_parquet(&ArrowEngineData::new(batch), &write_context)
                 .await?,
-        );
+            &state,
+        )?;
         for files in source_files {
-            txn.stage_file_removals(files);
+            helper.stage_file_removals(&mut txn, files, &state)?;
         }
         txn.ack_row_tracking_preservation();
-        Ok(txn
-            .commit(engine.as_ref(), &FileSystemCommitter)?
+        Ok(helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
             .unwrap_post_commit_snapshot())
     }
 
@@ -744,7 +837,7 @@ mod row_tracking_preservation {
     }
 }
 
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[case::supported(
     &[
         ("delta.enableRowTracking", "true"),
@@ -761,23 +854,29 @@ mod row_tracking_preservation {
     ),
 )]
 fn write_context_row_tracking_columns_respect_iceberg_compat_v3(
+    helper: impl TransactionTestHelper,
     #[case] table_properties: &[(&str, &str)],
     #[case] expected_error: Option<&str>,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = kernel_create_table(
-        table_path.as_str(),
-        schema_ref! { nullable "number": INTEGER },
-        "Test/1.0",
-        true,
-    )
-    .with_table_properties(table_properties.iter().copied())
-    .build(engine.as_ref())?
-    .commit(engine.as_ref(), &FileSystemCommitter)?
-    .unwrap_post_commit_snapshot();
-    let txn = snapshot
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref())?;
+    let txn = helper.build_txn(
+        kernel_create_table(
+            table_path.as_str(),
+            schema_ref! { nullable "number": INTEGER },
+            "Test/1.0",
+            true,
+        )
+        .with_table_properties(table_properties.iter().copied()),
+        engine.as_ref(),
+    )?;
+    let snapshot = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
+    let txn = helper.build_txn(
+        snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+        engine.as_ref(),
+    )?;
     let result = txn
         .write_state()?
         .write_context_builder()
@@ -795,36 +894,40 @@ fn write_context_row_tracking_columns_respect_iceberg_compat_v3(
     Ok(())
 }
 
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn write_context_maps_row_tracking_metadata_to_physical(
+    helper: impl TransactionTestHelper,
     #[values("none", "name", "id")] column_mapping_mode: &str,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     // === Create table and insert data ===
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let schema = schema_ref! { nullable "number": INTEGER };
-    let snapshot = kernel_create_table(table_path.as_str(), schema, "Test/1.0", true)
-        .with_table_properties([
+    let txn = helper.build_txn(
+        kernel_create_table(table_path.as_str(), schema, "Test/1.0", true).with_table_properties([
             ("delta.columnMapping.mode", column_mapping_mode),
             ("delta.enableRowTracking", "true"),
-        ])
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?
+        ]),
+        engine.as_ref(),
+    )?;
+    let snapshot = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
-    let snapshot = insert_data(
+    let snapshot = insert_data_and_load(
+        &helper,
         snapshot,
         &engine,
         vec![Arc::new(Int32Array::from(vec![10, 20]))],
     )
-    .await?
-    .unwrap_post_commit_snapshot();
-    let source_snapshot = insert_data(
+    .await?;
+    let source_snapshot = insert_data_and_load(
+        &helper,
         snapshot,
         &engine,
         vec![Arc::new(Int32Array::from(vec![30, 40, 50]))],
     )
-    .await?
-    .unwrap_post_commit_snapshot();
+    .await?;
 
     // === Read data with row tracking ===
     let source_batches = read_row_tracking_scan(
@@ -853,10 +956,12 @@ async fn write_context_maps_row_tracking_metadata_to_physical(
     );
 
     // === Build the write context ===
-    let txn = source_snapshot
-        .clone()
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref())?;
+    let txn = helper.build_txn(
+        source_snapshot
+            .clone()
+            .update_table(UpdateTableOperation::Write, "test-engine", true),
+        engine.as_ref(),
+    )?;
     let write_context = txn
         .write_state()?
         .write_context_builder()

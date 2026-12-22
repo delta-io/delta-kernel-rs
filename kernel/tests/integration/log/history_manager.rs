@@ -12,8 +12,12 @@ use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::{Snapshot, Version};
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
+use test_utils::rstest_reuse::apply;
 use test_utils::table_builder::{FeatureSet, LogState, TestTableBuilder, VersionTarget};
-use test_utils::{build_snapshot, test_table_setup};
+use test_utils::{
+    TransactionTestHelper, begin_transaction_with, build_snapshot, test_all_txn_modes,
+    test_table_setup,
+};
 use url::Url;
 
 use crate::common::write_utils::get_simple_int_schema;
@@ -25,7 +29,7 @@ async fn remove_commits(store: &dyn ObjectStore, versions: RangeInclusive<Versio
     }
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::recreatable_v0_present(None, None, HistoryCommitType::Recreatable, 0)]
 #[case::published_v0_present(None, None, HistoryCommitType::Published, 0)]
 #[case::recreatable_checkpoint_anchors(Some(0..=4), None, HistoryCommitType::Recreatable, 5)]
@@ -34,6 +38,7 @@ async fn remove_commits(store: &dyn ObjectStore, versions: RangeInclusive<Versio
 #[case::published_commit_at_checkpoint_survives(Some(0..=4), Some(9), HistoryCommitType::Published, 5)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_get_earliest_commit(
+    helper: impl TransactionTestHelper,
     #[case] cleanup: Option<RangeInclusive<Version>>,
     #[case] earliest_ratified_commit_version: Option<Version>,
     #[case] commit_type: HistoryCommitType,
@@ -41,7 +46,7 @@ async fn test_get_earliest_commit(
 ) -> delta_kernel::Result<()> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(8).with_checkpoint_at([5]))
-        .build()?;
+        .build_in(&helper)?;
     let store = table.store().clone();
     let engine = DefaultEngineBuilder::new(store.clone()).build();
     let log_root = Url::parse(table.table_root())
@@ -68,29 +73,37 @@ async fn test_get_earliest_commit(
 /// explicit, distinct per-commit modification times, which the in-memory sweep can't provide
 /// (see `version_at_timestamp_max`). Resolution correctness across layouts is covered by the
 /// `history_manager` unit tests.
-#[test]
-fn test_at_timestamp_resolves_to_intermediate_version() -> delta_kernel::Result<()> {
+#[apply(test_all_txn_modes)]
+fn test_at_timestamp_resolves_to_intermediate_version(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // v0: CreateTable
     let schema = get_simple_int_schema();
-    let mut snap = create_table(&table_path, schema, "AtTimestampTest/1.0", true)
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "AtTimestampTest/1.0", true),
+        engine.as_ref(),
+    )?;
+    let mut snap = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
 
     // v1..=4: noop commits (each writes a metaData-free, add-free commit JSON).
     for _ in 1..=4 {
-        snap = test_utils::begin_transaction_with(
+        let txn = begin_transaction_with(
+            &helper,
             snap.clone(),
             engine.as_ref(),
             delta_kernel::transaction::UpdateTableOperation::Write,
             "AtTimestampTest",
             true,
             |builder| builder,
-        )?
-        .commit(engine.as_ref(), &FileSystemCommitter)?
-        .unwrap_post_commit_snapshot();
+        )?;
+        snap = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+            .unwrap_post_commit_snapshot();
     }
 
     // Set each commit's mtime to a distinct, monotonic value (in ms).
@@ -122,12 +135,14 @@ fn test_at_timestamp_resolves_to_intermediate_version() -> delta_kernel::Result<
 /// [`VersionTarget::AtTimestamp`]. Querying a version's exact timestamp resolves to that version;
 /// querying one millisecond earlier resolves to its predecessor. Deterministic without setting
 /// commit timestamps explicitly, since ICT values are derived from the table rather than hardcoded.
-#[test]
-fn test_at_timestamp_targets_specific_commit_via_ict() -> delta_kernel::Result<()> {
+#[apply(test_all_txn_modes)]
+fn test_at_timestamp_targets_specific_commit_via_ict(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let table = TestTableBuilder::new()
         .with_features(FeatureSet::new().ict())
         .with_log_state(LogState::with_latest_version(4))
-        .build()?;
+        .build_in(&helper)?;
     let engine = table.engine();
     let table_root = table.table_root();
 

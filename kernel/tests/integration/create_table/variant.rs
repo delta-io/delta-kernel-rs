@@ -16,9 +16,11 @@ use delta_kernel::table_features::{
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{DeltaErrorCondition, KernelResult};
+use rstest::rstest;
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    assert_result_delta_error, cm_properties, multiple_variant_schema, nested_variant_schema,
-    test_table_setup, top_level_variant_schema,
+    TransactionTestHelper, assert_result_delta_error, cm_properties, multiple_variant_schema,
+    nested_variant_schema, test_all_txn_modes, test_table_setup, top_level_variant_schema,
 };
 
 /// Asserts the snapshot's protocol includes variantType with correct reader/writer versions.
@@ -40,8 +42,9 @@ fn assert_variant_protocol(snapshot: &Snapshot) {
 }
 
 /// Variant schema auto-enables variantType across schema shapes and column mapping modes.
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 fn test_create_table_with_variant(
+    helper: impl TransactionTestHelper,
     #[values(
         top_level_variant_schema(),
         nested_variant_schema(),
@@ -50,15 +53,21 @@ fn test_create_table_with_variant(
     schema: Arc<StructType>,
     #[values("none", "name", "id")] cm_mode: &str,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    let _ = create_table(&table_path, schema.clone(), "Test/1.0", true)
-        .with_table_properties(cm_properties(cm_mode))
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema.clone(), "Test/1.0", true)
+            .with_table_properties(cm_properties(cm_mode)),
+        engine.as_ref(),
+    )?;
+    let post = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    assert_eq!(post.table_configuration(), snapshot.table_configuration());
 
     assert_variant_protocol(&snapshot);
 
@@ -90,8 +99,11 @@ fn test_create_table_with_variant(
 }
 
 /// A schema without variant columns should not add the variantType feature.
-#[test]
-fn test_create_table_no_variant_no_feature() -> delta_kernel::Result<()> {
+#[apply(test_all_txn_modes)]
+fn test_create_table_no_variant_no_feature(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! {
@@ -99,12 +111,17 @@ fn test_create_table_no_variant_no_feature() -> delta_kernel::Result<()> {
         nullable "name": STRING,
     };
 
-    let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true),
+        engine.as_ref(),
+    )?;
+    let post = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    assert_eq!(post.table_configuration(), snapshot.table_configuration());
 
     let table_config = snapshot.table_configuration();
     assert!(
@@ -116,13 +133,17 @@ fn test_create_table_no_variant_no_feature() -> delta_kernel::Result<()> {
 }
 
 /// Clustering on a variant column is rejected per the Delta spec.
-#[test]
-fn test_create_table_variant_clustering_rejected() -> KernelResult<()> {
+#[apply(test_all_txn_modes)]
+fn test_create_table_variant_clustering_rejected(
+    helper: impl TransactionTestHelper,
+) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    let result = create_table(&table_path, top_level_variant_schema(), "Test/1.0", true)
-        .with_data_layout(DataLayout::clustered(["col"]))
-        .build(engine.as_ref());
+    let result = helper.build_txn(
+        create_table(&table_path, top_level_variant_schema(), "Test/1.0", true)
+            .with_data_layout(DataLayout::clustered(["col"])),
+        engine.as_ref(),
+    );
 
     assert_result_delta_error(
         result,
