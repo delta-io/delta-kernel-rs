@@ -113,7 +113,7 @@ pub(crate) fn evolve_to_target_schema(
         }));
     let evolved = build_evolved_table_config(table_config, evolved_schema, configuration)?;
     evolved.ensure_operation_supported(Operation::Write)?;
-    // The write checks of the Iceberg compatibility validators must also see the new schema.
+    // Run the Iceberg compatibility write checks against the new schema.
     validate_iceberg_compat_if_needed(
         &evolved,
         &V2_VALIDATOR,
@@ -448,8 +448,8 @@ fn validate_added_field_annotations(
     field: &StructField,
     new_ids: &mut HashSet<i64>,
 ) -> KernelResult<()> {
-    // `ColumnMappingAssigner` makes sure that the field has a physical name, and checks the
-    // keys of its nested IDs.
+    // `ColumnMappingAssigner` already gave the field a physical name and checked its nested ID
+    // keys.
     let physical = field.physical_name(context.column_mapping_mode);
     let mut slots = Vec::new();
     nested_id_slots(physical, field.data_type(), &mut slots);
@@ -1237,14 +1237,14 @@ mod tests {
     #[case::not_an_object(MetadataValue::from("x"))]
     #[case::id_is_not_a_number(MetadataValue::Other(json!({ "c.element": "x" })))]
     fn invalid_nested_id_annotations_are_rejected(#[case] value: MetadataValue) {
-        // GIVEN a nested ID annotation that is not an object of numbers
+        // GIVEN: a nested ID annotation that is not an object of numbers
         let field = field_with_id(1, &[])
             .add_metadata([(ColumnMetadataKey::ColumnMappingNestedIds.as_ref(), value)]);
 
-        // WHEN Kernel reads the nested IDs
+        // WHEN: Kernel reads the nested IDs
         let result = nested_column_mapping_ids(&field);
 
-        // THEN Kernel rejects the annotation
+        // THEN: Kernel rejects the annotation
         let error = result.unwrap_err();
         assert!(
             matches!(error.without_backtrace(), KernelError::Schema(m) if m.contains("invalid"))

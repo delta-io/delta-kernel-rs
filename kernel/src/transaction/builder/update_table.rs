@@ -198,22 +198,22 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// # Nested IDs
     ///
-    /// A new field keeps the nested IDs in `delta.columnMapping.nested.ids` that you give. On
-    /// `icebergCompatV2`, `icebergCompatV3`, and `icebergNativeV4-preview` tables, Kernel assigns
-    /// the missing ones, and the Iceberg compatibility checks for writes also apply. Each key
-    /// must be a `<physical name>.element`, `.key`, or `.value` path of the field's type. Each
-    /// nested ID must be a 32-bit ID that is larger than `delta.columnMapping.maxColumnId` and is
-    /// not used by another new field. A `file` element, key, or value also uses the six IDs after
-    /// its nested ID. `parquet.field.nested.ids` is rejected.
+    /// Kernel keeps the nested IDs you give a new field in `delta.columnMapping.nested.ids`. On
+    /// `icebergCompatV2`, `icebergCompatV3`, and `icebergNativeV4-preview` tables, it assigns the
+    /// missing ones, and the Iceberg compatibility write checks also apply. Each key must be a
+    /// `<physical name>.element`, `.key`, or `.value` path of the field's type. Each nested ID must
+    /// be a 32-bit ID larger than `delta.columnMapping.maxColumnId` that no other new field uses. A
+    /// `file` element, key, or value also reserves the IDs of its sub-fields, right after its
+    /// nested ID. `parquet.field.nested.ids` is rejected.
     ///
     /// # Type widening
     ///
     /// The table must have the `typeWidening` feature enabled. `typeWidening-preview` alone is not
     /// enough. Kernel accepts `byte` -> `short` -> `int` -> `long`, `float` -> `double`, `date` ->
     /// `timestamp_ntz` (the table must support `timestampNtz`), and decimal changes that do not
-    /// decrease the scale or the integer digits. If the table supports `icebergCompatV1`,
-    /// `icebergCompatV2`, or `icebergCompatV3`, Iceberg must also allow the widening. Partition
-    /// columns cannot be widened.
+    /// decrease the scale or the integer digits. If the table supports `icebergCompatV1` or
+    /// `icebergCompatV2`, or has `icebergCompatV3` enabled, Iceberg V2 must also allow the
+    /// widening. Partition columns cannot be widened.
     ///
     /// Kernel appends each widening to the field's `delta.typeChanges`. The target can leave out
     /// that history, give the current history, or give it with the new entries already appended.

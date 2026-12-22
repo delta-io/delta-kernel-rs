@@ -205,9 +205,9 @@ pub(crate) fn apply_schema_operations(
                 // Preserving them can reuse a dropped column's historical identity.
                 let field = if cm_enabled {
                     let id = max_id.as_mut().ok_or_else(missing_max_column_id)?;
-                    // Incremental changes are rejected on Iceberg compatibility tables, so Kernel
-                    // keeps supplied `delta.columnMapping.nested.ids` but does not assign new ones
-                    // here. Tracking issue: <https://github.com/delta-io/delta-kernel-rs/issues/2492>
+                    // Iceberg compatibility tables reject incremental changes, so missing nested
+                    // IDs are not assigned here. Tracking issue:
+                    // <https://github.com/delta-io/delta-kernel-rs/issues/2492>
                     let field = try_assign_flat_column_mapping_info(&field, id)?;
                     assign_nested_column_mapping_ids(&field, id, false)?
                 } else {

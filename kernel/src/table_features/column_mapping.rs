@@ -387,10 +387,9 @@ pub(crate) fn get_column_mapping_mode_from_properties(
 /// requirement and would break Parquet column resolution, and a negative id is rejected so
 /// `(*max_id).max(n)` cannot silently no-op below the allocator's seed.
 ///
-/// Supplied `delta.columnMapping.nested.ids` entries are kept. Each key must be an
-/// `element`, `key`, or `value` path of the field's type, and each ID must be a 32-bit
-/// non-negative integer that no other field or nested ID uses. `parquet.field.nested.ids` is
-/// rejected.
+/// Supplied `delta.columnMapping.nested.ids` are kept if each key is an `element`, `key`, or
+/// `value` path of the field's type and each ID is a 32-bit non-negative integer that no other
+/// field or nested ID uses. `parquet.field.nested.ids` is rejected.
 ///
 /// When `assign_nested_field_ids` is `true`, after the per-field flat assignment this function
 /// also allocates fresh parquet field ids for the synthetic `Array.element`,
@@ -865,10 +864,10 @@ fn assign_nested_cm_ids(
 }
 
 /// Returns `field` with `delta.columnMapping.nested.ids` set on each array or map field in its
-/// subtree. Supplied nested IDs are kept, and each must be a 32-bit non-negative integer at an
-/// `element`, `key`, or `value` path of the field's type. If `assign_missing` is `true`, a slot
-/// without a supplied ID gets a new ID after `max_id`. `max_id` advances past all of the nested
-/// IDs. Each struct field in the subtree must have a physical name.
+/// subtree. Supplied IDs are kept: each must be a 32-bit non-negative integer under an `element`,
+/// `key`, or `value` path of the field's type, and no other field or nested ID can use it. If
+/// `assign_missing` is `true`, empty slots get new IDs after `max_id`. Afterwards `max_id` is past
+/// every nested ID. Every struct field in the subtree must already have a physical name.
 pub(crate) fn assign_nested_column_mapping_ids(
     field: &StructField,
     max_id: &mut i64,
