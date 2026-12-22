@@ -14,6 +14,9 @@ const NANOS_PER_SECOND: i128 = MICROS_PER_SECOND as i128 * NANOS_PER_MICROSECOND
 ///
 /// Snapshot construction, CREATE, and ALTER return interval validation failures through
 /// [`crate::KernelError::ParseIntervalError`].
+/// Typed property reads retain key/value context through
+/// [`TablePropertyError`](crate::table_properties::TablePropertyError), wrapped as
+/// [`crate::KernelError::InvalidTableProperty`] when converted to Kernel's error type.
 #[derive(Clone, thiserror::Error, Debug, PartialEq, Eq)]
 pub enum ParseIntervalError {
     /// The input string is not a valid interval
