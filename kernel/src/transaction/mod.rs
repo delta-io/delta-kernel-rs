@@ -532,7 +532,9 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// nullable [`tags`](TAGS_NAME) (`map<string, string>`, with nullable values) and/or
     /// [`clusteringProvider`](CLUSTERING_PROVIDER_NAME) (`string`) columns, in that order.
     /// Each value is copied into the file's Add action. An absent column or null value leaves
-    /// the field unset; batches may differ in which optional columns they include.
+    /// the field unset. Imperative batches may differ in which optional columns they include.
+    /// Declarative relations in one transaction must include the same optional columns. Use null
+    /// for files where an optional value is absent.
     ///
     /// `clusteringProvider` names the clustering implementation that clustered the file. Only an
     /// operation that clusters files, such as an OPTIMIZE that reclusters the table, should set

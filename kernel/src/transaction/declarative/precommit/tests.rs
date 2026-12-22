@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::EngineData;
+use crate::arrow::array::{Array, AsArray};
 use crate::arrow::compute::concat_batches;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::plan::SyncPlanExecutor;
@@ -162,6 +163,14 @@ fn record_count_is_present_and_non_negative(
     Some("[nullCount]"))]
 #[case::no_min(&[add_with_stats("part", stats(Some(3), Some(1), None, Some(4)))],
     Some("[minValues]"))]
+#[case::reordered_bounds(&[add_with_stats("part", stats(Some(3), Some(1), None, Some(4)))
+    .with_stats_schema(STATS_SCHEMA.project(&[
+        "numRecords", "nullCount", "maxValues", "minValues", "tightBounds",
+    ]).unwrap())], Some("[minValues]"))]
+#[case::extra_nested_bound(&[add_with_stats("part", stats(Some(3), Some(1), Some(2), Some(4)))
+    .with_stats_schema(Arc::new(SchemaStructPatchBuilder::new()
+        .prepend_at(["minValues"], StructField::nullable("unused", DataType::LONG))
+        .build(&STATS_SCHEMA).unwrap()))], None)]
 #[case::no_max(&[add_with_stats("part", stats(Some(3), Some(1), Some(2), None))],
     Some("[maxValues]"))]
 #[case::present(&[add_with_stats("part", stats(Some(3), Some(1), Some(2), Some(5)))], None)]
@@ -425,6 +434,47 @@ fn build_plan_rejects_unknown_check_name() {
     let result = build_plan(&[], &[], &checks, &STATS_SCHEMA);
     // THEN: the diagnostic identifies the invalid check name.
     assert_result_error_with_message(result, r#"Unknown check: "append_only""#);
+}
+
+#[test]
+fn projecting_wider_stats_preserves_parent_nulls() -> KernelResult<()> {
+    // GIVEN: Two adds have null statistics leaves, but only one has a null parent.
+    let executor = SyncPlanExecutor::default();
+    let wider = Arc::new(
+        SchemaStructPatchBuilder::new()
+            .prepend_at(
+                ["minValues"],
+                StructField::nullable("extra", DataType::LONG),
+            )
+            .build(&STATS_SCHEMA)?,
+    );
+    let null_stats = Stats {
+        null_parent: true,
+        ..Stats::with_num_records(3)
+    };
+    let source = make_ref(
+        &executor,
+        &[
+            add_with_stats("null", null_stats).with_stats_schema(wider.clone()),
+            add_with_stats("present", Stats::default()).with_stats_schema(wider),
+        ],
+    )?;
+
+    // WHEN: The pre-commit plan projects away the extra bound.
+    let plan = build_input(&[source], &[], &STATS_SCHEMA)?.build()?;
+    let batch = executor
+        .execute_plan(plan)?
+        .into_data()?
+        .next()
+        .unwrap()?
+        .try_into_record_batch()?;
+
+    // THEN: The projected stats structs retain their original validity.
+    let adds = batch.column_by_name("add").unwrap().as_struct();
+    let stats = adds.column_by_name("stats").unwrap();
+    assert!(stats.is_null(0));
+    assert!(stats.is_valid(1));
+    Ok(())
 }
 
 #[test]
