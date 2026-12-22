@@ -294,8 +294,8 @@ pub unsafe extern "C" fn free_commit_range(commit_range: Handle<SharedCommitRang
     unsafe { commit_range.drop_handle() }
 }
 
-/// FFI-safe mirror of the kernel's [`KernelDeltaAction`]: the Delta log action kinds a caller can
-/// request from [`commit_range_commits`]. `CommitInfoAction` reads kernel's `commitInfo` fields; a
+/// The Delta log action kinds a caller can request from [`commit_range_commits`]. Converts to
+/// [`KernelDeltaAction`]; `CommitInfoAction` selects kernel's default `commitInfo` fields, and a
 /// caller cannot pass its own schema.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

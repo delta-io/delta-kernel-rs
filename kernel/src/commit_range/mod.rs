@@ -662,12 +662,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_commits_read_commit_info_with_caller_schema() {
-        // GIVEN: v=0 records keys that kernel does not read. v=1 lacks them, and the caller
-        // declares `userId` not null.
+        // GIVEN: v=0 records keys that kernel does not read. v=1 lacks `userId` and
+        // `pipeline.runId`, which the caller declares not null.
         let v0 = r#"{"commitInfo":{"inCommitTimestamp":700000,"timestamp":0,"operation":"WRITE","userId":"42","pipeline":{"runId":17}}}"#;
         let v0 = format!("{v0}\n{ICT_PROTOCOL_LINE}\n{ICT_METADATA_ENABLED}");
-        let v1 = commit_info_with_ict(700_001);
-        let (engine, table_root) = engine_with_commits(&[(0, v0.as_str()), (1, v1.as_str())]).await;
+        let v1 = r#"{"commitInfo":{"inCommitTimestamp":700001,"timestamp":0,"operation":"WRITE","pipeline":{}}}"#;
+        let (engine, table_root) = engine_with_commits(&[(0, v0.as_str()), (1, v1)]).await;
         let range = CommitRange::builder_for(table_root, 0)
             .with_end_version(1)
             .build(engine.as_ref())
@@ -701,7 +701,37 @@ mod tests {
         let second = single_commit_info_batch(&commits[1], engine.as_ref());
         assert_eq!(second.column(0).as_string::<i32>().value(0), "WRITE");
         assert!(second.column(1).is_null(0));
-        assert!(second.column(2).is_null(0));
+        assert!(second.column(2).is_valid(0));
+        assert!(second.column(2).as_struct().column(0).is_null(0));
+    }
+
+    #[tokio::test]
+    async fn test_commits_caller_schema_ignores_commit_info_keys_outside_it() {
+        // GIVEN: a commit whose `operationParameters` holds an object, which kernel's `commitInfo`
+        // schema cannot decode.
+        let commit = r#"{"commitInfo":{"inCommitTimestamp":700000,"timestamp":0,"operation":"WRITE","operationParameters":{"predicate":{"column":"id"}}}}"#;
+        let commit = format!("{commit}\n{ICT_PROTOCOL_LINE}\n{ICT_METADATA_ENABLED}");
+        let (engine, table_root) = engine_with_commits(&[(0, commit.as_str())]).await;
+        let range = CommitRange::builder_for(table_root, 0)
+            .with_end_version(0)
+            .build(engine.as_ref())
+            .unwrap();
+        let schema = schema_ref! { nullable "operation": STRING };
+
+        // WHEN: the caller reads only `operation`.
+        let actions = [DeltaAction::CommitInfo {
+            read_schema: Some(schema),
+        }];
+        let commits = range
+            .commits(engine.clone(), None, &actions)
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+
+        // THEN: the commit resolves its timestamp and returns `operation`.
+        assert_eq!(commits[0].timestamp(), 700_000);
+        let commit_info = single_commit_info_batch(&commits[0], engine.as_ref());
+        assert_eq!(commit_info.column(0).as_string::<i32>().value(0), "WRITE");
     }
 
     #[tokio::test]
@@ -849,8 +879,18 @@ mod tests {
         assert!(commit_iter.next().is_none(), "four-commit range");
     }
 
+    #[rstest::rstest]
+    #[case::kernel_schema(None)]
+    #[case::caller_schema(Some(schema_ref! {
+        not_null "operation": STRING,
+        not_null "tags": [ not_null STRING ],
+        not_null "params": { STRING => not_null STRING },
+        not_null "pipeline": { not_null "runId": LONG },
+    }))]
     #[tokio::test]
-    async fn test_commits_project_nullable_children_for_absent_actions() {
+    async fn test_commits_project_nullable_children_for_absent_actions(
+        #[case] read_schema: Option<SchemaRef>,
+    ) {
         let commit = r#"{"commitInfo":{"timestamp":1000,"operation":"WRITE"}}
 {"add":{"path":"part-00000.parquet","partitionValues":{},"size":1,"modificationTime":1000,"dataChange":true}}"#;
         let (engine, table_root) = engine_with_commits(&[(0, commit)]).await;
@@ -864,10 +904,7 @@ mod tests {
             .commits(
                 engine.clone(),
                 None,
-                &[
-                    DeltaAction::CommitInfo { read_schema: None },
-                    DeltaAction::Add,
-                ],
+                &[DeltaAction::CommitInfo { read_schema }, DeltaAction::Add],
             )
             .unwrap();
         let commit = commit_iter.next().expect("v=0 commit").unwrap();
@@ -878,6 +915,24 @@ mod tests {
             .unwrap()
             .try_into_record_batch()
             .unwrap();
+
+        let commit_info = record_batch
+            .column_by_name("commitInfo")
+            .expect("commitInfo column")
+            .as_struct_opt()
+            .expect("commitInfo should be a struct");
+        assert!(commit_info.is_valid(0), "first row is commitInfo");
+        assert!(
+            commit_info.is_null(1),
+            "second row is add, so commitInfo is null"
+        );
+
+        StructArray::try_new(
+            commit_info.fields().clone(),
+            commit_info.columns().to_vec(),
+            commit_info.nulls().cloned(),
+        )
+        .expect("nullable action children should revalidate");
 
         let add = record_batch
             .column_by_name("add")

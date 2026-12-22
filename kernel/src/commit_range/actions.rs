@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 use url::Url;
 
 use crate::actions::visitors::InCommitTimestampVisitor;
-use crate::actions::{COMMIT_INFO_FIELD, METADATA_FIELD, Metadata, PROTOCOL_FIELD, Protocol};
+use crate::actions::{COMMIT_INFO_NAME, METADATA_FIELD, Metadata, PROTOCOL_FIELD, Protocol};
 use crate::commit_range::with_version_context;
 use crate::engine_data::RowVisitor as _;
 use crate::path::ParsedLogPath;
@@ -24,7 +24,7 @@ pub enum DeltaAction {
     Metadata,
     Protocol,
     CommitInfo {
-        /// `None` reads the `commitInfo` keys that kernel writes, such as `operation`.
+        /// `None` reads the fields of kernel's `commitInfo` schema, such as `operation`.
         /// `Some(schema)` reads the fields of `schema` instead. Every field is read as nullable,
         /// so a key that the commit lacks reads as null. The engine's JSON reader decodes the
         /// values and may coerce a primitive to `STRING`. A value that it cannot convert to the
@@ -41,11 +41,14 @@ pub enum DeltaAction {
 }
 
 /// Read schema for the per-commit header: protocol + metadata (for validation and the effective
-/// table configuration) plus commitInfo (for the in-commit timestamp).
+/// table configuration) plus `commitInfo.inCommitTimestamp`. It names no other `commitInfo` key,
+/// so a key that holds a value of another shape cannot fail the header read.
 static HEADER_READ_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     (&PROTOCOL_FIELD),
     (&METADATA_FIELD),
-    (&COMMIT_INFO_FIELD),
+    nullable COMMIT_INFO_NAME: {
+        nullable "inCommitTimestamp": LONG,
+    },
 };
 
 /// Per-commit handle returned by [`super::CommitRange::commits`].
