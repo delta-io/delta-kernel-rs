@@ -130,25 +130,23 @@ jobs:
                 echo "::notice::Comment mentions '/review' but not as a command; skipping."
                 skip=true
               else
+                command="${command//$'\r'/}"
                 read -ra tokens <<<"$command"
-                seen_opts=""
                 for opt in "${tokens[@]:1}"; do
                   case "$opt" in
                     full)
-                      if [[ " $seen_opts " == *" full "* ]]; then
+                      if [ "$full_review" = "true" ]; then
                         echo "::error::Use /review with optional flags: full, ignore-stack."
                         exit 1
                       fi
                       full_review=true
-                      seen_opts="$seen_opts full"
                       ;;
                     ignore-stack)
-                      if [[ " $seen_opts " == *" ignore-stack "* ]]; then
+                      if [ "$ignore_stack_scope" = "true" ]; then
                         echo "::error::Use /review with optional flags: full, ignore-stack."
                         exit 1
                       fi
                       ignore_stack_scope=true
-                      seen_opts="$seen_opts ignore-stack"
                       ;;
                     *)
                       echo "::error::Use /review with optional flags: full, ignore-stack."
@@ -1058,7 +1056,10 @@ jobs:
           if [ "$scope_status" -ne 0 ]; then
             cat /tmp/review-scope.log
             cp /tmp/review-scope.log /tmp/check-summary.txt
-            if [ "$scope_status" -eq 2 ] && [ "${IGNORE_STACK_SCOPE:-false}" != "true" ]; then
+            if [ "$scope_status" -eq 3 ] && [ "${IGNORE_STACK_SCOPE:-false}" != "true" ]; then
+              printf '\n%s\n' \
+                'To review against the GitHub base anyway, comment `/review ignore-stack`; parent changes may appear in the diff.' \
+                >> /tmp/check-summary.txt
               echo "::error::Cannot select the PR review scope. Refresh the stack description or synchronize the stack (or opt in with /review ignore-stack); see diagnostics above."
             else
               echo "::error::Cannot select the PR review scope; see diagnostics above."

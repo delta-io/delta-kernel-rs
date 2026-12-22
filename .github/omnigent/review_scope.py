@@ -31,6 +31,7 @@ _STACK_ITEM = re.compile(
     r"(?: \[(?:MERGED|CLOSED)\])?(?: (?:<-|←|-) _?this PR_?| _?\(this PR\)_?)?"
 )
 _LOG = logging.getLogger(__name__)
+RECOVERABLE_EXIT_CODE = 3
 
 
 class RecoverableScopeError(ValueError):
@@ -85,10 +86,11 @@ def resolve_review_base(
     Use the GitHub base when it contains the inherited parent head, or when both it and
     the child inherit the parent's merge result, including after squash merges.
 
-    Raise ValueError for ambiguous descriptions, empty scopes, divergent parent/child
-    histories, or a base-branch merge that would inflate the scoped diff.
-    API failures propagate instead of widening the review. The declared parent
-    relationship remains author supplied; ancestry cannot establish its completeness.
+    Raise RecoverableScopeError (a ValueError) for ambiguous or unlinked stack descriptions,
+    divergent parent/child histories, or a base-branch merge that would inflate the scoped diff.
+    Raise plain ValueError for empty child scopes or invalid metadata. API failures propagate
+    instead of widening the review. The declared parent relationship remains author supplied;
+    ancestry cannot establish its completeness.
     """
     if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None:
         raise ValueError("invalid repository")
@@ -297,7 +299,7 @@ def _main() -> None:
             "Refresh the stack description or sync the stack, then run /review.",
             file=sys.stderr,
         )
-        raise SystemExit(2) from error
+        raise SystemExit(RECOVERABLE_EXIT_CODE) from error
     except (KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
         raise SystemExit(f"Cannot resolve PR review scope: {error}") from error
     if args.fallback_output is not None:

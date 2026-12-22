@@ -478,6 +478,9 @@ class InlineReviewTest(unittest.TestCase):
         cases = [
             ("issue_comment", "/review", False, False, False, "actor", "1", "false"),
             ("issue_comment", "  /review  \nThanks!", False, False, False, "actor", "1", "false"),
+            ("issue_comment", "/review full\r\nThanks!", True, False, False, "actor", "1", "false"),
+            ("issue_comment", "/review ignore-stack\r\nThanks!", False, True, False, "actor", "1", "false"),
+            ("issue_comment", "/review full ignore-stack\r\n", True, True, False, "actor", "1", "false"),
             ("issue_comment", "/review ignore-stack", False, True, False, "actor", "1", "false"),
             ("issue_comment", "/review full ignore-stack", True, True, False, "actor", "1", "false"),
             ("issue_comment", "/review ignore-stack full", True, True, False, "actor", "1", "false"),
@@ -492,6 +495,7 @@ class InlineReviewTest(unittest.TestCase):
             for option in (
                 "artifact", "dark", "summary", "collapsed", "comment", "inline", "unknown",
                 "full full", "ignore-stack ignore-stack",
+                "full unknown", "ignore-stack bogus", "full ignore-stack full",
             )
         )
         for event, comment, full, ignore_stack, skip, subject, number, dispatch_ignore in cases:

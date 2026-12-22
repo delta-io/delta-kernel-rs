@@ -13,7 +13,8 @@ If the last completed review covered B and the head is D, an eligible update rev
 Docs also checks the PR text against the full change. The same base and head need only that
 text check. Use `/review full` to force a full code review, even at the same head. For a stacked PR
 whose stack metadata or ancestry cannot be resolved, add `ignore-stack` (`/review ignore-stack` or
-`/review full ignore-stack`) to explicitly opt in to reviewing against the GitHub base. See
+`/review full ignore-stack`; `full` and `ignore-stack` may appear in any order, at most once each)
+to explicitly opt in to reviewing against the GitHub base. See
 [Repeat reviews](#repeat-reviews) for automatic fallbacks.
 
 Automatic reviews run inline when a non-draft PR is opened, reopened or marked ready for review.

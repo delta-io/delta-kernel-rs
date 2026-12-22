@@ -513,14 +513,26 @@ class ReviewScopeTest(unittest.TestCase):
             unlinked.write_text(json.dumps(_metadata(_stack_body("unlinked parent", PARENT))))
             ordinary.write_text(json.dumps(_metadata("")))
 
-            # Recoverable without --fallback-to-base exits 2 with user-facing advice.
+            # Recoverable without --fallback-to-base exits RECOVERABLE_EXIT_CODE (3).
             stderr = io.StringIO()
             with patch.object(
                 sys, "argv", ["review_scope.py", "--metadata", str(unlinked), "--repository", REPOSITORY]
             ), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as exc:
                 self.module._main()
-            self.assertEqual(exc.exception.code, 2)
+            self.assertEqual(exc.exception.code, self.module.RECOVERABLE_EXIT_CODE)
             self.assertIn("Couldn't isolate this PR's changes", stderr.getvalue())
+
+            # Hard error (invalid head SHA) exits non-RECOVERABLE_EXIT_CODE.
+            bad_meta = _metadata("")
+            bad_meta["head"]["sha"] = "invalid"
+            bad_path = root / "bad.json"
+            bad_path.write_text(json.dumps(bad_meta))
+            with patch.object(
+                sys, "argv", ["review_scope.py", "--metadata", str(bad_path), "--repository", REPOSITORY]
+            ), self.assertRaises(SystemExit) as hard_exc:
+                self.module._main()
+            self.assertNotEqual(hard_exc.exception.code, self.module.RECOVERABLE_EXIT_CODE)
+            self.assertIn("Cannot resolve PR review scope: invalid PR head SHA", str(hard_exc.exception))
 
             # Recoverable with --fallback-to-base prints GitHub base and writes fallback reason.
             stdout = io.StringIO()
@@ -655,37 +667,47 @@ class ReviewScopeTest(unittest.TestCase):
                 self.assertIn(f"(review mode: {mode_case})", validated["assessment"])
                 self.assertTrue(validated["assessment"].endswith("Clean change."))
 
-        # AND: a hard failure (empty child diff) does NOT suggest /review ignore-stack.
-        with tempfile.TemporaryDirectory() as directory:
-            temp = Path(directory)
-            (temp / "pr_meta.json").write_text(
-                json.dumps(_metadata(_stack_body(f"[parent]({PR_URL}/1)", PARENT)))
-            )
-            (temp / "github-output").touch()
-            (temp / "python3").symlink_to(sys.executable)
-            hard_responses = dict(self.responses)
-            hard_responses[f"repos/{REPOSITORY}/compare/{PARENT}...{HEAD}"] = _comparison(HEAD, "behind")
-            gh = temp / "gh"
-            gh.write_text(
-                f"#!{sys.executable}\nimport json, sys\n"
-                f"print(json.dumps({hard_responses!r}[sys.argv[2]]))\n"
-            )
-            gh.chmod(0o700)
-            hard = subprocess.run(
-                ["bash", "-euo", "pipefail", "-c", context_script.replace("/tmp/", f"{temp}/")],
-                cwd=repo_root,
-                env={
-                    **os.environ,
-                    "PATH": f"{temp}:{os.environ['PATH']}",
-                    "IGNORE_STACK_SCOPE": "false",
-                    "GITHUB_OUTPUT": str(temp / "github-output"),
-                    "REPO": REPOSITORY,
-                },
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(hard.returncode, 0)
-            self.assertNotIn("ignore-stack", hard.stdout)
+        # AND: a hard failure (empty child diff) does NOT suggest /review ignore-stack under either setting.
+        for ignore_flag in ("false", "true"):
+            with self.subTest(hard_failure_ignore_stack=ignore_flag), tempfile.TemporaryDirectory() as directory:
+                temp = Path(directory)
+                (temp / "pr_meta.json").write_text(
+                    json.dumps(_metadata(_stack_body(f"[parent]({PR_URL}/1)", PARENT)))
+                )
+                (temp / "github-output").touch()
+                (temp / "python3").symlink_to(sys.executable)
+                hard_responses = dict(self.responses)
+                hard_responses[f"repos/{REPOSITORY}/compare/{PARENT}...{HEAD}"] = _comparison(
+                    HEAD, "behind"
+                )
+                gh = temp / "gh"
+                gh.write_text(
+                    f"#!{sys.executable}\nimport json, sys\n"
+                    f"print(json.dumps({hard_responses!r}[sys.argv[2]]))\n"
+                )
+                gh.chmod(0o700)
+                hard = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", context_script.replace("/tmp/", f"{temp}/")],
+                    cwd=repo_root,
+                    env={
+                        **os.environ,
+                        "PATH": f"{temp}:{os.environ['PATH']}",
+                        "IGNORE_STACK_SCOPE": ignore_flag,
+                        "GITHUB_OUTPUT": str(temp / "github-output"),
+                        "REPO": REPOSITORY,
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(hard.returncode, 0)
+                self.assertIn(
+                    "::error::Cannot select the PR review scope; see diagnostics above.",
+                    hard.stdout,
+                )
+                self.assertNotIn("ignore-stack", hard.stdout)
+                summary_txt = (temp / "check-summary.txt").read_text()
+                self.assertIn("Cannot resolve PR review scope: no child changes", summary_txt)
+                self.assertNotIn("ignore-stack", summary_txt)
 
     def test_workflow_distinguishes_empty_partial_and_failed_history(self) -> None:
         # GIVEN: Even a failed GraphQL request can return part of a trusted review.
@@ -905,7 +927,11 @@ class ReviewScopeTest(unittest.TestCase):
                 if review_base is None:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("::error::Cannot select", result.stdout)
-                    self.assertIn("no PR link", (temp / "check-summary.txt").read_text())
+                    self.assertIn("opt in with /review ignore-stack", result.stdout)
+                    summary_text = (temp / "check-summary.txt").read_text()
+                    self.assertIn("Couldn't isolate this PR's changes", summary_text)
+                    self.assertIn("no PR link", summary_text)
+                    self.assertIn("/review ignore-stack", summary_text)
                     self.assertIn(f"head_sha={HEAD}", (temp / "github-output").read_text())
                     self.assertFalse((temp / "api-calls").exists())
                     self.assertFalse((temp / "orchestrator_task.md").exists())
