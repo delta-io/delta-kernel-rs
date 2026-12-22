@@ -1450,8 +1450,8 @@ mod tests {
         #[values(
             (None, false),
             (Some("true"), true),
-            (Some("TRUE"), false),
-            (Some("TrUe"), false),
+            (Some("TRUE"), true),
+            (Some("TrUe"), true),
             (Some("false"), false),
             (Some("FALSE"), false),
             (Some("invalid"), false),

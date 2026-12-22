@@ -183,7 +183,9 @@ struct ValidatedTableProperties {
 impl ValidatedTableProperties {
     /// Returns whether the already-validated boolean property is enabled.
     fn is_property_true(&self, key: &str) -> bool {
-        self.properties.get(key).map(String::as_str) == Some("true")
+        self.properties
+            .get(key)
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
     }
 
     /// Requires `delta.columnMapping.mode` to be one of `allowed` for `feature_name`, and sets it
@@ -516,11 +518,7 @@ fn maybe_auto_enable_property_driven_features(
 fn maybe_set_materialized_row_tracking_column_name_properties(
     validated: &mut ValidatedTableProperties,
 ) {
-    if validated
-        .properties
-        .get(ENABLE_ROW_TRACKING)
-        .is_none_or(|value| value != "true")
-    {
+    if !validated.is_property_true(ENABLE_ROW_TRACKING) {
         return;
     }
     validated.properties.insert(
@@ -544,8 +542,8 @@ fn maybe_enable_ict_for_catalog_managed(
     if has_catalog_managed {
         if validated
             .properties
-            .get(ENABLE_IN_COMMIT_TIMESTAMPS)
-            .is_some_and(|value| value != "true")
+            .contains_key(ENABLE_IN_COMMIT_TIMESTAMPS)
+            && !validated.is_property_true(ENABLE_IN_COMMIT_TIMESTAMPS)
         {
             return Err(KernelError::generic(format!(
                 "Catalog-managed tables require '{ENABLE_IN_COMMIT_TIMESTAMPS}=true', \
@@ -2631,8 +2629,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_catalog_managed_with_ict_true_succeeds() {
+    #[rstest::rstest]
+    fn test_catalog_managed_with_ict_true_succeeds(#[values("true", "TRUE", "TrUe")] value: &str) {
         // GIVEN: catalog-managed creation supplies an explicitly enabled ICT property.
         let properties = HashMap::from([
             (
@@ -2641,7 +2639,7 @@ mod tests {
             ),
             (
                 "delta.enableInCommitTimestamps".to_string(),
-                "true".to_string(),
+                value.to_string(),
             ),
         ]);
         // WHEN: CREATE derives feature state from the authored values.
@@ -2657,7 +2655,7 @@ mod tests {
         );
         assert_eq!(
             validated.properties.get(ENABLE_IN_COMMIT_TIMESTAMPS),
-            Some(&"true".to_string()),
+            Some(&value.to_string()),
         );
     }
 
@@ -2665,6 +2663,10 @@ mod tests {
     #[case::enablement_property(
         HashMap::from([(ENABLE_ROW_TRACKING.to_string(), "true".to_string())]),
         true, // enablement property is set
+    )]
+    #[case::uppercase_enablement_property(
+        HashMap::from([(ENABLE_ROW_TRACKING.to_string(), "TRUE".to_string())]),
+        true,
     )]
     #[case::feature_signal(
         HashMap::from([("delta.feature.rowTracking".to_string(), "supported".to_string())]),
@@ -2721,6 +2723,20 @@ mod tests {
         ENABLE_DELETION_VECTORS,
         TableFeature::DeletionVectors,
         true
+    )]
+    #[case::uppercase_deletion_vectors(
+        "DELTA.enableDeletionVectors",
+        "TRUE",
+        ENABLE_DELETION_VECTORS,
+        TableFeature::DeletionVectors,
+        true
+    )]
+    #[case::mixed_case_row_tracking(
+        "DELTA.enableRowTracking",
+        "TrUe",
+        ENABLE_ROW_TRACKING,
+        TableFeature::RowTracking,
+        false
     )]
     #[case::column_mapping(
         "DELTA.columnMapping.mode",

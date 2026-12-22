@@ -1551,7 +1551,7 @@ mod tests {
         #[case::enabled(true, Some("true"), Some(true))]
         #[case::disabled(true, Some("false"), Some(false))]
         #[case::missing_property(true, None, Some(false))]
-        #[case::uppercase(true, Some("TRUE"), None)]
+        #[case::uppercase(true, Some("TRUE"), Some(true))]
         #[case::whitespace(true, Some(" true "), None)]
         #[case::missing_feature(false, Some("true"), Some(false))]
         fn ict_detection_ignores_unrelated_retention_errors(

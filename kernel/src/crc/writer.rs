@@ -274,9 +274,9 @@ mod tests {
     #[case::not_supported(false, None, Ok(false))]
     #[case::supported_not_enabled(true, Some("false"), Ok(false))]
     #[case::supported_and_enabled(true, Some("true"), Ok(true))]
-    #[case::uppercase_enabled(true, Some("TRUE"), Err(()))]
-    #[case::mixed_case_enabled(true, Some("True"), Err(()))]
-    #[case::uppercase_disabled(true, Some("FALSE"), Err(()))]
+    #[case::uppercase_enabled(true, Some("TRUE"), Ok(true))]
+    #[case::mixed_case_enabled(true, Some("True"), Ok(true))]
+    #[case::uppercase_disabled(true, Some("FALSE"), Ok(false))]
     #[case::invalid(true, Some("invalid"), Err(()))]
     fn test_write_enforces_ict_enablement_value_consistency(
         #[case] ict_supported: bool,

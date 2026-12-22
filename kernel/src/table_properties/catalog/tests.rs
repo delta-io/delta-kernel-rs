@@ -17,21 +17,21 @@ use crate::{Error, KernelError};
 #[case::append_only(|| assert_definition(
     &APPEND_ONLY_PROPERTY,
     "delta.appendOnly",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ Some(false),
 ))]
 #[case::auto_compact(|| assert_definition(
     &AUTO_COMPACT_PROPERTY,
     "delta.autoOptimize.autoCompact",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ None,
 ))]
 #[case::optimize_write(|| assert_definition(
     &OPTIMIZE_WRITE_PROPERTY,
     "delta.autoOptimize.optimizeWrite",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ None,
 ))]
@@ -45,14 +45,14 @@ use crate::{Error, KernelError};
 #[case::checkpoint_write_stats_as_json(|| assert_definition(
     &CHECKPOINT_WRITE_STATS_AS_JSON_PROPERTY,
     "delta.checkpoint.writeStatsAsJson",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ Some(true),
 ))]
 #[case::checkpoint_write_stats_as_struct(|| assert_definition(
     &CHECKPOINT_WRITE_STATS_AS_STRUCT_PROPERTY,
     "delta.checkpoint.writeStatsAsStruct",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ Some(false),
 ))]
@@ -88,76 +88,76 @@ use crate::{Error, KernelError};
     &DELETED_FILE_RETENTION_DURATION_PROPERTY,
     "delta.deletedFileRetentionDuration",
     ("interval 7 days", Duration::from_secs(7 * 86_400)),
-    /* invalid */ Some("interval 1 day junk"),
+    /* invalid */ Some("1000 nanoseconds"),
     /* default */ Some(Duration::from_secs(7 * 86_400)),
 ))]
 #[case::enable_change_data_feed(|| assert_definition(
     &ENABLE_CHANGE_DATA_FEED_PROPERTY,
     "delta.enableChangeDataFeed",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ Some(false),
 ))]
 #[case::enable_deletion_vectors(|| assert_definition(
     &ENABLE_DELETION_VECTORS_PROPERTY,
     "delta.enableDeletionVectors",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ Some(false),
 ))]
 #[case::enable_type_widening(|| assert_definition(
     &ENABLE_TYPE_WIDENING_PROPERTY,
     "delta.enableTypeWidening",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ Some(false),
 ))]
 #[case::enable_iceberg_compat_v1(|| assert_definition(
     &ENABLE_ICEBERG_COMPAT_V1_PROPERTY,
     "delta.enableIcebergCompatV1",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ Some(false),
 ))]
 #[case::enable_iceberg_compat_v2(|| assert_definition(
     &ENABLE_ICEBERG_COMPAT_V2_PROPERTY,
     "delta.enableIcebergCompatV2",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ Some(false),
 ))]
 #[case::enable_iceberg_compat_v3(|| assert_definition(
     &ENABLE_ICEBERG_COMPAT_V3_PROPERTY,
     "delta.enableIcebergCompatV3",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ Some(false),
 ))]
 #[case::enable_iceberg_native_v4(|| assert_definition(
     &ENABLE_ICEBERG_NATIVE_V4_PROPERTY,
     "delta.enableIcebergNativeV4",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ Some(false),
 ))]
 #[case::enable_iceberg_writer_compat_v1(|| assert_definition(
     &ENABLE_ICEBERG_WRITER_COMPAT_V1_PROPERTY,
     "delta.enableIcebergWriterCompatV1",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ None,
 ))]
 #[case::enable_iceberg_writer_compat_v3(|| assert_definition(
     &ENABLE_ICEBERG_WRITER_COMPAT_V3_PROPERTY,
     "delta.enableIcebergWriterCompatV3",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ None,
 ))]
 #[case::enable_variant_shredding(|| assert_definition(
     &ENABLE_VARIANT_SHREDDING_PROPERTY,
     "delta.enableVariantShredding",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ Some(false),
 ))]
@@ -172,20 +172,20 @@ use crate::{Error, KernelError};
     &LOG_RETENTION_DURATION_PROPERTY,
     "delta.logRetentionDuration",
     ("interval 7 days", Duration::from_secs(7 * 86_400)),
-    /* invalid */ Some("interval 1 day junk"),
+    /* invalid */ Some("1000 nanoseconds"),
     /* default */ Some(Duration::from_secs(30 * 86_400)),
 ))]
 #[case::enable_expired_log_cleanup(|| assert_definition(
     &ENABLE_EXPIRED_LOG_CLEANUP_PROPERTY,
     "delta.enableExpiredLogCleanup",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ None,
 ))]
 #[case::randomize_file_prefixes(|| assert_definition(
     &RANDOMIZE_FILE_PREFIXES_PROPERTY,
     "delta.randomizeFilePrefixes",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ Some(false),
 ))]
@@ -200,7 +200,7 @@ use crate::{Error, KernelError};
     &SET_TRANSACTION_RETENTION_DURATION_PROPERTY,
     "delta.setTransactionRetentionDuration",
     ("interval 7 days", Duration::from_secs(7 * 86_400)),
-    /* invalid */ Some("interval 1 day junk"),
+    /* invalid */ Some("1000 nanoseconds"),
     /* default */ None,
 ))]
 #[case::target_file_size(|| assert_definition(
@@ -213,7 +213,7 @@ use crate::{Error, KernelError};
 #[case::tune_file_sizes_for_rewrites(|| assert_definition(
     &TUNE_FILE_SIZES_FOR_REWRITES_PROPERTY,
     "delta.tuneFileSizesForRewrites",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ None,
 ))]
@@ -227,7 +227,7 @@ use crate::{Error, KernelError};
 #[case::enable_row_tracking(|| assert_definition(
     &ENABLE_ROW_TRACKING_PROPERTY,
     "delta.enableRowTracking",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ Some(false),
 ))]
@@ -248,7 +248,7 @@ use crate::{Error, KernelError};
 #[case::row_tracking_suspended(|| assert_definition(
     &ROW_TRACKING_SUSPENDED_PROPERTY,
     "delta.rowTrackingSuspended",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ Some(false),
 ))]
@@ -256,7 +256,7 @@ use crate::{Error, KernelError};
     &PARQUET_FORMAT_VERSION_PROPERTY,
     "delta.parquet.format.version",
     ("2.12.0", "2.12.0".to_owned()),
-    /* invalid */ None,
+    /* invalid */ Some("3.0.0"),
     /* default */ Some("1.0.0".to_owned()),
 ))]
 #[case::parquet_compression_codec(|| assert_definition(
@@ -269,7 +269,7 @@ use crate::{Error, KernelError};
 #[case::enable_in_commit_timestamps(|| assert_definition(
     &ENABLE_IN_COMMIT_TIMESTAMPS_PROPERTY,
     "delta.enableInCommitTimestamps",
-    ("true", true),
+    ("TrUe", true),
     /* invalid */ Some("not-a-boolean"),
     /* default */ Some(false),
 ))]
@@ -298,7 +298,7 @@ use crate::{Error, KernelError};
     &CHECKPOINT_RETENTION_DURATION_PROPERTY,
     "delta.checkpointRetentionDuration",
     ("interval 7 days", Duration::from_secs(7 * 86_400)),
-    /* invalid */ Some("interval 1 day junk"),
+    /* invalid */ Some("1000 nanoseconds"),
     /* default */ None,
 ))]
 #[case::min_reader_version(|| assert_definition(
@@ -481,13 +481,15 @@ fn typed_defaults_match_existing_effective_values_without_inventing_transaction_
 }
 
 #[test]
-fn parquet_version_is_preserved_as_opaque_text() {
+fn invalid_parquet_version_is_preserved_and_errors_on_access() {
     let map = HashMap::from([("delta.parquet.format.version".into(), "3.0.0".into())]);
     let properties = TableProperties::new(map.clone());
-    assert_eq!(
-        properties.get(&PARQUET_FORMAT_VERSION_PROPERTY).unwrap(),
-        Some("3.0.0".into())
-    );
+    let error = properties
+        .get(&PARQUET_FORMAT_VERSION_PROPERTY)
+        .unwrap_err();
+    let error = assert_table_property_error::<InvalidPropertyValue>(&error);
+    assert_eq!(error.key, PARQUET_FORMAT_VERSION_PROPERTY.key());
+    assert_eq!(error.value, "3.0.0");
     assert_eq!(HashMap::from(properties.clone()), map);
     assert!(properties.unknown_properties().is_empty());
 }
@@ -522,13 +524,19 @@ fn boolean_access_and_default(
 
 #[rstest]
 #[case::compound("interval 1 day 2 hours", Ok(Duration::from_secs(26 * 60 * 60)))]
-#[case::nanoseconds("interval 1000 nanoseconds", Ok(Duration::from_nanos(1_000)))]
-#[case::cancelling_nanoseconds("interval 1 microsecond -1000 nanoseconds", Ok(Duration::ZERO))]
+#[case::nanoseconds(
+    "interval 1000 nanoseconds",
+    Err(ParseIntervalError::UnknownUnit("nanoseconds".into())),
+)]
+#[case::cancelling_nanoseconds(
+    "interval 1 microsecond -1000 nanoseconds",
+    Err(ParseIntervalError::UnknownUnit("nanoseconds".into())),
+)]
 #[case::trailing_junk(
     "interval 1 day junk",
     Err(ParseIntervalError::ParseIntError("junk".into())),
 )]
-fn stored_retention_parser(
+fn strict_retention_parser(
     #[case] raw: &str,
     #[case] expected: StdResult<Duration, ParseIntervalError>,
 ) {
@@ -580,14 +588,14 @@ fn retention_default_applies_only_when_absent() {
 #[case::compound("interval 40 days 1 hour", Some(Duration::from_secs(40 * 86_400 + 3_600)))]
 #[case::signed("interval 8 days -1 hour", Some(Duration::from_secs(8 * 86_400 - 3_600)))]
 #[case::prefixless("2 weeks", Some(Duration::from_secs(14 * 86_400)))]
-#[case::nanoseconds("interval 5 nanoseconds", Some(Duration::from_nanos(5)))]
-#[case::compound_nanoseconds("interval 1 day 1 nanosecond", Some(Duration::new(86_400, 1)))]
-#[case::signed_nanoseconds("1 microsecond -999 nanoseconds", Some(Duration::from_nanos(1)))]
-#[case::uppercase_nanoseconds("INTERVAL 5 NANOSECONDS", Some(Duration::from_nanos(5)))]
+#[case::nanoseconds("interval 5 nanoseconds", None)]
+#[case::compound_nanoseconds("interval 1 day 1 nanosecond", None)]
+#[case::signed_nanoseconds("1 microsecond -999 nanoseconds", None)]
+#[case::uppercase_nanoseconds("INTERVAL 5 NANOSECONDS", None)]
 #[case::unknown_unit("interval 1 picosecond", None)]
 #[case::fractional_seconds("interval 0.0000011 seconds", Some(Duration::from_micros(1)))]
 #[case::large_weeks("interval 100000000 weeks", Some(Duration::from_secs(700_000_000 * 86_400)))]
-fn retention_properties_parse_stored_intervals(
+fn retention_properties_use_strict_interval_parser(
     #[case] input: &str,
     #[case] expected: Option<Duration>,
     #[values(
@@ -606,7 +614,8 @@ fn retention_properties_parse_stored_intervals(
     // WHEN: the property's typed value is requested.
     let result = properties.get(property);
 
-    // THEN: supported stored intervals parse, and errors retain the original value.
+    // THEN: fixed intervals parse, while explicit nanosecond units fail without losing the
+    // value.
     match expected {
         Some(duration) => assert_eq!(result.unwrap(), Some(duration)),
         None => {

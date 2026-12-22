@@ -100,7 +100,7 @@ pub static DATA_SKIPPING_STATS_COLUMNS_PROPERTY: TableProperty<Vec<ColumnName>> 
 
 /// Definition of `delta.deletedFileRetentionDuration`.
 ///
-/// Stored values may use explicit nanosecond units.
+/// Its value parser rejects explicit nanosecond units.
 pub static DELETED_FILE_RETENTION_DURATION_PROPERTY: TableProperty<Duration> = TableProperty::new(
     "delta.deletedFileRetentionDuration",
     /* default */ || Some(Duration::from_secs(7 * 86_400)),
@@ -186,7 +186,7 @@ pub static ISOLATION_LEVEL_PROPERTY: TableProperty<IsolationLevel> = TableProper
 
 /// Definition of `delta.logRetentionDuration`.
 ///
-/// Stored values may use explicit nanosecond units.
+/// Its value parser rejects explicit nanosecond units.
 pub static LOG_RETENTION_DURATION_PROPERTY: TableProperty<Duration> = TableProperty::new(
     "delta.logRetentionDuration",
     /* default */ || Some(Duration::from_secs(30 * 86_400)),
@@ -216,7 +216,7 @@ pub static RANDOM_PREFIX_LENGTH_PROPERTY: TableProperty<NonZero<u64>> = TablePro
 
 /// Definition of `delta.setTransactionRetentionDuration`.
 ///
-/// Stored values may use explicit nanosecond units.
+/// Its value parser rejects explicit nanosecond units.
 pub static SET_TRANSACTION_RETENTION_DURATION_PROPERTY: TableProperty<Duration> =
     TableProperty::new(
         "delta.setTransactionRetentionDuration",
@@ -320,7 +320,7 @@ pub static FILE_TYPE_WRITE_LOCATION_PROPERTY: TableProperty<String> = TablePrope
 
 /// Definition of `delta.checkpointRetentionDuration`, used in log diagnostics.
 ///
-/// Stored values may use explicit nanosecond units.
+/// Its value parser rejects explicit nanosecond units.
 pub static CHECKPOINT_RETENTION_DURATION_PROPERTY: TableProperty<Duration> = TableProperty::new(
     "delta.checkpointRetentionDuration",
     /* default */ || None,
