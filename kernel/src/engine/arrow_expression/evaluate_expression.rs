@@ -753,19 +753,40 @@ enum ViewCast {
 /// Casts `input` to `cast_expr.target`, following its [`CastMode`].
 fn evaluate_cast(cast_expr: &CastExpression, input: &ArrayRef) -> KernelResult<ArrayRef> {
     let target = ArrowDataType::try_from_kernel(&cast_expr.target)?;
+    // A kernel timestamp cast to LONG gives microseconds, but arrow keeps the array's own unit,
+    // so a millisecond or nanosecond timestamp is rescaled first.
+    if let (ArrowDataType::Timestamp(unit, tz), ArrowDataType::Int64) = (input.data_type(), &target)
+        && *unit != TimeUnit::Microsecond
+    {
+        let micros = ArrowDataType::Timestamp(TimeUnit::Microsecond, tz.clone());
+        return cast_in_mode(
+            cast_expr,
+            &cast_in_mode(cast_expr, input, &micros)?,
+            &target,
+        );
+    }
+    cast_in_mode(cast_expr, input, &target)
+}
+
+/// Casts `input` to `target`, following the [`CastMode`] of `cast_expr`.
+fn cast_in_mode(
+    cast_expr: &CastExpression,
+    input: &ArrayRef,
+    target: &ArrowDataType,
+) -> KernelResult<ArrayRef> {
     match cast_expr.options.mode() {
         // Arrow errors (rather than nulls per-value) on a type pair it cannot cast; degrade
         // that to an all-NULL column so an unsupported cast keeps the file.
-        CastMode::Safe if !can_cast_types(input.data_type(), &target) => {
-            Ok(new_null_array(&target, input.len()))
+        CastMode::Safe if !can_cast_types(input.data_type(), target) => {
+            Ok(new_null_array(target, input.len()))
         }
-        CastMode::Safe => Ok(cast(input, &target)?),
+        CastMode::Safe => Ok(cast(input, target)?),
         CastMode::Strict => {
             let options = CastOptions {
                 safe: false,
                 ..Default::default()
             };
-            cast_with_options(input, &target, &options).map_err(|err| {
+            cast_with_options(input, target, &options).map_err(|err| {
                 KernelError::invalid_expression(format!(
                     "Strict cast of {} to {} failed: {err}",
                     input.data_type(),
@@ -5250,6 +5271,27 @@ mod tests {
         let batch = RecordBatch::try_from_iter([("c", values)]).unwrap();
         let expr = Expr::Cast(CastExpression::new(col!("c"), target, mode));
         evaluate_expression(&expr, &batch, None)
+    }
+
+    #[rstest]
+    fn test_cast_timestamp_to_long_gives_micros(
+        #[values(TimeUnit::Millisecond, TimeUnit::Microsecond, TimeUnit::Nanosecond)]
+        unit: TimeUnit,
+        #[values(Some("UTC"), None)] timezone: Option<&str>,
+        #[values(CastMode::Safe, CastMode::Strict)] mode: CastMode,
+    ) {
+        // Whole milliseconds, so every unit stores the same instants exactly.
+        let micros = vec![Some(1_700_000_000_123_000), None, Some(-1_000)];
+        let values = cast(
+            &(Arc::new(TimestampMicrosecondArray::from(micros.clone())) as ArrayRef),
+            &ArrowDataType::Timestamp(unit, timezone.map(Into::into)),
+        )
+        .unwrap();
+        let result = cast_column(values, DataType::LONG, mode).unwrap();
+        assert_eq!(
+            result.as_primitive::<Int64Type>(),
+            &Int64Array::from(micros)
+        );
     }
 
     #[rstest]
