@@ -11,7 +11,7 @@ use crate::error::SnapshotHintError;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_path::LogPath;
 use crate::log_segment::{LogSegment, validate_catalog_version_bounds};
-use crate::log_segment_files::{CheckpointHandling, LogSegmentFiles};
+use crate::log_segment_files::{CheckpointHandling, EmptyCompactionHandling, LogSegmentFiles};
 use crate::path::{DELTA_LOG_DIR_WITH_SLASH, ParsedLogPath};
 use crate::snapshot::{IncrementalReplay, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
@@ -168,7 +168,7 @@ impl SnapshotHint {
             0,
             None,
             CheckpointHandling::Adopt,
-            true, /* allow_empty_compactions */
+            EmptyCompactionHandling::Retain,
         )?;
         match publication_watermark {
             PublicationWatermark::InferFromLogPaths => {}
