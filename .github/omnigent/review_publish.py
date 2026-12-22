@@ -155,7 +155,11 @@ def format_finding(
 
 
 def split_finding_footer(body: str) -> tuple[str, str]:
-    """Split a published finding into ``(body_without_footer, raised_by_raw)``."""
+    """Split a published finding into ``(claim, raised_by)`` with surrounding whitespace removed.
+
+    Returns ``(body, "")`` unchanged when no publication footer ends the body outside an
+    unfinished code fence.
+    """
     footer = _FINDING_FOOTER.search(body)
     if footer:
         start = footer.start()
