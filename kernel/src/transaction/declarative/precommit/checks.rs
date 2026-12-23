@@ -5,9 +5,10 @@ use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorSt
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use crate::expressions::{ColumnName, Expression, Predicate, col, column_name, lit, null_lit};
 use crate::plans::ir::nodes::{Agg, Aggregate, AggregateBuilder};
+use crate::scan::data_skipping::has_min_max_stats;
 use crate::schema::{DataType, SchemaRef};
 use crate::transaction::stats_verifier::{self, column_types_for};
-use crate::transaction::validate_row_tracking_metadata;
+use crate::transaction::{APPEND_ONLY_ERROR_PREFIX, validate_row_tracking_metadata};
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
 
@@ -465,7 +466,7 @@ impl StagedDataCheck for AppendOnlyCheck {
 
     fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         Ok(KernelError::invalid_transaction_state(format!(
-            "Append-only table cannot remove file {} when data_change is true",
+            "{APPEND_ONLY_ERROR_PREFIX}: RemoveFile {}",
             file_context(sample.path.as_deref())
         )))
     }
@@ -515,12 +516,12 @@ impl StagedDataCheck for NumRecordsCheck {
 
     fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         match sample.num_records {
-            None => Ok(KernelError::invalid_transaction_state(format!(
-                "AddFile {} is missing required statistics 'numRecords'",
+            None => Ok(KernelError::stats_validation(format!(
+                "'stats.numRecords' is required but missing on AddFile {}",
                 file_context(sample.path.as_deref())
             ))),
-            Some(count) if count < 0 => Ok(KernelError::invalid_transaction_state(format!(
-                "AddFile {} has negative numRecords {count}; numRecords must be non-negative",
+            Some(count) if count < 0 => Ok(KernelError::stats_validation(format!(
+                "numRecords must be non-negative, found {count}: AddFile {}",
                 file_context(sample.path.as_deref())
             ))),
             Some(_) => Err(invalid_summary("Record count is non-negative")),
@@ -530,11 +531,13 @@ impl StagedDataCheck for NumRecordsCheck {
 
 /// Requires `nullCount` for every physical clustering column on each newly written Add. When
 /// `numRecords` is missing or differs from `nullCount`, it also requires both `minValues` and
-/// `maxValues`. The error retains one failing file/column pair: `path`, `num_records`, the physical
-/// `column` name, `null_count`, and `has_min` and `has_max` Booleans. It does not retain the bound
-/// values.
+/// `maxValues`. For types without min/max statistics, bounds are treated as null, so the column
+/// passes only when `nullCount` equals `numRecords`.
+///
+/// The error retains one failing file/column pair: `path`, `num_records`, the physical `column`
+/// name, `null_count`, and `has_min` and `has_max` Booleans. It does not retain the bound values.
 pub(in crate::transaction::declarative) struct ClusteringStatsCheck {
-    columns: Vec<ColumnName>,
+    columns: Vec<(ColumnName, DataType)>,
 }
 
 /// The failing file and physical column, with counts and bound-presence flags.
@@ -557,7 +560,7 @@ impl ClusteringStatsCheck {
             .into_iter()
             .map(|(column, data_type)| {
                 column_types_for(&data_type)?;
-                Ok(column)
+                Ok((column, data_type))
             })
             .collect::<KernelResult<Vec<_>>>()?;
         if columns.is_empty() {
@@ -568,8 +571,12 @@ impl ClusteringStatsCheck {
         Ok(Self { columns })
     }
 
-    fn project_column_error(column: &ColumnName) -> Expression {
+    fn project_column_error((column, data_type): &(ColumnName, DataType)) -> Expression {
         let stat = |category| {
+            // An omitted bound is NULL for validation, not a column the executor can resolve.
+            if category != NULL_COUNT && !has_min_max_stats(data_type) {
+                return null_lit(data_type.clone());
+            }
             let path = stats_verifier::build_stat_path(column, category);
             Expression::column(ColumnName::new(
                 std::iter::once("add").chain(path.iter().map(String::as_str)),

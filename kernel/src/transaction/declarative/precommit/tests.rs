@@ -7,7 +7,7 @@ use crate::arrow::array::{Array, AsArray};
 use crate::arrow::compute::concat_batches;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::plan::SyncPlanExecutor;
-use crate::expressions::{MapData, Scalar, col, lit};
+use crate::expressions::{MapData, Scalar, col, column_name, lit};
 use crate::plans::{Operation, PlanExecutor, PlanExecutorExt as _, PlanResult};
 use crate::scan::scan_row_schema;
 use crate::schema::compare::schemas_identical;
@@ -173,12 +173,28 @@ fn remove_row_tracking_check_skips_the_remove_in_a_dv_replacement() -> KernelRes
 #[case::empty(&[], None)]
 #[case::adds(&[add(Some("part"), Some(1), Some(1))], None)]
 #[case::ignores_invalid_adds(&[add(None, None, None)], None)]
-#[case::removes(&[remove(Some("part"), Some(0))], Some("cannot remove file for 'part'"))]
-#[case::missing_path(&[remove(None, None)], Some("cannot remove file with missing path"))]
+#[case::removes(&[remove(Some("part"), Some(0))], Some("for 'part'"))]
+#[case::missing_path(&[remove(None, None)], Some("with missing path"))]
 #[case::mixed(&[add(Some("added"), Some(1), Some(1)), remove(Some("part"), Some(1))],
-    Some("cannot remove file for 'part'"))]
-fn append_only(#[case] actions: &[StagedAction], #[case] error: Option<&str>) -> KernelResult<()> {
-    assert_result(run_checks(vec![Box::new(AppendOnlyCheck)], actions), error)
+    Some("for 'part'"))]
+fn append_only(
+    #[case] actions: &[StagedAction],
+    #[case] context: Option<&str>,
+) -> KernelResult<()> {
+    let result = run_checks(vec![Box::new(AppendOnlyCheck)], actions);
+    let Some(context) = context else {
+        return result;
+    };
+    let error = result.unwrap_err();
+    let KernelError::InvalidTransactionState(message) = error.without_backtrace() else {
+        panic!("expected InvalidTransactionState, got {error}");
+    };
+    let prefix = concat!(
+        "Append-only tables cannot remove files or update deletion vectors ",
+        "when data_change is true"
+    );
+    assert_eq!(message, &format!("{prefix}: RemoveFile {context}"));
+    Ok(())
 }
 
 const fn stats(nr: Option<i64>, nc: Option<i64>, min: Option<i64>, max: Option<i64>) -> Stats {
@@ -191,11 +207,25 @@ const fn stats(nr: Option<i64>, nc: Option<i64>, min: Option<i64>, max: Option<i
     }
 }
 
+fn assert_stats_result(result: KernelResult<()>, expected: Option<&str>) -> KernelResult<()> {
+    let Some(expected) = expected else {
+        return result;
+    };
+    let error = result.unwrap_err();
+    assert!(
+        matches!(error.without_backtrace(), KernelError::StatsValidation(message)
+        if message.contains(expected)),
+        "expected StatsValidation containing {expected:?}, got {error}"
+    );
+    Ok(())
+}
+
 #[rstest]
 #[case::empty(&[], None)]
-#[case::missing(&[add_with_stats("part", stats(None, None, None, None))], Some("numRecords"))]
+#[case::missing(&[add_with_stats("part", stats(None, None, None, None))],
+    Some("'stats.numRecords' is required but missing on AddFile for 'part'"))]
 #[case::negative(&[add_with_stats("part", stats(Some(-1), None, None, None))],
-    Some("AddFile for 'part' has negative numRecords -1"))]
+    Some("numRecords must be non-negative, found -1: AddFile for 'part'"))]
 #[case::zero(&[add_with_stats("part", stats(Some(0), None, None, None))], None)]
 #[case::positive(&[add_with_stats("part", stats(Some(1), None, None, None))], None)]
 #[case::null_parent(&[add_with_stats("part", Stats {
@@ -208,7 +238,7 @@ fn record_count_is_present_and_non_negative(
     #[case] actions: &[StagedAction],
     #[case] error: Option<&str>,
 ) -> KernelResult<()> {
-    assert_result(
+    assert_stats_result(
         run_checks(
             vec![Box::new(NumRecordsCheck {
                 include_adds: true,
@@ -222,8 +252,8 @@ fn record_count_is_present_and_non_negative(
 
 #[rstest]
 #[case::neither(false, false, None)]
-#[case::adds(true, false, Some("fresh"))]
-#[case::dvs(false, true, Some("replacement"))]
+#[case::adds(true, false, Some("found -1: AddFile for 'fresh'"))]
+#[case::dvs(false, true, Some("found -2: AddFile for 'replacement'"))]
 #[case::both(true, true, Some("numRecords"))]
 fn record_count_check_selects_action_types(
     #[case] include_adds: bool,
@@ -248,10 +278,42 @@ fn record_count_check_selects_action_types(
     // WHEN: pre-commit runs with this combination of selected action types.
     let plan = build_plan(&[add], &[], &checks, &STATS_SCHEMA, Some(&updates))?;
     // THEN: only selected action types can produce a record-count error.
-    assert_result(
+    assert_stats_result(
         validate_result(executor.execute_plan_into(plan)?, &checks),
         error,
     )
+}
+
+#[rstest]
+#[case::all_null(Some(8), None)]
+#[case::some_non_null(Some(7), Some("[minValues, maxValues]"))]
+#[case::no_null_count(None, Some("[nullCount, minValues, maxValues]"))]
+fn boolean_clustering_column_without_bounds(
+    #[case] null_count: Option<i64>,
+    #[case] expected_error: Option<&str>,
+) -> KernelResult<()> {
+    // GIVEN: the stats schema includes a null count for the BOOLEAN key but no bounds.
+    let stats =
+        schema_ref! { nullable "numRecords": LONG, nullable "nullCount": { nullable "key": LONG } };
+    let executor = SyncPlanExecutor::default();
+    let add = stage_rows(
+        &executor,
+        add_schema(stats.clone()),
+        [json!({
+            "path": "part", "stats": {"numRecords": 8, "nullCount": {"key": null_count}}
+        })],
+    )?;
+    let checks: CheckList = vec![Box::new(ClusteringStatsCheck::new([(
+        column_name!("key"),
+        DataType::BOOLEAN,
+    )])?)];
+
+    // WHEN: the plan validates the staged Add.
+    let plan = build_plan(&[add], &[], &checks, &stats, /* dv_updates */ None)?;
+    let result = validate_result(executor.execute_plan_into(plan)?, &checks);
+
+    // THEN: absent bounds are allowed only if the count proves every row is null.
+    assert_result(result, expected_error)
 }
 
 #[test]

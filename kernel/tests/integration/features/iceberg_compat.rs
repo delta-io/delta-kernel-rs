@@ -26,10 +26,13 @@ use delta_kernel::schema::{
 };
 use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::{ColumnMappingMode, get_any_level_column_physical_name};
-use delta_kernel::transaction::UpdateTableOperation;
+#[cfg(feature = "declarative-plans")]
+use delta_kernel::transaction::Declarative;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
+use delta_kernel::transaction::{Imperative, UpdateTableOperation};
 use delta_kernel::transforms::{SchemaTransform, transform_output_type};
+use delta_kernel::{Error, KernelError};
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::executor::tokio::{
     TokioBackgroundExecutor, TokioMultiThreadExecutor,
@@ -311,13 +314,25 @@ async fn v2_and_deletion_vectors_active_blocks_writes(helper: impl TransactionTe
     );
 }
 
-#[apply(test_all_txn_modes)]
+#[rstest]
+#[case::imperative_missing(Imperative::default(), None)]
+#[case::imperative_present(Imperative::default(), Some(3))]
+#[cfg_attr(
+    feature = "declarative-plans",
+    case::declarative_missing(Declarative::default(), None)
+)]
+#[cfg_attr(
+    feature = "declarative-plans",
+    case::declarative_present(Declarative::default(), Some(3))
+)]
+#[cfg_attr(feature = "declarative-plans", case::declarative_negative(Declarative::default(), Some(-1)))]
 #[tokio::test]
 async fn iceberg_compat_commit_validates_num_records(
-    helper: impl TransactionTestHelper,
+    #[case] helper: impl TransactionTestHelper,
     #[values("delta.enableIcebergCompatV2", "delta.enableIcebergCompatV3")] feature_property: &str,
-    #[values(None, Some(3))] num_records: Option<i64>,
+    #[case] num_records: Option<i64>,
 ) {
+    // GIVEN: an Iceberg-compatible table that requires record counts on every Add.
     let (storage, engine) = make_default_engine_and_store();
     let state = helper.new_state(Some(storage.clone()));
 
@@ -341,6 +356,7 @@ async fn iceberg_compat_commit_validates_num_records(
             engine.as_ref(),
         )
         .unwrap();
+    // WHEN: a staged Add has a missing, positive, or declarative-only negative record count.
     let add_files = add_file_metadata(
         &txn,
         vec![("part-fake.parquet", 1024, 1_000_000, num_records)],
@@ -350,25 +366,33 @@ async fn iceberg_compat_commit_validates_num_records(
         .stage_file_additions(&mut txn, add_files, &state)
         .unwrap();
 
-    if num_records.is_some() {
-        let committed = helper
-            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)
-            .unwrap()
-            .unwrap_committed();
+    let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state);
+
+    // THEN: valid counts commit; missing and declarative negative counts fail before publication.
+    if num_records.is_some_and(|count| count >= 0) {
+        let committed = result.unwrap().unwrap_committed();
         assert_eq!(committed.commit_version(), 1);
     } else {
-        let err = helper
-            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)
-            .unwrap_err()
-            .to_string();
-        let expected = if helper.uses_relations() {
-            "missing required statistics 'numRecords'"
-        } else {
-            "'stats.numRecords' is required"
+        let error = result.unwrap_err();
+        let Error::Kernel(source) = &error else {
+            panic!("expected Kernel error, got {error}");
         };
-        assert!(
-            err.contains(expected) && err.contains("part-fake.parquet"),
-            "expected missing numRecords error for part-fake.parquet, got: {err}",
+        let KernelError::StatsValidation(message) = source.without_backtrace() else {
+            panic!("expected StatsValidation, got {error}");
+        };
+        let expected = if num_records.is_none() {
+            "'stats.numRecords' is required"
+        } else {
+            "numRecords must be non-negative, found -1"
+        };
+        assert!(message.contains(expected), "{error}");
+        assert!(message.contains("part-fake.parquet"), "{error}");
+        assert_eq!(
+            Snapshot::builder_for(TABLE_ROOT)
+                .build(engine.as_ref())
+                .unwrap()
+                .version(),
+            0
         );
     }
 }

@@ -108,6 +108,9 @@ pub(crate) use manifest_commit_state::ManifestCommitState;
 use root_manifest_file::RootManifestFile;
 pub use write_state::{BoundWriteContextBuilder, RowTrackingMetadataColumns, WriteState};
 
+const APPEND_ONLY_ERROR_PREFIX: &str =
+    "Append-only tables cannot remove files or update deletion vectors when data_change is true";
+
 /// Type alias for an iterator of [`EngineData`] results.
 pub(crate) type EngineDataResultIterator = Box<dyn KernelResultIterator<Box<dyn EngineData>>>;
 
