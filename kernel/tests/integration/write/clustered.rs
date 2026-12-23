@@ -150,6 +150,50 @@ fn setup_clustered_table(
     })
 }
 
+#[rstest::rstest]
+#[case::valid_at_limit(
+    format!("{}{}b", "a".repeat(32), "\u{10FFFF}".repeat(32)),
+    format!("{}{}\x7F", "a".repeat(32), "\u{10FFFF}".repeat(32))
+)]
+#[case::maximum_at_limit(
+    format!("{}{}", "a".repeat(32), "\u{10FFFF}".repeat(33)),
+    format!("{}{}", "a".repeat(32), "\u{10FFFF}".repeat(33))
+)]
+#[case::all_max_beyond_limit("\u{10FFFF}".repeat(200), "\u{10FFFF}".repeat(200))]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_clustered_write_with_long_string_max(
+    #[case] value: String,
+    #[case] expected_max: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a clustered string column whose max has maximum code points at truncation points.
+    let schema = schema_ref! { nullable "value": STRING };
+    let setup = setup_clustered_table("none", schema, vec![column_name!("value")], &[])?;
+    let batch = RecordBatch::try_from_iter([(
+        "value",
+        Arc::new(StringArray::from(vec![value.as_str()])) as Arc<dyn Array>,
+    )])?;
+
+    // WHEN: DefaultEngine writes the data and the transaction validates its generated stats.
+    let snapshot = write_batch_to_table(
+        &setup.snapshot,
+        setup.engine.as_ref(),
+        batch,
+        HashMap::new(),
+    )
+    .await?;
+
+    // THEN: the commit contains an upper bound for the clustered value.
+    let adds = read_actions_from_commit(&setup.table_url, snapshot.version(), "add")?;
+    assert_eq!(adds.len(), 1);
+    let stats: Value = serde_json::from_str(adds[0]["stats"].as_str().unwrap())?;
+    assert_eq!(
+        stats[MAX_VALUES]["value"].as_str(),
+        Some(expected_max.as_str())
+    );
+    assert!(expected_max.as_str() >= value.as_str());
+    Ok(())
+}
+
 /// E2E test: create a clustered table with column mapping, write data, and verify that
 /// add.stats in the commit log contains min/max statistics for the clustering columns
 /// (including a nested column).
