@@ -1259,31 +1259,17 @@ pub fn test_read(
 ///
 /// Takes a snapshot and column arrays, constructs a [`RecordBatch`] from the snapshot schema,
 /// opens a transaction, writes the batch as a parquet file, and commits.
-/// Useful for quickly seeding test tables without writing the transaction boilerplate each time.
+/// Keep the returned staging state with the result if the transaction needs to be retried.
 ///
 /// # Example
 ///
 /// ```ignore
 /// let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-/// insert_data(snapshot, &engine, vec![Arc::new(Int32Array::from(vec![1]))]).await?;
+/// let ids = Arc::new(Int32Array::from(vec![1]));
+/// let (result, _) = insert_data(&helper, snapshot, &engine, vec![ids]).await?;
+/// result.unwrap_committed();
 /// ```
-pub async fn insert_data<E: TaskExecutor>(
-    snapshot: Arc<Snapshot>,
-    engine: &Arc<DefaultEngine<E>>,
-    columns: Vec<ArrayRef>,
-) -> Result<CommitResult> {
-    insert_data_in(
-        &delta_kernel::transaction::Imperative::default(),
-        snapshot,
-        engine,
-        columns,
-    )
-    .await
-    .map(|(result, ())| result)
-}
-
-/// Runs [`insert_data`] in the selected mode and returns the staging state for retries.
-pub async fn insert_data_in<M: TransactionTestHelper, E: TaskExecutor>(
+pub async fn insert_data<M: TransactionTestHelper, E: TaskExecutor>(
     helper: &M,
     snapshot: Arc<Snapshot>,
     engine: &Arc<DefaultEngine<E>>,
@@ -1309,7 +1295,7 @@ pub async fn insert_data_and_load<M: TransactionTestHelper, E: TaskExecutor>(
     engine: &Arc<DefaultEngine<E>>,
     columns: Vec<ArrayRef>,
 ) -> Result<SnapshotRef> {
-    let (result, _) = insert_data_in(helper, snapshot, engine, columns).await?;
+    let (result, _) = insert_data(helper, snapshot, engine, columns).await?;
     Ok(result.unwrap_post_commit_snapshot())
 }
 
@@ -1389,21 +1375,12 @@ pub async fn insert_data_with_in<M: TransactionTestHelper, E: TaskExecutor>(
 }
 
 /// Starts a `WRITE` transaction using the passed snapshot.
-pub fn begin_transaction(snapshot: Arc<Snapshot>, engine: &dyn Engine) -> Result<Transaction> {
-    begin_transaction_in(
-        &delta_kernel::transaction::Imperative::default(),
-        snapshot,
-        engine,
-    )
-}
-
-/// Runs [`begin_transaction`] with the selected transaction mode.
-pub fn begin_transaction_in<M: TransactionTestHelper>(
+pub fn begin_transaction<M: TransactionTestHelper>(
     helper: &M,
     snapshot: SnapshotRef,
     engine: &dyn Engine,
 ) -> Result<Transaction<UpdateTable, M>> {
-    begin_transaction_with_in(
+    begin_transaction_with(
         helper,
         snapshot,
         engine,
@@ -1419,27 +1396,7 @@ pub fn begin_transaction_in<M: TransactionTestHelper>(
 ///
 /// Uses `snapshot` as the read state and `engine` for build validation. Returns the built
 /// transaction, or an error if the configured intent is invalid.
-pub fn begin_transaction_with(
-    snapshot: Arc<Snapshot>,
-    engine: &dyn Engine,
-    operation: UpdateTableOperation,
-    engine_info: impl Into<String>,
-    data_change: bool,
-    configure: impl FnOnce(UpdateTableTransactionBuilder) -> UpdateTableTransactionBuilder,
-) -> Result<Transaction> {
-    begin_transaction_with_in(
-        &delta_kernel::transaction::Imperative::default(),
-        snapshot,
-        engine,
-        operation,
-        engine_info,
-        data_change,
-        configure,
-    )
-}
-
-/// Runs [`begin_transaction_with`] with the selected transaction mode.
-pub fn begin_transaction_with_in<M: TransactionTestHelper>(
+pub fn begin_transaction_with<M: TransactionTestHelper>(
     helper: &M,
     snapshot: SnapshotRef,
     engine: &dyn Engine,
@@ -1505,24 +1462,12 @@ impl Committer for TestCatalogCommitter {
 ///
 /// Convenience for the common test pattern of building a fresh snapshot just to start a
 /// transaction, when the snapshot itself is not needed afterward.
-pub fn load_and_begin_transaction(
-    table_url: impl AsRef<str>,
-    engine: &dyn Engine,
-) -> delta_kernel::Result<Transaction> {
-    load_and_begin_transaction_in(
-        &delta_kernel::transaction::Imperative::default(),
-        table_url,
-        engine,
-    )
-}
-
-/// Runs [`load_and_begin_transaction`] with the selected transaction mode.
-pub fn load_and_begin_transaction_in<M: TransactionTestHelper>(
+pub fn load_and_begin_transaction<M: TransactionTestHelper>(
     helper: &M,
     root: impl AsRef<str>,
     engine: &dyn Engine,
 ) -> Result<Transaction<UpdateTable, M>> {
-    begin_transaction_in(helper, Snapshot::builder_for(root).build(engine)?, engine)
+    begin_transaction(helper, Snapshot::builder_for(root).build(engine)?, engine)
 }
 
 /// Loads the latest snapshot from `table_url` and starts a transaction with `operation` and
@@ -1530,27 +1475,7 @@ pub fn load_and_begin_transaction_in<M: TransactionTestHelper>(
 ///
 /// Applies `configure` to the builder and uses `engine` for snapshot loading and build validation.
 /// Returns the built transaction, or propagates snapshot loading and builder validation errors.
-pub fn load_and_begin_transaction_with(
-    table_url: impl AsRef<str>,
-    engine: &dyn Engine,
-    operation: UpdateTableOperation,
-    engine_info: impl Into<String>,
-    data_change: bool,
-    configure: impl FnOnce(UpdateTableTransactionBuilder) -> UpdateTableTransactionBuilder,
-) -> delta_kernel::Result<Transaction> {
-    load_and_begin_transaction_with_in(
-        &delta_kernel::transaction::Imperative::default(),
-        table_url,
-        engine,
-        operation,
-        engine_info,
-        data_change,
-        configure,
-    )
-}
-
-/// Runs [`load_and_begin_transaction_with`] with the selected transaction mode.
-pub fn load_and_begin_transaction_with_in<M: TransactionTestHelper>(
+pub fn load_and_begin_transaction_with<M: TransactionTestHelper>(
     helper: &M,
     root: impl AsRef<str>,
     engine: &dyn Engine,
@@ -1559,7 +1484,7 @@ pub fn load_and_begin_transaction_with_in<M: TransactionTestHelper>(
     data_change: bool,
     configure: impl FnOnce(UpdateTableTransactionBuilder) -> UpdateTableTransactionBuilder,
 ) -> Result<Transaction<UpdateTable, M>> {
-    begin_transaction_with_in(
+    begin_transaction_with(
         helper,
         Snapshot::builder_for(root).build(engine)?,
         engine,
@@ -1955,24 +1880,7 @@ pub fn create_add_files_metadata(
 
 /// Writes a [`RecordBatch`] to a table, commits the transaction, and returns the post-commit
 /// snapshot.
-pub async fn write_batch_to_table(
-    snapshot: &Arc<Snapshot>,
-    engine: &DefaultEngine<impl delta_kernel_default_engine::executor::TaskExecutor>,
-    data: RecordBatch,
-    partition_values: HashMap<String, Scalar>,
-) -> Result<Arc<Snapshot>> {
-    write_batch_to_table_in(
-        &delta_kernel::transaction::Imperative::default(),
-        snapshot,
-        engine,
-        data,
-        partition_values,
-    )
-    .await
-}
-
-/// Runs [`write_batch_to_table`] with the selected transaction mode.
-pub async fn write_batch_to_table_in<M: TransactionTestHelper>(
+pub async fn write_batch_to_table<M: TransactionTestHelper>(
     helper: &M,
     snapshot: &Arc<Snapshot>,
     engine: &DefaultEngine<impl TaskExecutor>,
@@ -2274,24 +2182,7 @@ pub fn read_add_infos(snapshot: &Snapshot, engine: &impl Engine) -> KernelResult
 }
 
 /// Helper to create a table with the given properties, then load and return its snapshot.
-pub fn create_table_and_load_snapshot(
-    table_path: &str,
-    schema: SchemaRef,
-    engine: &dyn Engine,
-    properties: &[(&str, &str)],
-) -> delta_kernel::Result<Arc<Snapshot>> {
-    create_table_and_reload(
-        &delta_kernel::transaction::Imperative::default(),
-        &(),
-        table_path,
-        schema,
-        engine,
-        properties,
-    )
-}
-
-/// Runs [`create_table_and_load_snapshot`] using the engine's object store in either mode.
-pub fn create_table_and_load_snapshot_in<M: TransactionTestHelper>(
+pub fn create_table_and_load_snapshot<M: TransactionTestHelper>(
     helper: &M,
     table_path: &str,
     schema: SchemaRef,
@@ -2299,24 +2190,13 @@ pub fn create_table_and_load_snapshot_in<M: TransactionTestHelper>(
     properties: &[(&str, &str)],
 ) -> Result<SnapshotRef> {
     let state = helper.new_state(engine.get_object_store_for_url(&try_parse_uri(table_path)?));
-    create_table_and_reload(helper, &state, table_path, schema, engine, properties)
-}
-
-fn create_table_and_reload<M: TransactionTestHelper>(
-    helper: &M,
-    state: &M::State,
-    table_path: &str,
-    schema: SchemaRef,
-    engine: &dyn Engine,
-    properties: &[(&str, &str)],
-) -> Result<SnapshotRef> {
     let builder = delta_kernel::transaction::create_table::create_table(
         table_path, schema, "Test/1.0", true, /* data_change */
     )
     .with_table_properties(properties.to_vec());
     let txn = helper.build_txn(builder, engine)?;
     let committed = helper
-        .commit(txn, engine, &FileSystemCommitter, state)?
+        .commit(txn, engine, &FileSystemCommitter, &state)?
         .unwrap_committed();
     let loaded = Snapshot::builder_for(table_path)
         .at_version(committed.commit_version())
@@ -2478,21 +2358,7 @@ pub async fn read_metadata_configuration_from_store(
 
 /// Removes all scan files from the snapshot, commits the transaction, and returns
 /// the parsed remove actions from the resulting commit log.
-pub fn remove_all_and_get_remove_actions(
-    snapshot: &Arc<Snapshot>,
-    table_url: &Url,
-    engine: &impl Engine,
-) -> Result<Vec<serde_json::Value>> {
-    remove_all_and_get_remove_actions_in(
-        &delta_kernel::transaction::Imperative::default(),
-        snapshot,
-        table_url,
-        engine,
-    )
-}
-
-/// Runs [`remove_all_and_get_remove_actions`] with the selected transaction mode.
-pub fn remove_all_and_get_remove_actions_in<M: TransactionTestHelper>(
+pub fn remove_all_and_get_remove_actions<M: TransactionTestHelper>(
     helper: &M,
     snapshot: &Arc<Snapshot>,
     table_url: &Url,
@@ -2552,13 +2418,17 @@ pub fn assert_partition_values(action: &serde_json::Value, key: &str, expected_v
 mod tests {
     use std::sync::Arc;
 
+    use delta_kernel::committer::FileSystemCommitter;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::schema::schema_ref;
-    use delta_kernel::{CancellationTokenRef, Engine, KernelResult};
+    use delta_kernel::{CancellationTokenRef, Engine, FilteredEngineData, KernelResult, Snapshot};
     use delta_kernel_default_engine::DefaultEngineBuilder;
     use rstest::rstest;
 
-    use super::{TestCancellationToken, token_capturing_engine};
+    use super::{
+        TestCancellationToken, TransactionTestHelper, add_file_metadata, begin_transaction,
+        engine_store_setup, test_all_txn_modes, token_capturing_engine,
+    };
 
     #[rstest]
     #[case::json(false)]
@@ -2592,6 +2462,71 @@ mod tests {
             captured.json_token()
         };
         assert!(Arc::ptr_eq(&recorded.unwrap(), &first));
+        Ok(())
+    }
+
+    #[rstest_reuse::apply(test_all_txn_modes)]
+    fn commit_removes_only_selected_files(
+        helper: impl TransactionTestHelper,
+    ) -> delta_kernel::Result<()> {
+        // GIVEN: Two batches of file metadata are staged separately in one create transaction.
+        let (store, engine, root) =
+            engine_store_setup("selection", /* local_directory */ None);
+        let state = helper.new_state(Some(store));
+        let schema = schema_ref! { nullable "id": INTEGER };
+        let mut create = helper.build_txn(
+            delta_kernel::transaction::create_table::create_table(
+                &root, schema, "test", true, /* data_change */
+            ),
+            &engine,
+        )?;
+        for path in ["keep.parquet", "remove.parquet"] {
+            let metadata = add_file_metadata(
+                &create,
+                vec![(
+                    path,
+                    10,      /* size */
+                    1,       /* modification_time */
+                    Some(3), /* num_records */
+                )],
+            )?;
+            helper.stage_file_additions(&mut create, metadata, &state)?;
+        }
+        let snapshot = helper
+            .commit(create, &engine, &FileSystemCommitter, &state)?
+            .unwrap_post_commit_snapshot();
+
+        // WHEN: Select one path for removal regardless of scan batch boundaries or file order.
+        let mut txn = begin_transaction(&helper, snapshot.clone(), &engine)?;
+        let scan = snapshot.scan_builder().build()?;
+        let mut before = Vec::new();
+        for metadata in scan.scan_metadata(&engine)? {
+            let metadata = metadata?;
+            let paths =
+                metadata.visit_scan_files(Vec::new(), |paths, file| paths.push(file.path))?;
+            let selection = paths.iter().map(|path| path == "remove.parquet").collect();
+            let files = metadata.scan_files.apply_selection_vector()?;
+            helper.stage_file_removals(
+                &mut txn,
+                FilteredEngineData::try_new(files, selection)?,
+                &state,
+            )?;
+            before.extend(paths);
+        }
+        helper
+            .commit(txn, &engine, &FileSystemCommitter, &state)?
+            .unwrap_committed();
+
+        // THEN: Both adds were visible before removal and a fresh scan sees only the other path.
+        before.sort();
+        assert_eq!(before, ["keep.parquet", "remove.parquet"]);
+        let reloaded = Snapshot::builder_for(root).build(&engine)?;
+        assert_eq!(reloaded.version(), 1);
+        let mut after = Vec::new();
+        for metadata in reloaded.scan_builder().build()?.scan_metadata(&engine)? {
+            after = metadata?.visit_scan_files(after, |paths, file| paths.push(file.path))?;
+        }
+        assert_eq!(after, ["keep.parquet"]);
         Ok(())
     }
 }
@@ -2644,7 +2579,7 @@ mod transaction_tests {
         // GIVEN: The table and its data files live in the engine's in-memory store.
         let (_, engine, root) = engine_store_setup("retry", None);
         let engine = Arc::new(engine);
-        let snapshot = create_table_and_load_snapshot_in(
+        let snapshot = create_table_and_load_snapshot(
             &helper,
             root.as_str(),
             schema_ref! { nullable "id": INTEGER },

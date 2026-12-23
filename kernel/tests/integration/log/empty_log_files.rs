@@ -14,20 +14,27 @@ use delta_kernel::snapshot::{PublicationWatermark, SnapshotHint, SnapshotHintFre
 use delta_kernel::{FileMeta, LogPath, Snapshot};
 use rstest::rstest;
 use test_utils::log_compaction::write_compaction_from_commits;
+use test_utils::rstest_reuse::apply;
 use test_utils::table_builder::{LogState, TestTableBuilder};
-use test_utils::{add_commit, compacted_log_path_for_versions, delta_path_for_version, read_scan};
+use test_utils::{
+    TransactionTestHelper, add_commit, compacted_log_path_for_versions, delta_path_for_version,
+    read_scan, test_all_txn_modes,
+};
 
 fn simple_schema() -> SchemaRef {
     schema_ref! { nullable "id": INTEGER }
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn snapshot_loads_with_zero_byte_compaction() -> Result<(), Box<dyn std::error::Error>> {
+async fn snapshot_loads_with_zero_byte_compaction(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(2))
         .with_schema(simple_schema())
         .with_data(1, 1)
-        .build()?;
+        .build_in(&helper)?;
 
     table
         .store()
@@ -44,11 +51,12 @@ async fn snapshot_loads_with_zero_byte_compaction() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::empty_noop_compaction(true)]
 #[case::nonempty_compaction_reported_as_zero(false)]
 #[tokio::test(flavor = "multi_thread")]
 async fn snapshot_hint_replays_zero_size_compaction_without_listing(
+    helper: impl TransactionTestHelper,
     #[case] no_op: bool,
     #[values(false, true)] omit_originals: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -57,7 +65,7 @@ async fn snapshot_hint_replays_zero_size_compaction_without_listing(
         .with_log_state(LogState::with_latest_version(4).with_checkpoint_at([1]))
         .with_schema(simple_schema())
         .with_data(1, 2)
-        .build()?;
+        .build_in(&helper)?;
     if no_op {
         for version in 2..=3 {
             add_commit(
@@ -133,13 +141,16 @@ async fn snapshot_hint_replays_zero_size_compaction_without_listing(
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn snapshot_loads_with_zero_byte_commit() -> Result<(), Box<dyn std::error::Error>> {
+async fn snapshot_loads_with_zero_byte_commit(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(1))
         .with_schema(simple_schema())
         .with_data(1, 1)
-        .build()?;
+        .build_in(&helper)?;
 
     table
         .store()
@@ -156,13 +167,16 @@ async fn snapshot_loads_with_zero_byte_commit() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn snapshot_loads_with_zero_byte_checkpoint() -> Result<(), Box<dyn std::error::Error>> {
+async fn snapshot_loads_with_zero_byte_checkpoint(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(2))
         .with_schema(simple_schema())
         .with_data(1, 1)
-        .build()?;
+        .build_in(&helper)?;
 
     table
         .store()
@@ -179,13 +193,16 @@ async fn snapshot_loads_with_zero_byte_checkpoint() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn snapshot_loads_with_zero_byte_crc() -> Result<(), Box<dyn std::error::Error>> {
+async fn snapshot_loads_with_zero_byte_crc(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(1))
         .with_schema(simple_schema())
         .with_data(1, 1)
-        .build()?;
+        .build_in(&helper)?;
 
     table
         .store()

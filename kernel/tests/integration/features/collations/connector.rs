@@ -40,8 +40,10 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::TaskExecutor;
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    into_record_batch, read_add_infos, read_scan, test_table_setup, test_table_setup_mt,
+    TransactionTestHelper, into_record_batch, read_add_infos, read_scan, test_all_txn_modes,
+    test_table_setup, test_table_setup_mt,
 };
 
 use super::{
@@ -273,7 +275,7 @@ fn missing_required_minimum_retains_file() {
 }
 
 /// Skips only with the operation's exact collation (RFC: "Reader Requirements for Collations").
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::matching(Some(SYNTHETIC_ID), true)]
 #[case::missing(None, false)]
 #[case::version_mismatch(Some("test.ASCII_CI.2"), false)]
@@ -281,13 +283,14 @@ fn missing_required_minimum_retains_file() {
 #[case::name_mismatch(Some("test.ASCII_CS.1"), false)]
 #[tokio::test]
 async fn connector_uses_only_exact_operation_collation_stats(
+    helper: impl TransactionTestHelper,
     #[case] stats_id: Option<&'static str>,
     #[case] matching: bool,
     #[values(Operation::Equal, Operation::Greater)] operation: Operation,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let fixture = synthetic_fixture(stats_id, operation);
-    let snapshot = create_fixture(&path, engine.as_ref(), &fixture, &[]).await?;
+    let snapshot = create_fixture(&helper, &path, engine.as_ref(), &fixture, &[]).await?;
     let adds = read_add_infos(&snapshot, engine.as_ref())?;
     let selected: Vec<_> = adds
         .iter()
@@ -399,7 +402,7 @@ fn compound(and: bool) -> Filter {
 }
 
 /// Preserves matches through AND/OR/NOT pushdown (RFC: "Reader Requirements for Collations").
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::comparison(Filter::CaseInsensitiveEqual("alice"), 4)]
 #[case::and(compound(true), 2)]
 #[case::or(compound(false), 4)]
@@ -408,12 +411,13 @@ fn compound(and: bool) -> Filter {
 #[case::not_or(Filter::Not(Box::new(compound(false))), 2)]
 #[tokio::test]
 async fn conservative_predicates_prune_files_without_losing_original_matches(
+    helper: impl TransactionTestHelper,
     #[case] original: Filter,
     #[case] expected_candidates: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let fixture = synthetic_fixture(Some(SYNTHETIC_ID), Operation::Equal);
-    let snapshot = create_fixture(&path, engine.as_ref(), &fixture, &[]).await?;
+    let snapshot = create_fixture(&helper, &path, engine.as_ref(), &fixture, &[]).await?;
     let safe = original.conservative_predicate(false);
     assert!(!safe.references().contains(&column_name!("name")));
     let scan = snapshot
@@ -439,6 +443,7 @@ async fn conservative_predicates_prune_files_without_losing_original_matches(
 /// Creates `fixture` with column mapping mode `mapping` and struct or JSON checkpoint stats, then
 /// checkpoints it if `checkpoint` is set.
 async fn create_checkpointed_fixture(
+    helper: &impl TransactionTestHelper,
     path: &str,
     engine: &DefaultEngine<impl TaskExecutor>,
     fixture: &CollationTable,
@@ -459,7 +464,7 @@ async fn create_checkpointed_fixture(
     if matches!(checkpoint, Some(CheckpointSpec::V2(_))) {
         properties.push(("delta.feature.v2Checkpoint", "supported"));
     }
-    let snapshot = create_fixture(path, engine, fixture, &properties).await?;
+    let snapshot = create_fixture(helper, path, engine, fixture, &properties).await?;
     if let Some(checkpoint) = checkpoint {
         snapshot.checkpoint(engine, Some(checkpoint))?;
     }
@@ -467,7 +472,7 @@ async fn create_checkpointed_fixture(
 }
 
 /// Skips only with the predicate's exact collation (RFC: "Reader Requirements for Collations").
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::commits("none", None, true, SYNTHETIC_ID)]
 #[case::json_stats_v1_checkpoint("none", Some(CheckpointSpec::V1), false, SYNTHETIC_ID)]
 #[case::name_mapped_v1_checkpoint("name", Some(CheckpointSpec::V1), true, SYNTHETIC_ID)]
@@ -488,6 +493,7 @@ async fn create_checkpointed_fixture(
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opaque_predicates_prune_files_by_requested_collation_bounds_without_losing_matches(
+    helper: impl TransactionTestHelper,
     #[case] mapping: &str,
     #[case] checkpoint: Option<CheckpointSpec>,
     #[case] struct_stats: bool,
@@ -521,6 +527,7 @@ async fn opaque_predicates_prune_files_by_requested_collation_bounds_without_los
         }),
     ));
     let snapshot = create_checkpointed_fixture(
+        &helper,
         &path,
         engine.as_ref(),
         &fixture,
@@ -678,7 +685,7 @@ fn declarative_metadata_column(
 }
 
 /// A connector that skips files from scan metadata needs the bounds in `stats_parsed`.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::commits("none", None, true)]
 #[case::json_stats_v1_checkpoint("none", Some(CheckpointSpec::V1), false)]
 #[case::name_mapped_v1_checkpoint("name", Some(CheckpointSpec::V1), true)]
@@ -698,6 +705,7 @@ fn declarative_metadata_column(
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scan_metadata_returns_requested_collation_bounds_with_struct_stats(
+    helper: impl TransactionTestHelper,
     #[case] mapping: &str,
     #[case] checkpoint: Option<CheckpointSpec>,
     #[case] struct_stats: bool,
@@ -716,6 +724,7 @@ async fn scan_metadata_returns_requested_collation_bounds_with_struct_stats(
         .files
         .insert(0, (simple_batch(vec![8], vec!["ALICE"]), None));
     let snapshot = create_checkpointed_fixture(
+        &helper,
         &path,
         engine.as_ref(),
         &fixture,
@@ -764,12 +773,13 @@ async fn scan_metadata_returns_requested_collation_bounds_with_struct_stats(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::commits(None, SYNTHETIC_ID)]
 #[case::checkpoint(Some(CheckpointSpec::V1), SYNTHETIC_ID)]
 #[case::checkpoint_bounds_under_another_version(Some(CheckpointSpec::V1), "test.ASCII_CI.2")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scan_metadata_returns_collation_bounds_only_in_json_stats_with_json_and_struct_stats(
+    helper: impl TransactionTestHelper,
     #[case] checkpoint: Option<CheckpointSpec>,
     #[case] stats_id: &'static str,
     #[values(false, true)] with_predicate: bool,
@@ -779,6 +789,7 @@ async fn scan_metadata_returns_collation_bounds_only_in_json_stats_with_json_and
     let (_temp, path, engine) = test_table_setup_mt()?;
     let fixture = synthetic_fixture(Some(stats_id), Operation::Equal);
     let snapshot = create_checkpointed_fixture(
+        &helper,
         &path,
         engine.as_ref(),
         &fixture,
@@ -838,9 +849,10 @@ async fn scan_metadata_returns_collation_bounds_only_in_json_stats_with_json_and
 
 /// Only the first file matches `charlie` ignoring case, and its binary bounds, which end at
 /// `Charlie`, would skip it.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opaque_predicate_on_a_nested_column_prunes_files_by_its_nested_bounds(
+    helper: impl TransactionTestHelper,
     #[values("none", "name", "id")] mapping: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     const LCASE: &str = "spark.UTF8_LCASE.75.1";
@@ -848,7 +860,7 @@ async fn opaque_predicate_on_a_nested_column_prunes_files_by_its_nested_bounds(
     let (_temp, path, engine) = test_table_setup_mt()?;
     let fixture = generated_table(true, &["first", "last", "email"]);
     let properties = [("delta.columnMapping.mode", mapping)];
-    let snapshot = create_fixture(&path, engine.as_ref(), &fixture, &properties).await?;
+    let snapshot = create_fixture(&helper, &path, engine.as_ref(), &fixture, &properties).await?;
     // WHEN: a scan requests those bounds by the column's logical name.
     let first_name = column_name!("name.first");
     let predicate = AsciiCaseInsensitive::predicate(
@@ -868,14 +880,16 @@ async fn opaque_predicate_on_a_nested_column_prunes_files_by_its_nested_bounds(
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn opaque_predicates_prune_checkpoint_sidecar_files() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn opaque_predicates_prune_checkpoint_sidecar_files(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a V2 checkpoint with one sidecar per data file.
     let (_temp, path, engine) = test_table_setup_mt()?;
     let fixture = synthetic_fixture(Some(SYNTHETIC_ID), Operation::Equal);
     let properties = [("delta.feature.v2Checkpoint", "supported")];
-    let snapshot = create_fixture(&path, engine.as_ref(), &fixture, &properties).await?;
+    let snapshot = create_fixture(&helper, &path, engine.as_ref(), &fixture, &properties).await?;
     let sidecars = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
         file_actions_per_sidecar_hint: Some(1),
     });
@@ -900,13 +914,15 @@ async fn opaque_predicates_prune_checkpoint_sidecar_files() -> Result<(), Box<dy
 }
 
 /// These scans read no collation bounds, so the predicate has none to skip files with.
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn opaque_predicate_keeps_every_file_in_table_changes_and_incremental_scans()
--> Result<(), Box<dyn std::error::Error>> {
+async fn opaque_predicate_keeps_every_file_in_table_changes_and_incremental_scans(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let fixture = synthetic_fixture(Some(SYNTHETIC_ID), Operation::Equal);
     let properties = [("delta.enableChangeDataFeed", "true")];
-    let snapshot = create_fixture(&path, engine.as_ref(), &fixture, &properties).await?;
+    let snapshot = create_fixture(&helper, &path, engine.as_ref(), &fixture, &properties).await?;
     let predicate = Arc::new(Filter::CaseInsensitiveEqual("alice").kernel_predicate());
     // GIVEN: a table scan that requests the bounds skips files for this predicate.
     let stats =

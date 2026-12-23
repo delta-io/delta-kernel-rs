@@ -982,6 +982,7 @@ mod tests {
         let (store, engine, root) = test_utils::engine_store_setup("ffi_dv_commit", None);
         let engine = Arc::new(engine);
         let snapshot = test_utils::create_table_and_load_snapshot(
+            &delta_kernel::transaction::Imperative::default(),
             root.as_str(),
             schema_ref! { nullable "id": INTEGER },
             engine.as_ref(),

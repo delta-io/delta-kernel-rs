@@ -17,9 +17,12 @@ use delta_kernel::table_features::{
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{DeltaErrorCondition, KernelResult};
+use rstest::rstest;
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    assert_result_delta_error, assert_result_error_with_message, cm_properties,
-    multiple_file_schema, nested_file_schema, test_table_setup, top_level_file_schema,
+    TransactionTestHelper, assert_result_delta_error, assert_result_error_with_message,
+    cm_properties, multiple_file_schema, nested_file_schema, test_all_txn_modes, test_table_setup,
+    top_level_file_schema,
 };
 
 /// A schema with a single `file` column held in an array.
@@ -58,8 +61,9 @@ fn assert_file_protocol(snapshot: &Snapshot) {
 }
 
 /// File schema auto-enables fileType-preview across schema shapes and column mapping modes.
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 fn test_create_table_with_file(
+    helper: impl TransactionTestHelper,
     #[values(
         top_level_file_schema(),
         nested_file_schema(),
@@ -70,15 +74,21 @@ fn test_create_table_with_file(
     schema: Arc<StructType>,
     #[values("none", "name", "id")] cm_mode: &str,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    let _ = create_table(&table_path, schema.clone(), "Test/1.0", true)
-        .with_table_properties(cm_properties(cm_mode))
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema.clone(), "Test/1.0", true)
+            .with_table_properties(cm_properties(cm_mode)),
+        engine.as_ref(),
+    )?;
+    let post = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    assert_eq!(post.table_configuration(), snapshot.table_configuration());
 
     assert_file_protocol(&snapshot);
 
@@ -110,8 +120,11 @@ fn test_create_table_with_file(
 }
 
 /// A schema without file columns should not add either file feature.
-#[test]
-fn test_create_table_no_file_no_feature() -> delta_kernel::Result<()> {
+#[apply(test_all_txn_modes)]
+fn test_create_table_no_file_no_feature(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! {
@@ -119,12 +132,17 @@ fn test_create_table_no_file_no_feature() -> delta_kernel::Result<()> {
         nullable "name": STRING,
     };
 
-    let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .build(engine.as_ref())?
-        .commit(engine.as_ref(), &FileSystemCommitter)?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true),
+        engine.as_ref(),
+    )?;
+    let post = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    assert_eq!(post.table_configuration(), snapshot.table_configuration());
 
     let table_config = snapshot.table_configuration();
     for feature in [TableFeature::FileType, TableFeature::FileTypePreview] {
@@ -138,18 +156,24 @@ fn test_create_table_no_file_no_feature() -> delta_kernel::Result<()> {
 }
 
 /// A `file` cannot be a map key (it is not comparable), including inside a key type.
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[case::file_key(MapType::new(DataType::file_type(), DataType::STRING, true))]
 #[case::array_of_file_key(MapType::new(
     ArrayType::new(DataType::file_type(), true),
     DataType::STRING,
     true
 ))]
-fn test_create_table_file_map_key_rejected(#[case] map: MapType) -> KernelResult<()> {
+fn test_create_table_file_map_key_rejected(
+    helper: impl TransactionTestHelper,
+    #[case] map: MapType,
+) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = Arc::new(StructType::try_new([StructField::nullable("col", map)])?);
 
-    let result = create_table(&table_path, schema, "Test/1.0", true).build(engine.as_ref());
+    let result = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true),
+        engine.as_ref(),
+    );
 
     assert_result_error_with_message(result, "map key");
 
@@ -158,13 +182,17 @@ fn test_create_table_file_map_key_rejected(#[case] map: MapType) -> KernelResult
 
 /// Partitioning on a file column is rejected (a `file` value is a group and has no partition-value
 /// serialization).
-#[test]
-fn test_create_table_file_partitioning_rejected() -> KernelResult<()> {
+#[apply(test_all_txn_modes)]
+fn test_create_table_file_partitioning_rejected(
+    helper: impl TransactionTestHelper,
+) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    let result = create_table(&table_path, top_level_file_schema(), "Test/1.0", true)
-        .with_data_layout(DataLayout::partitioned(["col"]))
-        .build(engine.as_ref());
+    let result = helper.build_txn(
+        create_table(&table_path, top_level_file_schema(), "Test/1.0", true)
+            .with_data_layout(DataLayout::partitioned(["col"])),
+        engine.as_ref(),
+    );
 
     let delta_kernel::Error::Delta(error) = result.unwrap_err() else {
         panic!("expected Delta error")
@@ -177,13 +205,17 @@ fn test_create_table_file_partitioning_rejected() -> KernelResult<()> {
 }
 
 /// Clustering on a file column is rejected (a `file` value is not a comparable type).
-#[test]
-fn test_create_table_file_clustering_rejected() -> KernelResult<()> {
+#[apply(test_all_txn_modes)]
+fn test_create_table_file_clustering_rejected(
+    helper: impl TransactionTestHelper,
+) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    let result = create_table(&table_path, top_level_file_schema(), "Test/1.0", true)
-        .with_data_layout(DataLayout::clustered(["col"]))
-        .build(engine.as_ref());
+    let result = helper.build_txn(
+        create_table(&table_path, top_level_file_schema(), "Test/1.0", true)
+            .with_data_layout(DataLayout::clustered(["col"])),
+        engine.as_ref(),
+    );
 
     assert_result_delta_error(
         result,

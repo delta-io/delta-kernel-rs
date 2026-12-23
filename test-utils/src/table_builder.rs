@@ -1519,7 +1519,7 @@ async fn write_data_commit<E: TaskExecutor>(
         .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
 
     let state = helper.new_state(engine.get_object_store_for_url(snapshot.table_root()));
-    let mut txn = crate::begin_transaction_in(helper, snapshot, engine)?;
+    let mut txn = crate::begin_transaction(helper, snapshot, engine)?;
     let write_state = txn.write_state()?;
 
     let partition_set: HashSet<&str> = partition_columns.iter().map(String::as_str).collect();
@@ -1980,6 +1980,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::test_all_txn_modes;
 
     #[test]
     fn test_basic_build() -> delta_kernel::Result<()> {
@@ -2005,11 +2006,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_commits_only() -> delta_kernel::Result<()> {
+    #[rstest_reuse::apply(test_all_txn_modes)]
+    fn test_commits_only(helper: impl TransactionTestHelper) -> delta_kernel::Result<()> {
         let table = TestTableBuilder::new()
             .with_log_state(LogState::with_latest_version(2))
-            .build()?;
+            .build_in(&helper)?;
         let engine = table.engine();
         let snap = Snapshot::builder_for(table.table_root()).build(&engine)?;
         assert_eq!(snap.version(), 2);
@@ -2322,19 +2323,23 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_scan_with_data() -> delta_kernel::Result<()> {
+    #[rstest_reuse::apply(test_all_txn_modes)]
+    fn test_scan_with_data(helper: impl TransactionTestHelper) -> delta_kernel::Result<()> {
+        // GIVEN: Each data commit stages two independent Parquet writes.
         let table = TestTableBuilder::new()
-            .with_log_state(LogState::with_latest_version(1))
-            .with_data(2, 5)
-            .build()?;
-        let engine: Arc<dyn delta_kernel::Engine> =
-            Arc::new(DefaultEngineBuilder::new(table.store().clone()).build());
+            .with_log_state(LogState::with_latest_version(2))
+            .with_data(2 /* files_per_commit */, 5 /* rows_per_file */)
+            .build_in(&helper)?;
+        let engine = Arc::new(table.engine());
+
+        // WHEN: A fresh snapshot reads the table after the staging executors have been dropped.
         let snap = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
         let scan = snap.scan_builder().build()?;
         let batches = crate::read_scan(&scan, engine)?;
+
+        // THEN: Both writes from each commit are visible.
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total, 10);
+        assert_eq!(total, 20);
         Ok(())
     }
 
