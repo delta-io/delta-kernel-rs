@@ -210,7 +210,7 @@ async fn live_create_table(helper: impl TransactionTestHelper) {
                 table_root.as_str(),
                 schema,
                 "delta-kernel-rs-live-test",
-                true,
+                true, /* data_change */
             )
             .with_table_properties(disk_props)
             .with_data_layout(DataLayout::Clustered {
@@ -303,19 +303,19 @@ async fn live_create_table(helper: impl TransactionTestHelper) {
         resp.table_id.clone(),
         TableIdentifier::new(catalog.clone(), schema_name.clone(), name.to_string()),
     ));
-    insert_data_with_in(
+    let (result, _) = insert_data_with_in(
         &helper,
         snapshot,
         &engine,
         vec![id_col, name_col, address_col],
         append_committer,
         "WRITE",
-        true,
-        false,
+        true,  /* data_change */
+        false, /* is_blind_append */
     )
     .await
-    .expect("append failed")
-    .unwrap_committed();
+    .expect("append failed");
+    result.unwrap_committed();
 
     let post = uc_client
         .load_table(&catalog, &schema_name, name)

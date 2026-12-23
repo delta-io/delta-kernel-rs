@@ -129,9 +129,11 @@ fn commit<M: TransactionTestHelper>(
 ) -> Result<Arc<Snapshot>, TestError> {
     let state = helper.new_state(None);
     let txn = helper.build_txn(
-        snapshot
-            .clone()
-            .update_table(UpdateTableOperation::Write, "test-engine", true),
+        snapshot.clone().update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        ),
         engine,
     )?;
     Ok(helper
@@ -397,9 +399,11 @@ async fn test_insert_without_publish_hits_limit(
     // Next insert should fail with MaxUnpublishedCommitsExceeded
     let committer = uc_committer(&update_table_client);
     let txn = helper.build_txn(
-        snapshot
-            .clone()
-            .update_table(UpdateTableOperation::Write, "test-engine", true),
+        snapshot.clone().update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        ),
         &engine,
     )?;
     let err = helper.commit(txn, &engine, &committer, &state).unwrap_err();
@@ -678,8 +682,13 @@ async fn test_append_scan_back_and_incremental_read(
 
     // v0 create: writes 000.json directly to storage, does not call the catalog.
     let txn = helper.build_txn(
-        create_table(table_uri.as_str(), schema, "delta-kernel-uc-test", true)
-            .with_table_properties(get_required_properties_for_disk(TABLE_ID)),
+        create_table(
+            table_uri.as_str(),
+            schema,
+            "delta-kernel-uc-test",
+            true, /* data_change */
+        )
+        .with_table_properties(get_required_properties_for_disk(TABLE_ID)),
         engine.as_ref(),
     )?;
     helper
@@ -699,18 +708,18 @@ async fn test_append_scan_back_and_incremental_read(
     // v1 append: 3 rows.
     let id_col: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
     let val_col: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
-    insert_data_with_in(
+    let (result, _) = insert_data_with_in(
         &helper,
         snap_v0,
         &engine,
         vec![id_col, val_col],
         Box::new(uc_committer(&client)),
         "WRITE",
-        true,
-        false,
+        true,  /* data_change */
+        false, /* is_blind_append */
     )
-    .await?
-    .unwrap_committed();
+    .await?;
+    result.unwrap_committed();
 
     let snap_v1 = build_snapshot(&client, &engine, &table_uri)?;
     assert_eq!(snap_v1.version(), 1);
@@ -737,18 +746,18 @@ async fn test_append_scan_back_and_incremental_read(
     // Append 2 rows. A scan at v2 should see 5 rows.
     let id_col: ArrayRef = Arc::new(Int32Array::from(vec![4, 5]));
     let val_col: ArrayRef = Arc::new(StringArray::from(vec!["d", "e"]));
-    insert_data_with_in(
+    let (result, _) = insert_data_with_in(
         &helper,
         snap_v1,
         &engine,
         vec![id_col, val_col],
         Box::new(uc_committer(&client)),
         "WRITE",
-        true,
-        false,
+        true,  /* data_change */
+        false, /* is_blind_append */
     )
-    .await?
-    .unwrap_committed();
+    .await?;
+    result.unwrap_committed();
 
     let snap_v2 = build_snapshot(&client, &engine, &table_uri)?;
     assert_eq!(snap_v2.version(), 2);
