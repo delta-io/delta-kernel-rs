@@ -73,6 +73,35 @@ controls reuse and defaults to 24 hours. Kernel caps a configured age at the sma
 checkpoint/log retention minus six hours. Both retentions must be at least 48 hours
 for reuse. The margin assumes stable retention settings and accurate timestamps.
 
+For a consolidation recommendation, read the summary and pass the same sidecar options
+that the writer will use. The helper performs no additional I/O, considers base counts
+only, and returns `Full` or `PreferIncremental`. It recommends full construction when
+packing could approximately halve the sidecar count. Writer eligibility checks still apply.
+
+For structured collation statistics, Kernel compares the schema selected from the first active
+tail Add with the base sidecar schema. A mismatch declines reuse. A tail without active Adds
+can retain the inherited statistics schema.
+
+```rust,no_run
+# extern crate delta_kernel;
+# use delta_kernel::{Engine, SnapshotRef};
+use delta_kernel::checkpoint::{
+    CheckpointMode, CheckpointSpec, SidecarOptions, V2CheckpointOptions,
+};
+# fn checkpoint(snapshot: &SnapshotRef, engine: &dyn Engine) -> delta_kernel::Result<()> {
+let sidecar_options = SidecarOptions::default();
+let summary = snapshot.reader().get_checkpoint_summary(engine)?;
+let mode = CheckpointMode::recommend(summary.as_deref(), &sidecar_options);
+let spec = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions {
+    sidecars: Some(sidecar_options),
+    mode,
+    ..Default::default()
+});
+snapshot.checkpoint(engine, &spec)?;
+# Ok(())
+# }
+```
+
 A successful write returns an updated snapshot. A skip or an existing checkpoint returns
 the original snapshot. I/O failures propagate as errors. Custom engines need the appropriate
 Parquet and JSON writers and `StorageHandler::head` for size verification.
