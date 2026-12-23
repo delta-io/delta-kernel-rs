@@ -269,6 +269,17 @@ class InlineReviewTest(unittest.TestCase):
             with self.subTest(requirement=requirement):
                 self.assertIn(requirement, instructions)
 
+    def test_maintainer_prompt_includes_naming_consistency_checks(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        for agent in ("maintainer-claude-reviewer", "maintainer-codex-reviewer"):
+            with self.subTest(agent=agent):
+                instructions = " ".join(
+                    _configured_prompt(reviewer_dir / f"agents/{agent}/config.yaml").split()
+                )
+                self.assertEqual(
+                    instructions.count("### rule_16: misleading names and partial renames"), 1
+                )
+
     def test_error_reviewer_is_registered_with_capacity_for_the_primary_roster(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
         config = yaml.safe_load((reviewer_dir / "config.yaml").read_text())
