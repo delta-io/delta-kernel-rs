@@ -4211,11 +4211,7 @@ mod tests {
         // handle is built directly because snapshot loading rejects unrecognized reader features,
         // so no snapshot could carry one.
         let reader = ["futureReaderFeature"];
-        let writer = [
-            "futureReaderFeature",
-            "icebergWriterCompatV3",
-            "appendOnly",
-        ];
+        let writer = ["futureReaderFeature", "icebergWriterCompatV3", "appendOnly"];
         let protocol = Protocol::try_new(
             3, /* min_reader_version */
             7, /* min_writer_version */
