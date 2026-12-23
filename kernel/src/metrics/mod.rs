@@ -61,14 +61,16 @@
 //!
 //! # Handler Metrics
 //!
-//! Metered handlers report storage operations and JSON and Parquet reads.
+//! Metered handlers report storage operations and JSON and Parquet reads and writes.
 //! Storage iterators report on drop. JSON and Parquet iterators report on exhaustion or drop.
 //! Calls that fail to create an iterator emit no handler event. Other storage calls report
 //! when they return. The events are
 //! `StorageListCompleted` / `StorageReadCompleted` / `StorageCopyCompleted` /
 //! `StorageHeadCompleted` / `StoragePutCompleted` / `StorageDeleteCompleted` for storage,
 //! `JsonReadCompleted` for `JsonHandler::read_json_files`, and `ParquetReadCompleted`
-//! for `ParquetHandler::read_parquet_files`. `DefaultEngine` wraps its three handlers
+//! for `ParquetHandler::read_parquet_files`. `JsonWriteCompleted` and `ParquetWriteCompleted`
+//! report file sizes on success and elapsed time on every return.
+//! `DefaultEngine` wraps its three handlers
 //! in [`MeteredStorageHandler`], [`MeteredJsonHandler`], and [`MeteredParquetHandler`]
 //! at construction; any other engine gets the same coverage by wrapping its [`Engine`]
 //! in [`MeteredDeltaEngine`].
@@ -111,15 +113,15 @@ pub use events::{
     CheckpointWriteSuccess, ChecksumWriteFailure, ChecksumWriteOutcome,
     ChecksumWriteResolutionMode, ChecksumWriteSuccess, CommitFailureReason, CrcReadFailure,
     CrcReadFailureReason, CrcReadSuccess, DomainMetadataLoadSuccess, JsonReadCompleted,
-    LastCheckpointReadCompleted, LastCheckpointReadOutcome, LogSegmentLoadFailure,
-    LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricEvent, MetricId,
-    ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
-    ProtocolMetadataSource, PublishCompleted, PublishOutcome, PublishPhaseMetrics,
-    PublishPhaseOutcome, ScanMetadataCompleted, SetTransactionLoadSuccess, SnapshotBuildFailure,
-    SnapshotBuildSuccess, SnapshotLoadMetricContext, SnapshotLoadType, StorageCopyCompleted,
-    StorageDeleteCompleted, StorageHeadCompleted, StorageListCompleted, StoragePutCompleted,
-    StorageReadCompleted, TableType, TransactionCommitFailure, TransactionCommitSuccess,
-    emit_json_read_completed, emit_parquet_read_completed,
+    JsonWriteCompleted, LastCheckpointReadCompleted, LastCheckpointReadOutcome,
+    LogSegmentLoadFailure, LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricEvent,
+    MetricId, ParquetReadCompleted, ParquetWriteCompleted, ProtocolMetadataLoadFailure,
+    ProtocolMetadataLoadSuccess, ProtocolMetadataSource, PublishCompleted, PublishOutcome,
+    PublishPhaseMetrics, PublishPhaseOutcome, ScanMetadataCompleted, SetTransactionLoadSuccess,
+    SnapshotBuildFailure, SnapshotBuildSuccess, SnapshotLoadMetricContext, SnapshotLoadType,
+    StorageCopyCompleted, StorageDeleteCompleted, StorageHeadCompleted, StorageListCompleted,
+    StoragePutCompleted, StorageReadCompleted, TableType, TransactionCommitFailure,
+    TransactionCommitSuccess, emit_json_read_completed, emit_parquet_read_completed,
 };
 use events::{StorageOp, emit_storage_span};
 pub(crate) use events::{

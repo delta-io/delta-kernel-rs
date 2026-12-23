@@ -790,6 +790,24 @@ pub struct ParquetReadCompleted {
     pub bytes_read: u64,
 }
 
+/// A JSON handler write returned success or an error.
+#[repr(C)]
+pub struct JsonWriteCompleted {
+    pub ctx: MetricContext,
+    pub duration_ns: u64,
+    /// File size on success, including Some(0) for an empty file. None means the write failed.
+    pub bytes_written: OptionalValue<u64>,
+}
+
+/// A Parquet handler write returned success or an error.
+#[repr(C)]
+pub struct ParquetWriteCompleted {
+    pub ctx: MetricContext,
+    pub duration_ns: u64,
+    /// File size on success, including Some(0) for an empty file. None means the write failed.
+    pub bytes_written: OptionalValue<u64>,
+}
+
 /// A scan metadata operation completed. See [`delta_kernel::metrics::ScanMetadataCompleted`] for
 /// field semantics.
 #[repr(C)]
@@ -903,6 +921,8 @@ pub enum MetricEvent {
     StoragePutCompleted(StoragePutCompleted),
     /// A storage deletion returned success or an error.
     StorageDeleteCompleted(StorageDeleteCompleted),
+    JsonWriteCompleted(JsonWriteCompleted),
+    ParquetWriteCompleted(ParquetWriteCompleted),
 }
 
 fn duration_ns(duration: std::time::Duration) -> u64 {
@@ -1147,6 +1167,24 @@ impl MetricEvent {
                 ctx: ctx.into(),
                 resolution_mode: (*resolution_mode).into(),
                 duration_ns: duration_ns(*duration),
+            }),
+            K::JsonWriteCompleted(kernel::JsonWriteCompleted {
+                ctx,
+                duration,
+                bytes_written,
+            }) => Self::JsonWriteCompleted(JsonWriteCompleted {
+                ctx: ctx.into(),
+                duration_ns: duration_ns(*duration),
+                bytes_written: (*bytes_written).into(),
+            }),
+            K::ParquetWriteCompleted(kernel::ParquetWriteCompleted {
+                ctx,
+                duration,
+                bytes_written,
+            }) => Self::ParquetWriteCompleted(ParquetWriteCompleted {
+                ctx: ctx.into(),
+                duration_ns: duration_ns(*duration),
+                bytes_written: (*bytes_written).into(),
             }),
             K::JsonReadCompleted(kernel::JsonReadCompleted {
                 ctx,
@@ -2000,6 +2038,46 @@ mod tests {
             };
             assert_eq!(event.resolution_mode, expected_mode);
             assert_eq!(event.duration_ns, expected_duration_ns);
+        });
+    }
+
+    #[rstest]
+    #[case::nonempty(Some(42))]
+    #[case::empty(Some(0))]
+    #[case::failure(None)]
+    fn from_kernel_file_writes_preserve_size_and_outcome(#[case] bytes_written: Option<u64>) {
+        // GIVEN: A successful or failed write with a measured duration.
+        let id = kernel::MetricId::new();
+        let duration = Duration::from_nanos(17);
+
+        // WHEN: The FFI maps each file format to its own event.
+        let json = kernel::MetricEvent::JsonWriteCompleted(kernel::JsonWriteCompleted {
+            ctx: kernel::MetricContext::new(id),
+            duration,
+            bytes_written,
+        });
+        let parquet = kernel::MetricEvent::ParquetWriteCompleted(kernel::ParquetWriteCompleted {
+            ctx: kernel::MetricContext::new(id),
+            duration,
+            bytes_written,
+        });
+
+        // THEN: Both payloads retain the operation ID, duration and success of an empty write.
+        with_ffi_event(&json, |ffi| {
+            let MetricEvent::JsonWriteCompleted(e) = ffi else {
+                panic!("expected JsonWriteCompleted");
+            };
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
+            assert_eq!(e.duration_ns, 17);
+            assert_eq!(e.bytes_written, OptionalValue::from(bytes_written));
+        });
+        with_ffi_event(&parquet, |ffi| {
+            let MetricEvent::ParquetWriteCompleted(e) = ffi else {
+                panic!("expected ParquetWriteCompleted");
+            };
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
+            assert_eq!(e.duration_ns, 17);
+            assert_eq!(e.bytes_written, OptionalValue::from(bytes_written));
         });
     }
 

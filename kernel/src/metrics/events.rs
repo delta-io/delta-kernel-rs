@@ -168,6 +168,8 @@ pub enum MetricEvent {
     CheckpointWriteFailure(CheckpointWriteFailure),
     ChecksumWriteSuccess(ChecksumWriteSuccess),
     ChecksumWriteFailure(ChecksumWriteFailure),
+    JsonWriteCompleted(JsonWriteCompleted),
+    ParquetWriteCompleted(ParquetWriteCompleted),
     JsonReadCompleted(JsonReadCompleted),
     ParquetReadCompleted(ParquetReadCompleted),
     ScanMetadataCompleted(ScanMetadataCompleted),
@@ -204,6 +206,8 @@ impl MetricEvent {
             Self::CheckpointWriteFailure(event) => &event.ctx,
             Self::ChecksumWriteSuccess(event) => &event.ctx,
             Self::ChecksumWriteFailure(event) => &event.ctx,
+            Self::JsonWriteCompleted(event) => &event.ctx,
+            Self::ParquetWriteCompleted(event) => &event.ctx,
             Self::JsonReadCompleted(event) => &event.ctx,
             Self::ParquetReadCompleted(event) => &event.ctx,
             Self::ScanMetadataCompleted(event) => &event.ctx,
@@ -248,6 +252,8 @@ impl MetricEvent {
             | Self::ScanMetadataCompleted(_)
             | Self::ScanPlanGenerationCompleted(_)
             | Self::DeclarativeCheckpointWriteCompleted(_)
+            | Self::JsonWriteCompleted(_)
+            | Self::ParquetWriteCompleted(_)
             | Self::StorageListCompleted(_)
             | Self::StorageReadCompleted(_)
             | Self::StorageHeadCompleted(_)
@@ -286,6 +292,8 @@ impl MetricEvent {
                 Err(DeclarativeCheckpointWriteReport::SPAN_NAME)
             }
             Self::ScanMetadataCompleted(_) => Err(ScanMetadataCompleted::SPAN_NAME),
+            Self::JsonWriteCompleted(_) => Err(JsonWriteCompleted::SPAN_NAME),
+            Self::ParquetWriteCompleted(_) => Err(ParquetWriteCompleted::SPAN_NAME),
             Self::JsonReadCompleted(_) => Err(JsonReadCompleted::SPAN_NAME),
             Self::ParquetReadCompleted(_) => Err(ParquetReadCompleted::SPAN_NAME),
             Self::StorageListCompleted(_)
@@ -329,6 +337,8 @@ impl MetricEvent {
                 Err(DeclarativeCheckpointWriteReport::SPAN_NAME)
             }
             Self::ScanMetadataCompleted(_) => Err(ScanMetadataCompleted::SPAN_NAME),
+            Self::JsonWriteCompleted(_) => Err(JsonWriteCompleted::SPAN_NAME),
+            Self::ParquetWriteCompleted(_) => Err(ParquetWriteCompleted::SPAN_NAME),
             Self::JsonReadCompleted(_) => Err(JsonReadCompleted::SPAN_NAME),
             Self::ParquetReadCompleted(_) => Err(ParquetReadCompleted::SPAN_NAME),
             Self::StorageListCompleted(_)
@@ -484,6 +494,8 @@ impl MetricEvent {
             | Self::ScanMetadataCompleted(_)
             | Self::ScanPlanGenerationCompleted(_)
             | Self::DeclarativeCheckpointWriteCompleted(_)
+            | Self::JsonWriteCompleted(_)
+            | Self::ParquetWriteCompleted(_)
             | Self::StorageListCompleted(_)
             | Self::StorageReadCompleted(_)
             | Self::StorageHeadCompleted(_)
@@ -522,6 +534,8 @@ impl fmt::Display for MetricEvent {
             Self::CheckpointWriteFailure(e) => e.fmt(f),
             Self::ChecksumWriteSuccess(e) => e.fmt(f),
             Self::ChecksumWriteFailure(e) => e.fmt(f),
+            Self::JsonWriteCompleted(e) => e.fmt(f),
+            Self::ParquetWriteCompleted(e) => e.fmt(f),
             Self::JsonReadCompleted(e) => e.fmt(f),
             Self::ParquetReadCompleted(e) => e.fmt(f),
             Self::ScanMetadataCompleted(e) => e.fmt(f),
@@ -2270,6 +2284,124 @@ impl fmt::Display for ParquetReadCompleted {
     }
 }
 
+/// One JSON handler write, including serialization and storage access.
+#[derive(Debug, Clone)]
+pub struct JsonWriteCompleted {
+    pub ctx: MetricContext,
+    /// Elapsed time until the handler returned, including errors.
+    pub duration: Duration,
+    /// File size on success, including `Some(0)` for an empty file. `None` means the handler
+    /// returned `Err`.
+    pub bytes_written: Option<u64>,
+}
+
+impl JsonWriteCompleted {
+    pub(super) const SPAN_NAME: &'static str = "json_write_completed";
+
+    pub(super) fn from_attrs(attrs: &Attributes<'_>) -> Self {
+        let mut write = FileWriteAttrs::default();
+        attrs.record(&mut write);
+        Self {
+            ctx: MetricContext::from_attrs(attrs),
+            duration: Duration::from_nanos(write.duration_ns),
+            bytes_written: write.bytes_written,
+        }
+    }
+}
+
+impl fmt::Display for JsonWriteCompleted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "JsonWriteCompleted(duration={:?}, bytes_written={:?})",
+            self.duration, self.bytes_written
+        )
+    }
+}
+
+/// One Parquet handler write, including serialization and storage access.
+#[derive(Debug, Clone)]
+pub struct ParquetWriteCompleted {
+    pub ctx: MetricContext,
+    /// Elapsed time until the handler returned, including errors.
+    pub duration: Duration,
+    /// File size on success, including `Some(0)` for an empty file. `None` means the handler
+    /// returned `Err`.
+    pub bytes_written: Option<u64>,
+}
+
+impl ParquetWriteCompleted {
+    pub(super) const SPAN_NAME: &'static str = "parquet_write_completed";
+
+    pub(super) fn from_attrs(attrs: &Attributes<'_>) -> Self {
+        let mut write = FileWriteAttrs::default();
+        attrs.record(&mut write);
+        Self {
+            ctx: MetricContext::from_attrs(attrs),
+            duration: Duration::from_nanos(write.duration_ns),
+            bytes_written: write.bytes_written,
+        }
+    }
+}
+
+impl fmt::Display for ParquetWriteCompleted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ParquetWriteCompleted(duration={:?}, bytes_written={:?})",
+            self.duration, self.bytes_written
+        )
+    }
+}
+
+pub(super) fn emit_json_write_completed(
+    operation_id: MetricId,
+    elapsed: Duration,
+    bytes_written: Option<u64>,
+) {
+    let _span = tracing::span!(
+        tracing::Level::INFO,
+        JsonWriteCompleted::SPAN_NAME,
+        report = tracing::field::Empty,
+        operation_id = %operation_id,
+        duration_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+        bytes_written,
+    );
+}
+
+pub(super) fn emit_parquet_write_completed(
+    operation_id: MetricId,
+    elapsed: Duration,
+    bytes_written: Option<u64>,
+) {
+    let _span = tracing::span!(
+        tracing::Level::INFO,
+        ParquetWriteCompleted::SPAN_NAME,
+        report = tracing::field::Empty,
+        operation_id = %operation_id,
+        duration_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+        bytes_written,
+    );
+}
+
+#[derive(Default)]
+struct FileWriteAttrs {
+    duration_ns: u64,
+    bytes_written: Option<u64>,
+}
+
+impl Visit for FileWriteAttrs {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        match field.name() {
+            "duration_ns" => self.duration_ns = value,
+            "bytes_written" => self.bytes_written = Some(value),
+            _ => {}
+        }
+    }
+
+    fn record_debug(&mut self, _: &Field, _: &dyn fmt::Debug) {}
+}
+
 /// Shared attribute decoder for `JsonReadCompleted` and `ParquetReadCompleted`.
 #[derive(Default)]
 struct FileReadAttrs {
@@ -3193,6 +3325,45 @@ mod tests {
             event.record_str("failure_reason", "error"),
             Err(LastCheckpointReadCompleted::SPAN_NAME)
         );
+    }
+
+    #[test]
+    fn file_write_events_keep_the_handler_duration_and_size() {
+        // GIVEN: a completed write to an empty file.
+        let ctx = MetricContext::new(MetricId::new());
+        let duration = Duration::from_nanos(17);
+        for (mut event, span, name) in [
+            (
+                MetricEvent::JsonWriteCompleted(JsonWriteCompleted {
+                    ctx: ctx.clone(),
+                    duration,
+                    bytes_written: Some(0),
+                }),
+                JsonWriteCompleted::SPAN_NAME,
+                "JsonWriteCompleted",
+            ),
+            (
+                MetricEvent::ParquetWriteCompleted(ParquetWriteCompleted {
+                    ctx: ctx.clone(),
+                    duration,
+                    bytes_written: Some(0),
+                }),
+                ParquetWriteCompleted::SPAN_NAME,
+                "ParquetWriteCompleted",
+            ),
+        ] {
+            // WHEN: the reporter closes the span after the handler returned.
+            event.set_duration_if_applicable(Duration::from_secs(1));
+
+            // THEN: the completed event rejects updates and keeps the measured values.
+            assert_eq!(event.record_u64("bytes_written", 42), Err(span));
+            assert_eq!(event.record_bool("success", false), Err(span));
+            assert_eq!(event.context(), &ctx);
+            assert_eq!(
+                event.to_string(),
+                format!("{name}(duration=17ns, bytes_written=Some(0))")
+            );
+        }
     }
 
     #[rstest]
