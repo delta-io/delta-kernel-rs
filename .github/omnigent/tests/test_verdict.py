@@ -479,7 +479,7 @@ class FinalReviewTest(unittest.TestCase):
                 "url": f"https://github.com/o/r/pull/7#issuecomment-{number}"}
 
     def check_review(self, *comments, trusted=("github-actions",)):
-        return gate.latest_ai_review_check(list(comments), HEAD, BASE, set(trusted))
+        return gate.latest_ai_review_check(list(comments), HEAD, BASE, set(trusted), "o/r")
 
     def test_completed_review_with_no_blockers_or_should_fixes_passes_even_with_nits(self):
         for counts in ((0, 0, 0), (0, 0, 2)):
@@ -558,10 +558,63 @@ class FinalReviewTest(unittest.TestCase):
             with self.subTest(counts=counts):
                 self.assertEqual(tuple(map(int, gate.HEADLINE.search(body).groups())), counts)
 
-    def test_review_check_withholds_when_the_base_moved_since_the_review(self):
-        reason, _ = self.check_review(self.ai_review(base="d" * 40))
-        self.assertIn("The reviewed base (`dddddddd`) differs from the PR base (`bbbbbbbb`)",
-                      reason)
+    def test_base_advance_reuses_review_only_for_verified_same_merge_base(self):
+        old = "d" * 40
+        fork = "e" * 40
+        for previous, current, allowed in (
+            (fork, fork, True), (fork, BASE, False), (None, None, False), (fork, None, False),
+        ):
+            with self.subTest(previous=previous, current=current), patch.object(
+                gate, "review_merge_base", side_effect=[previous, current]
+            ) as lookup:
+                result = self.check_review(self.ai_review(base=old))
+                self.assertEqual(result is None, allowed)
+                self.assertEqual(lookup.call_args_list[0].args, ("o/r", old, HEAD))
+                if previous:
+                    self.assertEqual(lookup.call_args_list[1].args, ("o/r", BASE, HEAD))
+
+    def test_metadata_review_checks_latest_code_review_across_base_advances(self):
+        # GIVEN: A metadata review and the latest code review predate a base advance.
+        old = "d" * 40
+        metadata = self.metadata_review(103, base=old)
+        for counts, allowed in [((0, 0, 1), True), ((1, 0, 0), False), ((0, 1, 0), False)]:
+            with self.subTest(counts=counts), patch.object(
+                gate, "review_merge_base", return_value="e" * 40
+            ) as lookup:
+                # WHEN: An older clean review also exists at the current tip.
+                result = self.check_review(
+                    self.ai_review(100), self.ai_review(102, base=old, counts=counts), metadata
+                )
+                # THEN: The latest code findings decide, with one lookup per tip.
+                self.assertEqual(result is None, allowed)
+                self.assertEqual(lookup.call_count, 2)
+                if not allowed:
+                    self.assertIn("cannot clear", result[0])
+
+        with patch.object(gate, "review_merge_base", side_effect=[old, BASE]):
+            result = self.check_review(self.ai_review(100, base=old), self.metadata_review(101))
+            self.assertIn("/review full", result[0])
+
+    def test_verify_with_advanced_base_checks_both_ranges_and_handles_api_failure(self):
+        # GIVEN: The reviewed and current bases share a fork with the PR.
+        old = "d" * 40
+
+        def comparison(repo, base, head, diff):
+            self.assertEqual((repo, head, diff), ("delta-io/delta-kernel-rs", HEAD, False))
+            return {"base_commit": {"sha": base}, "merge_base_commit": {"sha": "e" * 40}}
+
+        # WHEN: GitHub confirms both comparisons.
+        with patch("review_incremental._compare", side_effect=comparison):
+            outputs, _, assess = self.verify_with(comments=[self.ai_review(base=old)])
+            # THEN: The verifier assesses the discussion before allowing approval.
+            self.assertIn("fingerprint", outputs)
+            assess.assert_called_once()
+        # WHEN: Comparison is unavailable.
+        with patch("review_incremental._compare", side_effect=OSError):
+            outputs, write, assess = self.verify_with(comments=[self.ai_review(base=old)])
+            # THEN: Withhold approval before assessment.
+            self.assertIn("could not be verified", self.posted(outputs, write))
+            assess.assert_not_called()
 
     STACK_BODY = ("## Stacked PRs\n"
                   "- [parent](https://github.com/delta-io/delta-kernel-rs/pull/6)\n"
@@ -629,8 +682,8 @@ class FinalReviewTest(unittest.TestCase):
                 ("draft", {"pr_update": {"draft": True}}, "closed or a draft", False),
                 ("moved", {"pr_update": {"head": {"sha": "c" * 40}}}, "changed during", False),
                 ("no review", {"comments": []}, "No completed AI review", False),
-                ("base moved", {"comments": [self.ai_review(base="d" * 40)]},
-                 "differs from the PR base", False),
+                ("base moved during verification", {"pr_update": {"base": {"sha": "d" * 40}}},
+                 "changed during", False),
                 ("open parent", {"pr_update": {"body": self.STACK_BODY},
                                  "parent": {"merged_at": None}},
                  "stacked parent PR #6 is not merged", False),

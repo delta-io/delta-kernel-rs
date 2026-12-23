@@ -541,7 +541,7 @@ class ReviewScopeTest(unittest.TestCase):
             ("", GITHUB_BASE, 0, "eligible_update", True),
             (stack, PARENT, 0, "rust_declaration", False),
             (stack, PARENT, 0, "explicit_full", False),
-            (stack, PARENT, 0, "base_changed", False),
+            (stack, PARENT, 0, "merge_base_changed", False),
             (stack, PARENT, 0, "unchanged_revision", True),
         )
         for body, review_base, patch_bytes, reason, large in cases:
@@ -572,7 +572,7 @@ class ReviewScopeTest(unittest.TestCase):
                 # comparison subprocess and the full patch read through the real workflow.
                 update = ("+field: crate::Type," if reason == "rust_declaration"
                           else "+Self::first_update();\r// same line\n+followup_change();")
-                previous_base = GITHUB_BASE if reason == "base_changed" else review_base
+                previous_base = GITHUB_BASE if reason == "merge_base_changed" else review_base
                 history = {"data": {"repository": {"pullRequest": {"reviews": {"nodes": [{
                     "author": {"login": "github-actions", "__typename": "Bot"},
                     "body": "<!-- ai-review-bot -->\nPrior finding.\n"
@@ -594,9 +594,11 @@ class ReviewScopeTest(unittest.TestCase):
                     "if '--method' in sys.argv:\n"
                     "    raise SystemExit(0)\n"
                     "if 'Accept: application/vnd.github+json' in sys.argv:\n"
+                    "    base = sys.argv[2].split('/compare/')[1].split('...')[0]\n"
+                    f"    fork = {FORK!r} if base == {GITHUB_BASE!r} else base\n"
                     "    print(json.dumps(dict(status='ahead',\n"
-                    f"        base_commit=dict(sha={baseline!r}),\n"
-                    f"        merge_base_commit=dict(sha={baseline!r}), files=[dict(\n"
+                    "        base_commit=dict(sha=base),\n"
+                    "        merge_base_commit=dict(sha=fork), files=[dict(\n"
                     "            filename='unified-kernel/native-ffi/helper.rs',\n"
                     "            status='modified')],\n"
                     "        total_commits=2, commits=[\n"

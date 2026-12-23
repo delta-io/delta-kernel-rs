@@ -3,7 +3,7 @@
 The workflow supplies PR metadata, bot review history and the complete PR change patch. This
 module finds the newest completed, trusted review's base/head marker and checks the GitHub
 comparison from that head to the current head. Small, linear updates use that comparison;
-missing evidence, changed bases, rewritten history and broad or contract-changing edits use the
+missing evidence, changed merge bases, rewritten history and broad or contract-changing edits use the
 complete patch. Callers can also force a full review after a redesign.
 
 Selection returns a patch and scope instructions without replacing the complete publication
@@ -136,7 +136,7 @@ _MAX_INCREMENTAL_LINES = 500
 FULL_REASONS = {
     "explicit_full": "explicit full review requested",
     "no_baseline": "no complete trusted review baseline",
-    "base_changed": "the target base changed",
+    "merge_base_changed": "the review merge base changed",
     "unverified_ancestry": "the reviewed head is not a verified ancestor",
     "nonlinear_history": "the update has merge commits or incomplete commit ancestry",
     "incomplete_files": "the comparison file list is unavailable or may be truncated",
@@ -150,6 +150,25 @@ FULL_REASONS = {
     "line_limit": f"the update changes more than {_MAX_INCREMENTAL_LINES} lines",
     "rust_declaration": "changed text matches a Rust declaration",
 }
+
+
+def review_merge_base(
+    repository: str, base: str, head: str,
+    compare: Callable[[str, str, str, bool], Any] | None = None,
+) -> str | None:
+    """Return the start of GitHub's three-dot patch, or None if it cannot be verified."""
+    try:
+        result = (compare or _compare)(repository, base, head, False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if not isinstance(result, dict):
+        return None
+    tip = result.get("base_commit")
+    fork = result.get("merge_base_commit")
+    if not isinstance(tip, dict) or tip.get("sha") != base or not isinstance(fork, dict):
+        return None
+    sha = fork.get("sha")
+    return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None
 
 
 def select_review_diff(
@@ -193,8 +212,14 @@ def select_review_diff(
     if entry is None:
         return full("no_baseline")
     previous_base, previous_head, previous_meta, previous_body = entry
+    fetch = compare or _compare
     if previous_base != base:
-        return full("base_changed")
+        previous_fork = review_merge_base(repository, previous_base, previous_head, fetch)
+        current_fork = review_merge_base(repository, base, head, fetch)
+        if previous_fork is None or current_fork is None:
+            return full("comparison_unavailable")
+        if previous_fork != current_fork:
+            return full("merge_base_changed")
     if previous_head == head:
         if metadata_hash and previous_meta.get("metadata_hash") == metadata_hash:
             return ReviewSelection(
@@ -210,7 +235,6 @@ def select_review_diff(
             "description for material inaccuracies. Do not rediscover unchanged code issues.",
             previous_head,
         )
-    fetch = compare or _compare
     try:
         comparison = fetch(repository, previous_head, head, False)
         if (
@@ -247,7 +271,7 @@ def select_review_diff(
     return ReviewSelection(
         "incremental", "eligible_update", diff,
         (
-            f"Incremental review ({previous_head}..{head}); the PR base remains {base}. "
+            f"Incremental review ({previous_head}..{head}); current review base {base}. "
             "Focus new findings on this update and regressions in its affected callers and dependencies. "
             "Verify prior fixes using current source and review history. Unchanged code is available "
             "through the read-only source tools. Expand source inspection when a changed contract "
