@@ -12,6 +12,7 @@ use tracing::Span;
 use url::Url;
 
 use crate::log_replay::ActionsBatch;
+use crate::metrics::{CheckpointOutputStats, CheckpointProcessingStats};
 use crate::{FileDataReadResultIterator, FileSize, KernelResult, ParquetHandler};
 
 /// Shared by processing and output work in one [`crate::Snapshot::checkpoint`] attempt.
@@ -28,6 +29,29 @@ impl CheckpointMetrics {
 
     pub(crate) fn disabled() -> Self {
         Self(None)
+    }
+
+    /// Reads the work completed so far, including work before a failed write.
+    fn snapshot(&self) -> Option<(CheckpointProcessingStats, CheckpointOutputStats)> {
+        let counters = self.0.as_ref()?;
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let duration = |counter| Duration::from_nanos(load(counter));
+        let processing = CheckpointProcessingStats {
+            log_tail_input_duration: duration(&counters.log_tail_input_duration_ns),
+            checkpoint_input_duration: duration(&counters.checkpoint_input_duration_ns),
+            reconciliation_duration: duration(&counters.reconciliation_duration_ns),
+            stats_transform_duration: duration(&counters.stats_transform_duration_ns),
+            output_preparation_duration: duration(&counters.output_preparation_duration_ns),
+            num_actions_from_log_tail: load(&counters.num_actions_from_log_tail),
+            num_actions_from_checkpoint: load(&counters.num_actions_from_checkpoint),
+        };
+        let output = CheckpointOutputStats {
+            parquet_write_duration: duration(&counters.parquet_write_duration_ns),
+            verification_duration: duration(&counters.verification_duration_ns),
+            bytes_written: load(&counters.bytes_written),
+            num_sidecars_written: load(&counters.num_sidecars_written),
+        };
+        Some((processing, output))
     }
 
     /// Reports accumulated metrics on drop. Keep the guard alive until the checkpoint attempt ends
@@ -210,51 +234,53 @@ struct CheckpointMetricsReport<'a> {
 
 impl Drop for CheckpointMetricsReport<'_> {
     fn drop(&mut self) {
-        let Some(counters) = &self.metrics.0 else {
+        let Some((processing, output)) = self.metrics.snapshot() else {
             return;
         };
+        // Each duration came from a u64 nanosecond counter.
+        let nanos = |duration: Duration| duration.as_nanos() as u64;
         // Record before #[instrument(err)] converts the event, including on early returns.
-        for (name, counter) in [
+        for (name, value) in [
             (
                 "log_tail_input_duration_ns",
-                &counters.log_tail_input_duration_ns,
+                nanos(processing.log_tail_input_duration),
             ),
             (
                 "checkpoint_input_duration_ns",
-                &counters.checkpoint_input_duration_ns,
+                nanos(processing.checkpoint_input_duration),
             ),
             (
                 "reconciliation_duration_ns",
-                &counters.reconciliation_duration_ns,
+                nanos(processing.reconciliation_duration),
             ),
             (
                 "stats_transform_duration_ns",
-                &counters.stats_transform_duration_ns,
+                nanos(processing.stats_transform_duration),
             ),
             (
                 "output_preparation_duration_ns",
-                &counters.output_preparation_duration_ns,
+                nanos(processing.output_preparation_duration),
             ),
             (
                 "num_actions_from_log_tail",
-                &counters.num_actions_from_log_tail,
+                processing.num_actions_from_log_tail,
             ),
             (
                 "num_actions_from_checkpoint",
-                &counters.num_actions_from_checkpoint,
+                processing.num_actions_from_checkpoint,
             ),
             (
                 "parquet_write_duration_ns",
-                &counters.parquet_write_duration_ns,
+                nanos(output.parquet_write_duration),
             ),
             (
                 "verification_duration_ns",
-                &counters.verification_duration_ns,
+                nanos(output.verification_duration),
             ),
-            ("bytes_written", &counters.bytes_written),
-            ("num_sidecars_written", &counters.num_sidecars_written),
+            ("bytes_written", output.bytes_written),
+            ("num_sidecars_written", output.num_sidecars_written),
         ] {
-            self.span.record(name, counter.load(Ordering::Relaxed));
+            self.span.record(name, value);
         }
     }
 }

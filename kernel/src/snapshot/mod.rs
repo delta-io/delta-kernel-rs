@@ -2065,7 +2065,8 @@ impl Snapshot {
             log_tail_input_duration_ns, checkpoint_input_duration_ns, reconciliation_duration_ns,
             stats_transform_duration_ns, output_preparation_duration_ns,
             num_actions_from_log_tail, num_actions_from_checkpoint,
-            parquet_write_duration_ns, verification_duration_ns, bytes_written, num_sidecars_written),
+            parquet_write_duration_ns, verification_duration_ns, bytes_written,
+            num_sidecars_written, num_reused_sidecars, fallback, skipped),
         err
     )]
     pub fn checkpoint(
@@ -2182,9 +2183,9 @@ impl Snapshot {
                 .into());
             }
             CheckpointWriteMode::V1 => SelectedCheckpointType::V1,
-            CheckpointWriteMode::V2WithoutSidecars | CheckpointWriteMode::V2WithSidecars => {
-                SelectedCheckpointType::V2
-            }
+            CheckpointWriteMode::V2WithoutSidecars
+            | CheckpointWriteMode::V2WithSidecars
+            | CheckpointWriteMode::V2ReusingEligibleSidecars => SelectedCheckpointType::V2,
         };
         let new_log_segment = self
             .log_segment
@@ -2211,6 +2212,7 @@ impl Snapshot {
         span.record("num_remove_files", info.num_remove_files);
         span.record("num_actions", info.last_checkpoint_stats.num_actions as u64);
         span.record("num_sidecars", info.num_sidecars);
+        span.record("num_reused_sidecars", info.num_reused_sidecars);
         Ok((CheckpointWriteResult::Written, new_snapshot))
     }
 

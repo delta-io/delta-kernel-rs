@@ -41,6 +41,14 @@ verification, before hint publication. Recording `duration_ns` preserves that bo
 reporting span closes after the final API result is known. Calls that return before data completion
 use span-close timing.
 
+For V2 writes, `num_sidecars` counts all referenced sidecars and `num_reused_sidecars` counts
+the inherited subset. `num_sidecars_written` measures work performed during this attempt.
+The current full writer always reports zero reused sidecars.
+
+When reuse is unavailable, `CheckpointWriteSuccess.fallback` identifies the reason for a completed
+full write. A skipped attempt carries its reason in `CheckpointWriteOutcome::Skipped`. Both use
+the same snake_case labels. Direct full writes and successful reuse leave `fallback` empty.
+
 ## Declarative checkpoint completion
 
 `DeclarativeCheckpointWriteReport` reports every `write_declarative_checkpoint` attempt through
