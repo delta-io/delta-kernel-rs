@@ -13,8 +13,8 @@ use std::sync::Arc;
 use tracing::{Dispatch, Level};
 use url::Url;
 
-use crate::metrics::events::emit_json_read_completed;
-use crate::metrics::{MetricId, PrecountedMetricsIterator};
+use crate::metrics::events::emit_json_read;
+use crate::metrics::{MetricContext, PrecountedMetricsIterator};
 use crate::schema::SchemaRef;
 use crate::{
     CancellationTokenRef, EngineData, FileDataReadResultIterator, FileMeta, FileSize,
@@ -26,6 +26,7 @@ use crate::{
 /// `write_json_file` are pass-through and emit nothing.
 pub struct MeteredJsonHandler {
     inner: Arc<dyn JsonHandler>,
+    correlation_id: Option<Arc<str>>,
 }
 
 impl MeteredJsonHandler {
@@ -37,7 +38,19 @@ impl MeteredJsonHandler {
             "MeteredJsonHandler wraps another MeteredJsonHandler; \
              remove the outer wrap to avoid double-counting metrics",
         );
-        Self { inner }
+        Self {
+            inner,
+            correlation_id: None,
+        }
+    }
+
+    /// Associate this handler's events with a caller-supplied identifier.
+    /// An empty value clears the identifier.
+    /// Use a separate handler per request when the identifier denotes a request.
+    pub fn with_correlation_id(mut self, id: impl Into<Arc<str>>) -> Self {
+        let id = id.into();
+        self.correlation_id = (!id.is_empty()).then_some(id);
+        self
     }
 }
 
@@ -51,7 +64,7 @@ impl MeteredJsonHandler {
     /// Wraps `inner` so it emits a `JsonReadCompleted` span carrying `num_files` and the summed
     /// `bytes_read` of `files` when the iterator is exhausted or dropped.
     fn meter(
-        operation_id: MetricId,
+        ctx: MetricContext,
         files: &[FileMeta],
         result: KernelResult<FileDataReadResultIterator>,
     ) -> KernelResult<FileDataReadResultIterator> {
@@ -63,13 +76,8 @@ impl MeteredJsonHandler {
         })?;
         let num_files = files.len() as u64;
         let bytes_read = files.iter().map(|f| f.size).sum();
-        let inner = PrecountedMetricsIterator::new(
-            operation_id,
-            inner,
-            num_files,
-            bytes_read,
-            emit_json_read_completed,
-        );
+        let inner =
+            PrecountedMetricsIterator::new(ctx, inner, num_files, bytes_read, emit_json_read);
         if let Some(trace) = trace {
             Ok(Box::new(TracedJsonRead { inner, trace }))
         } else {
@@ -93,11 +101,11 @@ impl JsonHandler for MeteredJsonHandler {
         physical_schema: SchemaRef,
         predicate: Option<PredicateRef>,
     ) -> KernelResult<FileDataReadResultIterator> {
-        let operation_id = MetricId::new();
+        let ctx = MetricContext::for_io(&self.correlation_id);
         let result = self
             .inner
             .read_json_files(files, physical_schema, predicate);
-        Self::meter(operation_id, files, result)
+        Self::meter(ctx, files, result)
     }
 
     fn read_json_files_with_cancellation(
@@ -107,14 +115,14 @@ impl JsonHandler for MeteredJsonHandler {
         predicate: Option<PredicateRef>,
         cancellation_token: Option<CancellationTokenRef>,
     ) -> KernelResult<FileDataReadResultIterator> {
-        let operation_id = MetricId::new();
+        let ctx = MetricContext::for_io(&self.correlation_id);
         let result = self.inner.read_json_files_with_cancellation(
             files,
             physical_schema,
             predicate,
             cancellation_token,
         );
-        Self::meter(operation_id, files, result)
+        Self::meter(ctx, files, result)
     }
 
     fn write_json_file(
@@ -368,12 +376,19 @@ mod tests {
         assert_eq!(e.bytes_read, 150);
     }
 
-    #[test]
-    fn read_json_files_emits_on_drop_without_consumption() {
+    #[rstest]
+    fn read_json_files_emits_on_drop_without_consumption(
+        #[values(None, Some("request"), Some(""))] id: Option<&str>,
+    ) {
+        // GIVEN: a reader with an unset, configured, or empty ID.
         let (reporter, _guard) = install_capture();
         let inner: Arc<dyn JsonHandler> = Arc::new(StubJsonHandler::default());
-        let handler = MeteredJsonHandler::new(inner);
+        let mut handler = MeteredJsonHandler::new(inner);
+        if let Some(id) = id {
+            handler = handler.with_correlation_id(id);
+        }
 
+        // WHEN: the iterator drops before the first read.
         let files = vec![fake_file("0.json", 100), fake_file("1.json", 50)];
         {
             let _iter = handler
@@ -381,6 +396,7 @@ mod tests {
                 .unwrap();
         }
 
+        // THEN: the event retains the optional ID and requested file sizes.
         let events = reporter.events();
         let read = events
             .iter()
@@ -390,6 +406,10 @@ mod tests {
             unreachable!();
         };
         assert_ne!(e.ctx.operation_id.as_bytes(), [0; 16]);
+        assert_eq!(
+            e.ctx.correlation_id.as_deref(),
+            id.filter(|s| !s.is_empty())
+        );
         assert_eq!(e.num_files, 2);
         assert_eq!(e.bytes_read, 150);
     }

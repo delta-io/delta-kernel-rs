@@ -11,14 +11,14 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
-use crate::metrics::{MetricId, StorageOp, emit_storage_span};
+use crate::metrics::{MetricContext, StorageOp, emit_storage_span};
 use crate::utils::PhantomType;
 use crate::{FileMeta, KernelResultIterator};
 
 /// Counts successfully read items until the consumer drops the iterator.
 pub(super) struct MetricsIterator<I, T: StorageItem> {
     inner: I,
-    operation_id: MetricId,
+    ctx: MetricContext,
     start: Instant,
     num_files: u64,
     bytes_read: u64,
@@ -26,10 +26,10 @@ pub(super) struct MetricsIterator<I, T: StorageItem> {
 }
 
 impl<I, T: StorageItem> MetricsIterator<I, T> {
-    pub(super) fn new(operation_id: MetricId, inner: I, start: Instant) -> Self {
+    pub(super) fn new(ctx: MetricContext, inner: I, start: Instant) -> Self {
         Self {
             inner,
-            operation_id,
+            ctx,
             start,
             num_files: 0,
             bytes_read: 0,
@@ -57,7 +57,7 @@ where
 impl<I, T: StorageItem> Drop for MetricsIterator<I, T> {
     fn drop(&mut self) {
         emit_storage_span(
-            self.operation_id,
+            &self.ctx,
             self.start.elapsed(),
             T::operation(self.num_files, self.bytes_read),
         );
@@ -121,7 +121,8 @@ mod tests {
         // GIVEN: list/read iterators whose middle item fails after one successful item.
         let reporter = Arc::new(CapturingReporter::default());
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
-        let operation_id = MetricId::new();
+        let ctx = MetricContext::for_io(&Some("stream".into()));
+        let operation_id = ctx.operation_id;
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let start = Instant::now();
         let file = FileMeta {
@@ -134,7 +135,7 @@ mod tests {
             if read {
                 finish(
                     MetricsIterator::<_, Bytes>::new(
-                        operation_id,
+                        ctx,
                         results(Bytes::from_static(b"contents")),
                         start,
                     ),
@@ -144,7 +145,7 @@ mod tests {
                 let values: std::array::IntoIter<KernelResult<FileMeta>, 2> =
                     [Ok(file), Err(KernelError::generic("list failed"))].into_iter();
                 finish(
-                    MetricsIterator::<_, FileMeta>::new(operation_id, values, start),
+                    MetricsIterator::<_, FileMeta>::new(ctx, values, start),
                     exhaust,
                 );
             }
@@ -164,6 +165,10 @@ mod tests {
         let events = reporter.events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].context().operation_id, operation_id);
+        assert_eq!(
+            events[0].context().correlation_id.as_deref(),
+            Some("stream")
+        );
         match &events[0] {
             MetricEvent::StorageReadCompleted(e) => assert_eq!((e.num_files, e.bytes_read), (1, 8)),
             MetricEvent::StorageListCompleted(e) => assert_eq!(e.num_files, 1),

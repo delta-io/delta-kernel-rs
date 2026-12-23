@@ -208,16 +208,14 @@ pub struct DefaultEngineBuilder<E> {
     object_store: Arc<DynObjectStore>,
     /// The state is either [`DefaultTaskExecutor`] or `Arc<E>` with a custom task executor.
     task_executor: E,
-    /// Read-path I/O concurrency config applied to the JSON and Parquet handlers. `None` fields
-    /// fall back to the handlers' defaults.
-    io_config: ReadIoConfig,
+    /// Configuration shared by the I/O handlers.
+    io_config: IoConfig,
 }
 
-/// Read-path I/O tuning for [`DefaultEngine`]'s JSON and Parquet handlers.
-///
-/// Both knobs default to the handlers' built-in defaults when left unset.
-#[derive(Debug, Default, Clone, Copy)]
-struct ReadIoConfig {
+/// Configuration for the default engine's metered handlers.
+#[derive(Debug, Default)]
+struct IoConfig {
+    correlation_id: Option<Arc<str>>,
     /// Maximum number of files read concurrently (file-level readahead depth). See
     /// [`DefaultEngineBuilder::with_buffer_size`].
     buffer_size: Option<NonZero<usize>>,
@@ -235,7 +233,7 @@ impl DefaultEngineBuilder<DefaultTaskExecutor> {
         Self {
             object_store,
             task_executor: DefaultTaskExecutor,
-            io_config: ReadIoConfig::default(),
+            io_config: IoConfig::default(),
         }
     }
 
@@ -247,6 +245,17 @@ impl DefaultEngineBuilder<DefaultTaskExecutor> {
 }
 
 impl<E> DefaultEngineBuilder<E> {
+    /// Set a caller identifier on this engine's storage, JSON and Parquet metric events.
+    ///
+    /// Every operation on this engine shares the identifier. To correlate a single request,
+    /// use a request-scoped engine. An empty value clears the identifier. This does not set
+    /// the correlation IDs of snapshot, scan or transaction builders.
+    pub fn with_io_correlation_id(mut self, id: impl Into<Arc<str>>) -> Self {
+        let id = id.into();
+        self.io_config.correlation_id = (!id.is_empty()).then_some(id);
+        self
+    }
+
     /// Set a custom task executor for the engine.
     ///
     /// See [`executor::TaskExecutor`] for more details.
@@ -306,7 +315,7 @@ impl<E: TaskExecutor> DefaultEngine<E> {
     fn new_with_opts(
         object_store: Arc<DynObjectStore>,
         task_executor: Arc<E>,
-        io_config: ReadIoConfig,
+        io_config: IoConfig,
     ) -> Self {
         let raw_storage: Arc<dyn StorageHandler> = Arc::new(ObjectStoreStorageHandler::new(
             object_store.clone(),
@@ -323,10 +332,18 @@ impl<E: TaskExecutor> DefaultEngine<E> {
             .with_batch_size(batch_size);
         let raw_json: Arc<dyn JsonHandler> = Arc::new(json);
         let raw_parquet = Arc::new(parquet);
+        let mut storage = MeteredStorageHandler::new(raw_storage);
+        let mut json = MeteredJsonHandler::new(raw_json);
+        let mut parquet = MeteredParquetHandler::new(raw_parquet.clone());
+        if let Some(id) = io_config.correlation_id {
+            storage = storage.with_correlation_id(id.clone());
+            json = json.with_correlation_id(id.clone());
+            parquet = parquet.with_correlation_id(id);
+        }
         Self {
-            storage: Arc::new(MeteredStorageHandler::new(raw_storage)),
-            json: Arc::new(MeteredJsonHandler::new(raw_json)),
-            parquet: Arc::new(MeteredParquetHandler::new(raw_parquet.clone())),
+            storage: Arc::new(storage),
+            json: Arc::new(json),
+            parquet: Arc::new(parquet),
             raw_parquet,
             object_store,
             task_executor,
@@ -457,8 +474,13 @@ impl UrlExt for Url {
 
 #[cfg(test)]
 mod tests {
+    use delta_kernel::metrics::MetricEvent;
     use delta_kernel::object_store::local::LocalFileSystem;
+    use delta_kernel::object_store::memory::InMemory;
+    use delta_kernel::schema::schema_ref;
+    use rstest::rstest;
     use test_utils::engine_contract::test_arrow_engine;
+    use test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 
     use super::*;
 
@@ -473,11 +495,56 @@ mod tests {
 
     #[test]
     fn test_default_engine_in_memory() {
-        use delta_kernel::object_store::memory::InMemory;
-
         let url = Url::parse("memory:///").unwrap();
         let engine = DefaultEngineBuilder::new(Arc::new(InMemory::new())).build();
         test_arrow_engine(&engine, &url);
+    }
+
+    #[rstest]
+    #[case::unset(&[], None)]
+    #[case::set(&["req"], Some("req"))]
+    #[case::empty(&[""], None)]
+    #[case::clear(&["a", ""], None)]
+    fn engine_io_correlation(#[case] ids: &[&str], #[case] expected: Option<&str>) {
+        // GIVEN: a request-scoped engine configured through the public builder.
+        let mut builder = DefaultEngineBuilder::new(Arc::new(InMemory::new()));
+        for &id in ids {
+            builder = builder.with_io_correlation_id(id);
+        }
+        let engine = builder.build();
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+
+        // WHEN: a lookup fails and both format readers drop without consuming any files.
+        let path = Url::parse("memory:///missing").unwrap();
+        assert!(engine.storage_handler().head(&path).is_err());
+        let schema = schema_ref! { nullable "x": INTEGER };
+        drop(
+            engine
+                .json_handler()
+                .read_json_files(&[], schema.clone(), None)
+                .unwrap(),
+        );
+        drop(
+            engine
+                .parquet_handler()
+                .read_parquet_files(&[], schema, None)
+                .unwrap(),
+        );
+
+        // THEN: all three handlers report the final builder setting.
+        let events = reporter.events();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                MetricEvent::StorageHeadCompleted(_),
+                MetricEvent::JsonReadCompleted(_),
+                MetricEvent::ParquetReadCompleted(_)
+            ]
+        ));
+        for event in events {
+            assert_eq!(event.context().correlation_id.as_deref(), expected);
+        }
     }
 
     #[test]

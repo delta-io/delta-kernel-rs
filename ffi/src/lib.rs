@@ -299,7 +299,7 @@ impl KernelStringSlice {
     ///
     /// # Safety
     ///
-    /// For nonzero `len`, `ptr` must address `len` initialized bytes and remain valid for the
+    /// A non-null `ptr` must address `len` initialized bytes and remain valid for the
     /// duration of this call.
     pub(crate) unsafe fn try_to_string(&self) -> KernelResult<String> {
         if self.len == 0 {
@@ -842,14 +842,14 @@ pub struct FfiEngineBuilder {
     object_store_backend: ObjectStoreBackend,
     /// The task executor the engine runs its async work on.
     executor: EngineExecutor,
-    /// Read-path I/O concurrency config for the JSON and Parquet handlers. `None` fields fall back
-    /// to the engine's defaults.
-    io_config: IoConcurrencyConfig,
+    /// I/O metrics and read concurrency settings shared by every backend.
+    io_config: EngineIoConfig,
 }
 
 #[cfg(feature = "default-engine-base")]
 #[derive(Default, Clone)]
-pub(crate) struct IoConcurrencyConfig {
+pub(crate) struct EngineIoConfig {
+    correlation_id: Option<Arc<str>>,
     /// Maximum number of files read concurrently (file-level readahead depth). `None` uses the
     /// engine default.
     buffer_size: Option<NonZero<usize>>,
@@ -928,7 +928,7 @@ fn get_engine_builder_impl(
         options: HashMap::default(),
         object_store_backend: ObjectStoreBackend::default(),
         executor: EngineExecutor::default(),
-        io_config: IoConcurrencyConfig::default(),
+        io_config: EngineIoConfig::default(),
     });
     Ok(builder.into())
 }
@@ -1128,11 +1128,36 @@ pub unsafe extern "C" fn builder_with_io_concurrency(
 ) -> Handle<ExclusiveEngineBuilder> {
     let mut builder = unsafe { builder.into_inner() };
     // `NonZero::new` maps 0 -> `None`, which the engine reads as "use the default".
-    builder.io_config = IoConcurrencyConfig {
-        buffer_size: NonZero::new(buffer_size),
-        batch_size: NonZero::new(batch_size),
-    };
+    builder.io_config.buffer_size = NonZero::new(buffer_size);
+    builder.io_config.batch_size = NonZero::new(batch_size);
     builder.into()
+}
+
+/// Set a caller identifier for all storage, JSON and Parquet metrics on this engine.
+/// Use a separate engine per request to attribute I/O to individual requests.
+///
+/// Copies the identifier before returning. An empty value clears it.
+/// Invalid UTF-8 or a null pointer with nonzero length returns an error.
+///
+/// # Safety
+///
+/// Pass a valid builder. This call consumes it on success and error. Only the returned handle
+/// may be used or freed afterward. A non-null identifier must be readable for its length
+/// until the call returns.
+#[cfg(feature = "default-engine-base")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn builder_with_io_correlation_id(
+    builder: Handle<ExclusiveEngineBuilder>,
+    correlation_id: KernelStringSlice,
+) -> ExternResult<Handle<ExclusiveEngineBuilder>> {
+    let error_allocators = unsafe { builder.as_ref() }.error_allocators;
+    let result: KernelResult<Handle<ExclusiveEngineBuilder>> = catch_panic(|| {
+        let mut builder = unsafe { builder.into_inner() };
+        let id = unsafe { correlation_id.try_to_string() }?;
+        builder.io_config.correlation_id = (!id.is_empty()).then(|| id.into());
+        Ok(builder.into())
+    });
+    unsafe { result.into_extern_result(&error_allocators) }
 }
 
 /// Select a REST-backed object store. See [`rest_engine`] for setup, option keys, and callbacks.
@@ -1248,7 +1273,7 @@ fn get_default_default_engine_impl(
         Default::default(),
         ObjectStoreBackend::default(),
         EngineExecutor::default(),
-        IoConcurrencyConfig::default(),
+        EngineIoConfig::default(),
         error_allocators,
     )
 }
@@ -1275,7 +1300,7 @@ fn get_default_engine_impl(
     options: HashMap<String, String>,
     object_store_backend: ObjectStoreBackend,
     executor: EngineExecutor,
-    io_config: IoConcurrencyConfig,
+    io_config: EngineIoConfig,
     error_allocators: ErrorAllocators,
 ) -> KernelResult<Handle<SharedExternEngine>> {
     use delta_kernel_default_engine::storage::store_from_url_opts;
@@ -1295,7 +1320,7 @@ fn get_default_engine_impl(
 pub(crate) fn build_engine_from_store(
     store: Arc<dyn ObjectStore>,
     executor: EngineExecutor,
-    io_config: IoConcurrencyConfig,
+    io_config: EngineIoConfig,
     error_allocators: ErrorAllocators,
 ) -> KernelResult<Handle<SharedExternEngine>> {
     use delta_kernel_default_engine::DefaultEngineBuilder;
@@ -1304,8 +1329,12 @@ pub(crate) fn build_engine_from_store(
     // helper to each executor variant without naming the concrete builder type.
     fn apply_io_config<E>(
         builder: DefaultEngineBuilder<E>,
-        io_config: &IoConcurrencyConfig,
+        io_config: &EngineIoConfig,
     ) -> DefaultEngineBuilder<E> {
+        let builder = match &io_config.correlation_id {
+            Some(id) => builder.with_io_correlation_id(id.clone()),
+            None => builder,
+        };
         let builder = match io_config.buffer_size {
             Some(buffer_size) => builder.with_buffer_size(buffer_size),
             None => builder,
@@ -2106,6 +2135,7 @@ mod tests {
     use std::ptr::NonNull;
 
     use delta_kernel::actions::Metadata;
+    use delta_kernel::metrics::MetricEvent;
     use delta_kernel::object_store::local::LocalFileSystem;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::object_store::path::Path;
@@ -2353,6 +2383,116 @@ mod tests {
     }
 
     #[test]
+    fn engine_io_correlation_survives_configuration_and_isolates_engines() {
+        // GIVEN: independent engines built from caller-owned identifiers.
+        let build = |name: &str| unsafe {
+            let url = "memory:///";
+            let builder = ok_or_panic(get_engine_builder(
+                kernel_string_slice!(url),
+                &TEST_ERROR_ALLOCATORS,
+            ));
+            let id = name.to_owned();
+            let builder = ok_or_panic(builder_with_io_correlation_id(
+                builder,
+                kernel_string_slice!(id),
+            ));
+            drop(id);
+            let builder = builder_with_io_concurrency(builder, 2, 128);
+            let handle = ok_or_panic(builder_build(builder));
+            let engine = handle.as_ref().engine();
+            free_engine(handle);
+            engine
+        };
+        let first = build("one");
+        let second = build("two");
+        let reporter = Arc::new(test_utils::CapturingReporter::default());
+        let _guard = crate::ffi_test_utils::install_thread_local_metrics_reporter(reporter.clone());
+        let path = Url::parse("memory:///entry.json").unwrap();
+
+        // WHEN: lookups from both engines interleave on the same thread.
+        for engine in [&first, &second, &first] {
+            assert!(engine.storage_handler().head(&path).is_err());
+        }
+
+        // THEN: each lookup has its own operation ID and the originating engine's ID.
+        let events = reporter.events();
+        assert_eq!(events.len(), 3);
+        for (event, id) in events.iter().zip(["one", "two", "one"]) {
+            let MetricEvent::StorageHeadCompleted(head) = event else {
+                panic!("unexpected event: {event:?}");
+            };
+            assert_eq!(head.ctx.correlation_id.as_deref(), Some(id));
+        }
+        assert_ne!(
+            events[0].context().operation_id,
+            events[2].context().operation_id
+        );
+    }
+
+    #[rstest]
+    #[case::null(KernelStringSlice { ptr: std::ptr::null(), len: 0 })]
+    #[case::non_null(KernelStringSlice::empty())]
+    fn engine_io_correlation_empty_slice_clears_id(#[case] empty: KernelStringSlice) {
+        // GIVEN: a builder with a caller ID.
+        let url = "memory:///";
+        let id = "a";
+        let engine = unsafe {
+            let builder = ok_or_panic(get_engine_builder(
+                kernel_string_slice!(url),
+                &TEST_ERROR_ALLOCATORS,
+            ));
+            let builder = ok_or_panic(builder_with_io_correlation_id(
+                builder,
+                kernel_string_slice!(id),
+            ));
+
+            // WHEN: the caller clears the ID before building the engine.
+            let builder = ok_or_panic(builder_with_io_correlation_id(builder, empty));
+            let handle = ok_or_panic(builder_build(builder));
+            let engine = handle.as_ref().engine();
+            free_engine(handle);
+            engine
+        };
+
+        // THEN: a lookup on this engine no longer carries the original ID.
+        let reporter = Arc::new(test_utils::CapturingReporter::default());
+        let _guard = crate::ffi_test_utils::install_thread_local_metrics_reporter(reporter.clone());
+        assert!(
+            engine
+                .storage_handler()
+                .head(&Url::parse("memory:///missing").unwrap())
+                .is_err()
+        );
+        let events = reporter.events();
+        let [MetricEvent::StorageHeadCompleted(head)] = events.as_slice() else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert!(head.ctx.correlation_id.is_none());
+    }
+
+    #[test]
+    fn engine_io_correlation_null_nonempty_slice_consumes_builder() {
+        let url = "memory:///";
+        unsafe {
+            let builder = ok_or_panic(get_engine_builder(
+                kernel_string_slice!(url),
+                &TEST_ERROR_ALLOCATORS,
+            ));
+            let invalid = KernelStringSlice {
+                ptr: std::ptr::null(),
+                len: 1,
+            };
+            let result = builder_with_io_correlation_id(builder, invalid);
+            assert_extern_result_error_contains(
+                result,
+                FFIKernelError::GenericError,
+                "string pointer is null with length 1",
+            );
+        }
+        // The setter consumes the builder on error. Miri checks for leaks.
+    }
+
+    #[test]
     fn free_engine_builder_drops_unbuilt_builder() {
         let path = "memory:///doesntmatter/foo";
         unsafe {
@@ -2387,8 +2527,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn engine_builder_with_option_invalid_utf8_consumes_builder() {
+    #[rstest]
+    fn invalid_utf8_consumes_engine_builder(#[values(false, true)] correlation: bool) {
         let path = "memory:///doesntmatter/foo";
         let value = "value";
         let invalid_utf8 = [0xff];
@@ -2401,11 +2541,12 @@ mod tests {
                 kernel_string_slice!(path),
                 &TEST_ERROR_ALLOCATORS,
             ));
-            assert_extern_result_error_with_message(
-                builder_with_option(builder, invalid_key, kernel_string_slice!(value)),
-                FFIKernelError::Utf8Error,
-                None,
-            );
+            let result = if correlation {
+                builder_with_io_correlation_id(builder, invalid_key)
+            } else {
+                builder_with_option(builder, invalid_key, kernel_string_slice!(value))
+            };
+            assert_extern_result_error_with_message(result, FFIKernelError::Utf8Error, None);
         }
         // No builder cleanup: the call consumes it on error, which Miri's leak check verifies.
     }

@@ -118,6 +118,13 @@ impl MetricContext {
         }
     }
 
+    pub(super) fn for_io(correlation_id: &Option<Arc<str>>) -> Self {
+        Self {
+            correlation_id: correlation_id.clone(),
+            ..Self::new(MetricId::new())
+        }
+    }
+
     /// Asserts that the context contains the snapshot's table metadata ID and root URL.
     #[cfg(any(test, feature = "test-utils"))]
     #[track_caller]
@@ -2622,7 +2629,7 @@ pub(super) enum StorageOp {
     Delete { success: bool },
 }
 
-pub(super) fn emit_storage_span(operation_id: MetricId, elapsed: Duration, op: StorageOp) {
+pub(super) fn emit_storage_span(ctx: &MetricContext, elapsed: Duration, op: StorageOp) {
     let (name, num_files, bytes_read, success, payload_bytes) = match op {
         StorageOp::List { num_files } => (
             StorageListCompleted::NAME,
@@ -2667,7 +2674,8 @@ pub(super) fn emit_storage_span(operation_id: MetricId, elapsed: Duration, op: S
     let _span = tracing::span!(
         tracing::Level::INFO,
         STORAGE_SPAN,
-        operation_id = %operation_id,
+        operation_id = %ctx.operation_id,
+        correlation_id = ctx.correlation_id.as_deref(),
         report = tracing::field::Empty,
         name,
         num_files,
@@ -2968,11 +2976,16 @@ impl fmt::Display for StorageDeleteCompleted {
 /// Call once per [`crate::JsonHandler::read_json_files`] invocation, at iterator exhaustion or
 /// drop. Create `operation_id` when the read begins and retain it with the iterator.
 pub fn emit_json_read_completed(operation_id: MetricId, num_files: u64, bytes_read: u64) {
+    emit_json_read(&MetricContext::new(operation_id), num_files, bytes_read)
+}
+
+pub(super) fn emit_json_read(ctx: &MetricContext, num_files: u64, bytes_read: u64) {
     let _span = tracing::span!(
         tracing::Level::INFO,
         JsonReadCompleted::SPAN_NAME,
         report = tracing::field::Empty,
-        operation_id = %operation_id,
+        operation_id = %ctx.operation_id,
+        correlation_id = ctx.correlation_id.as_deref(),
         num_files,
         bytes_read,
     );
@@ -2983,11 +2996,16 @@ pub fn emit_json_read_completed(operation_id: MetricId, num_files: u64, bytes_re
 /// Call once per [`crate::ParquetHandler::read_parquet_files`] invocation, at iterator exhaustion
 /// or drop. Create `operation_id` when the read begins and retain it with the iterator.
 pub fn emit_parquet_read_completed(operation_id: MetricId, num_files: u64, bytes_read: u64) {
+    emit_parquet_read(&MetricContext::new(operation_id), num_files, bytes_read)
+}
+
+pub(super) fn emit_parquet_read(ctx: &MetricContext, num_files: u64, bytes_read: u64) {
     let _span = tracing::span!(
         tracing::Level::INFO,
         ParquetReadCompleted::SPAN_NAME,
         report = tracing::field::Empty,
-        operation_id = %operation_id,
+        operation_id = %ctx.operation_id,
+        correlation_id = ctx.correlation_id.as_deref(),
         num_files,
         bytes_read,
     );

@@ -169,8 +169,11 @@ events from the same snapshot load together.
 These events track low-level I/O operations. The default storage, JSON, and
 Parquet handlers emit them automatically when the metrics layer is installed.
 Storage, JSON, and Parquet events carry an independent operation ID for each handler call.
-They do not inherit a snapshot or request correlation ID. CRC read events share the enclosing
-snapshot build's operation and correlation IDs.
+If you create an engine per request, set `DefaultEngineBuilder::with_io_correlation_id`
+or call `builder_with_io_correlation_id` in C. Every handler event on that engine carries
+the same `ctx.correlation_id`, even when another thread drops a read iterator. Leave it unset
+on engines shared across requests. Snapshot and transaction IDs do not propagate to handlers.
+CRC read events share the enclosing snapshot build's operation and correlation IDs.
 
 `MeteredStorageHandler` times HEAD, PUT, DELETE, COPY, and small reads until
 the handler returns. LIST and multi-file READ durations include the time you
@@ -182,6 +185,9 @@ Individual requests and retries within a call don't produce separate events.
 Only calls through `StorageHandler::put`
 produce `StoragePutCompleted`. For example, `DefaultJsonHandler` writes directly
 to the object store, so its JSON writes don't produce this event.
+
+Each storage, JSON, and Parquet event also includes `ctx.operation_id` and an
+optional `ctx.correlation_id`.
 
 | Event | Fields | What it measures |
 |-------|--------|------------------|

@@ -73,8 +73,9 @@
 //! at construction; any other engine gets the same coverage by wrapping its [`Engine`]
 //! in [`MeteredDeltaEngine`].
 //!
-//! These metrics are standalone and track aggregate handler performance without
-//! correlating to specific Snapshot/Transaction operations.
+//! Set a correlation ID on a request-scoped engine or metered handler to group I/O events.
+//! Each handler call retains its own operation ID. Snapshot and transaction builder IDs
+//! do not propagate to shared handlers.
 //!
 //! [`Engine`]: crate::Engine
 
