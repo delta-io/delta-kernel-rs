@@ -2086,16 +2086,13 @@ pub(crate) struct CheckpointMetadata {
 }
 
 impl CheckpointMetadata {
-    /// Match Delta Spark's default checkpointSchema.writeThresholdLength in UTF-16 code units.
-    const MAX_SIDECAR_SCHEMA_LENGTH: usize = 20_000;
-
     /// Builds the metadata row after writing the sidecars. The byte total must fit a signed Long.
     pub(crate) fn for_sidecar_root(
         version: i64,
         num_adds: i64,
         num_removes: i64,
         size_in_bytes: u64,
-        schema: &StructType,
+        schema_json: Option<String>,
     ) -> KernelResult<Self> {
         let size = i64::try_from(size_in_bytes).map_err(|_| {
             KernelError::checkpoint_write(format!(
@@ -2107,11 +2104,6 @@ impl CheckpointMetadata {
                 "sidecar action count overflowed i64: {num_adds} + {num_removes}"
             ))
         })?;
-        let schema_json = serde_json::to_string(schema).map_err(|e| {
-            KernelError::checkpoint_write(format!(
-                "failed to serialize {SIDECAR_FILE_SCHEMA_TAG} tag: {e}"
-            ))
-        })?;
         let mut tags = HashMap::from([
             (SIDECAR_NUM_ACTIONS_TAG.to_owned(), num_actions.to_string()),
             (SIDECAR_SIZE_IN_BYTES_TAG.to_owned(), size.to_string()),
@@ -2120,9 +2112,7 @@ impl CheckpointMetadata {
                 num_adds.to_string(),
             ),
         ]);
-        // Structured stats repeat wide schemas in minValues, maxValues and nullCount. Omit
-        // large schema tags so readers can discover the schema from a sidecar footer instead.
-        if schema_json.encode_utf16().count() <= Self::MAX_SIDECAR_SCHEMA_LENGTH {
+        if let Some(schema_json) = schema_json {
             tags.insert(SIDECAR_FILE_SCHEMA_TAG.to_owned(), schema_json);
         }
         Ok(Self::new(version, Some(tags)))
@@ -2284,83 +2274,48 @@ mod tests {
 
     #[test]
     fn sidecar_tags_require_signed_long_totals() -> KernelResult<()> {
-        let schema = schema! { (&ADD_FIELD), (&REMOVE_FIELD) };
-        let max_size = i64::MAX as u64;
-        let version = 7;
+        // GIVEN: Unequal counts so swapping Adds and Removes changes the tags.
         let num_adds = 3;
         let num_removes = 2;
-        let metadata = CheckpointMetadata::for_sidecar_root(
-            version,
-            num_adds,
-            num_removes,
-            max_size,
-            &schema,
-        )?;
-        let tags = metadata.tags.unwrap();
-        assert_eq!(tags.len(), 4);
+        let metadata = |adds, removes, bytes| {
+            CheckpointMetadata::for_sidecar_root(
+                7, /* version */
+                adds, removes, bytes, /* schema_json */ None,
+            )
+        };
+
+        // WHEN: The sidecars occupy exactly the largest signed Long.
+        let max_size = i64::MAX as u64;
+        let tags = metadata(num_adds, num_removes, max_size)?.tags.unwrap();
+
+        // THEN: The writer retains all three numeric tags.
+        assert_eq!(tags.len(), 3);
         assert_eq!(tags[CHECKPOINT_NUM_ADD_FILES_TAG], "3");
         assert_eq!(tags[SIDECAR_NUM_ACTIONS_TAG], "5");
         assert_eq!(tags[SIDECAR_SIZE_IN_BYTES_TAG], i64::MAX.to_string());
 
-        let err = CheckpointMetadata::for_sidecar_root(
-            version,
-            num_adds,
-            num_removes,
-            max_size + 1,
-            &schema,
-        )
-        .unwrap_err();
+        // WHEN: The byte total exceeds the limit by one.
+        let err = metadata(num_adds, num_removes, max_size + 1).unwrap_err();
+
+        // THEN: The error identifies the size tag and offending value.
         assert!(
             matches!(err.without_backtrace(), KernelError::CheckpointWrite(msg)
-            if msg.contains("sidecarSizeInBytes exceeds i64: 9223372036854775808"))
+                if msg.contains("sidecarSizeInBytes exceeds i64: 9223372036854775808"))
         );
-        let err = CheckpointMetadata::for_sidecar_root(
-            version,
-            i64::MAX, /* num_adds */
-            1,        /* num_removes */
-            0,        /* size_in_bytes */
-            &schema,
+
+        // WHEN: One Remove would overflow the total action count.
+        let err = metadata(
+            i64::MAX, /* adds */
+            1,        /* removes */
+            0,        /* bytes */
         )
         .unwrap_err();
+
+        // THEN: The writer rejects the unrepresentable total.
         assert!(
             matches!(err.without_backtrace(), KernelError::CheckpointWrite(msg)
-            if msg.contains("sidecar action count overflowed i64"))
+                if msg.contains("sidecar action count overflowed i64"))
         );
-        Ok(())
-    }
-
-    #[rstest]
-    #[case::at_limit(0, true)]
-    #[case::over_limit(1, false)]
-    fn sidecar_schema_tag_length_limit(
-        #[case] excess: usize,
-        #[case] expect_schema: bool,
-    ) -> KernelResult<()> {
-        // GIVEN: A non-ASCII field name so the JSON byte and UTF-16 lengths differ.
-        let schema_with_name =
-            |name: String| StructType::try_new([StructField::nullable(name, DataType::LONG)]);
-        let name = "é".to_owned();
-        let base_length = serde_json::to_string(&schema_with_name(name.clone())?)?
-            .encode_utf16()
-            .count();
-        let padding = CheckpointMetadata::MAX_SIDECAR_SCHEMA_LENGTH + excess - base_length;
-        let schema = schema_with_name(name + &"x".repeat(padding))?;
-
-        // WHEN: The writer encodes the sidecar metadata.
-        let metadata = CheckpointMetadata::for_sidecar_root(
-            7,  /* version */
-            3,  /* num_adds */
-            2,  /* num_removes */
-            10, /* size_in_bytes */
-            &schema,
-        )?;
-
-        // THEN: Only the optional schema tag depends on the length limit.
-        let tags = metadata.tags.unwrap();
-        assert_eq!(tags.contains_key(SIDECAR_FILE_SCHEMA_TAG), expect_schema);
-        assert_eq!(tags[CHECKPOINT_NUM_ADD_FILES_TAG], "3");
-        assert_eq!(tags[SIDECAR_NUM_ACTIONS_TAG], "5");
-        assert_eq!(tags[SIDECAR_SIZE_IN_BYTES_TAG], "10");
         Ok(())
     }
 

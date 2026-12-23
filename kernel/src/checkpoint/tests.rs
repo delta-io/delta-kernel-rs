@@ -550,8 +550,48 @@ async fn test_finalize_errors_if_checkpoint_data_iterator_is_not_exhausted() -> 
     Ok(())
 }
 
+#[rstest::rstest]
+#[case::at_limit(0, true)]
+#[case::over_limit(1, false)]
+fn sidecar_schema_tag_length_limit(
+    #[case] excess: usize,
+    #[case] expect_schema: bool,
+) -> KernelResult<()> {
+    // GIVEN: A non-ASCII field name so the JSON byte and UTF-16 lengths differ.
+    let schema_with_name = |name: String| {
+        crate::schema::StructType::try_new([StructField::nullable(name, KernelDataType::LONG)])
+    };
+    let name = "é".to_owned();
+    let base_length = serde_json::to_string(&schema_with_name(name.clone())?)?
+        .encode_utf16()
+        .count();
+    let padding = super::MAX_SIDECAR_SCHEMA_LENGTH + excess - base_length;
+    let schema = schema_with_name(name + &"x".repeat(padding))?;
+
+    // WHEN: The writer prepares the optional tag.
+    let tag = super::sidecar_schema_tag(&schema)?;
+
+    // THEN: The exact limit is inclusive.
+    assert_eq!(tag.is_some(), expect_schema);
+    Ok(())
+}
+
 #[test]
-fn test_last_checkpoint_hint_rejects_root_metadata_overflow() {
+fn test_hint_validates_exhaustion_before_sidecar_count() {
+    let err = LastCheckpointHintStats::from_reconciliation_state(
+        ActionReconciliationIteratorState::default(),
+        0,        /* size_in_bytes */
+        u64::MAX, /* num_sidecars */
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err.without_backtrace(), KernelError::CheckpointWrite(msg)
+        if msg.contains("reconciliation iterator must be fully consumed"))
+    );
+}
+
+#[test]
+fn test_count_extra_root_actions_rejects_overflow() {
     let err = super::count_extra_root_actions(
         i64::MAX as u64, /* num_sidecars */
         1,               /* metadata_actions */
@@ -586,7 +626,14 @@ fn test_last_checkpoint_hint_stats_with_nonzero_num_sidecars() -> KernelResult<(
     0,
     0,
     1,
-    "checkpoint action count overflowed i64: 9223372036854775807 + 1"
+    "checkpoint action count overflowed i64: 9223372036854775807 + 1 extra root actions"
+)]
+#[case::size_precedes_sidecar_count(
+    0,
+    0,
+    u64::MAX,
+    u64::MAX,
+    "size_in_bytes 18446744073709551615 exceeds i64"
 )]
 #[case::size_in_bytes_exceeds_i64(
     0,

@@ -761,7 +761,127 @@ fn declarative_json_only_disables_metadata_pruning(
     Ok(())
 }
 
-// For V2 checkpoints written here, sidecarFileSchema lets planning resolve the schema from
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wide_sidecar_schema_falls_back_to_one_footer_read() -> Result<()> {
+    use crate::actions::{Metadata, Protocol};
+    use crate::arrow::array::AsArray;
+    use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+    use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use crate::schema::{DataType, StructField, StructType};
+    use crate::unit_test_utils::{Action, LocalMockTable, create_add_action};
+
+    // GIVEN: Collecting structured stats on all columns puts the sidecar schema over the limit.
+    let mut table = LocalMockTable::new();
+    let schema = StructType::try_new(
+        (0..100).map(|i| StructField::nullable(format!("field_{i:04}"), DataType::LONG)),
+    )?;
+    let metadata = Metadata::try_new(
+        /* name */ None,
+        /* description */ None,
+        Arc::new(schema),
+        vec![],
+        0, /* created_time */
+        std::collections::HashMap::from([
+            ("delta.checkpoint.writeStatsAsStruct".into(), "true".into()),
+            ("delta.dataSkippingNumIndexedCols".into(), "-1".into()),
+        ]),
+    )?;
+    let features = vec!["v2Checkpoint"];
+    table
+        .commit([
+            Action::Protocol(Protocol::try_new_modern(features.clone(), features)?),
+            Action::Metadata(metadata),
+            create_add_action("a.parquet"),
+        ])
+        .await;
+    // The sizing hint splits between batches, so put the second Add in a separate commit.
+    table.commit([create_add_action("b.parquet")]).await;
+    let root = url::Url::from_directory_path(table.table_root()).unwrap();
+    let engine = SyncEngine::new();
+    let snapshot = Snapshot::builder_for(root.clone()).build(&engine)?;
+
+    // WHEN: Each Add goes into its own sidecar.
+    let spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+        file_actions_per_sidecar_hint: Some(1),
+    });
+    snapshot.checkpoint(&engine, Some(&spec))?;
+
+    // THEN: The root retains all numeric tags and omits only the schema.
+    let path = table.table_root().join(format!(
+        "_delta_log/{:020}.checkpoint.parquet",
+        snapshot.version()
+    ));
+    let reader = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(path).unwrap())
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut tag_rows = Vec::new();
+    for batch in reader {
+        let batch = batch.unwrap();
+        let metadata = batch
+            .column_by_name("checkpointMetadata")
+            .unwrap()
+            .as_struct();
+        let tags = metadata.column_by_name("tags").unwrap().as_map();
+        tag_rows.extend(
+            (0..batch.num_rows())
+                .filter(|&i| metadata.is_valid(i))
+                .map(|i| tags.value(i)),
+        );
+    }
+    assert_eq!(tag_rows.len(), 1);
+    let keys = tag_rows[0].column(0).as_string::<i32>();
+    let values = tag_rows[0].column(1).as_string::<i32>();
+    let tags: std::collections::HashMap<_, _> = (0..keys.len())
+        .map(|i| (keys.value(i), values.value(i)))
+        .collect();
+    assert_eq!(tags.len(), 3);
+    assert!(!tags.contains_key("sidecarFileSchema"));
+    assert_eq!(tags["numOfAddFiles"], "2");
+    assert_eq!(tags["sidecarNumActions"], "2");
+    let sidecars = std::fs::read_dir(table.table_root().join("_delta_log/_sidecars"))
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .collect::<Vec<_>>();
+    assert_eq!(sidecars.len(), 2);
+    assert_eq!(
+        tags["sidecarSizeInBytes"],
+        sidecars.iter().sum::<u64>().to_string()
+    );
+
+    // WHEN: A fresh scan discovers the schema from the first of the two sidecars.
+    let scan = Snapshot::builder_for(root)
+        .build(&engine)?
+        .scan_builder()
+        .build()?;
+    let batches = assert_scan_plan_metrics(
+        || declarative_metadata(&scan, &engine),
+        |event| {
+            let checkpoint = event.checkpoint.as_ref().unwrap();
+            assert_eq!(checkpoint.root_footer_calls, 1);
+            assert_eq!(checkpoint.sidecar_footer_calls, 1);
+            assert_eq!(checkpoint.metadata_query_calls, 1);
+        },
+    )?;
+
+    // THEN: Planning with the footer schema still returns both files.
+    let mut paths: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column_by_name("path")
+                .unwrap()
+                .as_string::<i32>()
+                .iter()
+                .flatten()
+        })
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["a.parquet", "b.parquet"]);
+    Ok(())
+}
+
+// For V2 checkpoints in the cases below, sidecarFileSchema lets planning resolve the schema from
 // the root. Expect one root footer read, zero sidecar footer reads and one metadata query.
 #[rstest]
 #[case::json_commits(

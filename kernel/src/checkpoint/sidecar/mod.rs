@@ -267,17 +267,9 @@ impl SidecarSplitter {
         self.exhausted
     }
 
-    /// Collect the root inputs once all file actions have been written.
-    pub(super) fn into_root_parts(
-        self,
-        sidecar_metadata: Vec<(String, FileMeta)>,
-    ) -> super::CheckpointRootParts {
-        super::CheckpointRootParts {
-            sidecar_schema: self.sidecar_output_schema,
-            non_file_action_batches: self.non_file_action_batches,
-            iter_state: self.checkpoint_data_iter.state(),
-            sidecar_metadata,
-        }
+    /// Returns the schema used for file actions and the non-file batches buffered for the root.
+    pub(super) fn into_parts(self) -> (SchemaRef, Vec<Box<dyn EngineData>>) {
+        (self.sidecar_output_schema, self.non_file_action_batches)
     }
 
     /// Pull the next batch from the inner iterator, split it into file-action and non-file-action
