@@ -338,7 +338,7 @@ pub(super) fn create_v2_checkpoint_protocol_action() -> Action {
 }
 
 /// Create a Metadata action with the given table configuration.
-fn create_metadata_action_with_config(configuration: HashMap<String, String>) -> Action {
+pub(super) fn create_metadata_action_with_config(configuration: HashMap<String, String>) -> Action {
     Action::Metadata(
         Metadata::try_new(
             Some("test-table".into()),

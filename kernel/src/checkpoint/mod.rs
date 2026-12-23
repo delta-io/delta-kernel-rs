@@ -135,6 +135,7 @@ use crate::{
 };
 
 pub(crate) mod collation_stats;
+mod incremental;
 mod request;
 pub use request::*;
 mod info;
