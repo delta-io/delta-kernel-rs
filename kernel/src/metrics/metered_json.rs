@@ -1,7 +1,6 @@
 //! [`MeteredJsonHandler`] wraps any [`JsonHandler`] so its `read_json_files` emits the
 //! kernel's standard `JsonReadCompleted` span, carrying `(num_files, bytes_read)` exactly
-//! once when the returned iterator is exhausted or dropped. `parse_json` and
-//! `write_json_file` pass through.
+//! once when the returned iterator is exhausted or dropped. Writes report on return.
 //!
 //! DEBUG events named `json_read_finished` identify each requested path and distinguish successful
 //! exhaustion (`success`), read errors (`failure`), and early iterator drops (`dropped`).
@@ -9,12 +8,13 @@
 //! it does not identify which file failed or how far reading progressed.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use tracing::{Dispatch, Level};
 use url::Url;
 
 use crate::metrics::events::emit_json_read_completed;
-use crate::metrics::{MetricId, PrecountedMetricsIterator};
+use crate::metrics::{FileWriteCompleted, MetricId, PrecountedMetricsIterator};
 use crate::schema::SchemaRef;
 use crate::{
     CancellationTokenRef, EngineData, FileDataReadResultIterator, FileMeta, FileSize,
@@ -22,8 +22,8 @@ use crate::{
 };
 
 /// Decorator over an engine-provided `Arc<dyn JsonHandler>` that emits a
-/// `JsonReadCompleted` span on every `read_json_files` call. `parse_json` and
-/// `write_json_file` are pass-through and emit nothing.
+/// `JsonReadCompleted` span on every `read_json_files` call.
+/// Each `write_json_file` emits a `JsonWriteCompleted` metric on success or error.
 pub struct MeteredJsonHandler {
     inner: Arc<dyn JsonHandler>,
 }
@@ -123,7 +123,19 @@ impl JsonHandler for MeteredJsonHandler {
         data: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
         overwrite: bool,
     ) -> KernelResult<FileSize> {
-        self.inner.write_json_file(path, data, overwrite)
+        let operation_id = MetricId::new();
+        let start = Instant::now();
+        let result = self.inner.write_json_file(path, data, overwrite);
+        let duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let _span = tracing::span!(
+            tracing::Level::INFO,
+            FileWriteCompleted::JSON_SPAN,
+            report = tracing::field::Empty,
+            operation_id = %operation_id,
+            duration_ns,
+            bytes_written = result.as_ref().ok().copied(),
+        );
+        result
     }
 }
 
@@ -443,35 +455,43 @@ mod tests {
         assert_eq!(e.bytes_read, 0);
     }
 
-    #[test]
-    fn write_json_file_forwards_size_without_emitting_metrics() {
+    #[rstest]
+    #[case::nonempty(Some(42))]
+    #[case::empty(Some(0))]
+    #[case::failure(None)]
+    fn write_json_file_reports_one_event_and_preserves_result(
+        #[case] write_size: Option<FileSize>,
+    ) {
+        // GIVEN: The handler returns a known file size or an error.
         let (reporter, _guard) = install_capture();
-        let inner: Arc<dyn JsonHandler> = Arc::new(StubJsonHandler {
-            write_size: Some(42),
+        let handler = MeteredJsonHandler::new(Arc::new(StubJsonHandler {
+            write_size,
             ..Default::default()
-        });
-        let handler = MeteredJsonHandler::new(inner);
+        }));
         let path = Url::parse("memory:///_delta_log/0.json").unwrap();
 
-        let written_size = handler
-            .write_json_file(&path, Box::new(std::iter::empty()), false)
-            .unwrap();
+        // WHEN: The caller writes one file.
+        let start = Instant::now();
+        let result = handler.write_json_file(&path, Box::new(std::iter::empty()), false);
+        let elapsed = start.elapsed();
 
-        assert_eq!(written_size, 42);
-        assert!(reporter.events().is_empty());
-    }
-
-    #[test]
-    fn write_json_file_forwards_errors() {
-        let inner: Arc<dyn JsonHandler> = Arc::new(StubJsonHandler::default());
-        let handler = MeteredJsonHandler::new(inner);
-        let path = Url::parse("memory:///_delta_log/0.json").unwrap();
-
-        let error = handler
-            .write_json_file(&path, Box::new(std::iter::empty()), false)
-            .unwrap_err();
-
-        assert!(error.to_string().contains("does not support writes"));
+        // THEN: The result and the event distinguish empty files from failed writes.
+        match write_size {
+            Some(size) => assert_eq!(result.unwrap(), size),
+            None => assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("does not support writes")
+            ),
+        }
+        let events = reporter.events();
+        let [MetricEvent::JsonWriteCompleted(write)] = events.as_slice() else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert_ne!(write.ctx.operation_id, MetricId::nil());
+        assert_eq!(write.bytes_written, write_size);
+        assert!(write.duration <= elapsed);
     }
 
     #[test]

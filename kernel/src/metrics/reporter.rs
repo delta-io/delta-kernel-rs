@@ -11,8 +11,8 @@ use tracing_subscriber::layer::Context;
 
 use super::events::{
     CheckpointWriteSuccess, ChecksumWriteSuccess, CrcReadSuccess, DomainMetadataLoadSuccess,
-    JsonReadCompleted, LastCheckpointReadCompleted, LogSegmentLoadSuccess, MetricEvent,
-    ParquetReadCompleted, ProtocolMetadataLoadSuccess, PublishCompleted, STORAGE_SPAN,
+    FileWriteCompleted, JsonReadCompleted, LastCheckpointReadCompleted, LogSegmentLoadSuccess,
+    MetricEvent, ParquetReadCompleted, ProtocolMetadataLoadSuccess, PublishCompleted, STORAGE_SPAN,
     ScanMetadataCompleted, SetTransactionLoadSuccess, SnapshotBuildSuccess,
     TransactionCommitSuccess, storage_metric_from_attrs,
 };
@@ -166,6 +166,12 @@ where
             )),
             ChecksumWriteSuccess::SPAN_NAME => Some(MetricEvent::ChecksumWriteSuccess(
                 ChecksumWriteSuccess::from_attrs(attrs),
+            )),
+            FileWriteCompleted::JSON_SPAN => Some(MetricEvent::JsonWriteCompleted(
+                FileWriteCompleted::from_attrs(attrs),
+            )),
+            FileWriteCompleted::PARQUET_SPAN => Some(MetricEvent::ParquetWriteCompleted(
+                FileWriteCompleted::from_attrs(attrs),
             )),
             JsonReadCompleted::SPAN_NAME => Some(MetricEvent::JsonReadCompleted(
                 JsonReadCompleted::from_attrs(attrs),

@@ -1,12 +1,13 @@
 //! [`MeteredParquetHandler`] wraps any [`ParquetHandler`] so its `read_parquet_files`
 //! emits the kernel's standard `ParquetReadCompleted` span, carrying
 //! `(num_files, bytes_read)` exactly once when the returned iterator is exhausted or
-//! dropped. `read_parquet_footer` and `write_parquet_file` pass through.
+//! dropped. Writes report on return.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::metrics::events::emit_parquet_read_completed;
-use crate::metrics::{MetricId, PrecountedMetricsIterator};
+use crate::metrics::{FileWriteCompleted, MetricId, PrecountedMetricsIterator};
 use crate::schema::SchemaRef;
 use crate::{
     CancellationTokenRef, EngineData, FileDataReadResultIterator, FileMeta, FileSize, KernelResult,
@@ -15,7 +16,7 @@ use crate::{
 
 /// Decorator over an engine-provided `Arc<dyn ParquetHandler>` that emits a
 /// `ParquetReadCompleted` span on every `read_parquet_files` call.
-/// `read_parquet_footer` and `write_parquet_file` are pass-through and emit nothing.
+/// Each `write_parquet_file` emits a `ParquetWriteCompleted` metric on success or error.
 pub struct MeteredParquetHandler {
     inner: Arc<dyn ParquetHandler>,
 }
@@ -96,7 +97,19 @@ impl ParquetHandler for MeteredParquetHandler {
         location: url::Url,
         data: Box<dyn KernelResultIterator<Box<dyn EngineData>>>,
     ) -> KernelResult<FileSize> {
-        self.inner.write_parquet_file(location, data)
+        let operation_id = MetricId::new();
+        let start = Instant::now();
+        let result = self.inner.write_parquet_file(location, data);
+        let duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let _span = tracing::span!(
+            tracing::Level::INFO,
+            FileWriteCompleted::PARQUET_SPAN,
+            report = tracing::field::Empty,
+            operation_id = %operation_id,
+            duration_ns,
+            bytes_written = result.as_ref().ok().copied(),
+        );
+        result
     }
 
     fn read_parquet_footer(&self, file: &FileMeta) -> KernelResult<ParquetFooter> {
@@ -129,6 +142,7 @@ mod tests {
         /// Set when the cancellation-aware read variant is invoked, so a test can assert the
         /// metered wrapper forwards to it (rather than the plain read).
         cancellation_read_called: std::sync::atomic::AtomicBool,
+        write_size: Option<FileSize>,
     }
 
     impl ParquetHandler for StubParquetHandler {
@@ -158,7 +172,9 @@ mod tests {
             _location: Url,
             _data: Box<dyn KernelResultIterator<Box<dyn EngineData>>>,
         ) -> KernelResult<FileSize> {
-            Ok(0)
+            self.write_size.ok_or_else(|| {
+                crate::KernelError::generic("StubParquetHandler does not support writes")
+            })
         }
 
         fn read_parquet_footer(&self, _file: &FileMeta) -> KernelResult<ParquetFooter> {
@@ -182,6 +198,45 @@ mod tests {
 
     fn delta_schema() -> SchemaRef {
         schema_ref! { nullable "x": INTEGER }
+    }
+
+    #[rstest::rstest]
+    #[case::nonempty(Some(42))]
+    #[case::empty(Some(0))]
+    #[case::failure(None)]
+    fn write_parquet_file_reports_one_event_and_preserves_result(
+        #[case] write_size: Option<FileSize>,
+    ) {
+        // GIVEN: The handler returns a known file size or an error.
+        let (reporter, _guard) = install_capture();
+        let handler = MeteredParquetHandler::new(Arc::new(StubParquetHandler {
+            write_size,
+            ..Default::default()
+        }));
+        let path = fake_file("out.parquet", 0).location;
+
+        // WHEN: The caller writes one file.
+        let start = Instant::now();
+        let result = handler.write_parquet_file(path, Box::new(std::iter::empty()));
+        let elapsed = start.elapsed();
+
+        // THEN: The result and the event distinguish empty files from failed writes.
+        match write_size {
+            Some(size) => assert_eq!(result.unwrap(), size),
+            None => assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("does not support writes")
+            ),
+        }
+        let events = reporter.events();
+        let [MetricEvent::ParquetWriteCompleted(write)] = events.as_slice() else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert_ne!(write.ctx.operation_id, MetricId::nil());
+        assert_eq!(write.bytes_written, write_size);
+        assert!(write.duration <= elapsed);
     }
 
     #[test]

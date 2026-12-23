@@ -668,6 +668,26 @@ void print_metric(MetricEvent event) {
     PM_END;
     return;
 
+  case MetricEventJsonWriteCompleted:
+    PM_START(MetricEventJsonWriteCompleted);
+    JsonWriteCompleted jwc = event.json_write_completed;
+    print_metric_context(&jwc.ctx);
+    PM_U64(jwc, duration_ns);
+    PM_BOOL(jwc, success);
+    PM_U64(jwc, bytes_written);
+    PM_END;
+    return;
+
+  case MetricEventParquetWriteCompleted:
+    PM_START(MetricEventParquetWriteCompleted);
+    ParquetWriteCompleted pwc = event.parquet_write_completed;
+    print_metric_context(&pwc.ctx);
+    PM_U64(pwc, duration_ns);
+    PM_BOOL(pwc, success);
+    PM_U64(pwc, bytes_written);
+    PM_END;
+    return;
+
   case MetricEventScanMetadataCompleted:
     PM_START(ScanMetadataCompleted);
     ScanMetadataCompleted smc = event.scan_metadata_completed;

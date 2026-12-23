@@ -177,11 +177,15 @@ the handler returns. LIST and multi-file READ durations include the time you
 spend consuming results, up to the moment you drop the iterator. If the handler
 fails to create the iterator, you won't see an event for that call.
 
-Only HEAD, PUT, and DELETE report whether the handler returned `Ok`.
+Of the storage operations, only HEAD, PUT, and DELETE report whether the handler returned `Ok`.
 Individual requests and retries within a call don't produce separate events.
 Only calls through `StorageHandler::put`
 produce `StoragePutCompleted`. For example, `DefaultJsonHandler` writes directly
-to the object store, so its JSON writes don't produce this event.
+to the object store, so its JSON writes produce `JsonWriteCompleted` instead. Write durations
+include serialization and storage access. A custom format handler can call a metered storage
+handler, so adding their durations can double-count time. The async
+`DefaultEngine::write_parquet` helper uses the concrete Parquet writer directly and
+does not emit the handler event.
 
 | Event | Fields | What it measures |
 |-------|--------|------------------|
@@ -191,6 +195,8 @@ to the object store, so its JSON writes don't produce this event.
 | `StorageHeadCompleted` | `duration`, `success` | One `StorageHandler::head` call. |
 | `StoragePutCompleted` | `duration`, `success`, `payload_bytes` | One `StorageHandler::put` call. The payload size counts submitted bytes even on failure. |
 | `StorageDeleteCompleted` | `duration`, `success` | One `StorageHandler::delete` call. |
+| `JsonWriteCompleted` | `duration`, `bytes_written` | One `JsonHandler::write_json_file` call. File size is absent on error. |
+| `ParquetWriteCompleted` | `duration`, `bytes_written` | One `ParquetHandler::write_parquet_file` call. File size is absent on error. |
 | `JsonReadCompleted` | `num_files`, `bytes_read` | One `JsonHandler::read_json_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
 | `ParquetReadCompleted` | `num_files`, `bytes_read` | One `ParquetHandler::read_parquet_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
 | `CrcReadSuccess` | `ctx.operation_id`, `ctx.correlation_id`, `duration`, `bytes_read` | One CRC file read and parsed successfully. `bytes_read` is the raw byte count from storage. |
