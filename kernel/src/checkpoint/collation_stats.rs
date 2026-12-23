@@ -350,8 +350,11 @@ mod tests {
     ) -> Result<()> {
         let (_, engine, snapshot) = checkpoint_table(write_json, false).await?;
         let writer = checkpoint_writer(snapshot, &engine)?;
-        let (batches, output_schema) =
-            writer.checkpoint_data_with_schema(&engine, Default::default())?;
+        let (batches, output_schema) = writer.checkpoint_data_with_schema(
+            &engine,
+            Default::default(),
+            true, /* append_checkpoint_metadata */
+        )?;
         let bound_schema = schema! {
             nullable "physical.with.dot": { nullable "a": STRING, nullable "b": STRING },
         };

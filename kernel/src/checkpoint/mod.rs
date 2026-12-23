@@ -467,8 +467,12 @@ impl CheckpointWriter {
         &self,
         engine: &dyn Engine,
     ) -> KernelResult<ActionReconciliationIterator> {
-        self.checkpoint_data_with_schema(engine, CheckpointMetrics::disabled())
-            .map(|(data, _)| data)
+        self.checkpoint_data_with_schema(
+            engine,
+            CheckpointMetrics::disabled(),
+            true, /* append_checkpoint_metadata */
+        )
+        .map(|(data, _)| data)
     }
 
     /// Finalizes checkpoint creation by saving metadata about the checkpoint.
@@ -533,12 +537,10 @@ impl CheckpointWriter {
         file_actions_per_sidecar_hint: usize,
         metrics: CheckpointMetrics,
     ) -> KernelResult<WrittenCheckpointInfo> {
-        let actions = self.read_checkpoint_actions(engine, metrics.clone())?;
-        let (data_iter, output_schema) = self.reconcile_checkpoint_actions(
+        let (data_iter, output_schema) = self.checkpoint_data_with_schema(
             engine,
-            actions,
             metrics.clone(),
-            false, // append checkpointMetadata when assembling the root
+            false, /* append_checkpoint_metadata */
         )?;
         let root_parts = self.write_sidecars(
             engine,
@@ -558,7 +560,11 @@ impl CheckpointWriter {
         metrics: CheckpointMetrics,
     ) -> KernelResult<WrittenCheckpointInfo> {
         let checkpoint_path = self.checkpoint_path()?;
-        let (data_iter, _) = self.checkpoint_data_with_schema(engine, metrics.clone())?;
+        let (data_iter, _) = self.checkpoint_data_with_schema(
+            engine,
+            metrics.clone(),
+            true, /* append_checkpoint_metadata */
+        )?;
         let state = data_iter.state();
         let preparation_metrics = metrics.clone();
         let lazy_data = data_iter.map(move |r| {
@@ -590,21 +596,14 @@ impl CheckpointWriter {
         &self,
         engine: &dyn Engine,
         metrics: CheckpointMetrics,
+        append_checkpoint_metadata: bool,
     ) -> KernelResult<(ActionReconciliationIterator, SchemaRef)> {
-        let actions = self.read_checkpoint_actions(engine, metrics.clone())?;
-        self.reconcile_checkpoint_actions(engine, actions, metrics, self.schema_context.is_v2)
-    }
-
-    fn read_checkpoint_actions(
-        &self,
-        engine: &dyn Engine,
-        metrics: CheckpointMetrics,
-    ) -> KernelResult<impl KernelResultIterator<ActionsBatch> + use<>> {
-        self.snapshot.log_segment().read_actions_for_checkpoint(
+        let actions = self.snapshot.log_segment().read_actions_for_checkpoint(
             engine,
             self.read_schema.clone(),
-            metrics,
-        )
+            metrics.clone(),
+        )?;
+        self.reconcile_checkpoint_actions(engine, actions, metrics, append_checkpoint_metadata)
     }
 
     /// Filters out superseded and expired actions across batches and transforms the remaining
@@ -673,7 +672,7 @@ impl CheckpointWriter {
         });
 
         // Sidecar writes defer checkpointMetadata until all sidecar sizes are known.
-        let checkpoint_metadata = append_checkpoint_metadata
+        let checkpoint_metadata = (self.schema_context.is_v2 && append_checkpoint_metadata)
             .then(|| self.create_checkpoint_metadata_batch(engine, &output_schema, None));
 
         Ok((
