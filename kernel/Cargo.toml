@@ -119,8 +119,9 @@ arrow-expression = ["need-arrow", "dep:chrono-tz"]
 schema-diff = []
 
 # Declarative plan IR (experimental).
-# Kernel integration tests need the declarative TestCatalogCommitter from the test_utils
-# dev-dependency. Cargo omits this feature edge from the published manifest.
+# Forward this feature to test_utils so test_all_txn_modes includes declarative cases in Kernel
+# unit tests and TestCatalogCommitter supports declarative commits in integration tests.
+# Cargo omits this dev-dependency feature from the published manifest.
 declarative-plans = ["test_utils/declarative-plans", "internal-api", "dep:prost", "dep:prost-build"]
 
 # Experimental, temporary feature flag guarding the in-progress declarative plans for change data

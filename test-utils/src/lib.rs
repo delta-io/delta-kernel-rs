@@ -63,6 +63,8 @@ use rstest_reuse::template;
 #[allow(unused_imports)]
 use table_builder::*;
 
+// Use this crate's feature because another dependency can enable declarative plans in Kernel
+// while TestCatalogCommitter still supports only imperative commits.
 /// Runs the same test with each enabled transaction mode.
 /// Use a `helper: impl TransactionTestHelper` parameter and reuse the state returned by
 /// `helper.new_state(...)` for staging, commit and retry.
