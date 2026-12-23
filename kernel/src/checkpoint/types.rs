@@ -1,8 +1,43 @@
-//! Checkpoint format types.
+//! Checkpoint format and reuse eligibility types.
+
+use strum::{AsRefStr, Display, EnumString, IntoStaticStr};
 
 use crate::actions::Protocol;
 use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::table_features::TableFeature;
+
+/// Reason a request could not reuse the selected base. The snake_case names are metric labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, AsRefStr, Display, EnumString, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+#[non_exhaustive]
+pub enum CheckpointIneligibility {
+    /// The caller selected an inline checkpoint.
+    SidecarsDisabled,
+    /// The snapshot was not loaded as latest.
+    HistoricalSnapshot,
+    /// Row Tracking is not enabled or is suspended.
+    RowTracking,
+    /// The base lacks usable versioned collation fields. Full replay will sample an Add.
+    SchemaSampling,
+    /// A retention period is unknown or too short.
+    CleanupRetention,
+    /// No compatible earlier V2 sidecar root is available.
+    IncompatibleBase,
+    /// The tail contains a protocol action, even if it repeats the existing protocol.
+    ProtocolChange,
+    /// Base or intermediate metadata does not meet tracking and cleanup requirements.
+    MetadataTransition,
+    /// A tail action references a file introduced at or before the base.
+    InheritedFile,
+    /// A tail action lacks a usable defaultRowCommitVersion.
+    InvalidFileVersion,
+    /// The original modification time of an inherited sidecar is outside the reuse window.
+    SidecarAge,
+    /// Aggregate counts or byte totals are missing or inconsistent.
+    IncompleteSummary,
+    /// The base lacks a matching sidecar schema.
+    SchemaMismatch,
+}
 
 /// The V1/V2 specification of a selected checkpoint or requested checkpoint write.
 ///

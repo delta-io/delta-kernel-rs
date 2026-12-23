@@ -152,7 +152,7 @@ mod types;
 pub use info::{CheckpointInfo, CheckpointKind};
 use metrics::{CheckpointMetrics, CheckpointPhase};
 use sidecar::{SidecarSplitter, SingleSidecarDataIterator, create_sidecar_action_batch};
-pub use types::SelectedCheckpointType;
+pub use types::{CheckpointIneligibility, SelectedCheckpointType};
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -246,6 +246,8 @@ pub(crate) struct WrittenCheckpointInfo {
     pub(crate) num_remove_files: u64,
     /// Actual sidecar files written, excluding the main checkpoint file.
     pub(crate) num_sidecars: u64,
+    /// Sidecars referenced from an earlier checkpoint without being rewritten.
+    pub(crate) num_reused_sidecars: u64,
 }
 
 /// Schemas and configs needed for building the checkpoint read/output schemas.
@@ -962,5 +964,6 @@ fn build_written_checkpoint_info(
         last_checkpoint_stats,
         num_remove_files,
         num_sidecars: sidecar_count,
+        num_reused_sidecars: 0,
     })
 }

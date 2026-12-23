@@ -1131,6 +1131,63 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::reuse(None, None, 2)]
+    #[case::fallback(Some("sidecar_age"), None, 0)]
+    #[case::skip(None, Some("sidecar_age"), 0)]
+    fn checkpoint_reuse_outcome(
+        #[case] fallback: Option<&str>,
+        #[case] skipped: Option<&str>,
+        #[case] reused: u64,
+    ) {
+        use crate::checkpoint::CheckpointIneligibility::SidecarAge;
+
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        {
+            let span = info_span!(
+                "snap.checkpoint",
+                report = Empty,
+                operation_id = %MetricId::new(),
+                version = 42u64,
+                mode = Empty,
+                fallback = Empty,
+                skipped = Empty,
+                num_sidecars = Empty,
+                num_reused_sidecars = Empty,
+                num_actions_from_log_tail = Empty,
+            );
+            span.record("mode", "v2_reusing_eligible_sidecars");
+            if let Some(reason) = skipped {
+                span.record("skipped", reason);
+            } else {
+                if let Some(reason) = fallback {
+                    span.record("fallback", reason);
+                }
+                span.record("num_sidecars", 3u64);
+                span.record("num_reused_sidecars", reused);
+            }
+            // Processing counters arrive when the metrics guard drops, even after a skip.
+            span.record("num_actions_from_log_tail", 7u64);
+        }
+        let events = reporter.events();
+        let [MetricEvent::CheckpointWriteSuccess(event)] = events.as_slice() else {
+            panic!("expected one checkpoint event");
+        };
+        assert_eq!(event.mode, CheckpointWriteMode::V2ReusingEligibleSidecars);
+        assert_eq!(event.processing_stats.num_actions_from_log_tail, 7);
+        assert_eq!(event.fallback, fallback.map(|_| SidecarAge));
+        if skipped.is_some() {
+            assert_eq!(event.outcome, CheckpointWriteOutcome::Skipped(SidecarAge));
+        } else {
+            let CheckpointWriteOutcome::Written { stats } = event.outcome else {
+                panic!("expected a completed checkpoint");
+            };
+            assert_eq!(stats.num_sidecars, 3);
+            assert_eq!(stats.num_reused_sidecars, reused);
+        }
+    }
+
+    #[rstest::rstest]
     fn checkpoint_recorded_duration_survives_span_close_and_errors(
         #[values(0u64, 17)] duration_ns: u64,
         #[values(false, true)] fail: bool,
@@ -1153,6 +1210,7 @@ mod tests {
                 num_remove_files = Empty,
                 num_actions = Empty,
                 num_sidecars = Empty,
+                num_reused_sidecars = Empty,
                 log_tail_input_duration_ns = Empty,
                 checkpoint_input_duration_ns = Empty,
                 reconciliation_duration_ns = Empty,
@@ -1172,6 +1230,7 @@ mod tests {
             span.record("num_remove_files", 0u64);
             span.record("num_actions", 5u64);
             span.record("num_sidecars", 1u64);
+            span.record("num_reused_sidecars", 0u64);
             for (name, value) in [
                 ("log_tail_input_duration_ns", 1u64),
                 ("reconciliation_duration_ns", 2),
@@ -1212,6 +1271,7 @@ mod tests {
                             num_remove_files: 0,
                             num_actions: 5,
                             num_sidecars: 1,
+                            num_reused_sidecars: 0,
                         }
                     }
                 );
