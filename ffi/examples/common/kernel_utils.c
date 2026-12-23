@@ -715,6 +715,34 @@ void print_metric(MetricEvent event) {
     PM_END;
     return;
 
+  case MetricEventStorageHeadCompleted:
+    PM_START(MetricEventStorageHeadCompleted);
+    StorageHeadCompleted shc = event.storage_head_completed;
+    print_metric_context(&shc.ctx);
+    PM_U64(shc, duration_ns);
+    PM_BOOL(shc, success);
+    PM_END;
+    return;
+
+  case MetricEventStoragePutCompleted:
+    PM_START(MetricEventStoragePutCompleted);
+    StoragePutCompleted spc = event.storage_put_completed;
+    print_metric_context(&spc.ctx);
+    PM_U64(spc, duration_ns);
+    PM_BOOL(spc, success);
+    PM_U64(spc, payload_bytes);
+    PM_END;
+    return;
+
+  case MetricEventStorageDeleteCompleted:
+    PM_START(MetricEventStorageDeleteCompleted);
+    StorageDeleteCompleted sdc = event.storage_delete_completed;
+    print_metric_context(&sdc.ctx);
+    PM_U64(sdc, duration_ns);
+    PM_BOOL(sdc, success);
+    PM_END;
+    return;
+
   case MetricEventLastCheckpointReadCompleted:
     PM_START(LastCheckpointReadCompleted);
     LastCheckpointReadCompleted hint = event.last_checkpoint_read_completed;

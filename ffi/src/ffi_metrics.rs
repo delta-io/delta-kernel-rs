@@ -834,6 +834,32 @@ pub struct StorageCopyCompleted {
     pub duration_ns: u64,
 }
 
+/// A storage metadata lookup completed. `success` records whether the handler returned `Ok`.
+#[repr(C)]
+pub struct StorageHeadCompleted {
+    pub ctx: MetricContext,
+    pub duration_ns: u64,
+    pub success: bool,
+}
+
+/// A storage put completed. `success` records whether the handler returned `Ok`.
+#[repr(C)]
+pub struct StoragePutCompleted {
+    pub ctx: MetricContext,
+    pub duration_ns: u64,
+    pub success: bool,
+    /// Bytes submitted to the handler, including on failure.
+    pub payload_bytes: u64,
+}
+
+/// A storage delete completed. `success` records whether the handler returned `Ok`.
+#[repr(C)]
+pub struct StorageDeleteCompleted {
+    pub ctx: MetricContext,
+    pub duration_ns: u64,
+    pub success: bool,
+}
+
 /// C version of [`delta_kernel::metrics::MetricEvent`]. Passed by value to a callback registered
 /// via [`crate::ffi_tracing::enable_metrics_reporting`].
 ///
@@ -871,6 +897,12 @@ pub enum MetricEvent {
     DeclarativeCheckpointWriteCompleted(DeclarativeCheckpointWriteReport),
     /// Completion of a publish API invocation, including no-ops and errors.
     PublishCompleted(PublishCompleted),
+    /// A storage metadata lookup returned success or an error.
+    StorageHeadCompleted(StorageHeadCompleted),
+    /// A storage write returned success or an error.
+    StoragePutCompleted(StoragePutCompleted),
+    /// A storage deletion returned success or an error.
+    StorageDeleteCompleted(StorageDeleteCompleted),
 }
 
 fn duration_ns(duration: std::time::Duration) -> u64 {
@@ -1191,6 +1223,35 @@ impl MetricEvent {
                     duration_ns: duration_ns(*duration),
                 })
             }
+            K::StorageHeadCompleted(kernel::StorageHeadCompleted {
+                ctx,
+                duration,
+                success,
+            }) => Self::StorageHeadCompleted(StorageHeadCompleted {
+                ctx: ctx.into(),
+                duration_ns: duration_ns(*duration),
+                success: *success,
+            }),
+            K::StoragePutCompleted(kernel::StoragePutCompleted {
+                ctx,
+                duration,
+                success,
+                payload_bytes,
+            }) => Self::StoragePutCompleted(StoragePutCompleted {
+                ctx: ctx.into(),
+                duration_ns: duration_ns(*duration),
+                success: *success,
+                payload_bytes: *payload_bytes,
+            }),
+            K::StorageDeleteCompleted(kernel::StorageDeleteCompleted {
+                ctx,
+                duration,
+                success,
+            }) => Self::StorageDeleteCompleted(StorageDeleteCompleted {
+                ctx: ctx.into(),
+                duration_ns: duration_ns(*duration),
+                success: *success,
+            }),
             K::CheckpointWriteSuccess(kernel::CheckpointWriteSuccess {
                 ctx,
                 version,
@@ -1939,6 +2000,55 @@ mod tests {
             };
             assert_eq!(event.resolution_mode, expected_mode);
             assert_eq!(event.duration_ns, expected_duration_ns);
+        });
+    }
+
+    #[rstest]
+    fn from_kernel_storage_preserves_outcomes(#[values(false, true)] success: bool) {
+        let id = kernel::MetricId::new();
+        let duration = Duration::from_nanos(17);
+        let head = kernel::MetricEvent::StorageHeadCompleted(kernel::StorageHeadCompleted {
+            ctx: kernel::MetricContext::new(id),
+            duration,
+            success,
+        });
+        with_ffi_event(&head, |ffi| {
+            let MetricEvent::StorageHeadCompleted(e) = ffi else {
+                panic!("expected StorageHeadCompleted");
+            };
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
+            assert_eq!(e.duration_ns, 17);
+            assert_eq!(e.success, success);
+        });
+
+        let delete = kernel::MetricEvent::StorageDeleteCompleted(kernel::StorageDeleteCompleted {
+            ctx: kernel::MetricContext::new(id),
+            duration,
+            success,
+        });
+        with_ffi_event(&delete, |ffi| {
+            let MetricEvent::StorageDeleteCompleted(e) = ffi else {
+                panic!("expected StorageDeleteCompleted");
+            };
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
+            assert_eq!(e.duration_ns, 17);
+            assert_eq!(e.success, success);
+        });
+
+        let event = kernel::MetricEvent::StoragePutCompleted(kernel::StoragePutCompleted {
+            ctx: kernel::MetricContext::new(id),
+            duration,
+            success,
+            payload_bytes: 42,
+        });
+        with_ffi_event(&event, |ffi| {
+            let MetricEvent::StoragePutCompleted(e) = ffi else {
+                panic!("expected StoragePutCompleted");
+            };
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
+            assert_eq!(e.duration_ns, 17);
+            assert_eq!(e.success, success);
+            assert_eq!(e.payload_bytes, 42);
         });
     }
 

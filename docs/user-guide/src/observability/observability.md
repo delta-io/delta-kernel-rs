@@ -172,11 +172,25 @@ Storage, JSON, and Parquet events carry an independent operation ID for each han
 They do not inherit a snapshot or request correlation ID. CRC read events share the enclosing
 snapshot build's operation and correlation IDs.
 
+`MeteredStorageHandler` times HEAD, PUT, DELETE, COPY, and small reads until
+the handler returns. LIST and multi-file READ durations include the time you
+spend consuming results, up to the moment you drop the iterator. If the handler
+fails to create the iterator, you won't see an event for that call.
+
+Only HEAD, PUT, and DELETE report whether the handler returned `Ok`.
+Individual requests and retries within a call don't produce separate events.
+Only calls through `StorageHandler::put`
+produce `StoragePutCompleted`. For example, `DefaultJsonHandler` writes directly
+to the object store, so its JSON writes don't produce this event.
+
 | Event | Fields | What it measures |
 |-------|--------|------------------|
 | `StorageListCompleted` | `duration`, `num_files` | A storage list call (e.g., listing the `_delta_log` directory). |
 | `StorageReadCompleted` | `duration`, `num_files`, `bytes_read` | A storage read call. `bytes_read` is the total on-disk size. |
 | `StorageCopyCompleted` | `duration` | A storage copy/rename call. |
+| `StorageHeadCompleted` | `duration`, `success` | One `StorageHandler::head` call. |
+| `StoragePutCompleted` | `duration`, `success`, `payload_bytes` | One `StorageHandler::put` call. The payload size counts submitted bytes even on failure. |
+| `StorageDeleteCompleted` | `duration`, `success` | One `StorageHandler::delete` call. |
 | `JsonReadCompleted` | `num_files`, `bytes_read` | One `JsonHandler::read_json_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
 | `ParquetReadCompleted` | `num_files`, `bytes_read` | One `ParquetHandler::read_parquet_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
 | `CrcReadSuccess` | `ctx.operation_id`, `ctx.correlation_id`, `duration`, `bytes_read` | One CRC file read and parsed successfully. `bytes_read` is the raw byte count from storage. |

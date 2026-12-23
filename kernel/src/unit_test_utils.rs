@@ -117,11 +117,14 @@ pub(crate) fn assert_scan_plan_metrics<T>(
     result
 }
 
-/// Whether an event reports storage listing, copying, or a storage, JSON, or Parquet read.
+/// Whether an event reports a storage operation or a JSON or Parquet read.
 pub(crate) fn is_io_event(event: &MetricEvent) -> bool {
     match event {
         MetricEvent::StorageListCompleted(_)
         | MetricEvent::StorageReadCompleted(_)
+        | MetricEvent::StorageHeadCompleted(_)
+        | MetricEvent::StoragePutCompleted(_)
+        | MetricEvent::StorageDeleteCompleted(_)
         | MetricEvent::StorageCopyCompleted(_)
         | MetricEvent::JsonReadCompleted(_)
         | MetricEvent::ParquetReadCompleted(_) => true,
