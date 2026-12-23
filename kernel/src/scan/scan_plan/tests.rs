@@ -797,7 +797,7 @@ fn declarative_json_only_disables_metadata_pruning(
     FeatureSet::new().v2_checkpoint(),
     checkpoint_json_stats(),
     StatsOptions::all(),
-    (Some(2), &[][..], (1, 1, 1))
+    (Some(2), &[][..], (1, 0, 1))
 )]
 #[case::v2_mixed_struct(
     LogState::with_latest_version(2)
@@ -806,7 +806,7 @@ fn declarative_json_only_disables_metadata_pruning(
     FeatureSet::new().v2_checkpoint(),
     checkpoint_struct_stats(),
     StatsOptions::all_struct(),
-    (Some(1), &[(2, 2)][..], (1, 1, 1))
+    (Some(1), &[(2, 2)][..], (1, 0, 1))
 )]
 #[case::v2_mixed_struct_only(
     LogState::with_latest_version(2)
@@ -815,7 +815,7 @@ fn declarative_json_only_disables_metadata_pruning(
     FeatureSet::new().v2_checkpoint(),
     checkpoint_struct_stats(),
     StatsOptions::all(),
-    (Some(1), &[(2, 2)][..], (1, 1, 1))
+    (Some(1), &[(2, 2)][..], (1, 0, 1))
 )]
 #[case::v2_checkpoint_without_stats(
     LogState::with_latest_version(2)
@@ -824,7 +824,7 @@ fn declarative_json_only_disables_metadata_pruning(
     FeatureSet::new().v2_checkpoint(),
     no_checkpoint_stats(),
     StatsOptions::all_struct(),
-    (Some(2), &[][..], (1, 1, 1))
+    (Some(2), &[][..], (1, 0, 1))
 )]
 #[case::compaction(
     LogState::with_latest_version(3).with_compaction_ranges([(0, 2)]),
@@ -839,7 +839,7 @@ fn declarative_json_only_disables_metadata_pruning(
     FeatureSet::new().v2_checkpoint().column_mapping("name"),
     checkpoint_struct_stats(),
     StatsOptions::all_struct(),
-    (Some(2), &[(3, 4)][..], (1, 1, 1))
+    (Some(2), &[(3, 4)][..], (1, 0, 1))
 )]
 fn declarative_metadata_output_options_across_log_shapes(
     #[case] log_state: LogState,
@@ -874,7 +874,7 @@ fn declarative_metadata_output_options_across_log_shapes(
         .with_checkpoint_at([2])
         .with_sidecars_if_enabled(None),
     FeatureSet::new().v2_checkpoint(),
-    (1, 1, 1)
+    (1, 0, 1)
 )]
 fn declarative_metadata_synthesizes_json_for_struct_only_checkpoints(
     #[case] log_state: LogState,
@@ -1550,57 +1550,47 @@ fn assert_declarative_metadata_matches_imperative(
 }
 
 #[test]
-fn test_declarative_metadata_scan_plan_no_executor_returns_unsupported() -> Result<()> {
+fn test_declarative_metadata_scan_plan_discovers_checkpoint_without_executor() -> Result<()> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(4).with_checkpoint_at([2]))
         .build()
         .expect("build checkpoint-plus-commits table");
     let sync_engine = Arc::new(SyncEngine::new_with_store(table.store().clone()));
     let snapshot = Snapshot::builder_for(table.table_root()).build(sync_engine.as_ref())?;
-    let scan = snapshot
-        .clone()
-        .scan_builder()
-        .with_partition_values(PartitionValuesOptions::default().with_timestamp_timezone("UTC"))
-        .build()?;
-
     let no_plan_engine = DelegatingEngine::new(sync_engine).without_plan_executor();
-    let err = assert_scan_plan_metrics(
-        || scan.declarative_metadata_scan_plan(&no_plan_engine),
-        |event| {
-            assert_eq!(event.outcome, ScanPlanOutcome::Error);
-            event.ctx.assert_table_identity(&scan.snapshot);
-            let report = &event.metadata_planning;
-            assert_eq!(report.stats, scan.stats);
-            assert_eq!(report.partition_values, scan.partition_values_options);
-            assert_eq!(report.partition_values.timestamp_timezone(), Some("UTC"));
-            assert_eq!(report.replay_base, Some(ReplayBase::Checkpoint));
-            assert_eq!(report.base_version, Some(2));
-            assert!(!report.has_filter);
-            let checkpoint = event.checkpoint.as_ref().unwrap();
-            assert!(checkpoint.info.is_none());
-            assert_eq!(checkpoint.source, None);
-        },
-    )
-    .unwrap_err();
-
-    assert!(matches!(err, KernelError::Unsupported(_)));
-
-    let scan = snapshot
+    let empty = snapshot
+        .clone()
         .scan_builder()
         .with_predicate(Arc::new(Pred::FALSE))
         .build()?;
     assert!(
         assert_scan_plan_metrics(
-            || scan.declarative_metadata_scan_plan(&no_plan_engine),
+            || empty.declarative_metadata_scan_plan(&no_plan_engine),
             |event| {
                 assert_eq!(event.outcome, ScanPlanOutcome::Empty);
-                event.ctx.assert_table_identity(&scan.snapshot);
+                event.ctx.assert_table_identity(&empty.snapshot);
                 assert!(event.metadata_planning.replay_base.is_none());
                 assert!(event.checkpoint.is_none());
             },
         )?
         .is_none()
     );
-    assert!(scan.snapshot.cached_checkpoint_info().is_none());
+    assert!(snapshot.cached_checkpoint_info().is_none());
+
+    let scan = snapshot.scan_builder().build()?;
+    assert!(
+        assert_scan_plan_metrics(
+            || scan.declarative_metadata_scan_plan(&no_plan_engine),
+            |event| {
+                assert_eq!(event.outcome, ScanPlanOutcome::Plan);
+                event.ctx.assert_table_identity(&scan.snapshot);
+                let checkpoint = event.checkpoint.as_ref().unwrap();
+                assert!(checkpoint.info.is_some());
+                assert_eq!(checkpoint.source, Some(CheckpointSource::Resolved));
+            },
+        )?
+        .is_some()
+    );
+    assert!(scan.snapshot.cached_checkpoint_info().unwrap().is_some());
     Ok(())
 }

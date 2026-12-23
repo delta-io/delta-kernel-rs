@@ -350,7 +350,7 @@ if let Some(snapshot) = committed.post_commit_snapshot() {
     let (result, snapshot) = snapshot.write_checksum(&engine)?;
 
     // For catalog-managed tables: snapshot.publish(engine, committer)?
-    // For checkpointing: snapshot.checkpoint(&engine)?
+    // Use snapshot.checkpoint to write a checkpoint after publication.
 }
 ```
 

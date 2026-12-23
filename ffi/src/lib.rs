@@ -17,7 +17,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use delta_kernel::actions::Protocol;
-use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+use delta_kernel::checkpoint::{CheckpointOutcome, LegacyCheckpointSpec, V2CheckpointConfig};
 use delta_kernel::history_manager::{
     CommitAt, HistoryCommitType, first_version_after as kernel_first_version_after,
     get_earliest_commit as kernel_get_earliest_commit,
@@ -26,7 +26,7 @@ use delta_kernel::history_manager::{
 #[cfg(feature = "default-engine-base")]
 use delta_kernel::object_store::ObjectStore;
 use delta_kernel::schema::Schema;
-use delta_kernel::snapshot::{CheckpointWriteResult, LogSegmentStats, Snapshot, SnapshotRef};
+use delta_kernel::snapshot::{LogSegmentStats, Snapshot, SnapshotRef};
 use delta_kernel::{Engine, EngineData, FileStats, KernelResult, Version};
 use delta_kernel_ffi_macros::handle_descriptor;
 use tracing::trace;
@@ -1371,16 +1371,17 @@ pub enum FfiCheckpointWriteResult {
 }
 
 impl FfiCheckpointWriteResult {
-    fn from_kernel(result: CheckpointWriteResult, snapshot: SnapshotRef) -> Self {
+    fn from_kernel(result: CheckpointOutcome, snapshot: SnapshotRef) -> Self {
         match result {
-            CheckpointWriteResult::Written => Self::Written(snapshot.into()),
-            CheckpointWriteResult::AlreadyExists => Self::AlreadyExists(snapshot.into()),
+            CheckpointOutcome::Written => Self::Written(snapshot.into()),
+            CheckpointOutcome::AlreadyExists => Self::AlreadyExists(snapshot.into()),
+            CheckpointOutcome::Skipped(_) => unreachable!("FFI always requests full construction"),
         }
     }
 }
 
 /// Checkpoint write configuration for [`checkpoint_snapshot`]. Mirrors the kernel's
-/// [`CheckpointSpec`] and [`V2CheckpointConfig`] across the C ABI; see those types for the
+/// [`LegacyCheckpointSpec`] and [`V2CheckpointConfig`] across the C ABI; see those types for the
 /// authoritative semantics and constraints.
 ///
 /// Pass `Option<&FfiCheckpointSpec>::None` to [`checkpoint_snapshot`] to let the kernel
@@ -1389,7 +1390,7 @@ impl FfiCheckpointWriteResult {
 /// cbindgen:prefix-with-name=true
 #[repr(C)]
 pub enum FfiCheckpointSpec {
-    /// See [`CheckpointSpec::V1`].
+    /// See [`LegacyCheckpointSpec::V1`].
     V1,
     /// See [`V2CheckpointConfig::NoSidecar`].
     V2NoSidecar,
@@ -1401,10 +1402,12 @@ pub enum FfiCheckpointSpec {
 }
 
 impl FfiCheckpointSpec {
-    fn to_kernel(&self) -> CheckpointSpec {
+    fn to_kernel(&self) -> LegacyCheckpointSpec {
         match self {
-            FfiCheckpointSpec::V1 => CheckpointSpec::V1,
-            FfiCheckpointSpec::V2NoSidecar => CheckpointSpec::V2(V2CheckpointConfig::NoSidecar),
+            FfiCheckpointSpec::V1 => LegacyCheckpointSpec::V1,
+            FfiCheckpointSpec::V2NoSidecar => {
+                LegacyCheckpointSpec::V2(V2CheckpointConfig::NoSidecar)
+            }
             FfiCheckpointSpec::V2WithSidecar {
                 file_actions_per_sidecar_hint,
             } => {
@@ -1415,7 +1418,7 @@ impl FfiCheckpointSpec {
                     OptionalValue::Some(hint) => Some(*hint),
                     OptionalValue::None => None,
                 };
-                CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+                LegacyCheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
                     file_actions_per_sidecar_hint,
                 })
             }
@@ -1462,8 +1465,8 @@ pub unsafe extern "C" fn checkpoint_snapshot(
         let snapshot_ref: SnapshotRef = unsafe { snapshot.clone_as_arc() };
         let kernel_spec = spec.map(|s| s.to_kernel());
         snapshot_ref
-            .checkpoint(engine_ref.engine().as_ref(), kernel_spec.as_ref())
-            .map(|(result, updated)| FfiCheckpointWriteResult::from_kernel(result, updated))
+            .checkpoint_for_ffi(engine_ref.engine().as_ref(), kernel_spec.as_ref())
+            .map(|result| FfiCheckpointWriteResult::from_kernel(result.outcome, result.snapshot))
     });
     unsafe { result.into_extern_result(&engine.as_ref()) }
 }

@@ -1579,7 +1579,7 @@ async fn test_read_row_tracking_values_after_checkpoint(
     // deadlock that occurs with TokioBackgroundExecutor during checkpoint's lazy I/O.
     let mt_engine = create_default_engine_mt_executor(&table_url)?;
     let snapshot = Snapshot::builder_for(table_url.clone()).build(mt_engine.as_ref())?;
-    snapshot.checkpoint(mt_engine.as_ref(), None)?;
+    snapshot.checkpoint(mt_engine.as_ref(), &Default::default())?;
 
     // Fresh snapshot loaded from the checkpoint must return the same row IDs.
     let fresh_snapshot = Snapshot::builder_for(table_url.clone()).build(mt_engine.as_ref())?;

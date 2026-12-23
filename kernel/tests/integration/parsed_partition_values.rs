@@ -400,7 +400,9 @@ async fn parsed_partition_values_read_foreign_empty_string(
         let snapshot = Snapshot::builder_for(url.clone())
             .build(engine.as_ref())
             .unwrap();
-        snapshot.checkpoint(engine.as_ref(), None).unwrap();
+        snapshot
+            .checkpoint(engine.as_ref(), &Default::default())
+            .unwrap();
     }
 
     // Confirm the scan reads from the intended source: the checkpoint axis must actually place a
@@ -478,7 +480,9 @@ async fn empty_string_partition_pruning(#[values(false, true)] native_checkpoint
         let snapshot = Snapshot::builder_for(url.clone())
             .build(engine.as_ref())
             .unwrap();
-        snapshot.checkpoint(engine.as_ref(), None).unwrap();
+        snapshot
+            .checkpoint(engine.as_ref(), &Default::default())
+            .unwrap();
     }
 
     let surviving = |predicate: Predicate| -> Vec<String> {
@@ -615,7 +619,9 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     let snapshot = Snapshot::builder_for(&table_path)
         .build(engine.as_ref())
         .unwrap();
-    snapshot.checkpoint(engine.as_ref(), None).unwrap();
+    snapshot
+        .checkpoint(engine.as_ref(), &Default::default())
+        .unwrap();
 
     insert_raw_timestamp_partitions(
         &snapshot,
@@ -835,7 +841,9 @@ async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
     let snapshot = Snapshot::builder_for(&table_path)
         .build(engine.as_ref())
         .unwrap();
-    snapshot.checkpoint(engine.as_ref(), None).unwrap();
+    snapshot
+        .checkpoint(engine.as_ref(), &Default::default())
+        .unwrap();
 
     insert_raw_timestamp_partitions(
         &snapshot,
@@ -958,23 +966,30 @@ fn different_scans_require_timezone_support_only_for_timestamp_partitions(
         let guard = install_thread_local_metrics_reporter(reporter.clone());
         let result = scan.declarative_metadata_scan_plan(engine.as_ref());
         drop(guard);
-        assert_result_error_with_message(
-            result,
-            if timestamp_partitioned {
-                "with_timestamp_timezone in declarative_metadata_scan_plan"
-            } else {
-                "this engine does not provide a PlanExecutor"
-            },
-        );
+        if timestamp_partitioned {
+            assert_result_error_with_message(
+                result,
+                "with_timestamp_timezone in declarative_metadata_scan_plan",
+            );
+        } else {
+            assert!(result.unwrap().is_some());
+        }
         let events: Vec<_> = reporter
             .events()
             .into_iter()
             .filter(|event| matches!(event, MetricEvent::ScanPlanGenerationCompleted(_)))
             .collect();
         let [MetricEvent::ScanPlanGenerationCompleted(event)] = events.as_slice() else {
-            panic!("expected one scan-plan failure: {events:?}");
+            panic!("expected one scan-plan event: {events:?}");
         };
-        assert_eq!(event.outcome, ScanPlanOutcome::Error);
+        assert_eq!(
+            event.outcome,
+            if timestamp_partitioned {
+                ScanPlanOutcome::Error
+            } else {
+                ScanPlanOutcome::Plan
+            }
+        );
         let report = &event.metadata_planning;
         assert_eq!(report.stats, StatsOptions::default());
         assert_eq!(report.partition_values.parsed_struct(), parsed_struct);
@@ -989,8 +1004,11 @@ fn different_scans_require_timezone_support_only_for_timestamp_partitions(
         if let Some(checkpoint) = &event.checkpoint {
             assert!(checkpoint.duration_ns <= event.duration_ns);
             assert_eq!(checkpoint.version, 1);
-            assert!(checkpoint.info.is_none());
-            assert!(checkpoint.source.is_none());
+            assert!(checkpoint.info.is_some());
+            assert_eq!(
+                checkpoint.source,
+                Some(delta_kernel::metrics::CheckpointSource::Resolved)
+            );
         }
     }
     let execute_result = scan.execute(engine);

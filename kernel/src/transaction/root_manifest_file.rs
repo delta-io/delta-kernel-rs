@@ -328,7 +328,10 @@ mod tests {
         if classic_version == 1 {
             Snapshot::builder_for(table_root.clone())
                 .build(&engine)?
-                .checkpoint(&engine, None)?;
+                .checkpoint(
+                    &engine,
+                    &delta_kernel::checkpoint::CheckpointSpec::default(),
+                )?;
         }
         write_manifest_commit(&engine, &table_root, 2, checkpoint.clone())?;
         write_commit_after_manifest_commit(&engine, &table_root, 3, 2, txn(3))?;

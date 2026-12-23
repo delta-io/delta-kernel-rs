@@ -9,7 +9,7 @@ use crate::actions::{ADD_SCHEMA, METADATA_FIELD, Metadata, PROTOCOL_FIELD, Proto
 use crate::arrow::array::{AsArray as _, StringArray};
 use crate::arrow::compute::{filter, is_not_null};
 use crate::arrow::record_batch::RecordBatch;
-use crate::checkpoint::CheckpointSpec;
+use crate::checkpoint::V2CheckpointOptions;
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::engine::sync::SyncEngine;
 use crate::object_store::ObjectStoreExt as _;
@@ -160,7 +160,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
             .as_str()
             .unwrap(),
     )?;
-    let spec = CheckpointSpec::V1;
+    let spec = V2CheckpointOptions::default();
 
     metadata["id"] = json!("new");
     if transaction_retention {
@@ -219,7 +219,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
             Snapshot::builder_for(table.table_root())
                 .build(&engine)
                 .unwrap()
-                .checkpoint(&engine, Some(&spec))?;
+                .checkpoint(&engine, &crate::checkpoint::CheckpointSpec::UseCheckpointPolicy(spec.clone()))?;
         }
     }
     let snapshot = Snapshot::builder_for(table.table_root())

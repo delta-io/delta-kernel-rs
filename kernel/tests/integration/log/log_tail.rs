@@ -342,7 +342,9 @@ async fn incremental_snapshot_skip_new_checkpoints_with_log_tail(
         .build(engine.as_ref())?;
     assert_eq!(initial_snapshot.version(), 1);
     if with_checkpoint {
-        initial_snapshot.clone().checkpoint(engine.as_ref(), None)?;
+        initial_snapshot
+            .clone()
+            .checkpoint(engine.as_ref(), &Default::default())?;
         initial_snapshot = Snapshot::builder_for(table_root)
             .at_version(1)
             .with_max_catalog_version(2)
@@ -351,7 +353,7 @@ async fn incremental_snapshot_skip_new_checkpoints_with_log_tail(
             .at_version(2)
             .with_max_catalog_version(2)
             .build(engine.as_ref())?
-            .checkpoint(engine.as_ref(), None)?;
+            .checkpoint(engine.as_ref(), &Default::default())?;
     }
 
     // Add a published version 3 that the staged catalog commit will supersede.

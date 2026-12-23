@@ -18,12 +18,11 @@ use crate::arrow::array::{
     Array, AsArray, Int64Array, MapArray, RecordBatch, StructArray, create_array,
 };
 use crate::arrow::datatypes::{DataType, Field, Schema};
+use crate::arrow::json::writer::{JsonArray, WriterBuilder};
 use crate::checkpoint::{
-    CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointWriter, LastCheckpointHintStats,
-    create_last_checkpoint_data,
+    CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointMode, CheckpointWriter, LastCheckpointHintStats,
+    V2CheckpointOptions, create_last_checkpoint_data,
 };
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use crate::committer::FileSystemCommitter;
 use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
@@ -32,6 +31,7 @@ use crate::log_replay::HasSelectionVector;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
+use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use crate::schema::{DataType as KernelDataType, StructField, schema_ref};
 use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
@@ -87,7 +87,7 @@ fn write_v1_checkpoint(
     }
     #[cfg(not(feature = "declarative-plans"))]
     let _ = declarative;
-    snapshot.checkpoint(engine, None)?;
+    snapshot.checkpoint(engine, &Default::default())?;
     Ok(())
 }
 
@@ -231,6 +231,7 @@ fn test_create_last_checkpoint_data() -> KernelResult<()> {
         total_actions_counter,
         add_actions_counter,
         size_in_bytes,
+        None,
     )?;
 
     // Verify the underlying EngineData contains the expected `LastCheckpointInfo` schema and data
@@ -291,6 +292,52 @@ pub(super) async fn write_commit_to_store(
     Ok(())
 }
 
+pub(super) async fn parquet_rows(store: &InMemory, path: &str) -> Vec<Value> {
+    let bytes = store
+        .get(&Path::from(path))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let batches = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .build()
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    let mut writer = WriterBuilder::new().build::<_, JsonArray>(Vec::new());
+    writer
+        .write_batches(&batches.iter().collect::<Vec<_>>())
+        .unwrap();
+    writer.finish().unwrap();
+    serde_json::from_slice(&writer.into_inner()).unwrap()
+}
+
+// These checkpoint fixtures use zero-byte Adds. Materialize a protocol-valid checksum without
+// requiring incremental CRC replay to support the operation under test (for example RESTORE).
+pub(super) async fn write_crc_to_store(
+    store: &Arc<InMemory>,
+    snapshot: &Snapshot,
+    num_files: usize,
+) -> KernelResult<()> {
+    let crc = json!({
+        "tableSizeBytes": 0,
+        "numFiles": num_files,
+        "numMetadata": 1,
+        "numProtocol": 1,
+        "metadata": snapshot.table_configuration().metadata(),
+        "protocol": snapshot.table_configuration().protocol(),
+    });
+    store
+        .put(
+            &delta_path_for_version(snapshot.version(), "crc"),
+            serde_json::to_vec(&crc)?.into(),
+        )
+        .await?;
+    Ok(())
+}
+
 /// Create a Protocol action without v2Checkpoint feature support
 fn create_basic_protocol_action() -> Action {
     Action::Protocol(
@@ -313,7 +360,7 @@ pub(super) fn create_v2_checkpoint_protocol_action() -> Action {
 }
 
 /// Create a Metadata action with the given table configuration.
-fn create_metadata_action_with_config(configuration: HashMap<String, String>) -> Action {
+pub(super) fn create_metadata_action_with_config(configuration: HashMap<String, String>) -> Action {
     Action::Metadata(
         Metadata::try_new(
             Some("test-table".into()),
@@ -749,11 +796,11 @@ async fn test_no_checkpoint_on_unpublished_snapshot() -> Result<()> {
 #[tokio::test]
 async fn test_no_standalone_checkpoint_on_adaptive_metadata_table(
     #[values(
-        None,
-        Some(CheckpointSpec::V1),
-        Some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar))
+        CheckpointMode::Full,
+        CheckpointMode::PreferIncremental,
+        CheckpointMode::IncrementalOnly
     )]
-    spec: Option<CheckpointSpec>,
+    mode: CheckpointMode,
 ) -> Result<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
@@ -772,7 +819,18 @@ async fn test_no_standalone_checkpoint_on_adaptive_metadata_table(
     let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
     let message =
         "Standalone checkpoints are not yet supported for tables with adaptiveMetadata enabled";
-    assert_result_error_with_message(snapshot.checkpoint(&engine, spec.as_ref()), message);
+    assert_result_error_with_message(
+        snapshot.checkpoint(
+            &engine,
+            &delta_kernel::checkpoint::CheckpointSpec::UseCheckpointPolicy(
+                delta_kernel::checkpoint::V2CheckpointOptions {
+                    mode: mode,
+                    ..Default::default()
+                },
+            ),
+        ),
+        message,
+    );
     assert_result_error_with_message(snapshot.create_checkpoint_writer(&engine), message);
     Ok(())
 }
@@ -959,7 +1017,7 @@ async fn test_checkpoint_preserves_domain_metadata() -> Result<()> {
     assert_eq!(domain_value, Some("bar2".to_string()));
 
     // Trigger checkpoint
-    snapshot.checkpoint(&engine, None)?;
+    snapshot.checkpoint(&engine, &Default::default())?;
 
     // ===== Case 2: Verify domain metadata is preserved *after* checkpoint =====
     let snapshot = Snapshot::builder_for(table_url)
@@ -1044,7 +1102,7 @@ async fn test_checkpoint_excludes_tombstoned_domain_metadata() -> Result<()> {
     assert_eq!(snapshot.reader().get_domain_metadata("foo", &engine)?, None);
 
     // ===== Write checkpoint =====
-    snapshot.checkpoint(&engine, None)?;
+    snapshot.checkpoint(&engine, &Default::default())?;
 
     // ===== Verify tombstoned domain is NOT present after loading from checkpoint =====
     let snapshot = Snapshot::builder_for(table_url)
@@ -1264,7 +1322,7 @@ async fn test_stats_config_round_trip(
 
     // Write checkpoint 1 to parquet with (json1, struct1) settings
     let snapshot1 = Snapshot::builder_for(table_root.clone()).build(&engine)?;
-    snapshot1.checkpoint(&engine, None)?;
+    snapshot1.checkpoint(&engine, &Default::default())?;
 
     // Commit 2: update metadata with new settings
     write_commit_to_store(
@@ -1335,7 +1393,7 @@ async fn test_stats_config_round_trip_partitioned(
 
     // Write checkpoint 1 with (json1, struct1) settings
     let snapshot1 = Snapshot::builder_for(table_root.clone()).build(&engine)?;
-    snapshot1.checkpoint(&engine, None)?;
+    snapshot1.checkpoint(&engine, &Default::default())?;
 
     // Commit 2: update metadata with new settings
     write_commit_to_store(
@@ -1441,7 +1499,7 @@ async fn test_checkpoint_with_varchar_metadata_on_field() -> Result<()> {
     let table_root = Url::parse("memory:///").map_err(KernelError::from)?;
     Snapshot::builder_for(table_root.clone())
         .build(&engine)?
-        .checkpoint(&engine, None)?;
+        .checkpoint(&engine, &Default::default())?;
 
     // Version 1: new metadata WITH __CHAR_VARCHAR_TYPE_STRING on the "name" field
     let schema_v1 = schema_ref! {
@@ -1465,7 +1523,105 @@ async fn test_checkpoint_with_varchar_metadata_on_field() -> Result<()> {
     // doesn't see a mismatch
     Snapshot::builder_for(table_root)
         .build(&engine)?
-        .checkpoint(&engine, None)?;
+        .checkpoint(&engine, &Default::default())?;
 
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::no_removes(vec![], false)]
+#[case::maximum_is_retained(vec![Some(i64::MAX)], false)]
+#[case::expired_is_omitted(vec![Some(0), Some(i64::MAX)], false)]
+#[case::missing_is_expired(vec![None], false)]
+#[case::missing_is_retained_as_zero(vec![None, Some(i64::MAX)], true)]
+#[case::multiple_removes(vec![Some(i64::MAX), Some(100), Some(200)], true)]
+#[tokio::test]
+async fn full_sidecar_checkpoint_counts_only_retained_removes(
+    #[case] timestamps: Vec<Option<i64>>,
+    #[case] long_retention: bool,
+) -> Result<()> {
+    // GIVEN: a V2 table with one Add and Removes spanning the retention boundary.
+    let (store, _) = new_in_memory_store();
+    let engine = SyncEngine::new_with_store(store.clone());
+    let mut config = HashMap::from([("delta.checkpointPolicy".into(), "v2".into())]);
+    if long_retention {
+        config.insert(
+            "delta.deletedFileRetentionDuration".into(),
+            "interval 36500 days".into(),
+        );
+    }
+    let metadata = create_metadata_action_with_config(config);
+    let mut actions = vec![
+        metadata,
+        create_v2_checkpoint_protocol_action(),
+        create_add_action("A"),
+    ];
+    actions.extend(timestamps.iter().enumerate().map(|(i, timestamp)| {
+        Action::Remove(crate::actions::Remove {
+            path: format!("old-{i}"),
+            deletion_timestamp: *timestamp,
+            ..Default::default()
+        })
+    }));
+    write_commit_to_store(&store, actions, 0).await?;
+
+    // WHEN: a full checkpoint writes file actions to sidecars.
+    Snapshot::builder_for("memory:///")
+        .build(&engine)?
+        .checkpoint(
+            &engine,
+            &crate::checkpoint::CheckpointSpec::UseCheckpointPolicy(
+                V2CheckpointOptions::with_sidecars(std::num::NonZeroUsize::new(1)),
+            ),
+        )?;
+
+    // THEN: the root describes the retained file actions and their physical layout.
+    let root = parquet_rows(&store, "_delta_log/00000000000000000000.checkpoint.parquet").await;
+    let tags = &root
+        .iter()
+        .find_map(|row| row.get("checkpointMetadata"))
+        .unwrap()["tags"];
+    let mut actual_removes = Vec::new();
+    for path in root
+        .iter()
+        .filter_map(|row| row["sidecar"]["path"].as_str())
+    {
+        let rows = parquet_rows(&store, &format!("_delta_log/_sidecars/{path}")).await;
+        actual_removes.extend(rows.into_iter().filter_map(|row| {
+            row.get("remove").map(|remove| {
+                (
+                    remove["path"].as_str().unwrap().to_owned(),
+                    remove["deletionTimestamp"].as_i64(),
+                )
+            })
+        }));
+    }
+    actual_removes.sort_unstable();
+    let expected_removes: Vec<_> = timestamps
+        .into_iter()
+        .enumerate()
+        .filter(|(_, timestamp)| long_retention || timestamp.unwrap_or(0) == i64::MAX)
+        .map(|(i, timestamp)| (format!("old-{i}"), timestamp))
+        .collect();
+    assert_eq!(actual_removes, expected_removes);
+    assert_eq!(
+        tags["sidecarNumActions"],
+        (1 + actual_removes.len()).to_string()
+    );
+    assert_eq!(tags["numOfAddFiles"], "1");
+    let bytes: u64 = root
+        .iter()
+        .filter_map(|row| row["sidecar"]["sizeInBytes"].as_u64())
+        .sum();
+    assert!(bytes > 0);
+    assert_eq!(tags["sidecarSizeInBytes"], bytes.to_string());
+    let schema: crate::schema::StructType =
+        serde_json::from_str(tags["sidecarFileSchema"].as_str().unwrap()).unwrap();
+    assert!(
+        schema
+            .field_names()
+            .map(String::as_str)
+            .eq(["add", "remove"])
+    );
     Ok(())
 }

@@ -315,7 +315,16 @@ mod tests {
 
     fn shape(kind: CheckpointKind, parsed_stats: Option<SchemaRef>) -> CheckpointInfo {
         CheckpointInfo {
-            checkpoint_type: crate::checkpoint::SelectedCheckpointType::V2,
+            summary: Arc::new(crate::checkpoint::CheckpointSummary {
+                version: 0,
+                checkpoint_type: crate::checkpoint::SelectedCheckpointType::V2,
+                num_sidecars: usize::from(kind == CheckpointKind::Manifest),
+                num_add_files: None,
+                num_remove_files: None,
+                size_in_bytes: 0,
+                sidecar_size_in_bytes: 0,
+                oldest_sidecar_modification_time: (kind == CheckpointKind::Manifest).then_some(0),
+            }),
             leaf_checkpoint_schema: parquet_read_schema(parsed_stats.as_ref(), None).unwrap(),
             sidecars: if kind == CheckpointKind::Manifest {
                 Arc::from([crate::FileMeta {
@@ -326,8 +335,7 @@ mod tests {
             } else {
                 Arc::from([])
             },
-            size_in_bytes: 0,
-            last_checkpoint: Box::new(crate::last_checkpoint_hint::LastCheckpointHint {
+            last_checkpoint: Arc::new(crate::last_checkpoint_hint::LastCheckpointHint {
                 size_in_bytes: Some(0),
                 ..Default::default()
             }),

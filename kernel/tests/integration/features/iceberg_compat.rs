@@ -538,7 +538,7 @@ async fn v3_e2e_partitioned_writes_with_field_ids(
     Snapshot::builder_for(table_url.clone())
         .build(engine.as_ref())
         .unwrap()
-        .checkpoint(engine.as_ref(), None)
+        .checkpoint(engine.as_ref(), &Default::default())
         .unwrap();
     for commit_idx in 2..4_i32 {
         write_partitioned_data(&helper, &table_url, engine.clone(), commit_idx).await;

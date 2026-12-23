@@ -41,6 +41,11 @@ verification, before hint publication. Recording `duration_ns` preserves that bo
 reporting span closes after the final API result is known. Calls that return before data completion
 use span-close timing.
 
+A completed full fallback sets `CheckpointWriteSuccess.fallback` to the same reason as the
+incremental result. A subscriber can count these events by the reason's snake_case label.
+Direct full writes, successful reuse, and `AlreadyExists` leave this field empty. A failed write
+still emits `CheckpointWriteFailure`.
+
 ## Declarative checkpoint completion
 
 `DeclarativeCheckpointWriteReport` reports every `write_declarative_checkpoint` attempt through

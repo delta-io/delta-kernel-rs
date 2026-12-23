@@ -192,7 +192,7 @@ impl SnapshotHint {
     }
 
     /// Replaces the selected checkpoint's spec.
-    #[cfg(all(test, feature = "declarative-plans"))]
+    #[cfg(test)]
     pub(crate) fn with_checkpoint_type(
         mut self,
         checkpoint_type: Option<SelectedCheckpointType>,
@@ -275,13 +275,11 @@ impl SnapshotHint {
 
     pub(crate) fn from_snapshot(snapshot: &Snapshot) -> KernelResult<Self> {
         let segment = snapshot.log_segment();
-        let last_checkpoint_hint = segment.checkpoint_hint();
-        #[cfg(feature = "declarative-plans")]
         let last_checkpoint_hint = snapshot
             .cached_checkpoint_info()
             .and_then(Option::as_deref)
             .map(|info| info.last_checkpoint())
-            .or(last_checkpoint_hint);
+            .or_else(|| segment.checkpoint_hint());
         Ok(Self {
             version: snapshot.version(),
             log_segment_files: segment.listed.clone(),
@@ -1181,7 +1179,10 @@ mod tests {
             hinted.log_segment_stats().unwrap_err().without_backtrace(),
             KernelError::OriginalCommitsUnavailable { end_version: 3, .. }
         ));
-        assert_result_error_with_message(hinted.checkpoint(engine, None), missing_originals);
+        assert_result_error_with_message(
+            hinted.checkpoint(engine, &delta_kernel::checkpoint::CheckpointSpec::default()),
+            missing_originals,
+        );
         // When reading the timestamp, then the latest original commit or a current ICT CRC is
         // needed.
         if original_tail || retain_latest_commit || (ict && crc_version == Some(3)) {
@@ -1741,7 +1742,10 @@ mod tests {
         let (engine, store, table_root) = setup_test();
         create_table(&store, &table_root).await?;
         let snapshot = SnapshotBuilder::new_for(&table_root).build(engine.as_ref())?;
-        let _ = snapshot.checkpoint(engine.as_ref(), None)?;
+        let _ = snapshot.checkpoint(
+            engine.as_ref(),
+            &delta_kernel::checkpoint::CheckpointSpec::default(),
+        )?;
         let storage_snapshot = SnapshotBuilder::new_for(&table_root).build(engine.as_ref())?;
         assert!(
             !storage_snapshot
@@ -1906,7 +1910,10 @@ mod tests {
         let (engine, store, table_root) = setup_test();
         create_table(&store, &table_root).await?;
         let snapshot = SnapshotBuilder::new_for(&table_root).build(engine.as_ref())?;
-        let _ = snapshot.checkpoint(engine.as_ref(), None)?;
+        let _ = snapshot.checkpoint(
+            engine.as_ref(),
+            &delta_kernel::checkpoint::CheckpointSpec::default(),
+        )?;
         let snapshot = SnapshotBuilder::new_for(&table_root).build(engine.as_ref())?;
         let mut hint = hint_from_snapshot(&snapshot, SnapshotHintFreshness::Unverified);
         hint.log_segment_files.latest_commit_file = Some(create_log_path(
@@ -2184,7 +2191,10 @@ mod tests {
                 .at_version(2)
                 .with_max_catalog_version(2)
                 .build(engine.as_ref())?
-                .checkpoint(engine.as_ref(), None)?;
+                .checkpoint(
+                    engine.as_ref(),
+                    &delta_kernel::checkpoint::CheckpointSpec::default(),
+                )?;
         }
         let staged_path = add_staged_commit(
             &table_root,
@@ -2236,7 +2246,10 @@ mod tests {
             Snapshot::builder_for(&table_root)
                 .at_version(5)
                 .build(engine.as_ref())?
-                .checkpoint(engine.as_ref(), None)?;
+                .checkpoint(
+                    engine.as_ref(),
+                    &delta_kernel::checkpoint::CheckpointSpec::default(),
+                )?;
         }
         let builder = Snapshot::builder_from(cached.clone())
             .fold_with(explicit_version.then_some(6), SnapshotBuilder::at_version)
@@ -2392,7 +2405,10 @@ mod tests {
             SnapshotBuilder::new_for(&table_root)
                 .with_max_catalog_version(0)
                 .build(engine.as_ref())?
-                .checkpoint(engine.as_ref(), None)?;
+                .checkpoint(
+                    engine.as_ref(),
+                    &delta_kernel::checkpoint::CheckpointSpec::default(),
+                )?;
         }
         let actions = if downgrade {
             serde_json::json!({
@@ -2577,8 +2593,11 @@ mod tests {
         let base = SnapshotBuilder::new_for(&table_root)
             .with_max_catalog_version(0)
             .build(engine.as_ref())?
-            .checkpoint(engine.as_ref(), None)?
-            .1;
+            .checkpoint(
+                engine.as_ref(),
+                &delta_kernel::checkpoint::CheckpointSpec::default(),
+            )?
+            .snapshot;
         add_commit(
             &table_root,
             store.as_ref(),

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use delta_kernel::arrow::array::{ArrayRef, Int32Array};
 use delta_kernel::arrow::util::pretty::pretty_format_batches;
+use delta_kernel::checkpoint::{CheckpointOutcome, CheckpointResult};
 use delta_kernel::commit_range::{CommitRange, DeltaAction};
 use delta_kernel::committer::{Committer, FileSystemCommitter};
 #[cfg(feature = "declarative-cdf-in-dev")]
@@ -14,9 +15,7 @@ use delta_kernel::engine::sync::plan::SyncPlanExecutor;
 use delta_kernel::object_store::ObjectStoreExt;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::schema::{DataType, schema, schema_ref};
-use delta_kernel::snapshot::{
-    CheckpointWriteResult, ChecksumWriteResult, IncrementalReplay, SnapshotBuilder,
-};
+use delta_kernel::snapshot::{ChecksumWriteResult, IncrementalReplay, SnapshotBuilder};
 use delta_kernel::table_changes::TableChanges;
 use delta_kernel::table_properties::ParseIntervalError;
 use delta_kernel::transaction::create_table::create_table;
@@ -432,7 +431,7 @@ async fn load_only_snapshot_rejects_metadata_reads_and_log_maintenance(
     );
     assert_result_error_with_message(snapshot.clone().log_compaction_writer(0, 1), &unsupported);
     assert_result_error_with_message(
-        snapshot.checkpoint(engine.as_ref(), None),
+        snapshot.checkpoint(engine.as_ref(), &Default::default()),
         &format!("{unsupported} for writes"),
     );
     assert_result_error_with_message(
@@ -531,8 +530,12 @@ async fn built_as_latest_is_inherited_by_derived_snapshots(
     assert_eq!(base.is_built_as_latest(), base_is_latest);
 
     // checkpoint and write_checksum inherit the base's flag.
-    let (ckpt_result, after_checkpoint) = base.checkpoint(engine.as_ref(), None)?;
-    assert_eq!(ckpt_result, CheckpointWriteResult::Written);
+    let CheckpointResult {
+        outcome: ckpt_result,
+        snapshot: after_checkpoint,
+        ..
+    } = base.checkpoint(engine.as_ref(), &Default::default())?;
+    assert_eq!(ckpt_result, CheckpointOutcome::Written);
     assert_eq!(after_checkpoint.is_built_as_latest(), base_is_latest);
 
     let (crc_result, after_checksum) = after_checkpoint.write_checksum(engine.as_ref())?;

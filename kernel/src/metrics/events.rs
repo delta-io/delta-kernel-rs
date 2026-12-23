@@ -26,6 +26,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::{DeclarativeCheckpointWriteReport, ScanPlanReport};
+use crate::checkpoint::CheckpointIneligibility;
 use crate::log_segment::LogSegment;
 
 // ====================================================================
@@ -547,8 +548,10 @@ pub enum CheckpointWriteOutcome {
         /// Size and action counts from the completed checkpoint write.
         stats: CheckpointWriteStats,
     },
-    /// The API returned [`crate::snapshot::CheckpointWriteResult::AlreadyExists`].
+    /// The API returned [`crate::checkpoint::CheckpointOutcome::AlreadyExists`].
     AlreadyExists,
+    /// An incremental-only request stopped without publishing a checkpoint.
+    Skipped(CheckpointIneligibility),
 }
 
 /// Checkpoint format and sidecar-writing mode selected during a checkpoint call.
@@ -567,9 +570,11 @@ pub enum CheckpointWriteMode {
     V2WithoutSidecars,
     /// A V2 checkpoint using the sidecar-writing path, which may produce zero sidecars.
     V2WithSidecars,
+    /// A V2 checkpoint attempted all-or-nothing reuse of eligible inherited sidecars.
+    V2ReusingEligibleSidecars,
 }
 
-/// A [`crate::Snapshot::checkpoint`] call wrote a checkpoint or reported that one already exists.
+/// A checkpoint call wrote a checkpoint, found one already present or skipped publication.
 ///
 /// [`CheckpointWriteOutcome::Written`] reports completed processing and output. An early
 /// [`CheckpointWriteOutcome::AlreadyExists`] reports zero processing and output values;
@@ -583,6 +588,9 @@ pub struct CheckpointWriteSuccess {
     pub outcome: CheckpointWriteOutcome,
     /// Selected write mode, or [`CheckpointWriteMode::NotAttempted`] for an early return.
     pub mode: CheckpointWriteMode,
+    /// First reason an incremental attempt fell back to a completed full write.
+    /// Absent for direct full writes, successful reuse, and already checkpointed versions.
+    pub fallback: Option<CheckpointIneligibility>,
     /// Elapsed time from API entry through checkpoint data writes and size verification.
     ///
     /// Hint publication and returned snapshot construction are excluded. Calls that return
@@ -594,7 +602,7 @@ pub struct CheckpointWriteSuccess {
     pub output_stats: CheckpointOutputStats,
 }
 
-/// A [`crate::Snapshot::checkpoint`] call returned an error.
+/// A checkpoint call returned an error.
 ///
 /// Processing and output metrics retain work performed before the error and are zero for
 /// preflight failures. If hint publication or returned snapshot construction fails after checkpoint
@@ -630,6 +638,8 @@ pub struct CheckpointWriteFailure {
 /// Action counts are taken before reconciliation and include discarded actions. If processing
 /// fails, counts include the entire received batch. Counts exclude actions generated for the new
 /// checkpoint, such as checkpoint metadata and sidecar references.
+/// Rows reread after a reuse attempt falls back are counted again; these are processing-work
+/// counts, rather than counts of distinct actions in the completed checkpoint.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CheckpointProcessingStats {
     /// Time setting up and consuming input from original commit files.
@@ -641,7 +651,8 @@ pub struct CheckpointProcessingStats {
     /// or failing iterator calls. Includes JSON main checkpoints as well as Parquet input.
     pub checkpoint_input_duration: Duration,
 
-    /// Time reconciling input actions and building selection vectors.
+    /// Time checking sidecar-reuse eligibility, reconciling actions, and building selection
+    /// vectors.
     pub reconciliation_duration: Duration,
 
     /// Time evaluating statistics and partition-value transforms for checkpoint output.
@@ -666,15 +677,16 @@ pub struct CheckpointProcessingStats {
 /// Output work performed by one checkpoint attempt, retained on failures and AlreadyExists returns.
 ///
 /// Timings measure elapsed time, including waits. They exclude `_last_checkpoint` publication.
-/// Byte and sidecar counts include only successful Parquet write calls, even if size verification
-/// subsequently fails. Bytes uploaded by a failing call are not available from the engine API.
+/// Byte and sidecar counts include only successful root and sidecar writes, even if size
+/// verification subsequently fails. Bytes uploaded by a failing call are not available from the
+/// engine API.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CheckpointOutputStats {
     /// Parquet writer time, excluding pulls from its input iterator. Includes failing write calls.
     pub parquet_write_duration: Duration,
     /// Time querying storage metadata and verifying written file sizes, including failures.
     pub verification_duration: Duration,
-    /// Sum of sizes returned by successful Parquet writes of the main checkpoint and new sidecars.
+    /// Sum of sizes returned by successful writes of the main checkpoint and new sidecars.
     pub bytes_written: u64,
     /// Sidecars whose Parquet write calls returned successfully.
     pub num_sidecars_written: u64,
@@ -695,25 +707,32 @@ pub struct CheckpointWriteStats {
     pub num_actions: u64,
     /// Total sidecars referenced by the completed checkpoint.
     pub num_sidecars: u64,
+    /// Inherited sidecar files referenced without being rewritten. Zero on full fallback.
+    pub num_reused_sidecars: u64,
 }
 
 impl CheckpointWriteSuccess {
     pub(crate) const SPAN_NAME: &'static str = "snap.checkpoint";
 
-    pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
-        let mut event = Self {
-            ctx: MetricContext {
-                ..MetricContext::new(MetricId::nil())
-            },
-            version: 0,
+    /// Initializes a checkpoint event before the writer records its outcome and work.
+    #[internal_api]
+    pub(crate) fn new(operation_id: MetricId, version: u64) -> Self {
+        Self {
+            ctx: MetricContext::new(operation_id),
+            version,
             outcome: CheckpointWriteOutcome::Written {
                 stats: CheckpointWriteStats::default(),
             },
             mode: CheckpointWriteMode::NotAttempted,
+            fallback: None,
             duration: Duration::ZERO,
             processing_stats: CheckpointProcessingStats::default(),
             output_stats: CheckpointOutputStats::default(),
-        };
+        }
+    }
+
+    pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
+        let mut event = Self::new(MetricId::nil(), 0);
         attrs.record(&mut event);
         event
     }
@@ -765,6 +784,7 @@ impl CheckpointWriteSuccess {
             "num_remove_files" => stats.num_remove_files = value,
             "num_actions" => stats.num_actions = value,
             "num_sidecars" => stats.num_sidecars = value,
+            "num_reused_sidecars" => stats.num_reused_sidecars = value,
             _ => return Err(Self::SPAN_NAME),
         }
         self.outcome = CheckpointWriteOutcome::Written { stats };
@@ -776,7 +796,12 @@ impl CheckpointWriteSuccess {
             "outcome" if value == CheckpointWriteOutcome::AlreadyExists.as_ref() => {
                 self.outcome = CheckpointWriteOutcome::AlreadyExists;
             }
+            "skipped" => {
+                self.outcome =
+                    CheckpointWriteOutcome::Skipped(value.parse().map_err(|_| Self::SPAN_NAME)?);
+            }
             "mode" => self.mode = value.parse().map_err(|_| Self::SPAN_NAME)?,
+            "fallback" => self.fallback = Some(value.parse().map_err(|_| Self::SPAN_NAME)?),
             _ => return Err(Self::SPAN_NAME),
         }
         Ok(())
@@ -811,6 +836,9 @@ impl fmt::Display for CheckpointWriteSuccess {
             self.processing_stats,
             self.output_stats,
         )?;
+        if let Some(reason) = self.fallback {
+            write!(f, ", fallback={reason}")?;
+        }
         if let CheckpointWriteOutcome::Written { stats } = self.outcome {
             write!(f, ", stats={stats:?}")?;
         }
@@ -3276,6 +3304,7 @@ mod tests {
                 num_remove_files: 2,
                 num_actions: 7,
                 num_sidecars: 1,
+                num_reused_sidecars: 0,
             }
         },
         "written"
@@ -3296,6 +3325,10 @@ mod tests {
     #[case::v1(CheckpointWriteMode::V1, "v1")]
     #[case::v2_without_sidecars(CheckpointWriteMode::V2WithoutSidecars, "v2_without_sidecars")]
     #[case::v2_with_sidecars(CheckpointWriteMode::V2WithSidecars, "v2_with_sidecars")]
+    #[case::v2_reusing_eligible_sidecars(
+        CheckpointWriteMode::V2ReusingEligibleSidecars,
+        "v2_reusing_eligible_sidecars"
+    )]
     fn checkpoint_write_mode_serializes_to_wire_name_and_parses_back(
         #[case] mode: CheckpointWriteMode,
         #[case] wire: &str,
@@ -3305,6 +3338,31 @@ mod tests {
         assert_eq!(mode.as_ref(), wire);
         assert_eq!(mode.to_string(), wire);
         assert_eq!(CheckpointWriteMode::from_str(wire).unwrap(), mode);
+    }
+
+    #[rstest]
+    #[case(CheckpointIneligibility::SidecarsDisabled, "sidecars_disabled")]
+    #[case(CheckpointIneligibility::HistoricalSnapshot, "historical_snapshot")]
+    #[case(CheckpointIneligibility::RowTracking, "row_tracking")]
+    #[case(CheckpointIneligibility::SchemaSampling, "schema_sampling")]
+    #[case(CheckpointIneligibility::CleanupRetention, "cleanup_retention")]
+    #[case(CheckpointIneligibility::IncompatibleBase, "incompatible_base")]
+    #[case(CheckpointIneligibility::ProtocolChange, "protocol_change")]
+    #[case(CheckpointIneligibility::MetadataTransition, "metadata_transition")]
+    #[case(CheckpointIneligibility::InheritedFile, "inherited_file")]
+    #[case(CheckpointIneligibility::InvalidFileVersion, "invalid_file_version")]
+    #[case(CheckpointIneligibility::SidecarAge, "sidecar_age")]
+    #[case(CheckpointIneligibility::IncompleteSummary, "incomplete_summary")]
+    #[case(CheckpointIneligibility::SchemaMismatch, "schema_mismatch")]
+    fn checkpoint_fallback_round_trips_metric_label(
+        #[case] reason: CheckpointIneligibility,
+        #[case] label: &str,
+    ) {
+        let serialized: &'static str = reason.into();
+        assert_eq!(serialized, label);
+        assert_eq!(reason.as_ref(), label);
+        assert_eq!(reason.to_string(), label);
+        assert_eq!(CheckpointIneligibility::from_str(label).unwrap(), reason);
     }
 
     #[rstest]
@@ -3513,6 +3571,7 @@ mod tests {
                 ..ProtocolMetadataLoadSuccess::empty()
             }),
             MetricEvent::CheckpointWriteSuccess(CheckpointWriteSuccess {
+                fallback: None,
                 ctx: ctx.clone(),
                 version: 3,
                 outcome: CheckpointWriteOutcome::AlreadyExists,
