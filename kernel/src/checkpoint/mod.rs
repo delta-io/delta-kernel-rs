@@ -248,9 +248,9 @@ pub(crate) struct WrittenCheckpointInfo {
     pub(crate) num_sidecars: u64,
 }
 
-/// Inputs for the checkpoint root once all sidecar writes have completed.
-struct SidecarOutput {
-    references: Vec<(String, FileMeta)>,
+/// Verified sidecar metadata and non-file actions buffered for the checkpoint root.
+struct CheckpointRootInputs {
+    sidecar_metas: Vec<(String, FileMeta)>,
     non_file_batches: Vec<Box<dyn EngineData>>,
 }
 
@@ -632,14 +632,14 @@ impl CheckpointWriter {
         let (data_iter, output_schema) =
             self.checkpoint_data_with_schema(engine, metrics.clone())?;
         let iter_state = data_iter.state();
-        let output = self.write_sidecars(
+        let root_inputs = self.write_sidecars(
             engine,
             file_actions_per_sidecar_hint,
             data_iter,
             output_schema.clone(),
             &metrics,
         )?;
-        self.finish_sidecar_checkpoint(engine, iter_state, output_schema, output, &metrics)
+        self.write_checkpoint_root(engine, iter_state, output_schema, root_inputs, &metrics)
     }
 
     fn write_sidecars(
@@ -649,7 +649,7 @@ impl CheckpointWriter {
         data_iter: ActionReconciliationIterator,
         output_schema: SchemaRef,
         metrics: &CheckpointMetrics,
-    ) -> KernelResult<SidecarOutput> {
+    ) -> KernelResult<CheckpointRootInputs> {
         let splitter = SidecarSplitter::new_mut_shared(
             data_iter,
             engine.evaluation_handler().as_ref(),
@@ -657,7 +657,7 @@ impl CheckpointWriter {
             metrics.clone(),
         )?;
 
-        let mut references = Vec::new();
+        let mut sidecar_metas = Vec::new();
         loop {
             if let Some(entry) = write_single_sidecar(
                 engine,
@@ -667,7 +667,7 @@ impl CheckpointWriter {
                 self.snapshot.version(),
                 metrics,
             )? {
-                references.push(entry);
+                sidecar_metas.push(entry);
             }
             let is_exhausted = splitter
                 .lock()
@@ -689,25 +689,30 @@ impl CheckpointWriter {
                 KernelError::internal_error(format!("sidecar splitter lock poisoned: {e}"))
             })?
             .into_non_file_batches();
-        Ok(SidecarOutput {
-            references,
+        Ok(CheckpointRootInputs {
+            sidecar_metas,
             non_file_batches,
         })
     }
 
-    fn finish_sidecar_checkpoint(
+    fn write_checkpoint_root(
         &self,
         engine: &dyn Engine,
         iter_state: Arc<ActionReconciliationIteratorState>,
         output_schema: SchemaRef,
-        output: SidecarOutput,
+        root_inputs: CheckpointRootInputs,
         metrics: &CheckpointMetrics,
     ) -> KernelResult<WrittenCheckpointInfo> {
-        let SidecarOutput {
-            references,
+        let CheckpointRootInputs {
+            sidecar_metas,
             non_file_batches,
-        } = output;
-        let sidecar_batch = create_sidecar_action_batch(engine, &output_schema, &references)?;
+        } = root_inputs;
+
+        // Create sidecar action rows for the main checkpoint file. Each row populates only
+        // the `sidecar` column, e.g. `sidecar: { path: "<sidecar_filename>.parquet", sizeInBytes:
+        // <size>, modificationTime: <time>, tags: null }`, with all other action columns
+        // left null.
+        let sidecar_batch = create_sidecar_action_batch(engine, &output_schema, &sidecar_metas)?;
 
         // Write main checkpoint file: non-file actions + sidecar references
         let checkpoint_path = self.checkpoint_path()?;
@@ -721,11 +726,11 @@ impl CheckpointWriter {
         )?;
 
         // size_in_bytes covers the main checkpoint file plus all sidecar files.
-        let sidecar_sizes_sum = references
+        let sidecar_sizes_sum = sidecar_metas
             .iter()
             .try_fold(0u64, |acc, (_, m)| acc.checked_add(m.size))
             .ok_or_else(|| KernelError::internal_error("sidecar sizes sum overflowed u64"))?;
-        let sidecar_count = references.len() as u64;
+        let sidecar_count = sidecar_metas.len() as u64;
         build_written_checkpoint_info(
             engine,
             &checkpoint_path,
