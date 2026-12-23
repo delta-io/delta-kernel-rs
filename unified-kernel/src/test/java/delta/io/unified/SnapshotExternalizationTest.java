@@ -278,8 +278,8 @@ class SnapshotExternalizationTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"interval 10000000 nanoseconds", "interval 10000 microseconds",
-        "interval +10 millisecond", "interval 1 seconds ignored", " interval\t1 minute ",
-        "interval 1 hour", "interval 1 day", "interval 1 weeks"})
+        "interval +10 millisecond", "interval 10 milliseconds", "\u001cinterval 1 day",
+        "interval 1 hour", "interval 1 day", "interval 1 weeks", "interval 1 hour 30 minutes"})
     void acceptedRetentionFormsMatchNativeForExpiredAndFreshTransactions(String retention)
             throws Exception {
         String table = SnapshotTestUtils.createTwoVersionTable(tempDir);
@@ -301,6 +301,7 @@ class SnapshotExternalizationTest {
             // Retention remains native so expiration is evaluated on every read.
             assertEquals(old, snapshot.transactionVersion("old"));
             assertEquals(fresh, snapshot.transactionVersion("fresh"));
+            assertNull(field(snapshot, "snapshotHandle"));
         }
     }
 
@@ -340,26 +341,18 @@ class SnapshotExternalizationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"interval 10 milliseconds", "interval 1 month", "interval \u0661 day",
-        "\u001cinterval 1 day"})
-    void retainedTransactionExpirationMatchesNativeReader(String retention) throws Exception {
+    @ValueSource(strings = {"interval 1 seconds ignored", " interval\t1 minute ",
+        "interval 1 month", "interval \u0661 day"})
+    void invalidRetentionFailsWhenLoadingTheSnapshot(String retention) throws IOException {
         String table = SnapshotTestUtils.createTwoVersionTable(tempDir);
-        editLatestCrc(crc -> {
-            ((ObjectNode) crc.get("metadata").get("configuration"))
-                .put("delta.setTransactionRetentionDuration", retention);
-            crc.putArray("setTransactions").addObject()
-                .put("appId", "app").put("version", 42).put("lastUpdated", 0);
-        });
-        try (Engine engine = Engine.defaultEngine(Map.of());
-             Snapshot snapshot = Snapshot.load(engine, table)) {
-            var expected = snapshot.transactionVersion("app");
-            assertEquals(retention.equals("interval 10 milliseconds")
-                ? Optional.empty() : Optional.of(42L), expected);
-            assertTrue(snapshot.externalize());
-            assertEquals(expected, snapshot.transactionVersion("app"));
-            if (retention.equals("interval 10 milliseconds")) {
-                assertNull(field(snapshot, "snapshotHandle"));
-            }
+        String property = "delta.setTransactionRetentionDuration";
+        editLatestCrc(crc -> ((ObjectNode) crc.get("metadata").get("configuration"))
+            .put(property, retention));
+        try (Engine engine = Engine.defaultEngine(Map.of())) {
+            RustKernelException error = assertThrows(RustKernelException.class,
+                () -> Snapshot.load(engine, table));
+            assertEquals(KernelError.ParseIntervalError, error.kind());
+            assertTrue(error.getMessage().contains(property), error::getMessage);
         }
     }
 
