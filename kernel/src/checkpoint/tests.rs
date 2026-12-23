@@ -13,7 +13,7 @@ use crate::action_reconciliation::{
     ActionReconciliationIterator, ActionReconciliationIteratorState, DEFAULT_RETENTION_SECS,
     deleted_file_retention_timestamp_with_time,
 };
-use crate::actions::{Add, Metadata, Protocol};
+use crate::actions::{Add, CheckpointMetadata, Metadata, Protocol};
 use crate::arrow::array::{
     Array, AsArray, Int64Array, MapArray, RecordBatch, StructArray, create_array,
 };
@@ -135,33 +135,16 @@ fn test_verify_written_size(
     }
 }
 
-#[tokio::test]
-async fn test_create_checkpoint_metadata_batch() -> Result<()> {
+#[test]
+fn test_create_checkpoint_metadata_batch() -> KernelResult<()> {
     let (store, _) = new_in_memory_store();
-    let engine = SyncEngine::new_with_store(store.clone());
-
-    // 1st commit (version 0) - metadata and protocol actions
-    // Protocol action includes the v2Checkpoint reader/writer feature.
-    write_commit_to_store(
-        &store,
-        vec![
-            create_v2_checkpoint_protocol_action(),
-            create_metadata_action(),
-        ],
-        0,
-    )
-    .await?;
-
-    let table_root = Url::parse("memory:///").map_err(KernelError::from)?;
-    let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
-    let snapshot_version = snapshot.version();
-    let writer = snapshot.create_checkpoint_writer(&engine)?;
-
-    // Use V2 schema for the checkpoint metadata batch
-    let checkpoint_batch = writer.create_checkpoint_metadata_batch(
+    let engine = SyncEngine::new_with_store(store);
+    let snapshot_version = 7;
+    let metadata = CheckpointMetadata::new(snapshot_version, /* tags */ None);
+    let checkpoint_batch = CheckpointWriter::create_checkpoint_metadata_batch(
         &engine,
         &CHECKPOINT_ACTIONS_SCHEMA_V2,
-        /* tags */ None,
+        metadata,
     )?;
     assert!(checkpoint_batch.filtered_data.has_selected_rows());
 
@@ -209,7 +192,7 @@ async fn test_create_checkpoint_metadata_batch() -> Result<()> {
         .as_any()
         .downcast_ref::<Int64Array>()
         .expect("version must be an int64");
-    assert_eq!(version.value(0), snapshot_version as i64);
+    assert_eq!(version.value(0), snapshot_version);
 
     // Verify action counts
     assert_eq!(checkpoint_batch.actions_count, 1);
@@ -569,10 +552,15 @@ async fn test_finalize_errors_if_checkpoint_data_iterator_is_not_exhausted() -> 
 
 #[test]
 fn test_last_checkpoint_hint_rejects_root_metadata_overflow() {
-    let state = ActionReconciliationIteratorState::new_exhausted(i64::MAX - 1, 0);
-    let err = LastCheckpointHintStats::from_parts(state, 100, 1, 1).unwrap_err();
-    assert!(matches!(err, KernelError::CheckpointWrite(msg)
-        if msg.contains("adding checkpointMetadata: 9223372036854775807 + 1")));
+    let err = super::count_extra_root_actions(
+        i64::MAX as u64, /* num_sidecars */
+        1,               /* metadata_actions */
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err.without_backtrace(), KernelError::CheckpointWrite(msg)
+        if msg.contains("adding checkpointMetadata: 9223372036854775807 + 1"))
+    );
 }
 
 #[test]

@@ -501,6 +501,7 @@ async fn test_v2_checkpoint_with_sidecars(
     );
 
     let tags = checkpoint_tags(ckpt_meta_col, ckpt_meta_rows[0]);
+    assert_eq!(tags.len(), 4);
     assert_eq!(tags["numOfAddFiles"], "8");
     assert_eq!(tags["sidecarNumActions"], "16");
     assert_eq!(tags["sidecarSizeInBytes"], sidecars_total_size.to_string());
@@ -647,6 +648,19 @@ async fn test_v2_checkpoint_partition_values_parsed_and_stats(
         "per-sidecar (adds, removes) distribution"
     );
 
+    // Unequal Add and Remove counts catch swapped arguments in the metadata writer.
+    let root_path = load_existing_single_file_checkpoint_path(&table_path, snapshot2.version());
+    let root = read_parquet_file(&root_path);
+    let metadata = get_struct_column_from_record_batch(&root, "checkpointMetadata");
+    let rows = valid_row_indices(metadata, root.num_rows());
+    assert_eq!(rows.len(), 1);
+    let tags = checkpoint_tags(metadata, rows[0]);
+    assert_eq!(tags.len(), 4);
+    assert_eq!(tags["numOfAddFiles"], "2");
+    assert_eq!(tags["sidecarNumActions"], "2");
+    let tagged_schema: StructType = serde_json::from_str(&tags["sidecarFileSchema"]).unwrap();
+    let expected_schema = ArrowSchema::try_from_kernel(&tagged_schema).unwrap();
+
     // === Read sidecar files and validate stats_parsed, stats JSON, and partitionValues_parsed ===
     let sidecar_files = list_sidecar_parquet_files(&sidecars_dir);
 
@@ -658,6 +672,7 @@ async fn test_v2_checkpoint_partition_values_parsed_and_stats(
 
     for sidecar_entry in &sidecar_files {
         let sidecar_batch = read_parquet_file(&sidecar_entry.path());
+        assert_eq!(sidecar_batch.schema().fields(), expected_schema.fields());
         let add_col = get_struct_column_from_record_batch(&sidecar_batch, "add");
         let add_rows = valid_row_indices(add_col, sidecar_batch.num_rows());
         if add_rows.is_empty() {

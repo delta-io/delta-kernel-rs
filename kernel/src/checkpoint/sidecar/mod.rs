@@ -142,6 +142,8 @@ impl NonNullRowsPicker {
 ///   - `[add: null, remove: null, protocol: <prot>, metadata: null, txn: null]`
 ///   - `[add: null, remove: null, protocol: null, metadata: <meta>, txn: null]`
 pub(super) struct SidecarSplitter {
+    /// Shared by the sidecar projector and the checkpoint root's sidecarFileSchema tag.
+    sidecar_output_schema: SchemaRef,
     checkpoint_data_iter: ActionReconciliationIterator,
     /// Projects to add/remove columns and filters out rows where both are null.
     file_actions_picker: NonNullRowsPicker,
@@ -196,7 +198,7 @@ impl SidecarSplitter {
 
         // Filters out rows where both add and remove are null.
         let file_actions_null_row_filter = eval_handler.new_predicate_evaluator(
-            sidecar_output_schema,
+            sidecar_output_schema.clone(),
             Arc::new(Predicate::or(
                 col!(ADD_NAME).is_not_null(),
                 col!(REMOVE_NAME).is_not_null(),
@@ -227,6 +229,7 @@ impl SidecarSplitter {
         };
 
         Ok(Self {
+            sidecar_output_schema,
             checkpoint_data_iter: checkpoint_data_iterator,
             file_actions_picker: NonNullRowsPicker {
                 transform: file_action_projector,
@@ -264,9 +267,17 @@ impl SidecarSplitter {
         self.exhausted
     }
 
-    /// Consume the splitter and return the buffered non-file-action batches.
-    pub(super) fn into_non_file_batches(self) -> Vec<Box<dyn EngineData>> {
-        self.non_file_action_batches
+    /// Collect the root inputs once all file actions have been written.
+    pub(super) fn into_root_parts(
+        self,
+        sidecar_metadata: Vec<(String, FileMeta)>,
+    ) -> super::CheckpointRootParts {
+        super::CheckpointRootParts {
+            sidecar_schema: self.sidecar_output_schema,
+            non_file_action_batches: self.non_file_action_batches,
+            iter_state: self.checkpoint_data_iter.state(),
+            sidecar_metadata,
+        }
     }
 
     /// Pull the next batch from the inner iterator, split it into file-action and non-file-action

@@ -40,8 +40,7 @@ fn generate_checkpoint_parts(
     engine: &dyn Engine,
     file_actions_per_sidecar_hint: usize,
 ) -> KernelResult<CheckpointParts> {
-    let (actions, schema) = writer.reconcile_checkpoint_actions(engine, Default::default())?;
-    let data_iter = ActionReconciliationIterator::new(Box::new(actions));
+    let (data_iter, schema) = writer.sidecar_checkpoint_data(engine, Default::default())?;
     let parts = writer.write_sidecars(
         engine,
         file_actions_per_sidecar_hint,
@@ -148,8 +147,14 @@ fn struct_field_string<'a>(s: &'a StructArray, field: &str, row: usize) -> &'a s
         .value(row)
 }
 
-/// Verifies that the splitter buffers only the expected protocol and table metadata.
-/// The root writer adds `checkpointMetadata` after the sidecars have been written.
+/// Inspects non-file-action batches and verifies:
+/// - Counts of protocol and table metadata rows
+/// - Protocol has the expected minReaderVersion/minWriterVersion
+/// - Metadata has the expected table name
+/// - add, remove and checkpointMetadata columns are null in every row
+///
+/// The root writer adds checkpointMetadata after writing the sidecars, so we check its
+/// contents in the completed checkpoint.
 fn verify_non_file_batches(batches: &[Box<dyn EngineData>], expected: &ExpectedNonFileContent<'_>) {
     assert!(!batches.is_empty(), "non-file batches should not be empty");
     let mut protocol_count = 0usize;
@@ -505,8 +510,7 @@ async fn test_generate_sidecars_stats_and_partition_values() -> Result<()> {
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
 
-    let (actions, schema) = writer.reconcile_checkpoint_actions(&engine, Default::default())?;
-    let data_iter = ActionReconciliationIterator::new(Box::new(actions));
+    let (data_iter, schema) = writer.sidecar_checkpoint_data(&engine, Default::default())?;
     let mut all_batches = Vec::new();
     for batch_result in data_iter {
         let batch = batch_result?;
