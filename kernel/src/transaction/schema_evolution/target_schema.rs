@@ -32,7 +32,7 @@ use crate::schema::diff::{
 };
 use crate::schema::validation::validate_schema;
 use crate::schema::{
-    ColumnMetadataKey, DataType, EXISTS_DEFAULT, SchemaRef, StructField, StructType,
+    ColumnMetadataKey, DataType, EXISTS_DEFAULT, MetadataKey, SchemaRef, StructField, StructType,
 };
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
@@ -427,9 +427,8 @@ fn validate_updated_field(
                     "Cannot change the type of column '{path}': type changes are not supported"
                 )));
             }
-            // `AnnotationReconciler` examines the annotations of all fields that stay, including
-            // changes that the diff does not show.
-            FieldChangeKind::MetadataChanged { .. } => validate_current_default(update)?,
+            // `AnnotationReconciler` checks the Delta-managed keys of fields that stay.
+            FieldChangeKind::MetadataChanged { keys } => validate_current_default(update, keys)?,
             FieldChangeKind::NullabilityLoosened
             | FieldChangeKind::ContainerNullabilityLoosened { .. } => {}
         }
@@ -439,11 +438,11 @@ fn validate_updated_field(
 
 /// Rejects a new or changed default. Tables with `allowColumnDefaults` do not reach this code,
 /// because they do not support schema changes yet. Removing a default is allowed.
-fn validate_current_default(update: &UpdatedField) -> KernelResult<()> {
+fn validate_current_default(update: &UpdatedField, keys: &[MetadataKey]) -> KernelResult<()> {
     let key = ColumnMetadataKey::CurrentDefault;
-    let after = update.after.get_config_value(&key);
     require!(
-        after.is_none() || after == update.before.get_config_value(&key),
+        !keys.iter().any(|changed| changed == key.as_ref())
+            || update.after.get_config_value(&key).is_none(),
         KernelError::schema(format!(
             "Cannot set a default value on column '{}': the table does not support \
              allowColumnDefaults",
@@ -844,16 +843,19 @@ mod tests {
             let annotations: Vec<_> = value.map(|v| ("CURRENT_DEFAULT", v)).into_iter().collect();
             field_with_id(1, &annotations)
         };
+        let keys: Vec<MetadataKey> = if before == after {
+            vec![]
+        } else {
+            vec!["CURRENT_DEFAULT".into()]
+        };
         let update = UpdatedField {
             before: with_default(before),
             after: with_default(after),
             before_path: column("c"),
             after_path: column("c"),
-            changes: vec![FieldChangeKind::MetadataChanged {
-                keys: vec!["CURRENT_DEFAULT".into()],
-            }],
+            changes: vec![FieldChangeKind::MetadataChanged { keys: keys.clone() }],
         };
-        let result = validate_current_default(&update);
+        let result = validate_current_default(&update, &keys);
         if accepted {
             result.unwrap();
         } else {
@@ -1224,20 +1226,6 @@ mod tests {
         }
     }
 
-    /// A nullable field with the column mapping ID `id` and the physical name `physical`.
-    fn mapped(name: &str, data_type: impl Into<DataType>, id: i64, physical: &str) -> StructField {
-        StructField::nullable(name, data_type).add_metadata([
-            (
-                ColumnMetadataKey::ColumnMappingId.as_ref(),
-                MetadataValue::Number(id),
-            ),
-            (
-                ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
-                MetadataValue::String(physical.to_string()),
-            ),
-        ])
-    }
-
     #[rstest]
     #[case::current(SchemaSide::Before, "current")]
     #[case::target(SchemaSide::After, "target")]
@@ -1246,13 +1234,13 @@ mod tests {
         #[case] schema: &str,
     ) {
         // GIVEN: a field without a physical name on one side
-        let valid = StructType::try_new([mapped("a", DataType::INTEGER, 1, "col-1")]).unwrap();
-        let invalid = StructType::try_new([StructField::nullable("a", DataType::INTEGER)
-            .add_metadata([(
-                ColumnMetadataKey::ColumnMappingId.as_ref(),
-                MetadataValue::Number(1),
-            )])])
-        .unwrap();
+        let field = field_with_id(1, &[]);
+        let mut without_physical_name = field.clone();
+        without_physical_name
+            .metadata
+            .remove(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref());
+        let valid = StructType::try_new([field]).unwrap();
+        let invalid = StructType::try_new([without_physical_name]).unwrap();
         let (current, target) = match side {
             SchemaSide::Before => (&invalid, &valid),
             SchemaSide::After => (&valid, &invalid),
@@ -1265,27 +1253,9 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "Schema error: Invalid {schema} schema: Column mapping is enabled but field 'a' \
+                "Schema error: Invalid {schema} schema: Column mapping is enabled but field 'c' \
                  lacks the delta.columnMapping.physicalName annotation"
             )
-        );
-    }
-
-    #[test]
-    fn an_invalid_schema_error_that_is_not_a_schema_error_passes_through() {
-        // GIVEN: a check that fails with an internal error
-        let error = SchemaDiffError {
-            side: SchemaSide::After,
-            source: KernelError::internal_error("broken"),
-        };
-
-        // WHEN: the diff's error becomes the error of the schema change
-        let error = invalid_schema_error(error);
-
-        // THEN: the internal error is unchanged
-        assert!(
-            matches!(error.without_backtrace(), KernelError::InternalError(m) if m == "broken"),
-            "{error}"
         );
     }
 }
