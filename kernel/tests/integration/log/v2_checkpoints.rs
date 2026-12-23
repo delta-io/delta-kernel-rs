@@ -299,6 +299,19 @@ async fn test_v2_checkpoint_parquet_write(
     // schema than the action batches.
     snapshot.checkpoint(engine.as_ref(), None)?;
 
+    let ckpt_file = load_existing_single_file_checkpoint_path(&table_path, snapshot.version());
+    let ckpt_batch = read_parquet_file(&ckpt_file);
+    let metadata = get_struct_column_from_record_batch(&ckpt_batch, "checkpointMetadata");
+    let rows = valid_row_indices(metadata, ckpt_batch.num_rows());
+    assert_eq!(rows.len(), 1);
+    assert!(metadata.column_by_name("tags").unwrap().is_null(rows[0]));
+    // Protocol, table metadata, one inline Add and one checkpointMetadata action.
+    assert_eq!(ckpt_batch.num_rows(), 4);
+    assert_eq!(
+        read_last_checkpoint(&table_path)["size"],
+        ckpt_batch.num_rows()
+    );
+
     // Verify the checkpoint was written and is used by a fresh snapshot
     let snapshot2 = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     assert_eq!(snapshot2.version(), 1);
@@ -884,9 +897,12 @@ async fn test_v2_sidecar_checkpoint_with_no_file_actions(
     let rows = valid_row_indices(metadata, ckpt_batch.num_rows());
     assert_eq!(rows.len(), 1);
     let tags = checkpoint_tags(metadata, rows[0]);
+    assert_eq!(tags.len(), 4);
     assert_eq!(tags["numOfAddFiles"], "0");
     assert_eq!(tags["sidecarNumActions"], "0");
     assert_eq!(tags["sidecarSizeInBytes"], "0");
+    let schema: StructType = serde_json::from_str(&tags["sidecarFileSchema"]).unwrap();
+    assert_eq!(schema.field_names().collect_vec(), ["add", "remove"]);
 
     // `_last_checkpoint` reflects zero adds and a single-file size.
     let last_ckpt = read_last_checkpoint(&table_path);

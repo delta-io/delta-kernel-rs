@@ -590,10 +590,9 @@ impl CheckpointWriter {
         metrics: CheckpointMetrics,
     ) -> KernelResult<(ActionReconciliationIterator, SchemaRef)> {
         let (actions, output_schema) = self.reconcile_checkpoint_actions(engine, metrics)?;
-        let checkpoint_metadata = self
-            .schema_context
-            .is_v2
-            .then(|| self.create_checkpoint_metadata_batch(engine, &output_schema, None));
+        let checkpoint_metadata = self.schema_context.is_v2.then(|| {
+            self.create_checkpoint_metadata_batch(engine, &output_schema, /* tags */ None)
+        });
 
         Ok((
             ActionReconciliationIterator::new(Box::new(actions.chain(checkpoint_metadata))),
@@ -750,9 +749,18 @@ impl CheckpointWriter {
             .ok_or_else(|| KernelError::internal_error("sidecar sizes sum overflowed u64"))?;
         let sidecar_count = sidecar_metadata.len() as u64;
         let num_adds = iter_state.add_actions_count();
-        let num_actions = num_adds
-            .checked_add(iter_state.remove_actions_count())
-            .ok_or_else(|| KernelError::checkpoint_write("sidecar action count overflowed i64"))?;
+        let num_removes = iter_state.remove_actions_count();
+        let num_actions = num_adds.checked_add(num_removes).ok_or_else(|| {
+            KernelError::checkpoint_write(format!(
+                "sidecar action count overflowed i64: {num_adds} + {num_removes}"
+            ))
+        })?;
+        let sidecar_schema = output_schema.project(&["add", "remove"])?;
+        let schema_json = serde_json::to_string(&sidecar_schema).map_err(|e| {
+            KernelError::checkpoint_write(format!(
+                "failed to serialize {SIDECAR_FILE_SCHEMA_TAG} tag: {e}"
+            ))
+        })?;
         let tags = HashMap::from([
             (SIDECAR_NUM_ACTIONS_TAG.to_owned(), num_actions.to_string()),
             (
@@ -763,10 +771,7 @@ impl CheckpointWriter {
                 CHECKPOINT_NUM_ADD_FILES_TAG.to_owned(),
                 num_adds.to_string(),
             ),
-            (
-                SIDECAR_FILE_SCHEMA_TAG.to_owned(),
-                serde_json::to_string(&output_schema.project(&["add", "remove"])?)?,
-            ),
+            (SIDECAR_FILE_SCHEMA_TAG.to_owned(), schema_json),
         ]);
         let metadata = self.create_checkpoint_metadata_batch(engine, &output_schema, Some(tags))?;
         non_file_action_batches.push(metadata.filtered_data.apply_selection_vector()?);
@@ -802,9 +807,11 @@ impl CheckpointWriter {
             metrics,
         )?;
         // The metadata row was written directly to the root, outside reconciliation.
-        let count = &mut info.last_checkpoint_stats.num_actions;
-        *count = count.checked_add(1).ok_or_else(|| {
-            KernelError::checkpoint_write("checkpoint action count overflowed i64")
+        let count = info.last_checkpoint_stats.num_actions;
+        info.last_checkpoint_stats.num_actions = count.checked_add(1).ok_or_else(|| {
+            KernelError::checkpoint_write(format!(
+                "checkpoint action count overflowed i64 adding checkpointMetadata: {count} + 1"
+            ))
         })?;
         Ok(info)
     }
