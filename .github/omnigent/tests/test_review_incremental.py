@@ -379,8 +379,8 @@ class IncrementalReviewTest(unittest.TestCase):
         github = FakeGitHub()
         record = publish(github, converted[:1])
         self.assertTrue(record["complete"], record["errors"])
-        self.assertEqual(record["findings"][0]["placement"], "conversation")
-        self.assertIn("A retained claim.", github.issues[1]["body"])
+        self.assertEqual(record["findings"][0]["placement"], "file")
+        self.assertIn("A retained claim.", github.inline[0]["body"])
         self.assertEqual(publication_findings(findings, "full"), findings)
 
     def test_identical_deletions_keep_separate_locations_and_discussions(self):
@@ -398,12 +398,12 @@ class IncrementalReviewTest(unittest.TestCase):
 
         # THEN: Each location has its own discussion, reused on the second run.
         self.assertEqual(len(first["findings"]), 2)
-        self.assertEqual(len(github.issues), 3)
-        self.assertFalse(github.inline)
+        self.assertEqual(len(github.issues), 1)
+        self.assertEqual(len(github.inline), 2)
         for i, line in enumerate((77, 98)):
             location = f"`file.rs:{line}` (previous reviewed head)"
             self.assertIn(location, check)
-            self.assertIn(location, github.issues[i + 1]["body"])
+            self.assertIn(location, github.inline[i]["body"])
             self.assertEqual(second["findings"][i]["delivery"], "reused")
             self.assertEqual(second["findings"][i]["url"], first["findings"][i]["url"])
 
@@ -444,7 +444,7 @@ class IncrementalReviewTest(unittest.TestCase):
                 github = FakeGitHub()
                 entries = publication_findings([dict(finding(), side="LEFT")], "incremental")
                 publish(github, entries)
-                comment = github.issues[1]
+                comment = github.inline[0]
                 if change == "author":
                     comment["user"]["type"] = "User"
                 elif change == "marker":
@@ -474,7 +474,7 @@ class IncrementalReviewTest(unittest.TestCase):
         self.assertNotEqual(deleted["url"], unanchored["url"])
         self.assertEqual(second["findings"][0]["url"], unanchored["url"])
 
-    def test_pr_text_findings_stay_in_conversation_even_on_changed_lines(self):
+    def test_pr_text_findings_use_file_threads_even_on_changed_lines(self):
         # Both placement patches replace file.rs:1, so either side would accept an inline comment.
         for side in ("LEFT", "RIGHT"):
             with self.subTest(side=side):
@@ -482,8 +482,8 @@ class IncrementalReviewTest(unittest.TestCase):
                 findings = publication_findings([{**finding(), "side": side}], "metadata_only")
                 record = publish(github, findings)
                 self.assertTrue(record["complete"], record["errors"])
-                self.assertEqual(record["findings"][0]["placement"], "conversation")
-                self.assertFalse(github.inline)
+                self.assertEqual(record["findings"][0]["placement"], "file")
+                self.assertEqual(github.inline[0]["subject_type"], "file")
 
     def test_workflow_marker_does_not_change_duplicate_body(self):
         body = BOT_MARKER + "\nReview text\n\n" + revision_marker(BASE, HEAD)

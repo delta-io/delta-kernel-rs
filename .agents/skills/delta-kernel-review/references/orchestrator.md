@@ -107,17 +107,18 @@ entire batch, with exactly one verdict for each submitted ID and a scope for eac
 A failed attempt, missing, repeated or unknown ID, absent scope or invalid verdict fails the
 gate. Return `disprove_failed` without success markers. Never add findings from the Checker.
 
-Use the Checker's independently checked `Scope` value. If causality is uncertain, ask a
-non-blocking question in the assessment about how the PR relates to the issue.
+Use the Checker's independently checked `Scope` value. If causality is uncertain, ask how
+the PR relates to the issue in a Question record in `findings`.
 Apply each validity decision as follows:
 - `CONFIRMED`: put an in-scope finding in `findings` and an out-of-scope finding in
-  `out_of_scope`. If scope is uncertain, describe the confirmed problem in the assessment
-  question, with its reporters, evidence location and any applicable rule citation. Leave
-  this finding out of both arrays.
+  `out_of_scope`. If scope is uncertain, describe the confirmed problem in the
+  question, with its reporters, evidence location and any applicable rule citation. Do not
+  repeat the claim as a defect.
 - `DISPROVED`: drop the finding.
 - `NITPICK`: retain useful in-scope suggestions as Nits, and unrelated ones in
   the out-of-scope group.
-- `CONTESTED`: include it only as a non-blocking human-judgment note, preserving its scope.
+- `CONTESTED`: use a Question in `findings` for human judgment on a relevant issue.
+  Keep unrelated issues in `out_of_scope` as informational notes.
   Uncertain validity does not make an unrelated issue part of this PR.
 
 ## Consolidation
@@ -125,8 +126,8 @@ Apply each validity decision as follows:
 Drop weak or speculative findings and style issues that configured linters catch. Preserve
 distinct confirmed failure modes. Keep repeated findings that still apply so the publisher can
 reuse their existing discussions.
-If a reviewer triaged supplied lint output, retain in-scope proposed fixes and rare exceptions
-with their reasons in the assessment only. Do not duplicate them as individual findings.
+If a reviewer triaged supplied lint output, put actionable suggestions in `findings`.
+Describe lint exceptions and their reasons in the assessment.
 
 - A Blocker is a verified correctness, protocol or safety defect introduced or worsened by
   this PR, a materially inaccurate PR description or an undisclosed breaking change.
@@ -159,6 +160,9 @@ Numbered review rules come from reviewer role instructions loaded from the trust
 revision. The `repository: guidance` snapshot excludes reviewer policy files. Do not reject a
 cited rule ID solely because it is absent from that snapshot.
 
+Keep the assessment informational. Publish every request and suggestion in `findings`.
+For a Question, ask what needs confirmation, cite the evidence and explain why the answer
+matters. Anchor it to the most relevant changed line. Separate any required code fix.
 Give a concise assessment of the actual review scope, outcome and limitations. Omit counts,
 repeated claims and a recap of the diff. A clean review can say that no issues were found
 within the reviewed scope.

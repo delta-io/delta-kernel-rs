@@ -186,11 +186,17 @@ run `/review full` for that. Every review thread, including outdated ones, must 
 
 A tool-free model then classifies each public conversation comment, review body and inline
 comment, in chronological order, against the PR title and description, the final patch and
-pinned source around inline comments. The AI review's "Out of scope / existing issues" notes are
-not sent to it. Python enforces these checks deterministically:
+pinned source around inline comments. Verdict excludes trusted AI summaries and legacy top-level AI findings from this input.
+Summary counts and revision markers still gate approval, and the complete discussion remains
+part of the approval fingerprint. Python enforces the following checks.
 - A `fixed` decision needs a verbatim whole-line quote from the evidence it names, and
-  feedback on a file line can only be fixed by patch or source evidence, never by the title or
-  description.
+  file feedback needs patch or source evidence. A trusted AI request specifically targeting
+  the PR title or description needs a quote from that field. Metadata-only requests also
+  require PR text evidence.
+- An `answered` decision requires a trusted AI Question and a later human reply in that
+  thread with at least 20 letters or digits. The verifier judges whether the reply answers
+  the question and checks any required change separately. A Question cannot be dismissed
+  as `no_request`.
 - A `withdrawn` decision must cite a strictly later comment by the same reviewer, in the same
   thread for inline comments.
 - A `nit_declined` decision needs a Nit, and a strictly later reply in the same thread with a
@@ -726,7 +732,7 @@ invalidates the report before publication. The workflow supplies revision IDs an
         |                                                                             |
         | Matching bot discussion? --------------> Reuse its confirmed URL.           |
         | Valid inline location? ----------------> Post on the changed line.          |
-        | No location or explicit rejection? ----> Post in Conversation.              |
+        | No location or explicit rejection? ----> Start a file thread.               |
         | Write outcome unknown? ----------------> Leave delivery unconfirmed.        |
         +-----------------------------------------------------------------------------+
                                                | confirmed links and any posting errors
@@ -769,7 +775,7 @@ Automatic reviews, `/review` comments and workflow dispatch all use inline publi
 [`finding_publication.py`](../finding_publication.py) creates a main AI review comment, posts or
 reuses each final finding's comment, then updates the main
 comment with confirmed counts and links. [`review_publish.py`](../review_publish.py) formats the
-comment text. Findings without a valid inline location become separate Conversation comments.
+comment text. Findings without a valid line get file-level threads.
 
 When credentials and the reviewed PR head are available, the workflow attempts to create an
 `AI Review Summary` Check Run. It includes all parsed final findings when available.
@@ -803,19 +809,23 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 
 The workflow attaches each final finding to a changed line when both the PR change patch and
 GitHub PR patch accept that location. That creates an inline review comment.
-Each other finding gets a separate PR Conversation comment, including PR-wide concerns and
-locations GitHub rejects. In `metadata_only`, even a finding that cites a changed line concerns
-the PR text and goes in Conversation. LEFT-side findings use Conversation when the file's two diff
-sections differ. An incremental LEFT line is relative to the previous reviewed head, so it
-always goes in Conversation. The publisher keeps the previous path and line in the discussion
-fingerprint so identical claims on different deleted lines stay distinct. If a later code review
-repeats a finding without a location, the publisher prefers an exact fingerprint match. It can
-also reuse a single previous deletion discussion with the same severity and canonical finding text.
-The Check and Conversation comments label the evidence location when available. Inline comments
-use GitHub's own location. The workflow does not limit the number of inline finding comments.
+The assessment is informational. A request for human input gets its own `Question1`,
+`Question2`, etc. entry in the final findings array. Questions have a separate count and
+link in the summary. All threads must be resolved before Verdict can approve.
+For requests limited to PR text, the orchestrator adds the optional `target` field with
+value `title` or `description`. Verdict reads this from the trusted finding marker.
 
-`finding_publication.py` checks earlier bot comments before posting another copy of a finding.
-An explicitly rejected inline write can fall back to a Conversation comment. A write whose
+For a missing or explicitly rejected line, the publisher opens a file-level review thread
+on the cited changed file. For PR-wide concerns it prefers the first changed file shared
+with the review patch, falling back to the first GitHub diff file. A metadata-only review
+uses file threads. An incremental LEFT line refers to the previous head, so the publisher
+keeps that evidence location in the body and fingerprint. LEFT lines whose patch sections
+differ also use file threads. If no file is available or GitHub rejects the file comment,
+publication remains incomplete.
+
+The publisher reuses matching trusted review threads. A legacy Conversation finding cannot
+serve as a thread. A unique previous deletion with matching severity and canonical text can
+still match a later unanchored claim. A write whose
 response is lost remains unconfirmed, without an automatic read-back or retry.
 The main comment counts each final finding with a confirmed new or reused comment URL once.
 A comment URL establishes delivery, not correctness. Unconfirmed writes produce an explicit
@@ -863,7 +873,7 @@ count line with `Finding counts unavailable.` and adds an explanation.
 
 ### Individual finding comment format
 
-Inline and Conversation finding comments use the same format. Keep the claim, explanation and
+Line and file review comments use the same format. Keep the claim, explanation and
 suggested fix visible. Reviewer attribution, the reviewed commit and the main-comment link use
 small text above the feedback prompt. Machine-readable IDs such as `ShouldFix1` are displayed as
 labels such as `[Should Fix 1]`.
