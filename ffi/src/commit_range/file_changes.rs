@@ -42,9 +42,10 @@ use crate::{
 /// for who runs the plan, what the rows mean and the plan's preconditions. `engine` is used only
 /// to allocate errors.
 ///
-/// Returns a `CommitRangeError` for an invalid range or version list, or a `GenericError` if
-/// `versions` has a null pointer and a nonzero length; other errors propagate from building the
-/// plan.
+/// Returns a `CommitRangeError` if the range was built with commit range validation disabled, even
+/// if `versions` is empty, or if `versions` holds a version that is not a commit of the range or
+/// holds one more than once. Returns a `GenericError` if `versions` has a null pointer and a
+/// nonzero length; other errors propagate from building the plan.
 ///
 /// # Safety
 ///
@@ -78,11 +79,14 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::commit_range::free_commit_range;
-    use crate::commit_range::tests::in_memory_table::{CREATE, WRITE, setup};
+    use crate::commit_range::tests::in_memory_table::{CREATE, TABLE_ROOT, WRITE, setup};
+    use crate::commit_range::{
+        commit_range_builder_build, commit_range_builder_for,
+        commit_range_builder_with_commit_range_validation, free_commit_range,
+    };
     use crate::error::FFIKernelError;
     use crate::ffi_test_utils::{assert_extern_result_error_contains, ok_or_panic};
-    use crate::free_engine;
+    use crate::{free_engine, kernel_string_slice};
 
     const WRITE_B: &str = concat!(
         r#"{"add":{"path":"b","partitionValues":{},"#,
@@ -121,27 +125,40 @@ mod tests {
     }
 
     #[rstest]
-    #[case::every_commit(&[0, 1, 2], 3)]
-    #[case::subset(&[2], 1)]
+    #[case::every_commit(&[0, 1, 2], &[0, 1, 2])]
+    #[case::subset(&[2], &[2])]
+    #[case::unordered(&[2, 0], &[0, 2])]
     #[tokio::test]
-    async fn returns_a_query_plan_with_the_file_change_schema(
+    async fn returns_a_query_plan_scanning_the_given_commits(
         #[case] versions: &[u64],
-        #[case] expected_num_files: usize,
+        #[case] expected_versions: &[u64],
     ) {
+        // GIVEN: a table with three commits and the range over all of them
         let (engine, range) = setup(&COMMITS, 0).await;
 
+        // WHEN: the plan for `versions` is built through the FFI and decoded
         let result = file_changes_plan(&range, &engine, unsafe { FfiSlice::new_unsafe(versions) });
         let plan = decode_plan(ok_or_panic(result));
 
-        let num_files: usize = plan
+        // THEN: the plan scans exactly the commit files of `versions`
+        let mut locations: Vec<_> = plan
             .nodes
             .iter()
             .filter_map(|node| match op_of(node) {
-                Some(Op::ScanJson(scan)) => Some(scan.files.len()),
+                Some(Op::ScanJson(scan)) => Some(&scan.files),
                 _ => None,
             })
-            .sum();
-        assert_eq!(num_files, expected_num_files);
+            .flatten()
+            .map(|file| file.meta.as_ref().unwrap().location.clone())
+            .collect();
+        locations.sort();
+        let expected: Vec<_> = expected_versions
+            .iter()
+            .map(|version| format!("{TABLE_ROOT}_delta_log/{version:020}.json"))
+            .collect();
+        assert_eq!(locations, expected);
+
+        // THEN: its terminal node projects to the `FileChange` schema
         let Some(Op::Project(project)) = plan.nodes.last().and_then(op_of) else {
             panic!("expected the terminal node to project to the output schema");
         };
@@ -162,6 +179,38 @@ mod tests {
         let result = file_changes_plan(&range, &engine, FfiSlice { ptr, len: 0 });
 
         assert!(matches!(ok_or_panic(result), OptionalValue::None));
+        unsafe { free_commit_range(range) };
+        unsafe { free_engine(engine) };
+    }
+
+    #[tokio::test]
+    async fn range_without_validation_is_an_error_even_for_an_empty_version_list() {
+        let (engine, validated_range) = setup(&COMMITS, 0).await;
+        unsafe { free_commit_range(validated_range) };
+        let range = unsafe {
+            let builder = ok_or_panic(commit_range_builder_for(
+                kernel_string_slice!(TABLE_ROOT),
+                0,
+                engine.shallow_copy(),
+            ));
+            let builder = commit_range_builder_with_commit_range_validation(builder, false);
+            ok_or_panic(commit_range_builder_build(builder))
+        };
+
+        let result = file_changes_plan(
+            &range,
+            &engine,
+            FfiSlice {
+                ptr: std::ptr::null(),
+                len: 0,
+            },
+        );
+
+        assert_extern_result_error_contains(
+            result,
+            FFIKernelError::CommitRangeError,
+            "Listing file changes is not supported for this range",
+        );
         unsafe { free_commit_range(range) };
         unsafe { free_engine(engine) };
     }
