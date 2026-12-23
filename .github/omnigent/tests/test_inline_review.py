@@ -316,6 +316,22 @@ class InlineReviewTest(unittest.TestCase):
 
         self.assertNotIn("Usage of a catchall error is a blocking change", instructions)
 
+    def test_architecture_reviewer_checks_helper_reuse_and_sibling_signatures(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        instructions = " ".join(
+            _configured_prompt(reviewer_dir / "agents/architecture-reviewer/config.yaml").split()
+        )
+        for requirement in (
+            "### rule_17: duplicate representations and unsafe helper reuse",
+            "searching sibling utility modules",
+            "preserves required semantics",
+            "follows the `ffi/AGENTS.md` rules for the function's consume or borrow contract",
+            "without treating legacy siblings that break those rules as precedent",
+            "parameter ordering matches sibling methods",
+        ):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, instructions)
+
     def test_error_reviewer_prefers_catalog_errors_even_without_rust_support(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
         instructions = _configured_prompt(
