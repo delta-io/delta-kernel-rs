@@ -3,11 +3,13 @@ mod base;
 mod eligibility;
 mod metrics;
 mod reconciliation;
+mod schema;
+mod streaming;
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -17,7 +19,7 @@ use url::Url;
 
 use super::SIDECAR_REUSE_WINDOW_MS;
 use super::eligibility::SidecarReuseTailValidator;
-use crate::actions::{Add, CommitInfo, Protocol, Remove, SetTransaction, Sidecar};
+use crate::actions::{Add, CommitInfo, DomainMetadata, Protocol, Remove, SetTransaction, Sidecar};
 use crate::checkpoint::tests::{
     create_metadata_action_with_config, new_in_memory_store, parquet_rows,
     write_commit_to_store as write_actions_to_store, write_crc_to_store,
@@ -28,6 +30,7 @@ use crate::checkpoint::{
 use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::sync::SyncEngine;
+use crate::engine_data::FilteredEngineData;
 use crate::log_replay::ActionsBatch;
 use crate::metrics::{
     CheckpointWriteMode, CheckpointWriteOutcome, CheckpointWriteSuccess, MetricEvent,
@@ -43,8 +46,8 @@ use crate::unit_test_utils::{
 };
 use crate::{
     Engine, EngineData, Error, FileDataReadResultIterator, FileMeta, FileSize, FileSlice,
-    KernelError, KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler, PredicateRef,
-    Snapshot, SnapshotRef, StorageHandler,
+    JsonHandler, KernelError, KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler,
+    PredicateRef, Snapshot, SnapshotRef, StorageHandler,
 };
 
 fn create_metadata_action() -> Action {
@@ -166,6 +169,190 @@ fn stats_only_add_a() -> Action {
         stats: Some(r#"{"numRecords":7}"#.into()),
         ..Default::default()
     })
+}
+
+#[derive(Clone, Default)]
+struct TailReadAndSidecarWrites {
+    base_root_reads: usize,
+    tail_requests: HashMap<String, usize>,
+    tail_batches: HashMap<String, usize>,
+    written_sidecars: Vec<String>,
+    partial_tail: bool,
+    fail_on_inherited_read: HashSet<String>,
+}
+
+struct TrackTailJson {
+    inner: Arc<dyn JsonHandler>,
+    state: Arc<Mutex<TailReadAndSidecarWrites>>,
+    fail_on_older_batch: bool,
+}
+
+impl JsonHandler for TrackTailJson {
+    fn parse_json(
+        &self,
+        json_strings: Box<dyn EngineData>,
+        output_schema: SchemaRef,
+    ) -> KernelResult<Box<dyn EngineData>> {
+        self.inner.parse_json(json_strings, output_schema)
+    }
+
+    fn read_json_files(
+        &self,
+        files: &[FileMeta],
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        assert!(
+            self.state.lock().unwrap().base_root_reads > 0,
+            "inspect the base root before replaying the tail"
+        );
+        assert_eq!(
+            files.len(),
+            2,
+            "expected the two tail commits in one ordered read"
+        );
+        let filenames: Vec<_> = files
+            .iter()
+            .map(|file| file.location.path().rsplit('/').next().unwrap().to_owned())
+            .collect();
+        assert!(
+            filenames[0] > filenames[1],
+            "tail commits must be newest-first"
+        );
+        {
+            let mut state = self.state.lock().unwrap();
+            for filename in &filenames {
+                *state.tail_requests.entry(filename.clone()).or_default() += 1;
+            }
+        }
+        let mut batches = self
+            .inner
+            .read_json_files(files, physical_schema, predicate)?;
+        let state = self.state.clone();
+        let fail_on_older_batch = self.fail_on_older_batch;
+        let mut emitted = 0;
+        Ok(Box::new(std::iter::from_fn(move || {
+            // SyncJsonHandler yields one batch per commit, including its commitInfo row.
+            // The newest batch reaches the hint, flushing Add D before the older commit.
+            if emitted == 1 {
+                let observed = state.lock().unwrap();
+                assert!(
+                    observed.partial_tail || !observed.written_sidecars.is_empty(),
+                    "newest Add D was not flushed before the older tail batch"
+                );
+                if fail_on_older_batch {
+                    return Some(Err(KernelError::generic("injected older-tail JSON error")));
+                }
+            }
+            let batch = batches.next();
+            if matches!(&batch, Some(Ok(_))) {
+                assert!(emitted < filenames.len(), "unexpected extra JSON batch");
+                *state
+                    .lock()
+                    .unwrap()
+                    .tail_batches
+                    .entry(filenames[emitted].clone())
+                    .or_default() += 1;
+            }
+            if batch.is_some() {
+                emitted += 1;
+            }
+            batch
+        })))
+    }
+
+    fn write_json_file(
+        &self,
+        path: &Url,
+        data: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        overwrite: bool,
+    ) -> KernelResult<FileSize> {
+        self.inner.write_json_file(path, data, overwrite)
+    }
+}
+
+struct TrackSidecarWrites {
+    inner: Arc<dyn ParquetHandler>,
+    state: Arc<Mutex<TailReadAndSidecarWrites>>,
+}
+
+impl ParquetHandler for TrackSidecarWrites {
+    fn read_parquet_files(
+        &self,
+        files: &[FileMeta],
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        if files
+            .iter()
+            .any(|file| file.location.path().contains("/_sidecars/"))
+        {
+            let state = self.state.lock().unwrap();
+            if files.iter().any(|file| {
+                file.location
+                    .path()
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|name| state.fail_on_inherited_read.contains(name))
+            }) {
+                assert!(
+                    !state.written_sidecars.is_empty(),
+                    "expected a completed tail write"
+                );
+                return Err(KernelError::generic(
+                    "injected inherited-sidecar read failure",
+                ));
+            }
+            assert!(
+                state.base_root_reads > 0,
+                "inspect the root before reading inherited sidecars"
+            );
+        } else {
+            self.state.lock().unwrap().base_root_reads += files.len();
+        }
+        self.inner
+            .read_parquet_files(files, physical_schema, predicate)
+    }
+
+    fn write_parquet_file(
+        &self,
+        location: Url,
+        data: Box<dyn KernelResultIterator<Box<dyn EngineData>>>,
+    ) -> KernelResult<FileSize> {
+        let size = self.inner.write_parquet_file(location.clone(), data)?;
+        if location.path().contains("/_sidecars/") {
+            self.state
+                .lock()
+                .unwrap()
+                .written_sidecars
+                .push(location.to_string());
+        }
+        Ok(size)
+    }
+
+    fn read_parquet_footer(&self, file: &FileMeta) -> KernelResult<ParquetFooter> {
+        if file.location.path().contains("/_sidecars/") {
+            assert!(self.state.lock().unwrap().base_root_reads > 0);
+        }
+        self.inner.read_parquet_footer(file)
+    }
+}
+
+fn tracked_tail_engine(
+    engine: Arc<dyn Engine>,
+    state: Arc<Mutex<TailReadAndSidecarWrites>>,
+    fail_on_older_batch: bool,
+) -> DelegatingEngine {
+    DelegatingEngine::new(engine.clone())
+        .with_json_handler(Arc::new(TrackTailJson {
+            inner: engine.json_handler(),
+            state: state.clone(),
+            fail_on_older_batch,
+        }))
+        .with_parquet_handler(Arc::new(TrackSidecarWrites {
+            inner: engine.parquet_handler(),
+            state,
+        }))
 }
 
 fn forbid_inherited_sidecar_input(path: &Url, inherited: &HashSet<String>) {
