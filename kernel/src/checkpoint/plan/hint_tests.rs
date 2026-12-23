@@ -41,7 +41,7 @@ fn result_rows(writer: &CheckpointWriter) -> KernelResult<[Value; 1]> {
         "root": {"location": writer.checkpoint_path()?, "size": 17, "lastModified": 19},
         "protocol": writer.snapshot.table_configuration().protocol(),
         "metaData": writer.snapshot.table_configuration().metadata(),
-        "numProtocols": 1, "numMetadata": 1,
+        "numProtocols": 1, "numMetadata": 1, "numRemoves": 0,
     })])
 }
 
@@ -92,7 +92,7 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
         json!({"numActions": counts[0], "numOfAddFiles": counts[1], "sizeInBytes": counts[2]});
     // WHEN: the writer validates the complete result.
     let result = checkpoint_result(rows)?;
-    let validation = result.validate(writer.snapshot.version(), &writer.checkpoint_path()?);
+    let validation = result.validate(&writer);
     // THEN: invalid inputs report integrity failures; valid statistics retain their values.
     if let Some(message) = expected_error {
         assert_checkpoint_integrity_error(
@@ -101,7 +101,7 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
             message,
         );
     } else {
-        let stats = validation?;
+        let stats = validation?.last_checkpoint_stats;
         assert_eq!(stats.num_actions, counts[0]);
         assert_eq!(stats.num_of_add_files, counts[1]);
         assert_eq!(stats.size_in_bytes, counts[2]);
@@ -143,9 +143,7 @@ fn checkpoint_statistics_decoder_rejects_invalid_root(
     rows[0]["root"]["location"] = json!(writer.snapshot.log_segment().log_root.join(path)?);
     rows[0]["root"]["size"] = json!(size);
     // WHEN: the writer validates the descriptor before returning a hint.
-    let error = checkpoint_result(rows)?
-        .validate(writer.snapshot.version(), &writer.checkpoint_path()?)
-        .unwrap_err();
+    let error = checkpoint_result(rows)?.validate(&writer).unwrap_err();
     // THEN: the failure identifies checkpoint integrity at this writer's version.
     assert_checkpoint_integrity_error(error, writer.snapshot.version(), expected_error);
     Ok(())
@@ -173,9 +171,7 @@ fn checkpoint_result_requires_one_protocol_and_metadata(
         rows[0][field] = Value::Null;
     }
     // WHEN: the typed result is decoded and validated.
-    let error = checkpoint_result(rows)?
-        .validate(writer.snapshot.version(), &writer.checkpoint_path()?)
-        .unwrap_err();
+    let error = checkpoint_result(rows)?.validate(&writer).unwrap_err();
     // THEN: each inconsistency reports checkpoint integrity with the actual counts.
     assert_checkpoint_integrity_error(
         error,
@@ -208,9 +204,10 @@ fn checkpoint_schema_respects_length_limit(
     let (_table, snapshot, engine) = checkpoint_table("empty", None)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     // WHEN: the result becomes a hint at this schema-size boundary.
-    let hint = checkpoint_result(result_rows(&writer)?)?
-        .validate(writer.snapshot.version(), &writer.checkpoint_path()?)?
-        .into_last_checkpoint_hint(writer.snapshot.version(), schema.clone())?;
+    let info = checkpoint_result(result_rows(&writer)?)?.validate(&writer)?;
+    let hint = info
+        .last_checkpoint_stats
+        .to_last_checkpoint_hint(writer.snapshot.version(), schema.clone())?;
     // THEN: schemas at the inclusive limit are retained, including non-ASCII field names.
     assert_eq!(hint.checkpoint_schema, included.then_some(schema));
     Ok(())
@@ -279,48 +276,79 @@ impl PlanExecutor for InvalidCheckpointResult {
 
 struct FailHintWrite {
     inner: Arc<dyn PlanExecutor>,
+    already_exists: bool,
 }
 
 impl PlanExecutor for FailHintWrite {
     fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
         if matches!(&op, Operation::IoOperation(IoOperation::WriteBytes { .. })) {
-            return Err(KernelError::generic("hint publication failure"));
+            let message = "hint publication failure";
+            return Err(if self.already_exists {
+                KernelError::FileAlreadyExists(message.into())
+            } else {
+                KernelError::generic(message)
+            });
         }
         self.inner.execute_op(op)
     }
 }
 
 #[rstest]
-#[case::no_hint("mixed")]
-#[case::existing_hint("predecessor")]
+#[case::no_hint("mixed", false)]
+#[case::existing_hint("predecessor", false)]
+#[case::auto("mixed", true)]
+#[case::v2_sidecars("v2_mixed", true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     #[case] state: &str,
+    #[case] auto: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
     // GIVEN: a checkpoint executor that fails the first hint write, after writing the data.
     let (_table, snapshot, inner) = checkpoint_table(state, None)?;
     let hint_path = LastCheckpointHint::path(&snapshot.log_segment().log_root)?;
     let previous = (state == "predecessor")
         .then(|| file_bytes(&inner, &hint_path))
         .transpose()?;
+    let original_segment = snapshot.log_segment().clone();
     let executor = Arc::new(FailHintWrite {
         inner: inner.require_plan_executor()?,
+        already_exists: auto,
     });
     let engine = DelegatingEngine::new(Arc::new(inner)).with_plan_executor(executor);
 
     // WHEN: hint publication fails after the checkpoint data has completed.
     let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
-    ::test_utils::assert_result_error_with_message(
-        writer.write_declarative_checkpoint(&engine),
-        "hint publication failure",
-    );
+    if auto {
+        let error = snapshot.checkpoint(&engine, None).unwrap_err();
+        assert!(matches!(error, Error::Kernel(error)
+            if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(message)
+                if message == "hint publication failure")));
+    } else {
+        ::test_utils::assert_result_error_with_message(
+            writer.write_declarative_checkpoint(&engine),
+            "hint publication failure",
+        );
+    }
     let path = writer.checkpoint_path()?;
     let data = file_bytes(&engine, &path)?;
+    // THEN: the failed hint retains the completed Parquet output metrics.
+    if state == "v2_mixed" {
+        assert!(reporter.events().iter().any(|event| matches!(
+            event, MetricEvent::CheckpointWriteFailure(failure)
+                if failure.output_stats.bytes_written > data.len() as u64
+                    && failure.output_stats.num_sidecars_written > 0
+        )));
+    }
+    // WHEN: retrying the write against the same root.
     let error = writer.write_declarative_checkpoint(&engine).unwrap_err();
+    // THEN: the root collision preserves the written data.
     assert!(matches!(error, Error::Kernel(error)
         if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
     assert_eq!(file_bytes(&engine, &path)?, data);
-    // THEN: the old hint is unchanged, or no hint was created.
+    // THEN: both the cached and stored hints are unchanged.
+    assert_eq!(snapshot.log_segment(), &original_segment);
     if let Some(previous) = previous {
         assert_eq!(file_bytes(&engine, &hint_path)?, previous);
     } else {
@@ -337,8 +365,8 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
 #[case::no_executor("no_executor", "planning_error", "not_attempted")]
 #[case::known("known", "file_already_exists", "not_attempted")]
 #[case::known_no_executor("known_no_executor", "planning_error", "not_attempted")]
-#[case::v2("v2", "planning_error", "not_attempted")]
-#[case::v2_known("v2_known", "planning_error", "not_attempted")]
+#[case::v2("v2", "success", "written")]
+#[case::v2_known("v2_known", "file_already_exists", "not_attempted")]
 #[case::v2_no_executor("v2_no_executor", "planning_error", "not_attempted")]
 #[case::lookup("lookup", "planning_error", "not_attempted")]
 #[case::invalid_counts("invalid_counts", "validation_error", "not_attempted")]
@@ -413,7 +441,7 @@ async fn checkpoint_reports_real_write_and_retry(
         .ok()
         .map(|_| file_bytes(&inner, &hint_path))
         .transpose()?;
-    let planned = first_outcome != "planning_error" && scenario != "known";
+    let planned = !matches!(first_outcome, "planning_error" | "file_already_exists");
     let start_version = if state == "predecessor" { 2 } else { 0 };
     let mut json_bytes = 0;
     if planned {
@@ -423,6 +451,10 @@ async fn checkpoint_reports_real_write_and_retry(
                 .head(&log.join(&format!("{version:020}.json"))?)?
                 .size;
         }
+    }
+    if scenario == "v2" {
+        // The file and non-file branches each replay the commit.
+        json_bytes *= 2;
     }
     let parquet_bytes = if planned && state == "predecessor" {
         inner
@@ -459,6 +491,7 @@ async fn checkpoint_reports_real_write_and_retry(
         "hint_failure" | "hint_failure_existing" => {
             engine = engine.with_plan_executor(Arc::new(FailHintWrite {
                 inner: counted.require_plan_executor()?,
+                already_exists: false,
             }));
             None
         }
@@ -484,7 +517,10 @@ async fn checkpoint_reports_real_write_and_retry(
         let result = writer.write_declarative_checkpoint(&engine);
         // THEN: failures retain their original error, rather than an error inferred from metrics.
         match outcome {
-            "success" => result?,
+            "success" => {
+                let returned = result?;
+                assert_eq!(Arc::ptr_eq(&snapshot, &returned), scenario == "newer_hint");
+            }
             "file_already_exists" => {
                 assert!(matches!(result.unwrap_err(), Error::Kernel(error)
                     if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
@@ -516,11 +552,7 @@ async fn checkpoint_reports_real_write_and_retry(
             "planning_error" => {
                 ::test_utils::assert_result_error_with_message(
                     result,
-                    if no_executor {
-                        "does not provide a PlanExecutor"
-                    } else {
-                        "This plan requires a V1 checkpoint writer"
-                    },
+                    "does not provide a PlanExecutor",
                 );
             }
             _ => panic!("unexpected test outcome: {outcome}"),
@@ -609,9 +641,7 @@ async fn checkpoint_reports_real_write_and_retry(
             assert_eq!(report.execution_duration_ns, 0);
             if scenario != "lookup" {
                 counted.assert_no_io();
-                if !v2 || no_executor {
-                    assert_eq!(planning.duration_ns, 0);
-                }
+                assert_eq!(planning.duration_ns, 0);
             }
         }
         let validated = attempt == 0 && matches!(outcome, "success" | "hint_error");
@@ -624,6 +654,7 @@ async fn checkpoint_reports_real_write_and_retry(
             checkpoint_bytes = Some(stored.clone());
             let counts = match scenario {
                 "empty" => (2, 0),
+                "v2" => (3, 0),
                 "newer_hint" => (3, 1),
                 _ => (6, 1),
             };

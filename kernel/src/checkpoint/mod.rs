@@ -104,10 +104,13 @@
 //! [`LastCheckpointHint`]: crate::last_checkpoint_hint::LastCheckpointHint
 //! [`Snapshot::checkpoint`]: crate::Snapshot::checkpoint
 //! [`Snapshot::create_checkpoint_writer`]: crate::Snapshot::create_checkpoint_writer
+#[cfg(feature = "declarative-plans")]
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
 
 use itertools::Itertools;
-use tracing::info;
+use tracing::{info, warn};
 use url::Url;
 
 use crate::action_reconciliation::file_metadata::{
@@ -124,19 +127,26 @@ use crate::actions::{
     DOMAIN_METADATA_FIELD, METADATA_FIELD, PROTOCOL_FIELD, REMOVE_FIELD, SET_TRANSACTION_FIELD,
     SIDECAR_FIELD,
 };
+#[cfg(feature = "declarative-plans")]
+use crate::clustering::{CLUSTERING_DOMAIN_NAME, parse_clustering_columns};
 use crate::engine_data::FilteredEngineData;
 use crate::expressions::Scalar;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::HasSelectionVector;
+use crate::metrics::CheckpointWriteMode;
+#[cfg(feature = "declarative-plans")]
+use crate::metrics::DeclarativeCheckpointWriteReport;
 use crate::path::{self, ParsedLogPath};
+#[cfg(feature = "declarative-plans")]
+use crate::plans::{PlanExecutor, PlanExecutorCapabilities};
 use crate::schema::{SchemaRef, StructField, lazy_schema_ref};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::table_properties::TableProperties;
 use crate::{
-    Engine, EngineData, FileMeta, KernelError, KernelResult, KernelResultIterator, Result, Version,
-    version_as_i64,
+    Engine, EngineData, Error, FileMeta, KernelError, KernelResult, KernelResultIterator, Result,
+    Version, version_as_i64,
 };
 
 pub(crate) mod collation_stats;
@@ -310,7 +320,8 @@ pub enum V2CheckpointConfig {
         /// `EngineData` batch contains 100 file actions, all 100 will be written to one sidecar.
         ///
         /// When `None`, kernel uses [`DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT`] (50,000) as the
-        /// default.
+        /// default on the handler-based path. Without a size hint, a full plan executor chooses
+        /// the file boundaries.
         file_actions_per_sidecar_hint: Option<usize>,
     },
 }
@@ -362,7 +373,7 @@ pub(crate) static CHECKPOINT_ACTIONS_SCHEMA_V2: LazyLock<SchemaRef> = lazy_schem
 ///
 /// # See Also
 /// See the [module-level documentation](self) for the complete checkpoint workflow
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CheckpointWriter {
     /// Reference to the snapshot (i.e. version) of the table being checkpointed
     pub(crate) snapshot: SnapshotRef,
@@ -374,6 +385,31 @@ pub struct CheckpointWriter {
 
     schema_context: CheckpointSchemaContext,
     read_schema: SchemaRef,
+    file_actions_per_sidecar_hint: Option<usize>,
+    #[cfg(feature = "declarative-plans")]
+    executor: Option<Arc<dyn PlanExecutor>>,
+    #[cfg(feature = "declarative-plans")]
+    write_report: Option<DeclarativeCheckpointWriteReport>,
+    #[cfg(feature = "declarative-plans")]
+    checkpoint_schema: Option<SchemaRef>,
+    #[cfg(feature = "declarative-plans")]
+    with_sidecars: bool,
+}
+
+impl std::fmt::Debug for CheckpointWriter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CheckpointWriter")
+            .field("snapshot", &self.snapshot)
+            .field("version", &self.version)
+            .field("schema_context", &self.schema_context)
+            .field("read_schema", &self.read_schema)
+            .field(
+                "file_actions_per_sidecar_hint",
+                &self.file_actions_per_sidecar_hint,
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl RetentionCalculator for CheckpointWriter {
@@ -390,12 +426,33 @@ impl CheckpointWriter {
             .ensure_read_write_supported()?;
 
         ensure_standalone_checkpoint_supported(snapshot.table_configuration())?;
+        #[cfg(feature = "declarative-plans")]
+        let executor = Self::checkpoint_executor(&snapshot, engine);
+        Self::build(
+            snapshot,
+            engine,
+            None,
+            #[cfg(feature = "declarative-plans")]
+            executor.as_deref(),
+        )
+    }
 
+    fn build(
+        snapshot: SnapshotRef,
+        engine: &dyn Engine,
+        file_actions_per_sidecar_hint: Option<usize>,
+        #[cfg(feature = "declarative-plans")] executor: Option<&dyn PlanExecutor>,
+    ) -> Result<Self> {
         // We disallow checkpointing if the Snapshot is not published. If we didn't, this could
         // create gaps in the version history, thereby breaking old readers.
         snapshot.log_segment().validate_published()?;
 
-        let schema_context = Self::checkpoint_schema_context(&snapshot, engine)?;
+        let schema_context = Self::checkpoint_schema_context(
+            &snapshot,
+            engine,
+            #[cfg(feature = "declarative-plans")]
+            executor,
+        )?;
         let read_schema = build_checkpoint_read_schema(
             &schema_context.checkpoint_base_schema,
             &schema_context.stats_schema,
@@ -404,8 +461,17 @@ impl CheckpointWriter {
         Ok(Self {
             version: version_as_i64(snapshot.version())?,
             snapshot,
+            #[cfg(feature = "declarative-plans")]
+            with_sidecars: schema_context.is_v2,
             schema_context,
             read_schema,
+            file_actions_per_sidecar_hint,
+            #[cfg(feature = "declarative-plans")]
+            executor: None,
+            #[cfg(feature = "declarative-plans")]
+            write_report: None,
+            #[cfg(feature = "declarative-plans")]
+            checkpoint_schema: None,
         })
     }
 
@@ -608,6 +674,173 @@ impl CheckpointWriter {
         Ok(())
     }
 
+    pub(crate) fn validate_spec(
+        config: &TableConfiguration,
+        spec: Option<&CheckpointSpec>,
+    ) -> Result<()> {
+        // Reject before validating `spec` so this error wins regardless of the requested format.
+        ensure_standalone_checkpoint_supported(config)?;
+
+        let v2_supported = config.is_feature_supported(&TableFeature::V2Checkpoint);
+        match spec {
+            Some(CheckpointSpec::V2(cfg)) => {
+                if !v2_supported {
+                    return Err(Error::Kernel(KernelError::checkpoint_write(
+                        "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
+                    )));
+                }
+                if let V2CheckpointConfig::WithSidecar {
+                    file_actions_per_sidecar_hint: Some(0),
+                } = cfg
+                {
+                    return Err(Error::Kernel(KernelError::checkpoint_write(
+                        "file_actions_per_sidecar_hint must be greater than 0",
+                    )));
+                }
+            }
+            Some(CheckpointSpec::V1) if v2_supported => {
+                // TODO: remove this once we support writing V1 checkpoints even if table supports
+                // v2Checkpoint See <https://github.com/delta-io/delta-kernel-rs/issues/2454>.
+                return Err(Error::Kernel(KernelError::unsupported(
+                    "Kernel does not support writing V1 checkpoints when the table supports v2Checkpoint",
+                )));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn for_snapshot(
+        snapshot: SnapshotRef,
+        engine: &dyn Engine,
+        spec: Option<&CheckpointSpec>,
+    ) -> Result<Self> {
+        let v2_supported = snapshot
+            .table_configuration()
+            .is_feature_supported(&TableFeature::V2Checkpoint);
+
+        #[cfg(feature = "declarative-plans")]
+        let executor = match spec {
+            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+                file_actions_per_sidecar_hint: Some(_),
+            })) => None,
+            _ => Self::checkpoint_executor(&snapshot, engine),
+        };
+        let (mode, hint) = match spec {
+            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+                file_actions_per_sidecar_hint,
+            })) => (
+                CheckpointWriteMode::V2WithSidecars,
+                Some(
+                    file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT),
+                ),
+            ),
+            #[cfg(feature = "declarative-plans")]
+            None if v2_supported && executor.is_some() => {
+                (CheckpointWriteMode::V2WithSidecars, None)
+            }
+            _ if v2_supported => (CheckpointWriteMode::V2WithoutSidecars, None),
+            _ => (CheckpointWriteMode::V1, None),
+        };
+        tracing::Span::current().record("mode", mode.as_ref());
+
+        snapshot
+            .table_configuration()
+            .ensure_read_write_supported()?;
+        let writer = Self::build(
+            snapshot,
+            engine,
+            hint,
+            #[cfg(feature = "declarative-plans")]
+            executor.as_deref(),
+        )?;
+        #[cfg(feature = "declarative-plans")]
+        let writer = Self {
+            executor,
+            with_sidecars: mode == CheckpointWriteMode::V2WithSidecars,
+            ..writer
+        };
+        Ok(writer)
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn checkpoint_executor(
+        snapshot: &SnapshotRef,
+        engine: &dyn Engine,
+    ) -> Option<Arc<dyn PlanExecutor>> {
+        let config = snapshot.table_configuration();
+        if !config.is_feature_supported(&TableFeature::V2Checkpoint)
+            && config.has_collations_feature()
+            && snapshot.table_properties().should_write_stats_as_struct()
+        {
+            return None;
+        }
+        engine
+            .plan_executor()
+            .filter(|executor| executor.capabilities() == PlanExecutorCapabilities::Full)
+    }
+
+    pub(crate) fn write(
+        &mut self,
+        engine: &dyn Engine,
+        metrics: &CheckpointMetrics,
+    ) -> Result<Option<WrittenCheckpointInfo>> {
+        #[cfg(feature = "declarative-plans")]
+        if let Some(executor) = self.executor.clone() {
+            return self.write_plan_for_snapshot(engine, executor.as_ref(), metrics);
+        }
+        let result = match self.file_actions_per_sidecar_hint {
+            Some(hint) => self.write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone()),
+            None => self.write_checkpoint_without_sidecars(engine, metrics.clone()),
+        };
+        match result {
+            Ok(info) => Ok(Some(info)),
+            Err(error)
+                if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_)) =>
+            {
+                // NOTE: Per write_parquet_file's documentation, it should silently overwrite
+                // existing files, so we log a warning but still return the correct result.
+                warn!(
+                    target: "delta_kernel::snapshot",
+                    "ParquetHandler::write_parquet_file unexpectedly failed on \
+                    FileAlreadyExists for version {}",
+                    self.snapshot.version()
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn finish(
+        self,
+        engine: &dyn Engine,
+        info: &WrittenCheckpointInfo,
+        #[cfg_attr(not(feature = "declarative-plans"), allow(unused_variables))]
+        write_start: Instant,
+    ) -> Result<SnapshotRef> {
+        #[cfg(feature = "declarative-plans")]
+        if let Some(executor) = self.executor.clone() {
+            return self.finish_with_plan(executor.as_ref(), info, write_start);
+        }
+        let snapshot = self.snapshot.clone();
+        let checkpoint_type = self.checkpoint_type();
+        self.finalize(engine, &info.last_checkpoint_stats)?;
+        Ok(Arc::new(snapshot.with_written_checkpoint(
+            info,
+            checkpoint_type,
+            false,
+        )?))
+    }
+
+    pub(crate) fn checkpoint_type(&self) -> SelectedCheckpointType {
+        if self.schema_context.is_v2 {
+            SelectedCheckpointType::V2
+        } else {
+            SelectedCheckpointType::V1
+        }
+    }
+
     pub(crate) fn write_v2_checkpoint_with_sidecars(
         &self,
         engine: &dyn Engine,
@@ -791,6 +1024,7 @@ impl CheckpointWriter {
     fn checkpoint_schema_context(
         snapshot: &SnapshotRef,
         engine: &dyn Engine,
+        #[cfg(feature = "declarative-plans")] executor: Option<&dyn PlanExecutor>,
     ) -> KernelResult<CheckpointSchemaContext> {
         let tc = snapshot.table_configuration();
         let config = StatsTransformConfig::from_table_properties(snapshot.table_properties());
@@ -804,6 +1038,26 @@ impl CheckpointWriter {
         };
 
         // Get clustering columns so they are always included in stats per the Delta protocol.
+        #[cfg(feature = "declarative-plans")]
+        let physical_clustering_columns = if let Some(executor) = executor
+            && tc
+                .protocol()
+                .has_table_feature(&TableFeature::ClusteredTable)
+        {
+            snapshot
+                .read_domain_metadatas(
+                    engine,
+                    Some(executor),
+                    Some(&HashSet::from([CLUSTERING_DOMAIN_NAME])),
+                    None,
+                )?
+                .get(CLUSTERING_DOMAIN_NAME)
+                .map(|metadata| parse_clustering_columns(metadata.configuration()))
+                .transpose()?
+        } else {
+            snapshot.reader().get_physical_clustering_columns(engine)?
+        };
+        #[cfg(not(feature = "declarative-plans"))]
         let physical_clustering_columns =
             snapshot.reader().get_physical_clustering_columns(engine)?;
 
@@ -828,7 +1082,7 @@ impl CheckpointWriter {
 /// Returns an error if Kernel does not support writing standalone (V1/V2) checkpoints for the
 /// table.
 #[cfg_attr(not(feature = "adaptive-metadata-in-dev"), allow(unused_variables))]
-pub(crate) fn ensure_standalone_checkpoint_supported(
+fn ensure_standalone_checkpoint_supported(
     table_configuration: &TableConfiguration,
 ) -> KernelResult<()> {
     // TODO(#3683): support standalone checkpoints for adaptiveMetadata tables.

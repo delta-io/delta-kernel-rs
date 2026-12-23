@@ -428,7 +428,7 @@ impl Snapshot {
                 new_listed_files,
                 log_root,
                 requested_version,
-                None,
+                existing_log_segment.last_checkpoint_metadata.clone(),
             )?;
             return Ok(NewSegment::Rebuild(segment));
         }
@@ -480,13 +480,10 @@ impl Snapshot {
                 .filter(|crc| new_checkpoint_version.is_none_or(|v| crc.version >= v))
                 .cloned()
         });
-        let (new_checkpoint_parts, new_checkpoint_hint) = if new_checkpoint_version.is_some() {
-            (new_listed_files.checkpoint_parts, None)
+        let new_checkpoint_parts = if new_checkpoint_version.is_some() {
+            new_listed_files.checkpoint_parts
         } else {
-            (
-                existing_log_segment.listed.checkpoint_parts.clone(),
-                existing_log_segment.last_checkpoint_metadata.clone(),
-            )
+            existing_log_segment.listed.checkpoint_parts.clone()
         };
         let combined_log_segment = LogSegment::try_new_for_snapshot(
             LogSegmentFiles {
@@ -501,7 +498,7 @@ impl Snapshot {
             },
             log_root,
             requested_version,
-            new_checkpoint_hint,
+            existing_log_segment.last_checkpoint_metadata.clone(),
         )?;
 
         Ok(NewSegment::Combined(combined_log_segment))
@@ -574,6 +571,8 @@ mod tests {
     use crate::commit_range::CommitRange;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
+    #[cfg(feature = "declarative-plans")]
+    use crate::last_checkpoint_hint::LastCheckpointHint;
     use crate::metrics::{
         LogSegmentLoadSuccess, LogSegmentLoadType, MetricEvent, MetricId,
         ProtocolMetadataLoadSuccess, ProtocolMetadataSource,
@@ -583,7 +582,11 @@ mod tests {
     use crate::parquet::arrow::ArrowWriter;
     use crate::path::LogPathFileType;
     use crate::schema::schema;
+    #[cfg(feature = "declarative-plans")]
+    use crate::snapshot::builder::tests::scan_paths;
     use crate::snapshot::{CheckpointWriteResult, commit};
+    #[cfg(feature = "declarative-plans")]
+    use crate::unit_test_utils::plans::{execute_plan, json_rows};
     use crate::unit_test_utils::{
         Action, CapturingReporter, install_thread_local_metrics_reporter, serialize_actions,
         string_array_to_engine_data,
@@ -939,6 +942,47 @@ mod tests {
     // ============================================================================
     // Tests: incremental builder paths
     // ============================================================================
+
+    #[cfg(feature = "declarative-plans")]
+    #[test]
+    fn refreshed_snapshot_reads_sidecars_despite_stale_classic_hint()
+    -> KernelResult<(), Box<dyn std::error::Error>> {
+        // GIVEN: a classic V2 checkpoint at v1 whose hint still describes a V1 file.
+        let (url, _table) =
+            crate::unit_test_utils::copy_test_table("v2-classic-checkpoint-parquet")?;
+        let engine = SyncEngine::new();
+        let expected = scan_paths(Snapshot::builder_for(&url).build(&engine)?, &engine)?;
+        assert_eq!(expected.len(), 4);
+        let hint = LastCheckpointHint {
+            version: 1,
+            checkpoint_schema: Some(crate::actions::get_commit_schema().clone()),
+            ..Default::default()
+        };
+        std::fs::write(
+            url.to_file_path()
+                .unwrap()
+                .join("_delta_log/_last_checkpoint"),
+            serde_json::to_vec(&hint)?,
+        )?;
+        let bounded = Snapshot::builder_for(url).at_version(0).build(&engine)?;
+        assert!(bounded.log_segment().checkpoint_version.is_none());
+
+        // WHEN: refresh selects the checkpoint covered by the stale hint.
+        let refreshed = Snapshot::builder_from(bounded).build(&engine)?;
+        assert_eq!(refreshed.log_segment().checkpoint_hint(), Some(&hint));
+
+        // THEN: both scan paths find the live files in the sidecar.
+        assert_eq!(scan_paths(refreshed.clone(), &engine)?, expected);
+        let scan = refreshed.scan_builder().build()?;
+        let plan = scan.declarative_metadata_scan_plan(&engine)?.unwrap();
+        let mut paths = json_rows(&execute_plan(&engine, plan)?, false)?
+            .into_iter()
+            .map(|row| row["add"]["path"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        paths.sort();
+        assert_eq!(paths, expected);
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_skip_new_checkpoints_preserves_checkpoint_history_across_updates() -> Result<()> {

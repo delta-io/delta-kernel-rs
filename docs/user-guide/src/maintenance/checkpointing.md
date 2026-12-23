@@ -1,6 +1,6 @@
 # Checkpointing
 
-To compact a Delta table's transaction log into a single Parquet file, you write a
+To compact a Delta table's transaction log into Parquet files, you write a
 **checkpoint**. A checkpoint allows readers to skip old JSON commit files and start from
 the checkpoint instead, which speeds up table discovery for tables with many commits.
 
@@ -41,13 +41,17 @@ match result {
 `delta_kernel::Result<(CheckpointWriteResult, SnapshotRef)>`. The returned `SnapshotRef` reflects
 the new checkpoint when `Written`, or the original snapshot when `AlreadyExists`.
 
-This method handles everything in one call: reads the log, reconciles actions, writes the
-checkpoint Parquet file, and updates the `_last_checkpoint` hint file.
+Kernel reads the log, reconciles actions, writes the checkpoint and updates the
+`_last_checkpoint` hint. On V2 tables with a full plan executor, Kernel stores file actions
+in separate Parquet files called **sidecars**. To keep all actions in one file, pass
+`Some(&CheckpointSpec::V2(V2CheckpointConfig::NoSidecar))`.
 
-> [!NOTE]
-> `checkpoint()` calls `ParquetHandler::write_parquet_file` to write the checkpoint and
-> `StorageHandler::head` to retrieve its metadata. The `DefaultEngine` implements both.
-> If you use a custom engine, make sure it provides working implementations of both.
+Without a full plan executor, the default V2 checkpoint is inline. An explicit sidecar sizing
+hint selects the handler path.
+
+For V1 checkpoints, Kernel uses a full plan executor when available, except when writing
+structured statistics on tables with collations. For handler-based writes, your engine must
+implement `ParquetHandler::write_parquet_file` and `StorageHandler::head`.
 
 ## After a commit
 
