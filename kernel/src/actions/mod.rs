@@ -2086,6 +2086,39 @@ pub(crate) struct CheckpointMetadata {
 }
 
 impl CheckpointMetadata {
+    /// Encodes the V2 sidecar tags. The protocol requires the byte total to fit a signed Long.
+    pub(crate) fn sidecar_tags(
+        num_adds: i64,
+        num_removes: i64,
+        size_in_bytes: u64,
+        schema: &StructType,
+    ) -> KernelResult<HashMap<String, String>> {
+        let size = i64::try_from(size_in_bytes).map_err(|_| {
+            KernelError::checkpoint_write(format!(
+                "{SIDECAR_SIZE_IN_BYTES_TAG} exceeds i64: {size_in_bytes}"
+            ))
+        })?;
+        let num_actions = num_adds.checked_add(num_removes).ok_or_else(|| {
+            KernelError::checkpoint_write(format!(
+                "sidecar action count overflowed i64: {num_adds} + {num_removes}"
+            ))
+        })?;
+        let schema_json = serde_json::to_string(schema).map_err(|e| {
+            KernelError::checkpoint_write(format!(
+                "failed to serialize {SIDECAR_FILE_SCHEMA_TAG} tag: {e}"
+            ))
+        })?;
+        Ok(HashMap::from([
+            (SIDECAR_NUM_ACTIONS_TAG.to_owned(), num_actions.to_string()),
+            (SIDECAR_SIZE_IN_BYTES_TAG.to_owned(), size.to_string()),
+            (
+                CHECKPOINT_NUM_ADD_FILES_TAG.to_owned(),
+                num_adds.to_string(),
+            ),
+            (SIDECAR_FILE_SCHEMA_TAG.to_owned(), schema_json),
+        ]))
+    }
+
     /// Returns the checkpoint version.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
@@ -2239,6 +2272,22 @@ mod tests {
 
     #[cfg(all(feature = "declarative-plans", feature = "arrow-expression"))]
     mod plan_results;
+
+    #[test]
+    fn sidecar_tags_require_signed_long_totals() -> KernelResult<()> {
+        let schema = schema! { (&ADD_FIELD), (&REMOVE_FIELD) };
+        let max_size = i64::MAX as u64;
+        let tags = CheckpointMetadata::sidecar_tags(1, 1, max_size, &schema)?;
+        assert_eq!(tags[SIDECAR_SIZE_IN_BYTES_TAG], i64::MAX.to_string());
+
+        let err = CheckpointMetadata::sidecar_tags(1, 1, max_size + 1, &schema).unwrap_err();
+        assert!(matches!(err, KernelError::CheckpointWrite(msg)
+            if msg.contains("sidecarSizeInBytes exceeds i64: 9223372036854775808")));
+        let err = CheckpointMetadata::sidecar_tags(i64::MAX, 1, 0, &schema).unwrap_err();
+        assert!(matches!(err, KernelError::CheckpointWrite(msg)
+            if msg.contains("sidecar action count overflowed i64")));
+        Ok(())
+    }
 
     #[rstest]
     #[case::add(ADD_NAME, Some("path"))]

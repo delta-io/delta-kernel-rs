@@ -568,6 +568,14 @@ async fn test_finalize_errors_if_checkpoint_data_iterator_is_not_exhausted() -> 
 }
 
 #[test]
+fn test_last_checkpoint_hint_rejects_root_metadata_overflow() {
+    let state = ActionReconciliationIteratorState::new_exhausted(i64::MAX - 1, 0);
+    let err = LastCheckpointHintStats::from_parts(state, 100, 1, 1).unwrap_err();
+    assert!(matches!(err, KernelError::CheckpointWrite(msg)
+        if msg.contains("adding checkpointMetadata: 9223372036854775807 + 1")));
+}
+
+#[test]
 fn test_last_checkpoint_hint_stats_with_nonzero_num_sidecars() -> KernelResult<()> {
     let state = ActionReconciliationIteratorState::new_exhausted(5, 2);
     let stats = LastCheckpointHintStats::from_reconciliation_state(state, 100, 3)?;
