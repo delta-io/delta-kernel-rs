@@ -1,8 +1,9 @@
 //! Preserves source collation bounds independently of the binary data-skipping schema.
 //!
 //! Reads extend the ordinary stats projection with source collation stats before JSON synthesis.
-//! Structured writes sample versioned identifiers from the first active Add and derive STRING
-//! bound columns from the table schema. Later identifiers may be omitted from structured stats.
+//! Writes sample versioned identifiers from the first active Add. Incremental writes compare
+//! that schema with the base and can inherit its identifiers when the tail has no active Add.
+//! STRING bound columns come from the current table schema.
 
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
@@ -101,12 +102,21 @@ pub(crate) fn build_collation_stats_read_transform(
     }))
 }
 
+/// Selects statistics fields for a checkpoint replay phase.
+pub(super) enum StatsSchemaSource<'a> {
+    /// Sample the first active Add, using the supplied schema only if no active Add exists.
+    FirstActiveAdd(Option<&'a SchemaRef>),
+    /// Keep the schema selected before streaming an earlier phase of the same checkpoint.
+    Fixed(&'a SchemaRef),
+}
+
 /// Extends `binary_stats` with identifiers sampled from the first active Add.
 ///
 /// Consumes reconciled `batches` through the first active Add and returns them for writing before
 /// the remaining stream. If its stats have no collation identifiers, `binary_stats` is unchanged.
-/// Both bounds include all current physical STRING columns outside partitions, so sparse samples
-/// do not limit same-version bounds in later files.
+/// When no active Add exists, uses `if_no_add` if supplied. Both bounds include all current
+/// physical STRING columns outside partitions, so sparse samples do not limit same-version
+/// bounds in later files.
 /// Unsampled identifiers are omitted from structured stats; bounds are never relabeled with a
 /// sampled identifier. JSON stats retain all source identifiers when enabled.
 /// Returns an error if replay, visiting selected rows, or building the derived schema returns one.
@@ -114,6 +124,7 @@ pub(super) fn checkpoint_stats_schema(
     snapshot: &Snapshot,
     binary_stats: SchemaRef,
     batches: &mut impl Iterator<Item = KernelResult<ActionReconciliationBatch>>,
+    if_no_add: Option<&SchemaRef>,
 ) -> KernelResult<(SchemaRef, Vec<ActionReconciliationBatch>)> {
     let data_schema = snapshot
         .table_configuration()
@@ -132,26 +143,69 @@ pub(super) fn checkpoint_stats_schema(
             break;
         }
     }
+    if !visitor.found_add {
+        return Ok((if_no_add.cloned().unwrap_or(binary_stats), buffered));
+    }
     if visitor.identifiers.is_empty() {
         return Ok((binary_stats, buffered));
     }
+    let stats = with_collation_bounds(binary_stats, bound_schema, visitor.identifiers)?;
+    Ok((stats, buffered))
+}
+
+/// Borrow only versioned names from a base checkpoint. The caller still has to compare the
+/// complete projected schema, including physical column names and types, before reusing files.
+pub(super) fn inherited_stats_schema(
+    snapshot: &Snapshot,
+    binary_stats: SchemaRef,
+    sidecar_schema: &StructType,
+) -> KernelResult<Option<SchemaRef>> {
+    use crate::schema::collation_utils::valid_versioned_collation_identifier;
+
+    let Some(DataType::Struct(fields)) =
+        source_collation_stats(sidecar_schema).map(StructField::data_type)
+    else {
+        return Ok(None);
+    };
+    let mut identifiers = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for field in fields.fields() {
+        let id = field.name();
+        if !valid_versioned_collation_identifier(id) || !seen.insert(id.to_ascii_lowercase()) {
+            return Ok(None);
+        }
+        identifiers.push(id.to_owned());
+    }
+    if identifiers.is_empty() {
+        return Ok(None);
+    }
+    let data_schema = snapshot
+        .table_configuration()
+        .physical_data_schema_without_partition_columns();
+    let Some(bounds) = StringBoundsTransform.transform_struct(&data_schema) else {
+        return Ok(None);
+    };
+    with_collation_bounds(binary_stats, bounds.into_owned(), identifiers).map(Some)
+}
+
+fn with_collation_bounds(
+    binary_stats: SchemaRef,
+    bound_schema: StructType,
+    identifiers: Vec<String>,
+) -> KernelResult<SchemaRef> {
     let bounds = schema! {
         nullable "minValues": (bound_schema.clone()),
         nullable "maxValues": (bound_schema),
     };
     let collations = StructType::try_new(
-        visitor
-            .identifiers
+        identifiers
             .into_iter()
             .map(|identifier| StructField::nullable(identifier, bounds.clone())),
     )?;
-    Ok((
-        Arc::new(
-            SchemaStructPatchBuilder::new()
-                .append(StructField::nullable(COLLATION_STATS, collations))
-                .build(&binary_stats)?,
-        ),
-        buffered,
+    Ok(Arc::new(
+        SchemaStructPatchBuilder::new()
+            .append(StructField::nullable(COLLATION_STATS, collations))
+            .build(&binary_stats)?,
     ))
 }
 
@@ -332,7 +386,7 @@ mod tests {
         }));
         let binary_stats = schema_ref! { nullable "numRecords": LONG };
         let (stats, buffered) =
-            checkpoint_stats_schema(&snapshot, binary_stats.clone(), &mut batches)?;
+            checkpoint_stats_schema(&snapshot, binary_stats.clone(), &mut batches, None)?;
         assert_eq!(buffered.len(), 1);
         assert_eq!(stats.contains(COLLATION_STATS), has_collations);
         if !has_collations {
@@ -546,7 +600,7 @@ mod tests {
             .read_actions(&engine, CHECKPOINT_ACTIONS_SCHEMA_V1.clone())?
             .map(move |batch| processor.process_actions_batch(batch?));
         assert_eq!(
-            checkpoint_stats_schema(&snapshot, binary_stats, &mut batches)?.0,
+            checkpoint_stats_schema(&snapshot, binary_stats, &mut batches, None)?.0,
             expected
         );
         Ok(())

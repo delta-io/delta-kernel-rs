@@ -122,7 +122,7 @@ use crate::actions::{
 use crate::engine_data::FilteredEngineData;
 use crate::expressions::{Scalar, StructData};
 use crate::last_checkpoint_hint::LastCheckpointHint;
-use crate::log_replay::HasSelectionVector;
+use crate::log_replay::{ActionsBatch, HasSelectionVector};
 use crate::path::{self, ParsedLogPath};
 use crate::schema::{SchemaRef, StructField, lazy_schema_ref, schema_ref};
 use crate::snapshot::SnapshotRef;
@@ -530,33 +530,85 @@ impl CheckpointWriter {
             metrics.clone(),
         )?;
 
-        // Process actions through reconciliation
-        let mut processor = ActionReconciliationProcessor::new(
+        self.reconcile_checkpoint_actions_with_retention(
+            engine,
+            actions,
             self.deleted_file_retention_timestamp()?,
             self.get_transaction_expiration_timestamp()?,
+            metrics,
+            append_checkpoint_metadata,
+        )
+    }
+
+    fn reconcile_checkpoint_actions_with_retention(
+        &self,
+        engine: &dyn Engine,
+        actions: impl KernelResultIterator<ActionsBatch> + 'static,
+        file_retention_timestamp: i64,
+        transaction_expiration_timestamp: Option<i64>,
+        metrics: CheckpointMetrics,
+        append_checkpoint_metadata: bool,
+    ) -> KernelResult<(ActionReconciliationIterator, SchemaRef)> {
+        // Process actions through reconciliation
+        let mut processor = ActionReconciliationProcessor::new(
+            file_retention_timestamp,
+            transaction_expiration_timestamp,
             self.snapshot.table_configuration().dv_normalization_root(),
         );
+        self.reconcile_checkpoint_actions(
+            engine,
+            actions,
+            move |batch| processor.process_actions_batch(batch).map(Some),
+            metrics,
+            append_checkpoint_metadata,
+            collation_stats::StatsSchemaSource::FirstActiveAdd(None),
+        )
+    }
+
+    fn reconcile_checkpoint_actions(
+        &self,
+        engine: &dyn Engine,
+        actions: impl KernelResultIterator<ActionsBatch> + 'static,
+        mut process: impl FnMut(ActionsBatch) -> KernelResult<Option<ActionReconciliationBatch>>
+        + Send
+        + 'static,
+        metrics: CheckpointMetrics,
+        append_checkpoint_metadata: bool,
+        stats_source: collation_stats::StatsSchemaSource<'_>,
+    ) -> KernelResult<(ActionReconciliationIterator, SchemaRef)> {
         let reconciliation_metrics = metrics.clone();
         let mut checkpoint_data = actions
-            .map(move |batch| {
-                let batch = batch?;
-                let _timer = reconciliation_metrics.start(CheckpointPhase::Reconciliation);
-                processor.process_actions_batch(batch)
+            // A strict attempt stops pulling batches at the first disqualifying action.
+            .map_while(move |batch| {
+                batch
+                    .and_then(|batch| {
+                        let _timer = reconciliation_metrics.start(CheckpointPhase::Reconciliation);
+                        process(batch)
+                    })
+                    .transpose()
             })
+            .fuse()
             .filter_ok(HasSelectionVector::has_selected_rows);
 
         let context = &self.schema_context;
-        let (stats_schema, buffered) = if context.stats_config.write_stats_as_struct
-            && self.snapshot.table_configuration().has_collations_feature()
-        {
-            collation_stats::checkpoint_stats_schema(
-                &self.snapshot,
-                context.stats_schema.clone(),
-                &mut checkpoint_data,
-            )?
-        } else {
-            (context.stats_schema.clone(), Vec::new())
-        };
+        let (stats_schema, buffered) =
+            if let collation_stats::StatsSchemaSource::Fixed(stats) = stats_source {
+                (stats.clone(), Vec::new())
+            } else if context.stats_config.write_stats_as_struct
+                && self.snapshot.table_configuration().has_collations_feature()
+            {
+                collation_stats::checkpoint_stats_schema(
+                    &self.snapshot,
+                    context.stats_schema.clone(),
+                    &mut checkpoint_data,
+                    match stats_source {
+                        collation_stats::StatsSchemaSource::FirstActiveAdd(if_no_add) => if_no_add,
+                        collation_stats::StatsSchemaSource::Fixed(_) => None,
+                    },
+                )?
+            } else {
+                (context.stats_schema.clone(), Vec::new())
+            };
         let (output_schema, transform_expr) = build_checkpoint_transform(
             &context.stats_config,
             &self.read_schema,
