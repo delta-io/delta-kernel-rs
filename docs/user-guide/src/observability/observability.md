@@ -186,6 +186,9 @@ Only calls through `StorageHandler::put`
 produce `StoragePutCompleted`. For example, `DefaultJsonHandler` writes directly
 to the object store, so its JSON writes don't produce this event.
 
+Each storage, JSON, and Parquet event also includes `ctx.operation_id` and an
+optional `ctx.correlation_id`.
+
 | Event | Fields | What it measures |
 |-------|--------|------------------|
 | `StorageListCompleted` | `duration`, `num_files` | A storage list call (e.g., listing the `_delta_log` directory). |

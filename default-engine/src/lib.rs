@@ -474,8 +474,13 @@ impl UrlExt for Url {
 
 #[cfg(test)]
 mod tests {
+    use delta_kernel::metrics::MetricEvent;
     use delta_kernel::object_store::local::LocalFileSystem;
+    use delta_kernel::object_store::memory::InMemory;
+    use delta_kernel::schema::schema_ref;
+    use rstest::rstest;
     use test_utils::engine_contract::test_arrow_engine;
+    use test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 
     use super::*;
 
@@ -490,11 +495,56 @@ mod tests {
 
     #[test]
     fn test_default_engine_in_memory() {
-        use delta_kernel::object_store::memory::InMemory;
-
         let url = Url::parse("memory:///").unwrap();
         let engine = DefaultEngineBuilder::new(Arc::new(InMemory::new())).build();
         test_arrow_engine(&engine, &url);
+    }
+
+    #[rstest]
+    #[case::unset(&[], None)]
+    #[case::set(&["req"], Some("req"))]
+    #[case::empty(&[""], None)]
+    #[case::clear(&["a", ""], None)]
+    fn engine_io_correlation(#[case] ids: &[&str], #[case] expected: Option<&str>) {
+        // GIVEN: a request-scoped engine configured through the public builder.
+        let mut builder = DefaultEngineBuilder::new(Arc::new(InMemory::new()));
+        for &id in ids {
+            builder = builder.with_io_correlation_id(id);
+        }
+        let engine = builder.build();
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+
+        // WHEN: a lookup fails and both format readers drop without consuming any files.
+        let path = Url::parse("memory:///missing").unwrap();
+        assert!(engine.storage_handler().head(&path).is_err());
+        let schema = schema_ref! { nullable "x": INTEGER };
+        drop(
+            engine
+                .json_handler()
+                .read_json_files(&[], schema.clone(), None)
+                .unwrap(),
+        );
+        drop(
+            engine
+                .parquet_handler()
+                .read_parquet_files(&[], schema, None)
+                .unwrap(),
+        );
+
+        // THEN: all three handlers report the final builder setting.
+        let events = reporter.events();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                MetricEvent::StorageHeadCompleted(_),
+                MetricEvent::JsonReadCompleted(_),
+                MetricEvent::ParquetReadCompleted(_)
+            ]
+        ));
+        for event in events {
+            assert_eq!(event.context().correlation_id.as_deref(), expected);
+        }
     }
 
     #[test]

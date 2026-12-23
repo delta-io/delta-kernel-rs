@@ -297,7 +297,7 @@ impl KernelStringSlice {
     ///
     /// # Safety
     ///
-    /// For nonzero `len`, `ptr` must address `len` initialized bytes and remain valid for the
+    /// A non-null `ptr` must address `len` initialized bytes and remain valid for the
     /// duration of this call.
     pub(crate) unsafe fn try_to_string(&self) -> KernelResult<String> {
         if self.len == 0 {
@@ -1148,9 +1148,9 @@ pub unsafe extern "C" fn builder_with_io_correlation_id(
     builder: Handle<ExclusiveEngineBuilder>,
     correlation_id: KernelStringSlice,
 ) -> ExternResult<Handle<ExclusiveEngineBuilder>> {
-    let mut builder = unsafe { builder.into_inner() };
-    let error_allocators = builder.error_allocators;
+    let error_allocators = unsafe { builder.as_ref() }.error_allocators;
     let result: KernelResult<Handle<ExclusiveEngineBuilder>> = catch_panic(|| {
+        let mut builder = unsafe { builder.into_inner() };
         let id = unsafe { correlation_id.try_to_string() }?;
         builder.io_config.correlation_id = (!id.is_empty()).then(|| id.into());
         Ok(builder.into())
@@ -2133,6 +2133,7 @@ mod tests {
     use std::ptr::NonNull;
 
     use delta_kernel::actions::Metadata;
+    use delta_kernel::metrics::MetricEvent;
     use delta_kernel::object_store::local::LocalFileSystem;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::object_store::path::Path;
@@ -2381,7 +2382,6 @@ mod tests {
 
     #[test]
     fn engine_io_correlation_survives_configuration_and_isolates_engines() {
-        use delta_kernel::metrics::MetricEvent;
         // GIVEN: independent engines built from caller-owned identifiers.
         let build = |name: &str| unsafe {
             let url = "memory:///";
@@ -2425,6 +2425,69 @@ mod tests {
             events[0].context().operation_id,
             events[2].context().operation_id
         );
+    }
+
+    #[rstest]
+    #[case::null(KernelStringSlice { ptr: std::ptr::null(), len: 0 })]
+    #[case::non_null(KernelStringSlice::empty())]
+    fn engine_io_correlation_empty_slice_clears_id(#[case] empty: KernelStringSlice) {
+        // GIVEN: a builder with a caller ID.
+        let url = "memory:///";
+        let id = "a";
+        let engine = unsafe {
+            let builder = ok_or_panic(get_engine_builder(
+                kernel_string_slice!(url),
+                &TEST_ERROR_ALLOCATORS,
+            ));
+            let builder = ok_or_panic(builder_with_io_correlation_id(
+                builder,
+                kernel_string_slice!(id),
+            ));
+
+            // WHEN: the caller clears the ID before building the engine.
+            let builder = ok_or_panic(builder_with_io_correlation_id(builder, empty));
+            let handle = ok_or_panic(builder_build(builder));
+            let engine = handle.as_ref().engine();
+            free_engine(handle);
+            engine
+        };
+
+        // THEN: a lookup on this engine no longer carries the original ID.
+        let reporter = Arc::new(test_utils::CapturingReporter::default());
+        let _guard = crate::ffi_test_utils::install_thread_local_metrics_reporter(reporter.clone());
+        assert!(
+            engine
+                .storage_handler()
+                .head(&Url::parse("memory:///missing").unwrap())
+                .is_err()
+        );
+        let events = reporter.events();
+        let [MetricEvent::StorageHeadCompleted(head)] = events.as_slice() else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert!(head.ctx.correlation_id.is_none());
+    }
+
+    #[test]
+    fn engine_io_correlation_null_nonempty_slice_consumes_builder() {
+        let url = "memory:///";
+        unsafe {
+            let builder = ok_or_panic(get_engine_builder(
+                kernel_string_slice!(url),
+                &TEST_ERROR_ALLOCATORS,
+            ));
+            let invalid = KernelStringSlice {
+                ptr: std::ptr::null(),
+                len: 1,
+            };
+            let result = builder_with_io_correlation_id(builder, invalid);
+            assert_extern_result_error_contains(
+                result,
+                FFIKernelError::GenericError,
+                "string pointer is null with length 1",
+            );
+        }
+        // The setter consumes the builder on error. Miri checks for leaks.
     }
 
     #[test]

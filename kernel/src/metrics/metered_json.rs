@@ -45,9 +45,11 @@ impl MeteredJsonHandler {
     }
 
     /// Associate this handler's events with a caller-supplied identifier.
+    /// An empty value clears the identifier.
     /// Use a separate handler per request when the identifier denotes a request.
     pub fn with_correlation_id(mut self, id: impl Into<Arc<str>>) -> Self {
-        self.correlation_id = Some(id.into());
+        let id = id.into();
+        self.correlation_id = (!id.is_empty()).then_some(id);
         self
     }
 }
@@ -374,12 +376,19 @@ mod tests {
         assert_eq!(e.bytes_read, 150);
     }
 
-    #[test]
-    fn read_json_files_emits_on_drop_without_consumption() {
+    #[rstest]
+    fn read_json_files_emits_on_drop_without_consumption(
+        #[values(None, Some("request"), Some(""))] id: Option<&str>,
+    ) {
+        // GIVEN: a reader with an unset, configured, or empty ID.
         let (reporter, _guard) = install_capture();
         let inner: Arc<dyn JsonHandler> = Arc::new(StubJsonHandler::default());
-        let handler = MeteredJsonHandler::new(inner).with_correlation_id("request");
+        let mut handler = MeteredJsonHandler::new(inner);
+        if let Some(id) = id {
+            handler = handler.with_correlation_id(id);
+        }
 
+        // WHEN: the iterator drops before the first read.
         let files = vec![fake_file("0.json", 100), fake_file("1.json", 50)];
         {
             let _iter = handler
@@ -387,6 +396,7 @@ mod tests {
                 .unwrap();
         }
 
+        // THEN: the event retains the optional ID and requested file sizes.
         let events = reporter.events();
         let read = events
             .iter()
@@ -396,7 +406,10 @@ mod tests {
             unreachable!();
         };
         assert_ne!(e.ctx.operation_id.as_bytes(), [0; 16]);
-        assert_eq!(e.ctx.correlation_id.as_deref(), Some("request"));
+        assert_eq!(
+            e.ctx.correlation_id.as_deref(),
+            id.filter(|s| !s.is_empty())
+        );
         assert_eq!(e.num_files, 2);
         assert_eq!(e.bytes_read, 150);
     }
