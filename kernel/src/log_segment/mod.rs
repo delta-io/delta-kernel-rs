@@ -277,6 +277,23 @@ pub(crate) fn validate_catalog_version_bounds(
     Ok(())
 }
 
+/// Scan files for `paths`, each tagged with file-constant `version` set to `version_of(path)`.
+#[cfg(feature = "declarative-plans")]
+pub(crate) fn version_tagged_scan_files<'a>(
+    paths: impl IntoIterator<Item = &'a ParsedLogPath>,
+    version_of: impl Fn(&ParsedLogPath) -> KernelResult<i64>,
+) -> KernelResult<Vec<ScanFile>> {
+    paths
+        .into_iter()
+        .map(|path| {
+            Ok(ScanFile {
+                meta: path.location.clone(),
+                file_constants: vec![Scalar::Long(version_of(path)?)],
+            })
+        })
+        .collect()
+}
+
 /// Returns the column whose non-nullness identifies a row containing `action_name`.
 fn action_presence_witness(action_name: &str) -> Option<ColumnName> {
     action_presence_leaf(action_name).map(|leaf| ColumnName::new([action_name, leaf]))
@@ -1548,23 +1565,6 @@ impl LogSegment {
         Ok(actions)
     }
 
-    /// Scan files for `paths`, each tagged with file-constant `version` set to `version_of(path)`.
-    #[cfg(feature = "declarative-plans")]
-    fn version_tagged_scan_files<'a>(
-        paths: impl IntoIterator<Item = &'a ParsedLogPath>,
-        version_of: impl Fn(&ParsedLogPath) -> KernelResult<i64>,
-    ) -> KernelResult<Vec<ScanFile>> {
-        paths
-            .into_iter()
-            .map(|path| {
-                Ok(ScanFile {
-                    meta: path.location.clone(),
-                    file_constants: vec![Scalar::Long(version_of(path)?)],
-                })
-            })
-            .collect()
-    }
-
     /// Returns scan commit files tagged with file-constant `version`.
     ///
     /// Every action in a compaction is tagged with the range's start version, not its original
@@ -1575,7 +1575,7 @@ impl LogSegment {
         &self,
         use_compactions: bool,
     ) -> KernelResult<Vec<ScanFile>> {
-        Self::version_tagged_scan_files(
+        version_tagged_scan_files(
             self.scan_commit_paths(use_compactions)?,
             ParsedLogPath::version_as_i64,
         )
@@ -1605,7 +1605,7 @@ impl LogSegment {
         };
         Ok(Some((
             file_type,
-            Self::version_tagged_scan_files(parts, ParsedLogPath::version_as_i64)?,
+            version_tagged_scan_files(parts, ParsedLogPath::version_as_i64)?,
         )))
     }
 

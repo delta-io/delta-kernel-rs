@@ -64,7 +64,7 @@ mod resolve_dvs;
 pub mod scan;
 mod scan_file;
 #[cfg(test)]
-mod test_utils;
+pub(crate) mod test_utils;
 
 #[cfg_attr(not(feature = "internal-api"), allow(unused_imports))]
 #[internal_api]

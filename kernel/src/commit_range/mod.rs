@@ -40,6 +40,18 @@
 //! stays with the connector: whether a schema change is compatible with a read, and which change
 //! data feed processing a range of commits needs.
 //!
+//! # File changes
+//!
+//! With the same feature, `CommitRange::file_changes_plan` lists the files that the given commits
+//! of a range added and removed, one `FileChange` row per commit and file path that the commit
+//! changes data for. Unlike the summaries, Kernel returns this plan without executing it: its rows
+//! belong to the connector.
+//!
+//! Before calling `CommitRange::file_changes_plan`, summarize the range with
+//! `CommitRange::commit_summaries`, then pass the version of every commit whose summary does not
+//! report `has_data_change` as `Some(false)`. The plan checks only its own rows, so it relies on
+//! the summaries to reject unreadable commits and mixed `dataChange` values.
+//!
 //! # Example
 //! ```no_run
 //! use std::sync::Arc;
@@ -72,6 +84,8 @@
 mod actions;
 mod builder;
 #[cfg(feature = "declarative-cdf-in-dev")]
+mod file_changes;
+#[cfg(feature = "declarative-cdf-in-dev")]
 mod schema_changes;
 #[cfg(feature = "declarative-cdf-in-dev")]
 mod summary;
@@ -81,6 +95,10 @@ use std::sync::Arc;
 
 pub use actions::{CommitAction, DeltaAction};
 pub use builder::{CommitOrdering, CommitRangeBuilder};
+#[cfg(feature = "declarative-cdf-in-dev")]
+pub use file_changes::{
+    FileActionKind, FileChange, FileChangeSide, FileChangeViolation, RequiredField,
+};
 #[cfg(feature = "declarative-cdf-in-dev")]
 pub use schema_changes::SchemaChange;
 #[cfg(feature = "declarative-cdf-in-dev")]
@@ -92,6 +110,10 @@ use crate::actions::{
     METADATA_FIELD, Metadata, PROTOCOL_FIELD, Protocol, REMOVE_FIELD, SET_TRANSACTION_FIELD,
     SIDECAR_FIELD,
 };
+#[cfg(feature = "declarative-cdf-in-dev")]
+use crate::actions::{ADD_NAME, REMOVE_NAME};
+#[cfg(feature = "declarative-cdf-in-dev")]
+use crate::expressions::Expression;
 use crate::path::ParsedLogPath;
 use crate::schema::{ArrayType, MapType, SchemaRef, StructField, StructType};
 use crate::snapshot::SnapshotRef;
@@ -343,6 +365,17 @@ impl Iterator for CommitActionsIterator {
         let log_path = self.log_path_iter.next()?;
         Some(self.try_advance(log_path))
     }
+}
+
+/// Whether the `add` or `remove` action of an action row changes data. A connector derives which
+/// commits to list file changes for from the summaries, so both plans must use this predicate.
+#[cfg(feature = "declarative-cdf-in-dev")]
+fn file_data_change() -> Expression {
+    // An action row holds either an add or a remove, so the present one decides.
+    Expression::coalesce([
+        Expression::column([ADD_NAME, crate::scan::log_replay::DATA_CHANGE_NAME]),
+        Expression::column([REMOVE_NAME, crate::scan::log_replay::DATA_CHANGE_NAME]),
+    ])
 }
 
 /// Build the nullable [`StructField`] that represents this action kind in the read schema.
@@ -854,6 +887,20 @@ mod tests {
                 .unwrap();
         }
         (engine, table_root)
+    }
+
+    /// The range `[start_version, end_version]` of the table at `table_root`.
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    pub(super) fn range_over(
+        engine: &dyn Engine,
+        table_root: &str,
+        start_version: Version,
+        end_version: Version,
+    ) -> CommitRange {
+        CommitRange::builder_for(table_root, start_version)
+            .with_end_version(end_version)
+            .build(engine)
+            .unwrap()
     }
 
     /// Drain every batch of every commit yielded by `range.commits(...)`, returning the
