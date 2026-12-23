@@ -514,9 +514,6 @@ impl CheckpointWriter {
         let (stats_schema, buffered) = if context.stats_config.write_stats_as_struct
             && self.snapshot.table_configuration().has_collations_feature()
         {
-            // We inspect the first active Add to determine which collation fields to include in
-            // the structured stats schema. We buffer the batches read during sampling and prepend
-            // them to the remaining iterator so we don't have to read the log twice.
             collation_stats::checkpoint_stats_schema(
                 &self.snapshot,
                 context.stats_schema.clone(),
