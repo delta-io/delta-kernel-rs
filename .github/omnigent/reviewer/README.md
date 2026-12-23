@@ -627,7 +627,7 @@ The first match determines the review mode.
 | Missing file metadata or more than 20 files? ---------> full                                |
 | Dependency, wire format, rename or removal? ----------> full                                |
 | Ambiguous paths or inconsistent or partial hunks? ----> full (ambiguous_diff)               |
-| More than 200 additions and deletions combined? ------> full (line_limit)                   |
+| More than 500 additions and deletions combined? ------> full (line_limit)                   |
 | Changed .rs line looks like a declaration? -----------> full (rust_declaration)             |
 +---------------------------------------------------------------------------------------------+
                                                | no full-review condition matched
