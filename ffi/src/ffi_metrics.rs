@@ -795,6 +795,8 @@ pub struct ParquetReadCompleted {
 pub struct JsonWriteCompleted {
     pub ctx: MetricContext,
     pub duration_ns: u64,
+    /// Explicit outcome, as in StoragePutCompleted. A successful empty file and a failed
+    /// write both have zero bytes_written, so check success before using the size.
     pub success: bool,
     /// File size returned by the handler, or zero on failure.
     pub bytes_written: u64,
@@ -805,6 +807,8 @@ pub struct JsonWriteCompleted {
 pub struct ParquetWriteCompleted {
     pub ctx: MetricContext,
     pub duration_ns: u64,
+    /// Explicit outcome, as in StoragePutCompleted. A successful empty file and a failed
+    /// write both have zero bytes_written, so check success before using the size.
     pub success: bool,
     /// File size returned by the handler, or zero on failure.
     pub bytes_written: u64,

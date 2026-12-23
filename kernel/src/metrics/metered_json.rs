@@ -13,8 +13,8 @@ use std::time::Instant;
 use tracing::{Dispatch, Level};
 use url::Url;
 
-use crate::metrics::events::emit_json_read_completed;
-use crate::metrics::{FileWriteCompleted, MetricId, PrecountedMetricsIterator};
+use crate::metrics::events::{emit_json_read_completed, emit_json_write_completed};
+use crate::metrics::{MetricId, PrecountedMetricsIterator};
 use crate::schema::SchemaRef;
 use crate::{
     CancellationTokenRef, EngineData, FileDataReadResultIterator, FileMeta, FileSize,
@@ -126,15 +126,7 @@ impl JsonHandler for MeteredJsonHandler {
         let operation_id = MetricId::new();
         let start = Instant::now();
         let result = self.inner.write_json_file(path, data, overwrite);
-        let duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let _span = tracing::span!(
-            tracing::Level::INFO,
-            FileWriteCompleted::JSON_SPAN,
-            report = tracing::field::Empty,
-            operation_id = %operation_id,
-            duration_ns,
-            bytes_written = result.as_ref().ok().copied(),
-        );
+        emit_json_write_completed(operation_id, start.elapsed(), result.as_ref().ok().copied());
         result
     }
 }
@@ -206,6 +198,8 @@ mod tests {
     use crate::schema::schema_ref;
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 
+    const WRITE_DELAY: std::time::Duration = std::time::Duration::from_millis(1);
+
     #[derive(Debug, Default)]
     struct StubJsonHandler {
         /// Set when the cancellation-aware read variant is invoked, so a test can assert the
@@ -266,6 +260,7 @@ mod tests {
             _data: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
             _overwrite: bool,
         ) -> KernelResult<FileSize> {
+            std::thread::sleep(WRITE_DELAY);
             self.write_size.ok_or_else(|| {
                 crate::KernelError::generic("StubJsonHandler does not support writes")
             })
@@ -491,7 +486,7 @@ mod tests {
         };
         assert_ne!(write.ctx.operation_id, MetricId::nil());
         assert_eq!(write.bytes_written, write_size);
-        assert!(write.duration <= elapsed);
+        assert!((WRITE_DELAY..=elapsed).contains(&write.duration));
     }
 
     #[test]

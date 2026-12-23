@@ -2283,6 +2283,36 @@ impl fmt::Display for ParquetReadCompleted {
     }
 }
 
+pub(super) fn emit_json_write_completed(
+    operation_id: MetricId,
+    elapsed: Duration,
+    bytes_written: Option<u64>,
+) {
+    let _span = tracing::span!(
+        tracing::Level::INFO,
+        FileWriteCompleted::JSON_SPAN,
+        report = tracing::field::Empty,
+        operation_id = %operation_id,
+        duration_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+        bytes_written,
+    );
+}
+
+pub(super) fn emit_parquet_write_completed(
+    operation_id: MetricId,
+    elapsed: Duration,
+    bytes_written: Option<u64>,
+) {
+    let _span = tracing::span!(
+        tracing::Level::INFO,
+        FileWriteCompleted::PARQUET_SPAN,
+        report = tracing::field::Empty,
+        operation_id = %operation_id,
+        duration_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+        bytes_written,
+    );
+}
+
 /// One JSON or Parquet handler write, including serialization and storage access.
 #[derive(Debug, Clone)]
 pub struct FileWriteCompleted {
@@ -3256,6 +3286,40 @@ mod tests {
             event.record_str("failure_reason", "error"),
             Err(LastCheckpointReadCompleted::SPAN_NAME)
         );
+    }
+
+    #[test]
+    fn file_write_events_keep_the_handler_duration_and_size() {
+        // GIVEN: a completed write to an empty file.
+        let write = FileWriteCompleted {
+            ctx: MetricContext::new(MetricId::new()),
+            duration: Duration::from_nanos(17),
+            bytes_written: Some(0),
+        };
+        for (mut event, span, name) in [
+            (
+                MetricEvent::JsonWriteCompleted(write.clone()),
+                FileWriteCompleted::JSON_SPAN,
+                "JsonWriteCompleted",
+            ),
+            (
+                MetricEvent::ParquetWriteCompleted(write.clone()),
+                FileWriteCompleted::PARQUET_SPAN,
+                "ParquetWriteCompleted",
+            ),
+        ] {
+            // WHEN: the reporter closes the span after the handler returned.
+            event.set_duration_if_applicable(Duration::from_secs(1));
+
+            // THEN: the completed event rejects updates and keeps the measured values.
+            assert_eq!(event.record_u64("bytes_written", 42), Err(span));
+            assert_eq!(event.record_bool("success", false), Err(span));
+            assert_eq!(event.context(), &write.ctx);
+            assert_eq!(
+                event.to_string(),
+                format!("{name}(duration=17ns, bytes_written=Some(0))")
+            );
+        }
     }
 
     #[rstest]
