@@ -142,6 +142,8 @@ use crate::{
 };
 
 pub(crate) mod collation_stats;
+mod request;
+pub use request::*;
 mod info;
 pub(crate) mod metrics;
 #[cfg(feature = "declarative-plans")]

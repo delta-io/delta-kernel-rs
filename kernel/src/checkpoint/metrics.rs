@@ -22,8 +22,8 @@ use crate::{FileDataReadResultIterator, FileSize, KernelResult, ParquetHandler};
 pub(crate) struct CheckpointMetrics(Option<Arc<CheckpointCounters>>);
 
 impl CheckpointMetrics {
-    pub(crate) fn new(span: &Span) -> Self {
-        Self((!span.is_disabled()).then(Default::default))
+    pub(crate) fn enabled() -> Self {
+        Self(Some(Arc::default()))
     }
 
     pub(crate) fn disabled() -> Self {
@@ -137,8 +137,9 @@ pub(crate) enum CheckpointPhase {
     /// checkpoint.
     CheckpointInput,
     /// Processing each received batch with `ActionReconciliationProcessor`, before dropping batches
-    /// with no selected rows. Includes action deduplication, retention checks, and selection-vector
-    /// construction. Input iterator calls have already completed.
+    /// with no selected rows. Includes sidecar-reuse eligibility checks, action deduplication,
+    /// retention checks, and selection-vector construction. Input iterator calls have already
+    /// completed.
     Reconciliation,
     /// Evaluating statistics and partition-value transforms on reconciled batches with selected
     /// rows, including wrapping the result in `FilteredEngineData`. Excludes evaluator setup and
