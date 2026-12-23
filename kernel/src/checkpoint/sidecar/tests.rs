@@ -43,11 +43,8 @@ fn generate_checkpoint_parts(
     engine: &dyn Engine,
     file_actions_per_sidecar_hint: usize,
 ) -> KernelResult<CheckpointParts> {
-    let (data_iter, output_schema) = writer.checkpoint_data_with_schema(
-        engine,
-        Default::default(),
-        true, /* append_checkpoint_metadata */
-    )?;
+    let (data_iter, output_schema) =
+        writer.checkpoint_data_with_schema(engine, Default::default())?;
     let iter_state = data_iter.state();
 
     let splitter = SidecarSplitter::new_mut_shared(
@@ -556,11 +553,7 @@ async fn test_generate_sidecars_stats_and_partition_values() -> Result<()> {
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
 
-    let (data_iter, schema) = writer.checkpoint_data_with_schema(
-        &engine,
-        Default::default(),
-        true, /* append_checkpoint_metadata */
-    )?;
+    let (data_iter, schema) = writer.checkpoint_data_with_schema(&engine, Default::default())?;
     let mut all_batches = Vec::new();
     for batch_result in data_iter {
         let batch = batch_result?;
@@ -653,11 +646,8 @@ async fn test_splitter_no_file_actions() -> Result<()> {
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
 
-    let (data_iter, output_schema) = writer.checkpoint_data_with_schema(
-        &engine,
-        Default::default(),
-        true, /* append_checkpoint_metadata */
-    )?;
+    let (data_iter, output_schema) =
+        writer.checkpoint_data_with_schema(&engine, Default::default())?;
 
     let splitter = SidecarSplitter::new_mut_shared(
         data_iter,
