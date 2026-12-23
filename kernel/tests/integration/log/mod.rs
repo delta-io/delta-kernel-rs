@@ -5,6 +5,7 @@ mod compaction_round_trip;
 mod crc;
 mod empty_log_files;
 mod history_manager;
+mod incremental_checkpoint;
 mod log_compaction;
 mod log_tail;
 mod snapshot_build;
