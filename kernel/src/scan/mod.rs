@@ -1561,9 +1561,8 @@ impl Scan {
     /// # Errors
     ///
     /// Returns an error if [`PartitionValuesOptions::with_timestamp_timezone`] was set on a table
-    /// with `TIMESTAMP` partition columns, if planning requires a
-    /// [`PlanExecutor`](crate::plans::PlanExecutor) that the engine does not provide, or if log
-    /// discovery, checkpoint inspection, or plan construction fails.
+    /// with `TIMESTAMP` partition columns, or if log discovery, checkpoint inspection, or plan
+    /// construction fails.
     #[tracing::instrument(
         name = "scan.declarative_metadata_scan_plan",
         skip_all,

@@ -5,8 +5,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "internal-api")]
-use delta_kernel::LogPath;
 use delta_kernel::arrow::array::{ArrayRef, Int32Array, RecordBatch, StringArray};
 use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use delta_kernel::committer::FileSystemCommitter;
@@ -26,7 +24,8 @@ use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{UpdateTableOperation, UpdateTableTransactionBuilder};
 use delta_kernel::{
     Engine, EngineData, FileDataReadResultIterator, FileMeta, FileSize, FileStats, KernelError,
-    KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler, PredicateRef, Version,
+    KernelResult, KernelResultIterator, LogPath, ParquetFooter, ParquetHandler, PredicateRef,
+    Version,
 };
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::executor::TaskExecutor;
@@ -860,7 +859,7 @@ async fn test_write_checksum_preserves_stats_across_metadata_only_commits(
         true,
     )
     .with_table_properties([("delta.feature.domainMetadata", "supported")]);
-    if matches!(&checkpoint, Some(CheckpointSpec::V2(_))) {
+    if checkpoint.is_some() {
         builder = builder.with_table_properties([("delta.checkpointPolicy", "v2")]);
     }
     let txn = helper.build_txn(builder, engine.as_ref())?;
@@ -928,7 +927,7 @@ async fn test_write_checksum_preserves_stats_across_metadata_only_commits(
     assert_eq!(fresh.crc_at_version().is_some(), incremental_build);
     assert_eq!(
         fresh.log_segment().checkpoint_version,
-        checkpoint.as_ref().map(|_| 1)
+        (root == WriteRoot::CheckpointWithTail).then_some(1)
     );
     assert_eq!(
         fresh.write_checksum(engine.as_ref())?.0,

@@ -559,7 +559,16 @@ mod tests {
                         source: Some(CheckpointSource::Resolved),
                         info: resolved.then(|| {
                             Arc::new(CheckpointInfo {
-                                checkpoint_type: SelectedCheckpointType::V1,
+                                summary: Arc::new(crate::checkpoint::CheckpointSummary {
+                                    version: 0,
+                                    checkpoint_type: SelectedCheckpointType::V1,
+                                    num_sidecars: 1,
+                                    num_add_files: None,
+                                    num_remove_files: None,
+                                    size_in_bytes: 30,
+                                    sidecar_size_in_bytes: 30,
+                                    oldest_sidecar_modification_time: Some(0),
+                                }),
                                 leaf_checkpoint_schema: schema_ref! { nullable "private_schema_field": STRING },
                                 sidecars: vec![FileMeta {
                                     location: Url::parse("memory:///private-sidecar.parquet").unwrap(),
@@ -567,8 +576,7 @@ mod tests {
                                     size: 30,
                                 }]
                                 .into(),
-                                size_in_bytes: 30,
-                                last_checkpoint: Box::new(
+                                last_checkpoint: Arc::new(
                                     serde_json::from_value(json!({"version":0,"size":2})).unwrap(),
                                 ),
                             })
@@ -730,7 +738,16 @@ mod tests {
             checkpoint: with_checkpoint.then(|| CheckpointMetrics {
                 version: 0,
                 info: Some(Arc::new(CheckpointInfo {
-                    checkpoint_type: SelectedCheckpointType::V2,
+                    summary: Arc::new(crate::checkpoint::CheckpointSummary {
+                        version: 0,
+                        checkpoint_type: SelectedCheckpointType::V2,
+                        num_sidecars: 1,
+                        num_add_files: None,
+                        num_remove_files: None,
+                        size_in_bytes: 30,
+                        sidecar_size_in_bytes: 13,
+                        oldest_sidecar_modification_time: Some(23),
+                    }),
                     leaf_checkpoint_schema: leaf_schema,
                     sidecars: vec![FileMeta {
                         location: Url::parse("memory:///sidecar.parquet").unwrap(),
@@ -738,8 +755,7 @@ mod tests {
                         size: 13,
                     }]
                     .into(),
-                    size_in_bytes: 30,
-                    last_checkpoint: Box::new(
+                    last_checkpoint: Arc::new(
                         serde_json::from_value(json!({
                             "version": 0, "size": 2,
                         }))

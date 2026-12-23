@@ -529,9 +529,10 @@ impl Snapshot {
             built_as_latest,
             skipped_new_checkpoints,
             retained_checkpoint_type: existing.retained_checkpoint_type,
-            #[cfg(feature = "declarative-plans")]
+            // Copy the dependent stage first so a concurrent discovery cannot leave the
+            // copy with complete info and an unresolved root.
             checkpoint_info: existing.checkpoint_info.clone(),
-            #[cfg(feature = "declarative-plans")]
+            checkpoint_root: existing.checkpoint_root.clone(),
             checkpoint_info_init: Default::default(),
             #[cfg(feature = "adaptive-metadata-in-dev")]
             checkpoint_action: existing.checkpoint_action.clone(),
@@ -590,7 +591,6 @@ mod tests {
     };
     use crate::{DeltaErrorCondition, Engine, Error, KernelResult, Result};
 
-    #[cfg(feature = "declarative-plans")]
     #[rstest]
     fn checkpoint_cache_survives_build_metadata_changes(
         #[values(false, true)] initialized: bool,
@@ -611,18 +611,19 @@ mod tests {
         let refreshed = Snapshot::builder_from(snapshot.clone())
             .skip_new_checkpoints()
             .build(engine.as_ref())?;
-        let cached = refreshed.reader().get_checkpoint_info(&no_executor);
+        let cached = refreshed
+            .reader()
+            .get_checkpoint_info(&no_executor)?
+            .unwrap();
 
         // Then: the copied view retains completed metadata while keeping empty caches independent.
         assert!(!Arc::ptr_eq(&snapshot, &refreshed));
         assert!(!snapshot.skipped_new_checkpoints());
         assert!(refreshed.skipped_new_checkpoints());
         if let Some(before) = before {
-            assert!(Arc::ptr_eq(&before, &cached?.unwrap()));
+            assert!(Arc::ptr_eq(&before, &cached));
         } else {
-            assert!(cached.is_err());
-            // When / Then: initializing the copy leaves the original unresolved.
-            refreshed.reader().get_checkpoint_info(engine.as_ref())?;
+            assert!(refreshed.cached_checkpoint_info().is_some());
             assert!(snapshot.cached_checkpoint_info().is_none());
         }
         Ok(())

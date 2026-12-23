@@ -915,7 +915,7 @@ async fn scan_with_replace_table_schema_change(
     let txn = helper.build_txn(
         create_table(&table_path, old_schema, "Test/1.0", true)
             .with_data_layout(DataLayout::partitioned(["part"]))
-            .with_table_properties([("delta.feature.v2Checkpoint", "supported")]),
+            .with_table_properties([("delta.checkpointPolicy", "v2")]),
         engine.as_ref(),
     )?;
     helper
