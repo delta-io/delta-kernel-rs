@@ -528,8 +528,8 @@ class IncrementalReviewTest(unittest.TestCase):
         self.comparison["files"] = [
             {"filename": path, "status": "modified"} for path in ("README.md", "code.rs")
         ]
-        docs = patch_section("README.md", *(["--- old"] * 50 + ["+++ new"] * 50))
-        rust = ["-old();"] * 50 + ["+new();"] * 50
+        docs = patch_section("README.md", *(["--- old"] * 125 + ["+++ new"] * 125))
+        rust = ["-old();"] * 125 + ["+new();"] * 125
 
         # WHEN: An extra declaration exceeds the limit by one line.
         self.diff = docs + patch_section("code.rs", *rust)
@@ -538,8 +538,8 @@ class IncrementalReviewTest(unittest.TestCase):
         over = self.assertFull()
 
         # THEN: The limit is inclusive and wins over a later declaration check.
-        self.assertEqual((boundary.reason, boundary.line_count), ("eligible_update", 200))
-        self.assertEqual((over.reason, over.line_count), ("line_limit", 201))
+        self.assertEqual((boundary.reason, boundary.line_count), ("eligible_update", 500))
+        self.assertEqual((over.reason, over.line_count), ("line_limit", 501))
 
     def test_ambiguous_sections_or_malformed_hunks_require_full_review(self):
         valid = self.diff

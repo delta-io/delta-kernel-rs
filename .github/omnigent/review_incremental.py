@@ -131,6 +131,8 @@ class ReviewSelection:
     previous_clean: bool = False
 
 
+_MAX_INCREMENTAL_LINES = 500
+
 FULL_REASONS = {
     "explicit_full": "explicit full review requested",
     "no_baseline": "no complete trusted review baseline",
@@ -145,7 +147,7 @@ FULL_REASONS = {
     "dependency_or_wire": "the update changes dependencies or wire contracts",
     "move_or_deletion": "the update moves or removes a file",
     "ambiguous_diff": "the comparison patch is incomplete or inconsistent with its file list",
-    "line_limit": "the update changes more than 200 lines",
+    "line_limit": f"the update changes more than {_MAX_INCREMENTAL_LINES} lines",
     "rust_declaration": "changed text matches a Rust declaration",
 }
 
@@ -360,7 +362,7 @@ def major_change_reason(
                     break
     if remaining:
         return "ambiguous_diff", None, None
-    if count > 200:
+    if count > _MAX_INCREMENTAL_LINES:
         return "line_limit", count, None
     if declaration:
         return "rust_declaration", count, declaration
