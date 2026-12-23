@@ -41,7 +41,7 @@ fn result_rows(writer: &CheckpointWriter) -> KernelResult<[Value; 1]> {
         "root": {"location": writer.checkpoint_path()?, "size": 17, "lastModified": 19},
         "protocol": writer.snapshot.table_configuration().protocol(),
         "metaData": writer.snapshot.table_configuration().metadata(),
-        "numProtocols": 1, "numMetadata": 1,
+        "numProtocols": 1, "numMetadata": 1, "numRemoves": 0,
     })])
 }
 
@@ -101,7 +101,7 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
             message,
         );
     } else {
-        let stats = validation?;
+        let stats = validation?.last_checkpoint_stats;
         assert_eq!(stats.num_actions, counts[0]);
         assert_eq!(stats.num_of_add_files, counts[1]);
         assert_eq!(stats.size_in_bytes, counts[2]);
@@ -210,7 +210,8 @@ fn checkpoint_schema_respects_length_limit(
     // WHEN: the result becomes a hint at this schema-size boundary.
     let hint = checkpoint_result(result_rows(&writer)?)?
         .validate(writer.snapshot.version(), &writer.checkpoint_path()?)?
-        .into_last_checkpoint_hint(writer.snapshot.version(), schema.clone())?;
+        .last_checkpoint_stats
+        .to_last_checkpoint_hint(writer.snapshot.version(), schema.clone())?;
     // THEN: schemas at the inclusive limit are retained, including non-ASCII field names.
     assert_eq!(hint.checkpoint_schema, included.then_some(schema));
     Ok(())
@@ -279,23 +280,31 @@ impl PlanExecutor for InvalidCheckpointResult {
 
 struct FailHintWrite {
     inner: Arc<dyn PlanExecutor>,
+    already_exists: bool,
 }
 
 impl PlanExecutor for FailHintWrite {
     fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
         if matches!(&op, Operation::IoOperation(IoOperation::WriteBytes { .. })) {
-            return Err(KernelError::generic("hint publication failure"));
+            let message = "hint publication failure";
+            return Err(if self.already_exists {
+                KernelError::FileAlreadyExists(message.into())
+            } else {
+                KernelError::generic(message)
+            });
         }
         self.inner.execute_op(op)
     }
 }
 
 #[rstest]
-#[case::no_hint("mixed")]
-#[case::existing_hint("predecessor")]
+#[case::no_hint("mixed", false)]
+#[case::existing_hint("predecessor", false)]
+#[case::auto("mixed", true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     #[case] state: &str,
+    #[case] auto: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a checkpoint executor that fails the first hint write, after writing the data.
     let (_table, snapshot, inner) = checkpoint_table(state, None)?;
@@ -305,15 +314,23 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
         .transpose()?;
     let executor = Arc::new(FailHintWrite {
         inner: inner.require_plan_executor()?,
+        already_exists: auto,
     });
     let engine = DelegatingEngine::new(Arc::new(inner)).with_plan_executor(executor);
 
     // WHEN: hint publication fails after the checkpoint data has completed.
     let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
-    ::test_utils::assert_result_error_with_message(
-        writer.write_declarative_checkpoint(&engine),
-        "hint publication failure",
-    );
+    if auto {
+        let error = snapshot.checkpoint(&engine, None).unwrap_err();
+        assert!(matches!(error, Error::Kernel(error)
+            if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(message)
+                if message == "hint publication failure")));
+    } else {
+        ::test_utils::assert_result_error_with_message(
+            writer.write_declarative_checkpoint(&engine),
+            "hint publication failure",
+        );
+    }
     let path = writer.checkpoint_path()?;
     let data = file_bytes(&engine, &path)?;
     let error = writer.write_declarative_checkpoint(&engine).unwrap_err();
@@ -459,6 +476,7 @@ async fn checkpoint_reports_real_write_and_retry(
         "hint_failure" | "hint_failure_existing" => {
             engine = engine.with_plan_executor(Arc::new(FailHintWrite {
                 inner: counted.require_plan_executor()?,
+                already_exists: false,
             }));
             None
         }
