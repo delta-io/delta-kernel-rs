@@ -838,12 +838,16 @@ mod tests {
     }
 
     fn emit_list(id: MetricId, num_files: u64, _: u64) {
-        emit_storage_span(id, Duration::ZERO, StorageOp::List { num_files });
+        emit_storage_span(
+            &crate::metrics::MetricContext::new(id),
+            Duration::ZERO,
+            StorageOp::List { num_files },
+        );
     }
 
     fn emit_read(id: MetricId, num_files: u64, bytes_read: u64) {
         emit_storage_span(
-            id,
+            &crate::metrics::MetricContext::new(id),
             Duration::ZERO,
             StorageOp::Read {
                 num_files,
@@ -853,7 +857,11 @@ mod tests {
     }
 
     fn emit_copy(id: MetricId, _: u64, _: u64) {
-        emit_storage_span(id, Duration::ZERO, StorageOp::Copy);
+        emit_storage_span(
+            &crate::metrics::MetricContext::new(id),
+            Duration::ZERO,
+            StorageOp::Copy,
+        );
     }
 
     #[rstest::rstest]

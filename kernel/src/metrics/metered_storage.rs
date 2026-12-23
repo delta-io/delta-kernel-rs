@@ -10,7 +10,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use url::Url;
 
-use crate::metrics::{MetricId, MetricsIterator, StorageOp, emit_storage_span};
+use crate::metrics::{MetricContext, MetricsIterator, StorageOp, emit_storage_span};
 use crate::{
     CancellationTokenRef, FileMeta, FileSlice, KernelResult, KernelResultIterator, StorageHandler,
 };
@@ -22,6 +22,7 @@ use crate::{
 /// results. If the handler fails to create the iterator, it emits no event.
 pub struct MeteredStorageHandler {
     inner: Arc<dyn StorageHandler>,
+    correlation_id: Option<Arc<str>>,
 }
 
 impl MeteredStorageHandler {
@@ -33,7 +34,17 @@ impl MeteredStorageHandler {
             "MeteredStorageHandler wraps another MeteredStorageHandler; \
              remove the outer wrap to avoid double-counting metrics",
         );
-        Self { inner }
+        Self {
+            inner,
+            correlation_id: None,
+        }
+    }
+
+    /// Associate this handler's events with a caller-supplied identifier.
+    /// Use a separate handler per request when the identifier denotes a request.
+    pub fn with_correlation_id(mut self, id: impl Into<Arc<str>>) -> Self {
+        self.correlation_id = Some(id.into());
+        self
     }
 }
 
@@ -46,13 +57,13 @@ impl std::fmt::Debug for MeteredStorageHandler {
 
 /// Emits one `StorageReadCompleted` span for a single-file read. Like `copy_atomic`, it emits for
 /// every call, including failed ones. A failed call counts as zero files and zero bytes.
-fn emit_small_read_span(operation_id: MetricId, start: Instant, result: &KernelResult<Bytes>) {
+fn emit_small_read_span(ctx: MetricContext, start: Instant, result: &KernelResult<Bytes>) {
     let (num_files, bytes_read) = match result {
         Ok(bytes) => (1, bytes.len() as u64),
         Err(_) => (0, 0),
     };
     emit_storage_span(
-        operation_id,
+        &ctx,
         start.elapsed(),
         StorageOp::Read {
             num_files,
@@ -67,13 +78,11 @@ impl StorageHandler for MeteredStorageHandler {
         path: &Url,
         end: Option<&Url>,
     ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
-        let operation_id = MetricId::new();
+        let ctx = MetricContext::for_io(&self.correlation_id);
         let start = Instant::now();
         let inner = self.inner.list_from(path, end)?;
         Ok(Box::new(MetricsIterator::<_, FileMeta>::new(
-            operation_id,
-            inner,
-            start,
+            ctx, inner, start,
         )))
     }
 
@@ -84,15 +93,13 @@ impl StorageHandler for MeteredStorageHandler {
         end: Option<&Url>,
         cancellation_token: Option<CancellationTokenRef>,
     ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
-        let operation_id = MetricId::new();
+        let ctx = MetricContext::for_io(&self.correlation_id);
         let start = Instant::now();
         let inner = self
             .inner
             .list_from_with_cancellation(path, end, cancellation_token)?;
         Ok(Box::new(MetricsIterator::<_, FileMeta>::new(
-            operation_id,
-            inner,
-            start,
+            ctx, inner, start,
         )))
     }
 
@@ -100,13 +107,11 @@ impl StorageHandler for MeteredStorageHandler {
         &self,
         files: Vec<FileSlice>,
     ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
-        let operation_id = MetricId::new();
+        let ctx = MetricContext::for_io(&self.correlation_id);
         let start = Instant::now();
         let inner = self.inner.read_files(files)?;
         Ok(Box::new(MetricsIterator::<_, Bytes>::new(
-            operation_id,
-            inner,
-            start,
+            ctx, inner, start,
         )))
     }
 
@@ -115,23 +120,21 @@ impl StorageHandler for MeteredStorageHandler {
         files: Vec<FileSlice>,
         cancellation_token: Option<CancellationTokenRef>,
     ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
-        let operation_id = MetricId::new();
+        let ctx = MetricContext::for_io(&self.correlation_id);
         let start = Instant::now();
         let inner = self
             .inner
             .read_files_with_cancellation(files, cancellation_token)?;
         Ok(Box::new(MetricsIterator::<_, Bytes>::new(
-            operation_id,
-            inner,
-            start,
+            ctx, inner, start,
         )))
     }
 
     fn read_small_file(&self, file: FileSlice) -> KernelResult<Bytes> {
-        let operation_id = MetricId::new();
+        let ctx = MetricContext::for_io(&self.correlation_id);
         let start = Instant::now();
         let result = self.inner.read_small_file(file);
-        emit_small_read_span(operation_id, start, &result);
+        emit_small_read_span(ctx, start, &result);
         result
     }
 
@@ -140,22 +143,27 @@ impl StorageHandler for MeteredStorageHandler {
         file: FileSlice,
         cancellation_token: Option<CancellationTokenRef>,
     ) -> KernelResult<Bytes> {
-        let operation_id = MetricId::new();
+        let ctx = MetricContext::for_io(&self.correlation_id);
         let start = Instant::now();
         let result = self
             .inner
             .read_small_file_with_cancellation(file, cancellation_token);
-        emit_small_read_span(operation_id, start, &result);
+        emit_small_read_span(ctx, start, &result);
         result
     }
 
     fn copy_atomic(&self, src: &Url, dest: &Url) -> KernelResult<()> {
-        metered_call(|| self.inner.copy_atomic(src, dest), |_| StorageOp::Copy)
+        metered_call(
+            &self.correlation_id,
+            || self.inner.copy_atomic(src, dest),
+            |_| StorageOp::Copy,
+        )
     }
 
     fn put(&self, path: &Url, data: Bytes, overwrite: bool) -> KernelResult<()> {
         let payload_bytes = data.len() as u64;
         metered_call(
+            &self.correlation_id,
             || self.inner.put(path, data, overwrite),
             |success| StorageOp::Put {
                 success,
@@ -166,6 +174,7 @@ impl StorageHandler for MeteredStorageHandler {
 
     fn head(&self, path: &Url) -> KernelResult<FileMeta> {
         metered_call(
+            &self.correlation_id,
             || self.inner.head(path),
             |success| StorageOp::Head { success },
         )
@@ -173,6 +182,7 @@ impl StorageHandler for MeteredStorageHandler {
 
     fn delete(&self, path: &Url) -> KernelResult<()> {
         metered_call(
+            &self.correlation_id,
             || self.inner.delete(path),
             |success| StorageOp::Delete { success },
         )
@@ -180,13 +190,14 @@ impl StorageHandler for MeteredStorageHandler {
 }
 
 fn metered_call<T>(
+    correlation_id: &Option<Arc<str>>,
     call: impl FnOnce() -> KernelResult<T>,
     operation: impl FnOnce(bool) -> StorageOp,
 ) -> KernelResult<T> {
-    let operation_id = MetricId::new();
+    let ctx = MetricContext::for_io(correlation_id);
     let start = Instant::now();
     let result = call();
-    emit_storage_span(operation_id, start.elapsed(), operation(result.is_ok()));
+    emit_storage_span(&ctx, start.elapsed(), operation(result.is_ok()));
     result
 }
 
@@ -198,7 +209,7 @@ mod tests {
     use super::*;
     use crate::KernelError;
     use crate::metrics::{
-        MetricEvent, StorageDeleteCompleted, StorageHeadCompleted, StoragePutCompleted,
+        MetricEvent, MetricId, StorageDeleteCompleted, StorageHeadCompleted, StoragePutCompleted,
     };
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 

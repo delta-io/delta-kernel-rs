@@ -208,16 +208,14 @@ pub struct DefaultEngineBuilder<E> {
     object_store: Arc<DynObjectStore>,
     /// The state is either [`DefaultTaskExecutor`] or `Arc<E>` with a custom task executor.
     task_executor: E,
-    /// Read-path I/O concurrency config applied to the JSON and Parquet handlers. `None` fields
-    /// fall back to the handlers' defaults.
-    io_config: ReadIoConfig,
+    /// Configuration shared by the I/O handlers.
+    io_config: IoConfig,
 }
 
-/// Read-path I/O tuning for [`DefaultEngine`]'s JSON and Parquet handlers.
-///
-/// Both knobs default to the handlers' built-in defaults when left unset.
-#[derive(Debug, Default, Clone, Copy)]
-struct ReadIoConfig {
+/// Configuration for the default engine's metered handlers.
+#[derive(Debug, Default)]
+struct IoConfig {
+    correlation_id: Option<Arc<str>>,
     /// Maximum number of files read concurrently (file-level readahead depth). See
     /// [`DefaultEngineBuilder::with_buffer_size`].
     buffer_size: Option<NonZero<usize>>,
@@ -235,7 +233,7 @@ impl DefaultEngineBuilder<DefaultTaskExecutor> {
         Self {
             object_store,
             task_executor: DefaultTaskExecutor,
-            io_config: ReadIoConfig::default(),
+            io_config: IoConfig::default(),
         }
     }
 
@@ -247,6 +245,17 @@ impl DefaultEngineBuilder<DefaultTaskExecutor> {
 }
 
 impl<E> DefaultEngineBuilder<E> {
+    /// Set a caller identifier on this engine's storage, JSON and Parquet metric events.
+    ///
+    /// Every operation on this engine shares the identifier. To correlate a single request,
+    /// use a request-scoped engine. An empty value clears the identifier. This does not set
+    /// the correlation IDs of snapshot, scan or transaction builders.
+    pub fn with_io_correlation_id(mut self, id: impl Into<Arc<str>>) -> Self {
+        let id = id.into();
+        self.io_config.correlation_id = (!id.is_empty()).then_some(id);
+        self
+    }
+
     /// Set a custom task executor for the engine.
     ///
     /// See [`executor::TaskExecutor`] for more details.
@@ -306,7 +315,7 @@ impl<E: TaskExecutor> DefaultEngine<E> {
     fn new_with_opts(
         object_store: Arc<DynObjectStore>,
         task_executor: Arc<E>,
-        io_config: ReadIoConfig,
+        io_config: IoConfig,
     ) -> Self {
         let raw_storage: Arc<dyn StorageHandler> = Arc::new(ObjectStoreStorageHandler::new(
             object_store.clone(),
@@ -323,10 +332,18 @@ impl<E: TaskExecutor> DefaultEngine<E> {
             .with_batch_size(batch_size);
         let raw_json: Arc<dyn JsonHandler> = Arc::new(json);
         let raw_parquet = Arc::new(parquet);
+        let mut storage = MeteredStorageHandler::new(raw_storage);
+        let mut json = MeteredJsonHandler::new(raw_json);
+        let mut parquet = MeteredParquetHandler::new(raw_parquet.clone());
+        if let Some(id) = io_config.correlation_id {
+            storage = storage.with_correlation_id(id.clone());
+            json = json.with_correlation_id(id.clone());
+            parquet = parquet.with_correlation_id(id);
+        }
         Self {
-            storage: Arc::new(MeteredStorageHandler::new(raw_storage)),
-            json: Arc::new(MeteredJsonHandler::new(raw_json)),
-            parquet: Arc::new(MeteredParquetHandler::new(raw_parquet.clone())),
+            storage: Arc::new(storage),
+            json: Arc::new(json),
+            parquet: Arc::new(parquet),
             raw_parquet,
             object_store,
             task_executor,
