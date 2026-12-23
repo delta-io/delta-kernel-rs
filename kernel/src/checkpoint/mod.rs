@@ -127,7 +127,7 @@ use crate::actions::{
 use crate::engine_data::FilteredEngineData;
 use crate::expressions::Scalar;
 use crate::last_checkpoint_hint::LastCheckpointHint;
-use crate::log_replay::HasSelectionVector;
+use crate::log_replay::{ActionsBatch, HasSelectionVector};
 use crate::path::{self, ParsedLogPath};
 use crate::schema::{SchemaRef, StructField, lazy_schema_ref};
 use crate::snapshot::SnapshotRef;
@@ -475,7 +475,7 @@ impl CheckpointWriter {
             .map(|(data, _)| data)
     }
 
-    /// Prepares checkpoint data and its output schema using the same replay for collation sampling.
+    /// Reads the original commits and the previous checkpoint in replay order.
     fn checkpoint_data_with_schema(
         &self,
         engine: &dyn Engine,
@@ -486,8 +486,17 @@ impl CheckpointWriter {
             self.read_schema.clone(),
             metrics.clone(),
         )?;
+        self.reconcile_checkpoint_actions(engine, actions, metrics)
+    }
 
-        // Process actions through reconciliation
+    /// Collation sampling and output share the same stream of reconciled actions so the writer
+    /// can determine the output schema without reading the input again.
+    fn reconcile_checkpoint_actions(
+        &self,
+        engine: &dyn Engine,
+        actions: impl KernelResultIterator<ActionsBatch> + 'static,
+        metrics: CheckpointMetrics,
+    ) -> KernelResult<(ActionReconciliationIterator, SchemaRef)> {
         let mut processor = ActionReconciliationProcessor::new(
             self.deleted_file_retention_timestamp()?,
             self.get_transaction_expiration_timestamp()?,
