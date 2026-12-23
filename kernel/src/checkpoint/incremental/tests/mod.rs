@@ -1,6 +1,8 @@
+mod admission;
 mod base;
 mod eligibility;
 mod metrics;
+mod reconciliation;
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -15,13 +17,13 @@ use url::Url;
 
 use super::SIDECAR_REUSE_WINDOW_MS;
 use super::eligibility::SidecarReuseTailValidator;
-use crate::actions::{CommitInfo, Protocol, SetTransaction, Sidecar};
+use crate::actions::{Add, CommitInfo, Protocol, Remove, SetTransaction, Sidecar};
 use crate::checkpoint::tests::{
     create_metadata_action_with_config, new_in_memory_store, parquet_rows,
     write_commit_to_store as write_actions_to_store, write_crc_to_store,
 };
 use crate::checkpoint::{
-    CheckpointIneligibility, CheckpointMode, CheckpointSpec, V2CheckpointOptions,
+    CheckpointIneligibility, CheckpointMode, CheckpointOutcome, CheckpointSpec, V2CheckpointOptions,
 };
 use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::ArrowEngineData;
@@ -67,6 +69,15 @@ fn sidecar_spec(mode: CheckpointMode, hint: Option<usize>) -> CheckpointSpec {
         mode,
         ..V2CheckpointOptions::with_sidecars(hint.map(|n| NonZeroUsize::new(n).unwrap()))
     })
+}
+
+fn active_paths(rows: &[Value]) -> Vec<&str> {
+    let mut paths: Vec<_> = rows
+        .iter()
+        .filter_map(|row| row["add"]["path"].as_str())
+        .collect();
+    paths.sort_unstable();
+    paths
 }
 
 async fn write_base_checkpoint(
@@ -145,6 +156,16 @@ async fn write_commit_to_store(
 
 fn txn(version: i64) -> Action {
     Action::Txn(SetTransaction::new("checkpoint-test".into(), version, None))
+}
+
+fn stats_only_add_a() -> Action {
+    Action::Add(Add {
+        path: "A".into(),
+        default_row_commit_version: Some(0),
+        data_change: false,
+        stats: Some(r#"{"numRecords":7}"#.into()),
+        ..Default::default()
+    })
 }
 
 fn forbid_inherited_sidecar_input(path: &Url, inherited: &HashSet<String>) {
