@@ -791,7 +791,7 @@ mod tests {
     use rstest_reuse::{apply, template};
     use serde_json::json;
     use tempfile::TempDir;
-    use test_utils::add_commit;
+    use test_utils::{add_commit, test_all_txn_modes};
 
     use crate::arrow::array::{ArrayRef, Int32Array, StringArray};
     use crate::arrow::datatypes::Schema as ArrowSchema;
@@ -813,7 +813,7 @@ mod tests {
     };
     use crate::transaction::create_table::create_table;
     use crate::transaction::test_fixtures::commit_and_reload;
-    use crate::transaction::test_utils::{TransactionTestHelper, test_all_txn_modes};
+    use crate::transaction::test_utils::TransactionTestHelper;
     use crate::transaction::{SchemaOperation, UpdateTableOperation};
     use crate::unit_test_utils::{copy_test_table, load_test_table, test_schema_flat};
     use crate::{Engine, Error, KernelError, Result, SnapshotRef};

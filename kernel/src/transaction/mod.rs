@@ -1802,7 +1802,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
 
-    use ::test_utils::get_column;
+    use ::test_utils::{get_column, test_all_txn_modes};
     use rstest::rstest;
     use rstest_reuse::apply;
     use url::Url;
@@ -1839,7 +1839,7 @@ mod tests {
     use crate::transaction::test_fixtures::{
         FailingCommitter, add_dummy_file as stage_dummy_file, commit_and_reload, dummy_add_file,
     };
-    use crate::transaction::test_utils::{TransactionTestHelper, test_all_txn_modes};
+    use crate::transaction::test_utils::TransactionTestHelper;
     use crate::unit_test_utils::{
         CapturingReporter, MockProtocolBuilder, MockTableConfigurationBuilder,
         assert_result_error_with_message, copy_test_table, create_valid_add_file_batch,

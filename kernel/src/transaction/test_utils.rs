@@ -32,34 +32,6 @@ use crate::transaction::{
 };
 use crate::{Engine, EngineData, KernelResult, Result, ResultIterator};
 
-/// Runs the same test with each enabled transaction mode.
-/// Use a `helper: impl TransactionTestHelper` parameter and reuse the state returned by
-/// `helper.new_state(...)` for staging, commit and retry.
-#[cfg(feature = "declarative-plans")]
-#[rstest_reuse::template]
-#[export]
-#[rstest]
-pub fn test_all_txn_modes(
-    #[values(
-        delta_kernel::transaction::Imperative::default(),
-        delta_kernel::transaction::Declarative::default()
-    )]
-    helper: impl TransactionTestHelper,
-) {
-}
-
-/// Runs only the imperative case. Document the reason above each use of this attribute.
-#[rstest_reuse::template]
-#[export]
-#[rstest]
-pub fn skip_declarative(
-    #[values(delta_kernel::transaction::Imperative::default())] helper: impl TransactionTestHelper,
-) {
-}
-
-#[cfg(not(feature = "declarative-plans"))]
-pub use skip_declarative as test_all_txn_modes;
-
 /// Runs transaction scenarios against either opaque batches or retained relations.
 pub trait TransactionTestHelper: ExecutionMode + Sync {
     /// Whether file additions and removals are staged as schema-checked relations.

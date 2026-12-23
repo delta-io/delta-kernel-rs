@@ -7,13 +7,7 @@ pub mod json_read_capture;
 pub mod log_compaction;
 pub mod table_builder;
 
-// Another workspace dependency can enable Kernel's declarative mode without enabling
-// declarative support in this crate's test committers.
-#[cfg(feature = "declarative-plans")]
-pub use delta_kernel::transaction::test_utils::test_all_txn_modes;
-pub use delta_kernel::transaction::test_utils::{TransactionTestHelper, skip_declarative};
-#[cfg(not(feature = "declarative-plans"))]
-pub use skip_declarative as test_all_txn_modes;
+pub use delta_kernel::transaction::test_utils::TransactionTestHelper;
 
 /// Helper macro to extract a typed column from a RecordBatch or StructArray.
 #[macro_export]
@@ -68,6 +62,36 @@ pub use rstest_reuse;
 use rstest_reuse::template;
 #[allow(unused_imports)]
 use table_builder::*;
+
+// Use this crate's feature because another dependency can enable declarative plans in Kernel
+// while TestCatalogCommitter still supports only imperative commits.
+/// Runs the same test with each enabled transaction mode.
+/// Use a `helper: impl TransactionTestHelper` parameter and reuse the state returned by
+/// `helper.new_state(...)` for staging, commit and retry.
+#[cfg(feature = "declarative-plans")]
+#[template]
+#[export]
+#[rstest]
+pub fn test_all_txn_modes(
+    #[values(
+        delta_kernel::transaction::Imperative::default(),
+        delta_kernel::transaction::Declarative::default()
+    )]
+    helper: impl TransactionTestHelper,
+) {
+}
+
+/// Runs only the imperative case. Document the reason above each use of this attribute.
+#[template]
+#[export]
+#[rstest]
+pub fn skip_declarative(
+    #[values(delta_kernel::transaction::Imperative::default())] helper: impl TransactionTestHelper,
+) {
+}
+
+#[cfg(not(feature = "declarative-plans"))]
+pub use skip_declarative as test_all_txn_modes;
 
 /// Emits canonical sweep templates from a single source of truth.
 ///
