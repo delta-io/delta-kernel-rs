@@ -696,6 +696,11 @@ Blockers, Should Fixes and Nits in that order, newest first within
 each severity. Unclassified feedback stays separate. Historical locations describe an earlier
 revision. Check current source before treating an issue as fixed or still present.
 
+The history query includes the PR author and inline reply links. For each marked inline
+finding, all tasks receive the latest available PR author reply as untrusted context within
+the same history budget. Replies are quoted and clipped to 500 characters. Missing or
+unrelated replies provide no evidence. A reply alone cannot dismiss a finding.
+
 The Actions summary shows how much history fit once and how many copies went into tasks.
 Compare selected and available counts with the fetch status. GitHub supplies the last 30
 Conversation comments and last 30 reviews, with up to 50 inline comments per review. Missing
@@ -823,7 +828,11 @@ keeps that evidence location in the body and fingerprint. LEFT lines whose patch
 differ also use file threads. If no file is available or GitHub rejects the file comment,
 publication remains incomplete.
 
-The publisher reuses matching trusted review threads. A legacy Conversation finding cannot
+The publisher reserves exact matches first. For a reworded finding, the orchestrator compares
+the cause and impact against history and can supply a decimal string `prior_comment_id`.
+Python checks that it identifies an unused trusted bot root on this PR with matching severity,
+path and current RIGHT line. This fallback excludes PR text, metadata-only reviews and file
+threads. Without a verified match, normal publication continues. A legacy Conversation finding cannot
 serve as a thread. A unique previous deletion with matching severity and canonical text can
 still match a later unanchored claim. A write whose
 response is lost remains unconfirmed, without an automatic read-back or retry.

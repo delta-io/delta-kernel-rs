@@ -449,6 +449,46 @@ class FindingPublicationTest(unittest.TestCase):
                 main = github.issues[-1]["body"]
                 self.assertEqual("existing thread" in main, severity != "Nit")
 
+    def test_rephrased_finding_reuses_verified_prior_comment(self):
+        github = FakeGitHub()
+        publish(github, [finding(body="The helper rustdoc permits rejecting valid bounds.")])
+        original = github.inline[0].copy()
+        repeat = dict(finding(body="Document that all supported bounds must be accepted."),
+                      prior_comment_id=str(original["id"]))
+        entries = validate_report(json.dumps(report([repeat])))["findings"]
+        result = publish(github, entries, run_url=RUN_URL + "2", head_sha="c" * 40)
+        self.assertEqual(github.inline, [original])
+        self.assertEqual(result["findings"][0]["delivery"], "reused")
+        self.assertEqual(result["findings"][0]["url"], original["html_url"])
+        for invalid in (None, 2, "", "2.0"):
+            with self.assertRaisesRegex(ValueError, "Invalid prior"):
+                validate_report(json.dumps(report([dict(repeat, prior_comment_id=invalid)])))
+
+    def test_prior_comment_cannot_hide_a_different_or_unverified_finding(self):
+        for change in ({"path": "other.rs"}, {"line": None}, {"line": 2}, {"side": "LEFT"},
+                       {"subject_type": "file"}, {"in_reply_to_id": 9}, {"id": 12345},
+                       {"user": {"login": "someone", "type": "User"}}):
+            with self.subTest(change=change):
+                github = FakeGitHub()
+                publish(github, [finding()])
+                repeat = dict(finding(body="Rephrased."), prior_comment_id=str(github.inline[0]["id"]))
+                github.inline[0].update(change)
+                result = publish(github, [repeat], run_url=RUN_URL + "2")
+                self.assertEqual(result["findings"][0]["delivery"], "new")
+
+    def test_prior_comment_is_reserved_for_one_finding_of_matching_severity(self):
+        for extra in (finding("Nit3"), None):
+            github = FakeGitHub()
+            publish(github, [finding()])
+            prior = str(github.inline[0]["id"])
+            entries = [dict(finding(label, label), prior_comment_id=prior)
+                       for label in ("Blocker1", "Nit1", "Nit2")]
+            if extra:
+                entries.append(extra)
+            result = publish(github, entries, run_url=RUN_URL + "2")
+            expected = ["new", "new", "new", "reused"] if extra else ["new", "reused", "new"]
+            self.assertEqual([f["delivery"] for f in result["findings"]], expected)
+
     def test_labels_do_not_identify_different_findings_on_later_runs(self):
         github = FakeGitHub()
         publish(github, [finding()])

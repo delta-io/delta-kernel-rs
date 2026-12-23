@@ -37,12 +37,17 @@ def validate_report(text: str) -> dict[str, Any]:
 
     counts = Counter()
     for index, finding in enumerate(report["findings"]):
-        if not isinstance(finding, dict) or finding.keys() - {"target"} != {
+        if not isinstance(finding, dict) or finding.keys() - {"target", "prior_comment_id"} != {
             "id", "path", "line", "side", "body"
         }:
             raise ValueError("Invalid finding fields")
         if "target" in finding and finding["target"] not in ("title", "description"):
             raise ValueError("Invalid PR text target")
+        if "prior_comment_id" in finding and (
+            not isinstance(finding["prior_comment_id"], str)
+            or not re.fullmatch(r"[1-9][0-9]*", finding["prior_comment_id"])
+        ):
+            raise ValueError("Invalid prior comment ID")
         severity, number = parse_finding_id(finding["id"])
         counts[severity] += 1
         if number != str(counts[severity]):
@@ -100,6 +105,8 @@ The assessment is informational. Put every request, suggestion and question in f
 Use Question1, Question2, etc. for questions requiring human input. For a request about the
 PR title or description alone, add "target": "title" or "target": "description" to the
 finding. Omit target for code, file and test changes, even when the PR text mentions them.
+For a repeat of the same inline issue, copy the Prior comment ID from review history into
+"prior_comment_id" as a decimal string. Omit it for new or uncertain matches and PR text.
 
 - findings: encode the label in the ID ({", ".join(prefix + "1" for prefix in FINDING_LABELS)}).
   Use a repository-relative path without backticks, a positive integer line and RIGHT for added

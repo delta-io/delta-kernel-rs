@@ -251,9 +251,13 @@ def publish_findings(
             files.append(new or old)
     default_file = next((path for path in files if path in pr_change_patch_sections),
                         files[0] if files else None)
+    # Reserve exact matches before considering the orchestrator's semantic matches.
+    reserved = {f["fingerprint"] for f in findings}
     for finding in findings:
         finding.update(head_sha=head_sha, url=None, delivery=None)
         existing = _existing(finding, inline)
+        if not existing and not metadata_only and "prior_comment_id" in finding:
+            existing = _prior_discussion(finding, inline, reserved)
         if (not existing and not metadata_only and "target" not in finding
                 and finding["id"] in unanchored):
             existing = _previous_deletion(finding, inline, findings)
@@ -382,6 +386,34 @@ def _existing(
             == canonical_finding_body(finding["body"])
             and _url(item)
         ):
+            return item
+    return None
+
+
+def _prior_discussion(finding: dict, inline: list[dict], reserved: set[str]) -> dict | None:
+    """Verify a proposed repeat against trusted, current inline roots on this PR."""
+    if "target" in finding or finding["side"] != "RIGHT" or not finding["line"]:
+        return None
+    for item in inline:
+        if str(item.get("id")) != finding["prior_comment_id"]:
+            continue
+        metadata = _metadata(item, _FINDING_MARKER) or {}
+        fingerprint = metadata.get("fingerprint")
+        if (
+            not _url(item) or item.get("in_reply_to_id") or item.get("subject_type") == "file"
+            or item.get("path") != finding["path"] or item.get("line") != finding["line"]
+            or item.get("side") != finding["side"]
+            or metadata.get("target") or metadata.get("metadata_only")
+            or not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+            or fingerprint in reserved
+        ):
+            return None
+        try:
+            severity, _ = parse_finding_id(metadata.get("id"))
+        except ValueError:
+            return None
+        if severity == finding["severity"]:
+            reserved.add(fingerprint)
             return item
     return None
 
