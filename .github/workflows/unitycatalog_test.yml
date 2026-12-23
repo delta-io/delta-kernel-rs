@@ -95,7 +95,10 @@ jobs:
         # Live tests are `#[ignore]` so a normal `cargo nextest` reports them as skipped rather than
         # passing. `--run-ignored only -E 'test(live_)'` runs exactly the ignored live tests here,
         # where a UC server is available.
-        run: cargo nextest run --locked -p unity-catalog-delta-rest-client -p delta-kernel-unity-catalog --features integration-test --run-ignored only -E 'test(live_)'
+        run: >-
+          cargo nextest run --locked -p unity-catalog-delta-rest-client -p delta-kernel-unity-catalog
+          --features integration-test,delta-kernel-unity-catalog/declarative-plans,delta_kernel/vendored-protoc
+          --run-ignored only -E 'test(live_)'
 
       - name: Stop Unity Catalog server
         if: always()
