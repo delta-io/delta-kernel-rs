@@ -249,9 +249,9 @@ pub(crate) struct WrittenCheckpointInfo {
 }
 
 /// Verified sidecar metadata and non-file actions buffered for the checkpoint root.
-struct CheckpointRootInputs {
-    sidecar_metas: Vec<(String, FileMeta)>,
-    non_file_batches: Vec<Box<dyn EngineData>>,
+struct CheckpointRootParts {
+    sidecar_metadata: Vec<(String, FileMeta)>,
+    non_file_action_batches: Vec<Box<dyn EngineData>>,
 }
 
 /// Schemas and configs needed for building the checkpoint read/output schemas.
@@ -632,14 +632,14 @@ impl CheckpointWriter {
         let (data_iter, output_schema) =
             self.checkpoint_data_with_schema(engine, metrics.clone())?;
         let iter_state = data_iter.state();
-        let root_inputs = self.write_sidecars(
+        let root_parts = self.write_sidecars(
             engine,
             file_actions_per_sidecar_hint,
             data_iter,
             output_schema.clone(),
             &metrics,
         )?;
-        self.write_checkpoint_root(engine, iter_state, output_schema, root_inputs, &metrics)
+        self.write_checkpoint_root(engine, iter_state, output_schema, root_parts, &metrics)
     }
 
     fn write_sidecars(
@@ -649,7 +649,7 @@ impl CheckpointWriter {
         data_iter: ActionReconciliationIterator,
         output_schema: SchemaRef,
         metrics: &CheckpointMetrics,
-    ) -> KernelResult<CheckpointRootInputs> {
+    ) -> KernelResult<CheckpointRootParts> {
         let splitter = SidecarSplitter::new_mut_shared(
             data_iter,
             engine.evaluation_handler().as_ref(),
@@ -657,7 +657,7 @@ impl CheckpointWriter {
             metrics.clone(),
         )?;
 
-        let mut sidecar_metas = Vec::new();
+        let mut sidecar_metadata = Vec::new();
         loop {
             if let Some(entry) = write_single_sidecar(
                 engine,
@@ -667,7 +667,7 @@ impl CheckpointWriter {
                 self.snapshot.version(),
                 metrics,
             )? {
-                sidecar_metas.push(entry);
+                sidecar_metadata.push(entry);
             }
             let is_exhausted = splitter
                 .lock()
@@ -680,7 +680,7 @@ impl CheckpointWriter {
             }
         }
 
-        let non_file_batches = Arc::into_inner(splitter)
+        let non_file_action_batches = Arc::into_inner(splitter)
             .ok_or_else(|| {
                 KernelError::internal_error("sidecar splitter Arc should have no other references")
             })?
@@ -689,9 +689,9 @@ impl CheckpointWriter {
                 KernelError::internal_error(format!("sidecar splitter lock poisoned: {e}"))
             })?
             .into_non_file_batches();
-        Ok(CheckpointRootInputs {
-            sidecar_metas,
-            non_file_batches,
+        Ok(CheckpointRootParts {
+            sidecar_metadata,
+            non_file_action_batches,
         })
     }
 
@@ -700,24 +700,28 @@ impl CheckpointWriter {
         engine: &dyn Engine,
         iter_state: Arc<ActionReconciliationIteratorState>,
         output_schema: SchemaRef,
-        root_inputs: CheckpointRootInputs,
+        root_parts: CheckpointRootParts,
         metrics: &CheckpointMetrics,
     ) -> KernelResult<WrittenCheckpointInfo> {
-        let CheckpointRootInputs {
-            sidecar_metas,
-            non_file_batches,
-        } = root_inputs;
+        let CheckpointRootParts {
+            sidecar_metadata,
+            non_file_action_batches,
+        } = root_parts;
 
         // Create sidecar action rows for the main checkpoint file. Each row populates only
         // the `sidecar` column, e.g. `sidecar: { path: "<sidecar_filename>.parquet", sizeInBytes:
         // <size>, modificationTime: <time>, tags: null }`, with all other action columns
         // left null.
-        let sidecar_batch = create_sidecar_action_batch(engine, &output_schema, &sidecar_metas)?;
+        let sidecar_batch = create_sidecar_action_batch(engine, &output_schema, &sidecar_metadata)?;
 
         // Write main checkpoint file: non-file actions + sidecar references
         let checkpoint_path = self.checkpoint_path()?;
-        let main_data: Box<dyn KernelResultIterator<Box<dyn EngineData>>> =
-            Box::new(non_file_batches.into_iter().chain(sidecar_batch).map(Ok));
+        let main_data: Box<dyn KernelResultIterator<Box<dyn EngineData>>> = Box::new(
+            non_file_action_batches
+                .into_iter()
+                .chain(sidecar_batch)
+                .map(Ok),
+        );
         let main_size = metrics.write_parquet_file(
             engine.parquet_handler().as_ref(),
             checkpoint_path.clone(),
@@ -726,11 +730,11 @@ impl CheckpointWriter {
         )?;
 
         // size_in_bytes covers the main checkpoint file plus all sidecar files.
-        let sidecar_sizes_sum = sidecar_metas
+        let sidecar_sizes_sum = sidecar_metadata
             .iter()
             .try_fold(0u64, |acc, (_, m)| acc.checked_add(m.size))
             .ok_or_else(|| KernelError::internal_error("sidecar sizes sum overflowed u64"))?;
-        let sidecar_count = sidecar_metas.len() as u64;
+        let sidecar_count = sidecar_metadata.len() as u64;
         build_written_checkpoint_info(
             engine,
             &checkpoint_path,

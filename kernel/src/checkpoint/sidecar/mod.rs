@@ -31,13 +31,13 @@ const SIDECAR_SCHEMA_TAGS: &str = "tags";
 /// # Parameters
 /// - `engine`: Implementation of [`Engine`] apis.
 /// - `checkpoint_data_schema`: The checkpoint data schema.
-/// - `sidecar_metas`: Pairs of (sidecar filename, FileMeta) for each sidecar file.
+/// - `sidecar_metadata`: Pairs of (sidecar filename, FileMeta) for each sidecar file.
 pub(super) fn create_sidecar_action_batch(
     engine: &dyn Engine,
     checkpoint_data_schema: &SchemaRef,
-    sidecar_metas: &[(String, FileMeta)],
+    sidecar_metadata: &[(String, FileMeta)],
 ) -> KernelResult<Option<Box<dyn EngineData>>> {
-    if sidecar_metas.is_empty() {
+    if sidecar_metadata.is_empty() {
         return Ok(None);
     }
 
@@ -63,7 +63,7 @@ pub(super) fn create_sidecar_action_batch(
         .collect();
 
     // Build one row per sidecar.
-    let rows: Vec<Vec<Scalar>> = sidecar_metas
+    let rows: Vec<Vec<Scalar>> = sidecar_metadata
         .iter()
         .map(|(filename, meta)| -> KernelResult<Vec<Scalar>> {
             let size_in_bytes = meta.size_as_i64()?;
