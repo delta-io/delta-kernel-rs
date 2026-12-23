@@ -30,7 +30,8 @@ pub(crate) use crate::schema::variant_utils::validate_variant_type_feature_suppo
 use crate::schema::void_utils::strip_void_from_schema;
 use crate::schema::{
     ColumnMetadataKey, DataType, GeneratedColumn, MakePhysical, SchemaRef, StructField, StructType,
-    is_null_count_only_file_sub_field, schema_has_invariants, validate_column_defaults_metadata,
+    is_null_count_only_file_sub_field, normalize_column_names_to_schema_casing,
+    schema_has_invariants, validate_column_defaults_metadata,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::table_features::V4_VALIDATOR;
@@ -573,11 +574,9 @@ impl TableConfiguration {
             })
             .collect();
 
+        let stats_columns = self.logical_stats_columns();
         let logical_config = StatsConfig {
-            data_skipping_stats_columns: self
-                .table_properties()
-                .data_skipping_stats_columns
-                .as_deref(),
+            data_skipping_stats_columns: stats_columns.as_deref(),
             data_skipping_num_indexed_cols: self.table_properties().data_skipping_num_indexed_cols,
             ..Default::default()
         };
@@ -914,33 +913,45 @@ impl TableConfiguration {
         })
     }
 
+    /// Returns the `delta.dataSkippingStatsColumns` entries with the casing of the table schema, as
+    /// Delta Spark matches them ignoring case. Entries that are not in the schema stay as they are.
+    ///
+    /// Returns `None` if the table property is not set.
+    fn logical_stats_columns(&self) -> Option<Vec<ColumnName>> {
+        let columns = self
+            .table_properties()
+            .data_skipping_stats_columns
+            .as_ref()?;
+        Some(normalize_column_names_to_schema_casing(
+            &self.logical_schema_without_partition_columns(),
+            columns,
+        ))
+    }
+
     /// Translates `delta.dataSkippingStatsColumns` entries to physical column names.
     ///
     /// Returns `None` if the table property is not set. Entries that cannot be resolved
     /// (e.g. non-existent columns) are silently skipped with a warning.
     fn required_physical_stats_columns(&self) -> Option<Vec<ColumnName>> {
-        self.table_properties()
-            .data_skipping_stats_columns
-            .as_ref()
-            .map(|cols| {
-                let logical_schema = self.logical_schema_without_partition_columns();
-                let mode = self.column_mapping_mode();
-                cols.iter()
-                    .filter_map(|col| {
-                        get_any_level_column_physical_name(&logical_schema, col, mode)
-                            // Theoretically this should always resolve — if it doesn't,
-                            // the user specified a non-existent column in
-                            // delta.dataSkippingStatsColumns, which is safe to ignore.
-                            .inspect_err(|e| {
-                                warn!(
-                                    "Couldn't translate dataSkippingStatsColumns entry '{col}' \
-                                     to physical name: {e}; skipping"
-                                );
-                            })
-                            .ok()
-                    })
-                    .collect()
-            })
+        self.logical_stats_columns().map(|cols| {
+            let logical_schema = self.logical_schema_without_partition_columns();
+            let mode = self.column_mapping_mode();
+            cols.iter()
+                .filter_map(|col| {
+                    get_any_level_column_physical_name(&logical_schema, col, mode)
+                        // Theoretically this should always resolve — if it doesn't,
+                        // the user specified a non-existent column in
+                        // delta.dataSkippingStatsColumns, which is safe to ignore.
+                        .inspect_err(|e| {
+                            warn!(
+                                "Couldn't translate dataSkippingStatsColumns entry '{col}' \
+                                 to physical name: {e}; skipping"
+                            );
+                        })
+                        .ok()
+                })
+                .collect()
+        })
     }
 
     /// The [`Metadata`] for this table at this version.
@@ -4085,12 +4096,16 @@ mod test {
         assert_eq!(columns, expected);
     }
 
-    #[test]
-    fn test_physical_stats_column_names_with_data_skipping_stats_columns() {
+    #[rstest]
+    #[case::exact_case("id,info.name")]
+    #[case::different_case("ID,Info.NAME")]
+    fn test_physical_stats_column_names_with_data_skipping_stats_columns(
+        #[case] stats_columns: &str,
+    ) {
         let config = MockTableConfigurationBuilder::new()
             .with_schema(test_schema_nested_with_column_mapping())
             .with_column_mapping(ColumnMappingMode::Name)
-            .with_properties([("delta.dataSkippingStatsColumns", "id,info.name")])
+            .with_properties([("delta.dataSkippingStatsColumns", stats_columns)])
             .with_protocol(MockProtocolBuilder::new().with_versions(2, 5).build())
             .build();
         let column_names = config.physical_stats_column_names(None);
