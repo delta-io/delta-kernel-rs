@@ -81,6 +81,7 @@ pub(crate) const SIDECAR_FILE_SCHEMA_TAG: &str = "sidecarFileSchema";
 /// [spec]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#checkpoint-metadata-tags
 pub(crate) const CHECKPOINT_NUM_ADD_FILES_TAG: &str = "numOfAddFiles";
 pub(crate) const SIDECAR_NUM_ACTIONS_TAG: &str = "sidecarNumActions";
+pub(crate) const SIDECAR_SIZE_IN_BYTES_TAG: &str = "sidecarSizeInBytes";
 #[internal_api]
 pub(crate) const DOMAIN_METADATA_NAME: &str = "domainMetadata";
 #[cfg(feature = "adaptive-metadata-in-dev")]

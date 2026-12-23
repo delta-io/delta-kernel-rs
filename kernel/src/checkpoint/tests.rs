@@ -18,6 +18,7 @@ use crate::arrow::array::{
     Array, AsArray, Int64Array, MapArray, RecordBatch, StructArray, create_array,
 };
 use crate::arrow::datatypes::{DataType, Field, Schema};
+use crate::arrow::json::writer::{JsonArray, WriterBuilder};
 use crate::checkpoint::{
     CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointWriter, LastCheckpointHintStats,
     create_last_checkpoint_data,
@@ -32,6 +33,7 @@ use crate::log_replay::HasSelectionVector;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
+use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use crate::schema::{DataType as KernelDataType, StructField, schema_ref};
 use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
@@ -289,6 +291,28 @@ pub(super) async fn write_commit_to_store(
     let commit_path = delta_path_for_version(version, "json");
     store.put(&commit_path, content.into()).await?;
     Ok(())
+}
+
+pub(super) async fn parquet_rows(store: &InMemory, path: &str) -> Vec<Value> {
+    let bytes = store
+        .get(&Path::from(path))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let batches = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .build()
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    let mut writer = WriterBuilder::new().build::<_, JsonArray>(Vec::new());
+    writer
+        .write_batches(&batches.iter().collect::<Vec<_>>())
+        .unwrap();
+    writer.finish().unwrap();
+    serde_json::from_slice(&writer.into_inner()).unwrap()
 }
 
 /// Create a Protocol action without v2Checkpoint feature support
@@ -1467,5 +1491,105 @@ async fn test_checkpoint_with_varchar_metadata_on_field() -> Result<()> {
         .build(&engine)?
         .checkpoint(&engine, None)?;
 
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::no_removes(vec![], false)]
+#[case::maximum_is_retained(vec![Some(i64::MAX)], false)]
+#[case::expired_is_omitted(vec![Some(0), Some(i64::MAX)], false)]
+#[case::missing_is_expired(vec![None], false)]
+#[case::missing_is_retained_as_zero(vec![None, Some(i64::MAX)], true)]
+#[case::multiple_removes(vec![Some(i64::MAX), Some(100), Some(200)], true)]
+#[tokio::test]
+async fn full_sidecar_checkpoint_counts_only_retained_removes(
+    #[case] timestamps: Vec<Option<i64>>,
+    #[case] long_retention: bool,
+) -> Result<()> {
+    // GIVEN: a V2 table with one Add and Removes spanning the retention boundary.
+    let (store, _) = new_in_memory_store();
+    let engine = SyncEngine::new_with_store(store.clone());
+    let mut config = HashMap::from([("delta.checkpointPolicy".into(), "v2".into())]);
+    if long_retention {
+        config.insert(
+            "delta.deletedFileRetentionDuration".into(),
+            "interval 36500 days".into(),
+        );
+    }
+    let metadata = create_metadata_action_with_config(config);
+    let mut actions = vec![
+        metadata,
+        create_v2_checkpoint_protocol_action(),
+        create_add_action("A"),
+    ];
+    actions.extend(timestamps.iter().enumerate().map(|(i, timestamp)| {
+        Action::Remove(crate::actions::Remove {
+            path: format!("old-{i}"),
+            deletion_timestamp: *timestamp,
+            ..Default::default()
+        })
+    }));
+    write_commit_to_store(&store, actions, 0).await?;
+
+    // WHEN: a full checkpoint writes file actions to sidecars.
+    Snapshot::builder_for("memory:///")
+        .build(&engine)?
+        .checkpoint(
+            &engine,
+            Some(&crate::checkpoint::CheckpointSpec::V2(
+                crate::checkpoint::V2CheckpointConfig::WithSidecar {
+                    file_actions_per_sidecar_hint: Some(1),
+                },
+            )),
+        )?;
+
+    // THEN: the root describes the retained file actions and their physical layout.
+    let root = parquet_rows(&store, "_delta_log/00000000000000000000.checkpoint.parquet").await;
+    let tags = &root
+        .iter()
+        .find_map(|row| row.get("checkpointMetadata"))
+        .unwrap()["tags"];
+    let mut actual_removes = Vec::new();
+    for path in root
+        .iter()
+        .filter_map(|row| row["sidecar"]["path"].as_str())
+    {
+        let rows = parquet_rows(&store, &format!("_delta_log/_sidecars/{path}")).await;
+        actual_removes.extend(rows.into_iter().filter_map(|row| {
+            row.get("remove").map(|remove| {
+                (
+                    remove["path"].as_str().unwrap().to_owned(),
+                    remove["deletionTimestamp"].as_i64(),
+                )
+            })
+        }));
+    }
+    actual_removes.sort_unstable();
+    let expected_removes: Vec<_> = timestamps
+        .into_iter()
+        .enumerate()
+        .filter(|(_, timestamp)| long_retention || timestamp.unwrap_or(0) == i64::MAX)
+        .map(|(i, timestamp)| (format!("old-{i}"), timestamp))
+        .collect();
+    assert_eq!(actual_removes, expected_removes);
+    assert_eq!(
+        tags["sidecarNumActions"],
+        (1 + actual_removes.len()).to_string()
+    );
+    assert_eq!(tags["numOfAddFiles"], "1");
+    let bytes: u64 = root
+        .iter()
+        .filter_map(|row| row["sidecar"]["sizeInBytes"].as_u64())
+        .sum();
+    assert!(bytes > 0);
+    assert_eq!(tags["sidecarSizeInBytes"], bytes.to_string());
+    let schema: crate::schema::StructType =
+        serde_json::from_str(tags["sidecarFileSchema"].as_str().unwrap()).unwrap();
+    assert!(
+        schema
+            .field_names()
+            .map(String::as_str)
+            .eq(["add", "remove"])
+    );
     Ok(())
 }
