@@ -410,36 +410,16 @@ impl<'a> SchemaChangeBacking<'a> {
 mod tests {
     use delta_kernel::Snapshot;
     use delta_kernel::commit_range::CommitOrdering;
-    use delta_kernel::engine::sync::SyncEngine;
     use delta_kernel::expressions::ColumnName;
-    use delta_kernel::object_store::memory::InMemory;
-    use test_utils::add_commit;
 
     use super::*;
-    use crate::commit_range::{
-        commit_range_builder_build, commit_range_builder_for,
-        commit_range_builder_with_end_version, free_commit_range,
-    };
+    use crate::commit_range::free_commit_range;
+    use crate::commit_range::tests::in_memory_table::{CREATE, TABLE_ROOT, WRITE, setup};
     use crate::error::FFIKernelError;
-    use crate::ffi_test_utils::{
-        TEST_ERROR_ALLOCATORS, assert_extern_result_error_contains, ok_or_panic,
-    };
-    use crate::{TryFromStringSlice as _, engine_to_handle, free_engine, free_snapshot};
+    use crate::ffi_test_utils::{assert_extern_result_error_contains, ok_or_panic};
+    use crate::{TryFromStringSlice as _, free_engine, free_snapshot};
 
-    const TABLE_ROOT: &str = "memory:///";
-    const CREATE: &str = concat!(
-        r#"{"commitInfo":{"timestamp":0,"operation":"CREATE TABLE"}}"#,
-        "\n",
-        r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#,
-        "\n",
-        r#"{"metaData":{"id":"00000000-0000-0000-0000-000000000000","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}","partitionColumns":[],"configuration":{"delta.appendOnly":"false"},"createdTime":1000}}"#,
-    );
     const ADD_COLUMN: &str = r#"{"metaData":{"id":"00000000-0000-0000-0000-000000000000","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}},{\"name\":\"value\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}]}","partitionColumns":[],"configuration":{},"createdTime":1000}}"#;
-    const WRITE: &str = concat!(
-        r#"{"commitInfo":{"timestamp":0,"operation":"WRITE","operationMetrics":{"numOutputRows":"3"}}}"#,
-        "\n",
-        r#"{"add":{"path":"a","partitionValues":{},"size":1,"modificationTime":1,"dataChange":true}}"#,
-    );
 
     /// Creates a table partitioned by `p` with row tracking enabled.
     const CREATE_PARTITIONED_WITH_ROW_TRACKING: &str = concat!(
@@ -450,39 +430,6 @@ mod tests {
     const WRITE_PARTITION: &str = r#"{"add":{"path":"p=x/a","partitionValues":{"p":"x"},"size":1,"modificationTime":1,"dataChange":true}}"#;
     /// Removes the partition column `p` from the partition columns and disables row tracking.
     const UNPARTITION_WITHOUT_ROW_TRACKING: &str = r#"{"metaData":{"id":"00000000-0000-0000-0000-000000000000","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}},{\"name\":\"p\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}]}","partitionColumns":[],"configuration":{},"createdTime":1000}}"#;
-
-    /// An engine with a plan executor over a table whose commits are `commits`, and the range
-    /// from `start_version` to the last of them.
-    async fn setup(
-        commits: &[&str],
-        start_version: u64,
-    ) -> (Handle<SharedExternEngine>, Handle<SharedCommitRange>) {
-        let store = Arc::new(InMemory::new());
-        for (version, commit) in commits.iter().enumerate() {
-            add_commit(
-                TABLE_ROOT,
-                store.as_ref(),
-                version as u64,
-                commit.to_string(),
-            )
-            .await
-            .unwrap();
-        }
-        let engine = engine_to_handle(
-            Arc::new(SyncEngine::new_with_store(store)),
-            TEST_ERROR_ALLOCATORS,
-        );
-        let range = unsafe {
-            let builder = ok_or_panic(commit_range_builder_for(
-                kernel_string_slice!(TABLE_ROOT),
-                start_version,
-                engine.shallow_copy(),
-            ));
-            let builder = commit_range_builder_with_end_version(builder, commits.len() as u64 - 1);
-            ok_or_panic(commit_range_builder_build(builder))
-        };
-        (engine, range)
-    }
 
     /// The state of the test table at `version`.
     fn state_at(engine: &Handle<SharedExternEngine>, version: u64) -> Handle<SharedTableState> {

@@ -563,13 +563,7 @@ fn scan_declarative_metadata_plan_impl(
     engine: &dyn delta_kernel::Engine,
 ) -> KernelResult<OptionalValue<crate::KernelOwnedBytes>> {
     let plan = scan.declarative_metadata_scan_plan(engine)?;
-    Ok(plan
-        .map(|plan| {
-            delta_kernel::Operation::QueryPlan(plan)
-                .to_proto_bytes()
-                .into()
-        })
-        .into())
+    Ok(crate::plans::query_plan_bytes(plan))
 }
 
 // Intentionally opaque to the engine.
