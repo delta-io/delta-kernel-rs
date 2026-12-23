@@ -4207,9 +4207,9 @@ mod tests {
 
     #[test]
     fn test_visit_protocol_preserves_unknown_feature_names() {
-        // GIVEN: a protocol handle whose reader and writer features include unrecognized names.
-        // The handle is built directly because snapshot loading rejects unrecognized reader
-        // features, so no snapshot could carry one.
+        // GIVEN: a protocol handle whose reader and writer features include unrecognized names. The
+        // handle is built directly because snapshot loading rejects unrecognized reader features,
+        // so no snapshot could carry one.
         let reader = ["futureReaderFeature"];
         let writer = [
             "futureReaderFeature",
