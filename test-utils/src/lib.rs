@@ -7,6 +7,8 @@ pub mod json_read_capture;
 pub mod log_compaction;
 pub mod table_builder;
 
+pub use delta_kernel::{delta_path_for_version, staged_commit_path_for_version};
+
 /// Helper macro to extract a typed column from a RecordBatch or StructArray.
 #[macro_export]
 macro_rules! get_column {
@@ -453,29 +455,12 @@ pub fn generate_simple_batch() -> KernelResult<RecordBatch, ArrowError> {
     ])
 }
 
-/// get an ObjectStore path for a delta file, based on the version
-pub fn delta_path_for_version(version: u64, suffix: &str) -> Path {
-    let path = format!("_delta_log/{version:020}.{suffix}");
-    Path::from(path.as_str())
-}
-
-/// Create a [`LogPath`] from a table root URL string and an object-store commit path. Useful for
-/// building log tails in tests.
+/// Creates a log descriptor, panicking on invalid fixture input.
+///
+/// See [`delta_kernel::create_log_path`] for the fallible constructor and metadata
+/// defaults.
 pub fn create_log_path(table_root: impl AsRef<str>, commit_path: Path) -> LogPath {
-    let table_url = try_parse_uri(table_root.as_ref()).expect("Failed to parse table root as URL");
-    let commit_url = table_url.join(commit_path.as_ref()).unwrap();
-    let file_meta = FileMeta {
-        location: commit_url,
-        last_modified: 123,
-        size: 100,
-    };
-    LogPath::try_new(file_meta).expect("Failed to create LogPath")
-}
-
-pub fn staged_commit_path_for_version(version: u64) -> Path {
-    let uuid = uuid::Uuid::new_v4();
-    let path = format!("_delta_log/_staged_commits/{version:020}.{uuid}.json");
-    Path::from(path.as_str())
+    delta_kernel::create_log_path(table_root, commit_path).expect("Failed to create LogPath")
 }
 
 /// get an ObjectStore path for a compressed log file, based on the start/end versions
