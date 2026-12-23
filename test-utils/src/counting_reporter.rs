@@ -311,6 +311,22 @@ impl CountingReporter {
         self.commit_remove_bytes.reset();
     }
 
+    fn format_handler_summary(&self) -> String {
+        let json_calls = self.json_read_calls.get();
+        let json_writes = self.json_write_calls.get();
+        let json_files = self.json_files_read.get();
+        let json_kib = self.json_bytes_read.get() / 1024;
+        let parquet_calls = self.parquet_read_calls.get();
+        let parquet_writes = self.parquet_write_calls.get();
+        let parquet_files = self.parquet_files_read.get();
+        let parquet_kib = self.parquet_bytes_read.get() / 1024;
+        format!(
+            "    json    : {json_calls} read ({json_files} files, {json_kib} KiB)  {json_writes} write\
+             \n    parquet : {parquet_calls} read ({parquet_files} files, {parquet_kib} KiB)  \
+             {parquet_writes} write"
+        )
+    }
+
     /// Print a human-readable IO and operation summary.
     ///
     /// Intended to be called after [`reset`][Self::reset] and one operation so values
@@ -326,14 +342,6 @@ impl CountingReporter {
         let put_calls = self.put_calls.get();
         let delete_calls = self.delete_calls.get();
         let copy_calls = self.copy_calls.get();
-        let json_calls = self.json_read_calls.get();
-        let json_writes = self.json_write_calls.get();
-        let json_files = self.json_files_read.get();
-        let json_kib = self.json_bytes_read.get() / 1024;
-        let parquet_calls = self.parquet_read_calls.get();
-        let parquet_writes = self.parquet_write_calls.get();
-        let parquet_files = self.parquet_files_read.get();
-        let parquet_kib = self.parquet_bytes_read.get() / 1024;
         let crc_calls = self.crc_read_calls.get();
         let crc_kib = self.crc_bytes_read.get() / 1024;
         let log_loads = self.log_segment_loads.get();
@@ -348,14 +356,7 @@ impl CountingReporter {
              {storage_reads} raw read ({storage_files} files, {storage_kib} KiB)  \
              {copy_calls} copy  {head_calls} head  {put_calls} put  {delete_calls} delete"
         );
-        println!(
-            "    json    : {json_calls} read ({json_files} files, {json_kib} KiB)  \
-             {json_writes} write"
-        );
-        println!(
-            "    parquet : {parquet_calls} read ({parquet_files} files, {parquet_kib} KiB)  \
-             {parquet_writes} write"
-        );
+        println!("{}", self.format_handler_summary());
         println!("    crc     : {crc_calls} call(s)  {crc_kib} KiB");
         println!(
             "    log     : {log_loads} segment load(s) -- {commits} commits  {checkpoints} checkpoints  {compactions} compactions  {crc_files_found} latest_crc_files"
@@ -924,6 +925,10 @@ mod tests {
             duration: dur(),
             bytes_written: Some(42),
         }));
+        assert_eq!(
+            reporter.format_handler_summary(),
+            "    json    : 0 read (0 files, 0 KiB)  1 write\n    parquet : 0 read (0 files, 0 KiB)  0 write"
+        );
         reporter.report(MetricEvent::ParquetWriteCompleted(FileWriteCompleted {
             ctx: MetricContext::new(MetricId::new()),
             duration: dur(),
