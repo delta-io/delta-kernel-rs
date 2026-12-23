@@ -9,21 +9,65 @@ use delta_kernel::arrow::datatypes::{
 };
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
+use delta_kernel::engine::sync::plan::SyncPlanExecutor;
+use delta_kernel::engine_data::FilteredEngineData;
 use delta_kernel::expressions::{Predicate, PredicateRef, col, lit};
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::schema::{SchemaRef, schema_ref};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{ConflictView, UpdateTableOperation};
-use delta_kernel::{Engine, Snapshot, SnapshotRef};
-use serde_json::Value;
+use delta_kernel::{Engine, KernelResult, Snapshot, SnapshotRef, Version};
+use serde_json::{Value, json};
 use tempfile::TempDir;
-use test_utils::{copy_directory, load_test_data};
+use test_utils::{add_commit, copy_directory, load_test_data};
 use url::Url;
 
-use super::ReadFiles;
+use super::winner_facts::{WinnerFacts, read_winner_facts};
+use super::{ReadFiles, TxnInputs};
 use crate::DefaultEngine;
 use crate::executor::tokio::TokioBackgroundExecutor;
+
+// === Actions of the winner commits ===
+
+pub(crate) fn commit_info(operation: &str) -> Value {
+    json!({"commitInfo": {"timestamp": 0, "operation": operation, "isBlindAppend": false}})
+}
+
+pub(crate) fn protocol() -> Value {
+    json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}})
+}
+
+/// A `metaData` that keeps the table's schema and partition column.
+pub(crate) fn metadata() -> Value {
+    let schema = schema_ref! { nullable "id": INTEGER, nullable "date": DATE };
+    let schema_string = serde_json::to_string(schema.as_ref()).unwrap();
+    json!({"metaData": {
+        "id": "test-table",
+        "format": {"provider": "parquet", "options": {}},
+        "schemaString": schema_string,
+        "partitionColumns": ["date"],
+        "configuration": {},
+        "createdTime": 0,
+    }})
+}
+
+pub(crate) fn domain(name: &str, configuration: &str) -> Value {
+    json!({"domainMetadata": {"domain": name, "configuration": configuration, "removed": false}})
+}
+
+pub(crate) fn removed_domain(name: &str) -> Value {
+    json!({"domainMetadata": {"domain": name, "configuration": "{}", "removed": true}})
+}
+
+pub(crate) fn txn(app_id: &str) -> Value {
+    json!({"txn": {"appId": app_id, "version": 3, "lastUpdated": 0}})
+}
+
+/// A manifest commit's `checkpoint` action.
+pub(crate) fn manifest_checkpoint(version: Version) -> Value {
+    json!({"checkpoint": [{"checkpointMetadata": {"version": version}}]})
+}
 
 /// Engine data with one `path` column, as the staged rows of T have. `None` is a NULL path.
 pub(crate) fn path_rows(paths: &[Option<&str>]) -> ArrowEngineData {
@@ -34,6 +78,106 @@ pub(crate) fn path_rows(paths: &[Option<&str>]) -> ArrowEngineData {
     )]));
     let array = StringArray::from(paths.to_vec());
     ArrowEngineData::new(RecordBatch::try_new(schema, vec![Arc::new(array)]).unwrap())
+}
+
+/// Removes `paths` from T.
+pub(crate) fn with_removed(txn: TxnInputs, paths: &[&str]) -> TxnInputs {
+    let files = FilteredEngineData::with_all_rows_selected(Box::new(path_rows(&some(paths))));
+    txn.with_removed_files(&files).unwrap()
+}
+
+fn some<'a>(paths: &[&'a str]) -> Vec<Option<&'a str>> {
+    paths.iter().map(|path| Some(*path)).collect()
+}
+
+/// A winner table: a table at version 0, partitioned by `date`, with winner commits written after
+/// it, and the conflict view of a transaction that read version 0 and lost to those winners.
+///
+/// The winners must start at version 1.
+pub(crate) struct WinnerTable {
+    _dir: TempDir,
+    read: SnapshotRef,
+    view: ConflictView,
+}
+
+impl WinnerTable {
+    pub(crate) fn new(winners: &[(Version, Vec<Value>)]) -> Self {
+        Self::build(None, winners)
+    }
+
+    /// Like [`Self::new`], with `delta.isolationLevel` set to `level` in the table. Kernel refuses
+    /// to set the property, so the first commit is edited.
+    pub(crate) fn with_isolation_level(level: &str, winners: &[(Version, Vec<Value>)]) -> Self {
+        Self::build(Some(level), winners)
+    }
+
+    fn build(isolation_level: Option<&str>, winners: &[(Version, Vec<Value>)]) -> Self {
+        let engine = test_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let url = Url::from_directory_path(dir.path()).unwrap();
+        let schema = schema_ref! { nullable "id": INTEGER, nullable "date": DATE };
+        let read = create_table(url.as_str(), schema, "test-engine", true)
+            .with_data_layout(DataLayout::partitioned(["date"]))
+            .build(&engine)
+            .unwrap()
+            .commit(&engine, &FileSystemCommitter::new())
+            .unwrap()
+            .unwrap_post_commit_snapshot();
+        let read = match isolation_level {
+            Some(level) => {
+                set_first_commit_isolation_level(dir.path(), level);
+                Snapshot::builder_for(url.clone()).build(&engine).unwrap()
+            }
+            None => read,
+        };
+        let store = LocalFileSystem::new();
+        for (version, actions) in winners {
+            let body = Vec::from_iter(actions.iter().map(Value::to_string)).join("\n");
+            futures::executor::block_on(add_commit(url.as_str(), &store, *version, body)).unwrap();
+        }
+        let view = read
+            .clone()
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .build(&engine)
+            .unwrap()
+            .commit(&engine, &FileSystemCommitter::new())
+            .unwrap()
+            .unwrap_conflicted();
+        Self {
+            _dir: dir,
+            read,
+            view,
+        }
+    }
+
+    /// The snapshot that T read, at version 0.
+    pub(crate) fn read(&self) -> &SnapshotRef {
+        &self.read
+    }
+
+    pub(crate) fn view(&self) -> &ConflictView {
+        &self.view
+    }
+
+    /// The facts of every winner, in version order.
+    pub(crate) fn facts(&self) -> Vec<WinnerFacts> {
+        self.try_facts().unwrap()
+    }
+
+    /// Reads the facts of every winner, in version order, against the partition columns of the
+    /// read snapshot.
+    pub(crate) fn try_facts(&self) -> KernelResult<Vec<WinnerFacts>> {
+        let read_partition_columns = self
+            .read
+            .table_configuration()
+            .metadata()
+            .partition_columns();
+        read_winner_facts(
+            &SyncPlanExecutor::default(),
+            &self.view,
+            read_partition_columns,
+        )
+    }
 }
 
 /// The default engine of the `occ` tests, over the local file system.

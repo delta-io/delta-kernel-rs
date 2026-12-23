@@ -7,15 +7,20 @@
 //! The connector stages the same changes in [`TxnInputs`] and checks them against the conflict
 //! view that a commit returns.
 
+mod checks;
 mod reads;
+mod relations;
 #[cfg(test)]
 mod test_support;
 mod txn_inputs;
+mod winner_facts;
+mod winner_rules;
 
 use delta_kernel::KernelError;
 
 pub use self::reads::{ReadFiles, ReadScope, Reads};
 pub use self::txn_inputs::TxnInputs;
+pub use self::winner_rules::WinnerRule;
 
 /// Converts an error of a [`ConflictView`](delta_kernel::transaction::ConflictView) call into the
 /// [`KernelError`] that this module returns. A Delta error becomes a generic error with its
