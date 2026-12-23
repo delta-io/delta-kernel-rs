@@ -761,6 +761,8 @@ fn declarative_json_only_disables_metadata_pruning(
     Ok(())
 }
 
+// For V2 checkpoints written here, sidecarFileSchema lets planning resolve the schema from
+// the root. Expect one root footer read, zero sidecar footer reads and one metadata query.
 #[rstest]
 #[case::json_commits(
     LogState::with_latest_version(2),
@@ -797,7 +799,7 @@ fn declarative_json_only_disables_metadata_pruning(
     FeatureSet::new().v2_checkpoint(),
     checkpoint_json_stats(),
     StatsOptions::all(),
-    (Some(2), &[][..], (1, 1, 1))
+    (Some(2), &[][..], (1, 0, 1))
 )]
 #[case::v2_mixed_struct(
     LogState::with_latest_version(2)
@@ -806,7 +808,7 @@ fn declarative_json_only_disables_metadata_pruning(
     FeatureSet::new().v2_checkpoint(),
     checkpoint_struct_stats(),
     StatsOptions::all_struct(),
-    (Some(1), &[(2, 2)][..], (1, 1, 1))
+    (Some(1), &[(2, 2)][..], (1, 0, 1))
 )]
 #[case::v2_mixed_struct_only(
     LogState::with_latest_version(2)
@@ -815,7 +817,7 @@ fn declarative_json_only_disables_metadata_pruning(
     FeatureSet::new().v2_checkpoint(),
     checkpoint_struct_stats(),
     StatsOptions::all(),
-    (Some(1), &[(2, 2)][..], (1, 1, 1))
+    (Some(1), &[(2, 2)][..], (1, 0, 1))
 )]
 #[case::v2_checkpoint_without_stats(
     LogState::with_latest_version(2)
@@ -824,7 +826,7 @@ fn declarative_json_only_disables_metadata_pruning(
     FeatureSet::new().v2_checkpoint(),
     no_checkpoint_stats(),
     StatsOptions::all_struct(),
-    (Some(2), &[][..], (1, 1, 1))
+    (Some(2), &[][..], (1, 0, 1))
 )]
 #[case::compaction(
     LogState::with_latest_version(3).with_compaction_ranges([(0, 2)]),
@@ -839,7 +841,7 @@ fn declarative_json_only_disables_metadata_pruning(
     FeatureSet::new().v2_checkpoint().column_mapping("name"),
     checkpoint_struct_stats(),
     StatsOptions::all_struct(),
-    (Some(2), &[(3, 4)][..], (1, 1, 1))
+    (Some(2), &[(3, 4)][..], (1, 0, 1))
 )]
 fn declarative_metadata_output_options_across_log_shapes(
     #[case] log_state: LogState,
@@ -874,7 +876,7 @@ fn declarative_metadata_output_options_across_log_shapes(
         .with_checkpoint_at([2])
         .with_sidecars_if_enabled(None),
     FeatureSet::new().v2_checkpoint(),
-    (1, 1, 1)
+    (1, 0, 1)
 )]
 fn declarative_metadata_synthesizes_json_for_struct_only_checkpoints(
     #[case] log_state: LogState,

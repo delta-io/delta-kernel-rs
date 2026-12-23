@@ -159,7 +159,7 @@ async fn test_create_checkpoint_metadata_batch() -> Result<()> {
 
     // Use V2 schema for the checkpoint metadata batch
     let checkpoint_batch =
-        writer.create_checkpoint_metadata_batch(&engine, &CHECKPOINT_ACTIONS_SCHEMA_V2)?;
+        writer.create_checkpoint_metadata_batch(&engine, &CHECKPOINT_ACTIONS_SCHEMA_V2, None)?;
     assert!(checkpoint_batch.filtered_data.has_selected_rows());
 
     // Verify the underlying EngineData contains the expected fields
