@@ -92,13 +92,6 @@
 //! ## Warning
 //! Multi-part (V1) checkpoints are DEPRECATED and UNSAFE.
 //!
-//! ## Note
-//! We currently do not plan to support UUID-named V2 checkpoints, since S3's put-if-absent
-//! semantics remove the need for UUIDs to ensure uniqueness. Supporting only classic-named
-//! checkpoints avoids added complexity, such as coordinating naming decisions between kernel and
-//! engine, and handling coexistence with legacy V1 checkpoints. If a compelling use case arises
-//! in the future, we can revisit this decision.
-//!
 //! [`CheckpointMetadata`]: crate::actions::CheckpointMetadata
 //! [`FileMeta`]: crate::FileMeta
 //! [`LastCheckpointHint`]: crate::last_checkpoint_hint::LastCheckpointHint
@@ -127,11 +120,11 @@ use crate::actions::{
     SIDECAR_SIZE_IN_BYTES_TAG,
 };
 use crate::engine_data::FilteredEngineData;
-use crate::expressions::Scalar;
+use crate::expressions::{Scalar, StructData};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::HasSelectionVector;
 use crate::path::{self, ParsedLogPath};
-use crate::schema::{SchemaRef, StructField, lazy_schema_ref};
+use crate::schema::{SchemaRef, StructField, lazy_schema_ref, schema_ref};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
@@ -269,7 +262,7 @@ struct CheckpointSchemaContext {
     is_v2: bool,
 }
 
-/// Default value for [`V2CheckpointConfig::WithSidecar::file_actions_per_sidecar_hint`].
+/// Default value for [`SidecarOptions::file_actions_per_sidecar_hint`].
 /// It's the suggested upper bound of file actions (`add` and `remove`) per sidecar file when
 /// the caller does not provide an explicit hint.
 pub const DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT: usize = 50_000;
@@ -381,6 +374,7 @@ pub struct CheckpointWriter {
     /// field here to avoid multiple type conversions.
     version: i64,
 
+    naming: V2CheckpointNaming,
     schema_context: CheckpointSchemaContext,
     read_schema: SchemaRef,
 }
@@ -394,6 +388,18 @@ impl RetentionCalculator for CheckpointWriter {
 impl CheckpointWriter {
     /// Creates a new [`CheckpointWriter`] for the given snapshot.
     pub(crate) fn try_new(snapshot: SnapshotRef, engine: &dyn Engine) -> Result<Self> {
+        let is_v2 = snapshot
+            .table_configuration()
+            .is_feature_supported(&TableFeature::V2Checkpoint);
+        Self::try_new_for_format(snapshot, engine, is_v2, V2CheckpointNaming::Classic)
+    }
+
+    pub(crate) fn try_new_for_format(
+        snapshot: SnapshotRef,
+        engine: &dyn Engine,
+        is_v2: bool,
+        naming: V2CheckpointNaming,
+    ) -> Result<Self> {
         snapshot
             .table_configuration()
             .ensure_read_write_supported()?;
@@ -404,7 +410,7 @@ impl CheckpointWriter {
         // create gaps in the version history, thereby breaking old readers.
         snapshot.log_segment().validate_published()?;
 
-        let schema_context = Self::checkpoint_schema_context(&snapshot, engine)?;
+        let schema_context = Self::checkpoint_schema_context(&snapshot, engine, is_v2)?;
         let read_schema = build_checkpoint_read_schema(
             &schema_context.checkpoint_base_schema,
             &schema_context.stats_schema,
@@ -413,27 +419,51 @@ impl CheckpointWriter {
         Ok(Self {
             version: version_as_i64(snapshot.version())?,
             snapshot,
+            naming: if is_v2 {
+                naming
+            } else {
+                V2CheckpointNaming::Classic
+            },
             schema_context,
             read_schema,
         })
     }
 
-    /// Returns the URL where the checkpoint file should be written.
-    ///
-    /// This method generates the checkpoint path based on the table's root and the version
-    /// of the underlying snapshot being checkpointed. The resulting path follows the classic
-    /// Delta checkpoint naming convention (where the version is zero-padded to 20 digits):
-    ///
-    /// `<table_root>/<version>.checkpoint.parquet`
-    ///
-    /// For example, if the table root is `s3://bucket/path` and the version is `10`,
-    /// the checkpoint path will be: `s3://bucket/path/00000000000000000010.checkpoint.parquet`
+    /// Returns the output path for this writer.
     pub fn checkpoint_path(&self) -> KernelResult<Url> {
-        ParsedLogPath::new_classic_parquet_checkpoint(
-            self.snapshot.table_root(),
-            self.snapshot.version(),
-        )
-        .map(|parsed| parsed.location)
+        let root = self.snapshot.table_root();
+        let version = self.snapshot.version();
+        let path = match self.naming {
+            V2CheckpointNaming::Classic => {
+                ParsedLogPath::new_classic_parquet_checkpoint(root, version)
+            }
+            V2CheckpointNaming::UuidParquet => {
+                ParsedLogPath::new_uuid_parquet_checkpoint(root, version)
+            }
+            V2CheckpointNaming::UuidJson => {
+                ParsedLogPath::new_uuid_checkpoint(root, version, "json")
+            }
+        }?;
+        Ok(path.location)
+    }
+
+    fn write_root(
+        &self,
+        engine: &dyn Engine,
+        path: &Url,
+        data: crate::FileDataReadResultIterator,
+        metrics: &CheckpointMetrics,
+    ) -> KernelResult<u64> {
+        if self.naming == V2CheckpointNaming::UuidJson {
+            let batches = data.map(|batch| batch.map(FilteredEngineData::with_all_rows_selected));
+            let size = engine
+                .json_handler()
+                .write_json_file(path, Box::new(batches), false)?;
+            metrics.record_json_root(size);
+            Ok(size)
+        } else {
+            metrics.write_parquet_file(engine.parquet_handler().as_ref(), path.clone(), data, false)
+        }
     }
 
     /// Returns the checkpoint data to be written to the checkpoint file.
@@ -589,6 +619,15 @@ impl CheckpointWriter {
         engine: &dyn Engine,
         last_checkpoint_stats: &LastCheckpointHintStats,
     ) -> KernelResult<()> {
+        self.finalize_with_root(engine, last_checkpoint_stats, None)
+    }
+
+    pub(crate) fn finalize_with_root(
+        self,
+        engine: &dyn Engine,
+        last_checkpoint_stats: &LastCheckpointHintStats,
+        uuid_root: Option<&ParsedLogPath>,
+    ) -> KernelResult<()> {
         // Skip writing `_last_checkpoint` if the existing hint already points to a newer
         // checkpoint, to avoid regressing the hint.
         let checkpoint_version = self.snapshot.version();
@@ -609,6 +648,7 @@ impl CheckpointWriter {
             last_checkpoint_stats.num_actions,
             last_checkpoint_stats.num_of_add_files,
             last_checkpoint_stats.size_in_bytes,
+            uuid_root,
         );
 
         let last_checkpoint_path = LastCheckpointHint::path(&self.snapshot.log_segment().log_root)?;
@@ -764,12 +804,7 @@ impl CheckpointWriter {
         let checkpoint_path = self.checkpoint_path()?;
         let main_data: Box<dyn KernelResultIterator<Box<dyn EngineData>>> =
             Box::new(non_file_batches.into_iter().chain(sidecar_batch).map(Ok));
-        let main_size = metrics.write_parquet_file(
-            engine.parquet_handler().as_ref(),
-            checkpoint_path.clone(),
-            main_data,
-            false,
-        )?;
+        let main_size = self.write_root(engine, &checkpoint_path, main_data, &metrics)?;
 
         // size_in_bytes covers the main checkpoint file plus all sidecar files.
         let mut info = build_written_checkpoint_info(
@@ -793,8 +828,7 @@ impl CheckpointWriter {
         Ok(info)
     }
 
-    /// Writes a checkpoint without sidecars, will automatically choose V1 or V2
-    /// based on the table features.
+    /// Writes an inline checkpoint using the writer's resolved V1 or V2 schema.
     pub(crate) fn write_checkpoint_without_sidecars(
         &self,
         engine: &dyn Engine,
@@ -810,12 +844,7 @@ impl CheckpointWriter {
                 f.apply_selection_vector()
             })
         });
-        let main_size = metrics.write_parquet_file(
-            engine.parquet_handler().as_ref(),
-            checkpoint_path.clone(),
-            Box::new(lazy_data),
-            false,
-        )?;
+        let main_size = self.write_root(engine, &checkpoint_path, Box::new(lazy_data), &metrics)?;
 
         build_written_checkpoint_info(
             engine,
@@ -897,12 +926,11 @@ impl CheckpointWriter {
     fn checkpoint_schema_context(
         snapshot: &SnapshotRef,
         engine: &dyn Engine,
+        is_v2: bool,
     ) -> KernelResult<CheckpointSchemaContext> {
         let tc = snapshot.table_configuration();
         let config = StatsTransformConfig::from_table_properties(snapshot.table_properties());
 
-        // Select schema based on V2 checkpoint support
-        let is_v2 = tc.is_feature_supported(&TableFeature::V2Checkpoint);
         let base_schema = if is_v2 {
             CHECKPOINT_ACTIONS_SCHEMA_V2.clone()
         } else {
@@ -955,7 +983,8 @@ pub(crate) fn ensure_standalone_checkpoint_supported(
 /// - `version`: Table version number
 /// - `actions_counter`: Total actions count
 /// - `add_actions_counter`: Add actions count
-/// - `size_in_bytes`: Size of the checkpoint file in bytes
+/// - `size_in_bytes`: Total bytes including sidecars
+/// - `uuid_root`: Verified root metadata for a UUID-named checkpoint
 ///
 /// # Returns
 /// A new [`EngineData`] batch with the `_last_checkpoint` fields:
@@ -964,28 +993,51 @@ pub(crate) fn ensure_standalone_checkpoint_supported(
 /// - `parts` (i64, optional): Always None for single-file checkpoints
 /// - `sizeInBytes` (i64, optional): Size of checkpoint file in bytes
 /// - `numOfAddFiles` (i64, optional): Number of Add actions
+/// - `v2Checkpoint` (struct, UUID roots only): File name, root size and modification time
 ///
 /// TODO(#838): Add `checksum` field to `_last_checkpoint` file
 /// TODO(#839): Add `checkpoint_schema` field to `_last_checkpoint` file
 /// TODO(#1054): Add `tags` field to `_last_checkpoint` file
-/// TODO(#1052): Add `v2Checkpoint` field to `_last_checkpoint` file
 pub(crate) fn create_last_checkpoint_data(
     engine: &dyn Engine,
     version: i64,
     actions_counter: i64,
     add_actions_counter: i64,
     size_in_bytes: i64,
+    uuid_root: Option<&ParsedLogPath>,
 ) -> KernelResult<Box<dyn EngineData>> {
-    engine.evaluation_handler().create_many(
-        LAST_CHECKPOINT_SCHEMA.clone(),
-        vec![vec![
-            version.into(),
-            actions_counter.into(),
-            None::<i64>.into(), // parts = None since we only support single-part checkpoints
-            size_in_bytes.into(),
-            add_actions_counter.into(),
-        ]],
-    )
+    let mut row = vec![
+        version.into(),
+        actions_counter.into(),
+        None::<i64>.into(), // parts = None since we only support single-part checkpoints
+        size_in_bytes.into(),
+        add_actions_counter.into(),
+    ];
+    // UUID writers may race at the same version. Bind the hint to the exact verified root.
+    let schema = if let Some(root) = uuid_root {
+        let root_schema = schema_ref! {
+            not_null "path": STRING,
+            not_null "sizeInBytes": LONG,
+            not_null "modificationTime": LONG,
+        };
+        let size = i64::try_from(root.location.size)
+            .map_err(|_| KernelError::checkpoint_write("UUID root size exceeds i64"))?;
+        row.push(Scalar::Struct(StructData::try_new(
+            root_schema.clone(),
+            vec![
+                root.filename.clone().into(),
+                size.into(),
+                root.location.last_modified.into(),
+            ],
+        )?));
+        schema_ref! {
+            ..(LAST_CHECKPOINT_SCHEMA.fields()),
+            not_null "v2Checkpoint": (root_schema),
+        }
+    } else {
+        LAST_CHECKPOINT_SCHEMA.clone()
+    };
+    engine.evaluation_handler().create_many(schema, vec![row])
 }
 
 /// Writes one sidecar file. Returns `None` if the splitter yielded no rows for this sidecar.
@@ -1040,8 +1092,13 @@ fn checked_sum_action_counts(left: i64, right: i64) -> KernelResult<i64> {
 /// the error message.
 fn verify_written_size(path: &Url, written_size: u64, observed_size: u64) -> KernelResult<()> {
     if written_size != observed_size {
+        let format = if path.path().ends_with(".json") {
+            "json"
+        } else {
+            "parquet"
+        };
         return Err(KernelError::generic(format!(
-            "parquet file size mismatch at {path}: writer reported {written_size} bytes, \
+            "{format} file size mismatch at {path}: writer reported {written_size} bytes, \
              storage reports {observed_size} bytes"
         )));
     }

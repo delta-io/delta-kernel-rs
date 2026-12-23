@@ -40,6 +40,12 @@ impl CheckpointMetrics {
         }
     }
 
+    pub(crate) fn record_json_root(&self, size: FileSize) {
+        if let Some(counters) = &self.0 {
+            counters.bytes_written.fetch_add(size, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn start(&self, phase: CheckpointPhase) -> Option<CheckpointTimer<'_>> {
         let counters = self.0.as_ref()?;
         let elapsed = match phase {

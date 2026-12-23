@@ -1,5 +1,8 @@
 //! Options and results for imperative checkpoint construction.
 
+use std::num::NonZeroUsize;
+use std::time::Duration;
+
 use strum::{AsRefStr, Display, EnumString, IntoStaticStr};
 
 use super::SelectedCheckpointType;
@@ -18,6 +21,58 @@ pub enum CheckpointMode {
     IncrementalOnly,
     /// Try reuse, continuing with full construction when ineligible.
     PreferIncremental,
+}
+
+/// Controls V2 checkpoint construction. Ignored when table policy selects V1.
+#[derive(Debug, Clone, Default)]
+pub struct V2CheckpointOptions {
+    /// `None` stores file actions inline. `Some(Default::default())` enables default sizing.
+    pub sidecars: Option<SidecarOptions>,
+    /// Naming and encoding of the root. Sidecars always use Parquet.
+    pub naming: V2CheckpointNaming,
+    /// Construction strategy for V2 output. Incremental modes require sidecars.
+    pub mode: CheckpointMode,
+}
+
+impl V2CheckpointOptions {
+    /// Enables sidecars with the given sizing hint and classic root naming.
+    pub fn with_sidecars(file_actions_per_sidecar_hint: Option<NonZeroUsize>) -> Self {
+        Self {
+            sidecars: Some(SidecarOptions {
+                file_actions_per_sidecar_hint,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+}
+
+/// Controls newly written sidecar sizes and the maximum age of inherited sidecars.
+#[derive(Debug, Clone, Default)]
+pub struct SidecarOptions {
+    /// Target Add and Remove actions per sidecar. Batches are indivisible and may overshoot.
+    /// `None` selects [`super::DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT`] (50,000).
+    pub file_actions_per_sidecar_hint: Option<NonZeroUsize>,
+    /// Maximum age of an inherited sidecar eligible for reuse. None selects 24 hours.
+    ///
+    /// Capped at the smaller checkpoint/log retention duration minus six hours. With default
+    /// retention settings, the cap is 42 hours. Must be positive when attempting incremental
+    /// construction. Ignored during full construction. This margin assumes accurate original
+    /// timestamps and stable retention settings through publication.
+    pub max_sidecar_age: Option<Duration>,
+}
+
+/// File name and encoding of a V2 root, for both inline and sidecar layouts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum V2CheckpointNaming {
+    /// `<version>.checkpoint.parquet`
+    #[default]
+    Classic,
+    /// `<version>.checkpoint.<uuid>.parquet`
+    UuidParquet,
+    /// `<version>.checkpoint.<uuid>.json`. The default engine buffers the encoded root in
+    /// memory. Enable sidecars for large checkpoints to keep file actions out of that buffer.
+    UuidJson,
 }
 
 /// Publication outcome of a checkpoint attempt.

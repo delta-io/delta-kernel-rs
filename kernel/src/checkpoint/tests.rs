@@ -233,6 +233,7 @@ fn test_create_last_checkpoint_data() -> KernelResult<()> {
         total_actions_counter,
         add_actions_counter,
         size_in_bytes,
+        None,
     )?;
 
     // Verify the underlying EngineData contains the expected `LastCheckpointInfo` schema and data

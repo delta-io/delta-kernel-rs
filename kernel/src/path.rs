@@ -481,17 +481,24 @@ impl ParsedLogPath<Url> {
         Ok(path)
     }
 
-    /// Create a new ParsedCheckpointPath<Url> for a UUID-based parquet checkpoint file
-    #[allow(dead_code)] // TODO: Remove this once we have a use case for it
+    /// Create a UUID-named Parquet checkpoint path.
     pub(crate) fn new_uuid_parquet_checkpoint(
         table_root: &Url,
         version: Version,
     ) -> KernelResult<Self> {
-        let filename = format!("{:020}.checkpoint.{}.parquet", version, Uuid::new_v4());
+        Self::new_uuid_checkpoint(table_root, version, "parquet")
+    }
+
+    pub(crate) fn new_uuid_checkpoint(
+        table_root: &Url,
+        version: Version,
+        extension: &str,
+    ) -> KernelResult<Self> {
+        let filename = format!("{version:020}.checkpoint.{}.{extension}", Uuid::new_v4());
         let path = Self::create_path(table_root, filename)?;
         if !path.is_checkpoint() {
             return Err(KernelError::internal_error(
-                "ParsedLogPath::new_uuid_parquet_checkpoint created a non-checkpoint path",
+                "ParsedLogPath::new_uuid_checkpoint created a non-checkpoint path",
             ));
         }
         Ok(path)
