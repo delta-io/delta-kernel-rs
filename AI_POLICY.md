@@ -36,6 +36,9 @@ We recognize that AI coding assistants are part of many developers' workflows. T
 
 Automated bots or agents that post AI-generated content without human review are strictly prohibited, unless explicitly configured by project maintainers (e.g., CI-integrated review tools).
 
+Label AI-generated review comments using the
+[required prefixes in the contributing guide](CONTRIBUTING.md#ai-generated-review-comments).
+
 ### Why This Matters
 
 **delta-kernel-rs is a protocol implementation where correctness is critical**. A subtle bug can cause data loss or corruption for downstream connectors. Code review is a collaborative process that depends on the author understanding their changes well enough to engage meaningfully with reviewer feedback.
