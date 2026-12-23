@@ -11,7 +11,8 @@ use delta_kernel::expressions::{
 };
 use delta_kernel::scan::{Scan, ScanMetadata};
 use delta_kernel::schema::{SchemaRef, StructType};
-use delta_kernel::{KernelResult, Snapshot};
+use delta_kernel::{KernelError, KernelResult, Snapshot, Version};
+use url::Url;
 
 use super::txn_inputs::selected_paths;
 
@@ -39,6 +40,22 @@ impl Reads {
     pub fn with_app_ids(mut self, app_ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.app_ids.extend(app_ids.into_iter().map(Into::into));
         self
+    }
+
+    /// Carries the read scope and app IDs into the next attempt.
+    ///
+    /// Use the reads passed to `detect_conflicts` when it returned `NoConflict`, and the snapshot
+    /// from `ConflictView::into_snapshot` on that same view. For file reads, see
+    /// [`ReadFiles::for_next_attempt`].
+    pub fn for_next_attempt(self, snapshot: &Snapshot) -> KernelResult<Self> {
+        let scope = match self.scope {
+            ReadScope::Files(files) => ReadScope::Files(files.for_next_attempt(snapshot)?),
+            scope => scope,
+        };
+        Ok(Self {
+            scope,
+            app_ids: self.app_ids,
+        })
     }
 
     /// The part of the table that the transaction read.
@@ -85,6 +102,10 @@ pub struct ReadFiles {
     partition_predicate: Option<PredicateRef>,
     /// The options that the scan used to read offset-less `TIMESTAMP` partition values.
     map_to_struct_options: MapToStructOptions,
+    /// The version of the snapshot that the scan read.
+    scan_version: Version,
+    /// The table root of the snapshot that the scan read.
+    scan_table_root: Url,
 }
 
 impl ReadFiles {
@@ -113,6 +134,8 @@ impl ReadFiles {
             partition_schema,
             partition_predicate,
             map_to_struct_options,
+            scan_version: snapshot.version(),
+            scan_table_root: snapshot.table_root().clone(),
         })
     }
 
@@ -130,6 +153,97 @@ impl ReadFiles {
         self.read_files
             .extend(selected_paths(&metadata.scan_files)?);
         Ok(self)
+    }
+
+    /// Declares the same reads for an attempt that reads `snapshot`.
+    ///
+    /// Use the reads from the `NoConflict` check on the conflict view. Use the exact snapshot
+    /// returned by `into_snapshot` on that view. To change the reads, rescan and recompute the
+    /// transaction and its read declaration instead.
+    ///
+    /// The files and the partition predicate stay those of the scan. `snapshot` must be a snapshot
+    /// of the same table, at or after the version that the scan read, and its physical partition
+    /// columns must match those of the scan. The result holds the version and table root of
+    /// `snapshot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `snapshot` belongs to another table, is older than the scan, or has
+    /// other partition columns.
+    pub fn for_next_attempt(mut self, snapshot: &Snapshot) -> KernelResult<Self> {
+        if snapshot.table_root() != &self.scan_table_root {
+            return Err(KernelError::invalid_transaction_state(format!(
+                "The read files belong to the table at {}, not to the table at {}",
+                self.scan_table_root,
+                snapshot.table_root()
+            )));
+        }
+        if snapshot.version() < self.scan_version {
+            return Err(KernelError::invalid_transaction_state(format!(
+                "The snapshot at version {} is older than the scan at version {}",
+                snapshot.version(),
+                self.scan_version
+            )));
+        }
+        if partition_schema_of(snapshot)? != self.partition_schema {
+            return Err(KernelError::invalid_transaction_state(
+                "The partition columns of the snapshot differ from those of the read files",
+            ));
+        }
+        self.scan_version = snapshot.version();
+        self.scan_table_root = snapshot.table_root().clone();
+        Ok(self)
+    }
+
+    /// Declares `read_files` of the snapshot at `version` under `table_root`, with no partition
+    /// filter and the default timestamp options.
+    #[cfg(test)]
+    pub(super) fn new(
+        read_files: Vec<String>,
+        partition_schema: SchemaRef,
+        version: Version,
+        table_root: Url,
+    ) -> Self {
+        Self {
+            read_files,
+            partition_schema,
+            partition_predicate: None,
+            map_to_struct_options: MapToStructOptions::default(),
+            scan_version: version,
+            scan_table_root: table_root,
+        }
+    }
+
+    /// Sets the partition predicate, keyed by physical names.
+    #[cfg(test)]
+    pub(super) fn with_partition_predicate(mut self, predicate: PredicateRef) -> Self {
+        self.partition_predicate = Some(predicate);
+        self
+    }
+
+    /// The paths of the files that the scan returned.
+    pub(crate) fn read_files(&self) -> &[String] {
+        &self.read_files
+    }
+
+    /// The physical partition columns of the read, with their types.
+    pub(super) fn partition_schema(&self) -> &StructType {
+        &self.partition_schema
+    }
+
+    /// The conjuncts of the read predicate over partition columns. `None` matches every add.
+    pub(crate) fn partition_predicate(&self) -> Option<&PredicateRef> {
+        self.partition_predicate.as_ref()
+    }
+
+    /// The version of the snapshot that the scan read.
+    pub(super) fn scan_version(&self) -> Version {
+        self.scan_version
+    }
+
+    /// The table root of the snapshot that the scan read.
+    pub(super) fn scan_table_root(&self) -> &Url {
+        &self.scan_table_root
     }
 }
 
@@ -174,12 +288,13 @@ mod tests {
 
     use delta_kernel::expressions::{MapToStructOptions, col, lit};
     use delta_kernel::scan::PartitionValuesOptions;
+    use delta_kernel::schema::{SchemaRef, schema_ref};
     use rstest::rstest;
 
     use super::*;
     use crate::occ::test_support::{
-        copy_table, create_partitioned_table, id_eq, latest_snapshot, name_eq, read_files_of_scan,
-        test_engine, v_eq,
+        commit_winner, copy_table, create_partitioned_table, id_eq, latest_snapshot, name_eq,
+        read_files_of_scan, test_engine, v_eq,
     };
 
     #[rstest]
@@ -215,7 +330,7 @@ mod tests {
         let snapshot = latest_snapshot(&engine, &url)?;
         let predicate = col!("value").eq(lit(1i64));
         let files = read_files_of_scan(&snapshot, Some(Arc::new(predicate)))?;
-        assert_eq!(files.partition_schema.num_fields(), 0);
+        assert_eq!(files.partition_schema().num_fields(), 0);
         assert_eq!(files.partition_predicate, None);
         Ok(())
     }
@@ -245,5 +360,125 @@ mod tests {
 
         assert_eq!(reads.scope(), &ReadScope::WholeTable);
         assert!(reads.app_ids().is_empty());
+    }
+
+    #[test]
+    fn reads_for_next_attempt_keeps_file_reads_and_app_ids() -> delta_kernel::Result<()> {
+        let engine = test_engine();
+        let (url, _tempdir, snapshot) = create_partitioned_table(&engine, "none")?;
+        let mut files = read_files_of_scan(&snapshot, Some(Arc::new(id_eq())))?;
+        files.read_files = vec!["a.parquet".into(), "b.parquet".into()];
+        let expected_predicate = files.partition_predicate.clone();
+        let expected_partition_schema = files.partition_schema.clone();
+        let expected_options = files.map_to_struct_options.clone();
+        let reads = Reads::new(ReadScope::Files(files)).with_app_ids(["app-a", "app-b"]);
+        commit_winner(&engine, &url)?;
+        let next_snapshot = latest_snapshot(&engine, &url)?;
+
+        let rebound = reads.for_next_attempt(&next_snapshot)?;
+
+        let app_ids = rebound.app_ids();
+        let ReadScope::Files(files) = rebound.scope() else {
+            panic!("expected file reads");
+        };
+        let paths = files.read_files();
+        let predicate = &files.partition_predicate;
+        let partition_schema = &files.partition_schema;
+        let options = &files.map_to_struct_options;
+        let version = files.scan_version();
+        let table_root = files.scan_table_root();
+        let expected_version = next_snapshot.version();
+        let expected_table_root = next_snapshot.table_root();
+        assert_eq!(app_ids, ["app-a", "app-b"]);
+        assert_eq!(paths, ["a.parquet", "b.parquet"]);
+        assert_eq!(predicate, &expected_predicate);
+        assert_eq!(partition_schema, &expected_partition_schema);
+        assert_eq!(options, &expected_options);
+        assert_eq!(version, expected_version);
+        assert_eq!(table_root, expected_table_root);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::whole_table(ReadScope::WholeTable)]
+    #[case::nothing(ReadScope::Nothing)]
+    fn reads_for_next_attempt_keeps_scope_and_app_ids(
+        #[case] scope: ReadScope,
+    ) -> delta_kernel::Result<()> {
+        let engine = test_engine();
+        let (_url, _tempdir, snapshot) = create_partitioned_table(&engine, "none")?;
+        let reads = Reads::new(scope.clone()).with_app_ids(["app-a", "app-b"]);
+
+        let rebound = reads.for_next_attempt(&snapshot)?;
+
+        let rebound_scope = rebound.scope();
+        let app_ids = rebound.app_ids();
+        assert_eq!(rebound_scope, &scope);
+        assert_eq!(app_ids, ["app-a", "app-b"]);
+        Ok(())
+    }
+
+    #[test]
+    fn reads_for_next_attempt_propagates_rejected_snapshot() -> delta_kernel::Result<()> {
+        let engine = test_engine();
+        let (_url, _tempdir, snapshot) = create_partitioned_table(&engine, "none")?;
+        let (_other_url, _other_tempdir, other) = create_partitioned_table(&engine, "none")?;
+        let files = read_files_of_scan(&snapshot, None)?;
+        let reads = Reads::new(ReadScope::Files(files)).with_app_ids(["app-a"]);
+
+        let error = reads.for_next_attempt(&other).unwrap_err();
+
+        let is_invalid = matches!(
+            error.without_backtrace(),
+            KernelError::InvalidTransactionState(_)
+        );
+        assert!(is_invalid);
+        Ok(())
+    }
+
+    fn assert_invalid_read_files(result: KernelResult<ReadFiles>) {
+        let error = result.unwrap_err();
+        let invalid_state = matches!(
+            error.without_backtrace(),
+            KernelError::InvalidTransactionState(_)
+        );
+        assert!(invalid_state);
+    }
+
+    #[test]
+    fn for_next_attempt_rejects_a_snapshot_of_another_table() -> delta_kernel::Result<()> {
+        let engine = test_engine();
+        let (_url, _tempdir, snapshot) = create_partitioned_table(&engine, "none")?;
+        let (_other_url, _other_tempdir, other) = create_partitioned_table(&engine, "none")?;
+        let files = read_files_of_scan(&snapshot, None)?;
+
+        let result = files.for_next_attempt(&other);
+        assert_invalid_read_files(result);
+        Ok(())
+    }
+
+    #[test]
+    fn for_next_attempt_rejects_a_snapshot_older_than_the_scan() -> delta_kernel::Result<()> {
+        let engine = test_engine();
+        let (url, _tempdir, snapshot) = create_partitioned_table(&engine, "none")?;
+        commit_winner(&engine, &url)?;
+        let newer = latest_snapshot(&engine, &url)?;
+        let files = read_files_of_scan(&newer, None)?;
+
+        let result = files.for_next_attempt(&snapshot);
+        assert_invalid_read_files(result);
+        Ok(())
+    }
+
+    #[test]
+    fn for_next_attempt_rejects_other_partition_columns() -> delta_kernel::Result<()> {
+        let engine = test_engine();
+        let (url, _tempdir, snapshot) = create_partitioned_table(&engine, "none")?;
+        let other_partitions: SchemaRef = schema_ref! { nullable "other": STRING };
+        let files = ReadFiles::new(vec![], other_partitions, 0, url);
+
+        let result = files.for_next_attempt(&snapshot);
+        assert_invalid_read_files(result);
+        Ok(())
     }
 }
