@@ -55,6 +55,7 @@ use handle::Handle;
 extern crate self as delta_kernel_ffi;
 
 mod alloc_stats;
+mod interval;
 mod panic;
 mod type_descriptor;
 
@@ -81,6 +82,7 @@ use error::{AllocateError, ErrorAllocators, ExternResult, IntoExternResult};
 #[cfg(feature = "delta-kernel-unity-catalog")]
 pub mod delta_kernel_unity_catalog;
 pub mod expressions;
+pub use interval::FfiIntervalYearToMonthType;
 pub use type_descriptor::FfiTypeDescriptor;
 #[cfg(feature = "tracing")]
 pub mod ffi_metrics;
