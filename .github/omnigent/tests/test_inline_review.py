@@ -419,6 +419,36 @@ class InlineReviewTest(unittest.TestCase):
             with self.subTest(instruction=legacy_instruction):
                 self.assertNotIn(legacy_instruction, instructions)
 
+    def test_docs_reviewer_checks_missing_public_docs_and_prose_precision(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        raw = _configured_prompt(reviewer_dir / "agents/docs-reviewer/config.yaml")
+        instructions = " ".join(raw.split())
+        for requirement in (
+            "newly introduced or changed public items (modules, types, traits, macros, functions, and methods per `AGENTS.md`)",
+            "omitted non-obvious runtime semantics",
+            "### rule_15: comment clarity and misleading inferences",
+            "What a reader could infer from the comment wording",
+            "contract-wording mismatches (internal/private helpers phrased as external caller obligations)",
+            "verbatim trait-method doc comments duplicated onto `impl` blocks",
+            "caveats repeated verbatim in multiple places",
+            "sibling public symbols with the same concept or prefix remain unmentioned",
+        ):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, instructions)
+        should_fix_section = " ".join(raw.split("### Should Fix", 1)[1].split("### Nit", 1)[0].split())
+        nit_section = " ".join(raw.split("### Nit", 1)[1].split("## Rules", 1)[0].split())
+        for phrase in (
+            "Missing doc comments on newly introduced or changed public items.",
+            "Missing non-obvious runtime semantics or edge-case contracts on public APIs",
+            "Copy-paste doc drift referencing symbols or concepts absent from the enclosing item",
+        ):
+            self.assertIn(phrase, should_fix_section)
+        for phrase in (
+            "Internal helper docs phrased as external caller obligations, or trait docs duplicated on `impl` blocks",
+            "Redundant documentation or repeated caveats that could be consolidated",
+        ):
+            self.assertIn(phrase, nit_section)
+
     def test_error_reviewer_centralizes_the_migration_caveat(self) -> None:
         reviewer_dir = Path(__file__).parents[1] / "reviewer"
         instructions = _configured_prompt(
