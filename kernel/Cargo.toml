@@ -48,7 +48,6 @@ indexmap = "2.10.0"
 itertools = "0.14"
 percent-encoding = "2"
 rand = "0.9"
-rstest_reuse = { version = "0.7", optional = true }
 roaring = "0.11.2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["unbounded_depth"] }
@@ -103,7 +102,7 @@ internal-api = []
 # prettyprint enables Arrow pretty-print helpers (test/example oriented).
 prettyprint = ["arrow_59?/prettyprint", "arrow_60?/prettyprint"]
 # test-utils exposes test-only constructors for downstream crate tests
-test-utils = ["prettyprint", "dep:futures", "dep:rstest_reuse"]
+test-utils = ["prettyprint", "dep:futures"]
 # integration-test turns on a particularly heavy test for hdfs-object-store
 integration-test = ["hdfs-native-object-store/integration-test"]
 
