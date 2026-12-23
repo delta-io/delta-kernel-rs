@@ -372,6 +372,36 @@ class InlineReviewTest(unittest.TestCase):
         )
         self.assertNotIn("allowed and encouraged", instructions)
 
+    def test_error_reviewer_checks_ffi_mapping_determinism_and_workspace_crates(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        instructions = " ".join(
+            _configured_prompt(reviewer_dir / "agents/error-validity-reviewer/config.yaml").split()
+        )
+        for requirement in (
+            "workspace crates outside `kernel/`",
+            (
+                "adds a `KernelError` variant, or changes which variant a "
+                "constructor or conversion produces"
+            ),
+            "`From<&KernelError> for FFIKernelError`",
+            "ffi/src/error.rs",
+            "`_ => FFIKernelError::UnknownError`",
+            "iterates over an unordered collection",
+            "mixes multiple error classes or conditions",
+            "unless error selection is deterministic",
+            "one input, two iteration orders, and a caller-visible consequence",
+            "contract allows reporting any invalid item and caller recovery is identical",
+            "silently ignore or swallow extra conflicting entries",
+            "when more than one matching record is invalid",
+            "Do not flag when the protocol or API contract specifies first-wins or latest-wins semantics",
+            (
+                "a finding must show that the ignored entry is invalid or ambiguous "
+                "under the contract and that a caller would be affected"
+            ),
+        ):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, instructions)
+
     def test_error_reviewer_omits_legacy_audit_format(self) -> None:
         repository = Path(__file__).parents[3]
         instructions = (
