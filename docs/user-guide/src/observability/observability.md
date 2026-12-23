@@ -179,9 +179,15 @@ fails to create the iterator, you won't see an event for that call.
 
 Of the storage operations, only HEAD, PUT, and DELETE report whether the handler returned `Ok`.
 Individual requests and retries within a call don't produce separate events.
-Only calls through `StorageHandler::put`
-produce `StoragePutCompleted`. For example, `DefaultJsonHandler` writes directly
-to the object store, so its JSON writes produce `JsonWriteCompleted` instead. Write durations
+Only calls through `StorageHandler::put` produce `StoragePutCompleted`.
+
+JSON writes through `DefaultEngine::json_handler()` produce `JsonWriteCompleted`.
+The engine wraps `DefaultJsonHandler` in `MeteredJsonHandler`. If you construct
+the JSON handler yourself, wrap it in `MeteredJsonHandler` to get these events.
+The default JSON writer accesses the object store directly, so you won't see
+a storage PUT event for the same write.
+
+Write durations
 include serialization and storage access. A custom format handler can call a metered storage
 handler, so adding their durations can double-count time. The async
 `DefaultEngine::write_parquet` helper uses the concrete Parquet writer directly and

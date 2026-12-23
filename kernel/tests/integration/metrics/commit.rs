@@ -17,8 +17,8 @@ use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::rstest_reuse::apply;
 use test_utils::{
-    TransactionTestHelper, add_file_metadata, assert_result_error_with_message,
-    begin_transaction_with, insert_data, insert_data_with_in,
+    CapturingReporter, TransactionTestHelper, add_file_metadata, assert_result_error_with_message,
+    begin_transaction_with, engine_store_setup, insert_data, insert_data_with_in,
     install_thread_local_metrics_reporter, test_table_setup_mt,
 };
 use url::Url;
@@ -66,6 +66,53 @@ fn setup_empty_table(
         .commit(txn, setup_engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
     Ok((temp_dir, table_url))
+}
+
+// Declarative commits write JSON through the plan executor, bypassing the metered handler.
+#[apply(test_utils::skip_declarative)]
+#[tokio::test]
+async fn default_engine_append_reports_only_the_json_handler_write(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    // GIVEN: an in-memory table with a reporter installed after table creation.
+    let (_, engine, url) = engine_store_setup("write_metrics", None);
+    create_simple_table(
+        &helper,
+        &engine,
+        url.as_str(),
+        false, /* catalog_managed */
+    )?;
+    let snapshot = Snapshot::builder_for(&url).build(&engine)?;
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+
+    // WHEN: insert_data writes a Parquet file with the async helper and commits the JSON log.
+    let (result, _) = insert_data(
+        &helper,
+        snapshot,
+        &Arc::new(engine),
+        vec![Arc::new(Int32Array::from(vec![1]))],
+    )
+    .await?;
+    result.unwrap_committed();
+
+    // THEN: only the JSON write goes through a metered format handler.
+    let writes: Vec<_> = reporter
+        .events()
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                MetricEvent::JsonWriteCompleted(_) | MetricEvent::ParquetWriteCompleted(_)
+            )
+        })
+        .collect();
+    let [MetricEvent::JsonWriteCompleted(write)] = writes.as_slice() else {
+        panic!("expected one JSON write and no Parquet handler write: {writes:?}");
+    };
+    assert_ne!(write.ctx.operation_id.as_bytes(), [0; 16]);
+    assert!(write.bytes_written.is_some_and(|size| size > 0));
+    Ok(())
 }
 
 // Declarative commits do not emit transaction metrics.

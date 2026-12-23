@@ -417,6 +417,14 @@ void print_log_segment_load_type(LogSegmentLoadType lt) {
 #define PM_SLICE(s, f) ((s).f.len>0?printf("  " #f ": %.*s,\n", (int)(s).f.len, (s).f.ptr):printf("  " #f ": \"\",\n"))
 
 // print out metrics as json(ish) objects
+static void print_bytes_written(const OptionalValueu64* size) {
+  if (size->tag == Someu64) {
+    printf("  bytes_written: %" PRIu64 ",\n", size->some);
+  } else {
+    printf("  bytes_written: null,\n");
+  }
+}
+
 static void print_optional_metric_string(const char* name,
                                          const OptionalValueKernelStringSlice* value) {
   if (value->tag == SomeKernelStringSlice) {
@@ -673,8 +681,7 @@ void print_metric(MetricEvent event) {
     JsonWriteCompleted jwc = event.json_write_completed;
     print_metric_context(&jwc.ctx);
     PM_U64(jwc, duration_ns);
-    PM_BOOL(jwc, success);
-    PM_U64(jwc, bytes_written);
+    print_bytes_written(&jwc.bytes_written);
     PM_END;
     return;
 
@@ -683,8 +690,7 @@ void print_metric(MetricEvent event) {
     ParquetWriteCompleted pwc = event.parquet_write_completed;
     print_metric_context(&pwc.ctx);
     PM_U64(pwc, duration_ns);
-    PM_BOOL(pwc, success);
-    PM_U64(pwc, bytes_written);
+    print_bytes_written(&pwc.bytes_written);
     PM_END;
     return;
 

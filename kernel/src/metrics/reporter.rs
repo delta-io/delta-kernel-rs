@@ -11,10 +11,10 @@ use tracing_subscriber::layer::Context;
 
 use super::events::{
     CheckpointWriteSuccess, ChecksumWriteSuccess, CrcReadSuccess, DomainMetadataLoadSuccess,
-    FileWriteCompleted, JsonReadCompleted, LastCheckpointReadCompleted, LogSegmentLoadSuccess,
-    MetricEvent, ParquetReadCompleted, ProtocolMetadataLoadSuccess, PublishCompleted, STORAGE_SPAN,
-    ScanMetadataCompleted, SetTransactionLoadSuccess, SnapshotBuildSuccess,
-    TransactionCommitSuccess, storage_metric_from_attrs,
+    JsonReadCompleted, JsonWriteCompleted, LastCheckpointReadCompleted, LogSegmentLoadSuccess,
+    MetricEvent, ParquetReadCompleted, ParquetWriteCompleted, ProtocolMetadataLoadSuccess,
+    PublishCompleted, STORAGE_SPAN, ScanMetadataCompleted, SetTransactionLoadSuccess,
+    SnapshotBuildSuccess, TransactionCommitSuccess, storage_metric_from_attrs,
 };
 use super::{DeclarativeCheckpointWriteReport, ScanPlanReport};
 
@@ -167,11 +167,11 @@ where
             ChecksumWriteSuccess::SPAN_NAME => Some(MetricEvent::ChecksumWriteSuccess(
                 ChecksumWriteSuccess::from_attrs(attrs),
             )),
-            FileWriteCompleted::JSON_SPAN => Some(MetricEvent::JsonWriteCompleted(
-                FileWriteCompleted::from_attrs(attrs),
+            JsonWriteCompleted::SPAN_NAME => Some(MetricEvent::JsonWriteCompleted(
+                JsonWriteCompleted::from_attrs(attrs),
             )),
-            FileWriteCompleted::PARQUET_SPAN => Some(MetricEvent::ParquetWriteCompleted(
-                FileWriteCompleted::from_attrs(attrs),
+            ParquetWriteCompleted::SPAN_NAME => Some(MetricEvent::ParquetWriteCompleted(
+                ParquetWriteCompleted::from_attrs(attrs),
             )),
             JsonReadCompleted::SPAN_NAME => Some(MetricEvent::JsonReadCompleted(
                 JsonReadCompleted::from_attrs(attrs),
