@@ -88,10 +88,10 @@ public final class ErrorCallback {
             KernelErrorInfo info = new KernelErrorInfo(runtime);
             info.useMemory(infoPointer);
             int code = info.code.get();
-            Map<String, String> parameters = code == KernelError.CommitVersionGap.discriminant()
-                ? readParameters(info.parameters) : Map.of();
+            CommitVersions versions = code == KernelError.CommitVersionGap.discriminant()
+                ? readCommitVersions(info.parameters) : null;
             return record(new CapturedKernelError(
-                code, read(info.message), readDiagnostics(info.sources, null), parameters));
+                code, read(info.message), readDiagnostics(info.sources, null), versions));
         } catch (Throwable failure) {
             return failedCapture(failure);
         }
@@ -120,6 +120,20 @@ public final class ErrorCallback {
         FfiConverterUtils.readArray(fields.ptr.get(), count, () -> new FfiStringMapEntry(runtime),
             entry -> parameters.put(read(entry.key), read(entry.value)));
         return parameters;
+    }
+
+    private record CommitVersions(long expected, long observed) {}
+
+    private CommitVersions readCommitVersions(FfiSliceFfiStringMapEntry fields) {
+        try {
+            Map<String, String> parameters = readParameters(fields);
+            return new CommitVersions(
+                Long.parseUnsignedLong(parameters.get("expected")),
+                Long.parseUnsignedLong(parameters.get("observed")));
+        } catch (IllegalArgumentException | IndexOutOfBoundsException | ArithmeticException e) {
+            // The versions are supplemental. Keep the original gap code, message and sources.
+            return null;
+        }
     }
 
     private String read(KernelStringSlice value) {
@@ -190,7 +204,7 @@ public final class ErrorCallback {
             pendingError.set(new CapturedKernelError(
                 RustKernelException.UNKNOWN_ETYPE,
                 "<error allocation upcall failed: " + failure + ">",
-                new Diagnostics(List.of(), null, 0), Map.of()));
+                new Diagnostics(List.of(), null, 0), null));
         }
         return null;
     }
@@ -246,18 +260,13 @@ public final class ErrorCallback {
     }
 
     private record CapturedKernelError(
-            int etype, String message, Diagnostics diagnostics, Map<String, String> parameters)
+            int etype, String message, Diagnostics diagnostics, CommitVersions versions)
             implements CapturedError {
         @Override
         public RustKernelException toException(String operation) {
-            if (etype == KernelError.CommitVersionGap.discriminant()) {
-                try {
-                    return new CommitVersionGapException(operation, message, diagnostics,
-                        Long.parseUnsignedLong(parameters.get("expected")),
-                        Long.parseUnsignedLong(parameters.get("observed")));
-                } catch (NumberFormatException ignored) {
-                    // Keep the original diagnostic if a connector supplied incomplete parameters.
-                }
+            if (versions != null) {
+                return new CommitVersionGapException(operation, message, diagnostics,
+                    versions.expected(), versions.observed());
             }
             return new RustKernelException(operation, etype, message, diagnostics);
         }

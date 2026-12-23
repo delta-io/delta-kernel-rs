@@ -64,18 +64,30 @@ class ErrorCallbackTest {
         return p;
     }
 
-    @Test
-    void gapWithoutParametersKeepsItsDiagnostic() {
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    void gapWithoutReadableParametersKeepsItsDiagnostics(int parameterCount) {
         Runtime runtime = FfiRuntime.runtime();
         String message = "Expected commit version 2, but the next available commit is 4.";
         try (FfiScope scope = FfiScope.confined(runtime)) {
             ErrorCallback callback = new ErrorCallback(scope, runtime);
             var text = scope.allocUtf8(message);
-            captureKernel(callback, KernelError.CommitVersionGap.discriminant(),
-                text.pointer(), text.size());
-            var error = callback.toException("commit_range_commit_files_next");
+            KernelErrorInfo info = new KernelErrorInfo(runtime);
+            info.code.set(KernelError.CommitVersionGap.discriminant());
+            info.message.ptr.set(text.pointer());
+            info.message.len.set(text.size());
+            info.sources.ptr.set(scope.allocStringSlices(List.of("commit listing")).pointer());
+            info.sources.len.set(1);
+            info.parameters.ptr.set((Pointer) null);
+            info.parameters.len.set(parameterCount);
+
+            assertNotNull(callback.captureKernel(Struct.getMemory(info)));
+            RustKernelException error = assertInstanceOf(
+                RustKernelException.class, callback.toException("commit_range_commit_files_next"));
             assertEquals(RustKernelException.class, error.getClass());
+            assertEquals(KernelError.CommitVersionGap, error.kind());
             assertEquals(message, error.getMessage());
+            assertEquals(List.of("commit listing"), error.sourceMessages());
         }
     }
 
