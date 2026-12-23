@@ -485,18 +485,14 @@ mod tests {
             "futureReaderFeature",
             "icebergWriterCompatV3",
         ];
-        let protocol = Protocol::try_new_modern(reader, writer).unwrap();
-        let metadata =
-            Metadata::try_new(None, None, schema_ref! {}, vec![], 0, HashMap::new()).unwrap();
-        let commit_metadata = CommitMetadata::new(
-            LogRoot::new(Url::parse("s3://my-bucket/path/to/table/").unwrap()).unwrap(),
-            1,
-            CommitType::PathBasedWrite,
-            0,
-            Some(0),
-            CommitProtocolMetadata::try_new(Some(protocol), Some(metadata), None, None).unwrap(),
-            vec![],
-        );
+        let commit_metadata = CommitMetadata::new_unchecked_with(
+            Url::parse("s3://my-bucket/path/to/table/").unwrap(),
+            1, /* version */
+            reader.to_vec(),
+            writer.to_vec(),
+            HashMap::new(),
+        )
+        .unwrap();
 
         // WHEN/THEN: lookups match unrecognized features by their real names only
         assert!(commit_metadata.has_writer_feature("icebergWriterCompatV3"));

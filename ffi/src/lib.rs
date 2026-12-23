@@ -3943,11 +3943,16 @@ mod tests {
     }
 
     const METADATA_WITH_UNKNOWN_WRITER_FEATURES: &str = concat!(
-        r#"{"commitInfo":{"timestamp":1587968586154,"operation":"WRITE","operationParameters":{},"isBlindAppend":true}}"#,
+        r#"{"commitInfo":{"timestamp":1587968586154,"operation":"WRITE","#,
+        r#""operationParameters":{},"isBlindAppend":true}}"#,
         "\n",
-        r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],"writerFeatures":["icebergWriterCompatV3","appendOnly","icebergWriterCompatV1"]}}"#,
+        r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],"#,
+        r#""writerFeatures":["icebergWriterCompatV3","appendOnly","icebergWriterCompatV1"]}}"#,
         "\n",
-        r#"{"metaData":{"id":"5fba94ed-9794-4965-ba6e-6ee3c0d22af9","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{},"createdTime":1587968585495}}"#,
+        r#"{"metaData":{"id":"5fba94ed-9794-4965-ba6e-6ee3c0d22af9","#,
+        r#""format":{"provider":"parquet","options":{}},"#,
+        r#""schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"#,
+        r#""configuration":{},"createdTime":1587968585495}}"#,
     );
 
     #[tokio::test]

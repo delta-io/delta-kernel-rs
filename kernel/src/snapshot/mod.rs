@@ -3805,6 +3805,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_get_protocol_derived_properties_keeps_unrecognized_feature_names() {
+        // GIVEN: a table whose writer features include two names kernel does not recognize
+        let storage = Arc::new(InMemory::new());
+        let table_root = "memory:///";
+        let engine = SyncEngine::new_with_store(storage.clone());
+        let actions = vec![
+            json!({"commitInfo": {"timestamp": 123, "operation": "CREATE TABLE"}}),
+            json!({"protocol": {
+                "minReaderVersion": 3,
+                "minWriterVersion": 7,
+                "readerFeatures": [],
+                "writerFeatures": ["icebergWriterCompatV3", "icebergWriterCompatV1"]
+            }}),
+            json!({"metaData": {
+                "id": "test-id",
+                "format": {"provider": "parquet", "options": {}},
+                "schemaString": "{\"type\":\"struct\",\"fields\":[]}",
+                "partitionColumns": [],
+                "configuration": {},
+                "createdTime": 1234567890
+            }}),
+        ];
+        commit(table_root, &storage, 0, actions).await;
+        let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
+
+        // WHEN: the protocol-derived properties are computed
+        let props = snapshot.get_protocol_derived_properties();
+
+        // THEN: each unrecognized feature gets its own key, and no shared "unknown" key exists
+        for name in ["icebergWriterCompatV3", "icebergWriterCompatV1"] {
+            let key = format!("delta.feature.{name}");
+            assert_eq!(props.get(&key).map(String::as_str), Some("supported"));
+        }
+        assert!(!props.contains_key("delta.feature.unknown"));
+    }
+
+    #[tokio::test]
     async fn test_metadata_configuration() {
         let storage = Arc::new(InMemory::new());
         let table_root = "memory:///";
