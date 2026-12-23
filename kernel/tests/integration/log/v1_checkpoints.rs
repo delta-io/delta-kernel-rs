@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use delta_kernel::arrow::array::RecordBatchReader;
-use delta_kernel::checkpoint::CheckpointSpec;
+use delta_kernel::checkpoint::V2CheckpointOptions;
 #[cfg(feature = "declarative-plans")]
 use delta_kernel::engine::sync::SyncEngine;
 use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -19,15 +19,15 @@ use crate::common::write_utils::{
 };
 
 /// Both public writers produce V1 Parquet without a `checkpointMetadata` column.
-/// The imperative path accepts either its default or an explicit V1 selection.
+/// V2 options have no effect on V1 tables.
 #[apply(test_all_txn_modes)]
 #[case::none(None, false)]
-#[case::v1(Some(CheckpointSpec::V1), false)]
+#[case::v1(Some(V2CheckpointOptions::with_sidecars(None)), false)]
 #[cfg_attr(feature = "declarative-plans", case::declarative(None, true))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_snapshot_checkpoint_on_v1_table(
     helper: impl TransactionTestHelper,
-    #[case] spec: Option<CheckpointSpec>,
+    #[case] spec: Option<V2CheckpointOptions>,
     #[case] declarative: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a V1 table with data committed through the public transaction API.
@@ -54,12 +54,22 @@ async fn test_snapshot_checkpoint_on_v1_table(
             .create_checkpoint_writer(&checkpoint_engine)?
             .write_declarative_checkpoint(&checkpoint_engine)?;
     } else {
-        snapshot.checkpoint(engine.as_ref(), spec.as_ref())?;
+        snapshot.checkpoint(
+            engine.as_ref(),
+            &delta_kernel::checkpoint::CheckpointSpec::UseCheckpointPolicy(
+                spec.unwrap_or_default(),
+            ),
+        )?;
     }
     #[cfg(not(feature = "declarative-plans"))]
     {
         let _ = declarative;
-        snapshot.checkpoint(engine.as_ref(), spec.as_ref())?;
+        snapshot.checkpoint(
+            engine.as_ref(),
+            &delta_kernel::checkpoint::CheckpointSpec::UseCheckpointPolicy(
+                spec.unwrap_or_default(),
+            ),
+        )?;
     }
 
     // THEN: the actual stored checkpoint has the V1 physical format.

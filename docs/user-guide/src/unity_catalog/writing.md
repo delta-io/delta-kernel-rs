@@ -236,7 +236,8 @@ if let Err(e) = uc_table_client
 Once commits are published, you can checkpoint the table:
 
 ```rust,ignore
-published_snapshot.checkpoint(&engine, None)?;
+use delta_kernel::checkpoint::CheckpointMode;
+published_snapshot.checkpoint(&engine, &delta_kernel::checkpoint::CheckpointSpec::default())?;
 ```
 
 Checkpointing requires published commits. If you skip the publish step,
@@ -305,7 +306,11 @@ match txn.commit(&engine, &committer)? {
             .publish(&engine, &committer)?;
 
         // Checkpoint the published snapshot
-        published_snapshot.checkpoint(&engine, None)?;
+        use delta_kernel::checkpoint::CheckpointMode;
+        published_snapshot.checkpoint(
+            &engine,
+            &delta_kernel::checkpoint::CheckpointSpec::default(),
+        )?;
     }
     CommitResult::Conflicted(_) => { /* rebase and retry */ }
     CommitResult::Retryable(_) => { /* retry the commit */ }

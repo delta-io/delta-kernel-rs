@@ -83,7 +83,8 @@ if let Some(snapshot) = committed.post_commit_snapshot() {
         .unwrap_or(10);
 
     if stats.commits_since_checkpoint >= interval {
-        let (_result, _new_snapshot) = snapshot.checkpoint(&engine)?;
+        use delta_kernel::checkpoint::CheckpointMode;
+        snapshot.checkpoint(&engine, &delta_kernel::checkpoint::CheckpointSpec::default())?;
     }
 }
 ```

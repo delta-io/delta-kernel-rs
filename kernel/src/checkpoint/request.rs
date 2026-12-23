@@ -34,6 +34,22 @@ pub struct V2CheckpointOptions {
     pub mode: CheckpointMode,
 }
 
+/// Selects the checkpoint format and its construction options.
+#[derive(Debug, Clone)]
+pub enum CheckpointSpec {
+    /// Select V2 when supported and required by table policy, otherwise V1.
+    /// All V2 options, including mode, are ignored when policy selects V1.
+    UseCheckpointPolicy(V2CheckpointOptions),
+    /// Construct a full V1 checkpoint regardless of the table's checkpoint policy.
+    ForceV1,
+}
+
+impl Default for CheckpointSpec {
+    fn default() -> Self {
+        Self::UseCheckpointPolicy(V2CheckpointOptions::default())
+    }
+}
+
 impl V2CheckpointOptions {
     /// Enables sidecars with the given sizing hint and classic root naming.
     pub fn with_sidecars(file_actions_per_sidecar_hint: Option<NonZeroUsize>) -> Self {

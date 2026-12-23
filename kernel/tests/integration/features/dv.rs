@@ -577,7 +577,7 @@ async fn test_dv_update_stats_tight_bound(
     // Checkpoint and validate the tightBounds of stats_parsed.
     let snapshot_v2 = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let mt_engine = create_default_engine_mt_executor(&table_url)?;
-    snapshot_v2.checkpoint(mt_engine.as_ref(), None)?;
+    snapshot_v2.checkpoint(mt_engine.as_ref(), &Default::default())?;
 
     let ckpt_snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let scan = ckpt_snapshot

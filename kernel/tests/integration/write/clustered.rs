@@ -73,7 +73,9 @@ async fn test_checkpoint_non_kernel_written_table() {
     let batches_before = test_utils::read_scan(&scan_before, engine.clone()).unwrap();
 
     // Create checkpoint via snapshot.checkpoint()
-    snapshot.checkpoint(engine.as_ref(), None).unwrap();
+    snapshot
+        .checkpoint(engine.as_ref(), &Default::default())
+        .unwrap();
 
     // Read data after checkpoint
     let snapshot_after = Snapshot::builder_for(url.clone())
@@ -298,7 +300,7 @@ async fn test_clustered_table_write_has_stats_parsed(
         get_any_level_column_physical_name(snapshot.schema().as_ref(), &column_name!("name"), cm)?
             .into_inner();
 
-    snapshot.checkpoint(engine.as_ref(), None)?;
+    snapshot.checkpoint(engine.as_ref(), &Default::default())?;
 
     // Read checkpoint parquet directly to verify stats_parsed contains only clustering columns.
     // `ScanBuilder::with_stats(StatsOptions::all())` doesn't support stats_parsed when

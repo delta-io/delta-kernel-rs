@@ -3,11 +3,13 @@
 //! [`SelectedCheckpointType`] describes selected checkpoints and requested writes by V1/V2 format,
 //! independently of the checkpoint write policy.
 //!
-//! If you want an all-in-one API that handles writing the checkpoint, use
-//! [`Snapshot::checkpoint`] instead.
+//! [`Snapshot::checkpoint`] selects V2 when both the feature and policy allow it. Pass a
+//! [`CheckpointMode`] to control reuse and [`V2CheckpointOptions`] to configure layout and naming.
+//! Use [`crate::SnapshotReader::get_checkpoint_summary`] to inspect the selected checkpoint
+//! before a write.
 //!
 //! ## Checkpoint Types and Selection Logic
-//! This API supports two checkpoint types, selected based on table features:
+//! The connector-driven writer selects a checkpoint type based on table features:
 //!
 //! | Table Feature    | Resulting Checkpoint Type                   | Description                                                                                                             |
 //! |------------------|---------------------------------------------|-------------------------------------------------------------------------------------------------------------------------|
@@ -245,7 +247,7 @@ pub(crate) struct WrittenCheckpointInfo {
     pub(crate) last_checkpoint_stats: LastCheckpointHintStats,
     /// Retained Remove actions selected by reconciliation.
     pub(crate) num_remove_files: u64,
-    /// Actual sidecar files written, excluding the main checkpoint file.
+    /// Total sidecar references in this checkpoint.
     pub(crate) num_sidecars: u64,
     /// Sidecar references carried forward without rewriting their parquet files.
     pub(crate) num_reused_sidecars: u64,
@@ -268,54 +270,47 @@ struct CheckpointSchemaContext {
 /// the caller does not provide an explicit hint.
 pub const DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT: usize = 50_000;
 
-/// Specifies the checkpoint format and behavior.
+/// Compatibility types for the existing C checkpoint entry point.
+#[cfg(feature = "internal-api")]
+#[doc(hidden)]
 #[derive(Debug)]
-pub enum CheckpointSpec {
-    /// Write a checkpoint following the V1 spec, the original checkpoint format, without
-    /// sidecar files or checkpoint metadata. See [V1 spec] for more details.
-    ///
-    /// [V1 spec]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#v1-spec
+pub enum LegacyCheckpointSpec {
     V1,
-    /// Write a checkpoint following the V2 spec, which allows putting file actions (`add`
-    /// and `remove`) in sidecar files. Requires the `v2Checkpoint` reader/writer feature.
-    /// See [V2 spec] and [`V2CheckpointConfig::WithSidecar`] for more details.
-    ///
-    /// [V2 spec]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#v2-spec
     V2(V2CheckpointConfig),
 }
 
-/// Configuration for V2 checkpoints.
-///
-/// Note: "File actions" here means `add` and `remove` actions. "Non-file actions" means
-/// the rest (`protocol`, `metaData`, `txn`, etc.).
+#[cfg(feature = "internal-api")]
+#[doc(hidden)]
 #[derive(Debug)]
 pub enum V2CheckpointConfig {
-    /// Write a V2 checkpoint without sidecar files.
     NoSidecar,
-    /// Write a V2 checkpoint with file actions split into [Sidecar Files]. A main
-    /// checkpoint file is written, with one `sidecar` action pointing to each sidecar file.
-    ///
-    /// # Benefits of Sidecars
-    /// - **Read parallelism**: readers can fetch sidecars in parallel.
-    /// - **Smaller main checkpoint**: callers that only need non-file actions (e.g. `protocol`,
-    ///   `metaData`) can skip the sidecars entirely.
-    ///
-    /// # Note
-    /// Sidecars add extra write cost (one parquet file per sidecar).
-    ///
-    /// [Sidecar Files]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#sidecar-files
     WithSidecar {
-        /// Suggested number of file actions per sidecar file. When there are X file actions,
-        /// the number of sidecars will roughly be `X / file_actions_per_sidecar_hint`.
-        ///
-        /// This is a hint, not a strict limit, because file actions are stored in `EngineData`
-        /// batches that cannot be split. For example, if the hint is 99 but a single
-        /// `EngineData` batch contains 100 file actions, all 100 will be written to one sidecar.
-        ///
-        /// When `None`, kernel uses [`DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT`] (50,000) as the
-        /// default.
         file_actions_per_sidecar_hint: Option<usize>,
     },
+}
+
+#[cfg(feature = "internal-api")]
+pub(crate) fn legacy_sidecar_hint(
+    spec: Option<&LegacyCheckpointSpec>,
+    supported: bool,
+) -> KernelResult<Option<usize>> {
+    match spec {
+        Some(LegacyCheckpointSpec::V2(_)) if !supported => Err(KernelError::checkpoint_write(
+            "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
+        )),
+        Some(LegacyCheckpointSpec::V1) if supported => Err(KernelError::unsupported(
+            "Kernel does not support writing V1 checkpoints when the table supports v2Checkpoint",
+        )),
+        Some(LegacyCheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+            file_actions_per_sidecar_hint,
+        })) => match file_actions_per_sidecar_hint {
+            Some(0) => Err(KernelError::checkpoint_write(
+                "file_actions_per_sidecar_hint must be greater than 0",
+            )),
+            hint => Ok(Some(hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT))),
+        },
+        _ => Ok(None),
+    }
 }
 
 /// Schema of the `_last_checkpoint` file
@@ -496,7 +491,7 @@ impl CheckpointWriter {
     /// writer.finalize(&engine, &last_checkpoint_stats)?;
     /// ```
     // Implementation overview:
-    // 1. Determines whether to write a V1 or V2 checkpoint based on `v2Checkpoints` feature
+    // 1. Uses the V1 or V2 schema selected when constructing the writer.
     // 2. Builds a read schema with stats_parsed for COALESCE expressions
     // 3. Reads actions from the log segment and deduplicates via reconciliation
     // 4. Applies stats transforms (COALESCE/drop) to each reconciled batch
@@ -1044,7 +1039,7 @@ pub(crate) fn ensure_standalone_checkpoint_supported(
 /// - `version` (i64, required): Table version number
 /// - `size` (i64, required): Total actions count
 /// - `parts` (i64, optional): Always None for single-file checkpoints
-/// - `sizeInBytes` (i64, optional): Size of checkpoint file in bytes
+/// - `sizeInBytes` (i64, optional): Total bytes including sidecars
 /// - `numOfAddFiles` (i64, optional): Number of Add actions
 /// - `v2Checkpoint` (struct, UUID roots only): File name, root size and modification time
 ///
@@ -1140,7 +1135,7 @@ fn checked_sum_action_counts(left: i64, right: i64) -> KernelResult<i64> {
         .ok_or_else(|| KernelError::checkpoint_write("checkpoint action count overflow"))
 }
 
-/// Verifies that the size the parquet writer reported matches the size the storage layer reports
+/// Verifies that the size the writer reported matches the size the storage layer reports
 /// via `head`, guarding against a truncated or partially-written file. `path` names the file in
 /// the error message.
 fn verify_written_size(path: &Url, written_size: u64, observed_size: u64) -> KernelResult<()> {

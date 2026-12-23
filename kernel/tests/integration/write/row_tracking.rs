@@ -619,7 +619,7 @@ mod row_tracking_preservation {
         );
 
         // === Checkpoint the OPTIMIZE commit ===
-        optimized_snapshot.checkpoint(engine.as_ref(), None)?;
+        optimized_snapshot.checkpoint(engine.as_ref(), &Default::default())?;
         let checkpoint_path = std::path::Path::new(&table_path)
             .join("_delta_log")
             .join(format!("{optimize_version:020}.checkpoint.parquet"));

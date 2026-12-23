@@ -60,7 +60,7 @@ use delta_kernel::arrow::array::{
 };
 use delta_kernel::arrow::buffer::NullBuffer;
 use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema, TimeUnit};
-use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+use delta_kernel::checkpoint::V2CheckpointOptions;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryFromKernel;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
@@ -136,13 +136,10 @@ where
 // LogState
 // ===========================================================================
 
-/// Format kernel uses when writing each checkpoint in a [`LogState`]. Mirrors
-/// kernel's [`CheckpointSpec`], but with a soft-coupling fallback for
-/// cross-product tests: requesting V2 sidecars on a table that doesn't have the
-/// `v2Checkpoint` feature falls back to kernel's default rather than erroring.
+/// File layout preference for tables configured to write V2 checkpoints.
 #[derive(Clone, Debug, Default)]
 pub enum CheckpointFormat {
-    /// Kernel picks V1 or V2-NoSidecar based on the `v2Checkpoint` feature flag.
+    /// Kernel selects V1 or inline V2 from the feature and policy.
     #[default]
     Default,
     /// V2 with sidecar files. Honored only when `v2Checkpoint` is enabled;
@@ -606,6 +603,8 @@ impl FeatureSet {
     pub fn v2_checkpoint(mut self) -> Self {
         self.table_properties
             .push(("delta.feature.v2Checkpoint".into(), "supported".into()));
+        self.table_properties
+            .push(("delta.checkpointPolicy".into(), "v2".into()));
         self
     }
 
@@ -1336,21 +1335,20 @@ impl TestTableBuilder {
         );
         let schema = self.schema;
 
-        // Resolve the checkpoint spec once. `V2WithSidecarsIfEnabled` falls back to
-        // `None` (kernel default: V1 or V2-NoSidecar based on the feature flag) when
-        // the table doesn't enable `v2Checkpoint`.
-        let v2_supported = self
-            .features
-            .expected_features()
-            .contains(&TableFeature::V2Checkpoint);
-        let spec = match self.log_state.checkpoint_format() {
+        let options = match self.log_state.checkpoint_format() {
             CheckpointFormat::V2WithSidecarsIfEnabled {
                 file_actions_per_sidecar_hint,
-            } if v2_supported => Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-                file_actions_per_sidecar_hint: *file_actions_per_sidecar_hint,
-            })),
-            _ => None,
+            } => {
+                let hint = file_actions_per_sidecar_hint
+                    .map(std::num::NonZeroUsize::try_from)
+                    .transpose()
+                    .expect("test sidecar sizing hint must be positive");
+                V2CheckpointOptions::with_sidecars(hint)
+            }
+            CheckpointFormat::Default => V2CheckpointOptions::default(),
         };
+        let checkpoint_spec =
+            delta_kernel::checkpoint::CheckpointSpec::UseCheckpointPolicy(options);
         let checkpoints_at: HashSet<u64> =
             self.log_state.checkpoints_at().iter().copied().collect();
 
@@ -1396,7 +1394,7 @@ impl TestTableBuilder {
             write_crc(&snapshot, engine.as_ref())?;
         }
         if checkpoints_at.contains(&0) {
-            snapshot.checkpoint(engine.as_ref(), spec.as_ref())?;
+            snapshot.checkpoint(engine.as_ref(), &checkpoint_spec)?;
             if hint_state == LastCheckpointHintState::Stale && stale_hint_bytes.is_none() {
                 stale_hint_bytes = Some(read_hint_bytes(&store, &resolved_hint_path).await?);
             }
@@ -1419,7 +1417,7 @@ impl TestTableBuilder {
                 write_crc(&snapshot, engine.as_ref())?;
             }
             if checkpoints_at.contains(&v) {
-                snapshot.checkpoint(engine.as_ref(), spec.as_ref())?;
+                snapshot.checkpoint(engine.as_ref(), &checkpoint_spec)?;
                 if hint_state == LastCheckpointHintState::Stale && stale_hint_bytes.is_none() {
                     stale_hint_bytes = Some(read_hint_bytes(&store, &resolved_hint_path).await?);
                 }

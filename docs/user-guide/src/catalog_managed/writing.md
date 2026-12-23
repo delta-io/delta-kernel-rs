@@ -167,12 +167,13 @@ Once commits are published, you can perform maintenance operations on the publis
 snapshot:
 
 ```rust,ignore
-// Checkpoint the published snapshot. checkpoint() returns
-// (CheckpointWriteResult, SnapshotRef): the first element is an enum reporting
-// whether a checkpoint was written or one already existed, and the second is
-// the snapshot with the updated log segment.
-let (_checkpoint_result, _post_checkpoint_snapshot) =
-    published_snapshot.checkpoint(&engine)?;
+use delta_kernel::checkpoint::CheckpointMode;
+
+let result = published_snapshot.checkpoint(
+    &engine,
+    &delta_kernel::checkpoint::CheckpointSpec::default(),
+)?;
+let post_checkpoint_snapshot = result.snapshot;
 ```
 
 > [!NOTE]

@@ -26,6 +26,36 @@ impl CheckpointMetrics {
         Self(Some(Arc::default()))
     }
 
+    pub(crate) fn work(
+        &self,
+    ) -> (
+        crate::metrics::CheckpointProcessingStats,
+        crate::metrics::CheckpointOutputStats,
+    ) {
+        let Some(counters) = &self.0 else {
+            return Default::default();
+        };
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let time = |counter: &AtomicU64| Duration::from_nanos(load(counter));
+        (
+            crate::metrics::CheckpointProcessingStats {
+                log_tail_input_duration: time(&counters.log_tail_input_duration_ns),
+                checkpoint_input_duration: time(&counters.checkpoint_input_duration_ns),
+                reconciliation_duration: time(&counters.reconciliation_duration_ns),
+                stats_transform_duration: time(&counters.stats_transform_duration_ns),
+                output_preparation_duration: time(&counters.output_preparation_duration_ns),
+                num_actions_from_log_tail: load(&counters.num_actions_from_log_tail),
+                num_actions_from_checkpoint: load(&counters.num_actions_from_checkpoint),
+            },
+            crate::metrics::CheckpointOutputStats {
+                parquet_write_duration: time(&counters.parquet_write_duration_ns),
+                verification_duration: time(&counters.verification_duration_ns),
+                bytes_written: load(&counters.bytes_written),
+                num_sidecars_written: load(&counters.num_sidecars_written),
+            },
+        )
+    }
+
     pub(crate) fn disabled() -> Self {
         Self(None)
     }
