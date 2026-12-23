@@ -1941,6 +1941,528 @@ fn test_interval_scalar_to_array(#[case] scalar: Scalar, #[case] arrow_type: Dat
     assert_eq!(*nulls.data_type(), arrow_type);
 }
 
+#[test]
+fn resolve_file_path_returns_absolute_and_relative_urls() {
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "ignored",
+            DataType::Boolean,
+            true,
+        )])),
+        vec![Arc::new(BooleanArray::from(vec![true]))],
+    )
+    .unwrap();
+    let output_type = KernelDataType::from(schema! {
+        nullable "absolute_path": STRING,
+        nullable "relative_path": STRING,
+    });
+    let expression = Expr::unary(
+        UnaryExpressionOp::ResolveFilePath,
+        Expr::struct_from([lit("s3://bucket/table/"), lit("data/a%20b%25.parquet")]),
+    );
+    let result = evaluate_expression(&expression, &batch, Some(&output_type))
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap()
+        .clone();
+    let absolute_path = result
+        .column_by_name("absolute_path")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let relative_path = result
+        .column_by_name("relative_path")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(
+        absolute_path.value(0),
+        "s3://bucket/table/data/a%20b%25.parquet"
+    );
+    assert_eq!(relative_path.value(0), "data/a%20b%25.parquet");
+
+    let external = Expr::unary(
+        UnaryExpressionOp::ResolveFilePath,
+        Expr::struct_from([lit("s3://bucket/table/"), lit("s3://other/data.parquet")]),
+    );
+    let result = evaluate_expression(&external, &batch, Some(&output_type))
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap()
+        .clone();
+    let absolute_path = result
+        .column_by_name("absolute_path")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let relative_path = result
+        .column_by_name("relative_path")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(absolute_path.value(0), "s3://other/data.parquet");
+    assert!(relative_path.is_null(0));
+
+    let relative_external = Expr::unary(
+        UnaryExpressionOp::ResolveFilePath,
+        Expr::struct_from([lit("s3://bucket/table/"), lit("../outside%20file.parquet")]),
+    );
+    let result = evaluate_expression(&relative_external, &batch, Some(&output_type))
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap()
+        .clone();
+    let absolute_path = result
+        .column_by_name("absolute_path")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let relative_path = result
+        .column_by_name("relative_path")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(absolute_path.value(0), "s3://bucket/outside%20file.parquet");
+    assert!(relative_path.is_null(0));
+
+    let absolute_in_table = Expr::unary(
+        UnaryExpressionOp::ResolveFilePath,
+        Expr::struct_from([
+            lit("s3://bucket/table/"),
+            lit("s3://bucket/table/data/M%C3%BCnchen.parquet"),
+        ]),
+    );
+    let result = evaluate_expression(&absolute_in_table, &batch, Some(&output_type))
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap()
+        .clone();
+    let absolute_path = result
+        .column_by_name("absolute_path")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let relative_path = result
+        .column_by_name("relative_path")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(
+        absolute_path.value(0),
+        "s3://bucket/table/data/M%C3%BCnchen.parquet"
+    );
+    assert_eq!(relative_path.value(0), "data/M%C3%BCnchen.parquet");
+}
+
+#[rstest]
+#[case::encoded_colon(
+    "s3://bucket/table/",
+    "a%3Ab.parquet",
+    "s3://bucket/table/a:b.parquet",
+    Some("a:b.parquet")
+)]
+#[case::raw_colon(
+    "s3://bucket/table/",
+    "a:b.parquet",
+    "s3://bucket/table/a:b.parquet",
+    Some("a:b.parquet")
+)]
+#[case::raw_scheme_like_directory(
+    "s3://bucket/table/",
+    "foo:bar/baz.parquet",
+    "s3://bucket/table/foo:bar/baz.parquet",
+    Some("foo:bar/baz.parquet")
+)]
+#[case::raw_http_prefix(
+    "s3://bucket/table/",
+    "http:foo.parquet",
+    "s3://bucket/table/http:foo.parquet",
+    Some("http:foo.parquet")
+)]
+#[case::file_single_slash(
+    "s3://bucket/table/",
+    "file:/tmp/x.parquet",
+    "file:///tmp/x.parquet",
+    None
+)]
+#[case::url_like_relative(
+    "s3://bucket/table/",
+    "s3%3A//bucket/victim/x.parquet",
+    "s3://bucket/table/s3://bucket/victim/x.parquet",
+    Some("s3://bucket/victim/x.parquet")
+)]
+#[case::dot_colon(
+    "s3://bucket/table/",
+    "./a:b.parquet",
+    "s3://bucket/table/a:b.parquet",
+    Some("a:b.parquet")
+)]
+#[case::nested_colon(
+    "s3://bucket/table/",
+    "data/a:b.parquet",
+    "s3://bucket/table/data/a:b.parquet",
+    Some("data/a:b.parquet")
+)]
+#[case::external(
+    "s3://bucket/table/",
+    "s3://other/data.parquet",
+    "s3://other/data.parquet",
+    None
+)]
+#[case::host_case(
+    "s3://bucket/table/",
+    "S3://Bucket/table/x.parquet",
+    "s3://Bucket/table/x.parquet",
+    Some("x.parquet")
+)]
+#[case::cross_container(
+    "abfss://c1@acct.dfs.core.windows.net/table/",
+    "abfss://c2@acct.dfs.core.windows.net/table/x.parquet",
+    "abfss://c2@acct.dfs.core.windows.net/table/x.parquet",
+    None
+)]
+#[case::cross_container_alias(
+    "abfss://c1@acct.dfs.core.windows.net/table/",
+    "abfs://c2@acct.dfs.core.windows.net/table/x.parquet",
+    "abfs://c2@acct.dfs.core.windows.net/table/x.parquet",
+    None
+)]
+#[case::cross_bucket_alias(
+    "s3://bucket/table/",
+    "s3a://other-bucket/table/x.parquet",
+    "s3a://other-bucket/table/x.parquet",
+    None
+)]
+#[case::parent(
+    "s3://bucket/table/",
+    "../outside%20file.parquet",
+    "s3://bucket/outside%20file.parquet",
+    None
+)]
+#[case::encoded_path_root(
+    "s3://bucket/table|x/",
+    "s3://bucket/table%7Cx/data.parquet",
+    "s3://bucket/table%7Cx/data.parquet",
+    Some("data.parquet")
+)]
+#[case::raw_path_root(
+    "s3://bucket/table%7Cx/",
+    "s3://bucket/table|x/data.parquet",
+    "s3://bucket/table%7Cx/data.parquet",
+    Some("data.parquet")
+)]
+#[case::escape_case(
+    "s3://bucket/table%7cx/",
+    "s3://bucket/table%7Cx/data.parquet",
+    "s3://bucket/table%7Cx/data.parquet",
+    Some("data.parquet")
+)]
+#[case::unicode_escape_case(
+    "s3://bucket/M%C3%BCnchen/",
+    "s3://bucket/M%c3%bcnchen/data.parquet",
+    "s3://bucket/M%C3%BCnchen/data.parquet",
+    Some("data.parquet")
+)]
+#[case::sibling(
+    "s3://bucket/table/",
+    "s3://bucket/table2/x.parquet",
+    "s3://bucket/table2/x.parquet",
+    None
+)]
+#[case::encoded_slash(
+    "s3://bucket/table/",
+    "s3://bucket/table%2Fother/x.parquet",
+    "s3://bucket/table/other/x.parquet",
+    Some("other/x.parquet")
+)]
+#[case::lowercase_encoded_slash(
+    "s3://bucket/table/",
+    "s3://bucket/table%2fother/x.parquet",
+    "s3://bucket/table/other/x.parquet",
+    Some("other/x.parquet")
+)]
+#[case::encoded_slash_within_child(
+    "s3://bucket/table/",
+    "s3://bucket/table/sub%2ffile.parquet",
+    "s3://bucket/table/sub/file.parquet",
+    Some("sub/file.parquet")
+)]
+#[case::same_root("s3://bucket/table/", "s3://bucket/table/", "s3://bucket/table/", None)]
+#[case::opaque_like_filename(
+    "s3://bucket/table/",
+    "s3:opaque",
+    "s3://bucket/table/s3:opaque",
+    Some("s3:opaque")
+)]
+#[case::external_non_utf8(
+    "s3://bucket/table/",
+    "s3://other/%FF.parquet",
+    "s3://other/%FF.parquet",
+    None
+)]
+#[case::sibling_non_utf8(
+    "s3://bucket/table/",
+    "s3://bucket/table2/%FF.parquet",
+    "s3://bucket/table2/%FF.parquet",
+    None
+)]
+fn resolve_file_path_preserves_location_and_membership(
+    #[case] root: &str,
+    #[case] path: &str,
+    #[case] expected_absolute: &str,
+    #[case] expected_relative: Option<&str>,
+) {
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "ignored",
+            DataType::Boolean,
+            true,
+        )])),
+        vec![Arc::new(BooleanArray::from(vec![true]))],
+    )
+    .unwrap();
+    let output_type = KernelDataType::from(schema! {
+        nullable "absolute_path": STRING,
+        nullable "relative_path": STRING,
+    });
+    let expression = Expr::unary(
+        UnaryExpressionOp::ResolveFilePath,
+        Expr::struct_from([lit(root), lit(path)]),
+    );
+    let result = evaluate_expression(&expression, &batch, Some(&output_type)).unwrap();
+    let result = result.as_any().downcast_ref::<StructArray>().unwrap();
+    let absolute = result.column_by_name("absolute_path").unwrap();
+    let absolute = absolute.as_any().downcast_ref::<StringArray>().unwrap();
+    let relative = result.column_by_name("relative_path").unwrap();
+    let relative = relative.as_any().downcast_ref::<StringArray>().unwrap();
+    assert_eq!(absolute.value(0), expected_absolute);
+    assert_eq!(
+        (!relative.is_null(0)).then(|| relative.value(0)),
+        expected_relative
+    );
+}
+
+#[test]
+fn resolve_file_path_rejects_same_authority_scheme_alias() {
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "ignored",
+            DataType::Boolean,
+            true,
+        )])),
+        vec![Arc::new(BooleanArray::from(vec![true]))],
+    )
+    .unwrap();
+    let output_type = KernelDataType::from(schema! {
+        nullable "absolute_path": STRING,
+        nullable "relative_path": STRING,
+    });
+    let expression = Expr::unary(
+        UnaryExpressionOp::ResolveFilePath,
+        Expr::struct_from([
+            lit("s3://bucket/table/"),
+            lit("s3a://bucket/table/x.parquet"),
+        ]),
+    );
+    assert_result_error_with_message(
+        evaluate_expression(&expression, &batch, Some(&output_type)),
+        "different scheme",
+    );
+}
+
+#[rstest]
+#[case::child("s3://bucket/table/%FF.parquet")]
+#[case::encoded_separator("s3://bucket/table%2F%FF.parquet")]
+fn resolve_file_path_rejects_non_utf8_inside_table(#[case] path: &str) {
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "ignored",
+            DataType::Boolean,
+            true,
+        )])),
+        vec![Arc::new(BooleanArray::from(vec![true]))],
+    )
+    .unwrap();
+    let output_type = KernelDataType::from(schema! {
+        nullable "absolute_path": STRING,
+        nullable "relative_path": STRING,
+    });
+    let expression = Expr::unary(
+        UnaryExpressionOp::ResolveFilePath,
+        Expr::struct_from([lit("s3://bucket/table/"), lit(path)]),
+    );
+    assert_result_error_with_message(
+        evaluate_expression(&expression, &batch, Some(&output_type)),
+        "relative URL path is not valid UTF-8",
+    );
+}
+
+#[test]
+fn deletion_vector_path_resolves_absolute_and_inline_descriptors() {
+    use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
+
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "ignored",
+            DataType::Boolean,
+            true,
+        )])),
+        vec![Arc::new(BooleanArray::from(vec![true]))],
+    )
+    .unwrap();
+    let output_type = KernelDataType::from(schema! {
+        nullable "absolute_path": STRING,
+        nullable "relative_path": STRING,
+    });
+    let absolute = DeletionVectorDescriptor::try_new(
+        DeletionVectorStorageType::PersistedAbsolute,
+        "s3://other/dv.bin",
+        Some(0),
+        4,
+        1,
+    )
+    .unwrap();
+    let expression = Expr::unary(
+        UnaryExpressionOp::DeletionVectorPath,
+        Expr::struct_from([lit("s3://bucket/table/"), lit(Scalar::from(absolute))]),
+    );
+    let result = evaluate_expression(&expression, &batch, Some(&output_type))
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap()
+        .clone();
+    let absolute_path = result
+        .column_by_name("absolute_path")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let relative_path = result
+        .column_by_name("relative_path")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(absolute_path.value(0), "s3://other/dv.bin");
+    assert!(relative_path.is_null(0));
+
+    let relative = DeletionVectorDescriptor::try_new(
+        DeletionVectorStorageType::PersistedRelative,
+        "ab^-aqEH.-t@S}K{vb[*k^",
+        Some(0),
+        4,
+        1,
+    )
+    .unwrap();
+    let expression = Expr::unary(
+        UnaryExpressionOp::DeletionVectorPath,
+        Expr::struct_from([lit("s3://bucket/table/"), lit(Scalar::from(relative))]),
+    );
+    let result = evaluate_expression(&expression, &batch, Some(&output_type))
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap()
+        .clone();
+    let absolute_path = result
+        .column_by_name("absolute_path")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let relative_path = result
+        .column_by_name("relative_path")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(
+        absolute_path.value(0),
+        "s3://bucket/table/ab/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin"
+    );
+    assert_eq!(
+        relative_path.value(0),
+        "ab/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin"
+    );
+
+    let inline = DeletionVectorDescriptor::try_new(
+        DeletionVectorStorageType::Inline,
+        "inline-bytes",
+        None,
+        12,
+        1,
+    )
+    .unwrap();
+    let expression = Expr::unary(
+        UnaryExpressionOp::DeletionVectorPath,
+        Expr::struct_from([lit("s3://bucket/table/"), lit(Scalar::from(inline))]),
+    );
+    let result = evaluate_expression(&expression, &batch, Some(&output_type))
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap()
+        .clone();
+    let absolute_path = result
+        .column_by_name("absolute_path")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert!(absolute_path.is_null(0));
+}
+
+#[test]
+fn deletion_vector_path_rejects_malformed_descriptors() {
+    use crate::actions::deletion_vector::DeletionVectorDescriptor;
+    use crate::schema::ToSchema as _;
+
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "ignored",
+            DataType::Boolean,
+            true,
+        )])),
+        vec![Arc::new(BooleanArray::from(vec![true]))],
+    )
+    .unwrap();
+    let output_type = KernelDataType::from(schema! {
+        nullable "absolute_path": STRING,
+        nullable "relative_path": STRING,
+    });
+    let descriptor = Scalar::Struct(
+        StructData::try_new(
+            Arc::new(DeletionVectorDescriptor::to_schema()),
+            vec![
+                "invalid".into(),
+                "path".into(),
+                Scalar::null(KernelDataType::INTEGER),
+                4.into(),
+                1i64.into(),
+            ],
+        )
+        .unwrap(),
+    );
+    let expression = Expr::unary(
+        UnaryExpressionOp::DeletionVectorPath,
+        Expr::struct_from([lit("s3://bucket/table/"), lit(descriptor)]),
+    );
+    assert!(evaluate_expression(&expression, &batch, Some(&output_type)).is_err());
+}
+
 #[cfg(feature = "geo-type-in-dev")]
 #[rstest]
 #[case(geometry_type("EPSG:4326"))]

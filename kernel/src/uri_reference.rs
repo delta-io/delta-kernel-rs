@@ -13,6 +13,9 @@
 
 use std::borrow::Cow;
 
+#[cfg(feature = "default-engine-base")]
+use url::Url;
+
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::path_encoding::uri_decode_path;
 use crate::path_encoding::uri_encode_path;
@@ -51,6 +54,32 @@ pub(crate) fn uri_decode_location(location: &str) -> Option<Cow<'_, str>> {
     Some(with_prefix(location, prefix, path, uri_decode_path(path)?))
 }
 
+/// Returns whether two hierarchical URLs have the same scheme and authority.
+#[cfg(feature = "default-engine-base")]
+pub(crate) fn same_url_authority(left: &Url, right: &Url) -> bool {
+    same_authority_components(left, right) && left.scheme() == right.scheme()
+}
+
+/// Returns whether hierarchical URLs have equal authorities but different schemes.
+#[cfg(feature = "default-engine-base")]
+pub(crate) fn same_authority_except_scheme(left: &Url, right: &Url) -> bool {
+    same_authority_components(left, right) && left.scheme() != right.scheme()
+}
+
+#[cfg(feature = "default-engine-base")]
+fn same_authority_components(left: &Url, right: &Url) -> bool {
+    let same_host = match (left.host_str(), right.host_str()) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        (None, None) => true,
+        _ => false,
+    };
+    !left.cannot_be_a_base()
+        && !right.cannot_be_a_base()
+        && left.username() == right.username()
+        && left.password() == right.password()
+        && same_host
+        && left.port_or_known_default() == right.port_or_known_default()
+}
 /// Splits `location` into its `scheme:[//authority]` prefix, empty for a relative reference, and
 /// the path that follows. The authority, when present, ends at the next `/`.
 fn split_prefix(location: &str) -> (&str, &str) {
@@ -100,6 +129,34 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "default-engine-base")]
+    #[rstest]
+    #[case::host_case("S3://Bucket/table/", "s3://bucket/table/x", true, false)]
+    #[case::scheme("s3://bucket/table/", "s3a://bucket/table/x", false, true)]
+    #[case::container(
+        "abfss://c1@acct.dfs.core.windows.net/table/",
+        "abfss://c2@acct.dfs.core.windows.net/table/x",
+        false,
+        false
+    )]
+    #[case::different_scheme_and_container(
+        "abfss://c1@acct.dfs.core.windows.net/table/",
+        "abfs://c2@acct.dfs.core.windows.net/table/x",
+        false,
+        false
+    )]
+    #[case::different_host("s3://bucket/table/", "s3a://other/table/x", false, false)]
+    fn url_authority_comparison(
+        #[case] left: &str,
+        #[case] right: &str,
+        #[case] same: bool,
+        #[case] alias: bool,
+    ) {
+        let left = Url::parse(left).unwrap();
+        let right = Url::parse(right).unwrap();
+        assert_eq!(same_url_authority(&left, &right), same);
+        assert_eq!(same_authority_except_scheme(&left, &right), alias);
+    }
     #[rstest]
     #[case::single_char("s3://b/a", Some(2))]
     #[case::compound("git+ssh://host/repo", Some(7))]
