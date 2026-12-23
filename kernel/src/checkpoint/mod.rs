@@ -248,12 +248,6 @@ pub(crate) struct WrittenCheckpointInfo {
     pub(crate) num_sidecars: u64,
 }
 
-/// Verified sidecar metadata and non-file actions buffered for the checkpoint root.
-struct CheckpointRootParts {
-    sidecar_metadata: Vec<(String, FileMeta)>,
-    non_file_action_batches: Vec<Box<dyn EngineData>>,
-}
-
 /// Schemas and configs needed for building the checkpoint read/output schemas.
 #[derive(Debug, Clone)]
 struct CheckpointSchemaContext {
@@ -539,7 +533,6 @@ impl CheckpointWriter {
     ) -> KernelResult<WrittenCheckpointInfo> {
         let (data_iter, output_schema) =
             self.checkpoint_data_with_schema(engine, metrics.clone())?;
-        let iter_state = data_iter.state();
         let root_parts = self.write_sidecars(
             engine,
             file_actions_per_sidecar_hint,
@@ -547,7 +540,7 @@ impl CheckpointWriter {
             output_schema.clone(),
             &metrics,
         )?;
-        self.write_checkpoint_root(engine, iter_state, output_schema, root_parts, &metrics)
+        self.write_checkpoint_root(engine, output_schema, root_parts, &metrics)
     }
 
     /// Writes a checkpoint without sidecars, will automatically choose V1 or V2
@@ -585,8 +578,7 @@ impl CheckpointWriter {
         )
     }
 
-    /// Returns the reconciled action stream and its output schema. For V2 checkpoints, the
-    /// stream ends with a `checkpointMetadata` action.
+    /// Returns the reconciled action stream and its output schema.
     fn checkpoint_data_with_schema(
         &self,
         engine: &dyn Engine,
@@ -601,7 +593,8 @@ impl CheckpointWriter {
     }
 
     /// Filters out superseded and expired actions across batches and transforms the remaining
-    /// actions to match the checkpoint output schema.
+    /// actions to match the checkpoint output schema. For V2 checkpoints, appends a
+    /// `checkpointMetadata` action to the stream.
     fn reconcile_checkpoint_actions(
         &self,
         engine: &dyn Engine,
@@ -678,6 +671,7 @@ impl CheckpointWriter {
         ))
     }
 
+    /// Writes Adds and Removes to sidecars and buffers non-file actions for the checkpoint root.
     fn write_sidecars(
         &self,
         engine: &dyn Engine,
@@ -686,6 +680,7 @@ impl CheckpointWriter {
         output_schema: SchemaRef,
         metrics: &CheckpointMetrics,
     ) -> KernelResult<CheckpointRootParts> {
+        let iter_state = data_iter.state();
         let splitter = SidecarSplitter::new_mut_shared(
             data_iter,
             engine.evaluation_handler().as_ref(),
@@ -728,13 +723,14 @@ impl CheckpointWriter {
         Ok(CheckpointRootParts {
             sidecar_metadata,
             non_file_action_batches,
+            iter_state,
         })
     }
 
+    /// Writes the checkpoint root with the buffered non-file actions and one reference per sidecar.
     fn write_checkpoint_root(
         &self,
         engine: &dyn Engine,
-        iter_state: Arc<ActionReconciliationIteratorState>,
         output_schema: SchemaRef,
         root_parts: CheckpointRootParts,
         metrics: &CheckpointMetrics,
@@ -742,6 +738,7 @@ impl CheckpointWriter {
         let CheckpointRootParts {
             sidecar_metadata,
             non_file_action_batches,
+            iter_state,
         } = root_parts;
 
         // Create sidecar action rows for the main checkpoint file. Each row populates only
@@ -933,6 +930,13 @@ pub(crate) fn create_last_checkpoint_data(
             add_actions_counter.into(),
         ]],
     )
+}
+
+/// Inputs to the checkpoint root writer after the sidecar writer drains the action stream.
+struct CheckpointRootParts {
+    sidecar_metadata: Vec<(String, FileMeta)>,
+    non_file_action_batches: Vec<Box<dyn EngineData>>,
+    iter_state: Arc<ActionReconciliationIteratorState>,
 }
 
 /// Writes one sidecar file. Returns `None` if the splitter yielded no rows for this sidecar.
