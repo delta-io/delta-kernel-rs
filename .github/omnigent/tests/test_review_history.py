@@ -407,13 +407,13 @@ class ReviewHistoryTest(unittest.TestCase):
         history = format_review_history(_comments("**Nit1** Broken example.\n" + example))
         self.assertIn(example, history.text)
 
-    def test_identical_claims_on_different_lines_survive_conversation_fallback(self):
+    def test_identical_claims_on_different_lines_survive_file_fallback(self):
         # GIVEN: Neither changed line has an inline anchor in the fixture patch.
         github = FakeGitHub()
         entries = [dict(finding(f"Blocker{i}", line=line), side="LEFT")
                    for i, line in enumerate((77, 98), 1)]
         publish(github, publication_findings(entries, "incremental"))
-        bodies = [item["body"].removeprefix(BOT_MARKER).lstrip() for item in github.issues
+        bodies = [item["body"].removeprefix(BOT_MARKER).lstrip() for item in github.inline
                   if "ai-review-finding" in item["body"]]
         self.assertEqual(len(bodies), 2)
 
@@ -458,7 +458,7 @@ class ReviewHistoryTest(unittest.TestCase):
                 assessment=f"Assessment {run}.",
             )
         document = _comments(
-            *(item["body"].removeprefix(BOT_MARKER).lstrip() for item in github.issues)
+            *(item["body"].removeprefix(BOT_MARKER).lstrip() for item in github.issues + github.inline)
         )
         nodes = document["data"]["repository"]["pullRequest"]["comments"]["nodes"]
         for node in nodes:

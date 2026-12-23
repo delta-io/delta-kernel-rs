@@ -1427,7 +1427,7 @@ jobs:
             --trusted-bot-logins /tmp/trusted_bot_logins.json \
             --output /tmp/publication_record.json
           clean_review="$(
-            jq -r '(.complete == true) and ((.errors // []) | length == 0) and (((.findings // []) | map(select(.severity != "Nit")) | length) == 0)' \
+            jq -r '(.complete == true) and ((.errors // []) | length == 0) and (((.findings // []) | map(select(.severity != "Nit" and .severity != "Question")) | length) == 0)' \
               /tmp/publication_record.json
           )"
           if [ -n "${GITHUB_OUTPUT:-}" ]; then

@@ -10,7 +10,8 @@ from markdown_utils import markdown_lines
 
 
 FINDING_SEVERITIES = {"Blocker": "Blocker", "ShouldFix": "Should Fix", "Nit": "Nit"}
-_FINDING_ID = re.compile(rf"({'|'.join(FINDING_SEVERITIES)})([1-9][0-9]*)")
+FINDING_LABELS = {**FINDING_SEVERITIES, "Question": "Question"}
+_FINDING_ID = re.compile(rf"({'|'.join(FINDING_LABELS)})([1-9][0-9]*)")
 BOT_MARKER = "<!-- ai-review-bot -->"
 OUT_OF_SCOPE_START = "<!-- ai-review-out-of-scope-start -->"
 OUT_OF_SCOPE_END = "<!-- ai-review-out-of-scope-end -->"
@@ -111,7 +112,7 @@ def parse_finding_id(finding_id: object) -> tuple[str, str]:
     match = _FINDING_ID.fullmatch(finding_id) if isinstance(finding_id, str) else None
     if match is None:
         raise ValueError("Invalid finding ID")
-    return FINDING_SEVERITIES[match[1]], match[2]
+    return FINDING_LABELS[match[1]], match[2]
 
 
 def finding_label(finding_id: str) -> str:
@@ -199,6 +200,8 @@ def format_review_summary(
     counts = Counter(finding["severity"] for finding in confirmed)
     headline = f"**{_finding_counts(counts)}**" if counts_available else "Finding counts unavailable."
     parts = [BOT_MARKER, f"## {AI_REVIEW_TITLE}", headline]
+    if counts_available and (questions := counts["Question"]):
+        parts.append(f"**{questions} Question{'s' if questions != 1 else ''}**")
     if errors:
         parts.append("Publication incomplete: " + " ".join(dict.fromkeys(errors)))
     parts.append(
@@ -222,7 +225,6 @@ def format_review_summary(
             + "\n".join(rows)
             + "\n\n</details>"
         )
-    # Mark even an empty section so headings in the assessment stay in scope for the verifier.
     parts.append(f"{OUT_OF_SCOPE_START}\n\n{out_of_scope.strip()}\n\n{OUT_OF_SCOPE_END}")
     checks_url = checks_url or run_url
     parts.append(

@@ -121,7 +121,7 @@ Inspect the logs even if the run fails:
 - On the actual reviewed commit, find the `AI Review Summary` check whose summary links to this
   run. Verify its report or expected diagnostic; a neutral conclusion alone proves neither.
 
-Inspect the main Conversation comment and each finding's inline thread or Conversation fallback.
+Inspect the main Conversation comment and each finding's line or file-level thread.
 Match run URLs, timestamps, commit and comment IDs to this run. Compare the findings with the
 expected result, including fallback behavior and duplicate suppression. The main comment must
 link to confirmed finding comments; check logs for publication errors. See

@@ -30,8 +30,8 @@ _MARKER = re.compile(
     r"(?P<location>Location: `[^\n]+` \([^\n]+\)\n\n)?"
 )
 _FINDING_PREFIX = re.compile(
-    r"^\*\*(?:\[(Blocker|Should Fix|Nit)\s+[1-9][0-9]*\]|"
-    r"(Blocker|ShouldFix|Nit|[BN])[1-9][0-9]*)\*\*\s*", re.I
+    r"^\*\*(?:\[(Blocker|Should Fix|Nit|Question)\s+[1-9][0-9]*\]|"
+    r"(Blocker|ShouldFix|Nit|Question|[BN])[1-9][0-9]*)\*\*\s*", re.I
 )
 
 
@@ -253,10 +253,10 @@ def _history_entries(document: Any, trusted: Collection[str]) -> tuple[list[_Ent
             category = "unclassified"
             if label:
                 first = (label[1] or label[2])[0].lower()
-                category = {"b": "blocker", "s": "should_fix", "n": "nit"}[first]
+                category = {"b": "blocker", "s": "should_fix", "n": "nit", "q": "unclassified"}[first]
             location = (marker and marker["location"]) or ""
             path = record.get("path")
-            if isinstance(path, str):
+            if not location and isinstance(path, str):
                 lines = []
                 for key, name in (("line", "historical"), ("originalLine", "original")):
                     number = record.get(key)

@@ -911,6 +911,43 @@ class FinalReviewTest(unittest.TestCase):
         return gate.verification_problems(
             comments, self.EVIDENCE, [base | decision for decision in decisions])
 
+    def test_answer_requires_a_later_substantive_human_reply_on_the_question(self):
+        # GIVEN: A trusted question about the old public API.
+        question = self.code_finding(1, "Question1")
+        answer = self.entry(2, "inline", author_type="User", in_reply_to_id=1,
+                            body="The templates were only exported within their module.")
+        decisions = [{"id": "inline-1", "status": "answered", "evidence_comment_id": "inline-2"},
+                     {"id": "inline-2", "status": "no_request"}]
+
+        # WHEN: The model cites an answer, validate both the request and its reply.
+        self.assertEqual(self.problems([question, answer], *decisions), [])
+
+        # THEN: Neither a code finding, a spoof nor an unrelated answer qualifies.
+        for request, reply in (
+            (self.code_finding(1), answer), (dict(question, author_type="User"), answer),
+            (question, dict(answer, body="Done")), (question, dict(answer, in_reply_to_id=7)),
+            (question, dict(answer, author_type="Bot")),
+        ):
+            self.assertTrue(self.problems([request, reply], *decisions))
+        self.assertTrue(self.problems([answer, question], *decisions))
+        self.assertTrue(self.problems([question], {"id": "inline-1", "status": "no_request"}))
+
+    def test_file_thread_requires_the_declared_pr_text_evidence(self):
+        # GIVEN: A description request uses a changed file as its discussion location.
+        thread = self.code_finding(1, "Nit1")
+        thread["path"] = "lib.rs"
+        thread["body"] = thread["body"].replace('{"head_sha"', '{"target": "description", "head_sha"')
+        fixed = {"id": "inline-1", "status": "fixed", "source": "description",
+                 "quote": "Retries are now bounded."}
+
+        # WHEN: The description contains the requested clarification.
+        self.assertEqual(self.problems([thread], fixed), [])
+
+        # THEN: Wrong evidence, missing text and copied markers fail.
+        self.assertTrue(self.problems([thread], dict(fixed, source="title", quote="fix: return errors")))
+        self.assertTrue(self.problems([thread], dict(fixed, quote="A missing line.")))
+        self.assertTrue(self.problems([dict(thread, author_type="User")], fixed))
+
     def test_inline_file_feedback_cannot_be_fixed_by_title_or_description(self):
         inline = self.entry(1, "inline", path="lib.rs", line=3)
         review = self.entry(2)
@@ -1025,25 +1062,22 @@ class FinalReviewTest(unittest.TestCase):
                                "evidence_comment_id": "conversation-11"})
         self.assertEqual(found, [])
 
-    def test_out_of_scope_notes_in_the_ai_summary_are_not_sent_to_the_verifier(self):
-        summary = self.ai_review(tail="## Out of scope / existing issues\n\n### [Blocker 9] Old\n"
-                                       "Pre-existing panic.\n")
-        assert "Pre-existing panic." in summary["body"]
-        sent = []
-        def capture(disc, patch_text):
-            sent.append(disc)
-        with patch.object(gate, "assess", side_effect=capture), \
-             patch.object(gate, "read_comments", return_value=[summary]), \
-             patch.object(gate, "unresolved_threads", return_value=[]), \
-             patch.object(gate.GitHub, "read", return_value={
-                 "state": "open", "draft": False, "head": {"sha": HEAD}, "base": {"sha": BASE},
-                 "title": "t", "body": "b"}), \
-             patch.object(Path, "read_text", lambda path: self.PATCH_TEXT), \
-             contextlib.redirect_stdout(io.StringIO()):
-            gate.verify("o/r", "7", HEAD, BASE)
-        self.assertNotIn("Pre-existing panic.", sent[0]["comments"][0]["body"])
-        self.assertIn("Pre-existing panic.", summary["body"])
-        self.assertEqual(sent[0]["comments"][0]["id"], summary["id"])
+    def test_only_trusted_summaries_and_legacy_bot_findings_are_excluded(self):
+        # GIVEN: A zero-finding assessment asks for confirmation, as on PR 4705.
+        summary = self.ai_review(100, tail="Can you confirm whether crate-root paths existed?")
+        spoof = self.ai_review(101, author="mallory")
+        thread = self.code_finding(7, "Question1")
+        legacy = dict(self.code_finding(8, "Nit2"), id="conversation-7981560203")
+        human = dict(legacy, id="conversation-9", author_type="User")
+        comments = [summary, spoof, thread, legacy, human]
+
+        # WHEN: Every thread is resolved.
+        outputs, _, assess = self.verify_with(comments=comments)
+
+        # THEN: Summary prose cannot block, but the approval still pins the whole discussion.
+        self.assertEqual(assess.call_args.args[0]["comments"], [spoof, thread, human])
+        self.assertEqual(outputs["fingerprint"], gate.fingerprint({
+            "title": "fix: title", "body": "body", "comments": comments}))
 
     # === Same-head metadata-only reviews ===
 
@@ -1392,6 +1426,8 @@ class FinalReviewTest(unittest.TestCase):
                 ("0/0/0 complete", {"complete": True, "findings": [], "errors": []}, "true"),
                 ("0/0/1 nit only", {"complete": True, "findings": [{"severity": "Nit"}],
                                     "errors": []}, "true"),
+                ("question", {"complete": True, "findings": [{"severity": "Question"}],
+                              "errors": []}, "true"),
                 ("1 blocker", {"complete": True, "findings": [{"severity": "Blocker"}],
                                "errors": []}, "false"),
                 ("1 should fix", {"complete": True, "findings": [{"severity": "Should Fix"}],
