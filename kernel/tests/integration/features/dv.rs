@@ -308,6 +308,8 @@ async fn test_write_deletion_vectors_end_to_end(
             .map(Ok),
         &state,
     )?;
+    // An empty scan between updates must leave the staged files and their schema intact.
+    helper.update_deletion_vectors(&mut txn, HashMap::new(), std::iter::empty(), &state)?;
     helper.update_deletion_vectors(
         &mut txn,
         dv_map2,

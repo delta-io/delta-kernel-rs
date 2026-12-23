@@ -1265,7 +1265,8 @@ pub fn test_read(
 ///
 /// ```ignore
 /// let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-/// let (result, state) = insert_data(&helper, snapshot, &engine, vec![Arc::new(Int32Array::from(vec![1]))]).await?;
+/// let ids = Arc::new(Int32Array::from(vec![1]));
+/// let (result, _) = insert_data(&helper, snapshot, &engine, vec![ids]).await?;
 /// result.unwrap_committed();
 /// ```
 pub async fn insert_data<M: TransactionTestHelper, E: TaskExecutor>(

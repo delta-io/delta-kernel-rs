@@ -728,15 +728,20 @@ async fn test_add_file_reversed_optional_columns(
         nullable CLUSTERING_PROVIDER_NAME: STRING,
         nullable TAGS_NAME: { STRING => nullable STRING },
     };
-    let columns = schema
-        .fields()
-        .map(|field| {
-            ArrayData::try_new(
-                ArrayType::new(field.data_type().clone(), true),
-                [Scalar::Null(field.data_type().clone())],
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let tags_type = MapType::new(DataType::STRING, DataType::STRING, true);
+    let columns = vec![
+        ArrayData::try_new(
+            ArrayType::new(DataType::STRING, true),
+            [Scalar::from("liquid")],
+        )?,
+        ArrayData::try_new(
+            ArrayType::new(tags_type.clone(), true),
+            [Scalar::Map(MapData::try_new(
+                tags_type,
+                [("key", "value")],
+            )?)],
+        )?,
+    ];
     let metadata = ArrowEngineData::new(add_files_metadata).append_columns(schema, columns)?;
     helper.stage_file_additions(&mut txn, metadata, &state)?;
     let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state);
@@ -745,8 +750,8 @@ async fn test_add_file_reversed_optional_columns(
         let version = result?.unwrap_post_commit_snapshot().version();
         let adds = read_actions_from_commit(&table_url, version, "add")?;
         assert_eq!(adds.len(), 1);
-        assert!(adds[0].get("clusteringProvider").is_none());
-        assert!(adds[0].get("tags").is_none());
+        assert_eq!(adds[0]["clusteringProvider"], json!("liquid"));
+        assert_eq!(adds[0]["tags"], json!({"key": "value"}));
     } else {
         assert_result_error_with_message(
             result,

@@ -172,7 +172,7 @@ fn read_all(snapshot: &SnapshotRef, engine: &TestEngine) -> Result<Vec<RecordBat
 fn cm_table<M: TransactionTestHelper>(
     helper: &M,
     table_path: &str,
-    engine: &dyn Engine,
+    engine: &DefaultEngine<TokioBackgroundExecutor>,
     cm_mode: &str,
     extra_properties: &[(&str, &str)],
 ) -> Result<SnapshotRef> {

@@ -74,7 +74,15 @@ fn dv_updates_require_enablement(helper: impl TransactionTestHelper) -> delta_ke
         engine.as_ref(),
     )?;
     let path = "data.parquet";
-    let metadata = add_file_metadata(&create, vec![(path, 10, 1, Some(3))])?;
+    let metadata = add_file_metadata(
+        &create,
+        vec![(
+            path,
+            10,      /* file_size */
+            1,       /* mod_time */
+            Some(3), /* num_records */
+        )],
+    )?;
     helper.stage_file_additions(&mut create, metadata, &state)?;
     let snapshot = helper
         .commit(create, engine.as_ref(), &FileSystemCommitter, &state)?
