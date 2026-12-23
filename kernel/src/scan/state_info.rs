@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use tracing::{Level, debug, enabled, trace, warn};
+use tracing::{Level, debug, enabled, trace};
 use url::Url;
 
 use crate::actions::NULL_COUNT;
@@ -28,7 +28,7 @@ use crate::{Error, KernelError, KernelResult, PredicateRef, Result, StructField}
 /// predicate. `output` excludes predicate-only fields. For example, when the consumer requests
 /// `name` stats and the predicate is `id > 400`, `read` contains `id` and `name`, while `output`
 /// contains only `name`.
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct ResolvedPhysicalStatsSchemas {
     /// Schema Kernel reads and parses before data skipping.
     read: SchemaRef,
@@ -123,17 +123,10 @@ pub(crate) struct StateInfo {
     /// Physical leaf paths eligible for data skipping.
     ///
     /// This combines the table's indexed columns with caller-requested columns and gates which
-    /// predicate references may use stats. It can be broader than
-    /// [`Self::requested_physical_stats_columns`], which preserves the caller's selection for
+    /// predicate references may use stats. It can be broader than the caller's selection for
     /// `stats_parsed` output. Empty when neither a physical predicate nor struct statistics
     /// require it.
     pub(crate) eligible_physical_stats_columns: HashSet<ColumnName>,
-    /// Caller-requested physical stats columns used for data skipping and `stats_parsed` output.
-    /// `Columns` resolves names strictly; `All` resolves them best-effort.
-    pub(crate) requested_physical_stats_columns: Vec<ColumnName>,
-    /// Whether the table is catalog-managed, used to label scan metric events. Converted to a
-    /// [`TableType`](crate::metrics::TableType) at event construction.
-    pub(crate) is_catalog_managed: bool,
     /// When set, log replay does not build per-file transform expressions:
     /// `parse_partition_values` and `get_transform_expr` are skipped and every
     /// `ScanMetadata::scan_file_transforms` entry is left `None`. `transform_spec` is retained
@@ -256,7 +249,7 @@ fn build_data_skipping_schemas(
     // separately requested some other set of columns. Union predicate refs into the stats schema
     // so it serves both. Unresolvable refs (e.g. a predicate typo) are dropped here.
     let predicate_refs_physical =
-        resolve_physical_columns(table_configuration, predicate_column_names_logical);
+        table_configuration.resolve_physical_columns(predicate_column_names_logical, true);
 
     // A stats schema with only `numRecords` and `tightBounds` (the bookkeeping fields the stats
     // schema builder always emits) has nothing to prune by. Return `None` in that case so the
@@ -267,11 +260,15 @@ fn build_data_skipping_schemas(
     let build_stats_schema = |required: Option<&[ColumnName]>,
                               requested: Option<&[ColumnName]>|
      -> KernelResult<Option<SchemaRef>> {
+        // Collation bounds alone never yield a stats schema (see the `nullCount` check below).
+        let collation_stats =
+            table_configuration.physical_collation_stats(&stats.collation_stats, true);
         let builder = table_configuration
             .stats_schema_builder()
             .with_required_physical_columns(required)
             .with_requested_physical_columns(requested)
-            .with_variant_min_max(stats.variant_min_max);
+            .with_variant_min_max(stats.variant_min_max)
+            .with_collation_stats(&collation_stats);
         #[cfg(feature = "geo-type-in-dev")]
         let builder = builder.with_geometry_min_max(stats.geometry_min_max);
         let stats_schema = builder.build()?;
@@ -303,44 +300,6 @@ fn build_data_skipping_schemas(
         (_, _) => None,
     };
     Ok((stats_schema, predicate_partition_schema))
-}
-
-/// Resolves logical column names best-effort, warning and omitting names that cannot be resolved.
-/// Used for predicate references.
-fn resolve_physical_columns(
-    table_configuration: &TableConfiguration,
-    logical: &[ColumnName],
-) -> Vec<ColumnName> {
-    resolve_physical_columns_with_warnings(table_configuration, logical, true)
-}
-
-fn resolve_physical_columns_without_warnings(
-    table_configuration: &TableConfiguration,
-    logical: &[ColumnName],
-) -> Vec<ColumnName> {
-    // The output-schema resolver reports unresolved extra-indexed columns once.
-    resolve_physical_columns_with_warnings(table_configuration, logical, false)
-}
-
-fn resolve_physical_columns_with_warnings(
-    table_configuration: &TableConfiguration,
-    logical: &[ColumnName],
-    warn_on_error: bool,
-) -> Vec<ColumnName> {
-    let logical_schema = table_configuration.logical_schema();
-    let column_mapping_mode = table_configuration.column_mapping_mode();
-    logical
-        .iter()
-        .filter_map(|col| {
-            get_any_level_column_physical_name(&logical_schema, col, column_mapping_mode)
-                .inspect_err(|e| {
-                    if warn_on_error {
-                        warn!("Failed to resolve physical name for stats column {col}: {e}");
-                    }
-                })
-                .ok()
-        })
-        .collect()
 }
 
 /// Resolves every logical column name to its physical name.
@@ -553,7 +512,8 @@ impl StateInfo {
         // `Columns` is strict; `AllIndexed` treats extra-indexed names as best-effort hints.
         let requested_physical_stats_columns: Vec<ColumnName> = match &stats.struct_stats {
             StructStats::AllIndexed { extra_indexed } => {
-                resolve_physical_columns_without_warnings(table_configuration, extra_indexed)
+                // The output-schema resolver reports unresolved extra-indexed columns once.
+                table_configuration.resolve_physical_columns(extra_indexed, false)
             }
             StructStats::Columns { requested } => {
                 resolve_physical_columns_strict(table_configuration, requested)?
@@ -674,8 +634,6 @@ impl StateInfo {
             physical_stats_schemas,
             physical_partition_schema,
             eligible_physical_stats_columns,
-            requested_physical_stats_columns,
-            is_catalog_managed: table_configuration.is_catalog_managed(),
             skip_row_transforms: false,
             dv_normalization_root: table_configuration.dv_normalization_root(),
         })

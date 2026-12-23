@@ -92,6 +92,11 @@ pub enum FFIKernelError {
     UnsupportedFileUriError = 57,
     UnsupportedReferencedFilePathError = 58,
     OriginalCommitsUnavailable = 59,
+    StatsValidationError = 60,
+    /// A catalog operation failed or returned an invalid response.
+    CatalogError = 61,
+    /// A later commit file proves a gap in the commit sequence.
+    CommitVersionGap = 62,
 }
 
 impl From<KernelError> for FFIKernelError {
@@ -111,6 +116,7 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::Extract(..) => FFIKernelError::ExtractError,
             KernelError::Generic(_) => FFIKernelError::GenericError,
             KernelError::GenericError { .. } => FFIKernelError::GenericError,
+            KernelError::CatalogError { .. } => FFIKernelError::CatalogError,
             KernelError::CommitRange(_) => FFIKernelError::CommitRangeError,
             KernelError::MaxCatalogVersion(_) => FFIKernelError::MaxCatalogVersionError,
             KernelError::LogTailVersionsNotContiguous { .. } => FFIKernelError::InvalidLogSegment,
@@ -129,6 +135,7 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::MissingData(_) => FFIKernelError::MissingDataError,
             KernelError::EmptyLog => FFIKernelError::EmptyLogError,
             KernelError::MissingVersion(_) => FFIKernelError::MissingVersionError,
+            KernelError::CommitVersionGap { .. } => FFIKernelError::CommitVersionGap,
             KernelError::OriginalCommitsUnavailable { .. } => {
                 FFIKernelError::OriginalCommitsUnavailable
             }
@@ -181,6 +188,7 @@ impl From<&KernelError> for FFIKernelError {
             }
             KernelError::InvalidCheckpoint(_) => FFIKernelError::InvalidCheckpoint,
             KernelError::Schema(_) => FFIKernelError::SchemaError,
+            KernelError::StatsValidation(_) => FFIKernelError::StatsValidationError,
             KernelError::InvalidTransactionState(_) => FFIKernelError::InvalidTransactionStateError,
             KernelError::LogHistory(_) => FFIKernelError::LogHistoryError,
             KernelError::Cancelled => FFIKernelError::CancelledError,
@@ -338,6 +346,9 @@ impl From<EngineExecError> for KernelError {
             FFIKernelError::CheckpointWriteError => KernelError::CheckpointWrite(message),
             FFIKernelError::EngineDataTypeError => KernelError::EngineDataType(message),
             FFIKernelError::GenericError => KernelError::Generic(message),
+            FFIKernelError::CatalogError => KernelError::CatalogError {
+                source: message.into(),
+            },
             FFIKernelError::CommitRangeError => KernelError::CommitRange(message),
             FFIKernelError::MaxCatalogVersionError => KernelError::MaxCatalogVersion(message),
             FFIKernelError::InternalError => KernelError::InternalError(message),
@@ -375,6 +386,7 @@ impl From<EngineExecError> for KernelError {
             FFIKernelError::UnsupportedError => KernelError::Unsupported(message),
             FFIKernelError::InvalidCheckpoint => KernelError::InvalidCheckpoint(message),
             FFIKernelError::SchemaError => KernelError::Schema(message),
+            FFIKernelError::StatsValidationError => KernelError::StatsValidation(message),
             FFIKernelError::InvalidTransactionStateError => {
                 KernelError::InvalidTransactionState(message)
             }
@@ -412,6 +424,7 @@ impl From<EngineExecError> for KernelError {
             | FFIKernelError::RowTrackingChangeFeedUnsupported
             | FFIKernelError::LogHistoryError
             | FFIKernelError::MissingVersionError
+            | FFIKernelError::CommitVersionGap
             | FFIKernelError::OriginalCommitsUnavailable
             | FFIKernelError::UnpublishedVersionError
             | FFIKernelError::StartVersionNotFound) => {
@@ -433,9 +446,35 @@ impl From<EngineExecError> for KernelError {
 mod error_code_tests {
     use super::*;
 
+    #[test]
+    fn catalog_errors_have_stable_ffi_mapping() {
+        let error = KernelError::CatalogError {
+            source: "catalog read failed".into(),
+        };
+        assert_eq!(FFIKernelError::from(error), FFIKernelError::CatalogError);
+        assert_eq!(FFIKernelError::CatalogError as i32, 61);
+    }
+
     fn exec_error(etype: FFIKernelError, message: &str) -> EngineExecError {
         let message: Handle<ExclusiveRustString> = Box::new(message.to_string()).into();
         EngineExecError { etype, message }
+    }
+
+    #[test]
+    fn stats_validation_error_has_stable_ffi_mapping() {
+        let error = KernelError::stats_validation("invalid statistics");
+        assert_eq!(
+            FFIKernelError::from(&error),
+            FFIKernelError::StatsValidationError
+        );
+        assert_eq!(FFIKernelError::StatsValidationError as i32, 60);
+
+        let error: KernelError =
+            exec_error(FFIKernelError::StatsValidationError, "invalid statistics").into();
+        assert!(matches!(
+            error,
+            KernelError::StatsValidation(message) if message == "invalid statistics"
+        ));
     }
 
     #[test]
@@ -481,6 +520,12 @@ mod error_code_tests {
             FFIKernelError::OriginalCommitsUnavailable
         );
         assert_eq!(FFIKernelError::OriginalCommitsUnavailable as i32, 59);
+        let gap = KernelError::CommitVersionGap {
+            expected: 2,
+            observed: 5,
+        };
+        assert_eq!(FFIKernelError::from(gap), FFIKernelError::CommitVersionGap);
+        assert_eq!(FFIKernelError::CommitVersionGap as i32, 62);
         let missing_version = KernelError::MissingVersion(7);
         assert_eq!(
             missing_version.to_string(),
@@ -664,6 +709,7 @@ mod tests {
     #[case::schema(FFIKernelError::SchemaError, "Schema error: boom")]
     #[case::unsupported(FFIKernelError::UnsupportedError, "Unsupported: boom")]
     #[case::generic(FFIKernelError::GenericError, "Generic delta kernel error: boom")]
+    #[case::catalog(FFIKernelError::CatalogError, "Catalog error: boom")]
     #[case::invalid_expr(
         FFIKernelError::InvalidExpression,
         "Invalid expression evaluation: boom"
@@ -685,6 +731,10 @@ mod tests {
     #[case::fallback_missing_version(
         FFIKernelError::MissingVersionError,
         "Generic delta kernel error: engine execution error (MissingVersionError): boom"
+    )]
+    #[case::fallback_commit_version_gap(
+        FFIKernelError::CommitVersionGap,
+        "Generic delta kernel error: engine execution error (CommitVersionGap): boom"
     )]
     #[case::fallback_unpublished_version(
         FFIKernelError::UnpublishedVersionError,

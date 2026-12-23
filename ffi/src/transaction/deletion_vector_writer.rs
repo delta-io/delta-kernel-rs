@@ -11,6 +11,7 @@ use delta_kernel_ffi_macros::handle_descriptor;
 
 use crate::error::{EngineExecResult, ErrorAllocators, ExternResult, IntoExternResult};
 use crate::handle::{BoxExt, Handle};
+use crate::panic::catch_panic;
 use crate::{FfiSlice, KernelBytesSlice, NullableCvoid};
 
 /// Writes some or all of `bytes` to the caller's output.
@@ -114,7 +115,7 @@ pub unsafe extern "C" fn deletion_vector_add_indexes(
     indexes: FfiSlice<u64>,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<bool> {
-    let result: KernelResult<_> = (|| {
+    let result = catch_panic(|| -> KernelResult<_> {
         // SAFETY: a nonempty input is aligned, initialized, and readable for this call.
         let rows = unsafe { indexes.try_as_slice() }?;
         if rows.iter().any(|index| *index > i64::MAX as u64) {
@@ -125,7 +126,7 @@ pub unsafe extern "C" fn deletion_vector_add_indexes(
         // SAFETY: the caller prevents concurrent access; validation completed before mutation.
         unsafe { vector.as_mut() }.add_deleted_row_indexes(rows);
         Ok(true)
-    })();
+    });
     // SAFETY: the allocator table, context, and callbacks are valid for this call.
     unsafe { result.into_extern_result(&*error_allocators) }
 }
@@ -161,7 +162,7 @@ pub unsafe extern "C" fn new_dv_writer(
     output: &FfiDvWriterOutput,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<Handle<ExclusiveDvWriter>> {
-    let result: KernelResult<_> = (|| {
+    let result = catch_panic(|| -> KernelResult<_> {
         if output.write.is_none() || output.flush.is_none() {
             return Err(KernelError::generic(
                 "DV writer requires write and flush callbacks",
@@ -181,7 +182,7 @@ pub unsafe extern "C" fn new_dv_writer(
             failed: false,
         })
         .into())
-    })();
+    });
     // SAFETY: the allocator table, context, and callbacks are valid for this call.
     unsafe { result.into_extern_result(&*error_allocators) }
 }
@@ -207,10 +208,10 @@ pub unsafe extern "C" fn dv_writer_write(
     vector: Handle<ExclusiveDeletionVector>,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<FfiDvWriteResult> {
-    // SAFETY: the caller transfers the live vector exactly once. Consume before any fallible check
-    // so it is dropped on failed-writer, serialization, and output errors alike.
-    let vector = unsafe { vector.into_inner() };
-    let result: KernelResult<_> = (|| {
+    let result = catch_panic(|| -> KernelResult<_> {
+        // SAFETY: the caller transfers the live vector exactly once. Consume before any fallible
+        // check so it is dropped on failed-writer, serialization, and output errors alike.
+        let vector = unsafe { vector.into_inner() };
         // SAFETY: the caller supplies a valid handle and prevents concurrent/re-entrant access.
         let writer = unsafe { writer.as_mut() };
         if writer.failed {
@@ -221,10 +222,11 @@ pub unsafe extern "C" fn dv_writer_write(
         let serializer = writer.writer.as_mut().ok_or_else(|| {
             KernelError::invalid_transaction_state("DV writer has been finalized")
         })?;
-        let result = serializer.write_deletion_vector(*vector);
-        writer.failed = result.is_err();
-        result.map(FfiDvWriteResult::from)
-    })();
+        writer.failed = true;
+        let result = FfiDvWriteResult::from(serializer.write_deletion_vector(*vector)?);
+        writer.failed = false;
+        Ok(result)
+    });
     // SAFETY: the allocator table, context, and callbacks are valid for this call.
     unsafe { result.into_extern_result(&*error_allocators) }
 }
@@ -246,21 +248,26 @@ pub unsafe extern "C" fn dv_writer_finalize(
     writer: Handle<ExclusiveDvWriter>,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<bool> {
-    // SAFETY: the caller transfers a live handle exactly once, including on failure.
-    let mut writer = unsafe { writer.into_inner() };
-    let result = if writer.failed {
-        Err(KernelError::invalid_transaction_state(
-            "DV writer has failed",
-        ))
-    } else {
-        writer
-            .writer
-            .take()
-            .ok_or_else(|| KernelError::invalid_transaction_state("DV writer has been finalized"))
-            .and_then(StreamingDeletionVectorWriter::finalize)
-    };
+    let result = catch_panic(|| {
+        // SAFETY: the caller transfers a live handle exactly once, including on failure.
+        let mut writer = unsafe { writer.into_inner() };
+        let result = if writer.failed {
+            Err(KernelError::invalid_transaction_state(
+                "DV writer has failed",
+            ))
+        } else {
+            writer
+                .writer
+                .take()
+                .ok_or_else(|| {
+                    KernelError::invalid_transaction_state("DV writer has been finalized")
+                })
+                .and_then(StreamingDeletionVectorWriter::finalize)
+        };
+        result.map(|()| true)
+    });
     // SAFETY: the allocator table, context, and callbacks are valid for this call.
-    unsafe { result.map(|()| true).into_extern_result(&*error_allocators) }
+    unsafe { result.into_extern_result(&*error_allocators) }
 }
 
 /// Abandons and consumes a writer without flushing or freeing its caller-owned output.
@@ -975,6 +982,7 @@ mod tests {
         let (store, engine, root) = test_utils::engine_store_setup("ffi_dv_commit", None);
         let engine = Arc::new(engine);
         let snapshot = test_utils::create_table_and_load_snapshot(
+            &delta_kernel::transaction::Imperative::default(),
             root.as_str(),
             schema_ref! { nullable "id": INTEGER },
             engine.as_ref(),
@@ -982,7 +990,7 @@ mod tests {
         )?;
         let mut initial = snapshot
             .update_table(UpdateTableOperation::Write, "dv-test", true)
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         let mut original_files = Vec::new();
         let mut adds = Vec::new();
         for (path, ids) in [
@@ -1008,12 +1016,12 @@ mod tests {
             ));
             original_files.push((object_path, bytes));
         }
-        initial.add_files(test_utils::create_add_files_metadata(
+        initial.stage_file_additions(test_utils::create_add_files_metadata(
             initial.add_files_schema(),
             adds,
         )?);
         let snapshot = initial
-            .commit(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?
             .unwrap_post_commit_snapshot();
         let original_version = snapshot.version();
         let handle: Handle<SharedSnapshot> = snapshot.clone().into();

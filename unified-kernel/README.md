@@ -194,6 +194,9 @@ functions are omitted because their ownership requirement is covered by the asso
   and map entries reject nulls. Add partition values normalize nulls to omitted keys. Snapshot
   freshness uses the native Latest/Unverified distinction. Hint export leaves the source
   snapshot's native owner intact.
+  Compaction-covered hints can omit original commits. Getters requiring those commits throw
+  `RustKernelException` whose `kind()` is `KernelError.OriginalCommitsUnavailable`; see
+  [`SnapshotBuilder.withSnapshotHint`](src/main/java/delta/io/unified/SnapshotBuilder.java).
 - Scan `StatsOptions` mirrors the public core constructors and `StructStats`. The pinned FFI
   exposes no variant/geometry min-max modifiers; those are internal APIs in core Rust.
 
@@ -224,3 +227,5 @@ functions are omitted because their ownership requirement is covered by the asso
 Treat this inventory as debt. When adding a kernel-rs capability, compare the complete Rust and FFI
 surface rather than only the first happy-path method. Remove or narrow an entry when parity is
 restored, and record any new gap in the same change that introduces it.
+
+For JMH snapshot and metadata scan workloads, see the [benchmark suite](benchmarks/README.md).

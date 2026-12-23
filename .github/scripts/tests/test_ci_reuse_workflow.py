@@ -2,8 +2,7 @@
 
 These tests parse the workflow YAML and inspect each supported job's step order and conditions.
 The queue preflight must use the base commit. Each worker must record a verified match before
-enforce mode can skip work. Observe mode runs the workload even on a match, so its fresh result
-can be compared with the prediction.
+skipping work. A missing or unsuccessful verification keeps fresh validation enabled.
 
 On a fresh run, the workflow must preserve the native test configuration and attempt timing uploads
 even after a failure. The required format job must run the verifier tests.
@@ -30,8 +29,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertFalse(checkout['with']['persist-credentials'])
         self.assertEqual(job['outputs']['source'], '${{ steps.proof.outputs.source }}')
         self.assertEqual(proof['id'], 'proof')
-        mode = "${{ vars.CI_REUSE_MODE == 'enforce' && 'enforce' || 'observe' }}"
-        self.assertEqual(verified['name'], 'Verified PR build: ' + mode)
+        self.assertEqual(verified['name'], 'Verified PR build: enforce')
         self.assertEqual(verified['if'], "steps.proof.outcome == 'success' && "
                                          "steps.proof.outputs.source != ''")
         self.assertEqual(WORKFLOW['permissions'],
@@ -46,7 +44,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotIn('if', suite)
         self.assertFalse(suite.get('continue-on-error', False))
 
-    def test_only_a_verified_queue_match_in_enforce_mode_can_skip_work(self):
+    def test_only_a_verified_queue_match_can_skip_work(self):
         # GIVEN: A failed probe can write outputs. A PR can also change its own helper.
         match_if = " && ".join((
             "github.event_name == 'merge_group'",
@@ -90,9 +88,7 @@ class WorkflowTest(unittest.TestCase):
                 self.assertEqual(match['if'], match_if)
                 self.assertEqual(reuse['id'], 'reused')
                 self.assertEqual(reuse['name'], 'Reuse verified PR job')
-                # THEN: A missing, observe or unknown mode keeps validation enabled for a match.
-                self.assertEqual(reuse['if'], "steps.verified-match.outcome == 'success' && "
-                                              "vars.CI_REUSE_MODE == 'enforce'")
+                self.assertEqual(reuse['if'], "steps.verified-match.outcome == 'success'")
 
     def test_expensive_steps_keep_their_fresh_validation_conditions(self):
         # GIVEN: Both feature configurations and both timing uploads have distinct selectors.
@@ -110,7 +106,7 @@ class WorkflowTest(unittest.TestCase):
             for step in steps[reuse + 1:]:
                 key = (name, step.get('name', step.get('uses')))
                 with self.subTest(job=name, step=key[1]):
-                    # THEN: Each step keeps its own selector on a miss or in observe mode.
+                    # THEN: Each step keeps its own selector when fresh validation is needed.
                     condition = conditions.pop(key, FRESH)
                     self.assertEqual(step.get('if'), '${{ ' + condition + ' }}')
         self.assertFalse(conditions, f'Missing validation steps: {list(conditions)}')
@@ -124,6 +120,22 @@ class WorkflowTest(unittest.TestCase):
                                                      "&& 'false' || steps.filter.outputs.ffi }}")
         self.assertIn('--require-ffi-selection', guard['run'])
         self.assertIn('--ffi-changed "$FFI_CHANGED"', guard['run'])
+
+
+class BenchmarkCommentWorkflowTest(unittest.TestCase):
+    def test_result_and_failure_comments_replace_the_same_benchmark_comment(self):
+        workflow = yaml.safe_load(
+            (Path(__file__).resolve().parents[2] / 'workflows/benchmark-post-comment.yml').read_text()
+        )
+        for job_name in ('post-comment', 'post-failure-comment'):
+            with self.subTest(job=job_name):
+                steps = workflow['jobs'][job_name]['steps']
+                find = next(step for step in steps if 'find-comment@' in step.get('uses', ''))
+                post = next(step for step in steps if 'create-or-update-comment@' in step.get('uses', ''))
+                self.assertEqual(find['with']['body-includes'], '<!-- delta-kernel-bench-comment -->')
+                self.assertEqual(post['with']['comment-id'], '${{ steps.find.outputs.comment-id }}')
+                self.assertEqual(post['with']['edit-mode'], 'replace')
+                self.assertEqual(post['with']['issue-number'], '${{ steps.pr.outputs.number }}')
 
 
 if __name__ == '__main__':

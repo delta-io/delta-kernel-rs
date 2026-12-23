@@ -11,7 +11,7 @@ use crate::error::SnapshotHintError;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_path::LogPath;
 use crate::log_segment::{LogSegment, validate_catalog_version_bounds};
-use crate::log_segment_files::{CheckpointHandling, LogSegmentFiles};
+use crate::log_segment_files::{CheckpointHandling, EmptyCompactionHandling, LogSegmentFiles};
 use crate::path::{DELTA_LOG_DIR_WITH_SLASH, ParsedLogPath};
 use crate::snapshot::{IncrementalReplay, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
@@ -126,6 +126,9 @@ impl SnapshotHint {
     /// `publication_watermark` selects path-based inference or an explicit observation that may
     /// no longer be represented by a retained path.
     ///
+    /// Compaction files supplied in `log_paths` remain eligible for replay when their reported
+    /// size is zero. A valid empty compaction covers its version range without adding actions.
+    ///
     /// `checkpoint_type` is the spec of the checkpoint selected from `log_paths`, if known. Pass
     /// `None` when unknown. It is used only when the checkpoint's naming and the table protocol do
     /// not decide the type, and the checkpoint's contents replace it once discovery reads them.
@@ -165,6 +168,7 @@ impl SnapshotHint {
             0,
             None,
             CheckpointHandling::Adopt,
+            EmptyCompactionHandling::Retain,
         )?;
         match publication_watermark {
             PublicationWatermark::InferFromLogPaths => {}
@@ -450,6 +454,7 @@ mod tests {
     use std::sync::Arc;
     #[cfg(feature = "declarative-plans")]
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     use itertools::Itertools;
     #[cfg(feature = "declarative-plans")]
@@ -482,6 +487,7 @@ mod tests {
     };
     use crate::snapshot::{FromTableRoot, SnapshotBuilder};
     use crate::table_features::TableFeature;
+    use crate::table_properties::{LOG_RETENTION_DURATION, ParseIntervalError};
     #[cfg(feature = "declarative-plans")]
     use crate::unit_test_utils::load_test_table;
     use crate::unit_test_utils::{
@@ -799,13 +805,15 @@ mod tests {
     #[case::suffix(&[0], &[(1, 3)], None, 3, true)]
     #[case::interior(&[0, 3], &[(1, 2)], None, 3, true)]
     #[case::interior_with_overlapping_originals(&[0, 2], &[(0, 2)], None, 2, true)]
-    #[case::after_checkpoint(&[], &[(2, 3)], Some(1), 3, true)]
-    #[case::checkpoint_original(&[1], &[(2, 3)], Some(1), 3, true)]
+    #[case::after_checkpoint(&[], &[(2, 3)], Some((1, 1)), 3, true)]
+    #[case::checkpoint_original(&[1], &[(2, 3)], Some((1, 1)), 3, true)]
+    #[case::empty_checkpoint_missing_anchor(&[], &[(2, 3)], Some((1, 0)), 3, false)]
+    #[case::empty_checkpoint_with_originals(&[0, 1], &[(2, 3)], Some((1, 0)), 3, true)]
     #[case::adjacent(&[], &[(0, 1), (2, 3)], None, 3, true)]
     #[case::shorter_compaction_completes_cover(&[], &[(0, 2), (0, 3), (3, 5)], None, 5, true)]
     #[case::original_completes_cover(&[0], &[(0, 2), (1, 4)], None, 4, true)]
     #[case::gap(&[0], &[(2, 3)], None, 3, false)]
-    #[case::checkpoint_gap(&[], &[(3, 4)], Some(1), 4, false)]
+    #[case::checkpoint_gap(&[], &[(3, 4)], Some((1, 1)), 4, false)]
     #[case::overlap_without_suffix(&[], &[(0, 2), (2, 4)], None, 4, false)]
     #[case::overlap_with_suffix(&[3, 4], &[(0, 2), (2, 4)], None, 4, true)]
     #[case::missing_anchor(&[], &[(1, 3)], None, 3, false)]
@@ -813,10 +821,11 @@ mod tests {
     fn compacted_hint_requires_complete_replay_coverage(
         #[case] commits: &[Version],
         #[case] compactions: &[(Version, Version)],
-        #[case] checkpoint: Option<Version>,
+        #[case] checkpoint: Option<(Version, u64)>,
         #[case] version: Version,
         #[case] valid: bool,
         #[values(false, true)] with_catalog_bound: bool,
+        #[values(0, 1)] compaction_size: u64,
     ) -> Result<()> {
         // Given a hint inventory with original commits, compaction commits, and an optional
         // checkpoint.
@@ -829,11 +838,18 @@ mod tests {
                     .iter()
                     .map(|(lo, hi)| format!("{lo:020}.{hi:020}.compacted.json")),
             )
-            .chain(checkpoint.map(|v| format!("{v:020}.checkpoint.parquet")));
+            .chain(checkpoint.map(|(version, _)| format!("{version:020}.checkpoint.parquet")));
         let paths = names
             .map(|name| {
+                let size = if name.ends_with(".compacted.json") {
+                    compaction_size
+                } else if name.ends_with(".checkpoint.parquet") {
+                    checkpoint.map_or(1, |(_, size)| size)
+                } else {
+                    1
+                };
                 LogPath::try_new(
-                    create_log_path_with_size(&format!("{root}_delta_log/{name}"), 1).location,
+                    create_log_path_with_size(&format!("{root}_delta_log/{name}"), size).location,
                 )
             })
             .try_collect()?;
@@ -1633,13 +1649,57 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::invalid("interval 30 days foo", None)]
+    #[case::compound_nanoseconds("interval 1 day 1 nanosecond", Some(Duration::new(86_400, 1)))]
+    #[test_log::test(tokio::test)]
+    async fn snapshot_hint_validates_retention_properties(
+        #[case] value: &str,
+        #[case] expected: Option<Duration>,
+    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+        // GIVEN: a complete hint whose retention property must be validated without log replay.
+        let (engine, table_root, _snapshot, mut hint) =
+            snapshot_and_hint(SnapshotHintFreshness::Unverified).await?;
+        hint.crc = None;
+        hint.metadata = hint
+            .metadata
+            .with_configuration_entry(LOG_RETENTION_DURATION, value);
+
+        // WHEN: the connector supplies the hint directly to snapshot construction.
+        let result = SnapshotBuilder::new_for(table_root)
+            .with_snapshot_hint(hint)
+            .build(engine.as_ref());
+
+        // THEN: invalid metadata retains its typed diagnostic, while valid nanos retain precision.
+        if let Some(expected) = expected {
+            assert_eq!(
+                result?.table_properties().log_retention_duration,
+                Some(expected)
+            );
+        } else {
+            let error = result.unwrap_err();
+            let expected = ParseIntervalError::InvalidProperty {
+                key: LOG_RETENTION_DURATION.into(),
+                value: value.into(),
+                source: Box::new(ParseIntervalError::ParseIntError("foo".into())),
+            };
+            assert!(
+                matches!(&error, Error::Kernel(error)
+                    if matches!(error.without_backtrace(), KernelError::ParseIntervalError(reason)
+                        if reason == &expected)),
+                "unexpected snapshot hint error: {error:?}",
+            );
+        }
+        Ok(())
+    }
+
+    #[rstest::rstest]
     #[case::supported(
         Protocol::try_new_modern(["deletionVectors"], ["deletionVectors"]).unwrap(),
         None,
     )]
     #[case::future_reader_version(
         Protocol::try_new_legacy(4, 2).unwrap(),
-        Some("Unsupported minimum reader version 4"),
+        Some("Unsupported minimum reader version 4 (table minimum writer version 2)"),
     )]
     #[case::unknown_reader_feature(
         Protocol::try_new_modern(["futureFeature"], ["futureFeature"]).unwrap(),
@@ -1786,7 +1846,7 @@ mod tests {
             SnapshotBuilder::new_for(&table_root)
                 .with_snapshot_hint(gapped)
                 .build(engine.as_ref()),
-            "Table version 1 is missing",
+            "Expected commit version 1, but the next available commit is 3.",
         );
 
         let mut inconsistent_path = hint.clone();

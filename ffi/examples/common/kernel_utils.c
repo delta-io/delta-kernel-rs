@@ -387,6 +387,19 @@ void print_load_type(SnapshotLoadType lt) {
   }
 }
 
+static void print_checkpoint_hint_outcome(CheckpointHintOutcome outcome) {
+  printf("  checkpoint_hint_outcome:");
+  switch (outcome) {
+  case CheckpointHintOutcomeNotEvaluated: printf(" NotEvaluated,\n"); break;
+  case CheckpointHintOutcomeUsedHint: printf(" UsedHint,\n"); break;
+  case CheckpointHintOutcomeUsedNewerCheckpoint: printf(" UsedNewerCheckpoint,\n"); break;
+  case CheckpointHintOutcomeUsedDifferentCheckpoint: printf(" UsedDifferentCheckpoint,\n"); break;
+  case CheckpointHintOutcomeRecovered: printf(" Recovered,\n"); break;
+  case CheckpointHintOutcomeRecoveryFailed: printf(" RecoveryFailed,\n"); break;
+  case CheckpointHintOutcomeUnknown: printf(" Unknown,\n"); break;
+  }
+}
+
 void print_log_segment_load_type(LogSegmentLoadType lt) {
   printf("  load_type:");
   switch (lt) {
@@ -478,6 +491,7 @@ void print_metric(MetricEvent event) {
     print_metric_context(&sbs.ctx);
     print_table_type(sbs.table_type);
     print_load_type(sbs.load_type);
+    print_checkpoint_hint_outcome(sbs.checkpoint_hint_outcome);
     PM_U64(sbs, version);
     PM_U64(sbs, duration_ns);
     PM_END;
@@ -489,6 +503,7 @@ void print_metric(MetricEvent event) {
     print_metric_context(&slf.ctx);
     print_table_type(slf.table_type);
     print_load_type(slf.load_type);
+    print_checkpoint_hint_outcome(slf.checkpoint_hint_outcome);
     PM_U64(slf, duration_ns);
     PM_END;
     return;
@@ -658,12 +673,6 @@ void print_metric(MetricEvent event) {
     ScanMetadataCompleted smc = event.scan_metadata_completed;
     print_metric_context(&smc.ctx);
     print_table_type(smc.table_type);
-    printf("  scan_type:");
-    switch (smc.scan_type) {
-    case ScanTypeSequentialPhase: printf(" Sequential Phase,\n"); break;
-    case ScanTypeParallelPhase: printf(" Parallel Phase,\n"); break;
-    case ScanTypeFull: printf(" Full,\n"); break;
-    }
     PM_U64(smc, duration_ns);
     PM_U64(smc, num_add_files_seen);
     PM_U64(smc, num_add_files_seen_from_delta_files);
@@ -703,6 +712,34 @@ void print_metric(MetricEvent event) {
     StorageCopyCompleted scc = event.storage_copy_completed;
     print_metric_context(&scc.ctx);
     PM_U64(scc, duration_ns);
+    PM_END;
+    return;
+
+  case MetricEventStorageHeadCompleted:
+    PM_START(MetricEventStorageHeadCompleted);
+    StorageHeadCompleted shc = event.storage_head_completed;
+    print_metric_context(&shc.ctx);
+    PM_U64(shc, duration_ns);
+    PM_BOOL(shc, success);
+    PM_END;
+    return;
+
+  case MetricEventStoragePutCompleted:
+    PM_START(MetricEventStoragePutCompleted);
+    StoragePutCompleted spc = event.storage_put_completed;
+    print_metric_context(&spc.ctx);
+    PM_U64(spc, duration_ns);
+    PM_BOOL(spc, success);
+    PM_U64(spc, payload_bytes);
+    PM_END;
+    return;
+
+  case MetricEventStorageDeleteCompleted:
+    PM_START(MetricEventStorageDeleteCompleted);
+    StorageDeleteCompleted sdc = event.storage_delete_completed;
+    print_metric_context(&sdc.ctx);
+    PM_U64(sdc, duration_ns);
+    PM_BOOL(sdc, success);
     PM_END;
     return;
 

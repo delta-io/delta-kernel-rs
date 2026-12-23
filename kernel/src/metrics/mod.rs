@@ -61,10 +61,12 @@
 //!
 //! # Handler Metrics
 //!
-//! Storage, JSON, and Parquet handler operations emit one event per read or copy operation.
-//! An operation that returns an iterator fires its event when the iterator is exhausted or
-//! dropped. An operation that returns no iterator fires when the call returns. The events are
-//! `StorageListCompleted` / `StorageReadCompleted` / `StorageCopyCompleted` for storage,
+//! Metered handlers report storage operations and JSON and Parquet reads.
+//! Storage iterators report on drop. JSON and Parquet iterators report on exhaustion or drop.
+//! Calls that fail to create an iterator emit no handler event. Other storage calls report
+//! when they return. The events are
+//! `StorageListCompleted` / `StorageReadCompleted` / `StorageCopyCompleted` /
+//! `StorageHeadCompleted` / `StoragePutCompleted` / `StorageDeleteCompleted` for storage,
 //! `JsonReadCompleted` for `JsonHandler::read_json_files`, and `ParquetReadCompleted`
 //! for `ParquetHandler::read_parquet_files`. `DefaultEngine` wraps its three handlers
 //! in [`MeteredStorageHandler`], [`MeteredJsonHandler`], and [`MeteredParquetHandler`]
@@ -76,6 +78,14 @@
 //!
 //! [`Engine`]: crate::Engine
 
+mod declarative_checkpoint_write;
+#[cfg(any(feature = "declarative-plans", test))]
+pub(crate) use declarative_checkpoint_write::emit_declarative_checkpoint_write_completed;
+pub use declarative_checkpoint_write::{
+    CheckpointHintWriteMetrics, CheckpointPlanningMetrics, CheckpointWriteMetrics,
+    DeclarativeCheckpointHintWriteOutcome, DeclarativeCheckpointWriteOutcome,
+    DeclarativeCheckpointWriteReport,
+};
 pub(crate) mod events;
 mod scan_plan;
 #[cfg(any(feature = "declarative-plans", test))]
@@ -96,19 +106,22 @@ mod streaming_metrics_iterator;
 use std::sync::Arc;
 
 pub use events::{
-    CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteFailure, CheckpointWriteMode,
-    CheckpointWriteOutcome, CheckpointWriteStats, CheckpointWriteSuccess, ChecksumWriteFailure,
-    ChecksumWriteOutcome, ChecksumWriteResolutionMode, ChecksumWriteSuccess, CommitFailureReason,
-    CrcReadFailure, CrcReadFailureReason, CrcReadSuccess, DomainMetadataLoadSuccess,
-    JsonReadCompleted, LastCheckpointReadCompleted, LastCheckpointReadOutcome,
-    LogSegmentLoadFailure, LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricEvent,
-    MetricId, ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
-    ProtocolMetadataSource, ScanMetadataCompleted, ScanType, SetTransactionLoadSuccess,
-    SnapshotBuildFailure, SnapshotBuildSuccess, SnapshotLoadMetricContext, SnapshotLoadType,
-    StorageCopyCompleted, StorageListCompleted, StorageReadCompleted, TableType,
-    TransactionCommitFailure, TransactionCommitSuccess, emit_json_read_completed,
-    emit_parquet_read_completed,
+    CheckpointHintOutcome, CheckpointOutputStats, CheckpointProcessingStats,
+    CheckpointWriteFailure, CheckpointWriteMode, CheckpointWriteOutcome, CheckpointWriteStats,
+    CheckpointWriteSuccess, ChecksumWriteFailure, ChecksumWriteOutcome,
+    ChecksumWriteResolutionMode, ChecksumWriteSuccess, CommitFailureReason, CrcReadFailure,
+    CrcReadFailureReason, CrcReadSuccess, DomainMetadataLoadSuccess, JsonReadCompleted,
+    LastCheckpointReadCompleted, LastCheckpointReadOutcome, LogSegmentLoadFailure,
+    LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricEvent, MetricId,
+    ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
+    ProtocolMetadataSource, PublishCompleted, PublishOutcome, PublishPhaseMetrics,
+    PublishPhaseOutcome, ScanMetadataCompleted, SetTransactionLoadSuccess, SnapshotBuildFailure,
+    SnapshotBuildSuccess, SnapshotLoadMetricContext, SnapshotLoadType, StorageCopyCompleted,
+    StorageDeleteCompleted, StorageHeadCompleted, StorageListCompleted, StoragePutCompleted,
+    StorageReadCompleted, TableType, TransactionCommitFailure, TransactionCommitSuccess,
+    emit_json_read_completed, emit_parquet_read_completed,
 };
+use events::{StorageOp, emit_storage_span};
 pub(crate) use events::{
     emit_log_segment_load, emit_log_segment_load_failure, emit_protocol_metadata_load,
     emit_protocol_metadata_load_failure,
@@ -120,7 +133,7 @@ pub use metered_parquet::MeteredParquetHandler;
 pub use metered_storage::MeteredStorageHandler;
 pub(crate) use precounted_metrics_iterator::PrecountedMetricsIterator;
 pub use reporter::{LoggingMetricsReporter, MetricsReporter, ReportGeneratorLayer};
-pub(crate) use streaming_metrics_iterator::{MetricsIterator, emit_storage_span};
+use streaming_metrics_iterator::MetricsIterator;
 use tracing::Subscriber;
 use tracing_subscriber::layer::{Layered, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;

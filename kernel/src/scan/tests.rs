@@ -1,28 +1,36 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use ::test_utils::table_builder::{DataLayoutConfig, LogState, TableConfig, TestTableBuilder};
-use ::test_utils::{assert_result_error_with_message, get_column, load_test_data};
+use ::test_utils::{
+    METADATA, add_commit, assert_result_error_with_message, delta_path_for_version, get_column,
+    load_test_data, record_batch_to_bytes,
+};
 use bytes::Bytes;
 use rstest::rstest;
 use url::Url;
 
 use super::*;
-use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS, STATS_PARSED};
-use crate::arrow::array::{Array, BooleanArray, Int64Array, StringArray, StructArray};
+use crate::actions::{
+    MAX_VALUES, METADATA_NAME, MIN_VALUES, NULL_COUNT, NUM_RECORDS, PROTOCOL_NAME, STATS_PARSED,
+};
+use crate::arrow::array::{Array, AsArray, BooleanArray, Int64Array, StringArray, StructArray};
 use crate::arrow::compute::filter_record_batch;
 use crate::arrow::datatypes::{DataType as ArrowDataType, Field, Fields, Schema as ArrowSchema};
 use crate::arrow::record_batch::RecordBatch;
 use crate::arrow::util::display::array_value_to_string;
 use crate::committer::FileSystemCommitter;
 use crate::engine::DelegatingEngine;
-use crate::engine::arrow_data::ArrowEngineData;
+use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
+use crate::engine::arrow_utils::parse_json_impl;
 use crate::engine::parquet_row_group_skipping::ParquetRowGroupSkipping;
 use crate::engine::sync::SyncEngine;
 use crate::expressions::{
     Expression as Expr, Predicate as Pred, Scalar, col, column_name, column_pred, expr, lit,
 };
+use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use crate::parquet::arrow::arrow_writer::ArrowWriter;
@@ -45,6 +53,7 @@ use crate::{
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
 mod adaptive_metadata;
+mod collation_stats;
 #[cfg(feature = "geo-type-in-dev")]
 mod geometry_stats;
 mod variant_stats;
@@ -492,9 +501,9 @@ fn test_scan_builder_accepts_predicate_on_unprojected_data_column() {
         nullable "a_float": FLOAT,
     };
     create_table(url, schema, "DefaultEngine", true)
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_committed();
 
@@ -523,9 +532,9 @@ fn test_scan_builder_rejects_predicate_on_projection_only_metadata_column() {
 
     let schema = schema_ref! { nullable "id": LONG };
     create_table(url, schema, "DefaultEngine", true)
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_committed();
 
@@ -814,6 +823,100 @@ fn test_scan_metadata_from_same_version() {
     assert_eq!(new_files.len(), 1);
 }
 
+fn add_with_data_change(path: &str, data_change: bool) -> String {
+    format!(
+        r#"{{"add":{{"path":"{path}","partitionValues":{{}},"size":1,"modificationTime":1,"dataChange":{data_change}}}}}"#
+    )
+}
+
+/// Maps each selected scan file path to its `fileConstantValues.dataChange` value.
+fn scan_files_data_change(scan_metadata: Vec<ScanMetadata>) -> HashMap<String, bool> {
+    let mut data_change_by_path = HashMap::new();
+    for scan_files in scan_metadata.into_iter().map(selected_scan_files) {
+        let batch = scan_files.try_into_record_batch().unwrap();
+        let paths = batch["path"].as_string::<i32>();
+        let data_change = batch["fileConstantValues"].as_struct()["dataChange"].as_boolean();
+        for (path, data_change) in paths.iter().zip(data_change) {
+            let data_change = data_change.expect("null dataChange");
+            data_change_by_path.insert(path.unwrap().to_string(), data_change);
+        }
+    }
+    data_change_by_path
+}
+
+/// Scan rows carry each live add's stored `dataChange`, whether it is replayed from a commit, a
+/// checkpoint, or cached scan metadata passed to `scan_metadata_from`.
+#[rstest]
+#[tokio::test]
+async fn scan_metadata_preserves_stored_add_data_change(
+    #[values(false, true)] with_checkpoint: bool,
+    #[values(false, true)] from_cached_metadata: bool,
+) {
+    let table_root = "memory:///";
+    let store = Arc::new(InMemory::new());
+    let engine = SyncEngine::new_with_store(store.clone());
+    let version_0: Vec<String> = METADATA
+        .lines()
+        .map(String::from)
+        .chain([
+            add_with_data_change("v0_true.parquet", true),
+            add_with_data_change("v0_false.parquet", false),
+        ])
+        .collect();
+    if with_checkpoint {
+        let schema = crate::actions::get_all_actions_schema()
+            .project(&[PROTOCOL_NAME, METADATA_NAME, ADD_NAME])
+            .unwrap();
+        let checkpoint = parse_json_impl(&StringArray::from(version_0), schema).unwrap();
+        // Without a version 0 commit, version 0 can only be replayed from the checkpoint.
+        store
+            .put(
+                &delta_path_for_version(0, "checkpoint.parquet"),
+                record_batch_to_bytes(&checkpoint).into(),
+            )
+            .await
+            .unwrap();
+    } else {
+        add_commit(table_root, store.as_ref(), 0, version_0.join("\n"))
+            .await
+            .unwrap();
+    }
+    let v1 = add_with_data_change("v1_false.parquet", false);
+    add_commit(table_root, store.as_ref(), 1, v1).await.unwrap();
+
+    let scan_at = |version: Version| {
+        Snapshot::builder_for(table_root)
+            .at_version(version)
+            .build(&engine)
+            .unwrap()
+            .scan_builder()
+            .build()
+            .unwrap()
+    };
+    let scan = scan_at(1);
+    let scan_metadata: Vec<_> = if from_cached_metadata {
+        let cached: Vec<_> = scan_at(0)
+            .scan_metadata(&engine)
+            .unwrap()
+            .map_ok(selected_scan_files)
+            .try_collect()
+            .unwrap();
+        scan.scan_metadata_from(&engine, 0, cached, None)
+            .unwrap()
+            .try_collect()
+    } else {
+        scan.scan_metadata(&engine).unwrap().try_collect()
+    }
+    .unwrap();
+
+    let expected = HashMap::from([
+        ("v0_true.parquet".to_string(), true),
+        ("v0_false.parquet".to_string(), false),
+        ("v1_false.parquet".to_string(), false),
+    ]);
+    assert_eq!(scan_files_data_change(scan_metadata), expected);
+}
+
 /// `scan_metadata_from` derives `partitionValues_parsed` from the string map, both for cached
 /// metadata at the same version and for cached metadata plus newer commits. Cached metadata from
 /// before the checkpoint falls back to a full scan, where the checkpoint batch reports its native
@@ -922,9 +1025,9 @@ fn scan_metadata_from_requires_timezone_support_only_for_timestamp_partitions(
     };
     let snapshot = create_table(table_root, schema, "SyncEngine", true)
         .with_data_layout(DataLayout::partitioned(["p"]))
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_post_commit_snapshot();
     let version = snapshot.version();
@@ -1889,13 +1992,9 @@ fn surviving_ids(parquet_bytes: Bytes, pred: &Pred) -> Vec<i64> {
                 .as_any()
                 .downcast_ref::<StructArray>()
                 .unwrap();
-            let stats = struct_field(add, "stats_parsed");
-            let min = struct_field(stats, MIN_VALUES);
-            min.column_by_name("id")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
+            let stats = get_column!(add, "stats_parsed", StructArray);
+            let min = get_column!(stats, MIN_VALUES, StructArray);
+            get_column!(min, "id", Int64Array)
                 .iter()
                 .flatten()
                 .collect::<Vec<_>>()
@@ -1903,15 +2002,6 @@ fn surviving_ids(parquet_bytes: Bytes, pred: &Pred) -> Vec<i64> {
         .collect();
     ids.sort_unstable();
     ids
-}
-
-fn struct_field<'a>(parent: &'a StructArray, name: &str) -> &'a StructArray {
-    parent
-        .column_by_name(name)
-        .unwrap()
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .unwrap()
 }
 
 fn standard_multi_rg() -> Bytes {
@@ -2644,9 +2734,9 @@ fn scan_builder_stats_output_schemas_match_scan_output(#[case] column_mapping_mo
         create_builder = create_builder.with_table_properties([("delta.columnMapping.mode", mode)]);
     }
     create_builder
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_committed();
 
@@ -2723,9 +2813,9 @@ fn scan_builder_stats_output_schemas_returns_none_without_data_columns(
         create_builder = create_builder.with_table_properties([("delta.columnMapping.mode", mode)]);
     }
     create_builder
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_committed();
 
@@ -2766,9 +2856,9 @@ fn scan_builder_stats_output_schemas_respect_explicit_columns_and_partitions(
         create_builder = create_builder.with_table_properties([("delta.columnMapping.mode", mode)]);
     }
     create_builder
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_committed();
 
@@ -2818,9 +2908,9 @@ fn scan_builder_stats_output_schemas_handle_extra_column_shapes() {
     create_table(table_root, schema, "DefaultEngine", true)
         .with_data_layout(DataLayout::partitioned(["part"]))
         .with_table_properties([("delta.dataSkippingNumIndexedCols", "1")])
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_committed();
 
@@ -2867,9 +2957,9 @@ fn scan_builder_stats_output_schemas_validate_selected_columns() {
     };
     create_table(table_root, schema, "DefaultEngine", true)
         .with_data_layout(DataLayout::partitioned(["part"]))
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_committed();
 
@@ -2923,9 +3013,9 @@ fn scan_builder_stats_output_schemas_follow_struct_columns(
         create_builder = create_builder.with_table_properties([("delta.columnMapping.mode", mode)]);
     }
     create_builder
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_committed();
 
@@ -3160,8 +3250,6 @@ mod scan_metadata_completed_tests {
         )));
     }
 
-    // The parallel-scan paths (both sequential and parallel phase events) are covered by
-    // `parallel_scan_metadata_phases_carry_correlation_id` in `parallel::parallel_phase`.
     #[rstest]
     #[case::with_id(Some("scan-req-1"))]
     #[case::without_id(None)]

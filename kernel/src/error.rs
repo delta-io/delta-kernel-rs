@@ -111,8 +111,16 @@ pub type BoxedError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// A result whose error is the top-level [`Error`].
 ///
-/// APIs that can fail with a [`DeltaError`] return this type. Other kernel APIs return
-/// [`KernelResult`]; `?` converts their errors into [`Error::Kernel`].
+/// Prefer this type for public fallible Kernel APIs, including those that return only
+/// [`KernelError`]. It supports both Kernel and Delta errors without requiring callers to
+/// handle different result types. Use [`KernelResult`] when the API contract requires
+/// [`KernelError`] rather than the top-level [`Error`].
+///
+/// Functions that produce or propagate a [`DeltaError`] return this type. `?` converts
+/// [`KernelError`] into [`Error::Kernel`]. Preserve the top-level error rather than converting
+/// it back into a [`KernelError`]. Foreign errors that convert to [`KernelError`] but not
+/// directly to [`Error`] need `.map_err(KernelError::from)?` because `?` applies only one
+/// conversion.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// A `Send` iterator of [`Result<T>`] items.
@@ -136,6 +144,11 @@ pub trait ResultIterator<T>: Iterator<Item = Result<T>> + Send {}
 impl<T, I> ResultIterator<T> for I where I: Iterator<Item = Result<T>> + Send {}
 
 /// A result whose error defaults to [`KernelError`].
+///
+/// Internal helpers that do not produce or propagate [`DeltaError`] can use this type, including
+/// helpers whose callers add context to construct a Delta error. New public fallible APIs use
+/// [`Result`] by default. Contract or caller requirements, or a disproportionate migration, can
+/// justify retaining this type. See [`Result`] for return-type selection.
 pub type KernelResult<T, E = KernelError> = std::result::Result<T, E>;
 
 /// A `Send` iterator of [`KernelResult<T>`] items.
@@ -287,6 +300,15 @@ pub enum KernelError {
         source: BoxedError,
     },
 
+    /// A catalog operation failed or returned an invalid response.
+    ///
+    /// Use the source to decide whether retrying is appropriate.
+    #[error("Catalog error: {source}")]
+    CatalogError {
+        /// The original catalog request or response validation error.
+        source: BoxedError,
+    },
+
     /// An error involving the maximum catalog-ratified version when building a snapshot.
     #[error("Max catalog version error: {0}")]
     MaxCatalogVersion(String),
@@ -359,6 +381,15 @@ pub enum KernelError {
     /// The payload is the lowest version that the operation requires but cannot obtain.
     #[error("Table version {0} is missing or unavailable for this log operation.")]
     MissingVersion(Version),
+
+    /// Two observed commit files have a gap between their versions.
+    #[error("Expected commit version {expected}, but the next available commit is {observed}.")]
+    CommitVersionGap {
+        /// First missing commit version.
+        expected: Version,
+        /// First later commit observed, possibly beyond the requested end.
+        observed: Version,
+    },
 
     /// Original commit metadata is not retained for every version in the required inclusive range.
     ///
@@ -522,7 +553,7 @@ pub enum KernelError {
     #[error("Checksum write unsupported: {0}")]
     ChecksumWriteUnsupported(String),
 
-    /// Parsing error when attempting to deserialize an interval
+    /// A retention table property has a malformed or unsupported interval.
     #[error(transparent)]
     ParseIntervalError(#[from] ParseIntervalError),
 

@@ -152,7 +152,7 @@ jobs:
             echo "source=" >> "$GITHUB_OUTPUT"
           fi
       # The post-merge reporter reads step conclusions. A successful lookup can return no source.
-      - name: "Verified PR build: ${{ vars.CI_REUSE_MODE == 'enforce' && 'enforce' || 'observe' }}"
+      - name: "Verified PR build: enforce"
         if: steps.proof.outcome == 'success' && steps.proof.outputs.source != ''
         run: 'true'
 
@@ -323,11 +323,10 @@ jobs:
           && steps.ci-reuse.outputs.reuse == 'true'
         shell: bash
         run: ':'
-      # Observe matches by default. Only enforcement may skip the original validation.
       - &authorize-reuse
         name: Reuse verified PR job
         id: reused
-        if: steps.verified-match.outcome == 'success' && vars.CI_REUSE_MODE == 'enforce'
+        if: steps.verified-match.outcome == 'success'
         shell: bash
         run: ':'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -787,7 +786,7 @@ jobs:
           printf 'CARGO_INCREMENTAL=%s\n' "$CARGO_INCREMENTAL" \
             | tee target/ci-telemetry/miri-settings.txt
           pushd ffi
-          MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-provenance-gc=1000000" cargo miri nextest run --locked --features default-engine-rustls,delta-kernel-unity-catalog,declarative-plans,vendored-protoc,geo-type-in-dev --partition slice:${{ matrix.partition }}/5
+          MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-provenance-gc=1000000" cargo miri nextest run --locked --features default-engine-rustls,delta-kernel-unity-catalog,declarative-plans,vendored-protoc,geo-type-in-dev,declarative-cdf-in-dev --partition slice:${{ matrix.partition }}/5
       - name: Check Miri timing report
         if: *run-fresh
         run: test -s target/nextest/default-miri/junit.xml

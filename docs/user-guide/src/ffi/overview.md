@@ -140,6 +140,7 @@ Replace the input handle with the result; on error, the builder has been dropped
 | `snapshot_builder_with_incremental_crc_replay` | Set the stale CRC replay mode for fresh or incremental builds (`Disabled`, `UpToCommits`, or `Unlimited`) |
 | `snapshot_builder_with_log_tail` | Provide a log tail for catalog-managed tables |
 | `snapshot_builder_with_max_catalog_version` | Bound the snapshot to the version the catalog has ratified |
+| `snapshot_builder_with_checkpoint_search_batch_size` | Set how many versions each backward checkpoint-search listing covers |
 | `snapshot_builder_build` | Consume the builder and produce the snapshot |
 | `free_snapshot_builder` / `free_snapshot` | Release snapshot-related handles |
 
@@ -191,6 +192,7 @@ borrowed slices. Don't retain the callback's state.
 | `visit_field_void` | Build a void primitive `StructField` |
 | `visit_field_string` / `visit_field_binary` / `visit_field_date` / `visit_field_timestamp` / `visit_field_timestamp_ntz` | Build a string, binary, or date/time primitive `StructField` |
 | `visit_field_decimal` | Build a decimal `StructField` with explicit precision and scale |
+| `visit_field_interval_year_month` | Build an interval field with its exact `FfiIntervalYearToMonthType` qualifier |
 | `visit_field_geometry` / `visit_field_geography` | Build a geospatial `StructField` (geometry with a CRS; geography with a CRS and edge-interpolation algorithm) |
 | `visit_field_struct` / `visit_field_array` / `visit_field_map` / `visit_field_variant` | Build a complex `StructField` (struct, array, map, or variant) from previously created field or struct IDs |
 | `visit_metadata_value` | Insert a UTF-8 value tagged with `CMetadataValueKind` into the active field metadata map |
@@ -245,7 +247,7 @@ feature is enabled; the rest are always available.
 | `free_update_table_txn_builder` | Release a builder without building it |
 | `update_table_txn_with_domain_metadata` / `update_table_txn_with_domain_metadata_removed` | Add or remove late-bound domain metadata on a built transaction |
 | `update_table_txn_add_files` | Append file-level write metadata to the transaction |
-| `update_table_txn_remove_files` | Register Remove actions for the files selected by a scan-metadata batch |
+| `update_table_txn_remove_files` | Stage the files selected by a scan-metadata batch for removal |
 | `update_table_txn_commit` | Commit the transaction and return a committed-transaction handle |
 | `free_update_table_txn` | Release the transaction handle without committing |
 | `committed_transaction_version` / `committed_transaction_post_commit_snapshot` | Inspect a committed transaction without consuming it. The returned snapshot is independently owned |
@@ -265,17 +267,18 @@ driver with `write_state_encode`, decode it on workers running the same Kernel v
 Builders and built contexts retain their own state reference, so callers may free the original
 state after creating them.
 
-Engines must append their own `<uuid>.parquet` filename (and any subdirectory
-layout) onto the returned table root. For partitioned tables, use
-[`get_write_dir`](https://docs.rs/delta_kernel_ffi/latest/delta_kernel_ffi/fn.get_write_dir.html)
-for the kernel-recommended subdirectory (Hive-style partition paths when column mapping is off, or
-a random 2-char prefix when column mapping is on). `get_write_path` returns the table root for
-unpartitioned writes.
+Use [`get_write_dir`](https://docs.rs/delta_kernel_ffi/latest/delta_kernel_ffi/fn.get_write_dir.html)
+and append your own `<uuid>.parquet` filename. If column mapping or `delta.randomizeFilePrefixes`
+is enabled, each call generates a random directory prefix. Reuse the file URL for the data write
+and its metadata. Otherwise Kernel returns a Hive-style directory for a partitioned table or the
+table root for an unpartitioned table. To get the table root directly, use `get_write_path`.
 
 | Function | Purpose |
 |----------|---------|
 | `update_table_txn_write_state` | Borrow a transaction and return owned, immutable write state |
 | `write_state_encode` / `write_state_decode` | Transport write state between processes using the same Kernel version |
+| `partition_value_map_new` / `free_partition_value_map` | Allocate or release the logical partition values passed to a partitioned write |
+| `partition_value_map_insert_*` | Insert typed partition values; `partition_value_map_insert_null` accepts `FfiTypeDescriptor`, preserving year-month qualifiers while representing day-time intervals by family only |
 | `write_context_builder` | Borrow write state and create a builder that retains its own state reference |
 | `write_context_builder_with_partition_values` / `write_context_builder_with_physical_partition_values` | Bind logical or physical partition values |
 | `write_context_builder_with_row_tracking_columns` / `write_context_builder_build` | Bind row-tracking columns and build the context |
@@ -283,7 +286,7 @@ unpartitioned writes.
 | `free_write_state` / `free_write_context_builder` | Release unused owned handles |
 | `update_table_txn_get_unpartitioned_write_context` | Get a `SharedWriteContext` covering all rows in the transaction |
 | `update_table_txn_get_partitioned_write_context` | Get a `SharedWriteContext` for one partition (requires a `PartitionValueMap`) |
-| `get_write_dir` | Return the recommended write subdirectory for a partitioned `SharedWriteContext` |
+| `get_write_dir` | Generate the directory URL for a data file |
 | `get_write_path` | Return the table root URL from a `SharedWriteContext` (engines append their own subdirectory and filename) |
 | `get_write_schema` | Return the logical (user-facing) write schema from a `SharedWriteContext` |
 | `free_write_context` | Release the write-context handle |
@@ -294,6 +297,7 @@ unpartitioned writes.
 |----------|---------|
 | `get_domain_metadata` | Look up the configuration string for a specific domain on a snapshot |
 | `visit_domain_metadata` | Iterate all domain metadata entries on a snapshot |
+| `visit_clustering_columns` | Visit logical and physical clustering columns with `FfiTypeDescriptor` values that preserve decimal parameters and year-month qualifiers; day-time intervals retain only the family |
 
 **Table creation**
 
@@ -332,8 +336,8 @@ Read a range of raw commits. Mirrors the Rust `CommitRange` API.
 | `commit_range_builder_with_end_version` / `commit_range_builder_with_log_tail` / `commit_range_builder_with_max_catalog_version` | Bound the range and supply the catalog log tail for catalog-managed tables |
 | `commit_range_builder_with_commit_range_validation` / `commit_range_builder_with_fail_on_data_loss` | Relax build-time validation and choose whether the commit-files iterator fails on missing versions |
 | `commit_range_builder_build` | Consume the builder and produce a `SharedCommitRange` |
+| `commit_range_builder_into_commit_files` | Consume a path-based builder with validation disabled to list commit files once in ascending order. Advance with `commit_range_commit_files_next` and release with `free_commit_files_iter`. |
 | `commit_range_commits` / `commit_range_commits_with_snapshot` / `commit_range_commits_next` | Iterate commits as `SharedCommitAction` handles; requires a range built with commit range validation |
-| `commit_range_commit_files` / `commit_range_commit_files_next` | Return an iterator of commit files |
 | `free_commit_range_builder` / `free_commit_range` / `free_commit_action` / `free_commit_actions_iter` / `free_commit_files_iter` | Release commit-range handles |
 
 **Change data feed (table changes)**
@@ -379,6 +383,15 @@ catalog-aware committer without implementing the committer trait from scratch.
 | `get_uc_committer` | Produce a `MutableCommitter` bound to a specific `table_id`, ready to pass to `update_table_txn_builder_build_with_committer` |
 | `free_uc_commit_client` / `free_uc_committer` | Release the corresponding handles |
 
+**Log compaction**
+
+Requires the `declarative-plans` feature and an engine from `get_plan_based_engine`. See
+[log compaction](../maintenance/checkpointing.md#log-compaction) for the Rust workflow.
+
+| Function | Purpose |
+|----------|---------|
+| `snapshot_compact_log` | Write a minor log compaction (`<start>.<end>.compacted.json`) for a version range and report the written file's metadata to a callback |
+
 **Expressions and predicates**
 
 Kernel's expression system is exposed through two parallel surfaces:
@@ -401,7 +414,9 @@ Most engines need only one of the two surfaces.
 | `visit_engine_expression` / `visit_engine_predicate` | Build a Kernel `SharedExpression` / `SharedPredicate` from an engine-side AST (Build surface) |
 | `visit_expression` / `visit_predicate` | Walk a Kernel expression or predicate with an `EngineExpressionVisitor` (Walk surface) |
 | `visit_expression_ref` / `visit_predicate_ref` | Walk a pre-interned expression or predicate reference (Walk surface) |
-| `visit_expression_column` / `visit_expression_struct` / `visit_expression_plus` / `visit_expression_literal_*` / ... | Builder functions the engine calls from inside `visit_engine_expression` to construct Kernel expression nodes; see `delta_kernel_ffi.h` for the full list |
+| `visit_expression_literal_null` | Build a typed-null expression from `FfiTypeDescriptor`, preserving decimal parameters and year-month qualifiers while representing day-time intervals by family only |
+| `visit_expression_literal_interval_year_month` | Build a year-month interval literal with an explicit `FfiIntervalYearToMonthType` qualifier |
+| `visit_expression_column` / `visit_expression_struct` / `visit_expression_plus` / other `visit_expression_literal_*` | Builder functions the engine calls from inside `visit_engine_expression` to construct Kernel expression nodes; see `delta_kernel_ffi.h` for the full list |
 | `visit_predicate_eq` / `visit_predicate_and` / `visit_predicate_or` / ... | Builder functions the engine calls from inside `visit_engine_predicate` to construct Kernel predicate nodes |
 | `visit_expression_unknown` / `visit_predicate_unknown` | Builder helpers that bridge an opaque engine operator through Kernel unchanged |
 | `visit_kernel_opaque_expression_op_name` / `visit_kernel_opaque_predicate_op_name` | Inspect the name of an opaque op carried through by the above |

@@ -20,6 +20,11 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 /// required to avoid tracing callsite-cache poisoning. Returns a guard that uninstalls the
 /// subscriber when dropped.
 ///
+/// Install the reporter before constructing a [`Snapshot`](delta_kernel::Snapshot) and keep the
+/// guard alive through the operations under test. The snapshot stores its tracing span at
+/// construction; a different registry cannot look up that span. To exclude setup events from
+/// assertions, filter by [`MetricEvent`] variant.
+///
 /// This is the recommended way to wire a [`MetricsReporter`] into a test. Use it instead
 /// of hand-rolling [`ensure_metrics_compatible_global_subscriber`] +
 /// [`tracing_subscriber::registry()`] + [`set_default`] -- forgetting the first call
@@ -134,7 +139,7 @@ impl<L: Eq + Hash> LabeledCounter<L> {
 /// [`reset`]: Self::reset
 #[derive(Debug, Default)]
 pub struct CountingReporter {
-    // Storage-layer IO counters (StorageHandler::list_from / read_files / copy_atomic)
+    // Storage-layer IO counters
     /// Number of `list_from` calls (one per [`MetricEvent::StorageListCompleted`]).
     pub list_calls: RelaxedCounter,
     /// Total files returned across all list calls.
@@ -148,6 +153,12 @@ pub struct CountingReporter {
     pub storage_bytes_read: RelaxedCounter,
     /// Number of `copy_atomic` calls (one per [`MetricEvent::StorageCopyCompleted`]).
     pub copy_calls: RelaxedCounter,
+    /// Number of `head` calls, including failures.
+    pub head_calls: RelaxedCounter,
+    /// Number of `put` calls, including failures.
+    pub put_calls: RelaxedCounter,
+    /// Number of `delete` calls, including failures.
+    pub delete_calls: RelaxedCounter,
 
     // JSON handler IO counters (DefaultJsonHandler::read_json_files)
     /// Number of `read_json_files` calls (one per [`MetricEvent::JsonReadCompleted`]).
@@ -252,6 +263,9 @@ impl CountingReporter {
         self.storage_read_calls.reset();
         self.storage_read_files.reset();
         self.storage_bytes_read.reset();
+        self.head_calls.reset();
+        self.put_calls.reset();
+        self.delete_calls.reset();
         self.copy_calls.reset();
         self.json_read_calls.reset();
         self.json_files_read.reset();
@@ -302,6 +316,9 @@ impl CountingReporter {
         let storage_reads = self.storage_read_calls.get();
         let storage_files = self.storage_read_files.get();
         let storage_kib = self.storage_bytes_read.get() / 1024;
+        let head_calls = self.head_calls.get();
+        let put_calls = self.put_calls.get();
+        let delete_calls = self.delete_calls.get();
         let copy_calls = self.copy_calls.get();
         let json_calls = self.json_read_calls.get();
         let json_files = self.json_files_read.get();
@@ -319,7 +336,9 @@ impl CountingReporter {
 
         println!("  [io] {label}");
         println!(
-            "    storage : {list_calls} list ({list_files} files seen)  {storage_reads} raw read ({storage_files} files, {storage_kib} KiB)  {copy_calls} copy"
+            "    storage : {list_calls} list ({list_files} files seen)  \
+             {storage_reads} raw read ({storage_files} files, {storage_kib} KiB)  \
+             {copy_calls} copy  {head_calls} head  {put_calls} put  {delete_calls} delete"
         );
         println!("    json    : {json_calls} call(s)  {json_files} files  {json_kib} KiB");
         println!("    parquet : {parquet_calls} call(s)  {parquet_files} files  {parquet_kib} KiB");
@@ -341,6 +360,15 @@ impl MetricsReporter for CountingReporter {
                 self.storage_read_calls.inc();
                 self.storage_read_files.add(e.num_files);
                 self.storage_bytes_read.add(e.bytes_read);
+            }
+            MetricEvent::StorageHeadCompleted(_) => {
+                self.head_calls.inc();
+            }
+            MetricEvent::StoragePutCompleted(_) => {
+                self.put_calls.inc();
+            }
+            MetricEvent::StorageDeleteCompleted(_) => {
+                self.delete_calls.inc();
             }
             MetricEvent::StorageCopyCompleted(_) => {
                 self.copy_calls.inc();
@@ -432,6 +460,8 @@ impl MetricsReporter for CountingReporter {
             | MetricEvent::ChecksumWriteSuccess(_)
             | MetricEvent::ChecksumWriteFailure(_)
             | MetricEvent::ScanPlanGenerationCompleted(_)
+            | MetricEvent::DeclarativeCheckpointWriteCompleted(_)
+            | MetricEvent::PublishCompleted(_)
             | MetricEvent::ScanMetadataCompleted(_) => {}
         }
     }
@@ -466,8 +496,9 @@ mod tests {
         CrcReadSuccess, DomainMetadataLoadSuccess, LogSegmentLoadSuccess, LogSegmentLoadType,
         MetricContext, MetricId, ProtocolMetadataLoadSuccess, ProtocolMetadataSource,
         SetTransactionLoadSuccess, SnapshotBuildFailure, SnapshotBuildSuccess, SnapshotLoadType,
-        StorageCopyCompleted, StorageListCompleted, StorageReadCompleted, TableType,
-        TransactionCommitFailure, TransactionCommitSuccess,
+        StorageCopyCompleted, StorageDeleteCompleted, StorageHeadCompleted, StorageListCompleted,
+        StoragePutCompleted, StorageReadCompleted, TableType, TransactionCommitFailure,
+        TransactionCommitSuccess,
     };
     use rstest::rstest;
 
@@ -562,14 +593,46 @@ mod tests {
         assert_eq!(reporter.storage_bytes_read.get(), 1024);
     }
 
-    #[test]
-    fn report_storage_copy_completed_increments_copy_counter() {
-        let reporter = CountingReporter::new();
-        reporter.report(MetricEvent::StorageCopyCompleted(StorageCopyCompleted {
+    fn report_storage_calls(reporter: &CountingReporter) {
+        // Distinct totals catch events routed to the wrong counter.
+        reporter.report(MetricEvent::StorageHeadCompleted(StorageHeadCompleted {
             ctx: MetricContext::new(MetricId::new()),
             duration: dur(),
+            success: false,
         }));
-        assert_eq!(reporter.copy_calls.get(), 1);
+        for _ in 0..2 {
+            reporter.report(MetricEvent::StoragePutCompleted(StoragePutCompleted {
+                ctx: MetricContext::new(MetricId::new()),
+                duration: dur(),
+                success: false,
+                payload_bytes: 7,
+            }));
+        }
+        for _ in 0..3 {
+            reporter.report(MetricEvent::StorageDeleteCompleted(
+                StorageDeleteCompleted {
+                    ctx: MetricContext::new(MetricId::new()),
+                    duration: dur(),
+                    success: false,
+                },
+            ));
+        }
+        for _ in 0..4 {
+            reporter.report(MetricEvent::StorageCopyCompleted(StorageCopyCompleted {
+                ctx: MetricContext::new(MetricId::new()),
+                duration: dur(),
+            }));
+        }
+    }
+
+    #[test]
+    fn report_storage_operations_increment_call_counters() {
+        let reporter = CountingReporter::new();
+        report_storage_calls(&reporter);
+        assert_eq!(reporter.head_calls.get(), 1);
+        assert_eq!(reporter.put_calls.get(), 2);
+        assert_eq!(reporter.delete_calls.get(), 3);
+        assert_eq!(reporter.copy_calls.get(), 4);
     }
 
     #[rstest]
@@ -592,6 +655,7 @@ mod tests {
                             correlation_id: None,
                             ..MetricContext::new(MetricId::new())
                         },
+                        checkpoint_hint_outcome: Default::default(),
                         table_type: TableType::PathBased,
                         load_type,
                         version: 7,
@@ -605,6 +669,7 @@ mod tests {
                             correlation_id: None,
                             ..MetricContext::new(MetricId::new())
                         },
+                        checkpoint_hint_outcome: Default::default(),
                         table_type: TableType::PathBased,
                         load_type,
                         duration: dur(),
@@ -849,10 +914,7 @@ mod tests {
             num_files: 3,
             bytes_read: 1024,
         }));
-        reporter.report(MetricEvent::StorageCopyCompleted(StorageCopyCompleted {
-            ctx: MetricContext::new(MetricId::new()),
-            duration: dur(),
-        }));
+        report_storage_calls(&reporter);
         reporter.report(MetricEvent::LogSegmentLoadSuccess(LogSegmentLoadSuccess {
             ctx: MetricContext {
                 correlation_id: None,
@@ -899,6 +961,7 @@ mod tests {
                 correlation_id: None,
                 ..MetricContext::new(MetricId::new())
             },
+            checkpoint_hint_outcome: Default::default(),
             table_type: TableType::PathBased,
             load_type: SnapshotLoadType::SnapshotHint,
             version: 0,
@@ -909,6 +972,7 @@ mod tests {
                 correlation_id: None,
                 ..MetricContext::new(MetricId::new())
             },
+            checkpoint_hint_outcome: Default::default(),
             table_type: TableType::PathBased,
             load_type: SnapshotLoadType::SnapshotHint,
             duration: dur(),
@@ -921,6 +985,9 @@ mod tests {
         assert_eq!(reporter.storage_read_calls.get(), 0);
         assert_eq!(reporter.storage_read_files.get(), 0);
         assert_eq!(reporter.storage_bytes_read.get(), 0);
+        assert_eq!(reporter.head_calls.get(), 0);
+        assert_eq!(reporter.put_calls.get(), 0);
+        assert_eq!(reporter.delete_calls.get(), 0);
         assert_eq!(reporter.copy_calls.get(), 0);
         assert_eq!(reporter.json_read_calls.get(), 0);
         assert_eq!(reporter.json_files_read.get(), 0);

@@ -8,6 +8,8 @@
 //! as a JSON object with a `clusteringColumns` field containing an array of column paths,
 //! where each path is an array of field names (to handle nested columns).
 
+use std::collections::HashSet;
+
 use delta_kernel_derive::internal_api;
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +17,7 @@ use crate::actions::DomainMetadata;
 use crate::expressions::ColumnName;
 use crate::scan::data_skipping::stats_schema::is_skipping_eligible_datatype;
 use crate::schema::{DataType, StructType, is_null_count_only_file_sub_field};
-use crate::{KernelError, KernelResult};
+use crate::{DeltaError, KernelError, KernelResult, Result};
 
 /// Domain metadata structure for clustering columns.
 ///
@@ -65,13 +67,12 @@ pub(crate) struct ClusteringColumnInfo {
 /// This function performs comprehensive validation of clustering columns:
 ///
 /// **Structural validations:**
-/// 1. At least one column must be specified
-/// 2. No duplicate columns
+/// 1. No duplicate columns; an empty list is allowed
 ///
 /// **Schema validations:**
-/// 3. Column paths must resolve in the schema (including nested paths through structs and `file`
+/// 2. Column paths must resolve in the schema (including nested paths through structs and `file`
 ///    columns)
-/// 4. Leaf field must have a type eligible for min/max statistics. For `file` sub-fields,
+/// 3. Leaf field must have a type eligible for min/max statistics. For `file` sub-fields,
 ///    `checksum` and `inline` are rejected because they have only null-count statistics.
 ///
 /// Both top-level and nested columns are supported. For nested columns, all intermediate
@@ -83,39 +84,40 @@ pub(crate) struct ClusteringColumnInfo {
 pub(crate) fn validate_clustering_columns(
     schema: &StructType,
     columns: &[ColumnName],
-) -> KernelResult<()> {
-    use std::collections::HashSet;
-
-    // Structural validation: at least one column required
-    if columns.is_empty() {
-        return Err(KernelError::generic(
-            "Clustering requires at least one column",
-        ));
-    }
-
+) -> Result<()> {
     // Validate each column and check for duplicates
     let mut seen = HashSet::new();
     for col in columns {
         if !seen.insert(col) {
-            return Err(KernelError::generic(format!(
-                "Duplicate clustering column: '{col}'"
-            )));
+            // TODO(#3421): Remove the legacy Generic source after the error migration.
+            let source = KernelError::generic(format!("Duplicate clustering column: '{col}'"));
+            return Err(
+                DeltaError::duplicate_clustering_column(col, Some(Box::new(source))).into(),
+            );
         }
 
         if is_null_count_only_file_sub_field(&schema.fields_of_path(col)?) {
             return Err(KernelError::generic(format!(
                 "Clustering column '{col}' is a `file` sub-field without min/max statistics"
-            )));
+            ))
+            .into());
         }
         let field = schema.field_at(col)?;
         match field.data_type() {
             DataType::Primitive(ptype) if is_skipping_eligible_datatype(ptype) => {}
             dt => {
-                return Err(KernelError::generic(format!(
+                // TODO(#3421): Remove the legacy Generic source after the error migration.
+                let source = KernelError::generic(format!(
                     "Clustering column '{col}' has unsupported type '{dt}'. \
                      Supported types: Byte, Short, Integer, Long, Float, Double, \
                      Decimal, Date, Timestamp, TimestampNtz, String"
-                )));
+                ));
+                return Err(DeltaError::clustering_column_data_type_not_supported(
+                    col,
+                    dt,
+                    Some(Box::new(source)),
+                )
+                .into());
             }
         }
     }
@@ -160,6 +162,7 @@ pub(crate) fn parse_clustering_columns(json_str: &str) -> KernelResult<Vec<Colum
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
     use crate::expressions::column_name;
     use crate::schema::{DataType, StructField, schema};
 
@@ -190,13 +193,14 @@ mod tests {
         assert_eq!(columns, expected_cols);
     }
 
-    #[test]
-    fn test_validate_clustering_columns_valid() {
+    #[rstest::rstest]
+    #[case::empty(vec![])]
+    #[case::single(vec![column_name!("id")])]
+    fn test_validate_clustering_columns_valid(#[case] columns: Vec<ColumnName>) {
         let schema = schema! {
             not_null "id": INTEGER,
             nullable "name": STRING,
         };
-        let columns = vec![column_name!("id")];
         assert!(validate_clustering_columns(&schema, &columns).is_ok());
     }
 
@@ -205,13 +209,7 @@ mod tests {
         let schema = schema! { not_null "id": INTEGER };
         let columns = vec![column_name!("nonexistent")];
         let result = validate_clustering_columns(&schema, &columns);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("not found in schema")
-        );
+        test_utils::assert_result_error_with_message(result, "not found in schema");
     }
 
     #[test]
@@ -241,8 +239,7 @@ mod tests {
         // Clustering on an entire struct (not a leaf primitive) should fail
         let columns = vec![column_name!("parent")];
         let result = validate_clustering_columns(&schema, &columns);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("unsupported type"));
+        test_utils::assert_result_error_with_message(result, "don't support data skipping");
     }
 
     #[test]
@@ -252,13 +249,7 @@ mod tests {
         // Trying to traverse into a non-struct field should fail
         let columns = vec![column_name!("flat_col", "child")];
         let result = validate_clustering_columns(&schema, &columns);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("is not a struct or `file` type")
-        );
+        test_utils::assert_result_error_with_message(result, "is not a struct or `file` type");
     }
 
     #[test]
@@ -270,13 +261,7 @@ mod tests {
         // Nested field that doesn't exist should fail
         let columns = vec![column_name!("parent", "nonexistent")];
         let result = validate_clustering_columns(&schema, &columns);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("not found in schema")
-        );
+        test_utils::assert_result_error_with_message(result, "not found in schema");
     }
 
     #[test]
@@ -348,7 +333,12 @@ mod tests {
                 "Type {} should NOT be supported for clustering",
                 field.data_type()
             );
-            assert!(result.unwrap_err().to_string().contains("unsupported type"));
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("don't support data skipping")
+            );
         }
     }
 
@@ -363,12 +353,7 @@ mod tests {
         for field in schema.fields() {
             let columns = vec![ColumnName::new([field.name()])];
             let result = validate_clustering_columns(&schema, &columns);
-            assert!(
-                result.is_err(),
-                "Complex type {} should NOT be supported for clustering",
-                field.data_type()
-            );
-            assert!(result.unwrap_err().to_string().contains("unsupported type"));
+            test_utils::assert_result_error_with_message(result, "don't support data skipping");
         }
     }
 
@@ -381,7 +366,7 @@ mod tests {
     #[case::content_type("f.content_type", None)]
     #[case::checksum("f.checksum", Some("without min/max statistics"))]
     #[case::inline("f.inline", Some("without min/max statistics"))]
-    #[case::whole_column("f", Some("unsupported type"))]
+    #[case::whole_column("f", Some("don't support data skipping"))]
     #[case::nested("s.f.size", None)]
     fn test_validate_clustering_columns_file_sub_fields(
         #[case] column: &str,
@@ -424,26 +409,22 @@ mod tests {
         assert!(validate_clustering_columns(&schema, &columns).is_ok());
     }
 
-    /// Test various structural validation error cases.
-    #[rstest::rstest]
-    #[case::empty_columns(vec![], "at least one column")]
-    #[case::duplicate_columns(vec!["id", "id"], "Duplicate clustering column")]
-    fn test_validate_clustering_structural_errors(
-        #[case] column_names: Vec<&str>,
-        #[case] expected_error: &str,
-    ) {
+    #[test]
+    fn test_validate_clustering_duplicate_columns_rejected() {
         let schema = schema! { not_null "id": INTEGER };
-        let columns: Vec<ColumnName> = column_names
-            .into_iter()
-            .map(|s| ColumnName::new([s]))
-            .collect();
-
+        let columns = vec![column_name!("id"), column_name!("id")];
         let result = validate_clustering_columns(&schema, &columns);
-        assert!(result.is_err());
-        assert!(
-            result.unwrap_err().to_string().contains(expected_error),
-            "Expected error containing '{expected_error}'"
-        );
+        let Error::Delta(error) = result.unwrap_err() else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_DUPLICATE_COLUMNS_FOUND.CLUSTER_BY");
+        assert_eq!(error.parameters()[0].value(), "id");
+        let source = error.try_into_kernel_error().unwrap();
+        assert!(matches!(
+            source.without_backtrace(),
+            KernelError::Generic(_)
+        ));
+        assert!(source.to_string().contains("Duplicate clustering column"));
     }
 
     #[test]
@@ -452,7 +433,6 @@ mod tests {
         // Create a ColumnName with empty path (can't easily express in rstest case)
         let columns: Vec<ColumnName> = vec![ColumnName::new(Vec::<String>::new())];
         let result = validate_clustering_columns(&schema, &columns);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("cannot be empty"));
+        test_utils::assert_result_error_with_message(result, "cannot be empty");
     }
 }

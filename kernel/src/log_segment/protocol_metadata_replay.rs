@@ -9,7 +9,7 @@ use itertools::Itertools as _;
 use tracing::{info, instrument};
 use url::Url;
 
-use super::{LogSegment, checkpoint_action_projection_predicate};
+use super::{CheckpointReadOptions, LogSegment, checkpoint_action_projection_predicate};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use super::{
     last_manifest_commit_inconsistency, missing_pointed_checkpoint_action,
@@ -50,6 +50,8 @@ use crate::schema::{
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::table_features::TableFeature;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::table_properties::{ENABLE_IN_COMMIT_TIMESTAMPS, parse_bool};
 use crate::{Engine, EngineData, KernelError, KernelResult, KernelResultIterator, version_as_i64};
 
 impl LogSegment {
@@ -362,8 +364,12 @@ impl LogSegment {
         let commits = Self::read_commit_files(engine, &commit_files, commit_schema)?;
         // Let readers skip checkpoint data without a Protocol or Metadata.
         let checkpoint_predicate = checkpoint_action_projection_predicate(&checkpoint_schema);
+        let options = CheckpointReadOptions {
+            meta_predicate: checkpoint_predicate,
+            ..Default::default()
+        };
         let checkpoint = self
-            .create_checkpoint_stream(engine, checkpoint_schema, checkpoint_predicate, None, None)?
+            .create_checkpoint_stream(engine, checkpoint_schema, options)?
             .actions;
         let batches = commits
             .chain(checkpoint)
@@ -784,8 +790,9 @@ impl PmCandidate {
         };
         protocol.has_table_feature(&TableFeature::InCommitTimestamp)
             && metadata
-                .parse_table_properties()
-                .enable_in_commit_timestamps
+                .configuration()
+                .get(ENABLE_IN_COMMIT_TIMESTAMPS)
+                .and_then(|value| parse_bool(value))
                 == Some(true)
     }
 
@@ -1457,6 +1464,8 @@ mod tests {
         use crate::actions::{Metadata, Protocol};
         use crate::metrics::ProtocolMetadataSource;
         #[cfg(feature = "adaptive-metadata-in-dev")]
+        use crate::table_properties::{ENABLE_IN_COMMIT_TIMESTAMPS, LOG_RETENTION_DURATION};
+        #[cfg(feature = "adaptive-metadata-in-dev")]
         use crate::unit_test_utils::adaptive_metadata_fixtures::{
             minimal_checkpoint_action, pointer,
         };
@@ -1532,6 +1541,41 @@ mod tests {
                 merged.metadata,
                 Some((expected_version, metadata(expected_writer_version)))
             );
+        }
+
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        #[rstest]
+        #[case::enabled(true, Some("true"), true)]
+        #[case::disabled(true, Some("false"), false)]
+        #[case::missing_property(true, None, false)]
+        #[case::uppercase(true, Some("TRUE"), false)]
+        #[case::whitespace(true, Some(" true "), false)]
+        #[case::missing_feature(false, Some("true"), false)]
+        fn ict_detection_ignores_unrelated_retention_errors(
+            #[case] with_feature: bool,
+            #[case] value: Option<&str>,
+            #[case] expected: bool,
+        ) {
+            // GIVEN: replay metadata has malformed retention alongside an optional ICT setting.
+            let mut candidate = candidate(2, Some(0), Some(0));
+            if with_feature {
+                candidate.protocol = Some((
+                    0,
+                    Protocol::try_new_modern(None::<&str>, ["inCommitTimestamp"]).unwrap(),
+                ));
+            }
+            let mut metadata = metadata(2)
+                .with_configuration_entry(LOG_RETENTION_DURATION, "interval 30 days foo");
+            if let Some(value) = value {
+                metadata = metadata.with_configuration_entry(ENABLE_IN_COMMIT_TIMESTAMPS, value);
+            }
+            candidate.metadata = Some((0, metadata));
+
+            // WHEN: replay checks whether in-commit timestamps are enabled.
+            let enabled = candidate.enables_in_commit_timestamps();
+
+            // THEN: only the protocol feature and the shared boolean rules determine ICT.
+            assert_eq!(enabled, expected);
         }
 
         #[test]

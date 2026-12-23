@@ -11,15 +11,23 @@ use delta_kernel::expressions::{
     UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
 };
 
-use super::kernel_visitor::NullTypeTag;
 use crate::expressions::{
     FfiMapToStructOptions, SharedExpression, SharedOpaqueExpressionOp, SharedOpaquePredicateOp,
     SharedPredicate,
 };
 use crate::handle::Handle;
-use crate::{KernelStringSlice, SharedSchema, kernel_string_slice};
+use crate::{
+    FfiIntervalYearToMonthType, FfiTypeDescriptor, KernelStringSlice, SharedSchema,
+    kernel_string_slice,
+};
 
 type VisitLiteralFn<T> = extern "C" fn(data: *mut c_void, sibling_list_id: usize, value: T);
+type VisitIntervalYearMonthFn = extern "C" fn(
+    data: *mut c_void,
+    sibling_list_id: usize,
+    value: i32,
+    qualifier: FfiIntervalYearToMonthType,
+);
 type VisitUnaryFn = extern "C" fn(data: *mut c_void, sibling_list_id: usize, child_list_id: usize);
 type VisitBinaryFn = extern "C" fn(data: *mut c_void, sibling_list_id: usize, child_list_id: usize);
 type VisitVariadicFn =
@@ -112,8 +120,8 @@ pub struct EngineExpressionVisitor {
     /// Visit a 32bit integer `date` representing days since UNIX epoch 1970-01-01.  The `date`
     /// belongs to the list identified by `sibling_list_id`.
     pub visit_literal_date: VisitLiteralFn<i32>,
-    /// Visit an `interval year to month` literal as a signed month count.
-    pub visit_literal_interval_year_month: VisitLiteralFn<i32>,
+    /// Visit a year-month interval literal as a signed month count with its exact qualifier.
+    pub visit_literal_interval_year_month: VisitIntervalYearMonthFn,
     /// Visit an `interval day to second` literal as a signed microsecond count.
     pub visit_literal_interval_day_time: VisitLiteralFn<i64>,
     /// Visit binary data at the `buffer` with length `len` belonging to the list identified by
@@ -155,16 +163,12 @@ pub struct EngineExpressionVisitor {
     ),
     /// Visits a typed null value belonging to the list identified by `sibling_list_id`.
     ///
-    /// The `type_tag` identifies reconstructible primitive types with tags 0-14. Decimal nulls
-    /// use tag 12 with `precision` and `scale`; interval year-month and day-time nulls use tags
-    /// 13 and 14. Non-primitive types and `void` use the sentinel tag 255.
-    pub visit_literal_null: extern "C" fn(
-        data: *mut c_void,
-        sibling_list_id: usize,
-        type_tag: u8,
-        precision: u8,
-        scale: u8,
-    ),
+    /// `nullable_type` carries decimal parameters and preserves year-month interval qualifiers.
+    /// Day-time interval descriptors carry only the family, without the qualifier.
+    /// `FfiTypeDescriptor::NonPrimitive` reports types that require a schema visitor or opaque
+    /// expression for reconstruction.
+    pub visit_literal_null:
+        extern "C" fn(data: *mut c_void, sibling_list_id: usize, nullable_type: FfiTypeDescriptor),
     /// Visits an `and` expression belonging to the list identified by `sibling_list_id`.
     /// The sub-expressions of the array are in a list identified by `child_list_id`
     pub visit_and: VisitJunctionFn,
@@ -302,8 +306,10 @@ pub struct EngineExpressionVisitor {
         op: Handle<SharedOpaquePredicateOp>,
         child_list_id: usize,
     ),
-    /// Visits the name of an `Expression::Unknown` or `Predicate::Unknown` belonging to the
-    /// list identified by `sibling_list_id`.
+    /// Visits only an expression or predicate name in the list identified by `sibling_list_id`.
+    /// Kernel MAP and CAST expressions also use this callback, without operands or structured type
+    /// information, so they cannot be reconstructed from it. Engines must reject names they do not
+    /// support.
     pub visit_unknown:
         extern "C" fn(data: *mut c_void, sibling_list_id: usize, name: KernelStringSlice),
     /// Visits a CASE WHEN expression belonging to the list identified by `sibling_list_id`.
@@ -644,22 +650,16 @@ fn visit_expression_scalar(
             )
         }
         Scalar::Null(data_type) => {
-            let (tag, precision, scale) = NullTypeTag::from_data_type(data_type);
-            call!(
-                visitor,
-                visit_literal_null,
-                sibling_list_id,
-                tag as u8,
-                precision,
-                scale
-            )
+            let nullable_type = FfiTypeDescriptor::from_data_type(data_type);
+            call!(visitor, visit_literal_null, sibling_list_id, nullable_type)
         }
         Scalar::IntervalYearMonth(val) => {
             call!(
                 visitor,
                 visit_literal_interval_year_month,
                 sibling_list_id,
-                val.months()
+                val.months(),
+                (*val.ty()).into()
             )
         }
         Scalar::IntervalDayTime(val) => {
@@ -788,6 +788,7 @@ fn visit_expression_impl(
                 &raw const options
             );
         }
+        Expression::Map(_) => visit_unknown(visitor, sibling_list_id, "map"),
         // TODO(#2975): Add a dedicated visitor callback for cast expressions.
         Expression::Cast(cast) => visit_unknown(visitor, sibling_list_id, &cast.unknown_name()),
         Expression::Unknown(name) => visit_unknown(visitor, sibling_list_id, name),
@@ -859,8 +860,10 @@ fn visit_predicate_internal(predicate: &Predicate, visitor: &mut EngineExpressio
 
 #[cfg(test)]
 mod tests {
-    use delta_kernel::expressions::{Expression, MapToStructOptions, Scalar, col, lit};
-    use delta_kernel::schema::{IntervalDayToSecondType, IntervalYearToMonthType};
+    use delta_kernel::expressions::{Expression, MapToStructOptions, Scalar, col, lit, null_lit};
+    use delta_kernel::schema::{
+        DataType, IntervalDayToSecondType, IntervalYearToMonthType, MapType, PrimitiveType,
+    };
     use rstest::rstest;
 
     use super::*;
@@ -872,10 +875,15 @@ mod tests {
         IntervalYearMonth {
             sibling_list_id: usize,
             value: i32,
+            qualifier: FfiIntervalYearToMonthType,
         },
         IntervalDayTime {
             sibling_list_id: usize,
             value: i64,
+        },
+        Null {
+            sibling_list_id: usize,
+            nullable_type: FfiTypeDescriptor,
         },
         Column {
             sibling_list_id: usize,
@@ -926,11 +934,13 @@ mod tests {
         data: *mut c_void,
         sibling_list_id: usize,
         value: i32,
+        qualifier: FfiIntervalYearToMonthType,
     ) {
         let builder = unsafe { &mut *(data as *mut TestExpressionBuilder) };
         builder.events.push(LiteralEvent::IntervalYearMonth {
             sibling_list_id,
             value,
+            qualifier,
         });
     }
 
@@ -943,6 +953,18 @@ mod tests {
         builder.events.push(LiteralEvent::IntervalDayTime {
             sibling_list_id,
             value,
+        });
+    }
+
+    extern "C" fn visit_literal_null(
+        data: *mut c_void,
+        sibling_list_id: usize,
+        nullable_type: FfiTypeDescriptor,
+    ) {
+        let builder = unsafe { &mut *(data as *mut TestExpressionBuilder) };
+        builder.events.push(LiteralEvent::Null {
+            sibling_list_id,
+            nullable_type,
         });
     }
 
@@ -1001,7 +1023,6 @@ mod tests {
     ignore_fn!(ignore_child_list, usize);
     ignore_fn!(ignore_map_literal, usize, usize);
     ignore_fn!(ignore_case_when, usize, usize, usize);
-    ignore_fn!(ignore_null, u8, u8, u8);
     ignore_fn!(ignore_to_json, usize, bool);
     ignore_fn!(ignore_parse_json, usize, Handle<SharedSchema>);
     ignore_fn!(ignore_struct_patch, usize, usize, usize, usize);
@@ -1031,7 +1052,7 @@ mod tests {
             visit_literal_struct: ignore_struct_literal,
             visit_literal_array: ignore_child_list,
             visit_literal_map: ignore_map_literal,
-            visit_literal_null: ignore_null,
+            visit_literal_null,
             visit_and: ignore_child_list,
             visit_or: ignore_child_list,
             visit_not: ignore_child_list,
@@ -1063,6 +1084,24 @@ mod tests {
             visit_unknown: visit_unknown_name,
             visit_case_when: ignore_case_when,
         }
+    }
+
+    #[test]
+    fn typed_map_uses_existing_unknown_callback() {
+        let expression = Expression::map_from_entries(
+            MapType::new(DataType::STRING, DataType::STRING, true),
+            [],
+        );
+        let mut builder = TestExpressionBuilder::default();
+        let mut visitor = test_visitor(&mut builder);
+        visit_expression_internal(&expression, &mut visitor);
+        assert_eq!(
+            builder.events,
+            vec![LiteralEvent::Unknown {
+                sibling_list_id: 0,
+                name: "map".into()
+            }]
+        );
     }
 
     #[test]
@@ -1103,15 +1142,27 @@ mod tests {
     #[rstest]
     #[case(
         lit(Scalar::interval_year_month(26, IntervalYearToMonthType::IntervalYearToMonth).unwrap()),
-        LiteralEvent::IntervalYearMonth { sibling_list_id: 0, value: 26 }
+        LiteralEvent::IntervalYearMonth {
+            sibling_list_id: 0,
+            value: 26,
+            qualifier: FfiIntervalYearToMonthType::IntervalYearToMonth,
+        }
     )]
     #[case(
         lit(Scalar::interval_year_month(24, IntervalYearToMonthType::IntervalYear).unwrap()),
-        LiteralEvent::IntervalYearMonth { sibling_list_id: 0, value: 24 }
+        LiteralEvent::IntervalYearMonth {
+            sibling_list_id: 0,
+            value: 24,
+            qualifier: FfiIntervalYearToMonthType::IntervalYear,
+        }
     )]
     #[case(
         lit(Scalar::interval_year_month(26, IntervalYearToMonthType::IntervalMonth).unwrap()),
-        LiteralEvent::IntervalYearMonth { sibling_list_id: 0, value: 26 }
+        LiteralEvent::IntervalYearMonth {
+            sibling_list_id: 0,
+            value: 26,
+            qualifier: FfiIntervalYearToMonthType::IntervalMonth,
+        }
     )]
     #[case(
         lit(Scalar::interval_day_time(987_654, IntervalDayToSecondType::IntervalDayToSecond).unwrap()),
@@ -1127,15 +1178,27 @@ mod tests {
     )]
     #[case(
         lit(Scalar::interval_year_month(-13, IntervalYearToMonthType::IntervalYearToMonth).unwrap()),
-        LiteralEvent::IntervalYearMonth { sibling_list_id: 0, value: -13 }
+        LiteralEvent::IntervalYearMonth {
+            sibling_list_id: 0,
+            value: -13,
+            qualifier: FfiIntervalYearToMonthType::IntervalYearToMonth,
+        }
     )]
     #[case(
         lit(Scalar::interval_year_month(i32::MIN, IntervalYearToMonthType::IntervalYearToMonth).unwrap()),
-        LiteralEvent::IntervalYearMonth { sibling_list_id: 0, value: i32::MIN }
+        LiteralEvent::IntervalYearMonth {
+            sibling_list_id: 0,
+            value: i32::MIN,
+            qualifier: FfiIntervalYearToMonthType::IntervalYearToMonth,
+        }
     )]
     #[case(
         lit(Scalar::interval_year_month(i32::MAX, IntervalYearToMonthType::IntervalYearToMonth).unwrap()),
-        LiteralEvent::IntervalYearMonth { sibling_list_id: 0, value: i32::MAX }
+        LiteralEvent::IntervalYearMonth {
+            sibling_list_id: 0,
+            value: i32::MAX,
+            qualifier: FfiIntervalYearToMonthType::IntervalYearToMonth,
+        }
     )]
     #[case(
         lit(Scalar::interval_day_time(-86_400_000_000, IntervalDayToSecondType::IntervalDayToSecond).unwrap()),
@@ -1160,6 +1223,66 @@ mod tests {
 
         assert_eq!(top_level_id, 0);
         assert_eq!(builder.events, vec![expected]);
+    }
+
+    #[rstest]
+    #[case::integer(null_lit(DataType::INTEGER), FfiTypeDescriptor::Integer)]
+    #[case::long(null_lit(DataType::LONG), FfiTypeDescriptor::Long)]
+    #[case::decimal(
+        null_lit(DataType::decimal(10, 2).unwrap()),
+        FfiTypeDescriptor::Decimal { precision: 10, scale: 2 }
+    )]
+    #[case::year_month_interval(
+        null_lit(DataType::Primitive(PrimitiveType::interval_year_month(
+            IntervalYearToMonthType::IntervalYear
+        ))),
+        FfiTypeDescriptor::IntervalYearMonth {
+            qualifier: FfiIntervalYearToMonthType::IntervalYear
+        }
+    )]
+    #[case::month_interval(
+        null_lit(DataType::Primitive(PrimitiveType::interval_year_month(
+            IntervalYearToMonthType::IntervalMonth
+        ))),
+        FfiTypeDescriptor::IntervalYearMonth {
+            qualifier: FfiIntervalYearToMonthType::IntervalMonth
+        }
+    )]
+    #[case::year_to_month_interval(
+        null_lit(DataType::Primitive(PrimitiveType::interval_year_month(
+            IntervalYearToMonthType::IntervalYearToMonth
+        ))),
+        FfiTypeDescriptor::IntervalYearMonth {
+            qualifier: FfiIntervalYearToMonthType::IntervalYearToMonth
+        }
+    )]
+    #[case::day_time_interval(
+        null_lit(DataType::Primitive(PrimitiveType::interval_day_time(
+            IntervalDayToSecondType::IntervalHourToMinute
+        ))),
+        FfiTypeDescriptor::IntervalDayTime
+    )]
+    #[case::variant(
+        null_lit(DataType::unshredded_variant()),
+        FfiTypeDescriptor::NonPrimitive
+    )]
+    fn visit_expression_passes_nullable_type_to_null_callback(
+        #[case] expression: Expression,
+        #[case] expected: FfiTypeDescriptor,
+    ) {
+        let mut builder = TestExpressionBuilder::default();
+        let mut visitor = test_visitor(&mut builder);
+
+        let top_level_id = visit_expression_internal(&expression, &mut visitor);
+
+        assert_eq!(top_level_id, 0);
+        assert_eq!(
+            builder.events,
+            vec![LiteralEvent::Null {
+                sibling_list_id: 0,
+                nullable_type: expected,
+            }]
+        );
     }
 
     #[rstest]

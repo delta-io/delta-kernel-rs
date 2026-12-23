@@ -146,14 +146,12 @@ events from the same snapshot load together.
 
 ### Scan metadata events
 
-`ScanMetadataCompleted` reports completion of a full scan or one phase of a
-parallel scan. It describes the corresponding log replay work:
+`ScanMetadataCompleted` describes log replay work when the `scan_metadata` iterator is exhausted:
 
 | Field | Meaning |
 |-------|---------|
 | `ctx.operation_id` | Unique ID for this scan, useful for correlation. |
-| `scan_type` | Which scan path produced the event (see below). |
-| `duration` | Wall-clock time from scan start to iterator exhaustion. |
+| `duration` | Wall-clock time from scan start until the iterator is exhausted. |
 | `num_add_files_seen` | Add actions in replay input before predicate filtering and deduplication. Includes checkpoint and delta files. |
 | `num_add_files_seen_from_delta_files` | Add actions in delta-file replay input before predicate filtering and deduplication. |
 | `num_selected_add_files` | Add files that survived log replay. These are the files your connector reads. |
@@ -161,26 +159,10 @@ parallel scan. It describes the corresponding log replay work:
 | `num_remove_files_seen_from_delta_files` | Remove actions in delta-file replay input before deduplication. |
 | `num_non_file_actions` | Non-file actions (protocol, metadata, etc.) seen during replay. |
 | `num_predicate_filtered` | Files eliminated by predicate evaluation (data skipping and partition pruning). |
-| `peak_hash_set_size` | Whole-scan high-water mark for the internal deduplication set. This value is retained across sequential and parallel phase events. |
+| `peak_hash_set_size` | Whole-scan high-water mark for the internal deduplication set. |
 | `dedup_visitor_time_ns` | Nanoseconds spent in the deduplication visitor. |
-| `action_transform_time_ns` | Total nanoseconds spent transforming log actions into scan rows, including parsing JSON statistics into typed columns and retry attempts. Concurrent transforms contribute separately, so their total can exceed the wall-clock `duration`. |
+| `action_transform_time_ns` | Total nanoseconds spent transforming log actions into scan rows, including parsing JSON statistics into typed columns and retry attempts. |
 | `predicate_eval_time_ns` | Nanoseconds spent evaluating predicates. |
-
-#### The ScanType enum
-
-The `scan_type` field tells you which scan execution path produced the event:
-
-| Variant | Source |
-|---------|--------|
-| `ScanType::Full` | Produced by `Scan::scan_metadata()`. The entire log replay happened in one pass. |
-| `ScanType::SequentialPhase` | The sequential phase of `Scan::parallel_scan_metadata()`. |
-| `ScanType::ParallelPhase` | The parallel phase of `Scan::parallel_scan_metadata()`. |
-
-For `parallel_scan_metadata`, `finish()` emits the sequential-phase event. If it
-returns parallel work, call `state.log_metrics()` exactly once after all workers
-complete to emit the parallel-phase event. Action counts and timings are phase-local;
-`peak_hash_set_size` is the whole-scan high-water mark and should not be combined.
-Join the two events by `ctx.operation_id` to obtain whole-scan metrics.
 
 ### Storage and file I/O events
 
@@ -190,11 +172,25 @@ Storage, JSON, and Parquet events carry an independent operation ID for each han
 They do not inherit a snapshot or request correlation ID. CRC read events share the enclosing
 snapshot build's operation and correlation IDs.
 
+`MeteredStorageHandler` times HEAD, PUT, DELETE, COPY, and small reads until
+the handler returns. LIST and multi-file READ durations include the time you
+spend consuming results, up to the moment you drop the iterator. If the handler
+fails to create the iterator, you won't see an event for that call.
+
+Only HEAD, PUT, and DELETE report whether the handler returned `Ok`.
+Individual requests and retries within a call don't produce separate events.
+Only calls through `StorageHandler::put`
+produce `StoragePutCompleted`. For example, `DefaultJsonHandler` writes directly
+to the object store, so its JSON writes don't produce this event.
+
 | Event | Fields | What it measures |
 |-------|--------|------------------|
 | `StorageListCompleted` | `duration`, `num_files` | A storage list call (e.g., listing the `_delta_log` directory). |
 | `StorageReadCompleted` | `duration`, `num_files`, `bytes_read` | A storage read call. `bytes_read` is the total on-disk size. |
 | `StorageCopyCompleted` | `duration` | A storage copy/rename call. |
+| `StorageHeadCompleted` | `duration`, `success` | One `StorageHandler::head` call. |
+| `StoragePutCompleted` | `duration`, `success`, `payload_bytes` | One `StorageHandler::put` call. The payload size counts submitted bytes even on failure. |
+| `StorageDeleteCompleted` | `duration`, `success` | One `StorageHandler::delete` call. |
 | `JsonReadCompleted` | `num_files`, `bytes_read` | One `JsonHandler::read_json_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
 | `ParquetReadCompleted` | `num_files`, `bytes_read` | One `ParquetHandler::read_parquet_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
 | `CrcReadSuccess` | `ctx.operation_id`, `ctx.correlation_id`, `duration`, `bytes_read` | One CRC file read and parsed successfully. `bytes_read` is the raw byte count from storage. |

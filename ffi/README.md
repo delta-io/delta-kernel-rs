@@ -20,6 +20,13 @@ paths before returning. It consumes the builder on success and error.
 the options and an engine handle, and returns an `ExternResult`. This changes the C ABI: rebuild
 connectors against the regenerated headers and update their calls together with the native library.
 
+## Listing commit files
+
+To list commit files in ascending order, create a path-based builder, disable validation with
+`commit_range_builder_with_commit_range_validation(builder, false)`, and pass the builder to
+`commit_range_builder_into_commit_files`. Advance the iterator with `commit_range_commit_files_next`.
+Release it with `free_commit_files_iter`, including when you stop early.
+
 ## Building an update transaction
 
 Connectors configure transaction intent on a builder and use the built transaction for
@@ -218,6 +225,10 @@ settings before the first capture; see
 [`DeltaError::backtrace`](https://docs.rs/delta_kernel/latest/delta_kernel/error/struct.DeltaError.html#method.backtrace).
 Kernel error messages retain their existing rendering, including any backtrace wrapper; Delta
 errors expose their backtrace separately from the catalog message.
+
+A gap between two observed commit files uses the `CommitVersionGap` code in `KernelErrorInfo`.
+Its borrowed `parameters` map contains `expected` (the first missing version) and `observed`
+(the next commit seen), each encoded as an unsigned decimal 64-bit integer.
 
 Callbacks must copy any information they retain after returning, including the borrowed diagnostic
 strings and arrays. Each callback returns a connector-owned error object as `void*`, or NULL if

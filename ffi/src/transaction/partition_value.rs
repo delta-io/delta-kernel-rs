@@ -14,9 +14,9 @@ use delta_kernel::expressions::Scalar;
 use delta_kernel_ffi_macros::handle_descriptor;
 
 use crate::error::{ExternResult, IntoExternResult};
-use crate::expressions::kernel_visitor::NullTypeTag;
 use crate::handle::Handle;
-use crate::{KernelStringSlice, SharedExternEngine, TryFromStringSlice};
+use crate::panic::catch_panic;
+use crate::{FfiTypeDescriptor, KernelStringSlice, SharedExternEngine, TryFromStringSlice};
 
 /// Owns a map from a partition column's logical name to its [`Scalar`] value. Engines build the
 /// map with the `partition_value_map_insert_*` functions and pass it to
@@ -88,11 +88,13 @@ pub unsafe extern "C" fn partition_value_map_insert_string(
     value: KernelStringSlice,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let value = unsafe { String::try_from_slice(&value) };
-    let result = partition_value_map_insert_impl(map, name, value.map(Scalar::from));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let value = unsafe { String::try_from_slice(&value) };
+        partition_value_map_insert_impl(map, name, value.map(Scalar::from))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -108,10 +110,12 @@ pub unsafe extern "C" fn partition_value_map_insert_int(
     value: i32,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -127,10 +131,12 @@ pub unsafe extern "C" fn partition_value_map_insert_long(
     value: i64,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -146,10 +152,12 @@ pub unsafe extern "C" fn partition_value_map_insert_short(
     value: i16,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -165,10 +173,12 @@ pub unsafe extern "C" fn partition_value_map_insert_byte(
     value: i8,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -184,10 +194,12 @@ pub unsafe extern "C" fn partition_value_map_insert_float(
     value: f32,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -203,10 +215,12 @@ pub unsafe extern "C" fn partition_value_map_insert_double(
     value: f64,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -222,10 +236,12 @@ pub unsafe extern "C" fn partition_value_map_insert_bool(
     value: bool,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::from(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -241,10 +257,12 @@ pub unsafe extern "C" fn partition_value_map_insert_date(
     value: i32,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::Date(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::Date(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -261,10 +279,12 @@ pub unsafe extern "C" fn partition_value_map_insert_timestamp(
     value: i64,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::Timestamp(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::Timestamp(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -281,10 +301,12 @@ pub unsafe extern "C" fn partition_value_map_insert_timestamp_ntz(
     value: i64,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::TimestampNtz(value)));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::TimestampNtz(value)))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -302,16 +324,19 @@ pub unsafe extern "C" fn partition_value_map_insert_binary(
     len: usize,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    // `from_raw_parts` requires a non-null pointer even when `len == 0`, so guard the empty case.
-    let bytes = if value.is_null() || len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(value, len) }
-    };
-    let result = partition_value_map_insert_impl(map, name, Ok(Scalar::Binary(bytes.to_vec())));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        // `from_raw_parts` requires a non-null pointer even when `len == 0`, so guard the empty
+        // case.
+        let bytes = if value.is_null() || len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(value, len) }
+        };
+        partition_value_map_insert_impl(map, name, Ok(Scalar::Binary(bytes.to_vec())))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -332,43 +357,40 @@ pub unsafe extern "C" fn partition_value_map_insert_decimal(
     scale: u8,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let value = ((value_hi as i128) << 64) | (value_lo as i128);
-    let result =
-        partition_value_map_insert_impl(map, name, Scalar::decimal(value, precision, scale));
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let value = ((value_hi as i128) << 64) | (value_lo as i128);
+        partition_value_map_insert_impl(map, name, Scalar::decimal(value, precision, scale))
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
-/// Insert a typed `null` partition value under `name`. The `type_tag` identifies the column's
-/// data type using the same `NullTypeTag` encoding as `visit_expression_literal_null` in
-/// [`kernel_visitor`](crate::expressions::kernel_visitor). For the decimal tag, `precision` and
-/// `scale` specify the decimal parameters; for all other types, pass 0 for both.
+/// Insert a typed `null` partition value under `name`.
 ///
-/// Returns an error if the tag is unrecognized, is the non-primitive sentinel (255), or carries an
-/// invalid decimal precision/scale. A null partition value is only legal for a nullable partition
-/// column; the kernel rejects it otherwise when the write context is built.
+/// Returns an error for [`FfiTypeDescriptor::NonPrimitive`] or invalid type parameters.
+/// A null partition value is only legal for a nullable partition column; the kernel rejects it
+/// otherwise when the write context is built.
 ///
 /// # Safety
 ///
 /// Caller must pass valid handles and a valid `name` slice.
+/// `nullable_type` must be a valid [`FfiTypeDescriptor`] value with an initialized active payload.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn partition_value_map_insert_null(
     mut map: Handle<ExclusivePartitionValueMap>,
     name: KernelStringSlice,
-    type_tag: u8,
-    precision: u8,
-    scale: u8,
+    nullable_type: FfiTypeDescriptor,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
-    let map = unsafe { map.as_mut() };
     let engine = unsafe { engine.as_ref() };
-    let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
-    let scalar = NullTypeTag::try_from(type_tag)
-        .and_then(|tag| tag.to_data_type(precision, scale))
-        .map(Scalar::Null);
-    let result = partition_value_map_insert_impl(map, name, scalar);
+    let result = catch_panic(|| {
+        let map = unsafe { map.as_mut() };
+        let name = unsafe { TryFromStringSlice::try_from_slice(&name) };
+        let scalar = nullable_type.to_data_type().map(Scalar::Null);
+        partition_value_map_insert_impl(map, name, scalar)
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -433,9 +455,7 @@ mod tests {
         let mut map = PartitionValueMap {
             inner: HashMap::new(),
         };
-        let scalar = NullTypeTag::try_from(NullTypeTag::Integer as u8)
-            .and_then(|tag| tag.to_data_type(0, 0))
-            .map(Scalar::Null);
+        let scalar = FfiTypeDescriptor::Integer.to_data_type().map(Scalar::Null);
         partition_value_map_insert_impl(&mut map, Ok("p"), scalar).unwrap();
         assert_eq!(
             map.inner.get("p"),
@@ -446,16 +466,17 @@ mod tests {
     // The following tests drive the typed `extern "C"` wrappers through their real signatures
     // (which require an engine handle for error allocation), guarding against the easy
     // copy-paste hazards: a wrong `Scalar` variant in a wrapper, a botched decimal hi/lo
-    // recombination, or a mis-dispatched null type tag. They build a throwaway in-memory engine.
+    // recombination, or a mis-dispatched nullable type. They build a throwaway in-memory engine.
     #[cfg(feature = "default-engine-base")]
     mod ffi {
-        use delta_kernel::schema::{DataType, PrimitiveType};
+        use delta_kernel::schema::{DataType, IntervalYearToMonthType, PrimitiveType};
+        use rstest::rstest;
 
         use super::*;
         use crate::error::{ExternResult, FFIKernelError};
         use crate::ffi_test_utils::{ok_or_panic, recover_error};
-        use crate::kernel_string_slice;
         use crate::tests::get_default_engine;
+        use crate::{FfiIntervalYearToMonthType, kernel_string_slice};
 
         #[test]
         fn typed_wrappers_construct_expected_scalars() {
@@ -599,30 +620,36 @@ mod tests {
         }
 
         #[test]
-        fn null_wrapper_dispatches_type_tags_and_rejects_invalid() {
+        fn null_wrapper_dispatches_nullable_types_and_rejects_unsupported_types() {
+            // GIVEN: An empty partition-value map and an engine for decoding names.
             let engine = get_default_engine("memory:///partition_value_null_test/");
             let map = partition_value_map_new();
 
+            // WHEN: Insert a decimal null and each year-month qualifier.
             // Decimal null carries precision/scale through to the data type.
             let n = "dec_null";
             ok_or_panic(unsafe {
                 partition_value_map_insert_null(
                     map.shallow_copy(),
                     kernel_string_slice!(n),
-                    NullTypeTag::Decimal as u8,
-                    10,
-                    2,
+                    FfiTypeDescriptor::Decimal {
+                        precision: 10,
+                        scale: 2,
+                    },
                     engine.shallow_copy(),
                 )
             });
             let expected =
                 Scalar::Null(DataType::Primitive(PrimitiveType::decimal(10, 2).unwrap()));
+
+            // THEN: The decimal null retains its precision and scale.
             assert_eq!(
                 unsafe { map.as_ref() }.inner.get("dec_null"),
                 Some(&expected)
             );
 
-            // The non-primitive sentinel and unrecognized tags are rejected.
+            // WHEN: Try to reconstruct an unsupported type and an invalid decimal type.
+            // Types that the descriptor cannot reconstruct and invalid parameters fail.
             let expect_err = |result: ExternResult<bool>| match result {
                 ExternResult::Err(e) => unsafe { recover_error(e) }.etype,
                 ExternResult::Ok(_) => panic!("expected error"),
@@ -632,26 +659,75 @@ mod tests {
                 partition_value_map_insert_null(
                     map.shallow_copy(),
                     kernel_string_slice!(n),
-                    NullTypeTag::NonPrimitive as u8,
-                    0,
-                    0,
+                    FfiTypeDescriptor::NonPrimitive,
                     engine.shallow_copy(),
                 )
             });
+            // THEN: The unsupported type is rejected without adding its key.
             assert_eq!(err, FFIKernelError::GenericError);
+            assert!(!unsafe { map.as_ref() }.inner.contains_key("bad"));
             let err = expect_err(unsafe {
                 partition_value_map_insert_null(
                     map.shallow_copy(),
                     kernel_string_slice!(n),
-                    200, // unrecognized tag
-                    0,
-                    0,
+                    FfiTypeDescriptor::Decimal {
+                        precision: 5,
+                        scale: 10,
+                    },
                     engine.shallow_copy(),
                 )
             });
-            assert_eq!(err, FFIKernelError::GenericError);
-            // Failed inserts did not add the "bad" key.
+
+            // THEN: The invalid decimal type is rejected without adding its key.
+            assert_eq!(err, FFIKernelError::InvalidDecimalError);
             assert!(!unsafe { map.as_ref() }.inner.contains_key("bad"));
+
+            unsafe {
+                free_partition_value_map(map);
+                crate::free_engine(engine);
+            }
+        }
+
+        #[rstest]
+        #[case::year(
+            "year_null",
+            FfiIntervalYearToMonthType::IntervalYear,
+            IntervalYearToMonthType::IntervalYear
+        )]
+        #[case::month(
+            "month_null",
+            FfiIntervalYearToMonthType::IntervalMonth,
+            IntervalYearToMonthType::IntervalMonth
+        )]
+        #[case::year_to_month(
+            "year_to_month_null",
+            FfiIntervalYearToMonthType::IntervalYearToMonth,
+            IntervalYearToMonthType::IntervalYearToMonth
+        )]
+        fn null_interval_year_month_retains_qualifier(
+            #[case] key: &str,
+            #[case] qualifier: FfiIntervalYearToMonthType,
+            #[case] expected_qualifier: IntervalYearToMonthType,
+        ) {
+            // GIVEN: An empty partition-value map and an engine for decoding names.
+            let engine = get_default_engine("memory:///partition_value_interval_null_test/");
+            let map = partition_value_map_new();
+
+            // WHEN: Insert a typed null for the requested year-month qualifier.
+            ok_or_panic(unsafe {
+                partition_value_map_insert_null(
+                    map.shallow_copy(),
+                    kernel_string_slice!(key),
+                    FfiTypeDescriptor::IntervalYearMonth { qualifier },
+                    engine.shallow_copy(),
+                )
+            });
+
+            // THEN: The stored null preserves the requested qualifier.
+            let expected = Scalar::Null(DataType::Primitive(PrimitiveType::IntervalYearMonth(
+                expected_qualifier,
+            )));
+            assert_eq!(unsafe { map.as_ref() }.inner.get(key), Some(&expected));
 
             unsafe {
                 free_partition_value_map(map);

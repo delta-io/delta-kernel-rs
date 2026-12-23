@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rstest::rstest;
 use url::Url;
@@ -6,6 +6,8 @@ use url::Url;
 use super::*;
 use crate::engine::sync::SyncEngine;
 use crate::engine::{CancellableEngine, DelegatingEngine, RelaxedCounter};
+use crate::log_segment::LogSegment;
+use crate::metrics::SnapshotLoadMetricContext;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path as ObjectPath;
@@ -141,7 +143,9 @@ fn assert_source(commit: &ParsedLogPath, expected_source: CommitSource) {
 /// and that listing terminates without consuming files past the version-named region.
 struct CountingStorageHandler {
     inner: Arc<dyn StorageHandler>,
-    list_from_count: RelaxedCounter,
+    /// Storage visible after the first listing when a test models concurrent changes.
+    subsequent: Option<Arc<dyn StorageHandler>>,
+    ranges: Mutex<Vec<(Url, Option<Url>)>>,
     items_listed: Arc<RelaxedCounter>,
 }
 
@@ -149,13 +153,14 @@ impl CountingStorageHandler {
     fn new(inner: Arc<dyn StorageHandler>) -> Self {
         Self {
             inner,
-            list_from_count: RelaxedCounter::default(),
+            subsequent: None,
+            ranges: Mutex::default(),
             items_listed: Arc::new(RelaxedCounter::default()),
         }
     }
 
     fn call_count(&self) -> u64 {
-        self.list_from_count.get()
+        self.ranges.lock().unwrap().len() as u64
     }
 
     fn items_listed(&self) -> u64 {
@@ -169,9 +174,17 @@ impl StorageHandler for CountingStorageHandler {
         path: &Url,
         end: Option<&Url>,
     ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
-        self.list_from_count.inc();
+        let storage = {
+            let mut ranges = self.ranges.lock().unwrap();
+            ranges.push((path.clone(), end.cloned()));
+            if ranges.len() == 1 {
+                &self.inner
+            } else {
+                self.subsequent.as_ref().unwrap_or(&self.inner)
+            }
+        };
         let items_listed = self.items_listed.clone();
-        let iter = self.inner.list_from(path, end)?;
+        let iter = storage.list_from(path, end)?;
         Ok(Box::new(iter.inspect(move |_| {
             items_listed.inc();
         })))
@@ -179,9 +192,13 @@ impl StorageHandler for CountingStorageHandler {
 
     fn read_files(
         &self,
-        _files: Vec<crate::FileSlice>,
+        files: Vec<crate::FileSlice>,
     ) -> KernelResult<Box<dyn KernelResultIterator<bytes::Bytes>>> {
-        panic!("read_files should not be called during listing");
+        assert!(
+            self.subsequent.is_some() && self.call_count() == 0,
+            "read_files should not be called during listing"
+        );
+        self.inner.read_files(files)
     }
 
     fn put(&self, _path: &Url, _data: bytes::Bytes, _overwrite: bool) -> KernelResult<()> {
@@ -709,9 +726,14 @@ async fn backward_scan_single_checkpoint_cases(
     let (storage, log_root) = create_storage(log_files).await;
     let counter = CountingStorageHandler::new(storage);
 
-    let result =
-        LogSegmentFiles::list_with_backward_checkpoint_scan(&counter, &log_root, vec![], 1005)
-            .unwrap();
+    let result = LogSegmentFiles::list_with_backward_checkpoint_scan(
+        &counter,
+        &log_root,
+        vec![],
+        1005,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+    )
+    .unwrap();
 
     assert_eq!(counter.call_count(), expected_listings);
 
@@ -840,6 +862,7 @@ async fn backward_scan_multipart_checkpoint_cases(
         &log_root,
         vec![],
         end_version,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
     )
     .unwrap();
 
@@ -863,6 +886,115 @@ async fn backward_scan_multipart_checkpoint_cases(
     assert_eq!(
         result.latest_commit_file.unwrap().version,
         expected_last_commit
+    );
+}
+
+/// Commits v0..=end_version, with a complete 4-part checkpoint at every version >= 10 whose last
+/// digit is below 8.
+fn dense_multipart_checkpoint_files(
+    end_version: Version,
+) -> Vec<(Version, LogPathFileType, CommitSource)> {
+    let mut log_files: Vec<(Version, LogPathFileType, CommitSource)> = (0..=end_version)
+        .map(|v| (v, LogPathFileType::Commit, CommitSource::Filesystem))
+        .collect();
+    for version in (10..=end_version).filter(|v| v % 10 < 8) {
+        log_files.extend((1..=4).map(|part_num| {
+            (
+                version,
+                LogPathFileType::MultiPartCheckpoint {
+                    part_num,
+                    num_parts: 4,
+                },
+                CommitSource::Filesystem,
+            )
+        }));
+    }
+    log_files
+}
+
+/// Commits v0..=end_version, with a single classic checkpoint at `checkpoint_version`.
+fn sparse_checkpoint_files(
+    end_version: Version,
+    checkpoint_version: Version,
+) -> Vec<(Version, LogPathFileType, CommitSource)> {
+    let mut log_files: Vec<(Version, LogPathFileType, CommitSource)> = (0..=end_version)
+        .map(|v| (v, LogPathFileType::Commit, CommitSource::Filesystem))
+        .collect();
+    log_files.push((
+        checkpoint_version,
+        LogPathFileType::ClassicCheckpoint,
+        CommitSource::Filesystem,
+    ));
+    log_files
+}
+
+/// Where the search starts in `backward_scan_batch_size_bounds_listing_without_changing_result`.
+const SCAN_END: Version = 1509;
+
+// The window size changes how many listings and files the search needs, never its result.
+// The search starts at v1509 (`SCAN_END`) and lists one window per listing, newest first, until a
+// window holds a complete checkpoint. Files listed counts every commit and checkpoint part in the
+// scanned windows.
+//
+// Dense: a 4-part checkpoint at every version whose last digit is below 8, so the newest
+// complete checkpoint is v1507.
+//   Batch size 1000: 1 listing, [510, 1509]. Files listed: 1000 commits + 800 checkpoints
+//     * 4 parts = 4200.
+//   Batch size 50: 1 listing, [1460, 1509]. Files listed: 50 commits + 40 checkpoints
+//     * 4 parts = 210.
+//   Batch size 1: 3 listings, [1509], [1508], [1507], since v1509 and v1508 have no
+//     checkpoint. Files listed: 3 commits + 4 parts of the v1507 checkpoint = 7.
+// Sparse: a single classic checkpoint at v100.
+//   Batch size 1000: 2 listings, [510, 1509] and then [0, 509]. Files listed: 1510 commits
+//     + 1 checkpoint = 1511.
+//   Batch size 50: 29 listings, [1460, 1509] down to [60, 109]. Files listed: 1450 commits
+//     + 1 checkpoint = 1451.
+#[rstest]
+#[case::dense_default(dense_multipart_checkpoint_files(SCAN_END), 1000, 1, 4200, 1507, 4)]
+#[case::dense_small(dense_multipart_checkpoint_files(SCAN_END), 50, 1, 210, 1507, 4)]
+#[case::dense_single_version(dense_multipart_checkpoint_files(SCAN_END), 1, 3, 7, 1507, 4)]
+#[case::sparse_default(sparse_checkpoint_files(SCAN_END, 100), 1000, 2, 1511, 100, 1)]
+#[case::sparse_small(sparse_checkpoint_files(SCAN_END, 100), 50, 29, 1451, 100, 1)]
+#[tokio::test]
+async fn backward_scan_batch_size_bounds_listing_without_changing_result(
+    #[case] log_files: Vec<(Version, LogPathFileType, CommitSource)>,
+    #[case] batch_size: u64,
+    #[case] expected_listings: u64,
+    #[case] expected_items_listed: u64,
+    #[case] expected_checkpoint_version: Version,
+    #[case] expected_checkpoint_parts: usize,
+) {
+    // GIVEN a dense or sparse checkpoint layout behind a storage handler that counts listings
+    let (storage, log_root) = create_storage(log_files).await;
+    let counter = CountingStorageHandler::new(storage);
+
+    // WHEN searching backward from the end version in windows of `batch_size`
+    let result = LogSegmentFiles::list_with_backward_checkpoint_scan(
+        &counter,
+        &log_root,
+        vec![],
+        SCAN_END,
+        NonZeroU64::new(batch_size).unwrap(),
+    )
+    .unwrap();
+
+    // THEN the window size sets the listing cost, but every size selects the same checkpoint
+    // and commits
+    assert_eq!(counter.call_count(), expected_listings);
+    assert_eq!(counter.items_listed(), expected_items_listed);
+    assert_eq!(result.checkpoint_parts.len(), expected_checkpoint_parts);
+    assert!(
+        result
+            .checkpoint_parts
+            .iter()
+            .all(|p| p.version == expected_checkpoint_version)
+    );
+    assert!(
+        result
+            .ascending_commit_files
+            .iter()
+            .map(|f| f.version)
+            .eq(expected_checkpoint_version + 1..=SCAN_END)
     );
 }
 
@@ -892,6 +1024,7 @@ async fn backward_scan_with_log_tail_derives_lower_bound_from_checkpoint() {
         &log_root,
         log_tail,
         10,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
     )
     .unwrap();
 
@@ -942,6 +1075,7 @@ async fn backward_scan_with_log_tail_starting_before_checkpoint() {
         &log_root,
         log_tail,
         8,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
     )
     .unwrap();
 
@@ -984,6 +1118,7 @@ async fn backward_scan_log_tail_defines_latest_version() {
         &log_root,
         log_tail,
         5,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
     )
     .unwrap();
 
@@ -1070,8 +1205,14 @@ async fn test_zero_byte_compaction_skipped_commits_used(#[case] use_backward_sca
     let (storage, log_root) = create_storage_with_empty_files(log_files).await;
 
     let result = if use_backward_scan {
-        LogSegmentFiles::list_with_backward_checkpoint_scan(storage.as_ref(), &log_root, vec![], 4)
-            .unwrap()
+        LogSegmentFiles::list_with_backward_checkpoint_scan(
+            storage.as_ref(),
+            &log_root,
+            vec![],
+            4,
+            DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+        )
+        .unwrap()
     } else {
         LogSegmentFiles::list(storage.as_ref(), &log_root, vec![], Some(0), Some(4)).unwrap()
     };
@@ -1110,8 +1251,14 @@ async fn test_zero_byte_checkpoint_skipped_older_used(#[case] use_backward_scan:
     let (storage, log_root) = create_storage_with_empty_files(log_files).await;
 
     let result = if use_backward_scan {
-        LogSegmentFiles::list_with_backward_checkpoint_scan(storage.as_ref(), &log_root, vec![], 10)
-            .unwrap()
+        LogSegmentFiles::list_with_backward_checkpoint_scan(
+            storage.as_ref(),
+            &log_root,
+            vec![],
+            10,
+            DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+        )
+        .unwrap()
     } else {
         LogSegmentFiles::list(storage.as_ref(), &log_root, vec![], Some(0), Some(10)).unwrap()
     };
@@ -1162,9 +1309,14 @@ async fn test_zero_byte_checkpoint_backward_scan_crosses_windows() {
     let (storage, log_root) = create_storage_with_empty_files(log_files).await;
     let counter = CountingStorageHandler::new(storage);
 
-    let result =
-        LogSegmentFiles::list_with_backward_checkpoint_scan(&counter, &log_root, vec![], 1005)
-            .unwrap();
+    let result = LogSegmentFiles::list_with_backward_checkpoint_scan(
+        &counter,
+        &log_root,
+        vec![],
+        1005,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+    )
+    .unwrap();
 
     // Needed 2 windows because the 0-byte checkpoint at v1005 was skipped
     assert_eq!(counter.call_count(), 2);
@@ -1606,34 +1758,439 @@ async fn two_uuid_checkpoints_at_one_version_select_greater_filename() {
     );
 }
 
-/// v5 holds a complete 2-part checkpoint and two uuid-named ones, so listing selects uuid `bbbb`.
-/// Each case points the hint at a different candidate; only the one naming `bbbb` applies. Runs
-/// `applies_to` against listed paths rather than hand-built ones.
+/// Recovery requires the original target and drops the hint even if its checkpoint reappears.
+#[rstest]
+#[case::checkpoint_reappears(true)]
+#[case::observed_tip_disappears(false)]
+#[tokio::test]
+async fn missing_checkpoint_recovery_validates_the_original_tip_and_drops_the_hint(
+    #[case] tip_survives: bool,
+) {
+    let (first, root) = create_storage(vec![(4, Commit, CommitSource::Filesystem)]).await;
+    let hint = LastCheckpointHint {
+        version: 3,
+        ..Default::default()
+    };
+    first
+        .put(
+            &LastCheckpointHint::path(&root).unwrap(),
+            hint.to_json_bytes().into(),
+            false,
+        )
+        .unwrap();
+    let mut second = vec![
+        (1, ClassicCheckpoint, CommitSource::Filesystem),
+        (2, Commit, CommitSource::Filesystem),
+        (3, Commit, CommitSource::Filesystem),
+    ];
+    if tip_survives {
+        second.push((3, ClassicCheckpoint, CommitSource::Filesystem));
+        second.push((4, Commit, CommitSource::Filesystem));
+        second.push((5, Commit, CommitSource::Filesystem));
+    }
+    let mut storage = CountingStorageHandler::new(first);
+    storage.subsequent = Some(create_storage(second).await.0);
+    let result = LogSegment::for_snapshot(
+        &storage,
+        root,
+        vec![],
+        None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+        SnapshotLoadMetricContext::for_test(),
+    );
+    assert_eq!(storage.call_count(), 3);
+    if tip_survives {
+        let segment = result.unwrap();
+        assert_eq!(segment.end_version, 4);
+        assert_eq!(segment.checkpoint_version, Some(3));
+        assert!(segment.checkpoint_hint().is_none());
+    } else {
+        assert!(
+            matches!(result, Err(crate::Error::Kernel(e)) if matches!(e.without_backtrace(), KernelError::MissingVersion(4)))
+        );
+    }
+}
+
+// Recovery from a missing hinted checkpoint searches in windows of the requested size.
+// The hint names v1509, which has no checkpoint, so the search starts at v1508:
+//   1000 -> [509, 1508]
+//   1    -> [1508], [1507], stopping at the 4-part checkpoint at v1507
+#[rstest]
+#[case::default(1509, 1000, vec![(509, 1508)])]
+#[case::single_version(1509, 1, vec![(1508, 1508), (1507, 1507)])]
+#[tokio::test]
+async fn missing_checkpoint_recovery_uses_checkpoint_search_batch_size(
+    #[case] end_version: Version,
+    #[case] batch_size: u64,
+    #[case] backward_ranges: Vec<(Version, Version)>,
+) {
+    // GIVEN a dense multipart checkpoint layout and a hint naming a version with no checkpoint
+    let (storage, root) = create_storage(dense_multipart_checkpoint_files(end_version)).await;
+    let counted = CountingStorageHandler::new(storage);
+
+    // WHEN listing from the hint with a search window of `batch_size`
+    let LastCheckpointHintListing {
+        files,
+        target_version,
+        retained_hint,
+    } = LogSegmentFiles::list_with_checkpoint_hint(
+        LastCheckpointHint {
+            version: end_version,
+            ..Default::default()
+        },
+        &counted,
+        &root,
+        vec![],
+        None,
+        NonZeroU64::new(batch_size).unwrap(),
+        &SnapshotLoadMetricContext::for_test(),
+    )
+    .unwrap();
+
+    // THEN the hint is dropped, the v1507 checkpoint is selected at either size, and the listed
+    // ranges are the hinted listing, the backward search windows, then the tip
+    assert!(retained_hint.is_none());
+    assert_eq!(target_version, end_version);
+    assert_eq!(files.checkpoint_parts.len(), 4);
+    assert!(files.checkpoint_parts.iter().all(|p| p.version == 1507));
+    assert!(
+        files
+            .ascending_commit_files
+            .iter()
+            .map(|f| f.version)
+            .eq(end_version - 1..=end_version)
+    );
+    let expected_ranges = std::iter::once((end_version, Version::MAX))
+        .chain(backward_ranges)
+        .chain([(end_version, end_version)])
+        .map(|(start, end)| {
+            (
+                root.join(&format!("{start:020}")).unwrap(),
+                Some(delta_log_listing_end(&root, end).unwrap()),
+            )
+        })
+        .collect_vec();
+    assert_eq!(*counted.ranges.lock().unwrap(), expected_ranges);
+}
+
+/// Recovery searches below the hint and stops at the first window with a complete checkpoint.
+#[tokio::test]
+async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint() {
+    let window = DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE.get();
+    let v = window * 3;
+    let tip = v + 2 * window;
+    let checkpoint = v - window - 1;
+    let mut files = (0..100)
+        .map(|i| (i, Commit, CommitSource::Filesystem))
+        .collect_vec();
+    files.push((checkpoint, ClassicCheckpoint, CommitSource::Filesystem));
+    files.extend((checkpoint + 1..=tip).map(|i| (i, Commit, CommitSource::Filesystem)));
+    let (storage, root) = create_storage(files).await;
+    let counted = CountingStorageHandler::new(storage);
+    let LastCheckpointHintListing {
+        files,
+        target_version,
+        retained_hint,
+    } = LogSegmentFiles::list_with_checkpoint_hint(
+        LastCheckpointHint {
+            version: v,
+            ..Default::default()
+        },
+        &counted,
+        &root,
+        vec![],
+        None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+        &SnapshotLoadMetricContext::for_test(),
+    )
+    .unwrap();
+    assert!(retained_hint.is_none());
+    assert_eq!(target_version, tip);
+    assert_eq!(files.checkpoint_parts[0].version, checkpoint);
+    assert!(
+        files
+            .ascending_commit_files
+            .iter()
+            .map(|f| f.version)
+            .eq(checkpoint + 1..=tip)
+    );
+    let backward_ranges = (1..=2).map(|i| {
+        let lower = v - i * window;
+        (lower, lower + window - 1)
+    });
+    let expected_ranges = std::iter::once((v, Version::MAX))
+        .chain(backward_ranges)
+        .chain([(v, tip)])
+        .map(|(start, end)| {
+            (
+                root.join(&format!("{start:020}")).unwrap(),
+                Some(delta_log_listing_end(&root, end).unwrap()),
+            )
+        })
+        .collect_vec();
+    assert_eq!(*counted.ranges.lock().unwrap(), expected_ranges);
+    assert_eq!(
+        counted.items_listed(),
+        (tip - v + 1) + 1 + (tip - checkpoint)
+    );
+}
+
+/// A missing checkpoint at version zero can be recovered by relisting commit zero alone.
+#[tokio::test]
+async fn missing_checkpoint_at_zero_recovers_without_a_backward_window() {
+    let (storage, root) = create_storage(vec![(0, Commit, CommitSource::Filesystem)]).await;
+    let counted = CountingStorageHandler::new(storage);
+    let LastCheckpointHintListing {
+        files,
+        target_version,
+        retained_hint,
+    } = LogSegmentFiles::list_with_checkpoint_hint(
+        LastCheckpointHint {
+            version: 0,
+            ..Default::default()
+        },
+        &counted,
+        &root,
+        vec![],
+        None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+        &SnapshotLoadMetricContext::for_test(),
+    )
+    .unwrap();
+    assert!(retained_hint.is_none());
+    assert_eq!(counted.call_count(), 2);
+    assert_eq!(target_version, 0);
+    assert!(files.checkpoint_parts.is_empty());
+    assert_eq!(
+        files
+            .ascending_commit_files
+            .iter()
+            .map(|f| f.version)
+            .collect_vec(),
+        [0]
+    );
+}
+
+/// With no checkpoint or commit at or after the hint, a latest read fails after one listing.
+#[tokio::test]
+async fn latest_recovery_fails_after_one_listing_without_a_commit_at_or_after_the_hint() {
+    let log_files = (0..=8)
+        .map(|v| (v, Commit, CommitSource::Filesystem))
+        .collect();
+    let (storage, root) = create_storage(log_files).await;
+    let counted = CountingStorageHandler::new(storage);
+    let result = LogSegmentFiles::list_with_checkpoint_hint(
+        LastCheckpointHint {
+            version: 10,
+            ..Default::default()
+        },
+        &counted,
+        &root,
+        vec![],
+        None,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+        &SnapshotLoadMetricContext::for_test(),
+    );
+    assert!(
+        matches!(result, Err(e) if matches!(e.without_backtrace(), KernelError::InvalidCheckpoint(message)
+        if message == "Had a _last_checkpoint hint but didn't find any checkpoints"))
+    );
+    assert_eq!(counted.call_count(), 1);
+}
+
+/// The scan stops in the first window if it has a complete checkpoint or is empty and uncovered.
+#[rstest]
+#[case::catalog_covers_only_start_of_window(5, 1006, Some(8))]
+#[case::empty_window_at_max_version(
+    5,
+    Version::MAX,
+    Some(Version::MAX - (DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE.get() - 1))
+)]
+#[case::max_version(Version::MAX - 7, Version::MAX, None)]
+#[tokio::test]
+async fn backward_scan_stops_at_an_uncovered_empty_window(
+    #[case] checkpoint: Version,
+    #[case] target: Version,
+    #[case] missing: Option<Version>,
+) {
+    let (storage, root) = create_storage(vec![(
+        checkpoint,
+        ClassicCheckpoint,
+        CommitSource::Filesystem,
+    )])
+    .await;
+    let counted = CountingStorageHandler::new(storage);
+    let tail = (checkpoint - 1..=checkpoint + 2)
+        .map(|v| make_parsed_log_path_with_source(v, StagedCommit, CommitSource::Catalog))
+        .collect();
+    let result = LogSegmentFiles::list_with_backward_checkpoint_scan(
+        &counted,
+        &root,
+        tail,
+        target,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+    );
+    assert_eq!(counted.call_count(), 1);
+    if let Some(missing) = missing {
+        assert!(
+            matches!(result.unwrap_err().without_backtrace(), KernelError::MissingVersion(v) if *v == missing)
+        );
+        assert_eq!(counted.items_listed(), 0);
+    } else {
+        let files = result.unwrap();
+        assert_eq!(counted.items_listed(), 1);
+        assert_eq!(files.checkpoint_parts[0].version, checkpoint);
+        assert!(
+            files
+                .staged_commits()
+                .map(|f| f.version)
+                .eq(checkpoint + 1..=checkpoint + 2)
+        );
+    }
+}
+
+/// The largest window size lists everything from the target down to version 0 (or 1 at
+/// `Version::MAX`, the lowest bound a window of `u64::MAX` versions can reach) in one listing,
+/// without overflowing the window arithmetic.
+#[rstest]
+// Target v0 with only commit 0: one listing [0, 0], no checkpoint.
+#[case::target_zero(vec![(0, Commit, CommitSource::Filesystem)], vec![], 0, 0, None, 0..=0)]
+// Target v1509 with a checkpoint at v100: one listing [0, 1509].
+#[case::ordinary_target(
+    sparse_checkpoint_files(SCAN_END, 100),
+    vec![],
+    SCAN_END,
+    0,
+    Some(100),
+    101..=SCAN_END
+)]
+// Target `Version::MAX` with a checkpoint at v5 and catalog commits v4..=v7: one listing
+// [1, Version::MAX].
+#[case::max_target(
+    vec![(5, ClassicCheckpoint, CommitSource::Filesystem)],
+    (4..=7).collect(),
+    Version::MAX,
+    1,
+    Some(5),
+    6..=7
+)]
+#[tokio::test]
+async fn backward_scan_with_max_batch_size_lists_one_window(
+    #[case] log_files: Vec<(Version, LogPathFileType, CommitSource)>,
+    #[case] catalog_versions: Vec<Version>,
+    #[case] target: Version,
+    #[case] expected_lower: Version,
+    #[case] expected_checkpoint: Option<Version>,
+    #[case] expected_commits: std::ops::RangeInclusive<Version>,
+) {
+    // GIVEN a log behind a storage handler that records each listed range
+    let (storage, root) = create_storage(log_files).await;
+    let counted = CountingStorageHandler::new(storage);
+    let tail = catalog_versions
+        .into_iter()
+        .map(|v| make_parsed_log_path_with_source(v, StagedCommit, CommitSource::Catalog))
+        .collect();
+
+    // WHEN searching backward from the target in a window of `u64::MAX` versions
+    let files = LogSegmentFiles::list_with_backward_checkpoint_scan(
+        &counted,
+        &root,
+        tail,
+        target,
+        NonZeroU64::MAX,
+    )
+    .unwrap();
+
+    // THEN the search lists the single window [expected_lower, target] and stops
+    let expected_ranges = vec![(
+        root.join(&format!("{expected_lower:020}")).unwrap(),
+        Some(delta_log_listing_end(&root, target).unwrap()),
+    )];
+    assert_eq!(*counted.ranges.lock().unwrap(), expected_ranges);
+    assert_eq!(
+        files.checkpoint_parts.first().map(|p| p.version),
+        expected_checkpoint
+    );
+    let commits = files
+        .ascending_commit_files
+        .iter()
+        .map(|f| f.version)
+        .collect_vec();
+    assert_eq!(commits, expected_commits.collect_vec());
+}
+
+/// Catalog commits bridge empty windows so the scan can reach a checkpoint and skip older files.
+#[tokio::test]
+async fn backward_scan_skips_old_history_across_catalog_only_windows() {
+    let window = DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE.get();
+    let gap = 8 * window;
+    let checkpoint = window * 4;
+    let target = checkpoint + gap;
+    let mut stored = (0..100)
+        .map(|v| (v, Commit, CommitSource::Filesystem))
+        .collect_vec();
+    stored.push((checkpoint, ClassicCheckpoint, CommitSource::Filesystem));
+    // Recursive listings can return a nested file whose basename falls outside the window bounds.
+    let nested = format!(
+        "_delta_log/{:020}/18446744073709551615.json",
+        checkpoint - 1
+    );
+    let (storage, root) = create_storage_with_raw_paths(stored, &[&nested]).await;
+    let counted = CountingStorageHandler::new(storage);
+    let tail = (checkpoint + 1..=target)
+        .map(|v| make_parsed_log_path_with_source(v, StagedCommit, CommitSource::Catalog))
+        .collect();
+    let files = LogSegmentFiles::list_with_backward_checkpoint_scan(
+        &counted,
+        &root,
+        tail,
+        target,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+    )
+    .unwrap();
+    // Each catalog-covered window is listed once, including the window containing the checkpoint.
+    assert_eq!(counted.call_count(), gap / window + 1);
+    assert!(counted.items_listed() <= 2);
+    assert_eq!(files.checkpoint_parts[0].version, checkpoint);
+    assert!(
+        files
+            .staged_commits()
+            .map(|file| file.version)
+            .eq(checkpoint + 1..=target)
+    );
+}
+
+/// For pinned and latest reads, the hint applies only if it names the selected checkpoint instance.
 #[rstest]
 #[case::hint_names_winner_uuid(
     hint_naming_uuid(
         "00000000000000000005.checkpoint.bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb.parquet"
     ),
-    true
+    true,
+    Some(5)
 )]
 #[case::hint_names_loser_uuid(
     hint_naming_uuid(
         "00000000000000000005.checkpoint.aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.parquet"
     ),
-    false
+    false,
+    None
 )]
 #[case::hint_names_losing_multipart(
     LastCheckpointHint { version: 5, parts: Some(2), ..Default::default() },
-    false
+    false,
+    None
 )]
 #[case::hint_names_phantom_classic(
     LastCheckpointHint { version: 5, ..Default::default() },
-    false
+    false,
+    None
 )]
 #[tokio::test]
 async fn last_checkpoint_hint_applies_iff_it_names_the_selected_checkpoint(
     #[case] hint: LastCheckpointHint,
     #[case] expect_hint_applies: bool,
+    #[case] end_version: Option<Version>,
 ) {
     let winner = "00000000000000000005.checkpoint.bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb.parquet";
     let (storage, log_root) = create_storage_with_raw_paths(
@@ -1650,15 +2207,23 @@ async fn last_checkpoint_hint_applies_iff_it_names_the_selected_checkpoint(
     )
     .await;
 
-    let listed = LogSegmentFiles::list_with_checkpoint_hint(
-        &hint,
+    let LastCheckpointHintListing {
+        files: listed,
+        target_version,
+        retained_hint,
+    } = LogSegmentFiles::list_with_checkpoint_hint(
+        hint,
         storage.as_ref(),
         &log_root,
         vec![],
-        None,
+        end_version,
+        DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
+        &SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
+    let hint = retained_hint.expect("ordinary listing should retain its hint");
 
+    assert_eq!(target_version, end_version.unwrap_or(6));
     // The winner is the same no matter what the hint names.
     assert_eq!(listed.checkpoint_parts.len(), 1);
     assert_eq!(listed.checkpoint_parts[0].filename, winner);

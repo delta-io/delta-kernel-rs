@@ -1,16 +1,20 @@
 use rstest::rstest;
+use serde_json::{Value, json};
 
 use super::*;
 use crate::EngineData;
+use crate::arrow::array::{Array, AsArray};
 use crate::arrow::compute::concat_batches;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{MapData, Scalar, col, lit};
-use crate::plans::{Operation, PlanExecutor, PlanExecutorExt as _, PlanResult, ScopedPlanExecutor};
+use crate::plans::{Operation, PlanExecutor, PlanExecutorExt as _, PlanResult};
+use crate::scan::scan_row_schema;
+use crate::schema::compare::schemas_identical;
 use crate::schema::{MapType, SchemaStructPatchBuilder, schema_ref};
 use crate::transaction::declarative::test_utils::{
-    STATS_SCHEMA, StagedAction, Stats, add, add_input, add_with_partition_values, add_with_stats,
-    fields_input, make_ref, remove,
+    STATS_SCHEMA, StagedAction, Stats, add, add_input, add_schema, add_with_partition_values,
+    add_with_stats, fields_input, make_ref, remove, stage_rows,
 };
 use crate::unit_test_utils::assert_result_error_with_message;
 
@@ -24,7 +28,7 @@ impl PlanExecutor for StreamPlanExecutor {
 }
 
 fn run_checks(checks: CheckList, actions: &[StagedAction]) -> KernelResult<()> {
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let mut adds = Vec::new();
     let mut removes = Vec::new();
     for action in actions {
@@ -34,7 +38,7 @@ fn run_checks(checks: CheckList, actions: &[StagedAction]) -> KernelResult<()> {
             StagedAction::Remove { .. } => removes.push(relation),
         }
     }
-    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA)?;
+    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA, None)?;
     let summary = executor.execute_plan_into(plan)?;
     validate_result(summary, &checks)
 }
@@ -43,7 +47,10 @@ fn assert_result(result: KernelResult<()>, expected_error: Option<&str>) -> Kern
     if let Some(message) = expected_error {
         let error = result.unwrap_err();
         assert!(
-            matches!(error, KernelError::InvalidTransactionState(_)),
+            matches!(
+                error.without_backtrace(),
+                KernelError::InvalidTransactionState(_)
+            ),
             "{error}"
         );
         assert!(error.to_string().contains(message), "{error}");
@@ -106,6 +113,63 @@ fn remove_file_fields(
 }
 
 #[rstest]
+#[case::empty_path("", 1, Some("empty path"))]
+#[case::negative_size("part", -1, Some("negative size -1"))]
+#[case::valid_fields("part", 1, None)]
+fn remove_checks_path_and_size_before_null_file_constants(
+    #[case] path: &'static str,
+    #[case] size: i64,
+    #[case] field_error: Option<&str>,
+    #[values(false, true)] row_tracking_enabled: bool,
+) -> KernelResult<()> {
+    // GIVEN: a scan row with a null fileConstantValues struct.
+    let action = remove(Some(path), Some(size));
+    let mut checks: CheckList = vec![Box::new(RemoveFileFieldsCheck)];
+    if row_tracking_enabled {
+        checks.push(Box::new(RemoveRowTrackingCheck));
+    }
+
+    // WHEN: the pre-commit plan evaluates the selected checks.
+    let result = run_checks(checks, &[action]);
+
+    // THEN: path and size errors take precedence even when both row-tracking fields are missing.
+    let tracking_error =
+        row_tracking_enabled.then_some("missing required row-tracking field 'baseRowId'");
+    assert_result(result, field_error.or(tracking_error))
+}
+
+#[test]
+fn remove_row_tracking_check_skips_the_remove_in_a_dv_replacement() -> KernelResult<()> {
+    // GIVEN: an ordinary removal and a DV replacement whose Add carries the row-tracking fields.
+    let executor = SyncPlanExecutor::default();
+    let removal = stage_rows(
+        &executor,
+        scan_row_schema(),
+        [json!({"path": "old", "size": 1,
+                "fileConstantValues": {"baseRowId": 0, "defaultRowCommitVersion": 1}})],
+    )?;
+    let updates = stage_rows(
+        &executor,
+        precommit_input_schema(&STATS_SCHEMA)?,
+        [
+            json!({"add": {"path": "dv", "baseRowId": 10, "defaultRowCommitVersion": 1},
+                   "path": "dv", "replacedDv": {}}),
+            json!({"remove": {"path": "dv", "size": 1}, "path": "dv", "replacedDv": {}}),
+        ],
+    )?;
+
+    // WHEN: both row-tracking checks run in the same plan.
+    let checks: CheckList = vec![
+        Box::new(RemoveRowTrackingCheck),
+        Box::new(DvRowTrackingCheck),
+    ];
+    let plan = build_plan(&[], &[removal], &checks, &STATS_SCHEMA, Some(&updates))?;
+
+    // THEN: the DV replacement needs no row-tracking fields on its Remove.
+    validate_result(executor.execute_plan_into(plan)?, &checks)
+}
+
+#[rstest]
 #[case::empty(&[], None)]
 #[case::adds(&[add(Some("part"), Some(1), Some(1))], None)]
 #[case::ignores_invalid_adds(&[add(None, None, None)], None)]
@@ -144,7 +208,72 @@ fn record_count_is_present_and_non_negative(
     #[case] actions: &[StagedAction],
     #[case] error: Option<&str>,
 ) -> KernelResult<()> {
-    assert_result(run_checks(vec![Box::new(NumRecordsCheck)], actions), error)
+    assert_result(
+        run_checks(
+            vec![Box::new(NumRecordsCheck {
+                include_adds: true,
+                include_dvs: false,
+            })],
+            actions,
+        ),
+        error,
+    )
+}
+
+#[rstest]
+#[case::neither(false, false, None)]
+#[case::adds(true, false, Some("fresh"))]
+#[case::dvs(false, true, Some("replacement"))]
+#[case::both(true, true, Some("numRecords"))]
+fn record_count_check_selects_action_types(
+    #[case] include_adds: bool,
+    #[case] include_dvs: bool,
+    #[case] error: Option<&str>,
+) -> KernelResult<()> {
+    // GIVEN: both types of Add have invalid counts.
+    let executor = SyncPlanExecutor::default();
+    let add = make_ref(
+        &executor,
+        &[add_with_stats("fresh", Stats::with_num_records(-1))],
+    )?;
+    let updates = stage_rows(
+        &executor,
+        precommit_input_schema(&STATS_SCHEMA)?,
+        [json!({"add": {"path": "replacement", "stats":{"numRecords":-2}}, "replacedDv":{}})],
+    )?;
+    let checks: CheckList = vec![Box::new(NumRecordsCheck {
+        include_adds,
+        include_dvs,
+    })];
+    // WHEN: pre-commit runs with this combination of selected action types.
+    let plan = build_plan(&[add], &[], &checks, &STATS_SCHEMA, Some(&updates))?;
+    // THEN: only selected action types can produce a record-count error.
+    assert_result(
+        validate_result(executor.execute_plan_into(plan)?, &checks),
+        error,
+    )
+}
+
+#[test]
+fn clustering_stats_check_skips_dv_replacements_with_logical_null_counts() -> KernelResult<()> {
+    // GIVEN: tight stats describe eight live nulls in a file with ten physical rows.
+    let executor = SyncPlanExecutor::default();
+    let updates = stage_rows(
+        &executor,
+        precommit_input_schema(&STATS_SCHEMA)?,
+        [json!({
+            "add":{"path":"replacement","stats":{"numRecords":10,"nullCount":{"physical.id":8}}},
+            "replacedDv":{"cardinality":2}
+        })],
+    )?;
+    let checks: CheckList = vec![Box::new(ClusteringStatsCheck::new([(
+        ColumnName::new(["physical.id"]),
+        DataType::LONG,
+    )])?)];
+    // WHEN: the file's stats are carried over to a DV replacement.
+    let plan = build_plan(&[], &[], &checks, &STATS_SCHEMA, Some(&updates))?;
+    // THEN: missing min/max for this column does not fail the commit.
+    validate_result(executor.execute_plan_into(plan)?, &checks)
 }
 
 #[rstest]
@@ -158,6 +287,14 @@ fn record_count_is_present_and_non_negative(
     Some("[nullCount]"))]
 #[case::no_min(&[add_with_stats("part", stats(Some(3), Some(1), None, Some(4)))],
     Some("[minValues]"))]
+#[case::reordered_bounds(&[add_with_stats("part", stats(Some(3), Some(1), None, Some(4)))
+    .with_stats_schema(STATS_SCHEMA.project(&[
+        "numRecords", "nullCount", "maxValues", "minValues", "tightBounds",
+    ]).unwrap())], Some("[minValues]"))]
+#[case::extra_nested_bound(&[add_with_stats("part", stats(Some(3), Some(1), Some(2), Some(4)))
+    .with_stats_schema(Arc::new(SchemaStructPatchBuilder::new()
+        .prepend_at(["minValues"], StructField::nullable("unused", DataType::LONG))
+        .build(&STATS_SCHEMA).unwrap()))], None)]
 #[case::no_max(&[add_with_stats("part", stats(Some(3), Some(1), Some(2), None))],
     Some("[maxValues]"))]
 #[case::present(&[add_with_stats("part", stats(Some(3), Some(1), Some(2), Some(5)))], None)]
@@ -224,16 +361,43 @@ fn partition_values_match_partition_columns(
     Ok(())
 }
 
+#[rstest]
+#[case::empty(&[], None)]
+#[case::absent_column(&[add(Some("part"), Some(1), Some(1))], None)]
+#[case::null_value(
+    &[add(Some("part"), Some(1), Some(1)).with_clustering_provider(None)], None)]
+#[case::ignores_removes(&[remove(Some("part"), Some(1))], None)]
+#[case::ignores_invalid_add(&[add(None, None, None).with_clustering_provider(None)], None)]
+#[case::set_value(
+    &[add(Some("part"), Some(1), Some(1)).with_clustering_provider(Some("custom"))],
+    Some("'part'"))]
+#[case::missing_path(
+    &[add(None, None, None).with_clustering_provider(Some("custom"))],
+    Some("missing path"))]
+#[case::first_failure(&[
+    add(Some("good"), Some(1), Some(1)),
+    add(Some("bad"), Some(1), Some(1)).with_clustering_provider(Some("custom")),
+], Some("'bad'"))]
+fn clustering_provider_must_be_null(
+    #[case] actions: &[StagedAction],
+    #[case] expected_error: Option<&str>,
+) -> KernelResult<()> {
+    assert_result(
+        run_checks(vec![Box::new(NoClusteringProviderCheck)], actions),
+        expected_error,
+    )
+}
+
 #[test]
 fn partition_values_check_validates_all_rows_in_a_batch() -> KernelResult<()> {
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let actions = [
         add_with_partition_values("valid", Some(&[("p1", Some("a"))])),
         add_with_partition_values("invalid", Some(&[])),
     ];
     let adds = vec![make_ref(&executor, &actions)?];
     let checks: CheckList = vec![Box::new(PartitionValuesCheck::new(["p1".to_string()])?)];
-    let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA)?;
+    let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA, None)?;
     let summary = executor.execute_plan_into(plan)?;
     let error = validate_result(summary, &checks).unwrap_err();
     let is_partition_values_error = matches!(
@@ -263,12 +427,12 @@ fn partition_values_accept_non_nullable_map_values() -> KernelResult<()> {
             lit(Scalar::Map(partition_values)),
         )
     })?;
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let adds = vec![executor.execute_and_retain("adds", input.build()?)?];
     let checks: CheckList = vec![Box::new(PartitionValuesCheck::new(["p1".to_string()])?)];
 
     // WHEN: the pre-commit plan is built and executed.
-    let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA)?;
+    let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA, None)?;
     let results = executor.execute_plan_into(plan)?;
 
     // THEN: the input is accepted and the add passes the check.
@@ -328,6 +492,12 @@ fn clustering_statistics_identify_failing_physical_column(
     let input = if extra_and_reordered_fields {
         input.project_patch(|patch| {
             patch
+                .drop_at(["stats"], "numRecords")
+                .append_at(
+                    ["stats"],
+                    StructField::nullable("numRecords", DataType::LONG),
+                    col!("stats.numRecords"),
+                )
                 .drop("path")
                 .append(
                     StructField::nullable("path", DataType::STRING),
@@ -341,7 +511,7 @@ fn clustering_statistics_identify_failing_physical_column(
     } else {
         input
     };
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let source = executor.execute_and_retain("adds", input.build()?)?;
     let checks: CheckList = vec![
         Box::new(AddFileFieldsCheck),
@@ -353,7 +523,7 @@ fn clustering_statistics_identify_failing_physical_column(
             ),
         ])?),
     ];
-    let plan = build_plan(&[source], &[], &checks, &stats_schema)?;
+    let plan = build_plan(&[source], &[], &checks, &stats_schema, None)?;
     assert_eq!(plan.schema, *CheckResults::schema_ref());
     let summary = executor.execute_plan_into(plan)?;
     let result = validate_result(summary, &checks);
@@ -377,6 +547,10 @@ fn build_plan_rejects_unknown_check_name() {
             "append_only"
         }
 
+        fn aggregate(&self, _: SchemaRef) -> Option<AggregateBuilder> {
+            panic!("unknown checks must be rejected before aggregation")
+        }
+
         fn project_error(&self) -> Expression {
             panic!("unknown checks must be rejected before projection")
         }
@@ -387,9 +561,151 @@ fn build_plan_rejects_unknown_check_name() {
     }
     let checks: CheckList = vec![Box::new(UnknownCheck)];
     // WHEN: the plan validates its selected checks.
-    let result = build_plan(&[], &[], &checks, &STATS_SCHEMA);
+    let result = build_plan(&[], &[], &checks, &STATS_SCHEMA, None);
     // THEN: the diagnostic identifies the invalid check name.
     assert_result_error_with_message(result, r#"Unknown check: "append_only""#);
+}
+
+#[rstest]
+#[case::table_stats(SchemaStructPatchBuilder::new())]
+#[case::extra_stats(SchemaStructPatchBuilder::new()
+    .append(StructField::nullable("extension", DataType::STRING)))]
+#[case::reordered_stats(SchemaStructPatchBuilder::new()
+    .drop("numRecords").append(StructField::nullable("numRecords", DataType::LONG)))]
+fn replaced_dv_marks_both_generated_actions(
+    #[case] stats_patch: SchemaStructPatchBuilder,
+) -> KernelResult<()> {
+    // GIVEN: one ordinary Add and Remove, and one DV replacement at a third path.
+    let executor = SyncPlanExecutor::default();
+    let dv_stats_schema = stats_patch.build(&STATS_SCHEMA)?;
+    let add = make_ref(
+        &executor,
+        &[add_with_stats("new", Stats::with_num_records(7))],
+    )?;
+    let remove = stage_rows(
+        &executor,
+        scan_row_schema(),
+        [json!({"path": "old", "size": 1, "stats": r#"{"numRecords": 1}"#})],
+    )?;
+    let dv_updates = stage_rows(
+        &executor,
+        precommit_input_schema(&dv_stats_schema)?,
+        [
+            json!({"add": {"path": "dv", "baseRowId": 10, "defaultRowCommitVersion": 3,
+                           "stats": {"numRecords": 5}},
+                   "path": "dv", "replacedDv": {"cardinality": 2}}),
+            json!({"remove": {"path": "dv"}, "path": "dv", "replacedDv": {"cardinality": 2}}),
+        ],
+    )?;
+
+    // WHEN: pre-commit combines the ordinary actions and the generated pair.
+    #[derive(ToSchema, TryFromStructData)]
+    struct Row {
+        path: String,
+        old_cardinality: Option<i64>,
+        base_row_id: Option<i64>,
+        default_row_commit_version: Option<i64>,
+        num_records: Option<i64>,
+    }
+    let input = build_input(&[add], &[remove], &STATS_SCHEMA, Some(&dv_updates))?;
+    assert!(!input.schema().contains(NUM_RECORDS));
+    assert!(schemas_identical(
+        input.schema(),
+        precommit_input_schema(&STATS_SCHEMA)?.as_ref()
+    ));
+    let input = input
+        .project(
+            Expression::struct_from([
+                col!("path"),
+                col!("replacedDv.cardinality"),
+                col!("add.baseRowId"),
+                col!("add.defaultRowCommitVersion"),
+                col!("add.stats.numRecords"),
+            ]),
+            Row::schema_ref().clone(),
+        )?
+        .build()?;
+    let rows: Vec<Row> = executor.execute_plan_into(input)?;
+
+    // THEN: both sides are marked, and only the replacement Add carries the preserved row IDs.
+    let mut actual: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.path.as_str(),
+                r.old_cardinality,
+                r.base_row_id,
+                r.default_row_commit_version,
+                r.num_records,
+            )
+        })
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(
+        actual,
+        [
+            ("dv", Some(2), None, None, None),
+            ("dv", Some(2), Some(10), Some(3), Some(5)),
+            ("new", None, None, None, Some(7)),
+            ("old", None, None, None, None),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_negative_dv_update_count_in_summary() -> KernelResult<()> {
+    let executor = SyncPlanExecutor::default();
+    let relation = stage_rows(
+        &executor,
+        CheckResults::schema_ref().clone(),
+        [json!({"numDvUpdates": -1})],
+    )?;
+    let summary: CheckResults =
+        executor.execute_plan_into(PlanBuilder::relation_source(relation).build()?)?;
+    assert_result_error_with_message(summary.num_dv_updates(), "Negative DV update count");
+    Ok(())
+}
+
+#[test]
+fn projecting_wider_stats_preserves_parent_nulls() -> KernelResult<()> {
+    // GIVEN: Two adds have null statistics leaves, but only one has a null parent.
+    let executor = SyncPlanExecutor::default();
+    let wider = Arc::new(
+        SchemaStructPatchBuilder::new()
+            .prepend_at(
+                ["minValues"],
+                StructField::nullable("extra", DataType::LONG),
+            )
+            .build(&STATS_SCHEMA)?,
+    );
+    let null_stats = Stats {
+        null_parent: true,
+        ..Stats::with_num_records(3)
+    };
+    let source = make_ref(
+        &executor,
+        &[
+            add_with_stats("null", null_stats).with_stats_schema(wider.clone()),
+            add_with_stats("present", Stats::default()).with_stats_schema(wider),
+        ],
+    )?;
+
+    // WHEN: The pre-commit plan projects away the extra bound.
+    let plan = build_input(&[source], &[], &STATS_SCHEMA, None)?.build()?;
+    let batch = executor
+        .execute_plan(plan)?
+        .into_data()?
+        .next()
+        .unwrap()?
+        .try_into_record_batch()?;
+
+    // THEN: The projected stats structs retain their original validity.
+    let adds = batch.column_by_name("add").unwrap().as_struct();
+    let stats = adds.column_by_name("stats").unwrap();
+    assert!(stats.is_null(0));
+    assert!(stats.is_valid(1));
+    Ok(())
 }
 
 #[test]
@@ -398,7 +714,7 @@ fn common_input_schema_keeps_table_statistics_independently_of_checks() -> Kerne
         nullable "numRecords": LONG,
         nullable "minValues": { nullable "unused_by_checks": DOUBLE },
     };
-    let input = build_input(&[], &[], &stats_schema)?.build()?;
+    let input = build_input(&[], &[], &stats_schema, None)?.build()?;
     assert_eq!(
         input
             .schema
@@ -410,7 +726,7 @@ fn common_input_schema_keeps_table_statistics_independently_of_checks() -> Kerne
         Box::new(AddFileFieldsCheck) as Box<dyn DynStagedDataCheck>,
         Box::new(AppendOnlyCheck),
     ] {
-        let plan = build_plan(&[], &[], &[check], &stats_schema)?;
+        let plan = build_plan(&[], &[], &[check], &stats_schema, None)?;
         assert_eq!(plan.schema, *CheckResults::schema_ref());
     }
     Ok(())
@@ -434,6 +750,9 @@ fn common_input_schema_keeps_table_statistics_independently_of_checks() -> Kerne
 #[case::add_partition_values_not_a_map(true, SchemaStructPatchBuilder::new()
     .replace("partitionValues", StructField::nullable("partitionValues", DataType::STRING)),
     "Unexpected input type at partitionValues")]
+#[case::add_wrong_clustering_provider_type(true, SchemaStructPatchBuilder::new()
+    .append(StructField::nullable("clusteringProvider", DataType::LONG)),
+    "Unexpected input type at clusteringProvider")]
 #[case::add_missing_stats(true, SchemaStructPatchBuilder::new().drop("stats"), "stats")]
 #[case::add_missing_record_count(true,
     SchemaStructPatchBuilder::new().drop_at(["stats"], "numRecords"), "numRecords")]
@@ -470,14 +789,14 @@ fn rejects_missing_or_mistyped_input_columns(
     } else {
         (vec![], vec![source])
     };
-    let error = build_plan(&adds, &removes, &checks, &STATS_SCHEMA).unwrap_err();
+    let error = build_plan(&adds, &removes, &checks, &STATS_SCHEMA, None).unwrap_err();
     assert!(error.to_string().contains(expected_error), "{error}");
     Ok(())
 }
 
 #[rstest]
 fn empty_inputs(#[values(false, true)] with_source: bool) -> KernelResult<()> {
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let checks: CheckList = vec![
         Box::new(AddFileFieldsCheck),
         Box::new(RemoveFileFieldsCheck),
@@ -488,7 +807,7 @@ fn empty_inputs(#[values(false, true)] with_source: bool) -> KernelResult<()> {
     } else {
         vec![]
     };
-    let plan = build_plan(&sources, &[], &checks, &STATS_SCHEMA)?;
+    let plan = build_plan(&sources, &[], &checks, &STATS_SCHEMA, None)?;
     let summary = executor.execute_plan_into(plan)?;
     validate_result(summary, &checks)
 }
@@ -517,7 +836,7 @@ fn summary_stream_cardinality_and_errors(
 ) -> KernelResult<()> {
     // GIVEN: a valid or failing summary split into batches, with an optional later stream error.
     let checks: CheckList = vec![Box::new(AddFileFieldsCheck)];
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let source = executor.execute_and_retain(
         "adds",
         fields_input(
@@ -527,7 +846,7 @@ fn summary_stream_cardinality_and_errors(
         )?
         .build()?,
     )?;
-    let plan = build_plan(&[source], &[], &checks, &STATS_SCHEMA)?;
+    let plan = build_plan(&[source], &[], &checks, &STATS_SCHEMA, None)?;
     let template = executor
         .execute_plan(plan.clone())?
         .into_data()?
@@ -585,5 +904,422 @@ fn check_priority_follows_check_list(
             ],
         ),
         Some(expected_error),
+    )
+}
+
+#[rstest]
+#[case::empty(&[], None)]
+#[case::unique_adds(&[add(Some("a"), Some(1), Some(1)), add(Some("b"), Some(1), Some(1))], None)]
+#[case::unique_removes(&[remove(Some("a"), Some(1)), remove(Some("b"), Some(1))], None)]
+#[case::distinct_actions(&[add(Some("a"), Some(1), Some(1)), remove(Some("b"), Some(1))], None)]
+#[case::duplicate_adds(&[add(Some("a"), Some(1), Some(1)), add(Some("a"), Some(2), Some(2))],
+    Some("multiple AddFile actions with the same path 'a'"))]
+#[case::duplicate_removes(&[remove(Some("a"), Some(1)), remove(Some("a"), Some(2))],
+    Some("multiple RemoveFile actions with the same path 'a'"))]
+#[case::same_identity(&[add(Some("a"), Some(1), Some(1)), remove(Some("a"), Some(1))],
+    Some("AddFile and RemoveFile actions for path 'a' with the same DV identity"))]
+#[case::late_duplicate(&[add(Some("a"), Some(1), Some(1)), add(Some("b"), Some(1), Some(1)),
+    add(Some("b"), Some(2), Some(2))], Some("multiple AddFile actions with the same path 'b'"))]
+fn file_action_paths_are_unique_across_relations(
+    #[case] actions: &[StagedAction],
+    #[case] error: Option<&str>,
+) -> KernelResult<()> {
+    assert_result(
+        run_checks(vec![Box::new(FileActionUniquenessCheck)], actions),
+        error,
+    )
+}
+
+#[rstest]
+fn duplicate_paths_within_relation_are_rejected(
+    #[values(false, true)] is_add: bool,
+    #[values(false, true)] multiple_batches: bool,
+) -> KernelResult<()> {
+    let executor = SyncPlanExecutor::default();
+    let action = if is_add {
+        add(Some("same"), Some(1), Some(1))
+    } else {
+        remove(Some("same"), Some(1))
+    };
+    // GIVEN: identical paths in one retained relation, within or across batches.
+    let source = if multiple_batches {
+        let source = make_ref(&executor, &[action])?;
+        let input = PlanBuilder::relation_source(source);
+        executor.execute_and_retain(
+            "multi-batch",
+            PlanBuilder::union_all([input.clone(), input])?.build()?,
+        )?
+    } else {
+        make_ref(&executor, &[action.clone(), action])?
+    };
+    let (adds, removes) = if is_add {
+        (vec![source], vec![])
+    } else {
+        (vec![], vec![source])
+    };
+    let checks: CheckList = vec![Box::new(FileActionUniquenessCheck)];
+    // WHEN: the pre-commit plan aggregates every batch of the relation.
+    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA, None)?;
+    // THEN: the repeated path is rejected.
+    assert_result(
+        validate_result(executor.execute_plan_into(plan)?, &checks),
+        Some("with the same path 'same'"),
+    )
+}
+
+#[rstest]
+#[case::absent(Value::Null)]
+#[case::inline(dv("i", "inline", None))]
+#[case::persisted(dv("u", DV_PATH, Some(1)))]
+fn uniqueness_respects_deletion_vectors(
+    #[case] descriptor: Value,
+    #[values(false, true)] with_opposite_action: bool,
+    #[values(false, true)] duplicate: bool,
+    #[values(false, true)] is_add: bool,
+) -> KernelResult<()> {
+    // GIVEN: an action with an optional DV, optionally repeated or paired with a plain action.
+    let executor = SyncPlanExecutor::default();
+    let schema = file_action_with_dv_schema();
+    let row = json!({
+        "path": "same", "size": 1, "modificationTime": 1, "partitionValues": {},
+        "deletionVector": descriptor,
+    });
+    let mut actions = vec![stage_rows(&executor, schema.clone(), [row])?];
+    if duplicate {
+        // A different DV ID still conflicts: paths must be unique within each action type.
+        actions.push(stage_rows(
+            &executor,
+            schema,
+            [json!({
+                "path": "same", "size": 1, "modificationTime": 1, "partitionValues": {},
+                "deletionVector": dv("i", "other", None),
+            })],
+        )?);
+    }
+    let opposite = if with_opposite_action {
+        let action = if is_add {
+            remove(Some("same"), Some(1))
+        } else {
+            add(Some("same"), Some(1), Some(1))
+        };
+        vec![make_ref(&executor, &[action])?]
+    } else {
+        vec![]
+    };
+    let (adds, removes) = if is_add {
+        (actions, opposite)
+    } else {
+        (opposite, actions)
+    };
+    let checks: CheckList = vec![
+        Box::new(DeletionVectorFieldsCheck),
+        Box::new(FileActionUniquenessCheck),
+    ];
+
+    // WHEN: the aggregate check evaluates the complete staged transaction.
+    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA, None)?;
+    let result = validate_result(executor.execute_plan_into(plan)?, &checks);
+
+    // THEN: a DV distinguishes opposite actions, but cannot permit repeated actions of one type.
+    let expected = if duplicate {
+        Some(if is_add {
+            "multiple AddFile actions with the same path 'same'"
+        } else {
+            "multiple RemoveFile actions with the same path 'same'"
+        })
+    } else if with_opposite_action && descriptor.is_null() {
+        Some("add DV None, remove DV None")
+    } else {
+        None
+    };
+    assert_result(result, expected)
+}
+
+#[rstest]
+#[case::both_absent(Value::Null, Value::Null, Some("add DV None, remove DV None"))]
+#[case::one_absent(Value::Null, dv("u", DV_PATH, Some(1)), None)]
+#[case::same(
+    dv("u", DV_PATH, Some(1)),
+    dv("u", DV_PATH, Some(1)),
+    Some("same DV identity")
+)]
+#[case::different_storage(dv("u", DV_PATH, None), dv("i", DV_PATH, None), None)]
+#[case::different_path(dv("u", DV_PATH, Some(1)), dv("u", OTHER_DV_PATH, Some(1)), None)]
+#[case::different_offset(dv("u", DV_PATH, Some(1)), dv("u", DV_PATH, Some(2)), None)]
+#[case::absent_offset(dv("u", DV_PATH, None), dv("u", DV_PATH, Some(0)), None)]
+#[case::same_absent_offset(
+    dv("i", "inline", None),
+    dv("i", "inline", None),
+    Some("same DV identity")
+)]
+#[case::different_metadata(dv("u", DV_PATH, Some(1)),
+    json!({"storageType": "u", "pathOrInlineDv": DV_PATH, "offset": 1, "sizeInBytes": 999, "cardinality": 42}),
+    Some("size_in_bytes: 999, cardinality: 42"))]
+fn uniqueness_compares_dv_identities(
+    #[case] add_dv: Value,
+    #[case] remove_dv: Value,
+    #[case] error: Option<&str>,
+    #[values(false, true)] swap_actions: bool,
+) -> KernelResult<()> {
+    // GIVEN: a valid pair on one path, followed by a pair whose DV identities may conflict.
+    let executor = SyncPlanExecutor::default();
+    let (add_dv, remove_dv) = if swap_actions {
+        (remove_dv, add_dv)
+    } else {
+        (add_dv, remove_dv)
+    };
+    let stage = |descriptor, first_dv| {
+        stage_rows(
+            &executor,
+            file_action_with_dv_schema(),
+            [
+                json!({"path": "good", "size": 1, "modificationTime": 1, "partitionValues": {},
+            "deletionVector": first_dv}),
+                json!({"path": "same", "size": 1, "modificationTime": 1, "partitionValues": {},
+            "deletionVector": descriptor}),
+            ],
+        )
+    };
+    let adds = vec![stage(add_dv, dv("u", DV_PATH, None))?];
+    let removes = vec![stage(remove_dv, Value::Null)?];
+    let checks: CheckList = vec![Box::new(FileActionUniquenessCheck)];
+
+    // WHEN: the check aggregates both descriptors and compares their identities.
+    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA, None)?;
+
+    // THEN: only equal identities conflict, including two absent DVs.
+    let result = validate_result(executor.execute_plan_into(plan)?, &checks);
+    assert_result(result, error)
+}
+
+#[rstest]
+#[case::null_storage(json!({"storageType": null}), "missing required field 'storageType'")]
+#[case::null_path(json!({"pathOrInlineDv": null}), "missing required field 'pathOrInlineDv'")]
+#[case::null_size(json!({"sizeInBytes": null}), "missing required field 'sizeInBytes'")]
+#[case::null_cardinality(json!({"cardinality": null}), "missing required field 'cardinality'")]
+#[case::all_null(json!({"storageType": null, "pathOrInlineDv": null,
+    "sizeInBytes": null, "cardinality": null}), "missing required field 'storageType'")]
+#[case::unknown_storage(json!({"storageType": "x"}), "unsupported storageType")]
+#[case::empty_storage(json!({"storageType": ""}), "unsupported storageType")]
+#[case::negative_size(json!({"sizeInBytes": -1}), "size_in_bytes must be non-negative")]
+#[case::negative_cardinality(json!({"cardinality": -1}), "cardinality must be non-negative")]
+#[case::negative_offset(json!({"offset": -1}), "offset must be non-negative")]
+#[case::inline_offset(json!({"storageType": "i", "offset": 0}),
+    "inline deletion vectors must not carry an offset")]
+#[cfg_attr(
+    not(feature = "adaptive-metadata-in-dev"),
+    case::unsupported_relative(json!({"storageType": "r"}), "unsupported storageType")
+)]
+fn invalid_dv_fields_reject_staged_actions(
+    #[case] fields: Value,
+    #[case] expected_error: &str,
+    #[values(false, true)] is_add: bool,
+) -> KernelResult<()> {
+    // GIVEN: a descriptor rejected by the constructor, after a valid row.
+    let executor = SyncPlanExecutor::default();
+    let mut descriptor = dv("u", DV_PATH, None);
+    descriptor
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    assert!(serde_json::from_value::<DeletionVectorDescriptor>(descriptor.clone()).is_err());
+    let row = json!({"path": "same", "size": 1, "modificationTime": 1,
+        "partitionValues": {}, "deletionVector": descriptor});
+    let rows = [
+        json!({"path": "good", "size": 1, "modificationTime": 1,
+            "partitionValues": {}, "deletionVector": dv("u", DV_PATH, None)}),
+        row,
+    ];
+    // Nullable input fields let malformed descriptors reach the row check instead of failing JSON
+    // parsing on the schema's nullability constraints.
+    let schema = Arc::new(schema_with_all_fields_nullable(
+        &file_action_with_dv_schema(),
+    ));
+    let source = stage_rows(&executor, schema, rows)?;
+    let (adds, removes) = if is_add {
+        (vec![source], vec![])
+    } else {
+        (vec![], vec![source])
+    };
+    let checks: CheckList = vec![Box::new(DeletionVectorFieldsCheck)];
+
+    // WHEN: the row check validates the staged descriptors.
+    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA, None)?;
+    let result = validate_result(executor.execute_plan_into(plan)?, &checks);
+
+    // THEN: the row check reports the invalid field with file context.
+    assert_result_error_with_message(
+        result,
+        &format!("DeletionVector for 'same': {expected_error}"),
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::short_relative(
+    dv("u", "abc", None),
+    "persisted-relative DV path must be at least 20 bytes"
+)]
+#[case::invalid_z85(
+    dv("u", "~~~~~~~~~~~~~~~~~~~~", None),
+    "persisted-relative DV path must end with a z85-encoded UUID"
+)]
+#[case::invalid_absolute(
+    dv("p", "relative/path", None),
+    "persisted-absolute DV path must parse as a URL"
+)]
+fn invalid_dv_diagnostic_can_fail_before_row_checks(
+    #[case] descriptor: Value,
+    #[case] expected_decode_error: &str,
+    #[values(false, true)] is_add: bool,
+    #[values(false, true)] duplicate: bool,
+) -> KernelResult<()> {
+    // GIVEN: a negative file size and a malformed DV path, optionally repeated to fail uniqueness.
+    let executor = SyncPlanExecutor::default();
+    let row = json!({"path": "same", "size": -1, "modificationTime": 1,
+        "partitionValues": {}, "deletionVector": descriptor});
+    let source = stage_rows(
+        &executor,
+        file_action_with_dv_schema(),
+        vec![row; if duplicate { 2 } else { 1 }],
+    )?;
+    let (adds, removes) = if is_add {
+        (vec![source], vec![])
+    } else {
+        (vec![], vec![source])
+    };
+    let checks: CheckList = vec![
+        Box::new(AddFileFieldsCheck),
+        Box::new(RemoveFileFieldsCheck),
+        Box::new(DeletionVectorFieldsCheck),
+        Box::new(FileActionUniquenessCheck),
+    ];
+
+    // WHEN: the summary is decoded before checks are evaluated in selection order.
+    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA, None)?;
+    let summary = executor.execute_plan_into::<CheckResults>(plan);
+
+    // THEN: a malformed DV in a duplicate diagnostic rejects the commit during decoding, even
+    // though the size check precedes uniqueness. Without duplicates, the size check rejects it.
+    if duplicate {
+        assert_result_error_with_message(summary, expected_decode_error);
+    } else {
+        assert_result(validate_result(summary?, &checks), Some("negative size -1"))?;
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::relative("u", DV_PATH, None)]
+#[case::relative_zero_offset("u", DV_PATH, Some(0))]
+#[case::relative_max_offset("u", DV_PATH, Some(i32::MAX))]
+#[case::absolute("p", "s3://bucket/dv", Some(0))]
+#[case::inline("i", "inline payload is validated when read", None)]
+#[cfg_attr(
+    feature = "adaptive-metadata-in-dev",
+    case::unencoded_relative("r", "dv/data.bin", Some(0))
+)]
+fn valid_dv_fields_are_accepted(
+    #[case] storage_type: &str,
+    #[case] path: &str,
+    #[case] offset: Option<i32>,
+    #[values(0, i32::MAX)] size: i32,
+    #[values(0, i64::MAX)] cardinality: i64,
+    #[values(false, true)] is_add: bool,
+) -> KernelResult<()> {
+    // GIVEN: a constructor-valid descriptor at numeric boundaries, plus absent and null DVs.
+    let executor = SyncPlanExecutor::default();
+    let mut descriptor = dv(storage_type, path, offset);
+    descriptor["sizeInBytes"] = json!(size);
+    descriptor["cardinality"] = json!(cardinality);
+    serde_json::from_value::<DeletionVectorDescriptor>(descriptor.clone()).unwrap();
+    let source = stage_rows(
+        &executor,
+        file_action_with_dv_schema(),
+        [
+            json!({"path": "valid", "size": 1, "modificationTime": 1,
+                "partitionValues": {}, "deletionVector": descriptor}),
+            json!({"path": "absent-dv", "size": 1, "modificationTime": 1,
+                "partitionValues": {}}),
+            json!({"path": "null-dv", "size": 1, "modificationTime": 1,
+                "partitionValues": {}, "deletionVector": null}),
+        ],
+    )?;
+    let (adds, removes) = if is_add {
+        (vec![source], vec![])
+    } else {
+        (vec![], vec![source])
+    };
+    let checks: CheckList = vec![Box::new(DeletionVectorFieldsCheck)];
+
+    // WHEN: the row check validates the staged descriptor.
+    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA, None)?;
+
+    // THEN: valid descriptors and files without DVs pass the field check.
+    validate_result(executor.execute_plan_into(plan)?, &checks)
+}
+
+const DV_PATH: &str = "00000000000000000000";
+const OTHER_DV_PATH: &str = "00000000000000000001";
+
+fn file_action_with_dv_schema() -> SchemaRef {
+    schema_ref! {
+        ..(add_schema(STATS_SCHEMA.clone()).fields()),
+        (scan_row_schema().field("fileConstantValues").unwrap()),
+        nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
+    }
+}
+
+fn dv(storage_type: &str, path: &str, offset: Option<i32>) -> Value {
+    json!({"storageType": storage_type, "pathOrInlineDv": path, "offset": offset,
+        "sizeInBytes": 10, "cardinality": 1})
+}
+
+#[rstest]
+#[case::add_first(false, "negative size -1")]
+#[case::uniqueness_first(true, "multiple AddFile actions")]
+fn aggregate_and_row_checks_follow_selection_order(
+    #[case] aggregate_first: bool,
+    #[case] expected_error: &str,
+) -> KernelResult<()> {
+    let mut checks: CheckList = vec![
+        Box::new(AddFileFieldsCheck),
+        Box::new(FileActionUniquenessCheck),
+    ];
+    if aggregate_first {
+        checks.reverse();
+    }
+    assert_result(
+        run_checks(
+            checks,
+            &[
+                add(Some("same"), Some(-1), Some(1)),
+                add(Some("same"), Some(1), Some(1)),
+            ],
+        ),
+        Some(expected_error),
+    )
+}
+
+#[test]
+fn missing_path_is_reported_before_invalid_dv() -> KernelResult<()> {
+    // GIVEN: a remove with both a missing file path and an invalid inline DV offset.
+    let executor = SyncPlanExecutor::default();
+    let removes = vec![stage_rows(
+        &executor,
+        file_action_with_dv_schema(),
+        [json!({"size": 1, "deletionVector": dv("i", "inline", Some(0))})],
+    )?];
+    let checks: CheckList = vec![
+        Box::new(RemoveFileFieldsCheck),
+        Box::new(DeletionVectorFieldsCheck),
+        Box::new(FileActionUniquenessCheck),
+    ];
+    // WHEN: row and aggregate errors are collected into the same typed summary.
+    let plan = build_plan(&[], &removes, &checks, &STATS_SCHEMA, None)?;
+    // THEN: the nullable aggregate payload preserves the row check's priority.
+    assert_result(
+        validate_result(executor.execute_plan_into(plan)?, &checks),
+        Some("missing required field 'path'"),
     )
 }

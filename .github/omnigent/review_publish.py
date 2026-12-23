@@ -9,7 +9,11 @@ from typing import Any
 from markdown_utils import markdown_lines
 
 
+FINDING_SEVERITIES = {"Blocker": "Blocker", "ShouldFix": "Should Fix", "Nit": "Nit"}
+_FINDING_ID = re.compile(rf"({'|'.join(FINDING_SEVERITIES)})([1-9][0-9]*)")
 BOT_MARKER = "<!-- ai-review-bot -->"
+OUT_OF_SCOPE_START = "<!-- ai-review-out-of-scope-start -->"
+OUT_OF_SCOPE_END = "<!-- ai-review-out-of-scope-end -->"
 REVISION_MARKER = re.compile(
     r"<!-- ai-review-revision base=([0-9a-f]{40}) head=([0-9a-f]{40}) -->"
 )
@@ -20,6 +24,11 @@ FINDING_FEEDBACK_PROMPT = (
 )
 FINDING_FEEDBACK_FOOTER = f"\n\n---\n<sub>{FINDING_FEEDBACK_PROMPT}</sub>"
 REVIEW_HEADER = "## AI Review <sub>(draft - human review required)</sub>"
+_FINDING_FOOTER = re.compile(
+    r"\n+---\n<sub>(?:Raised by: ([^\n]+) · )?Reviewed `[0-9a-f]+` · "
+    r"\[AI Review\]\([^\n]+\)</sub>(?:<br>)?\n<sub>"
+    + re.escape(FINDING_FEEDBACK_PROMPT) + "</sub>$"
+)
 _REVIEW_FOOTER = re.compile(
     r"\n+---\n+<sub>Automated review - \[workflow run\]\([^\n]+\)</sub>\s*$"
 )
@@ -97,13 +106,18 @@ def strip_review_body(body: str) -> str:
     return body.strip()
 
 
+def parse_finding_id(finding_id: object) -> tuple[str, str]:
+    """Return the display severity and decimal sequence number of a valid finding ID."""
+    match = _FINDING_ID.fullmatch(finding_id) if isinstance(finding_id, str) else None
+    if match is None:
+        raise ValueError("Invalid finding ID")
+    return FINDING_SEVERITIES[match[1]], match[2]
+
+
 def finding_label(finding_id: str) -> str:
     """Return the per-severity label displayed on an individual finding."""
-    match = re.fullmatch(r"(Blocker|ShouldFix|Nit)([1-9][0-9]*)", finding_id)
-    if match is None:
-        raise ValueError("invalid final finding ID")
-    severity = "Should Fix" if match[1] == "ShouldFix" else match[1]
-    return f"[{severity} {match[2]}]"
+    severity, number = parse_finding_id(finding_id)
+    return f"[{severity} {number}]"
 
 
 def format_finding(
@@ -138,6 +152,35 @@ def format_finding(
         f"<sub>{raised_by}Reviewed `{head_sha[:8]}` · [AI Review]({main_url})</sub>\n"
         f"<sub>{FINDING_FEEDBACK_PROMPT}</sub>"
     )
+
+
+def strip_finding_footer(body: str) -> str:
+    """Remove the publication footer and retain reviewer attribution as plain text."""
+    footer = _FINDING_FOOTER.search(body)
+    if footer:
+        start = footer.start()
+    elif body.endswith(FINDING_FEEDBACK_FOOTER):
+        start = len(body) - len(FINDING_FEEDBACK_FOOTER)
+    else:
+        return body
+    # A reviewer can quote a publication footer in an unfinished code sample.
+    if any(fence is not None for pos, _, fence in markdown_lines(body) if pos >= start):
+        return body
+    claim = body[:start].rstrip()
+    if footer and footer[1]:
+        claim += "\nRaised by: " + footer[1]
+    return claim
+
+
+def format_out_of_scope(notes: list[dict[str, str]]) -> str:
+    """Render existing issues separately from the findings that receive their own comments."""
+    if not notes:
+        return ""
+    parts = ["## Out of scope / existing issues"]
+    for note in notes:
+        number = note["id"].removeprefix("OutOfScope")
+        parts.append(f"### OutOfScope {number} ({note['severity']})\n\n{note['body']}")
+    return "\n\n".join(parts)
 
 
 def format_review_summary(
@@ -179,8 +222,8 @@ def format_review_summary(
             + "\n".join(rows)
             + "\n\n</details>"
         )
-    if out_of_scope:
-        parts.append(out_of_scope.strip())
+    # Mark even an empty section so headings in the assessment stay in scope for the verifier.
+    parts.append(f"{OUT_OF_SCOPE_START}\n\n{out_of_scope.strip()}\n\n{OUT_OF_SCOPE_END}")
     checks_url = checks_url or run_url
     parts.append(
         f"<sub>Reviewed `{head_sha[:8]}` · [Full AI review → Checks]({checks_url})"

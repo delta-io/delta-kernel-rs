@@ -5,10 +5,17 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 import re
+import sys
 import tempfile
 import unittest
 
-REVIEWER_DIR = Path(__file__).parents[1] / "reviewer"
+import yaml
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+try:
+    from review_events import CHECKER_ROLE, REVIEWER as REVIEWER_DIR
+finally:
+    sys.path.pop(0)
 
 
 def _load_prepare_reviewer():
@@ -104,6 +111,17 @@ class PrepareReviewerTest(unittest.TestCase):
         rules = repository / ".agents/rules"
         configured_roles = sorted((REVIEWER_DIR / "agents").glob("*/config.yaml"))
         self.assertTrue(configured_roles)
+        config = yaml.safe_load((REVIEWER_DIR / "config.yaml").read_text())
+        registered = config["tools"]["agents"]
+        self.assertCountEqual(registered, [path.parent.name for path in configured_roles])
+        for path in configured_roles:
+            self.assertEqual(yaml.safe_load(path.read_text())["name"], path.parent.name)
+        self.assertCountEqual(registered, [
+            path.parent.name for path in (REVIEWER_DIR / "agents").glob("*/REVIEW.md")
+        ])
+        limits = config["guardrails"]["policies"]["spawn_bounds"]["function"]["arguments"]
+        first_pass = set(registered) - {"disprove-reviewer"}
+        self.assertGreaterEqual(limits["max_dispatches_per_turn"], len(first_pass))
         entrypoints = {REVIEWER_DIR / "REVIEW.md": references / "orchestrator.md"}
         entrypoints.update({
             config.with_name("REVIEW.md"): references / f"{config.parent.name}.md"
@@ -165,6 +183,83 @@ class PrepareReviewerTest(unittest.TestCase):
                 self.assertTrue(text.strip())
                 self.assertNotRegex(text, r"(?m)^\$\{")
 
+    def test_expanded_roles_agree_on_metadata_only_review_and_required_evidence(self) -> None:
+        destination = self.root / "prepared"
+        self.prepare_reviewer.prepare_bundle(destination)
+        orchestrator = " ".join((destination / "REVIEW.md").read_text().split())
+        self.assertIn("two distinct first-pass roles", orchestrator)
+        self.assertIn("metadata_only`, require Docs", orchestrator)
+        self.assertIn("missing PR text check", orchestrator)
+        self.assertIn("one verdict for each submitted ID", orchestrator)
+        self.assertIn("fresh title", orchestrator)
+        agents = destination / "agents"
+        docs = " ".join((agents / "docs-reviewer/REVIEW.md").read_text().split())
+        self.assertIn("metadata_only`, check only the title and description", docs)
+        self.assertIn("exact old and new lines", docs)
+        checker = (agents / CHECKER_ROLE / "REVIEW.md").read_text()
+        self.assertIn('repository="patch"', checker)
+        self.assertIn('path="pr_diff.txt"', checker)
+        self.assertIn("CONTESTED", checker)
+
+    def test_reviewer_authoring_guidance_stays_out_of_runtime_instructions(self):
+        # GIVEN: The two trusted guides live outside the runtime bundle.
+        repository = REVIEWER_DIR.parents[2]
+        guides = [".github/omnigent/AGENTS.md", ".agents/AGENTS.md"]
+        headings = [(repository / path).read_text().splitlines()[0] for path in guides]
+
+        # WHEN: Prepare all role instructions and inspect the exported source tool descriptions.
+        destination = self.root / "prepared"
+        self.prepare_reviewer.prepare_bundle(destination)
+        tools = (REVIEWER_DIR.parent / "source_tools").glob("*.py")
+
+        # THEN: Neither the authoring guide nor its pointer becomes a permanent instruction.
+        self.assertFalse(list(destination.rglob("AGENTS.md")))
+        for path in [*destination.rglob("REVIEW.md"), *tools]:
+            with self.subTest(path=path):
+                text = path.read_text()
+                for marker in guides + headings:
+                    self.assertNotIn(marker, text)
+
+    def test_first_pass_roles_have_one_result_contract_and_no_other_report(self):
+        destination = self.root / "prepared"
+        self.prepare_reviewer.prepare_bundle(destination)
+        result = (REVIEWER_DIR / "shared/reviewer_result.md").read_text().strip()
+        for path in sorted(destination.rglob("REVIEW.md")):
+            with self.subTest(role=path.parent.name):
+                prompt = path.read_text()
+                if path.parent in (destination, destination / "agents" / CHECKER_ROLE):
+                    self.assertNotIn(result, prompt)
+                    continue
+                self.assertEqual(prompt.count(result), 1)
+                self.assertNotRegex(
+                    prompt,
+                    r"(?im)^##+ (Output Format|Review Summary|Praise|Coverage Map|"
+                    r"Structure Your Output|Summary|Test Coverage Review)$",
+                )
+                for competing in (
+                    "Raised by:", "Rule: rule_", "Return findings\nas text",
+                    "No violations found", "say so explicitly", "write a report",
+                    "submit a comment", "save findings",
+                ):
+                    self.assertNotIn(competing, prompt)
+
+    def test_orchestrator_handles_suppression_preview_and_checker_failures(self):
+        destination = self.root / "prepared"
+        self.prepare_reviewer.prepare_bundle(destination)
+        prompt = " ".join((destination / "REVIEW.md").read_text().split())
+        for requirement in (
+            "completed task and an accepted", "Result suppressed by policy",
+            "sys_session_get_history", "content_offset_chars", "offset zero",
+            "Never recover a suppressed or failed reply", "redelivery",
+            "missing, repeated or unknown ID", "absent scope",
+        ):
+            self.assertIn(requirement, prompt)
+        gate = prompt.split("## Disprove gate", 1)[1].split("## ", 1)[0]
+        for requirement in (
+            "child completion rules to the Checker", "entire batch", "disprove_failed",
+        ):
+            self.assertIn(requirement, gate)
+
     def test_every_shared_block_is_used_by_an_instruction_file(self) -> None:
         instructions = "".join(
             path.read_text(encoding="utf-8") for path in REVIEWER_DIR.rglob("REVIEW.md")
@@ -191,14 +286,9 @@ class PrepareReviewerTest(unittest.TestCase):
 
     def test_rules_have_one_logical_owner_and_shared_application_instructions(self) -> None:
         # GIVEN: Both Maintainer entrypoints represent the same logical owner.
-        reviewer_owners = {
-            "delta-protocol-reviewer": "protocol",
-            "maintainer-claude-reviewer": "maintainer",
-            "maintainer-codex-reviewer": "maintainer",
-            "architecture-reviewer": "architecture",
-            "test-coverage-reviewer": "tests",
-            "docs-reviewer": "docs",
-        }
+        config = yaml.safe_load((REVIEWER_DIR / "config.yaml").read_text())
+        reviewers = set(config["tools"]["agents"]) - {"disprove-reviewer"}
+        maintainers = {"maintainer-claude-reviewer", "maintainer-codex-reviewer"}
         owners = {
             rule.stem: set() for rule in (REVIEWER_DIR / "shared").glob("rule_*.md")
         }
@@ -211,7 +301,7 @@ class PrepareReviewerTest(unittest.TestCase):
                 )
                 self.assertEqual(len(includes), len(set(includes)), "duplicate rule include")
                 if includes:
-                    self.assertIn(path.parent.name, reviewer_owners)
+                    self.assertIn(path.parent.name, reviewers)
                     lines = text.splitlines()
                     self.assertEqual(lines.count("${applying_rules}"), 1)
                     self.assertLess(
@@ -219,7 +309,8 @@ class PrepareReviewerTest(unittest.TestCase):
                     )
                 for rule_id in includes:
                     self.assertIn(rule_id, owners)
-                    owners[rule_id].add(reviewer_owners[path.parent.name])
+                    role = path.parent.name
+                    owners[rule_id].add("maintainer" if role in maintainers else role)
         # THEN: Every rule belongs to exactly one logical owner.
         for rule_id, assigned in owners.items():
             with self.subTest(rule=rule_id):

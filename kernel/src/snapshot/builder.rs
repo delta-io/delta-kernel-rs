@@ -1,5 +1,6 @@
 //! Builder for creating [`Snapshot`] instances.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
@@ -9,7 +10,7 @@ use crate::cancellation::CancellationTokenRef;
 use crate::engine::CancellableEngine;
 use crate::log_path::LogPath;
 use crate::log_segment::{LogSegment, validate_catalog_managed_log_tail};
-use crate::log_segment_files::CheckpointHandling;
+use crate::log_segment_files::{CheckpointHandling, DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE};
 use crate::metrics::events::SNAPSHOT_COMPLETED_SPAN;
 use crate::metrics::{MetricId, SnapshotLoadMetricContext, SnapshotLoadType};
 use crate::path::DELTA_LOG_DIR_WITH_SLASH;
@@ -50,6 +51,7 @@ pub struct SnapshotBuilder<Mode = FromTableRoot> {
     max_catalog_version: Option<Version>,
     incremental_replay: IncrementalReplay,
     checkpoint_handling: CheckpointHandling,
+    checkpoint_search_batch_size: NonZeroU64,
     snapshot_hint: Option<Box<SnapshotHint>>,
     /// Kernel-minted id correlating this build's metric events with its child events.
     operation_id: MetricId,
@@ -77,6 +79,10 @@ impl<Mode> std::fmt::Debug for SnapshotBuilder<Mode> {
             .field("max_catalog_version", &self.max_catalog_version)
             .field("incremental_replay", &self.incremental_replay)
             .field("checkpoint_handling", &self.checkpoint_handling)
+            .field(
+                "checkpoint_search_batch_size",
+                &self.checkpoint_search_batch_size,
+            )
             .field("snapshot_hint", &self.snapshot_hint)
             .field("operation_id", &self.operation_id)
             .field("correlation_id", &self.correlation_id)
@@ -147,12 +153,38 @@ impl SnapshotBuilder<FromTableRoot> {
             max_catalog_version: None,
             incremental_replay: IncrementalReplay::default(),
             checkpoint_handling: CheckpointHandling::Adopt,
+            checkpoint_search_batch_size: DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
             snapshot_hint: None,
             operation_id: MetricId::new(),
             correlation_id: None,
             cancellation_token: None,
             mode: PhantomType::default(),
         }
+    }
+
+    /// Sets the number of versions listed per window when searching backward for a checkpoint.
+    ///
+    /// Kernel searches backward in two cases: a target version is set, through
+    /// [`at_version`](Self::at_version) or
+    /// [`with_max_catalog_version`](Self::with_max_catalog_version), and the `_last_checkpoint`
+    /// hint is missing or newer than that target; or the checkpoint the hint names is missing
+    /// or incomplete and no newer complete checkpoint exists, in which case the search starts
+    /// below the hinted version. Each window lists every log file in its version range; if it
+    /// holds no complete checkpoint, the search continues with the preceding window until it
+    /// reaches version 0 or a gap the log tail cannot fill. When the log
+    /// has every commit after the newest complete checkpoint at or below the target (or from
+    /// version 0 if there is none), the window size changes only how many files and listings the
+    /// search needs, never which checkpoint is selected. When some of those commits are missing,
+    /// the window size can change which error the build returns, and on tables with adaptive
+    /// metadata whether the build succeeds.
+    ///
+    /// A smaller window lists fewer files on tables that checkpoint frequently, especially with
+    /// multi-part checkpoints. A larger window needs fewer listings on tables that checkpoint
+    /// rarely. The default is 1000 versions. Has no effect on builds with a snapshot hint,
+    /// which do not list the log.
+    pub fn with_checkpoint_search_batch_size(mut self, batch_size: NonZeroU64) -> Self {
+        self.checkpoint_search_batch_size = batch_size;
+        self
     }
 
     /// Supply complete snapshot state that Kernel can validate and construct without engine I/O.
@@ -193,6 +225,7 @@ impl SnapshotBuilder<FromSnapshot> {
             max_catalog_version: None,
             incremental_replay: IncrementalReplay::default(),
             checkpoint_handling: CheckpointHandling::Adopt,
+            checkpoint_search_batch_size: DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
             snapshot_hint: None,
             operation_id: MetricId::new(),
             correlation_id: None,
@@ -330,6 +363,10 @@ impl<Mode> SnapshotBuilder<Mode> {
     /// returning a reference to an existing snapshot if the request to build a new snapshot
     /// matches the version of an existing snapshot.
     ///
+    /// A fresh snapshot needs a complete checkpoint or contiguous commits from version zero.
+    /// If the hinted checkpoint is missing, the builder searches earlier history.
+    /// An incremental refresh can reuse the history already held by its input snapshot.
+    ///
     /// Reports metrics: [`MetricEvent::SnapshotBuildSuccess`] or
     /// [`MetricEvent::SnapshotBuildFailure`]. Events include `load_type`; hinted builds use
     /// `snapshot_hint` and emit no child log-load events because they perform no engine I/O.
@@ -352,6 +389,9 @@ impl<Mode> SnapshotBuilder<Mode> {
     /// log files returns a Kernel error, such as [`KernelError::EmptyLog`], instead: an existing
     /// table whose earlier history was removed also has no log files up to that version.
     ///
+    /// Malformed or unsupported retention values in the snapshot's metadata return
+    /// [`KernelError::ParseIntervalError`].
+    ///
     /// [`DeltaPathDoesNotExist`]: crate::DeltaErrorCondition::DeltaPathDoesNotExist
     /// [`MetricEvent::SnapshotBuildSuccess`]: crate::metrics::MetricEvent::SnapshotBuildSuccess
     /// [`MetricEvent::SnapshotBuildFailure`]: crate::metrics::MetricEvent::SnapshotBuildFailure
@@ -360,7 +400,7 @@ impl<Mode> SnapshotBuilder<Mode> {
     #[instrument(
         name = SNAPSHOT_COMPLETED_SPAN,
         skip_all,
-        fields(path = %self.table_path(), report, enable_call_frame, version = tracing::field::Empty, operation_id = %self.operation_id, is_catalog_managed = self.max_catalog_version.is_some(), correlation_id = self.correlation_id.as_deref().unwrap_or(""), load_type = self.load_type().as_ref()),
+        fields(path = %self.table_path(), report, enable_call_frame, checkpoint_hint_outcome = tracing::field::Empty, version = tracing::field::Empty, operation_id = %self.operation_id, is_catalog_managed = self.max_catalog_version.is_some(), correlation_id = self.correlation_id.as_deref().unwrap_or(""), load_type = self.load_type().as_ref()),
         err
     )]
     pub fn build(self, engine: &dyn Engine) -> Result<SnapshotRef> {
@@ -388,6 +428,7 @@ impl<Mode> SnapshotBuilder<Mode> {
             max_catalog_version,
             incremental_replay,
             checkpoint_handling,
+            checkpoint_search_batch_size,
             snapshot_hint,
             operation_id,
             correlation_id,
@@ -396,6 +437,7 @@ impl<Mode> SnapshotBuilder<Mode> {
         } = self;
 
         let metric_context = SnapshotLoadMetricContext {
+            build_span: tracing::Span::current(),
             operation_id,
             is_catalog_managed: max_catalog_version.is_some(),
             correlation_id,
@@ -426,9 +468,8 @@ impl<Mode> SnapshotBuilder<Mode> {
             // Pre-build validations for catalog-managed tables
             Self::validate_catalog_managed_build_inputs(version, max_catalog_version, &log_tail)?;
 
-            // Use time-travel version if set, otherwise fall back to max_catalog_version. Passing
-            // this as the version to LogSegment::for_snapshot does NOT skip the _last_checkpoint
-            // hint -- the hint is still used when its version <= effective_version.
+            // Time travel takes precedence over the catalog bound. Checkpoint discovery can use
+            // a hint at or below this version.
             let effective_version = version.or(max_catalog_version);
 
             // A snapshot is latest when no explicit time-travel version is requested, or when the
@@ -451,6 +492,7 @@ impl<Mode> SnapshotBuilder<Mode> {
                         .map_err(KernelError::from)?,
                     log_tail,
                     effective_version,
+                    checkpoint_search_batch_size,
                     metric_context.clone(),
                 )
                 .map_err(|error| {
@@ -513,8 +555,8 @@ impl<Mode> SnapshotBuilder<Mode> {
     ) -> Result<()> {
         // TODO(#3421): Move this Delta error classification into validate_catalog_managed_log_tail
         // when CommitRangeBuilder::build and its callers migrate to `Result`.
-        validate_catalog_managed_log_tail(version, max_catalog_version, log_tail).map_err(|error| {
-            match error.without_backtrace() {
+        validate_catalog_managed_log_tail(None, version, max_catalog_version, log_tail).map_err(
+            |error| match error.without_backtrace() {
                 KernelError::LogTailVersionsNotContiguous {
                     first_version,
                     second_version,
@@ -539,8 +581,8 @@ impl<Mode> SnapshotBuilder<Mode> {
                     }
                 }
                 _ => Error::Kernel(error),
-            }
-        })
+            },
+        )
     }
 
     /// Require a catalog bound when a latest version request resolves to a catalog-managed

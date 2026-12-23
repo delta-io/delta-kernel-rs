@@ -45,13 +45,7 @@ fn test_invalid_version_range() {
 
     let result = LogCompactionWriter::try_new(create_mock_snapshot(), start_version, end_version);
 
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("Invalid version range")
-    );
+    test_utils::assert_result_error_with_message(result, "Invalid version range");
 }
 
 #[test]
@@ -62,13 +56,7 @@ fn test_equal_version_range_invalid() {
 
     let result = LogCompactionWriter::try_new(create_mock_snapshot(), start_version, end_version);
 
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("Invalid version range")
-    );
+    test_utils::assert_result_error_with_message(result, "Invalid version range");
 }
 
 #[test]
@@ -140,13 +128,7 @@ fn test_end_version_exceeds_snapshot_version() {
     let engine = SyncEngine::new();
 
     let result = writer.compaction_data(&engine);
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("exceeds snapshot version")
-    );
+    test_utils::assert_result_error_with_message(result, "exceeds snapshot version");
 }
 
 #[test]

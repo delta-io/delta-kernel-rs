@@ -10,9 +10,10 @@ use crate::schema::SchemaRef;
 /// One node in a plan: an [`Operator`] and the indices of its input nodes.
 ///
 /// A node is identified by its position in [`Plan::nodes`]; `inputs` lists those indices for
-/// the upstream nodes this operator reads from. `inputs` order is interpreted per [`Operator`]
-/// (e.g. for `Operator::SemiJoin` the convention is `[probe, build]`). `Operator::UnionAll`
-/// emits the rows of all inputs regardless of input order.
+/// the upstream nodes this operator reads from. `inputs` order is interpreted per [`Operator`], and
+/// each multi-input operator's payload docs state its order (e.g. `[probe, build]` for
+/// `Operator::SemiJoin`). `Operator::UnionAll` emits the rows of all inputs regardless of input
+/// order.
 #[derive(Debug, Clone)]
 pub struct PlanNode {
     pub op: Operator,
@@ -52,6 +53,11 @@ impl PlanNode {
 /// A well-formed `Plan` has at least one node. The **terminal node** is always the last entry in
 /// `nodes`: no other node lists its index in `inputs`, and its rows are the value the engine
 /// streams to the caller.
+///
+/// In plans produced by kernel, each node has the number of input relations its operator requires,
+/// in the order the operator specifies. Executors can rely on these guarantees when translating or
+/// executing the plan. Callers that construct or modify a `Plan` directly must preserve these
+/// invariants.
 ///
 /// The terminal node describes the rows produced by the plan. The calling API determines who
 /// consumes them: kernel may use [`PlanExecutor`](crate::plans::PlanExecutor), or the connector may

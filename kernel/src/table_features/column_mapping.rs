@@ -17,13 +17,18 @@ use crate::schema::{
     ArrayType, ColumnMetadataKey, ColumnName, DataType, ExistingColumnMappingAnnotations,
     MakePhysical, MapType, MetadataValue, Schema, StructField, StructType,
 };
-use crate::table_properties::{COLUMN_MAPPING_MODE, TableProperties};
+use crate::table_properties::COLUMN_MAPPING_MODE;
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::{KernelError, KernelResult};
 
 /// Modes of column mapping a table can be in
+///
+/// `FromStr` and `TryFrom<&str>` parsing is ASCII case-insensitive, matching delta-spark, which
+/// lowercases the `delta.columnMapping.mode` value before matching it, so `Name` and `NAME` both
+/// parse as [`ColumnMappingMode::Name`]. Serde deserialization still expects the lowercase
+/// protocol value. Display always produces the lowercase protocol value.
 #[derive(Debug, Display, EnumString, Serialize, Deserialize, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "camelCase")]
+#[strum(serialize_all = "camelCase", ascii_case_insensitive)]
 #[serde(rename_all = "camelCase")]
 pub enum ColumnMappingMode {
     /// No column mapping is applied
@@ -58,15 +63,12 @@ pub(crate) fn validate_column_mapping_id(id: i64) -> KernelResult<()> {
     )))
 }
 
-/// Determine the column mapping mode for a table based on the [`Protocol`] and [`TableProperties`]
+/// Determines whether the protocol enables the configured column mapping mode.
 pub(crate) fn column_mapping_mode(
     protocol: &Protocol,
-    table_properties: &TableProperties,
+    configured_mode: Option<ColumnMappingMode>,
 ) -> ColumnMappingMode {
-    match (
-        table_properties.column_mapping_mode,
-        protocol.min_reader_version(),
-    ) {
+    match (configured_mode, protocol.min_reader_version()) {
         // NOTE: The table property is optional even when the feature is supported, and is allowed
         // (but should be ignored) even when the feature is not supported. For details see
         // https://github.com/delta-io/delta/blob/master/PROTOCOL.md#column-mapping
@@ -352,7 +354,7 @@ pub(crate) fn validate_and_extract_column_mapping_annotations<'a>(
 /// Get the column mapping mode from a table properties map.
 ///
 /// This is used during table creation when we have raw properties from the builder,
-/// not yet converted to [`TableProperties`].
+/// not yet converted to [`TableProperties`](crate::table_properties::TableProperties).
 ///
 /// Returns `ColumnMappingMode::None` if the property is not set.
 pub(crate) fn get_column_mapping_mode_from_properties(
@@ -1081,6 +1083,60 @@ mod tests {
         assert_eq!(physical.data_type(), &DataType::from(udt));
     }
 
+    #[rstest::rstest]
+    #[case::name_lower("name", ColumnMappingMode::Name)]
+    #[case::name_capitalized("Name", ColumnMappingMode::Name)]
+    #[case::name_upper("NAME", ColumnMappingMode::Name)]
+    #[case::id_lower("id", ColumnMappingMode::Id)]
+    #[case::id_capitalized("Id", ColumnMappingMode::Id)]
+    #[case::id_upper("ID", ColumnMappingMode::Id)]
+    #[case::none_capitalized("None", ColumnMappingMode::None)]
+    fn test_column_mapping_mode_parses_case_insensitively(
+        #[case] mode_str: &str,
+        #[case] expected: ColumnMappingMode,
+    ) {
+        assert_eq!(mode_str.parse::<ColumnMappingMode>().unwrap(), expected);
+        // Display keeps the lowercase protocol value regardless of the input case.
+        assert_eq!(expected.to_string(), mode_str.to_ascii_lowercase());
+    }
+
+    #[rstest::rstest]
+    #[case::name_capitalized("Name", ColumnMappingMode::Name)]
+    #[case::name_upper("NAME", ColumnMappingMode::Name)]
+    #[case::id_capitalized("Id", ColumnMappingMode::Id)]
+    #[case::id_upper("ID", ColumnMappingMode::Id)]
+    #[case::none_capitalized("None", ColumnMappingMode::None)]
+    fn test_table_configuration_reads_mixed_case_column_mapping_mode(
+        #[case] mode_str: &str,
+        #[case] expected: ColumnMappingMode,
+        #[values(
+            Protocol::try_new_legacy(2, 5).unwrap(),
+            Protocol::try_new_modern([TableFeature::ColumnMapping], [TableFeature::ColumnMapping])
+                .unwrap()
+        )]
+        protocol: Protocol,
+    ) {
+        // GIVEN: a table whose metadata stores `delta.columnMapping.mode` in mixed case, with a
+        // schema annotated for column mapping unless the mode is `none`, under a legacy (2, 5) or
+        // a table-features protocol that supports ColumnMapping.
+        let schema = match expected {
+            ColumnMappingMode::None => create_schema(None, None, None, None),
+            _ => create_schema("5", "\"col-a7f4159c\"", "4", "\"col-5f422f40\""),
+        };
+        let props = HashMap::from([(COLUMN_MAPPING_MODE.to_string(), mode_str.to_string())]);
+
+        // WHEN: the table configuration resolves its column mapping mode.
+        let mode = MockTableConfigurationBuilder::new()
+            .with_schema(schema)
+            .with_protocol(protocol)
+            .with_properties(props)
+            .build()
+            .column_mapping_mode();
+
+        // THEN: the stored value resolves to the same mode as its lowercase spelling.
+        assert_eq!(mode, expected, "mode string {mode_str}");
+    }
+
     #[test]
     fn test_column_mapping_mode() {
         let annotated = create_schema("5", "\"col-a7f4159c\"", "4", "\"col-5f422f40\"");
@@ -1675,6 +1731,10 @@ mod tests {
     #[case::mode_name(Some("name"), Some(ColumnMappingMode::Name))]
     #[case::mode_id(Some("id"), Some(ColumnMappingMode::Id))]
     #[case::mode_none_explicit(Some("none"), Some(ColumnMappingMode::None))]
+    #[case::mode_name_capitalized(Some("Name"), Some(ColumnMappingMode::Name))]
+    #[case::mode_name_upper(Some("NAME"), Some(ColumnMappingMode::Name))]
+    #[case::mode_id_capitalized(Some("Id"), Some(ColumnMappingMode::Id))]
+    #[case::mode_none_upper(Some("NONE"), Some(ColumnMappingMode::None))]
     #[case::invalid_mode(Some("invalid"), None)]
     fn test_get_column_mapping_mode_from_properties(
         #[case] mode_str: Option<&str>,
@@ -2680,13 +2740,7 @@ mod tests {
             &physical_col,
             ColumnMappingMode::None,
         );
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("not found in schema")
-        );
+        assert_result_error_with_message(result, "not found in schema");
     }
 
     #[test]
@@ -2722,13 +2776,7 @@ mod tests {
             &physical_col,
             ColumnMappingMode::None,
         );
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("is not a struct or `file` type")
-        );
+        assert_result_error_with_message(result, "is not a struct or `file` type");
     }
 
     // === find_max_column_id_in_schema tests ===

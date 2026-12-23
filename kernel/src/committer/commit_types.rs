@@ -161,17 +161,21 @@ impl CommitMetadata {
         }
     }
 
-    /// The commit path is the absolute path (e.g. s3://bucket/table/_delta_log/{version}.json) to
-    /// the published delta file for this commit.
+    /// Returns the absolute URL of the published commit file, such as
+    /// `s3://bucket/table/_delta_log/00000000000000000042.json`.
     pub fn published_commit_path(&self) -> KernelResult<Url> {
         self.log_root
             .new_commit_path(self.version)
             .map(|p| p.location)
     }
 
-    /// The staged commit path is the absolute path (e.g.
-    /// s3://bucket/table/_delta_log/{version}.{uuid}.json) to the staged commit file.
-    pub fn staged_commit_path(&self) -> KernelResult<Url> {
+    /// Generates an absolute URL for a staged commit file without writing the file.
+    ///
+    /// Each call uses a fresh UUID, for example in
+    /// `s3://bucket/table/_delta_log/_staged_commits/00000000000000000042.{uuid}.json`.
+    /// Generate the URL once per commit attempt and use it for both the file write and catalog
+    /// registration.
+    pub fn generate_staged_commit_path(&self) -> KernelResult<Url> {
         self.log_root
             .new_staged_commit_path(self.version)
             .map(|p| p.location)
@@ -415,9 +419,17 @@ mod tests {
             published_path.as_str(),
             "s3://my-bucket/path/to/table/_delta_log/00000000000000000042.json"
         );
+        assert_eq!(
+            commit_metadata.published_commit_path().unwrap(),
+            published_path
+        );
 
         // staged commit path
-        let staged_path = commit_metadata.staged_commit_path().unwrap();
+        let staged_path = commit_metadata.generate_staged_commit_path().unwrap();
+        assert_ne!(
+            commit_metadata.generate_staged_commit_path().unwrap(),
+            staged_path
+        );
         let staged_path_str = staged_path.as_str();
 
         assert!(

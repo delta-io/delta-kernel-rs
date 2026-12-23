@@ -12,6 +12,7 @@ use tracing::trace;
 use url::Url;
 
 use super::handle::Handle;
+use crate::panic::catch_panic;
 use crate::{
     ExclusiveEngineData, ExternEngine, ExternResult, IntoExternResult, KernelStringSlice,
     NullableCvoid, SharedExternEngine, SharedSchema, TryFromStringSlice,
@@ -61,6 +62,9 @@ impl FileReadResultIterator {
 /// `Engine` being used for log-replay. If the engine wants the kernel to free this data, it _must_
 /// call [`free_engine_data`] on it.
 ///
+/// If this call reports a panic, free the iterator with [`free_read_result_iter`] rather than
+/// retrying.
+///
 /// # Safety
 ///
 /// The iterator must be valid (returned by [`read_parquet_file`]) and not yet freed by
@@ -77,7 +81,7 @@ pub unsafe extern "C" fn read_result_next(
     ),
 ) -> ExternResult<bool> {
     let iter = unsafe { data.as_mut() };
-    let result = read_result_next_impl(iter, engine_context, engine_visitor);
+    let result = catch_panic(|| read_result_next_impl(iter, engine_context, engine_visitor));
     unsafe { result.into_extern_result(iter.engine.error_allocator()) }
 }
 
@@ -118,10 +122,12 @@ pub unsafe extern "C" fn read_parquet_file(
     physical_schema: Handle<SharedSchema>,
 ) -> ExternResult<Handle<ExclusiveFileReadResultIterator>> {
     let engine = unsafe { engine.clone_as_arc() };
-    let physical_schema = unsafe { physical_schema.clone_as_arc() };
-    let path = unsafe { TryFromStringSlice::try_from_slice(&file.path) };
-    let res = read_parquet_file_impl(engine.clone(), path, file, physical_schema);
-    unsafe { res.into_extern_result(&engine.as_ref()) }
+    let result = catch_panic(|| {
+        let physical_schema = unsafe { physical_schema.clone_as_arc() };
+        let path = unsafe { TryFromStringSlice::try_from_slice(&file.path) };
+        read_parquet_file_impl(engine.clone(), path, file, physical_schema)
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
 fn read_parquet_file_impl(
@@ -168,11 +174,13 @@ pub unsafe extern "C" fn new_expression_evaluator(
     output_type: Handle<SharedSchema>,
 ) -> ExternResult<Handle<SharedExpressionEvaluator>> {
     let engine = unsafe { engine.clone_as_arc() };
-    let input_schema = unsafe { input_schema.clone_as_arc() };
-    let output_type: DataType = unsafe { output_type.as_ref() }.clone().into();
-    let expression = Arc::new(expression.clone());
-    let res = new_expression_evaluator_impl(engine.clone(), input_schema, expression, output_type);
-    unsafe { res.into_extern_result(&engine.as_ref()) }
+    let result = catch_panic(|| {
+        let input_schema = unsafe { input_schema.clone_as_arc() };
+        let output_type: DataType = unsafe { output_type.as_ref() }.clone().into();
+        let expression = Arc::new(expression.clone());
+        new_expression_evaluator_impl(engine.clone(), input_schema, expression, output_type)
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
 fn new_expression_evaluator_impl(
@@ -211,10 +219,12 @@ pub unsafe extern "C" fn evaluate_expression(
     evaluator: Handle<SharedExpressionEvaluator>,
 ) -> ExternResult<Handle<ExclusiveEngineData>> {
     let engine = unsafe { engine.clone_as_arc() };
-    let batch = unsafe { batch.as_mut() };
-    let evaluator = unsafe { evaluator.clone_as_arc() };
-    let res = evaluate_expression_impl(batch, evaluator.as_ref());
-    unsafe { res.into_extern_result(&engine.as_ref()) }
+    let result = catch_panic(|| {
+        let batch = unsafe { batch.as_mut() };
+        let evaluator = unsafe { evaluator.clone_as_arc() };
+        evaluate_expression_impl(batch, evaluator.as_ref())
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
 fn evaluate_expression_impl(

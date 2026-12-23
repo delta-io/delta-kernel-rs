@@ -32,6 +32,9 @@ pub struct KernelErrorInfo {
     /// Each entry uses the source's `Display` output. A [`KernelError::Backtraced`] source
     /// includes its own backtrace and is followed by its inner error, so messages can repeat.
     pub sources: FfiSlice<KernelStringSlice>,
+    /// Named fields for this error code, borrowed for the callback. For
+    /// [`FFIKernelError::CommitVersionGap`], `expected` and `observed` are decimal u64 values.
+    pub parameters: FfiStringMap,
 }
 
 /// Delta catalog condition and diagnostic details.
@@ -111,8 +114,21 @@ impl ErrorAllocators {
             .iter()
             .map(|source| kernel_string_slice!(source))
             .collect();
+        let versions = match error.without_backtrace() {
+            KernelError::CommitVersionGap { expected, observed } => {
+                Some((expected.to_string(), observed.to_string()))
+            }
+            _ => None,
+        };
+        let parameters = versions.as_ref().map(|(expected, observed)| {
+            [("expected", expected), ("observed", observed)].map(|(key, value)| FfiStringMapEntry {
+                key: kernel_string_slice!(key),
+                value: kernel_string_slice!(value),
+            })
+        });
         let descriptor = KernelErrorInfo {
-            code: error.into(),
+            code: (&error).into(),
+            parameters: unsafe { FfiSlice::new_unsafe(parameters.as_slice().as_flattened()) },
             message: kernel_string_slice!(message),
             sources: unsafe { FfiSlice::new_unsafe(&source_slices) },
         };
@@ -187,7 +203,8 @@ mod tests {
     use std::process::Command;
     use std::sync::Arc;
 
-    use delta_kernel::{DeltaError, DeltaErrorCondition, Engine, Error, KernelError};
+    use delta_kernel::schema::{DataType, StructType};
+    use delta_kernel::{BoxedError, DeltaError, DeltaErrorCondition, Engine, Error, KernelError};
     use rstest::rstest;
 
     use super::{DeltaErrorInfo, ErrorAllocators, KernelErrorInfo};
@@ -228,15 +245,21 @@ mod tests {
             .iter()
             .map(|source| unsafe { source.try_to_string().unwrap() })
             .collect();
-        unsafe {
-            capture(
-                context,
-                vec![
-                    ("code".into(), format!("{:?}", error.code)),
-                    ("message".into(), error.message.try_to_string().unwrap()),
-                ],
-            )
+        let mut fields = vec![
+            ("code".into(), format!("{:?}", error.code)),
+            ("message".into(), unsafe {
+                error.message.try_to_string().unwrap()
+            }),
+        ];
+        for parameter in unsafe { error.parameters.try_as_slice().unwrap() } {
+            fields.push(unsafe {
+                (
+                    parameter.key.try_to_string().unwrap(),
+                    parameter.value.try_to_string().unwrap(),
+                )
+            });
         }
+        unsafe { capture(context, fields) }
     }
 
     unsafe extern "C" fn delta(context: *mut c_void, error: *const DeltaErrorInfo) -> *mut c_void {
@@ -274,6 +297,37 @@ mod tests {
             .map(|source| unsafe { source.try_to_string().unwrap() })
             .collect();
         unsafe { capture(context, fields) }
+    }
+
+    #[rstest]
+    fn commit_gap_parameters_survive_backtrace_wrapping(#[values(false, true)] wrapped: bool) {
+        let gap = KernelError::CommitVersionGap {
+            expected: 2,
+            observed: u64::MAX,
+        };
+        let error = if wrapped {
+            KernelError::Backtraced {
+                source: Box::new(gap),
+                backtrace: Box::new(Backtrace::disabled()),
+            }
+        } else {
+            gap
+        };
+        let mut output = Capture::default();
+        let allocators = ErrorAllocators {
+            context: std::ptr::from_mut(&mut output).cast(),
+            allocate_kernel_error: kernel,
+            allocate_delta_error: delta,
+        };
+        unsafe { allocators.allocate_kernel_error(error) };
+        assert_eq!(output.fields[0], ("code".into(), "CommitVersionGap".into()));
+        assert_eq!(
+            output.fields[2..],
+            [
+                ("expected".into(), "2".into()),
+                ("observed".into(), u64::MAX.to_string())
+            ]
+        );
     }
 
     struct AllocationOnlyEngine {
@@ -338,6 +392,55 @@ mod tests {
         KernelResult,
         Result,
         EngineResult,
+    }
+
+    #[rstest]
+    #[case::table_exists(|source| DeltaError::table_already_exists("table", source))]
+    #[case::nested_partition(|source| DeltaError::unsupported_nested_field_in_operation("PARTITIONED BY", "a.b", source))]
+    #[case::duplicate_partition(|source| DeltaError::duplicate_partition_column("p", source))]
+    #[case::missing_partition(|source| DeltaError::partition_column_not_found("p", &StructType::try_new([]).unwrap(), source))]
+    #[case::partition_type(|source| DeltaError::invalid_partition_column_type("p", &DataType::from(StructType::try_new([]).unwrap()), source))]
+    #[case::feature_status(|source| DeltaError::unsupported_feature_status("domainMetadata", "invalid", source))]
+    #[case::not_null(|source| DeltaError::not_null_constraint_violated("p", source))]
+    #[case::empty_schema(DeltaError::cannot_write_table_without_columns)]
+    #[case::domains(|source| DeltaError::domain_metadata_not_supported(["app.first", "app.second"], source))]
+    fn transaction_conditions_preserve_ffi_fields_and_legacy_source(
+        #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
+    ) {
+        // GIVEN: a migrated transaction condition retaining its legacy Kernel cause.
+        let source = KernelError::invalid_partition_values("legacy transaction failure");
+        let source_message = source.to_string();
+        let error = make_error(Some(Box::new(source)));
+        let mut expected = vec![
+            ("condition".to_string(), error.name().to_string()),
+            (
+                "sql_state".to_string(),
+                error.sql_state().unwrap().to_string(),
+            ),
+        ];
+        expected.extend(
+            error
+                .parameters()
+                .iter()
+                .map(|p| (p.name().to_string(), p.value().to_string())),
+        );
+        expected.push(("message".to_string(), error.message()));
+        let mut output = Capture::default();
+        let context = std::ptr::from_mut(&mut output).cast();
+        let allocators = ErrorAllocators {
+            context,
+            allocate_kernel_error: kernel,
+            allocate_delta_error: delta,
+        };
+
+        // WHEN: the FFI allocator converts the outer Delta error.
+        let pointer = unsafe { allocators.allocate_error(error.into()) };
+
+        // THEN: the Delta callback receives the full catalog fields and original cause message.
+        assert_eq!(pointer, context);
+        assert_eq!(output.calls, 1);
+        assert_eq!(output.fields, expected);
+        assert_eq!(output.sources, [source_message]);
     }
 
     #[rstest]

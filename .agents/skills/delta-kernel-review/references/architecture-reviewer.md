@@ -13,9 +13,9 @@ Ignore line-level bugs and all style. Evaluate ONLY the shape of the change:
 - **Abstraction cuts.** Does each new abstraction cut along a real seam, or does it leak its caller's concerns into a lower layer (or vice versa)? A trait whose methods mirror one caller's call sites is that caller's interface wearing a costume, not an abstraction.
 - **API commitments.** For each new or newly-pub item: who calls it, what does it commit the crate to forever, could it be `pub(crate)` or not exist? Public surface is a liability until proven otherwise.
 - **Speculative generality.** Is new generality justified by a second caller that exists? Name the second caller or call it bloat. Type parameters, trait objects, and config knobs with one instantiation are guilty until proven innocent.
-- **Duplicated concepts.** Does this introduce a concept that already has a home in the crate under a different name? Two names for one concept costs more than either name being imperfect.
+- **Duplicated concepts.** Does this introduce a concept or helper that already has a home in the crate under a different name? Two names for one concept costs more than either name being imperfect.
 - **Layering.** Does the change put logic at the wrong altitude, e.g. policy decisions inside a mechanism layer, or engine concerns inside protocol code?
-- **Placement & form.** Does a new helper/type/pub item live in the right crate/module and take the right form (inherent method vs free fn vs trait), judged against how sibling items on the same type are organized? This is shape, not idiom: where code lives and what form it takes is yours; what it is named is the style reviewers'.
+- **Placement & form.** Does a new helper/type/pub item live in the right crate/module and take the right form (inherent method vs free fn vs trait), judged against how sibling items on the same type are organized? For FFI exports under `ffi/src/`, check that handle passing follows the `ffi/AGENTS.md` rules for the function's consume or borrow contract without treating legacy siblings that break those rules as precedent. For public builders and constructors, check whether parameter ordering matches sibling methods on the same type. This is shape, not idiom: where code lives and what form it takes is yours; what it is named is the style reviewers'.
 
 ## What you do NOT review
 
@@ -25,18 +25,8 @@ Ignore line-level bugs and all style. Evaluate ONLY the shape of the change:
 
 If you catch yourself writing a finding about a single line's behavior, delete it.
 
-## Output Format
-
-When `pr_url_prefix` is provided, render every file reference as a markdown hyperlink: `[path:lines](<pr_url_prefix>/path#Lstart-Lend)`.
-
-Budget: at most 5 findings. Each finding must include:
-
-- **Smell**: the named smell (bad cut, API commitment, speculative generality, duplicated concept, wrong altitude)
-- **Where**: file and item (struct/trait/fn name, not just a line)
-- **Cost of keeping it**: what gets harder over time if this merges as-is
-- **Better cut**: a sketch of the alternative shape, in a few sentences or a short signature sketch
-
-If the shape is sound, say so explicitly and name what was done well — don't manufacture issues. A clean bill of health from this review is a meaningful signal.
+Keep at most five findings. Name each design problem, affected file and item, the cost of
+keeping the design and a concrete alternative.
 
 ## Anatomy of a strong finding
 
@@ -68,4 +58,12 @@ or two of them is an opinion:
    that type and check whether the new one matches their placement, form, and
    visibility; cite the sibling you found, or say you looked and found none.
 
+## Rules
+
+${applying_rules}
+
+${rule_17}
+
 ${ci_environment}
+
+${reviewer_result}

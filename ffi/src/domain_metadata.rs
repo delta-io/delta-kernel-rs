@@ -2,12 +2,11 @@ use delta_kernel::KernelResult;
 use delta_kernel::snapshot::{Snapshot, SnapshotReader};
 
 use crate::error::{ExternResult, IntoExternResult};
-use crate::expressions::kernel_visitor::NullTypeTag;
 use crate::handle::Handle;
 use crate::panic::catch_panic;
 use crate::{
-    AllocateStringFn, ExternEngine, KernelStringSlice, NullableCvoid, OptionalValue,
-    SharedExternEngine, SharedSnapshot, TryFromStringSlice, kernel_string_slice,
+    AllocateStringFn, ExternEngine, FfiTypeDescriptor, KernelStringSlice, NullableCvoid,
+    OptionalValue, SharedExternEngine, SharedSnapshot, TryFromStringSlice, kernel_string_slice,
 };
 
 fn reader_for_request(snapshot: &Snapshot, correlation_id: String) -> SnapshotReader<'_> {
@@ -142,11 +141,10 @@ pub unsafe extern "C" fn snapshot_row_tracking_high_water_mark_with_correlation_
 ///     enabled this is the logical name, not the physical identifier stored in the domain.
 ///   - `physical_column`: the column path as stored in the domain. Use this to correlate a
 ///     clustering column with per-file statistics, which are keyed on physical names.
-///   - `type_tag`: the column's data type, encoded with the same tag values as
-///     `visit_expression_literal_null`. Complex types (struct, array, map, variant) and void report
-///     the non-primitive sentinel (255); use a schema visitor for their full details.
-///   - `precision` / `scale`: meaningful only when `type_tag` is the `decimal` tag (12); zero
-///     otherwise.
+///   - `type_descriptor`: the column's data type, including decimal parameters and year-month
+///     interval qualifiers. Day-time intervals are reported by family only; their qualifier is not
+///     preserved. `FfiTypeDescriptor::NonPrimitive` reports a type that needs a schema visitor for
+///     full details.
 ///
 /// Both column paths are dotted strings with individual fields backtick-escaped when they
 /// contain special characters, losslessly parseable back into a multi-part column reference.
@@ -160,9 +158,7 @@ pub type ClusteringColumnVisitor = extern "C" fn(
     engine_context: NullableCvoid,
     logical_column: KernelStringSlice,
     physical_column: KernelStringSlice,
-    type_tag: u8,
-    precision: u8,
-    scale: u8,
+    type_descriptor: FfiTypeDescriptor,
 );
 
 /// Visit the table's clustering columns, invoking `visitor` once per column. See
@@ -232,14 +228,11 @@ fn visit_clustering_columns_impl(
     for info in &infos {
         let logical = info.logical_column.to_string();
         let physical = info.physical_column.to_string();
-        let (tag, precision, scale) = NullTypeTag::from_data_type(&info.data_type);
         visitor(
             engine_context,
             kernel_string_slice!(logical),
             kernel_string_slice!(physical),
-            tag as u8,
-            precision,
-            scale,
+            FfiTypeDescriptor::from_data_type(&info.data_type),
         );
     }
     Ok(OptionalValue::Some(infos.len()))
@@ -605,8 +598,8 @@ mod tests {
             .join("\n")
     }
 
-    /// One visited clustering column: `(logical, physical, type_tag, precision, scale)`.
-    type VisitedColumn = (String, String, u8, u8, u8);
+    /// One visited clustering column: `(logical, physical, type_descriptor)`.
+    type VisitedColumn = (String, String, FfiTypeDescriptor);
 
     /// Drive `visit_clustering_columns`, collecting every visited column. Returns the count the
     /// FFI symbol reported alongside the visited descriptors.
@@ -621,9 +614,7 @@ mod tests {
             state: NullableCvoid,
             logical_column: KernelStringSlice,
             physical_column: KernelStringSlice,
-            type_tag: u8,
-            precision: u8,
-            scale: u8,
+            type_descriptor: FfiTypeDescriptor,
         ) {
             let ptr: *mut Vec<VisitedColumn> = state.unwrap().as_ptr().cast();
             let columns = unsafe { &mut *ptr };
@@ -631,13 +622,7 @@ mod tests {
                 unsafe { TryFromStringSlice::try_from_slice(&logical_column) };
             let physical: KernelResult<String> =
                 unsafe { TryFromStringSlice::try_from_slice(&physical_column) };
-            columns.push((
-                logical.unwrap(),
-                physical.unwrap(),
-                type_tag,
-                precision,
-                scale,
-            ));
+            columns.push((logical.unwrap(), physical.unwrap(), type_descriptor));
         }
 
         let count: Option<usize> = ok_or_panic(unsafe {
@@ -730,26 +715,25 @@ mod tests {
         Ok(())
     }
 
-    // Type tags mirror `visit_expression_literal_null`'s encoding.
-    const TAG_INTEGER: u8 = 3;
-    const TAG_STRING: u8 = 7;
+    const TYPE_INTEGER: FfiTypeDescriptor = FfiTypeDescriptor::Integer;
+    const TYPE_STRING: FfiTypeDescriptor = FfiTypeDescriptor::String;
 
     // `follow_up` is an optional second `delta.clustering` write `(config, removed)`, letting
     // one case exercise tombstone and latest-write-wins reconciliation. Expectations are
-    // `(logical, physical, type_tag)`; without column mapping logical == physical.
+    // `(logical, physical, type_descriptor)`; without column mapping logical == physical.
     #[rstest]
     #[case::clustered_single_column(
         true,
         Some(r#"{"clusteringColumns":[["id"]]}"#),
         None,
-        Some(vec![("id", "id", TAG_INTEGER)]),
+        Some(vec![("id", "id", TYPE_INTEGER)]),
         "memory:///test_clustering_single/"
     )]
     #[case::clustered_multi_column(
         true,
         Some(r#"{"clusteringColumns":[["id"],["val"]]}"#),
         None,
-        Some(vec![("id", "id", TAG_INTEGER), ("val", "val", TAG_STRING)]),
+        Some(vec![("id", "id", TYPE_INTEGER), ("val", "val", TYPE_STRING)]),
         "memory:///test_clustering_multi/"
     )]
     // Nested paths render as dotted, backtick-escaped `ColumnName` strings.
@@ -757,7 +741,7 @@ mod tests {
         true,
         Some(r#"{"clusteringColumns":[["addr","city"]]}"#),
         None,
-        Some(vec![("addr.city", "addr.city", TAG_STRING)]),
+        Some(vec![("addr.city", "addr.city", TYPE_STRING)]),
         "memory:///test_clustering_nested/"
     )]
     // Domain entry present but lists no columns: clustered on nothing -- Some(0), no visits.
@@ -803,7 +787,7 @@ mod tests {
         true,
         Some(r#"{"clusteringColumns":[["id"]]}"#),
         Some((r#"{"clusteringColumns":[["val"]]}"#, false)),
-        Some(vec![("val", "val", TAG_STRING)]),
+        Some(vec![("val", "val", TYPE_STRING)]),
         "memory:///test_clustering_latest_wins/"
     )]
     #[tokio::test]
@@ -811,7 +795,7 @@ mod tests {
         #[case] clustering_feature: bool,
         #[case] domain_config: Option<&str>,
         #[case] follow_up: Option<(&str, bool)>,
-        #[case] expected: Option<Vec<(&str, &str, u8)>>,
+        #[case] expected: Option<Vec<(&str, &str, FfiTypeDescriptor)>>,
         #[case] table_root: &str,
     ) -> KernelResult<()> {
         let follow_up_commits: Vec<serde_json::Value> = follow_up
@@ -830,11 +814,10 @@ mod tests {
 
         match expected {
             Some(want) => {
-                // Non-decimal types report zero precision/scale.
                 let want: Vec<VisitedColumn> = want
                     .into_iter()
-                    .map(|(logical, physical, tag)| {
-                        (logical.to_string(), physical.to_string(), tag, 0, 0)
+                    .map(|(logical, physical, type_descriptor)| {
+                        (logical.to_string(), physical.to_string(), type_descriptor)
                     })
                     .collect();
                 assert_eq!(count, Some(want.len()));
@@ -852,11 +835,14 @@ mod tests {
         Ok(())
     }
 
-    // Decimal is the only tag carrying a payload, so pin precision/scale explicitly.
+    // Pin parameters carried by payload-bearing descriptors.
     #[tokio::test]
     async fn test_visit_clustering_columns_decimal_reports_precision_and_scale() -> KernelResult<()>
     {
-        const TAG_DECIMAL: u8 = 12;
+        const TYPE_DECIMAL: FfiTypeDescriptor = FfiTypeDescriptor::Decimal {
+            precision: 12,
+            scale: 3,
+        };
         let storage = Arc::new(InMemory::new());
         let engine = DefaultEngineBuilder::new(storage.clone()).build();
         let engine = engine_to_handle(Arc::new(engine), TEST_ERROR_ALLOCATORS);
@@ -885,7 +871,77 @@ mod tests {
         assert_eq!(count, Some(1));
         assert_eq!(
             columns,
-            vec![("amt".to_string(), "amt".to_string(), TAG_DECIMAL, 12, 3)]
+            vec![("amt".to_string(), "amt".to_string(), TYPE_DECIMAL)]
+        );
+
+        unsafe { free_snapshot(snapshot) }
+        unsafe { free_engine(engine) }
+
+        Ok(())
+    }
+
+    // Clustering descriptors preserve year-month interval qualifiers.
+    #[tokio::test]
+    async fn test_visit_clustering_columns_preserves_year_month_qualifiers() -> KernelResult<()> {
+        // GIVEN: The table schema and clustering domain use all supported year-month qualifiers.
+        let storage = Arc::new(InMemory::new());
+        let engine = DefaultEngineBuilder::new(storage.clone()).build();
+        let engine = engine_to_handle(Arc::new(engine), TEST_ERROR_ALLOCATORS);
+        let table_root = "memory:///test_clustering_year_month_intervals/";
+        let schema = json!({
+            "type": "struct",
+            "fields": [
+                {"name": "period_year", "type": "interval year", "nullable": true, "metadata": {}},
+                {"name": "period_month", "type": "interval month", "nullable": true, "metadata": {}},
+                {"name": "period_year_to_month", "type": "interval year to month", "nullable": true, "metadata": {}}
+            ]
+        })
+        .to_string();
+        let commit = join_actions(&[
+            protocol_action(true),
+            metadata_action(&schema),
+            clustering_domain_action(
+                r#"{"clusteringColumns":[["period_year"],["period_month"],["period_year_to_month"]]}"#,
+                false,
+            ),
+        ]);
+        add_commit(table_root, storage.as_ref(), 0, commit)
+            .await
+            .unwrap();
+
+        let snapshot =
+            unsafe { build_snapshot(kernel_string_slice!(table_root), engine.shallow_copy()) };
+
+        // WHEN: Kernel visits the snapshot's clustering columns.
+        let (count, columns) = unsafe { collect_clustering_columns(&snapshot, &engine) };
+
+        // THEN: Each descriptor retains the qualifier declared by its schema field.
+        assert_eq!(count, Some(3));
+        assert_eq!(
+            columns,
+            vec![
+                (
+                    "period_year".to_string(),
+                    "period_year".to_string(),
+                    FfiTypeDescriptor::IntervalYearMonth {
+                        qualifier: crate::FfiIntervalYearToMonthType::IntervalYear,
+                    },
+                ),
+                (
+                    "period_month".to_string(),
+                    "period_month".to_string(),
+                    FfiTypeDescriptor::IntervalYearMonth {
+                        qualifier: crate::FfiIntervalYearToMonthType::IntervalMonth,
+                    },
+                ),
+                (
+                    "period_year_to_month".to_string(),
+                    "period_year_to_month".to_string(),
+                    FfiTypeDescriptor::IntervalYearMonth {
+                        qualifier: crate::FfiIntervalYearToMonthType::IntervalYearToMonth,
+                    },
+                ),
+            ]
         );
 
         unsafe { free_snapshot(snapshot) }
@@ -952,9 +1008,7 @@ mod tests {
             vec![(
                 "region".to_string(),
                 "`col-region-phys`".to_string(),
-                TAG_STRING,
-                0,
-                0
+                TYPE_STRING
             )]
         );
 
@@ -982,9 +1036,7 @@ mod tests {
             _: NullableCvoid,
             _: KernelStringSlice,
             _: KernelStringSlice,
-            _: u8,
-            _: u8,
-            _: u8,
+            _: FfiTypeDescriptor,
         ) {
         }
         let res = unsafe {

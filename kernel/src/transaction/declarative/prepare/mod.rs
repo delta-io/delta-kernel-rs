@@ -9,20 +9,22 @@ use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use crate::actions::{
     ADD_NAME, ADD_SCHEMA, COMMIT_INFO_NAME, DOMAIN_METADATA_NAME, DomainMetadata, METADATA_NAME,
-    NUM_RECORDS, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME, get_commit_schema,
+    NUM_RECORDS, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME, TIGHT_BOUNDS, get_commit_schema,
 };
-use crate::expressions::{Expression, Scalar, UnaryExpressionOp, col, column_name, lit, null_lit};
+use crate::expressions::{
+    Expression, ExpressionStructPatchBuilder, Scalar, UnaryExpressionOp, col, column_name, lit,
+    null_lit,
+};
 use crate::plans::ir::nodes::Agg;
-use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
+use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt, RelationRef};
 use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
-use crate::scan::log_replay::STATS_PARSED_NAME;
-use crate::schema::{DataType, schema_ref};
+use crate::scan::log_replay::{STATS_NAME, STATS_PARSED_NAME};
+use crate::schema::{DataType, StructField, schema_ref};
 use crate::transaction::actions::build_remove_action_projection;
 use crate::transaction::{Declarative, NonfileCommitActions, Transaction};
 use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
 
 /// Ordered commit action relations and the domain changes they contain.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct CommitBatches {
     pub(super) actions: Vec<RelationRef>,
     pub(super) domain_metadata_changes: Vec<DomainMetadata>,
@@ -30,16 +32,13 @@ pub(super) struct CommitBatches {
 
 impl<S> Transaction<S, Declarative> {
     /// Retains the ordered action relations and returns their domain metadata changes.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn assemble_commit_batches(
         &self,
         engine: &dyn Engine,
-        executor: &dyn ScopedPlanExecutor,
+        executor: &dyn PlanExecutor,
         nonfile: &NonfileCommitActions,
+        dv_updates: Option<&RelationRef>,
     ) -> KernelResult<CommitBatches> {
-        if !self.staged_data_changes.dv_updates.is_empty() {
-            return Err(KernelError::unsupported("Declarative DV update actions"));
-        }
         if self.is_adaptive_metadata_enabled() {
             return Err(KernelError::unsupported(
                 "Declarative adaptive metadata actions",
@@ -96,6 +95,10 @@ impl<S> Transaction<S, Declarative> {
             action_plans.push(remove_plan);
         }
 
+        if let Some(dv_updates) = dv_updates {
+            action_plans.push(prepare_adds_removes_from_dv_updates(dv_updates)?);
+        }
+
         // UnionAll can reorder rows, so keep CommitInfo in its own relation to be written first.
         let other_actions = PlanBuilder::union_all(action_plans)?.build_opt()?;
         let commit_info =
@@ -113,7 +116,7 @@ impl<S> Transaction<S, Declarative> {
     fn prepare_row_tracking(
         &self,
         engine: &dyn Engine,
-        executor: &dyn ScopedPlanExecutor,
+        executor: &dyn PlanExecutor,
         commit_version: Version,
     ) -> KernelResult<Option<RowTrackingInfo>> {
         if !self
@@ -214,6 +217,7 @@ fn prepare_add_files(
     let mut adds = PlanBuilder::union_all(inputs)?;
     let (base_row_id, commit_version) = match row_tracking_info {
         Some(info) => {
+            // TODO(#4390): Preserve row-tracking metadata when recommitting an active file.
             adds = adds.prefix_sum(column_name!("stats", NUM_RECORDS), ROW_OFFSET, None)?;
             (
                 lit(info.first_row_id) + col!(ROW_OFFSET),
@@ -236,9 +240,39 @@ fn prepare_add_files(
     project_to_actions(adds, ADD_NAME, add)
 }
 
+fn prepare_adds_removes_from_dv_updates(dv_updates: &RelationRef) -> KernelResult<PlanBuilder> {
+    let widened = PlanBuilder::relation_source(dv_updates.clone()).project_patch(|patch| {
+        patch
+            .drop_if_exists_at([ADD_NAME, STATS_NAME], TIGHT_BOUNDS)
+            .append_at(
+                [ADD_NAME, STATS_NAME],
+                StructField::nullable(TIGHT_BOUNDS, DataType::BOOLEAN),
+                lit(false),
+            )
+    })?;
+    let serialize_stats = |action: &str| {
+        Expression::struct_patch(ExpressionStructPatchBuilder::new_nested([action]).replace(
+            STATS_NAME,
+            Expression::unary(
+                UnaryExpressionOp::TO_JSON,
+                Expression::column([action, STATS_NAME]),
+            ),
+        ))
+    };
+    let add = serialize_stats(ADD_NAME)?;
+    let remove = serialize_stats(REMOVE_NAME)?;
+    let schema = get_commit_schema();
+    let columns = schema.fields().map(|field| match field.name().as_str() {
+        ADD_NAME => add.clone(),
+        REMOVE_NAME => remove.clone(),
+        _ => null_lit(field.data_type().clone()),
+    });
+    widened.project(Expression::struct_from(columns), schema.clone())
+}
+
 /// Returns the total physical rows across all staged adds, or None when there are no adds.
 fn count_add_records(
-    executor: &dyn ScopedPlanExecutor,
+    executor: &dyn PlanExecutor,
     staged_adds: &[RelationRef],
 ) -> KernelResult<Option<i64>> {
     if staged_adds.is_empty() {

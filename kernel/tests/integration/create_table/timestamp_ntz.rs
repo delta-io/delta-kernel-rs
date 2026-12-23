@@ -14,8 +14,11 @@ use delta_kernel::table_features::{
     TableFeature,
 };
 use delta_kernel::transaction::create_table::create_table;
+use rstest::rstest;
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    cm_properties, multiple_ntz_schema, nested_ntz_schema, test_table_setup, top_level_ntz_schema,
+    TransactionTestHelper, cm_properties, multiple_ntz_schema, nested_ntz_schema,
+    test_all_txn_modes, test_table_setup, top_level_ntz_schema,
 };
 
 /// Asserts the snapshot's protocol includes timestampNtz with correct reader/writer versions.
@@ -37,22 +40,29 @@ fn assert_timestamp_ntz_protocol(snapshot: &Snapshot) {
 }
 
 /// TimestampNTZ schema auto-enables timestampNtz across schema shapes and column mapping modes.
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 fn test_create_table_with_timestamp_ntz(
+    helper: impl TransactionTestHelper,
     #[values(top_level_ntz_schema(), nested_ntz_schema(), multiple_ntz_schema())] schema: Arc<
         StructType,
     >,
     #[values("none", "name", "id")] cm_mode: &str,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    let _ = create_table(&table_path, schema.clone(), "Test/1.0", true)
-        .with_table_properties(cm_properties(cm_mode))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema.clone(), "Test/1.0", true)
+            .with_table_properties(cm_properties(cm_mode)),
+        engine.as_ref(),
+    )?;
+    let post = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    assert_eq!(post.table_configuration(), snapshot.table_configuration());
 
     assert_timestamp_ntz_protocol(&snapshot);
 
@@ -82,8 +92,11 @@ fn test_create_table_with_timestamp_ntz(
 }
 
 /// A schema without TimestampNTZ columns should not add the timestampNtz feature.
-#[test]
-fn test_create_table_no_timestamp_ntz_no_feature() -> delta_kernel::Result<()> {
+#[apply(test_all_txn_modes)]
+fn test_create_table_no_timestamp_ntz_no_feature(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! {
@@ -91,12 +104,17 @@ fn test_create_table_no_timestamp_ntz_no_feature() -> delta_kernel::Result<()> {
         nullable "name": STRING,
     };
 
-    let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true),
+        engine.as_ref(),
+    )?;
+    let post = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    assert_eq!(post.table_configuration(), snapshot.table_configuration());
 
     let table_config = snapshot.table_configuration();
     assert!(
@@ -108,8 +126,11 @@ fn test_create_table_no_timestamp_ntz_no_feature() -> delta_kernel::Result<()> {
 }
 
 /// A schema with both TimestampNTZ and Variant columns enables both features.
-#[test]
-fn test_create_table_timestamp_ntz_and_variant() -> delta_kernel::Result<()> {
+#[apply(test_all_txn_modes)]
+fn test_create_table_timestamp_ntz_and_variant(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! {
@@ -118,12 +139,17 @@ fn test_create_table_timestamp_ntz_and_variant() -> delta_kernel::Result<()> {
         nullable "v": unshredded_variant(),
     };
 
-    let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true),
+        engine.as_ref(),
+    )?;
+    let post = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    assert_eq!(post.table_configuration(), snapshot.table_configuration());
 
     let table_config = snapshot.table_configuration();
     assert!(

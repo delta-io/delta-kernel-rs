@@ -544,9 +544,9 @@ mod tests {
         };
         create_table(url_str, schema, "DefaultEngine", true)
             .with_table_properties([("delta.enableChangeDataFeed", "true")])
-            .build(&engine, Box::new(FileSystemCommitter::new()))
+            .build(&engine)
             .unwrap()
-            .commit(&engine)
+            .commit(&engine, &FileSystemCommitter)
             .unwrap()
             .unwrap_committed();
 
