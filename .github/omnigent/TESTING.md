@@ -31,6 +31,30 @@ Choose a fixture that exercises the change:
 Keep the fixture unchanged if possible: dispatch accepts a PR number and reads its current head
 during input collection. Another review of the same PR can cancel yours across workflow branches.
 
+## Compare classifier rubrics
+
+For changes to [complexity or risk scoring](classifier/rubric.py), use a read-only assessment.
+Select real changes of similar size with different failure modes. Before running either rubric,
+record each PR number, head, scoped base, expected scores and the behavior behind those scores.
+Keep the expected scores out of model inputs. Separate examples used to tune the prompt from
+cases reserved for evaluation. Distinguish provisional estimates from maintainer ratings.
+
+Run each trusted revision in GitHub Actions from `.github/omnigent`. Use the `verify` job in the
+[verdict workflow](../workflows/ai-verdict.yml) for the CLI setup, network allowlist and model
+gateway environment. Grant only `contents: read`, `pull-requests: read` and `actions: read`. Supply
+the job token as `GH_TOKEN`.
+
+Keep `PR_NUMBER`, `BASE_SHA`, `HEAD_SHA`, `DEFAULT_BRANCH` and `MODEL` fixed across the pair. Set
+`ASSESSMENT_ATTEMPT` to `GITHUB_RUN_ATTEMPT` and use a distinct `ASSESSMENT_PATH` for each output.
+Actions supplies the repository and run metadata, `GITHUB_OUTPUT` and `GITHUB_STEP_SUMMARY`.
+Run only `python3 -m classifier.assess`.
+
+For each pair of `assessment.json` files, check the revisions and evidence digests, complete
+coverage, positive model call counts and `reuse == "none"`. A successful job can still save an
+unavailable assessment. Report those separately. Compare scores on cases where both returned a
+judgment, especially disagreements that cross a reviewer threshold. Inspect the cited reasons
+before treating a score difference as a regression.
+
 ## Check locally and publish the candidate
 
 From the candidate checkout, run the `ai-review-config` checks with Python 3.12 and

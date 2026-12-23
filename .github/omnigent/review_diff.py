@@ -16,6 +16,41 @@ def file_sections(diff: str) -> Iterator[str]:
             yield section
 
 
+def changed_lines(section: str) -> tuple[list[str], int] | None:
+    """Return changed lines and the addition count, or None for invalid or empty patches."""
+    header, *hunks = re.split(r"(?=^@@ )", section, flags=re.M)
+    if not hunks or not re.search(r"\n--- [^\n]+\n\+\+\+ [^\n]+\n\Z", header):
+        return None
+    if header.count("\n--- ") != 1 or header.count("\n+++ ") != 1:
+        return None
+    changed = []
+    added = 0
+    for hunk in hunks:
+        title, *lines = hunk.removesuffix("\n").split("\n")
+        match = HUNK_HEADER.match(title)
+        if not match:
+            return None
+        old = new = 0
+        for line in lines:
+            if line == r"\ No newline at end of file":
+                continue
+            if line.startswith("+"):
+                added += 1
+                new += 1
+            elif line.startswith("-"):
+                old += 1
+            elif line.startswith(" "):
+                old += 1
+                new += 1
+                continue
+            else:
+                return None
+            changed.append(line[1:])
+        if str(old) != (match[2] or "1") or str(new) != (match[4] or "1"):
+            return None
+    return (changed, added) if changed else None
+
+
 def same_path_header(line: str) -> str | None:
     """Read a diff --git line only when both names identify the same file."""
     if not line.startswith("diff --git "):
