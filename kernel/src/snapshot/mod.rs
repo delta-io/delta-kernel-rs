@@ -4142,7 +4142,7 @@ mod tests {
                 "createdTime": 1234567890
             }}),
         ];
-        commit(table_root, &storage, 0, actions).await;
+        commit(table_root, &storage, 0 /* version */, actions).await;
         let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
 
         // WHEN: the protocol-derived properties are computed

@@ -4205,38 +4205,42 @@ mod tests {
         Ok(())
     }
 
-    const METADATA_WITH_UNKNOWN_WRITER_FEATURES: &str = concat!(
-        r#"{"commitInfo":{"timestamp":1587968586154,"operation":"WRITE","#,
-        r#""operationParameters":{},"isBlindAppend":true}}"#,
-        "\n",
-        r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],"#,
-        r#""writerFeatures":["icebergWriterCompatV3","appendOnly","icebergWriterCompatV1"]}}"#,
-        "\n",
-        r#"{"metaData":{"id":"5fba94ed-9794-4965-ba6e-6ee3c0d22af9","#,
-        r#""format":{"provider":"parquet","options":{}},"#,
-        r#""schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"#,
-        r#""configuration":{},"createdTime":1587968585495}}"#,
-    );
+    #[test]
+    fn test_visit_protocol_preserves_unknown_feature_names() {
+        // GIVEN: a protocol handle whose reader and writer features include unrecognized names.
+        // The handle is built directly because snapshot loading rejects unrecognized reader
+        // features, so no snapshot could carry one.
+        let reader = ["futureReaderFeature"];
+        let writer = [
+            "futureReaderFeature",
+            "icebergWriterCompatV3",
+            "appendOnly",
+        ];
+        let protocol = Protocol::try_new(
+            3, /* min_reader_version */
+            7, /* min_writer_version */
+            Some(reader),
+            Some(writer),
+        )
+        .unwrap();
+        let proto: handle::Handle<SharedProtocol> = Arc::new(protocol).into();
 
-    #[tokio::test]
-    async fn test_visit_protocol_preserves_unknown_feature_names() -> KernelResult<()> {
-        let (engine, snap) =
-            setup_snapshot(METADATA_WITH_UNKNOWN_WRITER_FEATURES.to_string()).await?;
-        let state = collect_protocol_state(&snap);
+        // WHEN: the protocol is visited through the C entry point
+        let mut state = ProtocolVisitState::new();
+        let ctx = Some(NonNull::from_mut(&mut state).cast());
+        unsafe {
+            visit_protocol(
+                proto.shallow_copy(),
+                ctx,
+                protocol_version_cb,
+                protocol_feature_cb,
+            )
+        };
+        unsafe { free_protocol(proto) };
 
-        assert!(state.reader_features.is_empty());
-        assert_eq!(
-            state.writer_features,
-            vec![
-                "icebergWriterCompatV3",
-                "appendOnly",
-                "icebergWriterCompatV1"
-            ]
-        );
-
-        unsafe { free_snapshot(snap) };
-        unsafe { free_engine(engine) };
-        Ok(())
+        // THEN: every name is reported as written, in protocol order
+        assert_eq!(state.reader_features, reader);
+        assert_eq!(state.writer_features, writer);
     }
 
     const METADATA_WITHOUT_CREATED_TIME: &str = concat!(

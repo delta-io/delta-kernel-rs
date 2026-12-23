@@ -510,7 +510,13 @@ mod tests {
             "appendOnly",
             "icebergWriterCompatV1",
         ];
-        let protocol = Protocol::try_new(3, 7, Some(Vec::<&str>::new()), Some(writer)).unwrap();
+        let protocol = Protocol::try_new(
+            3, /* min_reader_version */
+            7, /* min_writer_version */
+            Some(Vec::<&str>::new()),
+            Some(writer),
+        )
+        .unwrap();
 
         // WHEN: the protocol is converted to the UC wire type
         let wire = to_wire_protocol(&protocol);
