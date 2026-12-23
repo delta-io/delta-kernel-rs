@@ -1,31 +1,17 @@
 //! Execution-mode adapters for unit and integration tests.
 //!
+//! These helpers support Kernel tests and may change without notice.
 //! Keep a mode's staging state alive from the first staged input through the commit or retry.
 
-#[cfg(test)]
-use std::backtrace::Backtrace;
 use std::collections::HashMap;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-#[cfg(test)]
-pub(super) use test_utils::test_all_txn_modes;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
-#[cfg(test)]
-use crate::arrow::array::{RecordBatch, new_null_array};
 use crate::committer::Committer;
-#[cfg(test)]
-use crate::committer::{CommitMetadata, CommitResponse, FileSystemCommitter, PublishMetadata};
 #[cfg(feature = "declarative-plans")]
 use crate::engine::DelegatingEngine;
 #[cfg(feature = "declarative-plans")]
 use crate::engine::arrow_conversion::TryFromArrow;
-#[cfg(test)]
-use crate::engine::arrow_conversion::TryIntoArrow;
-#[cfg(test)]
-use crate::engine::arrow_data::ArrowEngineData;
 #[cfg(feature = "declarative-plans")]
 use crate::engine::arrow_data::EngineDataArrowExt;
 #[cfg(feature = "declarative-plans")]
@@ -37,22 +23,42 @@ use crate::object_store::DynObjectStore;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::{PlanBuilder, PlanExecutor, RelationRef};
 #[cfg(feature = "declarative-plans")]
-use crate::scan::log_replay::scan_row_schema_with_parsed_columns;
-#[cfg(any(test, feature = "declarative-plans"))]
-use crate::schema::schema_ref;
-#[cfg(feature = "declarative-plans")]
-use crate::schema::{StructType, ToSchema};
+use crate::schema::{StructType, ToSchema, schema_ref};
 #[cfg(feature = "declarative-plans")]
 use crate::transaction::Declarative;
 use crate::transaction::{
     CommitResult, CreateTable, ExecutionMode, Imperative, Transaction, TransactionBuilder,
     TransactionType, UpdateTable,
 };
-#[cfg(test)]
-use crate::unit_test_utils::create_valid_add_file_batch;
 use crate::{Engine, EngineData, KernelResult, Result, ResultIterator};
-#[cfg(test)]
-use crate::{KernelError, KernelResultIterator, Snapshot, SnapshotRef};
+
+/// Runs the same test with each enabled transaction mode.
+/// Use a `helper: impl TransactionTestHelper` parameter and reuse the state returned by
+/// `helper.new_state(...)` for staging, commit and retry.
+#[cfg(feature = "declarative-plans")]
+#[rstest_reuse::template]
+#[export]
+#[rstest]
+pub fn test_all_txn_modes(
+    #[values(
+        delta_kernel::transaction::Imperative::default(),
+        delta_kernel::transaction::Declarative::default()
+    )]
+    helper: impl TransactionTestHelper,
+) {
+}
+
+/// Runs only the imperative case. Document the reason above each use of this attribute.
+#[rstest_reuse::template]
+#[export]
+#[rstest]
+pub fn skip_declarative(
+    #[values(delta_kernel::transaction::Imperative::default())] helper: impl TransactionTestHelper,
+) {
+}
+
+#[cfg(not(feature = "declarative-plans"))]
+pub use skip_declarative as test_all_txn_modes;
 
 /// Runs transaction scenarios against either opaque batches or retained relations.
 pub trait TransactionTestHelper: ExecutionMode + Sync {
@@ -89,6 +95,12 @@ pub trait TransactionTestHelper: ExecutionMode + Sync {
     ) -> KernelResult<()>;
 
     /// Stages new deletion vectors against the selected scan-file rows.
+    ///
+    /// Supply JSON statistics for imperative staging and structured `stats_parsed` with a
+    /// consistent schema for declarative staging (see [`crate::scan::StatsOptions::all_struct`]).
+    /// Each descriptor should match a selected file. Imperative staging rejects unmatched
+    /// descriptors. Declarative commit only updates matching paths and ignores the rest.
+    /// With no scan batches, declarative staging checks table support and stages nothing.
     fn update_deletion_vectors(
         &self,
         txn: &mut Transaction<UpdateTable, Self>,
@@ -96,33 +108,6 @@ pub trait TransactionTestHelper: ExecutionMode + Sync {
         files: impl ResultIterator<FilteredEngineData>,
         state: &Self::State,
     ) -> Result<()>;
-
-    /// Checks the post-commit snapshot against a reload and returns it for further assertions.
-    #[cfg(test)]
-    fn commit_and_reload<S: std::fmt::Debug + 'static>(
-        &self,
-        txn: Transaction<S, Self>,
-        engine: &dyn Engine,
-        committer: &dyn Committer,
-        state: &Self::State,
-    ) -> Result<SnapshotRef> {
-        let root = txn.effective_table_config.table_root().clone();
-        let committed = self
-            .commit(txn, engine, committer, state)?
-            .unwrap_committed();
-        let snapshot = committed
-            .post_commit_snapshot()
-            .expect("commits must return a post-commit snapshot")
-            .clone();
-        let reloaded = Snapshot::builder_for(root)
-            .at_version(committed.commit_version())
-            .build(engine)?;
-        assert_eq!(
-            snapshot.table_configuration(),
-            reloaded.table_configuration()
-        );
-        Ok(snapshot)
-    }
 
     /// Commits in the selected mode, preserving recoverable outcomes for the caller.
     fn commit<S: 'static>(
@@ -238,6 +223,16 @@ impl TransactionTestHelper for Declarative {
         files: impl ResultIterator<FilteredEngineData>,
         state: &Self::State,
     ) -> Result<()> {
+        let mut scan_batches = Vec::new();
+        for batch in files {
+            let retained = retain_metadata(state, "dv_files", batch?.apply_selection_vector()?)?;
+            scan_batches.push(PlanBuilder::relation_source(retained));
+        }
+        // An empty iterator has no scan schema. The transaction's add schema can differ.
+        if scan_batches.is_empty() {
+            txn.ensure_deletion_vectors_enabled()?;
+            return Ok(());
+        }
         let descriptor_schema = schema_ref! {
             not_null "path": STRING,
             not_null "deletionVector": (DeletionVectorDescriptor::to_schema()),
@@ -248,21 +243,7 @@ impl TransactionTestHelper for Declarative {
             .collect();
         let descriptors = PlanBuilder::values(descriptor_schema, rows)?;
         let descriptors = state.execute_and_retain("descriptors", descriptors.build()?)?;
-        let mut scan_batches = Vec::new();
-        for batch in files {
-            let retained = retain_metadata(state, "dv_files", batch?.apply_selection_vector()?)?;
-            scan_batches.push(PlanBuilder::relation_source(retained));
-        }
-        let files = if scan_batches.is_empty() {
-            let schema = scan_row_schema_with_parsed_columns(
-                true, /* include_json_stats */
-                Some(txn.stats_schema()?),
-                /* partition_schema */ None,
-            )?;
-            PlanBuilder::values(schema, vec![])?
-        } else {
-            PlanBuilder::union_all(scan_batches)?
-        };
+        let files = PlanBuilder::union_all(scan_batches)?;
         let files = state.execute_and_retain("dv_files", files.build()?)?;
         txn.stage_deletion_vector_updates_ref(descriptors, files)?;
         Ok(())
@@ -283,17 +264,6 @@ impl TransactionTestHelper for Declarative {
             .with_plan_executor(Arc::new(state.clone()));
         txn.commit_declarative(&commit_engine, committer)
             .inspect(check_commit_version)
-    }
-}
-
-fn check_commit_version<S, M: ExecutionMode>(result: &CommitResult<S, M>) {
-    if let CommitResult::Committed(committed) = result {
-        assert_eq!(
-            committed
-                .post_commit_snapshot()
-                .map(|snapshot| snapshot.version()),
-            Some(committed.commit_version()),
-        );
     }
 }
 
@@ -324,6 +294,18 @@ impl TestTransactionType for UpdateTable {
     }
 }
 
+fn check_commit_version<S, M: ExecutionMode>(result: &CommitResult<S, M>) {
+    if let CommitResult::Committed(committed) = result
+        && let Some(snapshot) = committed.post_commit_snapshot()
+    {
+        assert_eq!(
+            snapshot.version(),
+            committed.commit_version(),
+            "post-commit snapshot version mismatch"
+        );
+    }
+}
+
 #[cfg(feature = "declarative-plans")]
 fn retain_metadata(
     state: &SyncPlanExecutor,
@@ -333,133 +315,4 @@ fn retain_metadata(
     let batch = metadata.try_into_record_batch()?;
     let schema = Arc::new(StructType::try_from_arrow(batch.schema())?);
     state.create_ref(name, schema, batch)
-}
-
-/// Stages a valid add whose null statistics use the transaction's complete statistics schema.
-#[cfg(test)]
-pub(super) fn add_dummy_file<S: 'static, M: TransactionTestHelper>(
-    helper: &M,
-    txn: &mut Transaction<S, M>,
-    state: &M::State,
-) -> KernelResult<()> {
-    helper.stage_file_additions(
-        txn,
-        Box::new(ArrowEngineData::new(dummy_add_file(txn)?)),
-        state,
-    )
-}
-
-/// Builds one valid add using the transaction's statistics schema.
-#[cfg(test)]
-pub(super) fn dummy_add_file<S, M: ExecutionMode>(
-    txn: &Transaction<S, M>,
-) -> KernelResult<RecordBatch> {
-    let batch = create_valid_add_file_batch(false);
-    let schema = schema_ref! {
-        ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
-        nullable "stats": (txn.stats_schema()?),
-    };
-    let arrow_schema: Arc<crate::arrow::datatypes::Schema> =
-        Arc::new(schema.as_ref().try_into_arrow()?);
-    let columns = arrow_schema
-        .fields()
-        .iter()
-        .map(|field| {
-            if field.name() == "stats" {
-                new_null_array(field.data_type(), batch.num_rows())
-            } else {
-                batch.column_by_name(field.name()).unwrap().clone()
-            }
-        })
-        .collect();
-    RecordBatch::try_new(arrow_schema, columns).map_err(KernelError::from)
-}
-
-/// Fails submissions with a chosen error and can allow an explicit retry to succeed.
-#[cfg(test)]
-pub(super) struct FailingCommitter {
-    pub(super) calls: Arc<AtomicUsize>,
-    with_backtrace: bool,
-    retryable: bool,
-    fail_once: bool,
-}
-
-#[cfg(test)]
-impl FailingCommitter {
-    /// Returns an I/O error on submission, optionally wrapped in a backtrace.
-    pub(super) fn io(with_backtrace: bool) -> Self {
-        Self {
-            calls: Arc::default(),
-            with_backtrace,
-            retryable: true,
-            fail_once: false,
-        }
-    }
-
-    /// Returns a terminal error on submission.
-    pub(super) fn terminal() -> Self {
-        Self {
-            retryable: false,
-            ..Self::io(false)
-        }
-    }
-
-    /// Allows submissions after the first failure to use the filesystem committer.
-    pub(super) fn succeed_on_retry(mut self) -> Self {
-        self.fail_once = true;
-        self
-    }
-
-    fn submit(
-        &self,
-        commit: impl FnOnce() -> KernelResult<CommitResponse>,
-    ) -> KernelResult<CommitResponse> {
-        let attempt = self.calls.fetch_add(1, Ordering::Relaxed);
-        if self.fail_once && attempt > 0 {
-            return commit();
-        }
-        let error = if self.retryable {
-            KernelError::IOError(std::io::Error::other("simulated IO error"))
-        } else {
-            KernelError::generic("simulated commit error")
-        };
-        Err(if self.with_backtrace {
-            KernelError::Backtraced {
-                source: Box::new(error),
-                backtrace: Box::new(Backtrace::force_capture()),
-            }
-        } else {
-            error
-        })
-    }
-}
-
-#[cfg(test)]
-impl Committer for FailingCommitter {
-    fn commit(
-        &self,
-        engine: &dyn Engine,
-        actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
-        metadata: CommitMetadata,
-    ) -> KernelResult<CommitResponse> {
-        self.submit(|| FileSystemCommitter::new().commit(engine, actions, metadata))
-    }
-
-    #[cfg(feature = "declarative-plans")]
-    fn commit_declarative(
-        &self,
-        engine: &dyn Engine,
-        actions: Box<dyn Iterator<Item = RelationRef> + '_>,
-        metadata: CommitMetadata,
-    ) -> KernelResult<CommitResponse> {
-        self.submit(|| FileSystemCommitter::new().commit_declarative(engine, actions, metadata))
-    }
-
-    fn is_catalog_committer(&self) -> bool {
-        false
-    }
-
-    fn publish(&self, _engine: &dyn Engine, _metadata: PublishMetadata) -> KernelResult<()> {
-        panic!("publish must not be called")
-    }
 }

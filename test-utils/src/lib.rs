@@ -6,33 +6,12 @@ pub mod engine_contract;
 pub mod json_read_capture;
 pub mod log_compaction;
 pub mod table_builder;
-pub use delta_kernel::transaction::test_utils::TransactionTestHelper;
 
-/// Runs the same test with each enabled transaction mode.
-/// Use a `helper: impl TransactionTestHelper` parameter and reuse the state returned by
-/// `helper.new_state(...)` for staging, commit and retry.
+// Another workspace dependency can enable Kernel's declarative mode without enabling
+// declarative support in this crate's test committers.
 #[cfg(feature = "declarative-plans")]
-#[rstest_reuse::template]
-#[export]
-#[rstest]
-pub fn test_all_txn_modes(
-    #[values(
-        delta_kernel::transaction::Imperative::default(),
-        delta_kernel::transaction::Declarative::default()
-    )]
-    helper: impl TransactionTestHelper,
-) {
-}
-
-/// Runs only the imperative case. Document the reason above each use of this attribute.
-#[rstest_reuse::template]
-#[export]
-#[rstest]
-pub fn skip_declarative(
-    #[values(delta_kernel::transaction::Imperative::default())] helper: impl TransactionTestHelper,
-) {
-}
-
+pub use delta_kernel::transaction::test_utils::test_all_txn_modes;
+pub use delta_kernel::transaction::test_utils::{TransactionTestHelper, skip_declarative};
 #[cfg(not(feature = "declarative-plans"))]
 pub use skip_declarative as test_all_txn_modes;
 
@@ -1300,15 +1279,16 @@ pub async fn insert_data<E: TaskExecutor>(
         columns,
     )
     .await
+    .map(|(result, ())| result)
 }
 
-/// Runs [`insert_data`] with the selected transaction mode.
+/// Runs [`insert_data`] in the selected mode and returns the staging state for retries.
 pub async fn insert_data_in<M: TransactionTestHelper, E: TaskExecutor>(
     helper: &M,
     snapshot: Arc<Snapshot>,
     engine: &Arc<DefaultEngine<E>>,
     columns: Vec<ArrayRef>,
-) -> Result<CommitResult<UpdateTable, M>> {
+) -> Result<(CommitResult<UpdateTable, M>, M::State)> {
     insert_data_with_in(
         helper,
         snapshot,
@@ -1329,9 +1309,8 @@ pub async fn insert_data_and_load<M: TransactionTestHelper, E: TaskExecutor>(
     engine: &Arc<DefaultEngine<E>>,
     columns: Vec<ArrayRef>,
 ) -> Result<SnapshotRef> {
-    Ok(insert_data_in(helper, snapshot, engine, columns)
-        .await?
-        .unwrap_post_commit_snapshot())
+    let (result, _) = insert_data_in(helper, snapshot, engine, columns).await?;
+    Ok(result.unwrap_post_commit_snapshot())
 }
 
 /// Like [`insert_data`] but with the `committer` and the commit's `operation`, `data_change`, and
@@ -1357,9 +1336,13 @@ pub async fn insert_data_with<E: TaskExecutor>(
         is_blind_append,
     )
     .await
+    .map(|(result, ())| result)
 }
 
-/// Runs [`insert_data_with`] with the selected transaction mode.
+/// Runs [`insert_data_with`] in the selected mode.
+///
+/// Keep the returned state and pass it to [`TransactionTestHelper::commit`] on retry.
+/// A declarative transaction references data held by this state.
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_data_with_in<M: TransactionTestHelper, E: TaskExecutor>(
     helper: &M,
@@ -1370,7 +1353,7 @@ pub async fn insert_data_with_in<M: TransactionTestHelper, E: TaskExecutor>(
     operation: &str,
     data_change: bool,
     is_blind_append: bool,
-) -> Result<CommitResult<UpdateTable, M>> {
+) -> Result<(CommitResult<UpdateTable, M>, M::State)> {
     let state = helper.new_state(engine.get_object_store_for_url(snapshot.table_root()));
     let arrow_schema = TryFromKernel::try_from_kernel(snapshot.schema().as_ref())
         .map_err(delta_kernel::KernelError::from)?;
@@ -1401,7 +1384,8 @@ pub async fn insert_data_with_in<M: TransactionTestHelper, E: TaskExecutor>(
         .await?;
     helper.stage_file_additions(&mut txn, add_files_metadata, &state)?;
 
-    helper.commit(txn, engine.as_ref(), committer.as_ref(), &state)
+    let result = helper.commit(txn, engine.as_ref(), committer.as_ref(), &state)?;
+    Ok((result, state))
 }
 
 /// Starts a `WRITE` transaction using the passed snapshot.
@@ -1863,8 +1847,11 @@ pub fn add_file_metadata<S, M: delta_kernel::transaction::ExecutionMode>(
 
 /// Creates add file metadata for one or more files without partition values.
 ///
-/// Each tuple contains `(file_path, file_size, mod_time, num_records)`. `num_records` is
-/// `Option<i64>` so callers can produce a NULL `stats.numRecords` cell.
+/// Each tuple contains `(file_path, file_size, mod_time, num_records)`. The `stats` struct
+/// follows `add_files_schema`. When present, `numRecords` comes from the tuple (`None` means
+/// NULL), `tightBounds` is true, and the children of each per-column stats struct are NULL.
+/// Returns a schema error if `stats` or a per-column stats field is not a struct.
+/// Use [`add_file_metadata`] to derive the schema from a transaction.
 pub fn create_add_files_metadata(
     add_files_schema: &SchemaRef,
     files: Vec<(&str, i64, i64, Option<i64>)>,
@@ -1913,10 +1900,11 @@ pub fn create_add_files_metadata(
 
     let schema: delta_kernel::arrow::datatypes::Schema =
         add_files_schema.as_ref().try_into_arrow()?;
-    let ArrowDataType::Struct(stats_fields) = schema.field_with_name("stats")?.data_type() else {
-        return Err(delta_kernel::KernelError::generic(
-            "expected a stats struct",
-        ));
+    let stats_type = schema.field_with_name("stats")?.data_type();
+    let ArrowDataType::Struct(stats_fields) = stats_type else {
+        return Err(KernelError::schema(format!(
+            "Expected 'stats' to be a struct, got {stats_type:?}"
+        )));
     };
     let stats_columns = stats_fields
         .iter()
@@ -1926,9 +1914,11 @@ pub fn create_add_files_metadata(
                 TIGHT_BOUNDS => Arc::new(BooleanArray::from(vec![true; num_files])),
                 _ => {
                     let ArrowDataType::Struct(fields) = field.data_type() else {
-                        return Err(delta_kernel::KernelError::generic(
-                            "expected per-column stats",
-                        ));
+                        return Err(KernelError::schema(format!(
+                            "Expected 'stats.{}' to be a struct, got {:?}",
+                            field.name(),
+                            field.data_type()
+                        )));
                     };
                     let columns = fields
                         .iter()
@@ -1991,9 +1981,11 @@ pub async fn write_batch_to_table_in<M: TransactionTestHelper>(
 ) -> Result<Arc<Snapshot>> {
     let state = helper.new_state(engine.get_object_store_for_url(snapshot.table_root()));
     let mut txn = helper.build_txn(
-        snapshot
-            .clone()
-            .update_table(UpdateTableOperation::Write, "DefaultEngine", true),
+        snapshot.clone().update_table(
+            UpdateTableOperation::Write,
+            "DefaultEngine",
+            true, /* data_change */
+        ),
         engine,
     )?;
     txn.ack_column_defaults();
@@ -2288,8 +2280,9 @@ pub fn create_table_and_load_snapshot(
     engine: &dyn Engine,
     properties: &[(&str, &str)],
 ) -> delta_kernel::Result<Arc<Snapshot>> {
-    create_table_and_load_snapshot_in(
+    create_table_and_reload(
         &delta_kernel::transaction::Imperative::default(),
+        &(),
         table_path,
         schema,
         engine,
@@ -2297,27 +2290,40 @@ pub fn create_table_and_load_snapshot(
     )
 }
 
-/// Runs [`create_table_and_load_snapshot`] with the selected transaction mode.
+/// Runs [`create_table_and_load_snapshot`] using the engine's object store in either mode.
 pub fn create_table_and_load_snapshot_in<M: TransactionTestHelper>(
     helper: &M,
     table_path: &str,
     schema: SchemaRef,
+    engine: &DefaultEngine<impl TaskExecutor>,
+    properties: &[(&str, &str)],
+) -> Result<SnapshotRef> {
+    let state = helper.new_state(engine.get_object_store_for_url(&try_parse_uri(table_path)?));
+    create_table_and_reload(helper, &state, table_path, schema, engine, properties)
+}
+
+fn create_table_and_reload<M: TransactionTestHelper>(
+    helper: &M,
+    state: &M::State,
+    table_path: &str,
+    schema: SchemaRef,
     engine: &dyn Engine,
     properties: &[(&str, &str)],
-) -> delta_kernel::Result<Arc<Snapshot>> {
-    let builder =
-        delta_kernel::transaction::create_table::create_table(table_path, schema, "Test/1.0", true)
-            .with_table_properties(properties.to_vec());
+) -> Result<SnapshotRef> {
+    let builder = delta_kernel::transaction::create_table::create_table(
+        table_path, schema, "Test/1.0", true, /* data_change */
+    )
+    .with_table_properties(properties.to_vec());
     let txn = helper.build_txn(builder, engine)?;
     let committed = helper
-        .commit(txn, engine, &FileSystemCommitter, &helper.new_state(None))?
-        .unwrap_post_commit_snapshot();
-    let loaded = Snapshot::builder_for(committed.table_root()).build(engine)?;
-    assert_eq!(loaded.version(), committed.version());
-    assert_eq!(
-        loaded.table_configuration(),
-        committed.table_configuration()
-    );
+        .commit(txn, engine, &FileSystemCommitter, state)?
+        .unwrap_committed();
+    let loaded = Snapshot::builder_for(table_path)
+        .at_version(committed.commit_version())
+        .build(engine)?;
+    if let Some(snapshot) = committed.post_commit_snapshot() {
+        assert_eq!(loaded.table_configuration(), snapshot.table_configuration());
+    }
     Ok(loaded)
 }
 
@@ -2495,9 +2501,11 @@ pub fn remove_all_and_get_remove_actions_in<M: TransactionTestHelper>(
     let state = helper.new_state(None);
     let scan = snapshot.clone().scan_builder().build()?;
     let mut txn = helper.build_txn(
-        snapshot
-            .clone()
-            .update_table(UpdateTableOperation::Write, "DefaultEngine", true),
+        snapshot.clone().update_table(
+            UpdateTableOperation::Write,
+            "DefaultEngine",
+            true, /* data_change */
+        ),
         engine,
     )?;
     for metadata in scan.scan_metadata(engine)? {
@@ -2584,6 +2592,96 @@ mod tests {
             captured.json_token()
         };
         assert!(Arc::ptr_eq(&recorded.unwrap(), &first));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod transaction_tests {
+    use rstest::rstest;
+    use rstest_reuse::apply;
+
+    use super::*;
+
+    struct IoFailure;
+
+    impl Committer for IoFailure {
+        fn commit(
+            &self,
+            _: &dyn Engine,
+            _: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+            _: CommitMetadata,
+        ) -> KernelResult<CommitResponse> {
+            Err(KernelError::IOError(std::io::Error::other(
+                "simulated I/O failure",
+            )))
+        }
+
+        #[cfg(feature = "declarative-plans")]
+        fn commit_declarative(
+            &self,
+            _: &dyn Engine,
+            _: Box<dyn Iterator<Item = delta_kernel::plans::RelationRef> + '_>,
+            _: CommitMetadata,
+        ) -> KernelResult<CommitResponse> {
+            Err(KernelError::IOError(std::io::Error::other(
+                "simulated I/O failure",
+            )))
+        }
+
+        fn is_catalog_committer(&self) -> bool {
+            false
+        }
+
+        fn publish(&self, _: &dyn Engine, _: PublishMetadata) -> KernelResult<()> {
+            unreachable!()
+        }
+    }
+
+    #[apply(test_all_txn_modes)]
+    #[tokio::test]
+    async fn retry_insert_on_in_memory_table(helper: impl TransactionTestHelper) -> Result<()> {
+        // GIVEN: The table and its data files live in the engine's in-memory store.
+        let (_, engine, root) = engine_store_setup("retry", None);
+        let engine = Arc::new(engine);
+        let snapshot = create_table_and_load_snapshot_in(
+            &helper,
+            root.as_str(),
+            schema_ref! { nullable "id": INTEGER },
+            engine.as_ref(),
+            &[],
+        )?;
+        // WHEN: Submission fails after the insert has staged its file metadata.
+        let (result, state) = insert_data_with_in(
+            &helper,
+            snapshot,
+            &engine,
+            vec![Arc::new(Int32Array::from(vec![42]))],
+            Box::new(IoFailure),
+            "WRITE",
+            true,  /* data_change */
+            false, /* is_blind_append */
+        )
+        .await?;
+        let CommitResult::Retryable(retry) = result else {
+            panic!("expected a retryable commit");
+        };
+
+        // THEN: Retrying with the original state commits the staged row exactly once.
+        let snapshot = helper
+            .commit(
+                retry.transaction,
+                engine.as_ref(),
+                &FileSystemCommitter,
+                &state,
+            )?
+            .unwrap_post_commit_snapshot();
+        let batches = read_scan(&snapshot.scan_builder().build()?, engine)?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            get_column!(batches[0], "id", Int32Array),
+            &Int32Array::from(vec![42])
+        );
         Ok(())
     }
 }

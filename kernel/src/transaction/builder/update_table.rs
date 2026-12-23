@@ -812,6 +812,7 @@ mod tests {
         LOG_RETENTION_DURATION,
     };
     use crate::transaction::create_table::create_table;
+    use crate::transaction::test_fixtures::commit_and_reload;
     use crate::transaction::test_utils::{TransactionTestHelper, test_all_txn_modes};
     use crate::transaction::{SchemaOperation, UpdateTableOperation};
     use crate::unit_test_utils::{copy_test_table, load_test_table, test_schema_flat};
@@ -1111,7 +1112,7 @@ mod tests {
             &engine,
         )?;
         assert_eq!(transaction.should_emit_metadata, expect_metadata);
-        let post = helper.commit_and_reload(transaction, &engine, &FileSystemCommitter, &state)?;
+        let post = commit_and_reload(&helper, transaction, &engine, &state)?;
 
         // THEN: Both commit modes agree with a reload; only ALTER rewrites the stored metadata.
         assert_eq!(post.version(), 1);
@@ -1993,8 +1994,7 @@ mod tests {
         } else {
             let transaction = result?;
             assert!(!transaction.data_change);
-            let snapshot =
-                helper.commit_and_reload(transaction, &engine, &FileSystemCommitter, &state)?;
+            let snapshot = commit_and_reload(&helper, transaction, &engine, &state)?;
             assert_eq!(snapshot.version(), version + 1);
             assert!(snapshot.schema().contains("new_column"));
         }

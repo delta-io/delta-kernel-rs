@@ -69,6 +69,8 @@ mod domain_metadata;
 mod exec_mode;
 mod imperative;
 mod operation;
+#[cfg(test)]
+mod test_fixtures;
 #[cfg(any(test, all(feature = "test-utils", feature = "default-engine-base")))]
 pub mod test_utils;
 pub(crate) use operation::CommitOperation;
@@ -1834,10 +1836,10 @@ mod tests {
     use crate::table_properties::{ENABLE_CHANGE_DATA_FEED, ENABLE_ROW_TRACKING};
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
-    use crate::transaction::test_utils::{
-        FailingCommitter, TransactionTestHelper, add_dummy_file as stage_dummy_file,
-        dummy_add_file, test_all_txn_modes,
+    use crate::transaction::test_fixtures::{
+        FailingCommitter, add_dummy_file as stage_dummy_file, commit_and_reload, dummy_add_file,
     };
+    use crate::transaction::test_utils::{TransactionTestHelper, test_all_txn_modes};
     use crate::unit_test_utils::{
         CapturingReporter, MockProtocolBuilder, MockTableConfigurationBuilder,
         assert_result_error_with_message, copy_test_table, create_valid_add_file_batch,
@@ -2528,8 +2530,7 @@ mod tests {
             })?;
 
         // WHEN: Each schema change commits and its table version is reloaded.
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
         assert!(snapshot.schema().contains("first_column"));
 
         let txn = helper.build_txn(
@@ -2538,8 +2539,7 @@ mod tests {
                 .add_column(StructField::nullable("second_column", DataType::STRING)),
             engine.as_ref(),
         )?;
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
 
         // THEN: Both added columns persist in the order they were introduced.
         let schema = snapshot.schema();
@@ -2573,8 +2573,7 @@ mod tests {
             engine.as_ref(),
         )?;
         // WHEN: The table is created and the ID is changed to nullable.
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
 
         let txn = helper.build_txn(
             snapshot
@@ -2582,8 +2581,7 @@ mod tests {
                 .set_nullable(column_name!("id")),
             engine.as_ref(),
         )?;
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
 
         // THEN: Both columns are nullable in the committed table state.
         assert!(snapshot.schema().field("id").unwrap().is_nullable());
@@ -2610,8 +2608,7 @@ mod tests {
                     )
             })?;
         // WHEN: The schema changes commit and the new table version is reloaded.
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
 
         // THEN: The nested field retains its type and nullability.
         let schema = snapshot.schema();
@@ -2640,8 +2637,7 @@ mod tests {
         stage_dummy_file(&helper, &mut txn, &state)?;
 
         // WHEN: The schema and staged file commit together.
-        let snapshot =
-            helper.commit_and_reload(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
+        let snapshot = commit_and_reload(&helper, txn, engine.as_ref(), &state)?;
 
         // THEN: The committed schema contains the added field.
         assert!(snapshot.schema().contains("fresh_column"));

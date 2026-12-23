@@ -542,7 +542,7 @@ mod tests {
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
     use crate::transaction::declarative::test_utils::stage_rows;
-    use crate::transaction::test_utils::FailingCommitter;
+    use crate::transaction::test_fixtures::FailingCommitter;
     use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
 
     const EXACT_MISMATCH: Option<&str> = Some("Unexpected staged schema; expected StructType");
