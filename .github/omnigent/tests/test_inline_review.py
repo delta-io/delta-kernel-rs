@@ -430,6 +430,23 @@ class InlineReviewTest(unittest.TestCase):
         self.assertIn("adopting a Delta error or `Result<T>`", caveat)
         self.assertIn("otherwise unaffected public APIs and callers", caveat)
 
+    def test_protocol_reviewer_checks_rfcs_and_on_disk_json_rules(self) -> None:
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        instructions = " ".join(
+            _configured_prompt(reviewer_dir / "agents/delta-protocol-reviewer/config.yaml").split()
+        )
+        for requirement in (
+            "`protocol_rfcs/`",
+            "`protocol_rfcs/iceberg-v4-metadata.md`",
+            "`ADDED`/`EXISTING`/`MODIFIED` vs. `DELETED`/`REPLACED`",
+            "commit/checkpoint JSON, or CRC files",
+            "unknown-field handling against Spark's reader and `rule_07`",
+            'Emit `"checksum": null`. Spark attempts MD5 validation',
+            "Omit the optional `checksum` field when no checksum is present.",
+        ):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, instructions)
+
     def test_error_guidance_allows_disproportionate_migrations_without_proving_impossibility(
         self,
     ) -> None:
