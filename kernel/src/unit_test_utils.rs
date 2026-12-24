@@ -960,6 +960,22 @@ pub(crate) fn assert_result_error_with_message<T, E: ToString>(
     }
 }
 
+/// Returns scan-file batches with selection vectors applied for reuse as cached metadata.
+#[cfg(feature = "adaptive-metadata-in-dev")]
+pub(crate) fn cached_scan_metadata(
+    engine: &SyncEngine,
+    snapshot: SnapshotRef,
+) -> Vec<Box<dyn EngineData>> {
+    snapshot
+        .scan_builder()
+        .build()
+        .unwrap()
+        .scan_metadata(engine)
+        .unwrap()
+        .map(|result| result.unwrap().scan_files.apply_selection_vector().unwrap())
+        .collect()
+}
+
 /// Asserts the 2x2 matrix of (schema_has_feature, protocol_supports_feature) outcomes
 /// for schema-level feature validators. The expected pattern is:
 /// - schema + protocol => Ok
