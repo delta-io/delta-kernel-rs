@@ -7,19 +7,34 @@ use std::sync::RwLock;
 use super::{LoadTableClient, UpdateTableClient};
 use crate::error::{Error, Result};
 use crate::models::{
-    Commit, LoadTableResponse, TableIdentifier, TableMetadata, UpdateTableRequest,
+    Commit, DeltaTableUpdate, LoadTableResponse, Protocol, TableIdentifier, TableMetadata,
+    UpdateTableRequest,
 };
 
 // ============================================================================
 // TableData
 // ============================================================================
 
-/// In-memory representation of a UC-managed Delta table's commit state.
+/// In-memory representation of a UC-managed Delta table's commit state and the table state the
+/// catalog stores.
+#[derive(Debug, Clone, Default)]
 pub struct TableData {
     /// The highest version that has been ratified (committed) to this table.
     pub max_ratified_version: i64,
     /// Commits that have been registered with UC but not yet published.
     pub catalog_commits: Vec<Commit>,
+    /// Schema as a Delta `StructType` JSON value, or `None` if no commit has set it.
+    pub columns: Option<serde_json::Value>,
+    /// Partition column names.
+    pub partition_columns: Vec<String>,
+    /// Table comment.
+    pub comment: Option<String>,
+    /// Table properties.
+    pub properties: HashMap<String, String>,
+    /// Table protocol, or `None` if no commit has set it.
+    pub protocol: Option<Protocol>,
+    /// Domain metadata configurations, keyed by domain name.
+    pub domain_metadata: HashMap<String, serde_json::Value>,
 }
 
 impl TableData {
@@ -28,15 +43,14 @@ impl TableData {
     /// Creates a new `TableData` representing a UC Delta table that has just been created.
     /// The table starts with no commits and version 0.
     fn new_post_table_create() -> Self {
-        Self {
-            max_ratified_version: 0,
-            catalog_commits: vec![],
-        }
+        Self::default()
     }
 
-    /// Apply the typed `add-commit` and (optional) `set-latest-backfilled-version`
-    /// updates from an `UpdateTableRequest` against this table's state.
+    /// Apply the updates from an `UpdateTableRequest` against this table's state. The request
+    /// must have exactly one `add-commit`. A replay of an accepted commit changes only the
+    /// backfilled version.
     fn update_table(&mut self, request: &UpdateTableRequest) -> Result<()> {
+        request.validate()?;
         let backfilled = request.latest_backfilled_version();
 
         let commit = request.try_extract_staged_commit()?.ok_or_else(|| {
@@ -76,8 +90,40 @@ impl TableData {
 
         self.catalog_commits.push(commit.clone());
         self.max_ratified_version = expected_version;
+        for update in request.table_state_updates() {
+            self.apply_table_state_update(update);
+        }
 
         Ok(())
+    }
+
+    fn apply_table_state_update(&mut self, update: &DeltaTableUpdate) {
+        match update {
+            DeltaTableUpdate::AddCommit { .. }
+            | DeltaTableUpdate::SetLatestBackfilledVersion { .. } => {}
+            DeltaTableUpdate::SetColumns { columns } => self.columns = Some(columns.clone()),
+            DeltaTableUpdate::SetPartitionColumns { partition_columns } => {
+                self.partition_columns = partition_columns.clone()
+            }
+            DeltaTableUpdate::SetTableComment { comment } => self.comment = Some(comment.clone()),
+            DeltaTableUpdate::SetProperties { updates } => self
+                .properties
+                .extend(updates.iter().map(|(k, v)| (k.clone(), v.clone()))),
+            DeltaTableUpdate::RemoveProperties { removals } => {
+                for key in removals {
+                    self.properties.remove(key);
+                }
+            }
+            DeltaTableUpdate::SetProtocol { protocol } => self.protocol = Some(protocol.clone()),
+            DeltaTableUpdate::SetDomainMetadata { updates } => self
+                .domain_metadata
+                .extend(updates.iter().map(|(k, v)| (k.clone(), v.clone()))),
+            DeltaTableUpdate::RemoveDomainMetadata { domains } => {
+                for domain in domains {
+                    self.domain_metadata.remove(domain);
+                }
+            }
+        }
     }
 
     /// Removes commits that have been published (backfilled) to the Delta log.
@@ -130,6 +176,16 @@ impl InMemoryUpdateTableClient {
             .insert(table_id.into(), table_data);
     }
 
+    /// Returns a copy of the stored state for the given table id.
+    pub fn table_data(&self, table_id: &str) -> Result<TableData> {
+        self.tables
+            .read()
+            .unwrap()
+            .get(table_id)
+            .cloned()
+            .ok_or_else(|| Error::TableNotFound(table_id.to_string()))
+    }
+
     /// Maps a table name to an existing UUID. Register a different UUID to model table replacement.
     pub fn register_table_name(
         &self,
@@ -165,9 +221,12 @@ impl InMemoryUpdateTableClient {
             location: storage_location.into(),
             created_time: 0,
             updated_time: 0,
-            columns: serde_json::json!({ "type": "struct", "fields": [] }),
-            partition_columns: vec![],
-            properties: std::collections::HashMap::new(),
+            columns: table
+                .columns
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({ "type": "struct", "fields": [] })),
+            partition_columns: table.partition_columns.clone(),
+            properties: table.properties.clone(),
             last_commit_version: Some(table.max_ratified_version),
             last_commit_timestamp_ms: Some(0),
         };
@@ -239,7 +298,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::models::{DeltaTableRequirement, DeltaTableUpdate};
+    use crate::models::DeltaTableRequirement;
 
     const TABLE_ID: &str = "test-table-id";
 
@@ -289,6 +348,164 @@ mod tests {
         } else {
             assert_eq!(after.commits, before.commits);
         }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn table_state_updates_apply_only_with_an_accepted_commit(
+        #[values(false, true)] accepted: bool,
+    ) {
+        // GIVEN: a table with properties and clustering domain metadata.
+        let client = InMemoryUpdateTableClient::new();
+        let before = TableData {
+            max_ratified_version: 1,
+            properties: HashMap::from([
+                ("keep".to_string(), "1".to_string()),
+                ("old".to_string(), "1".to_string()),
+            ]),
+            domain_metadata: HashMap::from([
+                (
+                    "delta.clustering".to_string(),
+                    serde_json::json!({"clusteringColumns": [["a"]]}),
+                ),
+                ("app.keep".to_string(), serde_json::json!({})),
+            ]),
+            ..Default::default()
+        };
+        client.insert_table(TABLE_ID, before.clone());
+        let columns = serde_json::json!({"type": "struct", "fields": [
+            {"name": "a", "type": "long", "nullable": true, "metadata": {}},
+        ]});
+        let row_tracking = serde_json::json!({"rowIdHighWaterMark": 7});
+        let mut request = commit_request(if accepted { 2 } else { 5 }, None);
+        request.updates.extend([
+            DeltaTableUpdate::SetColumns {
+                columns: columns.clone(),
+            },
+            DeltaTableUpdate::SetPartitionColumns {
+                partition_columns: vec!["a".to_string()],
+            },
+            DeltaTableUpdate::SetTableComment {
+                comment: "c".to_string(),
+            },
+            DeltaTableUpdate::SetProperties {
+                updates: HashMap::from([("new".to_string(), "2".to_string())]),
+            },
+            DeltaTableUpdate::RemoveProperties {
+                removals: vec!["old".to_string()],
+            },
+            DeltaTableUpdate::SetProtocol {
+                protocol: Protocol::default(),
+            },
+            DeltaTableUpdate::SetDomainMetadata {
+                updates: HashMap::from([("delta.rowTracking".to_string(), row_tracking.clone())]),
+            },
+            DeltaTableUpdate::RemoveDomainMetadata {
+                domains: vec!["delta.clustering".to_string()],
+            },
+        ]);
+
+        // WHEN: the request commits the next version, or a version the catalog rejects.
+        let result = client.update_table(&target(), request).await;
+
+        // THEN: the table state changes only if the commit is accepted. Property and domain
+        // updates change only the keys they name.
+        let response = client
+            .load_table_response(TABLE_ID, "memory:///tbl/")
+            .unwrap();
+        let table = client.table_data(TABLE_ID).unwrap();
+        if accepted {
+            result.unwrap();
+            assert_eq!(response.metadata.columns, columns);
+            assert_eq!(response.metadata.partition_columns, ["a"]);
+            assert_eq!(
+                response.metadata.properties,
+                HashMap::from([
+                    ("keep".to_string(), "1".to_string()),
+                    ("new".to_string(), "2".to_string()),
+                ])
+            );
+            assert_eq!(table.comment.as_deref(), Some("c"));
+            assert_eq!(table.protocol, Some(Protocol::default()));
+            assert_eq!(
+                table.domain_metadata,
+                HashMap::from([
+                    ("delta.rowTracking".to_string(), row_tracking),
+                    ("app.keep".to_string(), serde_json::json!({})),
+                ])
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::UnsupportedOperation(m)) if m.contains("Expected commit version")
+            ));
+            assert_eq!(response.metadata.properties, before.properties);
+            assert_eq!(table.comment, None);
+            assert_eq!(table.protocol, None);
+            assert_eq!(table.domain_metadata, before.domain_metadata);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_request_built_through_public_fields_changes_nothing() {
+        // GIVEN: a table with one property, and a next-version request that sets and removes it.
+        let client = InMemoryUpdateTableClient::new();
+        let before = TableData {
+            max_ratified_version: 1,
+            properties: HashMap::from([("k".to_string(), "1".to_string())]),
+            ..Default::default()
+        };
+        client.insert_table(TABLE_ID, before.clone());
+        let mut request = commit_request(2, None);
+        request.updates.extend([
+            DeltaTableUpdate::SetProperties {
+                updates: HashMap::from([("k".to_string(), "2".to_string())]),
+            },
+            DeltaTableUpdate::RemoveProperties {
+                removals: vec!["k".to_string()],
+            },
+        ]);
+
+        // WHEN: the request skips UpdateTableRequest::new.
+        let result = client.update_table(&target(), request).await;
+
+        // THEN: the catalog rejects it and keeps its history and table state.
+        assert!(matches!(result, Err(Error::InvalidRequest(_))));
+        let table = client.table_data(TABLE_ID).unwrap();
+        assert_eq!(table.max_ratified_version, 1);
+        assert!(table.catalog_commits.is_empty());
+        assert_eq!(table.properties, before.properties);
+    }
+
+    #[tokio::test]
+    async fn replay_with_table_state_updates_keeps_newer_state() {
+        // GIVEN: versions 1 and 2 are accepted, and each sets the same property.
+        let client = InMemoryUpdateTableClient::new();
+        client.create_table(TABLE_ID).unwrap();
+        let with_property = |version: i64, value: &str| {
+            let mut request = commit_request(version, None);
+            request.updates.push(DeltaTableUpdate::SetProperties {
+                updates: HashMap::from([("k".to_string(), value.to_string())]),
+            });
+            request
+        };
+        for (version, value) in [(1, "v1"), (2, "v2")] {
+            client
+                .update_table(&target(), with_property(version, value))
+                .await
+                .unwrap();
+        }
+
+        // WHEN: the version 1 request is sent again.
+        client
+            .update_table(&target(), with_property(1, "v1"))
+            .await
+            .unwrap();
+
+        // THEN: the replay does not apply its table state again.
+        let table = client.table_data(TABLE_ID).unwrap();
+        assert_eq!(table.max_ratified_version, 2);
+        assert_eq!(table.properties["k"], "v2");
     }
 
     #[tokio::test]
@@ -341,6 +558,7 @@ mod tests {
             TableData {
                 max_ratified_version: latest_version,
                 catalog_commits: retained_commits.clone(),
+                ..Default::default()
             },
         );
         client.register_table_name(target(), TABLE_ID).unwrap();
@@ -396,6 +614,7 @@ mod tests {
             TableData {
                 max_ratified_version: 7,
                 catalog_commits: replacement_commits.clone(),
+                ..Default::default()
             },
         );
         client
