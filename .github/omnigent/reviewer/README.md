@@ -697,9 +697,10 @@ each severity. Unclassified feedback stays separate. Historical locations descri
 revision. Check current source before treating an issue as fixed or still present.
 
 The history query includes the PR author and inline reply links. For each marked inline
-finding, all tasks receive the latest available PR author reply as untrusted context within
-the same history budget. Replies are quoted and clipped to 500 characters. Missing or
-unrelated replies provide no evidence. A reply alone cannot dismiss a finding.
+finding, history can include the latest available PR author reply as untrusted context.
+Replies are clipped to 500 characters and quoted. If the remaining budget cannot fit the
+quoted reply alongside the reserved claim, history omits the whole reply. A finding shown
+without a reply may still have one. A reply alone cannot dismiss a finding.
 
 The Actions summary shows how much history fit once and how many copies went into tasks.
 Compare selected and available counts with the fetch status. GitHub supplies the last 30

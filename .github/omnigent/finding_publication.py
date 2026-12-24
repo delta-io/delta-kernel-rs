@@ -251,7 +251,7 @@ def publish_findings(
             files.append(new or old)
     default_file = next((path for path in files if path in pr_change_patch_sections),
                         files[0] if files else None)
-    # Reserve exact matches before considering the orchestrator's semantic matches.
+    # Neither fallback may claim a thread owned by an exact match later in the report.
     reserved = {f["fingerprint"] for f in findings}
     for finding in findings:
         finding.update(head_sha=head_sha, url=None, delivery=None)
@@ -263,6 +263,8 @@ def publish_findings(
             existing = _previous_deletion(finding, inline, reserved)
         if existing:
             source_metadata = _metadata(existing, _FINDING_MARKER) or {}
+            if isinstance(fingerprint := source_metadata.get("fingerprint"), str):
+                reserved.add(fingerprint)
             finding.update(
                 url=_url(existing), delivery="reused",
                 placement="file" if existing.get("subject_type") == "file" else "inline",
@@ -421,7 +423,6 @@ def _prior_discussion(finding: dict, inline: list[dict], reserved: set[str]) -> 
             return None
         fingerprint = _root_fingerprint(item, finding["severity"])
         if fingerprint and fingerprint not in reserved:
-            reserved.add(fingerprint)
             return item
     return None
 

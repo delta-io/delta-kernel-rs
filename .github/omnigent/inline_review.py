@@ -107,9 +107,9 @@ The assessment is informational. Put every request, suggestion and question in f
 Use Question1, Question2, etc. for questions requiring human input. For a request about the
 PR title or description alone, add "target": "title" or "target": "description" to the
 finding. Omit target for code, file and test changes, even when the PR text mentions them.
-History IDs are advisory. Only for the same issue at the same severity on a current RIGHT
-line, copy the {PRIOR_COMMENT_LABEL} from history into
-"prior_comment_id" as a decimal string. Omit it for new or uncertain matches and PR text.
+History IDs are advisory. Copy the {PRIOR_COMMENT_LABEL} into "prior_comment_id" as a decimal
+string only for the same issue at the same severity, path and current RIGHT line as the
+prior comment. Omit it for new or uncertain matches and PR text.
 
 - findings: encode the label in the ID ({", ".join(prefix + "1" for prefix in FINDING_LABELS)}).
   Use a repository-relative path without backticks, a positive integer line and RIGHT for added

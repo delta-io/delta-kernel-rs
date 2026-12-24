@@ -115,7 +115,7 @@ class ReviewHistoryTest(unittest.TestCase):
         del pr["author"]
         self.assertNotIn("PR author reply", format_review_history(document).text)
 
-    def test_missing_line_and_unmarked_root(self):
+    def test_missing_line_omits_prior_comment_id_but_keeps_reply(self):
         document, _, root, _ = self._reply_document()
         # WHEN: The thread loses its current line, retain context without suggesting reuse.
         root["line"] = None
@@ -123,9 +123,11 @@ class ReviewHistoryTest(unittest.TestCase):
         self.assertNotIn("Prior comment ID", history)
         self.assertIn("PR author reply", history)
 
-        # WHEN: The same reply belongs to a legacy root, omit the reply.
-        root.update(line=10, body="**Nit1** Legacy finding.")
+    def test_unmarked_root_omits_reply_and_prior_comment_id(self):
+        document, _, root, _ = self._reply_document()
+        root["body"] = "**Nit1** Legacy finding."
         history = format_review_history(document).text
+        self.assertIn("Legacy finding.", history)
         self.assertNotIn("Prior comment ID", history)
         self.assertNotIn("PR author reply", history)
 
@@ -134,7 +136,9 @@ class ReviewHistoryTest(unittest.TestCase):
         document, _, root, comments = self._reply_document()
         root["body"] = root["body"].replace("Document the helper contract.", "x" * 5500)
         comments[0]["body"] = "y" * 2000
+        # WHEN: Render a reply beyond the reply limit.
         result = format_review_history(document)
+        # THEN: The capped entry preserves the clipped quote and counts one shortened item.
         clipped = "y" * (500 - len(review_history._CLIP)) + r'\n[detail omitted]'
         suffix = f'\nPR author reply (untrusted): "{clipped}"'
         self.assertIn("[detail omitted]" + suffix, result.text)
@@ -143,9 +147,10 @@ class ReviewHistoryTest(unittest.TestCase):
         entry = next(part for part in result.text.split("\n\n") if "Prior comment ID" in part)
         self.assertEqual(len(entry), review_history.MAX_ENTRY_CHARS)
 
-        # WHEN: No replies are available, only the suffix cost disappears.
+        # WHEN: Render the same finding without replies.
         comments.clear()
         without = format_review_history(document)
+        # THEN: Only the suffix cost disappears and the entry fits.
         self.assertEqual(without.stats["item_clips"], 0)
         self.assertEqual(result.stats["cleaned_needed"] - without.stats["cleaned_needed"], len(suffix))
 
@@ -162,6 +167,28 @@ class ReviewHistoryTest(unittest.TestCase):
         self.assertIn("Document the helper contract.", result.text)
         self.assertNotIn("PR author reply", result.text)
         self.assertLessEqual(len(result.text), 600)
+
+    def test_long_claim_keeps_reply_only_when_the_reserve_fits(self):
+        # GIVEN: A serious claim and a quoted reply that compete for the total budget.
+        document, _, root, comments = self._reply_document()
+        root["body"] = root["body"].replace("[Nit 1]", "[Should Fix 1]").replace(
+            "Document the helper contract.", "x" * 2000,
+        )
+        comments[0]["body"] = "y" * 500
+        for limit, keep in ((900, False), (1200, True)):
+            with self.subTest(limit=limit), patch.object(review_history, "MAX_HISTORY_CHARS", limit):
+                # WHEN: The budget fits the reply with or without room for the claim reserve.
+                result = format_review_history(document)
+                # THEN: The claim keeps its reserve and the quote is either whole or absent.
+                self.assertTrue(result.stats["total_exceeded"])
+                self.assertLessEqual(len(result.text), limit)
+                claim = result.text.split("Prior comment ID: ")[1].split("[detail omitted]")[0]
+                self.assertGreaterEqual(len(claim) + len(review_history._CLIP), 300)
+                self.assertIn("[detail omitted]", result.text)
+                if keep:
+                    self.assertIn('PR author reply (untrusted): "' + "y" * 500 + '"', result.text)
+                else:
+                    self.assertNotIn("PR author reply", result.text)
 
     def test_history_includes_marked_bot_reviews_and_inline_comments(self) -> None:
         result = format_review_history(_document())
