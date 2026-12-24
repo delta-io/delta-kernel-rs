@@ -139,8 +139,10 @@ fn scan_reads_leaf_manifests() {
     );
 }
 
+/// A data entry of a partitioned table must carry its partition tuple. The helper writes entries
+/// without one, so the scan fails closed rather than reading the file as unpartitioned.
 #[test]
-fn scan_of_partitioned_table_with_checkpoint_action_is_unsupported() {
+fn scan_of_partitioned_table_without_partition_tuples_is_rejected() {
     let engine = SyncEngine::in_memory();
     create_adaptive_metadata_table(&engine, &table_root(), &["id"]);
     let version = commit_root_manifest(
@@ -155,7 +157,7 @@ fn scan_of_partitioned_table_with_checkpoint_action_is_unsupported() {
         .unwrap();
     assert_result_error_with_message(
         scan.scan_metadata(&engine).map(|_| ()),
-        r#"partition columns: ["id"]"#,
+        "data entry at row 0 of a partitioned table has no partition tuple",
     );
 }
 
