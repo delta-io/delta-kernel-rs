@@ -215,8 +215,9 @@ impl LastCheckpointHintStats {
         )
     }
 
-    /// The sidecar writer adds one `checkpointMetadata` row after reconciliation. Pass zero
-    /// for inline V2 checkpoints because the iterator already counted that row.
+    /// For V2 checkpoints with sidecars, the writer adds one `checkpointMetadata` row to the
+    /// checkpoint root after reconciliation. For inline V2 checkpoints, the reconciliation
+    /// iterator already counts that row.
     fn from_reconciliation_state_with_checkpoint_metadata(
         state: ActionReconciliationIteratorState,
         size_in_bytes: u64,
