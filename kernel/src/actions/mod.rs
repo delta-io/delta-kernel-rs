@@ -2087,7 +2087,7 @@ pub(crate) struct CheckpointMetadata {
 
 impl CheckpointMetadata {
     /// Builds the metadata row after writing the sidecars. The byte total must fit a signed Long.
-    pub(crate) fn for_sidecar_root(
+    pub(crate) fn with_sidecar_tags(
         version: i64,
         num_adds: i64,
         num_removes: i64,
@@ -2278,7 +2278,7 @@ mod tests {
         let num_adds = 3;
         let num_removes = 2;
         let metadata = |adds, removes, bytes| {
-            CheckpointMetadata::for_sidecar_root(
+            CheckpointMetadata::with_sidecar_tags(
                 7, /* version */
                 adds, removes, bytes, /* schema_json */ None,
             )

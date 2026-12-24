@@ -771,7 +771,7 @@ impl CheckpointWriter {
             .iter()
             .try_fold(0u64, |acc, (_, m)| acc.checked_add(m.size))
             .ok_or_else(|| KernelError::internal_error("sidecar sizes sum overflowed u64"))?;
-        let checkpoint_metadata = CheckpointMetadata::for_sidecar_root(
+        let checkpoint_metadata = CheckpointMetadata::with_sidecar_tags(
             self.version,
             iter_state.add_actions_count(),
             iter_state.remove_actions_count(),
