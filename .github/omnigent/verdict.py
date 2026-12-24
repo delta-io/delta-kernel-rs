@@ -702,7 +702,7 @@ def verify(repo, number, head, base):
         and not (c["id"].startswith("conversation-") and ai_finding(c, trusted))
     ]
     failure = assess({**discussion, "comments": feedback},
-                     Path("/tmp/github_pr_diff.txt").read_text())
+                     Path(os.environ.get("PR_DIFF_PATH", "/tmp/github_pr_diff.txt")).read_text())
     if failure:
         return withhold(head, *failure)
     result = fingerprint(discussion)
