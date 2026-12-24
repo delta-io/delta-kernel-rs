@@ -7,12 +7,13 @@ use std::sync::Arc;
 
 use tracing::{debug, error, instrument};
 
-use super::{IncrementalReplay, PreparedSnapshot, Snapshot};
+use super::{IncrementalCrcBase, IncrementalReplay, PreparedSnapshot, Snapshot};
 use crate::log_segment::{LogSegment, PmResolution, validate_end_version};
 use crate::log_segment_files::{CheckpointHandling, LogSegmentFiles};
 use crate::metrics::{
-    SnapshotLoadMetricContext, emit_log_segment_load, emit_log_segment_load_failure,
-    emit_protocol_metadata_load, emit_protocol_metadata_load_failure,
+    ProtocolMetadataSource, SnapshotLoadMetricContext, emit_log_segment_load,
+    emit_log_segment_load_failure, emit_protocol_metadata_load,
+    emit_protocol_metadata_load_failure,
 };
 use crate::path::ParsedLogPath;
 use crate::table_configuration::TableConfiguration;
@@ -336,11 +337,17 @@ impl Snapshot {
         )?;
 
         tracing::Span::current().record("version", table_configuration.version());
-        let crc = Self::validate_configuration_and_crc(
+        let incremental_base = crc_at_version
+            .as_ref()
+            .filter(|(_, source)| *source == ProtocolMetadataSource::CrcAdvancedByReplay)
+            .and(base_crc.as_ref())
+            .map(|base| IncrementalCrcBase::from(base.as_ref()));
+        let mut crc = Self::validate_configuration_and_crc(
             combined_log_segment,
             &table_configuration,
             crc_at_version.map(|(crc, _)| crc).or(base_crc),
         )?;
+        crc.incremental_base = incremental_base;
         let log_segment = current_segment
             .take()
             .ok_or_else(|| KernelError::internal_error("Missing prepared log segment"))?;

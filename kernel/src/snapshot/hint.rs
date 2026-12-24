@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
 
+use super::snapshot_crc::IncrementalCrcBase;
 use crate::actions::{Metadata, Protocol};
 use crate::checkpoint::SelectedCheckpointType;
 use crate::crc::Crc;
@@ -103,6 +104,7 @@ pub(crate) struct SnapshotHint {
     ///
     /// This may have been advanced from an older `latest_crc_file`.
     crc: Option<Arc<Crc>>,
+    incremental_base: Option<IncrementalCrcBase>,
     /// Whether `version` was established as latest when the hint was captured.
     freshness: SnapshotHintFreshness,
     /// The spec of the checkpoint selected from `log_segment_files`, when the hint's source knew
@@ -186,6 +188,7 @@ impl SnapshotHint {
             metadata,
             last_checkpoint_hint,
             crc,
+            incremental_base: None,
             freshness,
             checkpoint_type,
         })
@@ -289,6 +292,7 @@ impl SnapshotHint {
             metadata: snapshot.table_configuration().metadata().clone(),
             last_checkpoint_hint: last_checkpoint_hint.cloned(),
             crc: snapshot.crc_at_version().cloned(),
+            incremental_base: snapshot.crc.incremental_base,
             checkpoint_type: snapshot.known_checkpoint_type(),
             freshness: if snapshot.is_built_as_latest() {
                 SnapshotHintFreshness::Latest
@@ -353,6 +357,7 @@ impl SnapshotHint {
             metadata,
             last_checkpoint_hint,
             crc,
+            incremental_base,
             freshness,
             checkpoint_type,
         } = *self;
@@ -427,6 +432,7 @@ impl SnapshotHint {
             built_as_latest,
             false, /* skipped_new_checkpoints */
         )?;
+        snapshot.crc.incremental_base = incremental_base;
         snapshot.retained_checkpoint_type = checkpoint_type;
         Ok(snapshot.into())
     }
