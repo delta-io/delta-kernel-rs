@@ -6,7 +6,8 @@ use std::io::Write;
 
 use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use delta_kernel::engine::sync::SyncEngine;
-use delta_kernel::schema::{ArrayType, DataType, MapType, StructField, StructType};
+use delta_kernel::plans::ir::nodes::Operator;
+use delta_kernel::schema::{ArrayType, DataType, MapType, StructField, StructType, schema};
 use delta_kernel::{Engine, Operation, Snapshot};
 use peak_alloc::PeakAlloc;
 use serde_json::json;
@@ -33,7 +34,7 @@ enum Layout {
 
 fn schema(columns: usize) -> StructType {
     if columns == 1 {
-        return StructType::try_new([StructField::nullable("id", DataType::LONG)]).unwrap();
+        return schema! { nullable "id": LONG };
     }
     assert_eq!(columns, 700);
     let nested = DataType::try_struct_type(
@@ -234,9 +235,12 @@ fn native_memory() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(snapshot.schema().num_fields(), columns);
 
         // WHEN: dropping the snapshot releases its private allocations.
+        // Allocations that outlive the snapshot are excluded.
         let live = ALLOC.current_usage();
         drop(snapshot);
-        let retained = live - ALLOC.current_usage();
+        let retained = live
+            .checked_sub(ALLOC.current_usage())
+            .unwrap_or_else(|| panic!("{name}: usage grew while dropping the snapshot"));
 
         // WHEN: build and encode the metadata scan plan on a fresh, already loaded snapshot.
         let snapshot = load()?;
@@ -245,10 +249,27 @@ fn native_memory() -> Result<(), Box<dyn std::error::Error>> {
         {
             let scan = snapshot.scan_builder().build()?;
             let plan = scan.declarative_metadata_scan_plan(&engine)?.unwrap();
+            // A current allFiles CRC supplies the only row without reading the log.
+            // Falling back to JSON replay can still fit under the memory ceiling.
+            if crc == Crc::AllFiles {
+                let mut sources = plan
+                    .nodes
+                    .iter()
+                    .filter(|node| node.inputs.is_empty())
+                    .map(|node| &node.op);
+                assert!(
+                    matches!(sources.next(), Some(Operator::Values(v)) if v.rows.len() == 1)
+                        && sources.next().is_none(),
+                    "{name}: expected one inline file from the CRC"
+                );
+            }
             let bytes = Operation::QueryPlan(plan).to_proto_bytes();
             assert!(!bytes.is_empty());
         }
-        let peak = ALLOC.peak_usage() - baseline;
+        let peak = ALLOC
+            .peak_usage()
+            .checked_sub(baseline)
+            .unwrap_or_else(|| panic!("{name}: planning peak below baseline"));
 
         // THEN: retained snapshot bytes and incremental planning peak stay within budget.
         println!("{name}: {retained} retained bytes, {peak} peak planning bytes");
