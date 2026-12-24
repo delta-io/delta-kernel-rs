@@ -12,9 +12,9 @@ const NANOS_PER_SECOND: i128 = MICROS_PER_SECOND as i128 * NANOS_PER_MICROSECOND
 
 /// Why a retention interval could not be parsed.
 ///
-/// Snapshot construction, CREATE, and ALTER return this diagnostic through
+/// Snapshot construction, CREATE, and ALTER return interval validation failures through
 /// [`crate::KernelError::ParseIntervalError`].
-#[derive(thiserror::Error, Debug, PartialEq, Eq)]
+#[derive(Clone, thiserror::Error, Debug, PartialEq, Eq)]
 pub enum ParseIntervalError {
     /// The input string is not a valid interval
     #[error("'{0}' is not an interval")]

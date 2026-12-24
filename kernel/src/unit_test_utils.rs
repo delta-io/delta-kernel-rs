@@ -3,8 +3,10 @@ pub(crate) mod plans;
 pub(crate) mod recording_reads;
 pub(crate) mod shaped_parquet;
 
+use std::any::type_name;
 use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::error::Error as StdError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,7 +47,7 @@ use crate::table_features::{
     ColumnMappingMode, FeatureType, TABLE_FEATURES_MIN_READER_VERSION,
     TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
 };
-use crate::table_properties::COLUMN_MAPPING_MODE;
+use crate::table_properties::{COLUMN_MAPPING_MODE, TablePropertyError};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::table_properties::{
     ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_NATIVE_V4, ENABLE_IN_COMMIT_TIMESTAMPS,
@@ -54,8 +56,41 @@ use crate::table_properties::{
 use crate::transaction::create_table::create_table;
 use crate::transaction::{BASE_ADD_FILES_SCHEMA, CreateTable, Transaction};
 use crate::{
-    Engine, EngineData, FileMeta, KernelError, KernelResult, Result, Snapshot, SnapshotRef, Version,
+    Engine, EngineData, Error, FileMeta, KernelError, KernelResult, Result, Snapshot, SnapshotRef,
+    Version,
 };
+
+/// Checks the public property error envelope and returns its typed input context.
+pub(crate) fn assert_table_property_error<E: StdError + 'static>(
+    error: &Error,
+) -> &TablePropertyError {
+    let Error::Kernel(kernel_error) = error else {
+        panic!("expected a kernel property error, got {error:?}");
+    };
+    let KernelError::InvalidTableProperty { source } = kernel_error.without_backtrace() else {
+        panic!("expected InvalidTableProperty, got {error:?}");
+    };
+    let context = source.downcast_ref::<TablePropertyError>().unwrap();
+    assert_error_source::<E>(context.source.as_ref());
+    context
+}
+
+/// Finds a typed diagnostic in an error's original source chain.
+pub(crate) fn assert_error_source<'a, E: StdError + 'static>(
+    error: &'a (dyn StdError + 'static),
+) -> &'a E {
+    let mut source = Some(error);
+    while let Some(error) = source {
+        if let Some(typed) = error.downcast_ref::<E>() {
+            return typed;
+        }
+        source = error.source();
+    }
+    panic!(
+        "missing diagnostic source {} in {error:?}",
+        type_name::<E>()
+    );
+}
 
 /// Parses `path` (a full URL string) into a [`ParsedLogPath`] with zero size, for building
 /// synthetic log-file listings in tests.
