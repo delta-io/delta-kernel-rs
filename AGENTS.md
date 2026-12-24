@@ -60,6 +60,9 @@ API details.
 - **Bad:** Replace the module explanation with "See the user guide" because it discusses multiple
   APIs.
 
+Follow the [operation support matrix policy](docs/user-guide/README.md#operation-support-matrix) for
+compatibility documentation and its maintenance requirements.
+
 ## Build & Test Commands
 
 > **`integration-tests` is a separate workspace.** Root `--workspace` commands do not
