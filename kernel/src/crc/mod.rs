@@ -7,8 +7,8 @@
 //! [`Crc`] holds the in-memory state using shapes that make kernel queries easy: typed
 //! state enums (`FileStatsState`, `DomainMetadataState`, `SetTransactionState`) and `HashMap`s
 //! keyed by id, instead of the flat scalars and arrays of the on-disk format. It deserializes the
-//! on-disk JSON through the private `CrcRaw` serde intermediate. Serialization omits
-//! version-specific fields that incremental replay does not reconstruct.
+//! on-disk JSON through the private `CrcRaw` serde intermediate. Serialization omits `txnId` and
+//! `allFiles`, and writes the deletion vector statistics only when the `Crc` carries them.
 //!
 //! [CRC file]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#version-checksum-file
 
@@ -263,12 +263,16 @@ struct CrcRaw {
     domain_metadata: Option<Vec<DomainMetadata>>,
     #[serde(default, skip_serializing)]
     all_files: Option<Vec<Add>>,
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     num_deleted_records_opt: Option<i64>,
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     num_deletion_vectors_opt: Option<i64>,
-    #[serde(default, skip_serializing)]
-    deleted_record_counts_histogram_opt: Option<DeletedRecordCountsHistogramRaw>,
+    #[serde(
+        default,
+        deserialize_with = "de_validated_deleted_record_counts_histogram",
+        skip_serializing_if = "Option::is_none"
+    )]
+    deleted_record_counts_histogram_opt: Option<DeletedRecordCountsHistogram>,
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_manifest_commit: Option<LastManifestCommit>,
@@ -346,9 +350,7 @@ impl Crc {
             raw.all_files,
             raw.num_deleted_records_opt,
             raw.num_deletion_vectors_opt,
-            raw.deleted_record_counts_histogram_opt
-                .map(TryInto::try_into)
-                .transpose()?,
+            raw.deleted_record_counts_histogram_opt,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             raw.last_manifest_commit,
         )
@@ -386,9 +388,9 @@ impl TryFrom<&Crc> for CrcRaw {
                 DomainMetadataState::Partial(_) => None,
             },
             all_files: None,
-            num_deleted_records_opt: None,
-            num_deletion_vectors_opt: None,
-            deleted_record_counts_histogram_opt: None,
+            num_deleted_records_opt: crc.num_deleted_records_opt,
+            num_deletion_vectors_opt: crc.num_deletion_vectors_opt,
+            deleted_record_counts_histogram_opt: crc.deleted_record_counts_histogram_opt.clone(),
             file_size_histogram: stats.file_size_histogram.clone(),
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit: crc.last_manifest_commit_opt.clone(),
@@ -430,6 +432,19 @@ where
         }
         None => Ok(None),
     }
+}
+
+/// Deserializes an `Option<DeletedRecordCountsHistogram>` from a CRC JSON file with validation.
+fn de_validated_deleted_record_counts_histogram<'de, D>(
+    deserializer: D,
+) -> KernelResult<Option<DeletedRecordCountsHistogram>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<DeletedRecordCountsHistogramRaw>::deserialize(deserializer)?
+        .map(TryInto::try_into)
+        .transpose()
+        .map_err(serde::de::Error::custom)
 }
 
 impl Crc {
@@ -518,17 +533,48 @@ impl Crc {
             }
         }
 
+        let num_files = self
+            .file_stats_state
+            .file_stats()
+            .map(|stats| stats.num_files);
+        if let (Some(num_deletion_vectors), Some(num_files)) =
+            (self.num_deletion_vectors_opt, num_files)
+            && num_deletion_vectors > num_files
+        {
+            return Err(KernelError::generic(format!(
+                "CRC numDeletionVectorsOpt {num_deletion_vectors} exceeds numFiles {num_files}"
+            )));
+        }
+        if self.num_deletion_vectors_opt == Some(0)
+            && self
+                .num_deleted_records_opt
+                .is_some_and(|records| records > 0)
+        {
+            return Err(KernelError::generic(
+                "CRC has positive numDeletedRecordsOpt but zero numDeletionVectorsOpt",
+            ));
+        }
         if let Some(histogram) = &self.deleted_record_counts_histogram_opt {
-            let expected_files = self
-                .file_stats_state
-                .file_stats()
-                .map(|stats| stats.num_files);
-            if let Some(expected) = expected_files {
+            if let Some(expected) = num_files {
                 validate_sum(
                     "deletedRecordCountsHistogram file count",
                     &histogram.deleted_record_counts,
                     expected,
                 )?;
+            }
+            // Bin 0 also holds files without a DV, so only the other bins are bounded.
+            if let Some(num_deletion_vectors) = self.num_deletion_vectors_opt {
+                let files_with_deleted_records = checked_sum(
+                    "deletedRecordCountsHistogram file count",
+                    histogram.deleted_record_counts.iter().skip(1).copied(),
+                )?;
+                if files_with_deleted_records > num_deletion_vectors {
+                    return Err(KernelError::generic(format!(
+                        "CRC deletedRecordCountsHistogramOpt has {files_with_deleted_records} \
+                         files with deleted records but numDeletionVectorsOpt is \
+                         {num_deletion_vectors}"
+                    )));
+                }
             }
         }
 
@@ -640,7 +686,8 @@ fn checked_sum(name: &str, mut values: impl Iterator<Item = i64>) -> KernelResul
 /// Bin 9: [2147483647, inf) (files with 2,147,483,647 or more deleted records)
 ///
 /// [DeletedRecordCountsHistogram]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deleted-record-counts-histogram-schema
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeletedRecordCountsHistogram {
     /// Array of size 10 where each element represents the count of files falling into a specific
     /// deletion count range.
@@ -1372,9 +1419,62 @@ mod tests {
     }
 
     #[rstest]
+    #[case::more_deletion_vectors_than_files(2, Some(3), Some(3), None, "exceeds numFiles")]
+    #[case::deleted_records_without_deletion_vectors(
+        2,
+        Some(1),
+        Some(0),
+        None,
+        "zero numDeletionVectorsOpt"
+    )]
+    #[case::histogram_exceeds_deletion_vectors(
+        2,
+        Some(20),
+        Some(1),
+        Some([0, 1, 1, 0, 0, 0, 0, 0, 0, 0]),
+        "files with deleted records"
+    )]
+    fn inconsistent_deletion_vector_stats_are_rejected_on_read_and_write(
+        #[case] num_files: i64,
+        #[case] num_deleted_records: Option<i64>,
+        #[case] num_deletion_vectors: Option<i64>,
+        #[case] histogram: Option<[i64; 10]>,
+        #[case] message: &str,
+    ) {
+        let crc = Crc {
+            protocol: valid_protocol(),
+            file_stats_state: FileStatsState::Complete(
+                FileStats::try_new(num_files, 10, None).unwrap(),
+            ),
+            num_deleted_records_opt: num_deleted_records,
+            num_deletion_vectors_opt: num_deletion_vectors,
+            deleted_record_counts_histogram_opt: histogram
+                .map(|bins| DeletedRecordCountsHistogram::try_new(bins.to_vec()).unwrap()),
+            ..Default::default()
+        };
+        let error = serde_json::to_value(&crc).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+
+        let mut json: serde_json::Value =
+            serde_json::from_str(&crc_json_with_counts(10, num_files, 1, 1)).unwrap();
+        if let Some(value) = num_deleted_records {
+            json["numDeletedRecordsOpt"] = value.into();
+        }
+        if let Some(value) = num_deletion_vectors {
+            json["numDeletionVectorsOpt"] = value.into();
+        }
+        if let Some(bins) = histogram {
+            json["deletedRecordCountsHistogramOpt"] =
+                serde_json::json!({"deletedRecordCounts": bins});
+        }
+        let error = Crc::try_from_json_bytes(json.to_string().as_bytes(), 0).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+
+    #[rstest]
     #[case::file_count("numFiles", 2, 5, None, None)]
     #[case::table_size("tableSizeBytes", 1, 6, None, None)]
-    #[case::deleted_records("numDeletedRecordsOpt", 1, 5, Some(1), Some(0))]
+    #[case::deleted_records("numDeletedRecordsOpt", 1, 5, Some(1), None)]
     #[case::deletion_vectors("numDeletionVectorsOpt", 1, 5, Some(0), Some(1))]
     fn de_all_files_aggregates_are_validated(
         #[case] message: &str,
@@ -1564,7 +1664,7 @@ mod tests {
     }
 
     #[test]
-    fn ser_does_not_emit_newly_read_extended_fields() {
+    fn ser_emits_dv_stats_but_not_txn_id_or_all_files() {
         let crc = Crc {
             protocol: valid_protocol(),
             file_stats_state: FileStatsState::Complete(FileStats::try_new(1, 5, None).unwrap()),
@@ -1583,18 +1683,86 @@ mod tests {
         };
 
         let json = serde_json::to_value(crc).unwrap();
-        for field in [
-            "txnId",
-            "allFiles",
-            "numDeletedRecordsOpt",
-            "numDeletionVectorsOpt",
-            "deletedRecordCountsHistogramOpt",
-        ] {
+        for field in ["txnId", "allFiles"] {
             assert!(
                 json.get(field).is_none(),
                 "unexpected field {field}: {json}"
             );
         }
+        for field in [
+            "numDeletedRecordsOpt",
+            "numDeletionVectorsOpt",
+            "deletedRecordCountsHistogramOpt",
+        ] {
+            assert!(json.get(field).is_some(), "missing field {field}: {json}");
+        }
+    }
+
+    #[rstest]
+    #[case::known_zero(Some(0), Some(0))]
+    #[case::populated(Some(7), Some(2))]
+    #[case::unpaired(Some(7), None)]
+    #[case::unknown(None, None)]
+    fn deletion_vector_totals_round_trip_through_serde(
+        #[case] num_deleted_records: Option<i64>,
+        #[case] num_deletion_vectors: Option<i64>,
+    ) {
+        let crc = Crc {
+            protocol: valid_protocol(),
+            file_stats_state: FileStatsState::Complete(FileStats::try_new(2, 10, None).unwrap()),
+            num_deleted_records_opt: num_deleted_records,
+            num_deletion_vectors_opt: num_deletion_vectors,
+            ..Default::default()
+        };
+
+        let json = serde_json::to_value(&crc).unwrap();
+        assert_eq!(
+            json.get("numDeletedRecordsOpt")
+                .map(|v| v.as_i64().unwrap()),
+            num_deleted_records
+        );
+        assert_eq!(
+            json.get("numDeletionVectorsOpt")
+                .map(|v| v.as_i64().unwrap()),
+            num_deletion_vectors
+        );
+        let read = Crc::try_from_json_bytes(json.to_string().as_bytes(), 0).unwrap();
+        assert_eq!(read.num_deleted_records(), num_deleted_records);
+        assert_eq!(read.num_deletion_vectors(), num_deletion_vectors);
+    }
+
+    #[rstest]
+    #[case::spans_bins(3, 15, 2, [1, 1, 1, 0, 0, 0, 0, 0, 0, 0])]
+    #[case::zero_cardinality_deletion_vector(2, 0, 1, [2, 0, 0, 0, 0, 0, 0, 0, 0, 0])]
+    fn deleted_record_histogram_round_trips_through_serde(
+        #[case] num_files: i64,
+        #[case] num_deleted_records: i64,
+        #[case] num_deletion_vectors: i64,
+        #[case] bins: [i64; 10],
+    ) {
+        let crc = Crc {
+            protocol: valid_protocol(),
+            file_stats_state: FileStatsState::Complete(
+                FileStats::try_new(num_files, 10, None).unwrap(),
+            ),
+            num_deleted_records_opt: Some(num_deleted_records),
+            num_deletion_vectors_opt: Some(num_deletion_vectors),
+            deleted_record_counts_histogram_opt: Some(
+                DeletedRecordCountsHistogram::try_new(bins.to_vec()).unwrap(),
+            ),
+            ..Default::default()
+        };
+
+        let json = serde_json::to_value(&crc).unwrap();
+        assert_eq!(
+            json["deletedRecordCountsHistogramOpt"],
+            serde_json::json!({"deletedRecordCounts": bins})
+        );
+        let read = Crc::try_from_json_bytes(json.to_string().as_bytes(), 0).unwrap();
+        assert_eq!(
+            read.deleted_record_counts_histogram_opt,
+            crc.deleted_record_counts_histogram_opt
+        );
     }
 
     #[rstest]
