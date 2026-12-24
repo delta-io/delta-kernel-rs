@@ -1,12 +1,13 @@
 //! Streams the file-action diff between two table versions. See
 //! [`IncrementalScanBuilder`] for the entry point.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
+use tracing::warn;
 use url::Url;
 
-use crate::engine_data::{FilteredEngineData, GetData, RowVisitor};
+use crate::engine_data::{FilteredEngineData, GetData, RowVisitor, TypedGetData as _};
 use crate::expressions::{ColumnName, column_name};
 use crate::log_replay::{FileActionDeduplicator, FileActionInfo, FileActionKey};
 use crate::scan::data_skipping::DataSkippingFilter;
@@ -203,7 +204,7 @@ impl IncrementalScanBuilder {
             add_skipping,
             seen_file_keys: HashSet::new(),
             live_adds: HashSet::new(),
-            removes: HashSet::new(),
+            removes: TrackedRemoves::default(),
             errored: false,
             dv_normalization_root: self
                 .target_snapshot
@@ -290,7 +291,7 @@ pub struct IncrementalScanStream {
     add_skipping: AddSkipping,
     seen_file_keys: HashSet<FileActionKey>,
     live_adds: HashSet<FileActionKey>,
-    removes: HashSet<FileActionKey>,
+    removes: TrackedRemoves,
     errored: bool,
     /// Table root for normalizing paths. `Some` iff adaptiveMetadata is enabled.
     dv_normalization_root: Option<Url>,
@@ -330,8 +331,8 @@ impl Iterator for IncrementalScanStream {
 }
 
 impl IncrementalScanStream {
-    /// Drain any unread batches, then return the live file-key sets without applying
-    /// cross-snapshot dedup. Consumers can intersect these against whatever base
+    /// Drain any unread batches, then return the live file-key sets and per-Remove stats
+    /// without applying cross-snapshot dedup. Consumers can intersect these against whatever base
     /// data structure they prefer.
     ///
     /// # Errors
@@ -357,11 +358,13 @@ impl IncrementalScanStream {
         for item in self.by_ref() {
             item?;
         }
+        let (removes, remove_stats) = self.removes.into_keys_and_stats();
         Ok(IncrementalScanSummary {
             base_version: self.base_version,
             target_version: self.target_version,
             live_adds: self.live_adds,
-            removes: self.removes,
+            removes,
+            remove_stats,
         })
     }
 
@@ -423,6 +426,7 @@ impl IncrementalScanStream {
             target_version: summary.target_version,
             duplicate_adds,
             removes: summary.removes,
+            remove_stats: summary.remove_stats,
         })
     }
 
@@ -457,6 +461,7 @@ impl IncrementalScanStream {
             target_version: summary.target_version,
             duplicate_adds,
             removes: summary.removes,
+            remove_stats: summary.remove_stats,
         })
     }
 
@@ -520,7 +525,7 @@ impl std::fmt::Debug for IncrementalScanStream {
     }
 }
 
-/// Live file-key sets without cross-snapshot classification, returned by
+/// Live file-key sets and per-Remove stats without cross-snapshot classification, returned by
 /// [`IncrementalScanStream::into_summary`].
 ///
 /// Each set element is a [`FileActionKey`] of `(path, dv_unique_id)`. Consumers should match
@@ -546,13 +551,29 @@ pub struct IncrementalScanSummary {
     /// File keys of Remove actions in `(base_version, target_version]`, deduped
     /// first-seen-wins by `(path, dv_unique_id)`.
     pub removes: HashSet<FileActionKey>,
+    /// Per-file stats for [`Self::removes`].
+    pub remove_stats: HashMap<FileActionKey, RemoveFileStats>,
+}
+
+/// File stats for one Remove action, read from the Remove's optional `stats` JSON and its
+/// deletion-vector descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RemoveFileStats {
+    /// `numRecords` minus deletion-vector cardinality. `None` if the Remove has no usable
+    /// `numRecords`, or if the cardinality is negative or larger than `numRecords`.
+    pub live_records: Option<u64>,
+    /// An older Add in the range has the same key. Usually the file was created in the range,
+    /// but a file that was already in the table at the base version and was re-added with the
+    /// same key is flagged too.
+    pub added_in_range: bool,
 }
 
 /// Eager output of [`IncrementalScanStream::into_listing`]: the buffered Add
 /// batches plus the summary (no cross-snapshot classification).
 #[non_exhaustive]
 pub struct IncrementalListing {
-    /// Live Add and Remove file-key sets for the range.
+    /// Live Add and Remove file-key sets and per-Remove stats for the range.
     pub summary: IncrementalScanSummary,
     /// All live Add batches in descending commit-version order. One entry per source
     /// commit batch that produced any live Adds.
@@ -591,6 +612,8 @@ pub struct IncrementalScanSummaryAgainstBase {
     /// File keys of Remove actions in the range. Consumers must union this with
     /// `duplicate_adds` when masking the base.
     pub removes: HashSet<FileActionKey>,
+    /// Per-file stats for [`Self::removes`].
+    pub remove_stats: HashMap<FileActionKey, RemoveFileStats>,
 }
 
 /// Eager output of [`IncrementalScanStream::into_listing_against_base_iter`] (or its
@@ -613,6 +636,44 @@ impl std::fmt::Debug for IncrementalListingAgainstBase {
     }
 }
 
+/// The one field read from a Remove action's `stats` JSON.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoveStats {
+    num_records: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+struct TrackedRemoves {
+    by_key: HashMap<FileActionKey, RemoveFileStats>,
+}
+
+impl TrackedRemoves {
+    fn insert(&mut self, key: FileActionKey, stats: RemoveFileStats) {
+        self.by_key.insert(key, stats);
+    }
+
+    fn mark_added_in_range(&mut self, key: &FileActionKey) {
+        if let Some(stats) = self.by_key.get_mut(key) {
+            stats.added_in_range = true;
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    fn into_keys_and_stats(
+        self,
+    ) -> (
+        HashSet<FileActionKey>,
+        HashMap<FileActionKey, RemoveFileStats>,
+    ) {
+        let keys = self.by_key.keys().cloned().collect();
+        (keys, self.by_key)
+    }
+}
+
 /// Visit one commit-batch, updating dedup state and accumulators. Returns the filtered Add
 /// rows for this batch, or `None` if no Adds survived dedup (and skipping) in this batch.
 ///
@@ -628,7 +689,7 @@ fn process_batch(
     add_skipping: &AddSkipping,
     seen_file_keys: &mut HashSet<FileActionKey>,
     live_adds: &mut HashSet<FileActionKey>,
-    removes: &mut HashSet<FileActionKey>,
+    removes: &mut TrackedRemoves,
     dv_normalization_root: Option<Url>,
 ) -> KernelResult<Option<FilteredEngineData>> {
     let row_count = batch.len();
@@ -679,7 +740,9 @@ const ADD_SIZE_INDEX: usize = 1;
 const ADD_DV_START_INDEX: usize = 2; // .storageType, .pathOrInlineDv, .offset
 const REMOVE_PATH_INDEX: usize = 5;
 const REMOVE_DV_START_INDEX: usize = 6; // .storageType, .pathOrInlineDv, .offset
-const NUM_GETTERS: usize = 9; // 5 add + 4 remove columns
+const REMOVE_DV_CARDINALITY_INDEX: usize = 9;
+const REMOVE_STATS_INDEX: usize = 10;
+const NUM_GETTERS: usize = 11; // 5 add + 6 remove columns
 
 // We share `FileActionDeduplicator` with the scan path but not `AddRemoveDedupVisitor`:
 // that visitor is wired to scan-only state (`StateInfo`, `ScanMetrics`, per-row transform
@@ -695,7 +758,7 @@ struct IncrementalDedupVisitor<'a, 'seen> {
     keep_add: &'a [bool],
     adds_sel: &'a mut [bool],
     live_adds: &'a mut HashSet<FileActionKey>,
-    removes: &'a mut HashSet<FileActionKey>,
+    removes: &'a mut TrackedRemoves,
 }
 
 impl RowVisitor for IncrementalDedupVisitor<'_, '_> {
@@ -718,6 +781,8 @@ impl RowVisitor for IncrementalDedupVisitor<'_, '_> {
                 (STRING, column_name!("remove.deletionVector.storageType")),
                 (STRING, column_name!("remove.deletionVector.pathOrInlineDv")),
                 (INTEGER, column_name!("remove.deletionVector.offset")),
+                (LONG, column_name!("remove.deletionVector.cardinality")),
+                (STRING, column_name!("remove.stats")),
             ];
             let (types, names) = columns.into_iter().unzip();
             (names, types).into()
@@ -746,6 +811,11 @@ impl RowVisitor for IncrementalDedupVisitor<'_, '_> {
             // removed earlier in the range (later chronologically, since we read newest
             // first) must not leak through.
             if self.deduplicator.check_and_record_seen(key.clone()) {
+                // An older Add of a removed key is in the range. Usually the file was created
+                // here, but a base file re-added with the same key also matches.
+                if is_add {
+                    self.removes.mark_added_in_range(&key);
+                }
                 continue;
             }
 
@@ -758,7 +828,28 @@ impl RowVisitor for IncrementalDedupVisitor<'_, '_> {
                     self.live_adds.insert(key);
                 }
             } else {
-                self.removes.insert(key);
+                let num_records = getters[REMOVE_STATS_INDEX]
+                    .get_opt(i, "remove.stats")?
+                    .and_then(|stats: &str| serde_json::from_str::<RemoveStats>(stats).ok())
+                    .and_then(|stats| stats.num_records);
+                let cardinality: Option<i64> = getters[REMOVE_DV_CARDINALITY_INDEX]
+                    .get_opt(i, "remove.deletionVector.cardinality")?;
+                let deleted = u64::try_from(cardinality.unwrap_or(0)).ok();
+                if deleted.is_none() {
+                    warn!(
+                        "Negative deletion vector cardinality {cardinality:?} on Remove of {}",
+                        key.path()
+                    );
+                }
+                self.removes.insert(
+                    key,
+                    RemoveFileStats {
+                        live_records: num_records
+                            .zip(deleted)
+                            .and_then(|(n, deleted)| n.checked_sub(deleted)),
+                        added_in_range: false,
+                    },
+                );
             }
         }
 

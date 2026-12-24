@@ -395,11 +395,136 @@ async fn dv_update_remove_no_dv_add_with_dv() -> Result<(), Box<dyn std::error::
         1,
         "the new DV-bearing Add survives; the old no-DV Add is cancelled"
     );
+    let removed = key("X.parquet");
     assert!(
-        listing.summary.removes.contains(&key("X.parquet")),
+        listing.summary.removes.contains(&removed),
         "the no-DV Remove survives in `removes` (key `(X, NULL)`)"
     );
+    assert!(listing.summary.remove_stats[&removed].added_in_range);
 
+    Ok(())
+}
+
+// === Remove file stats ===
+
+fn remove_with_stats(path: &str, stats: Option<&str>, dv_cardinality: Option<i64>) -> String {
+    let mut remove = serde_json::json!({
+        "path": path,
+        "deletionTimestamp": 1700000000000i64,
+        "dataChange": true,
+        "deletionVector": null,
+    });
+    if let Some(stats) = stats {
+        remove["stats"] = serde_json::json!(stats);
+    }
+    if let Some(cardinality) = dv_cardinality {
+        remove["deletionVector"] = serde_json::json!({
+            "storageType": "u",
+            "pathOrInlineDv": "abc",
+            "offset": 1,
+            "sizeInBytes": 10,
+            "cardinality": cardinality,
+        });
+    }
+    serde_json::json!({ "remove": remove }).to_string()
+}
+
+#[rstest]
+#[case::stats_and_dv(
+    Some(r#"{"numRecords":42}"#),
+    Some(3),
+    key_with_dv("f.parquet", "uabc@1"),
+    Some(39)
+)]
+#[case::no_stats(None, None, key("f.parquet"), None)]
+#[case::malformed_stats(Some("not json"), None, key("f.parquet"), None)]
+#[case::stats_without_num_records(Some(r#"{"minValues":{}}"#), None, key("f.parquet"), None)]
+#[case::negative_dv_cardinality(
+    Some(r#"{"numRecords":42}"#),
+    Some(-1),
+    key_with_dv("f.parquet", "uabc@1"),
+    None
+)]
+#[case::dv_cardinality_equals_num_records(
+    Some(r#"{"numRecords":2}"#),
+    Some(2),
+    key_with_dv("f.parquet", "uabc@1"),
+    Some(0)
+)]
+#[case::dv_cardinality_exceeds_num_records(
+    Some(r#"{"numRecords":2}"#),
+    Some(5),
+    key_with_dv("f.parquet", "uabc@1"),
+    None
+)]
+#[tokio::test]
+async fn remove_stats_live_records_from_num_records(
+    #[case] stats: Option<&str>,
+    #[case] dv_cardinality: Option<i64>,
+    #[case] expected_key: FileActionKey,
+    #[case] expected_live_records: Option<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (storage, engine, table_url) = setup_test();
+    let table_root = table_url.as_str();
+    add_commit(table_root, storage.as_ref(), 0, ACTION_METADATA.to_string()).await?;
+    add_commit(
+        table_root,
+        storage.as_ref(),
+        1,
+        remove_with_stats("f.parquet", stats, dv_cardinality),
+    )
+    .await?;
+
+    let target = Snapshot::builder_for(table_url)
+        .at_version(1)
+        .build(engine.as_ref())?;
+    let listing = unwrap_listing(target.incremental_scan_builder(0).build(engine.as_ref())?);
+
+    assert_eq!(
+        listing.summary.remove_stats[&expected_key].live_records,
+        expected_live_records
+    );
+    Ok(())
+}
+
+// A DV replacement is a different key, so the pre-range file is not `added_in_range`.
+#[tokio::test]
+async fn remove_stats_mark_files_added_in_range() -> Result<(), Box<dyn std::error::Error>> {
+    let (storage, engine, table_url) = setup_test();
+    let table_root = table_url.as_str();
+    add_commit(table_root, storage.as_ref(), 0, ACTION_METADATA.to_string()).await?;
+    add_commit(table_root, storage.as_ref(), 1, add_no_dv("base.parquet")).await?;
+    let v2_actions = [
+        add_no_dv("transient.parquet"),
+        add_no_dv("transient_no_stats.parquet"),
+    ]
+    .join("\n");
+    add_commit(table_root, storage.as_ref(), 2, v2_actions).await?;
+    let v3_actions = [
+        remove_with_stats("transient.parquet", Some(r#"{"numRecords":5}"#), None),
+        remove_with_stats("transient_no_stats.parquet", None, None),
+        remove_with_stats("base.parquet", Some(r#"{"numRecords":10}"#), None),
+        add_with_dv("base.parquet", "u", "abc", 1),
+    ]
+    .join("\n");
+    add_commit(table_root, storage.as_ref(), 3, v3_actions).await?;
+
+    let target = Snapshot::builder_for(table_url)
+        .at_version(3)
+        .build(engine.as_ref())?;
+    let listing = unwrap_listing(target.incremental_scan_builder(1).build(engine.as_ref())?);
+
+    let transient = key("transient.parquet");
+    let transient_no_stats = key("transient_no_stats.parquet");
+    let base = key("base.parquet");
+    assert!(listing.summary.remove_stats[&transient].added_in_range);
+    assert_eq!(
+        listing.summary.remove_stats[&transient].live_records,
+        Some(5)
+    );
+    assert!(listing.summary.remove_stats[&transient_no_stats].added_in_range);
+    assert!(!listing.summary.remove_stats[&base].added_in_range);
+    assert_eq!(listing.summary.remove_stats[&base].live_records, Some(10));
     Ok(())
 }
 
