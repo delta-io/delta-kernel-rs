@@ -840,12 +840,13 @@ async fn test_row_tracking_parallel_transactions_conflict(
         CommitResult::Conflicted(conflicted) => {
             panic!(
                 "First transaction should not conflict, got conflict at version {}",
-                conflicted.conflict_version()
+                conflicted.winners().start_version()
             );
         }
         CommitResult::Retryable(_) => {
             panic!("First transaction should not be retryable error");
         }
+        _ => panic!("Unexpected commit result"),
     }
 
     // Commit the second transaction - this should result in a conflict
@@ -859,7 +860,7 @@ async fn test_row_tracking_parallel_transactions_conflict(
         }
         CommitResult::Conflicted(conflicted) => {
             assert_eq!(
-                conflicted.conflict_version(),
+                conflicted.winners().start_version(),
                 1,
                 "Conflict should be at version 1"
             );
@@ -870,6 +871,7 @@ async fn test_row_tracking_parallel_transactions_conflict(
         CommitResult::Retryable(_) => {
             panic!("Second transaction should not be retryable error");
         }
+        _ => panic!("Unexpected commit result"),
     }
 
     // Verify that the winning transaction is in the log and that it has the correct metadata
