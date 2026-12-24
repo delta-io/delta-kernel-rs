@@ -460,7 +460,7 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertEqual(github.inline, [original])
         self.assertEqual(result["findings"][0]["delivery"], "reused")
         self.assertEqual(result["findings"][0]["url"], original["html_url"])
-        for invalid in (None, 2, "", "2.0"):
+        for invalid in (None, 2, "", "2.0", "0", "0123", "-1", " 1"):
             with self.assertRaisesRegex(ValueError, "Invalid prior"):
                 validate_report(json.dumps(report([dict(repeat, prior_comment_id=invalid)])))
 
@@ -476,16 +476,42 @@ class FindingPublicationTest(unittest.TestCase):
                 result = publish(github, [repeat], run_url=RUN_URL + "2")
                 self.assertEqual(result["findings"][0]["delivery"], "new")
 
+    def test_prior_comment_rejects_pr_text_metadata_and_invalid_markers(self):
+        for marker, current, metadata_only in (
+            ({"target": "title"}, {}, False), ({"metadata_only": True}, {}, False),
+            ({"fingerprint": "z" * 64}, {}, False), ({"id": "Bogus"}, {}, False),
+            ({}, {"target": "description"}, False), ({}, {}, True),
+        ):
+            with self.subTest(marker=marker, current=current, metadata_only=metadata_only):
+                # GIVEN: A trusted inline root with otherwise matching coordinates.
+                github = FakeGitHub()
+                publish(github, [finding()])
+                root = github.inline[0]
+                match = finding_publication._FINDING_MARKER.search(root["body"])
+                data = json.loads(match[1])
+                root["body"] = root["body"].replace(match[1], json.dumps(data | marker))
+
+                # WHEN: A proposed repeat has incompatible metadata on either side.
+                repeat = dict(finding(body="Rephrased."), prior_comment_id=str(root["id"]), **current)
+                result = publish(github, [repeat], run_url=RUN_URL + "2", metadata_only=metadata_only)
+
+                # THEN: The proposal cannot redirect publication to the old discussion.
+                self.assertEqual(result["findings"][0]["delivery"], "new")
+                self.assertNotEqual(result["findings"][0]["url"], root["html_url"])
+
     def test_prior_comment_is_reserved_for_one_finding_of_matching_severity(self):
+        # GIVEN: A blocker and two nits all propose the same prior nit.
         for extra in (finding("Nit3"), None):
             github = FakeGitHub()
             publish(github, [finding()])
             prior = str(github.inline[0]["id"])
             entries = [dict(finding(label, label), prior_comment_id=prior)
                        for label in ("Blocker1", "Nit1", "Nit2")]
+            # WHEN: An exact match may also appear later in the report.
             if extra:
                 entries.append(extra)
             result = publish(github, entries, run_url=RUN_URL + "2")
+            # THEN: The exact match has priority, otherwise the first nit wins.
             expected = ["new", "new", "new", "reused"] if extra else ["new", "reused", "new"]
             self.assertEqual([f["delivery"] for f in result["findings"]], expected)
 

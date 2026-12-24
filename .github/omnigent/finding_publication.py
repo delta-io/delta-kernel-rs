@@ -260,7 +260,7 @@ def publish_findings(
             existing = _prior_discussion(finding, inline, reserved)
         if (not existing and not metadata_only and "target" not in finding
                 and finding["id"] in unanchored):
-            existing = _previous_deletion(finding, inline, findings)
+            existing = _previous_deletion(finding, inline, reserved)
         if existing:
             source_metadata = _metadata(existing, _FINDING_MARKER) or {}
             finding.update(
@@ -390,6 +390,23 @@ def _existing(
     return None
 
 
+def _root_fingerprint(item: dict, severity: str) -> str | None:
+    """Check the shared requirements for fallback matches among trusted bot comments."""
+    metadata = _metadata(item, _FINDING_MARKER) or {}
+    fingerprint = metadata.get("fingerprint")
+    if (
+        not _url(item) or item.get("in_reply_to_id")
+        or metadata.get("target") or metadata.get("metadata_only")
+        or not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+    ):
+        return None
+    try:
+        original_severity, _ = parse_finding_id(metadata.get("id"))
+    except ValueError:
+        return None
+    return fingerprint if original_severity == severity else None
+
+
 def _prior_discussion(finding: dict, inline: list[dict], reserved: set[str]) -> dict | None:
     """Verify a proposed repeat against trusted, current inline roots on this PR."""
     if "target" in finding or finding["side"] != "RIGHT" or not finding["line"]:
@@ -397,51 +414,32 @@ def _prior_discussion(finding: dict, inline: list[dict], reserved: set[str]) -> 
     for item in inline:
         if str(item.get("id")) != finding["prior_comment_id"]:
             continue
-        metadata = _metadata(item, _FINDING_MARKER) or {}
-        fingerprint = metadata.get("fingerprint")
         if (
-            not _url(item) or item.get("in_reply_to_id") or item.get("subject_type") == "file"
-            or item.get("path") != finding["path"] or item.get("line") != finding["line"]
-            or item.get("side") != finding["side"]
-            or metadata.get("target") or metadata.get("metadata_only")
-            or not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
-            or fingerprint in reserved
+            item.get("subject_type") == "file" or item.get("path") != finding["path"]
+            or item.get("line") != finding["line"] or item.get("side") != finding["side"]
         ):
             return None
-        try:
-            severity, _ = parse_finding_id(metadata.get("id"))
-        except ValueError:
-            return None
-        if severity == finding["severity"]:
+        fingerprint = _root_fingerprint(item, finding["severity"])
+        if fingerprint and fingerprint not in reserved:
             reserved.add(fingerprint)
             return item
     return None
 
 
 def _previous_deletion(
-    finding: dict[str, Any], inline: list[dict[str, Any]], findings: list[dict[str, Any]]
+    finding: dict[str, Any], inline: list[dict[str, Any]], reserved: set[str]
 ) -> dict[str, Any] | None:
     """Reuse a unique trusted deletion discussion when its line has left the review patch."""
     claim = canonical_finding_body(finding["body"])
     match = None
     for item in inline:
         body = item.get("body") or ""
-        if not _url(item) or not _PREVIOUS_DELETION.match(body):
+        if not _PREVIOUS_DELETION.match(body):
             continue
-        metadata = _metadata(item, _FINDING_MARKER) or {}
-        fingerprint = metadata.get("fingerprint")
-        if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        fingerprint = _root_fingerprint(item, finding["severity"])
+        if not fingerprint or canonical_finding_body(body) != claim:
             continue
-        try:
-            severity, _ = parse_finding_id(metadata.get("id"))
-        except ValueError:
-            continue
-        if metadata.get("target") or metadata.get("metadata_only"):
-            continue
-        if severity != finding["severity"] or canonical_finding_body(body) != claim:
-            continue
-        # A reported deletion owns its exact discussion, even if it appears later in the report.
-        if match or any(f["fingerprint"] == fingerprint for f in findings):
+        if match or fingerprint in reserved:
             return None
         match = item
     return match

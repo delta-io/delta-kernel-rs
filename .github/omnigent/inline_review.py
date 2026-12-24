@@ -11,6 +11,8 @@ from review_diff import HUNK_HEADER, file_sections
 from review_publish import FINDING_LABELS, FINDING_SEVERITIES, parse_finding_id
 from reviewer_result import decode_json, validate_coordinates
 
+PRIOR_COMMENT_LABEL = "Prior comment ID"
+PRIOR_COMMENT_ID = re.compile(r"[1-9][0-9]*")
 RULE_CITATION_RE = re.compile(r"Rule: rule_[0-9]{2,}")
 _FORBIDDEN = re.compile(r"[\x00-\x08\x0b-\x1f\ud800-\udfff]|<!--\s*ai[-_]review[-_]", re.I)
 _MAX_REPORT_CHARS = 60_000
@@ -45,7 +47,7 @@ def validate_report(text: str) -> dict[str, Any]:
             raise ValueError("Invalid PR text target")
         if "prior_comment_id" in finding and (
             not isinstance(finding["prior_comment_id"], str)
-            or not re.fullmatch(r"[1-9][0-9]*", finding["prior_comment_id"])
+            or not PRIOR_COMMENT_ID.fullmatch(finding["prior_comment_id"])
         ):
             raise ValueError("Invalid prior comment ID")
         severity, number = parse_finding_id(finding["id"])
@@ -105,7 +107,8 @@ The assessment is informational. Put every request, suggestion and question in f
 Use Question1, Question2, etc. for questions requiring human input. For a request about the
 PR title or description alone, add "target": "title" or "target": "description" to the
 finding. Omit target for code, file and test changes, even when the PR text mentions them.
-For a repeat of the same inline issue, copy the Prior comment ID from review history into
+History IDs are advisory. Only for the same issue at the same severity on a current RIGHT
+line, copy the {PRIOR_COMMENT_LABEL} from history into
 "prior_comment_id" as a decimal string. Omit it for new or uncertain matches and PR text.
 
 - findings: encode the label in the ID ({", ".join(prefix + "1" for prefix in FINDING_LABELS)}).
