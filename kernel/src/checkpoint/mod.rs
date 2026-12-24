@@ -458,6 +458,15 @@ impl CheckpointWriter {
     /// shared state for building a [`LastCheckpointHintStats`] after the iterator is exhausted.
     /// Direct writer iteration does not collect [`crate::metrics::CheckpointProcessingStats`].
     ///
+    /// # Performance
+    ///
+    /// Reading and reconciling actions spans the selected checkpoint and commit tail, not just
+    /// newly committed files. The iterator streams batches, but retains file, application, and
+    /// domain keys across batches for reconciliation, so memory is not bounded by batch size.
+    /// With collated structured statistics, preparing the output schema can consume and buffer
+    /// input batches before this method returns. Account for work both here and while consuming
+    /// the iterator; a small first output batch does not imply a cheap checkpoint.
+    ///
     /// # Engine Usage
     ///
     /// ```ignore
