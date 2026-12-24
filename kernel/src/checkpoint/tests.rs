@@ -590,15 +590,15 @@ fn test_hint_validates_exhaustion_before_sidecar_count() {
 }
 
 #[test]
-fn test_last_checkpoint_hint_rejects_metadata_overflow() {
+fn test_last_checkpoint_hint_rejects_checkpoint_metadata_overflow() {
     let state = ActionReconciliationIteratorState::new_exhausted(
         i64::MAX - 1, /* actions_count */
         0,            /* add_actions_count */
     );
-    let err = LastCheckpointHintStats::from_parts(
+    let err = LastCheckpointHintStats::from_reconciliation_state_with_checkpoint_metadata(
         state, 0, /* size_in_bytes */
         1, /* num_sidecars */
-        1, /* metadata_actions */
+        1, /* num_checkpoint_metadata_actions */
     )
     .unwrap_err();
     assert!(

@@ -207,21 +207,21 @@ impl LastCheckpointHintStats {
         size_in_bytes: u64,
         num_sidecars: u64,
     ) -> KernelResult<Self> {
-        Self::from_parts(
+        Self::from_reconciliation_state_with_checkpoint_metadata(
             state,
             size_in_bytes,
             num_sidecars,
-            0, /* metadata_actions */
+            0, /* num_checkpoint_metadata_actions */
         )
     }
 
-    /// Only the sidecar writer adds checkpointMetadata after reconciliation. Inline V2
-    /// checkpoints already include that row in the iterator's action count.
-    fn from_parts(
+    /// The sidecar writer adds one `checkpointMetadata` row after reconciliation. Pass zero
+    /// for inline V2 checkpoints because the iterator already counted that row.
+    fn from_reconciliation_state_with_checkpoint_metadata(
         state: ActionReconciliationIteratorState,
         size_in_bytes: u64,
         num_sidecars: u64,
-        metadata_actions: i64,
+        num_checkpoint_metadata_actions: i64,
     ) -> KernelResult<Self> {
         if !state.is_exhausted() {
             return Err(KernelError::checkpoint_write(
@@ -238,11 +238,12 @@ impl LastCheckpointHintStats {
         let reconciled = state.actions_count();
         let num_actions = reconciled
             .checked_add(num_sidecars)
-            .and_then(|count| count.checked_add(metadata_actions))
+            .and_then(|count| count.checked_add(num_checkpoint_metadata_actions))
             .ok_or_else(|| {
                 KernelError::checkpoint_write(format!(
                     "checkpoint action count overflowed i64: reconciled={reconciled}, \
-                     num_sidecars={num_sidecars}, checkpointMetadata={metadata_actions}"
+                     num_sidecars={num_sidecars}, \
+                     checkpointMetadata={num_checkpoint_metadata_actions}"
                 ))
             })?;
         Ok(Self {
@@ -587,7 +588,7 @@ impl CheckpointWriter {
         build_written_checkpoint_info(
             file_meta, state, 0, /* sidecar_sizes_sum */
             0, /* num_sidecars */
-            0, /* metadata_actions */
+            0, /* num_checkpoint_metadata_actions */
         )
     }
 
@@ -1019,7 +1020,7 @@ fn build_written_checkpoint_info(
     state: Arc<ActionReconciliationIteratorState>,
     sidecar_sizes_sum: u64,
     num_sidecars: u64,
-    metadata_actions: i64,
+    num_checkpoint_metadata_actions: i64,
 ) -> KernelResult<WrittenCheckpointInfo> {
     let total_size_in_bytes = file_meta
         .size
@@ -1031,12 +1032,13 @@ fn build_written_checkpoint_info(
     let state = Arc::into_inner(state).ok_or_else(|| {
         KernelError::internal_error("ActionReconciliationIteratorState Arc has other references")
     })?;
-    let last_checkpoint_stats = LastCheckpointHintStats::from_parts(
-        state,
-        total_size_in_bytes,
-        num_sidecars,
-        metadata_actions,
-    )?;
+    let last_checkpoint_stats =
+        LastCheckpointHintStats::from_reconciliation_state_with_checkpoint_metadata(
+            state,
+            total_size_in_bytes,
+            num_sidecars,
+            num_checkpoint_metadata_actions,
+        )?;
     Ok(WrittenCheckpointInfo {
         file_meta,
         last_checkpoint_stats,
