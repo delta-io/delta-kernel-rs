@@ -346,6 +346,9 @@ void print_tree_helper(ExpressionItem ref, int depth) {
         case MapLen:
           printf("MapLen\n");
           break;
+        case PartitionValueToString:
+          printf("PartitionValueToString\n");
+          break;
       }
 
       print_expression_item_list(unary->sub_expr, depth + 1);

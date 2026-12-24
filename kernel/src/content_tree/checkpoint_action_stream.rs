@@ -6,7 +6,8 @@ use super::action_projector::ActionProjector;
 use super::checkpoint_sidecar::read_sidecar_actions;
 use super::file_metadata::FileMetadataFieldIds;
 use super::reader::{
-    AmtStatsRequest, FileMetadataRead, ReadContext, StatsRead, read_add_actions_from_amt,
+    AmtStatsRequest, CheckpointSchema, FileMetadataRead, PartitionRead, ReadContext, StatsRead,
+    read_add_actions_from_amt,
 };
 use crate::actions::{
     ADD_NAME, CheckpointAction, DOMAIN_METADATA_NAME, LOG_DOMAIN_METADATA_SCHEMA,
@@ -17,7 +18,6 @@ use crate::expressions::Scalar;
 use crate::log_replay::ActionsBatch;
 use crate::path::LogRoot;
 use crate::schema::SchemaRef;
-use crate::utils::require;
 use crate::{Engine, KernelError, KernelResult, KernelResultIterator, Result};
 
 /// The action kinds a read schema may ask a checkpoint action for.
@@ -118,25 +118,16 @@ fn read_tree_adds(
     read_schema: SchemaRef,
     stats_request: Option<&AmtStatsRequest<'_>>,
 ) -> Result<Box<dyn KernelResultIterator<ActionsBatch>>> {
-    // TODO(#3320): the content tree does not yet carry partition values, so its adds would read
-    // with empty `partitionValues`.
-    let partition_columns = checkpoint.metadata().partition_columns();
-    require!(
-        partition_columns.is_empty(),
-        KernelError::unsupported(format!(
-            "reading adds from a partitioned adaptiveMetadata checkpoint action is not yet \
-             supported; partition columns: {partition_columns:?}"
-        ))
-        .into()
-    );
+    let schema = CheckpointSchema::try_new(checkpoint)?;
     let ctx = ReadContext {
         table_root: log_root.table_root().clone(),
         // TODO(#2866): inherit each file's commit timestamp instead of a non-zero constant.
         modification_time: 1,
         data_change: false,
         stats: stats_request
-            .map(|request| StatsRead::try_new(checkpoint, request))
+            .map(|request| StatsRead::try_new(&schema, request))
             .transpose()?,
+        partition: PartitionRead::try_new(&schema, checkpoint.metadata().partition_columns())?,
         // TODO(#4049): pass the table's file metadata field IDs.
         file_metadata: FileMetadataRead::try_new(FileMetadataFieldIds::default())?,
     };
@@ -203,19 +194,28 @@ mod tests {
     };
     use crate::arrow::array::{Array as _, AsArray as _, RecordBatch};
     use crate::arrow::datatypes::Int64Type;
-    use crate::content_tree::test_utils::{action_paths, added_data_entry, write_manifest};
+    use crate::content_tree::stats::{field_with_id, stats_schema};
+    use crate::content_tree::test_utils::{
+        action_paths, added_data_entry, data_manifest_entry, entry_batch_with_stats,
+        partition_stats, write_manifest, write_manifest_with_stats,
+    };
     use crate::content_tree::{ContentTreeNodeEntry, TrackingStatus};
     use crate::engine::CancellableEngine;
     use crate::engine::arrow_data::EngineDataArrowExt as _;
     use crate::engine::sync::SyncEngine;
+    use crate::expressions::{ArrayData, StructData};
     use crate::log_segment::tests::{add_checkpoint_to_store, latest_log_segment};
     use crate::log_segment::{CheckpointReadOptions, LogSegment};
     use crate::object_store::ObjectStoreExt as _;
     use crate::object_store::memory::InMemory;
     use crate::object_store::path::Path;
+    use crate::partition::serialization::serialize_partition_value;
     use crate::scan::test_utils::add_batch_simple;
     use crate::scan::{CHECKPOINT_READ_SCHEMA, COMMIT_READ_SCHEMA};
-    use crate::schema::schema_ref;
+    use crate::schema::{
+        ArrayType, ColumnMetadataKey, DataType, IntervalDayToSecondType, IntervalYearToMonthType,
+        MetadataValue, PrimitiveType, StructField, StructType, schema_ref,
+    };
     use crate::unit_test_utils::adaptive_metadata_fixtures::{
         adaptive_metadata_pm, checkpoint_action_with_root, commit_files,
         create_adaptive_metadata_table, write_sidecar,
@@ -579,14 +579,476 @@ mod tests {
         assert!(matches!(result, Err(Error::Kernel(KernelError::Cancelled))));
     }
 
-    #[test]
-    fn partitioned_checkpoint_action_rejects_add_reads() {
-        let engine = SyncEngine::in_memory();
+    fn partitioned_metadata(data_type: DataType, mode: &str) -> Metadata {
         let (_, metadata) = adaptive_metadata_pm(test_schema_flat_with_column_mapping(), &["id"]);
+        let field = StructField::nullable("id", data_type).with_metadata([
+            (
+                ColumnMetadataKey::ColumnMappingId.as_ref(),
+                MetadataValue::Number(1),
+            ),
+            (
+                ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                MetadataValue::String("phys_id".into()),
+            ),
+        ]);
+        let mut json = serde_json::to_value(metadata).unwrap();
+        json["schemaString"] = serde_json::to_string(&StructType::new_unchecked([field]))
+            .unwrap()
+            .into();
+        json["configuration"]["delta.columnMapping.mode"] = mode.into();
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[rstest]
+    #[case::string(Scalar::from("a/b"))]
+    #[case::empty_string(Scalar::from(""))]
+    #[case::boolean(Scalar::Boolean(true))]
+    #[case::byte(Scalar::Byte(-128))]
+    #[case::short(Scalar::Short(-32768))]
+    #[case::integer(Scalar::Integer(i32::MAX))]
+    #[case::long(Scalar::Long(i64::MIN))]
+    #[case::date(Scalar::Date(-1))]
+    #[case::date_before_common_era(Scalar::Date(-719_529))]
+    #[case::date_extended_year(Scalar::Date(2_932_897))]
+    #[case::timestamp(Scalar::Timestamp(1_700_000_000_123_456))]
+    #[case::timestamp_whole_second(Scalar::Timestamp(1_700_000_000_000_000))]
+    #[case::timestamp_before_epoch(Scalar::Timestamp(-1))]
+    #[case::timestamp_ntz(Scalar::TimestampNtz(1_700_000_000_123_456))]
+    #[case::timestamp_ntz_before_epoch(Scalar::TimestampNtz(-1))]
+    #[case::float(Scalar::Float(1.0e20))]
+    #[case::float_small(Scalar::Float(1.5e-5))]
+    #[case::float_nan(Scalar::Float(f32::NAN))]
+    #[case::float_negative_zero(Scalar::Float(-0.0))]
+    #[case::double(Scalar::Double(-2.5))]
+    #[case::double_infinity(Scalar::Double(f64::INFINITY))]
+    #[case::double_large_exponent(Scalar::Double(f64::MAX))]
+    #[case::decimal(Scalar::decimal(4200, 10, 2).unwrap())]
+    #[case::decimal_negative(Scalar::decimal(-5, 10, 2).unwrap())]
+    #[case::decimal_scale_zero(Scalar::decimal(42, 10, 0).unwrap())]
+    #[case::decimal_max_precision(Scalar::decimal(10_i128.pow(38) - 1, 38, 18).unwrap())]
+    #[case::binary(Scalar::Binary(b"bin".to_vec()))]
+    #[case::empty_binary(Scalar::Binary(vec![]))]
+    fn partitioned_checkpoint_action_reads_partition_values(
+        #[case] value: Scalar,
+        #[values("name", "id")] mode: &str,
+        #[values(false, true)] in_leaf: bool,
+    ) {
+        // GIVEN: partition stats with producer-chosen names, nulls, and zero-record files.
+        let engine = SyncEngine::in_memory();
+        let data_type = value.data_type();
+        let stats_schema = stats_schema(&StructType::new_unchecked([field_with_id(
+            "producer_name",
+            data_type.clone(),
+            true,
+            1,
+        )]))
+        .unwrap();
+        let stats = |bound, count| partition_stats(&stats_schema, &[Some((bound, Some(count)))]);
+        let entries = [
+            added_data_entry("a.parquet", 1, 1, 0, 0),
+            added_data_entry("b.parquet", 1, 1, 1, 0),
+            added_data_entry("c.parquet", 1, 0, 2, 0),
+            added_data_entry("d.parquet", 1, 0, 2, 0),
+            added_data_entry("e.parquet", 1, 1, 2, 0),
+        ];
+        let path = if in_leaf {
+            "metadata/leaf.parquet"
+        } else {
+            ROOT_PATH
+        };
+        let manifest = write_manifest_with_stats(
+            &engine,
+            table_root().join(path).unwrap(),
+            &entries,
+            &stats_schema,
+            vec![
+                stats(value.clone(), 0),
+                stats(Scalar::Null(data_type.clone()), 1),
+                stats(value.clone(), 0),
+                stats(Scalar::Null(data_type.clone()), 0),
+                partition_stats(&stats_schema, &[Some((value.clone(), None))]),
+            ],
+        );
+        let root = if in_leaf {
+            let leaf = data_manifest_entry(path, manifest.size as i64, TrackingStatus::Added);
+            write_manifest(&engine, table_root().join(ROOT_PATH).unwrap(), &[leaf])
+        } else {
+            manifest
+        };
+        let checkpoint = CheckpointAction {
+            metadata: partitioned_metadata(data_type, mode),
+            ..checkpoint_action_with_root(ROOT_PATH, root.size as i64, 1).unwrap()
+        };
+
+        // WHEN: reading adds from the checkpoint action.
+        let batches: Vec<_> = read_checkpoint_action(
+            &engine,
+            &checkpoint,
+            &log_root(),
+            CHECKPOINT_READ_SCHEMA.clone(),
+            None,
+        )
+        .unwrap()
+        .map(|batch| batch.unwrap().actions.try_into_record_batch().unwrap())
+        .filter(|batch| batch.num_rows() > 0)
+        .collect();
+
+        // THEN: map keys use physical names and values follow Delta serialization.
+        let [batch] = batches.as_slice() else {
+            panic!("expected one batch")
+        };
+        let add = batch.column_by_name(ADD_NAME).unwrap().as_struct();
+        let maps = add.column_by_name("partitionValues").unwrap().as_map();
+        let serialized = serialize_partition_value(&value).unwrap();
+        let expected = [
+            serialized.clone(),
+            None,
+            serialized.clone(),
+            None,
+            serialized,
+        ];
+        for (row, expected) in expected.iter().enumerate() {
+            let map = maps.value(row);
+            let keys = map.column(0).as_string::<i32>();
+            let values = map.column(1).as_string::<i32>();
+            assert_eq!(keys.value(0), "phys_id");
+            assert_eq!(values.iter().next().unwrap(), expected.as_deref());
+        }
+    }
+
+    #[test]
+    fn partitioned_checkpoint_action_matches_stats_fields_by_id_not_order_or_name() {
+        // GIVEN: stats fields in reverse order with names unrelated to the table columns.
+        let engine = SyncEngine::in_memory();
+        let stats_schema = stats_schema(&StructType::new_unchecked([
+            field_with_id("writer_b", DataType::STRING, true, 2),
+            field_with_id("writer_a", DataType::LONG, true, 1),
+        ]))
+        .unwrap();
+        let stats = partition_stats(
+            &stats_schema,
+            &[
+                Some((Scalar::from("west"), Some(0))),
+                Some((Scalar::Long(12), Some(0))),
+            ],
+        );
+        let root = write_manifest_with_stats(
+            &engine,
+            table_root().join(ROOT_PATH).unwrap(),
+            &[added_data_entry("a.parquet", 1, 1, 0, 0)],
+            &stats_schema,
+            vec![stats],
+        );
+        let (_, metadata) =
+            adaptive_metadata_pm(test_schema_flat_with_column_mapping(), &["id", "name"]);
         let checkpoint = CheckpointAction {
             metadata,
+            ..checkpoint_action_with_root(ROOT_PATH, root.size as i64, 1).unwrap()
+        };
+
+        // WHEN: reading the resulting Add action.
+        let batches: Vec<_> = read_checkpoint_action(
+            &engine,
+            &checkpoint,
+            &log_root(),
+            CHECKPOINT_READ_SCHEMA.clone(),
+            None,
+        )
+        .unwrap()
+        .map(|batch| batch.unwrap().actions.try_into_record_batch().unwrap())
+        .collect();
+
+        // THEN: each physical partition key receives the value at its assigned field ID.
+        let [batch] = batches.as_slice() else {
+            panic!("expected one batch")
+        };
+        let add = batch.column_by_name(ADD_NAME).unwrap().as_struct();
+        let map = add
+            .column_by_name("partitionValues")
+            .unwrap()
+            .as_map()
+            .value(0);
+        let keys = map.column(0).as_string::<i32>();
+        let values = map.column(1).as_string::<i32>();
+        let actual: std::collections::HashMap<_, _> = keys.iter().zip(values.iter()).collect();
+        assert_eq!(actual.get(&Some("phys_id")), Some(&Some("12")));
+        assert_eq!(actual.get(&Some("phys_name")), Some(&Some("west")));
+    }
+
+    #[rstest]
+    fn partitioned_checkpoint_action_rejects_unrepresentable_bound(
+        #[values(false, true)] deleted: bool,
+    ) {
+        // GIVEN: an entry whose date bound cannot be serialized, alongside a valid entry.
+        let engine = SyncEngine::in_memory();
+        let stats_schema = stats_schema(&StructType::new_unchecked([field_with_id(
+            "producer_name",
+            DataType::DATE,
+            true,
+            1,
+        )]))
+        .unwrap();
+        let mut invalid = added_data_entry("invalid.parquet", 1, 1, 0, 0);
+        if deleted {
+            invalid.tracking.status = TrackingStatus::Deleted;
+        }
+        let root = write_manifest_with_stats(
+            &engine,
+            table_root().join(ROOT_PATH).unwrap(),
+            &[invalid, added_data_entry("valid.parquet", 1, 1, 1, 0)],
+            &stats_schema,
+            vec![
+                partition_stats(&stats_schema, &[Some((Scalar::Date(i32::MAX), Some(0)))]),
+                partition_stats(&stats_schema, &[Some((Scalar::Date(0), Some(0)))]),
+            ],
+        );
+        let checkpoint = CheckpointAction {
+            metadata: partitioned_metadata(DataType::DATE, "id"),
+            ..checkpoint_action_with_root(ROOT_PATH, root.size as i64, 1).unwrap()
+        };
+
+        // WHEN: reading the checkpoint Add actions.
+        let result = read_checkpoint_action(
+            &engine,
+            &checkpoint,
+            &log_root(),
+            CHECKPOINT_READ_SCHEMA.clone(),
+            None,
+        )
+        .and_then(|stream| {
+            stream
+                .map(|batch| batch.map(|_| ()))
+                .collect::<KernelResult<Vec<_>>>()
+                .map_err(Error::from)
+        });
+
+        // THEN: the malformed manifest fails the read, even when the entry is deleted.
+        assert_result_error_with_message(result, "to temporal for Date32");
+    }
+
+    #[test]
+    fn partitioned_checkpoint_action_ignores_partition_tuple() {
+        // GIVEN: conflicting partition stats and a partition tuple.
+        let engine = SyncEngine::in_memory();
+        let stats_schema = stats_schema(&StructType::new_unchecked([field_with_id(
+            "producer_name",
+            DataType::LONG,
+            true,
+            1,
+        )]))
+        .unwrap();
+        let stats = partition_stats(&stats_schema, &[Some((Scalar::Long(42), Some(0)))]);
+        let data = entry_batch_with_stats(
+            &engine,
+            &[added_data_entry("a.parquet", 1, 1, 0, 0)],
+            &stats_schema,
+            vec![stats],
+        );
+        let tuple_schema = Arc::new(StructType::new_unchecked([field_with_id(
+            "tuple_name",
+            DataType::LONG,
+            true,
+            1000,
+        )]));
+        let tuple_type = DataType::from(tuple_schema.as_ref().clone());
+        let tuple =
+            Scalar::Struct(StructData::try_new(tuple_schema, vec![Scalar::Long(99)]).unwrap());
+        let column = ArrayData::try_new(ArrayType::new(tuple_type.clone(), true), [tuple]).unwrap();
+        let schema = Arc::new(StructType::new_unchecked([field_with_id(
+            "partition",
+            tuple_type,
+            true,
+            102,
+        )]));
+        let data = data.append_columns(schema, vec![column]).unwrap();
+        let size = engine
+            .parquet_handler()
+            .write_parquet_file(
+                table_root().join(ROOT_PATH).unwrap(),
+                Box::new(iter::once(Ok(data))),
+            )
+            .unwrap();
+        let checkpoint = CheckpointAction {
+            metadata: partitioned_metadata(DataType::LONG, "id"),
+            ..checkpoint_action_with_root(ROOT_PATH, size as i64, 1).unwrap()
+        };
+
+        // WHEN: reading the checkpoint Add.
+        let batch = read_checkpoint_action(
+            &engine,
+            &checkpoint,
+            &log_root(),
+            CHECKPOINT_READ_SCHEMA.clone(),
+            None,
+        )
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .actions
+        .try_into_record_batch()
+        .unwrap();
+
+        // THEN: the stats bound, not the tuple, supplies the partition value.
+        let add = batch.column_by_name(ADD_NAME).unwrap().as_struct();
+        let map = add
+            .column_by_name("partitionValues")
+            .unwrap()
+            .as_map()
+            .value(0);
+        assert_eq!(map.column(1).as_string::<i32>().value(0), "42");
+    }
+
+    #[rstest]
+    #[case::missing_content_stats(0)]
+    #[case::missing_column_stats(1)]
+    #[case::null_count_missing(2)]
+    #[case::null_count_mismatch(3)]
+    fn partitioned_checkpoint_action_rejects_missing_partition_stats(
+        #[case] missing: u8,
+        #[values(false, true)] in_leaf: bool,
+        #[values(false, true)] deleted: bool,
+    ) {
+        // GIVEN: a live or deleted entry without usable partition stats.
+        let engine = SyncEngine::in_memory();
+        let stats_schema = stats_schema(&StructType::new_unchecked([field_with_id(
+            "producer_name",
+            DataType::LONG,
+            true,
+            1,
+        )]))
+        .unwrap();
+        let mut entry = added_data_entry("a.parquet", 1, 1, 0, 0);
+        if deleted {
+            entry.tracking.status = TrackingStatus::Deleted;
+        }
+        let path = if in_leaf {
+            "metadata/leaf.parquet"
+        } else {
+            ROOT_PATH
+        };
+        let manifest = if missing == 0 {
+            write_manifest(&engine, table_root().join(path).unwrap(), &[entry])
+        } else {
+            let values = match missing {
+                1 => vec![None],
+                2 => vec![Some((Scalar::Null(DataType::LONG), None))],
+                _ => vec![Some((Scalar::Null(DataType::LONG), Some(0)))],
+            };
+            write_manifest_with_stats(
+                &engine,
+                table_root().join(path).unwrap(),
+                &[entry],
+                &stats_schema,
+                vec![partition_stats(&stats_schema, &values)],
+            )
+        };
+        let root = if in_leaf {
+            let leaf = data_manifest_entry(path, manifest.size as i64, TrackingStatus::Added);
+            write_manifest(&engine, table_root().join(ROOT_PATH).unwrap(), &[leaf])
+        } else {
+            manifest
+        };
+        let checkpoint = CheckpointAction {
+            metadata: partitioned_metadata(DataType::LONG, "id"),
+            ..checkpoint_action_with_root(ROOT_PATH, root.size as i64, 1).unwrap()
+        };
+
+        // WHEN: reading the checkpoint's Add actions.
+        let result = read_checkpoint_action(
+            &engine,
+            &checkpoint,
+            &log_root(),
+            CHECKPOINT_READ_SCHEMA.clone(),
+            None,
+        )
+        .and_then(|stream| {
+            stream
+                .map(|batch| batch.map(|batch| batch.actions.try_into_record_batch().unwrap()))
+                .collect::<KernelResult<Vec<_>>>()
+                .map_err(Error::from)
+        });
+
+        // THEN: invalid live entries fail, while deleted entries emit no Add rows.
+        if deleted {
+            let paths: Vec<String> = result
+                .unwrap()
+                .iter()
+                .flat_map(|batch| action_paths(batch, ADD_NAME))
+                .collect();
+            assert!(
+                paths.is_empty(),
+                "deleted entry emitted Add paths: {paths:?}"
+            );
+        } else {
+            assert_result_error_with_message(
+                result,
+                "missing or invalid partition stats for column 'id'",
+            );
+        }
+    }
+
+    #[test]
+    fn partitioned_checkpoint_action_names_second_partition_column_missing_stats() {
+        // GIVEN: partition columns `id` and `name`, where `id` has valid stats and `name` has no
+        // content_stats field for its live entry.
+        let engine = SyncEngine::in_memory();
+        let (_, metadata) =
+            adaptive_metadata_pm(test_schema_flat_with_column_mapping(), &["id", "name"]);
+        let stats_schema = stats_schema(&StructType::new_unchecked([
+            field_with_id("phys_id", DataType::LONG, true, 1),
+            field_with_id("phys_name", DataType::STRING, true, 2),
+        ]))
+        .unwrap();
+        let entry = added_data_entry("a.parquet", 1, 1, 0, 0);
+        let stats = partition_stats(&stats_schema, &[Some((Scalar::Long(1), Some(0))), None]);
+        let root = write_manifest_with_stats(
+            &engine,
+            table_root().join(ROOT_PATH).unwrap(),
+            &[entry],
+            &stats_schema,
+            vec![stats],
+        );
+        let checkpoint = CheckpointAction {
+            metadata,
+            ..checkpoint_action_with_root(ROOT_PATH, root.size as i64, 1).unwrap()
+        };
+
+        // WHEN: reading the checkpoint's Add actions.
+        let result = read_checkpoint_action(
+            &engine,
+            &checkpoint,
+            &log_root(),
+            CHECKPOINT_READ_SCHEMA.clone(),
+            None,
+        )
+        .and_then(|stream| {
+            stream
+                .map(|batch| batch.map(|_| ()))
+                .collect::<KernelResult<Vec<_>>>()
+                .map_err(Error::from)
+        });
+
+        // THEN: the error names `name`, the first partition column without valid stats.
+        assert_result_error_with_message(
+            result,
+            "missing or invalid partition stats for column 'name'",
+        );
+    }
+
+    #[rstest]
+    #[case::year_month(PrimitiveType::interval_year_month(IntervalYearToMonthType::IntervalMonth))]
+    #[case::day_time(PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDay))]
+    fn partitioned_checkpoint_action_rejects_interval_partition_types(
+        #[case] data_type: PrimitiveType,
+    ) {
+        let engine = SyncEngine::in_memory();
+        let data_type = DataType::from(data_type);
+        let checkpoint = CheckpointAction {
+            metadata: partitioned_metadata(data_type.clone(), "id"),
             ..checkpoint_action_with_root(ROOT_PATH, 1, 1).unwrap()
         };
+        let expected = format!("partition column 'id' of type {data_type}");
         assert_result_error_with_message(
             read_checkpoint_action(
                 &engine,
@@ -595,8 +1057,7 @@ mod tests {
                 CHECKPOINT_READ_SCHEMA.clone(),
                 None,
             ),
-            "partitioned adaptiveMetadata checkpoint action is not yet supported; partition \
-             columns: [\"id\"]",
+            &expected,
         );
     }
 

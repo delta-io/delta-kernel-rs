@@ -24,6 +24,13 @@ use crate::{KernelError, KernelResult};
 /// `NaiveDate::from_num_days_from_ce_opt`, which counts from 0001-01-01.
 const UNIX_EPOCH_CE_DAYS: i32 = 719_163;
 
+/// Timestamp format of a partition value with a timezone. The literal `Z` is correct because
+/// values are formatted in UTC.
+pub(crate) const PARTITION_TIMESTAMP_TZ_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.6fZ";
+
+/// Timestamp format of a partition value without a timezone.
+pub(crate) const PARTITION_TIMESTAMP_NTZ_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.6f";
+
 // === Partition Value Serialization ===
 //
 // Serialization rules per Delta protocol spec (Partition Value Serialization section).
@@ -153,11 +160,13 @@ macro_rules! format_java_float {
     }};
 }
 
-fn format_f32(v: f32) -> String {
+/// Formats a float in Java's `Float.toString()` form.
+pub(crate) fn format_f32(v: f32) -> String {
     format_java_float!(v)
 }
 
-fn format_f64(v: f64) -> String {
+/// Formats a double in Java's `Double.toString()` form.
+pub(crate) fn format_f64(v: f64) -> String {
     format_java_float!(v)
 }
 
@@ -187,14 +196,17 @@ fn micros_to_datetime(micros: i64, label: &str) -> KernelResult<DateTime<Utc>> {
 /// Formats a timestamp (microseconds since epoch) as ISO 8601: "YYYY-MM-DDTHH:MM:SS.ffffffZ".
 fn format_timestamp(micros: i64) -> KernelResult<String> {
     micros_to_datetime(micros, "timestamp")
-        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
+        .map(|dt| dt.format(PARTITION_TIMESTAMP_TZ_FORMAT).to_string())
 }
 
 /// Formats a timestamp without timezone (microseconds) as "YYYY-MM-DD HH:MM:SS.ffffff".
 /// Space separator, no Z suffix (there is no timezone).
 fn format_timestamp_ntz(micros: i64) -> KernelResult<String> {
-    micros_to_datetime(micros, "timestamp_ntz")
-        .map(|dt| dt.naive_utc().format("%Y-%m-%d %H:%M:%S%.6f").to_string())
+    micros_to_datetime(micros, "timestamp_ntz").map(|dt| {
+        dt.naive_utc()
+            .format(PARTITION_TIMESTAMP_NTZ_FORMAT)
+            .to_string()
+    })
 }
 
 fn format_year_month_interval(data: &IntervalYearMonthData) -> KernelResult<String> {

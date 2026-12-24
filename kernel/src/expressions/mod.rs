@@ -209,6 +209,28 @@ pub enum UnaryExpressionOp {
     /// `MAP_LEN(map)`: the number of entries in a map, as an INTEGER. A NULL map yields NULL. An
     /// empty map yields `0`. A non-map input is an error.
     MapLen,
+    /// `PARTITION_VALUE_TO_STRING(value)`: serializes a primitive value to the STRING Delta writes
+    /// to `add.partitionValues`, so it produces the same string as
+    /// [`serialize_partition_value`](crate::partition::serialization::serialize_partition_value)
+    /// for the equivalent [`Scalar`].
+    ///
+    /// A NULL input, an empty STRING and an empty BINARY all yield NULL. Otherwise:
+    ///
+    /// | Input type | Output |
+    /// | --- | --- |
+    /// | STRING | the value as is |
+    /// | BOOLEAN | `true` or `false` |
+    /// | BYTE, SHORT, INTEGER, LONG | decimal digits |
+    /// | FLOAT, DOUBLE | Java `toString()` form: `1.0`, `1.0E20`, `NaN`, `Infinity`, `-0.0` |
+    /// | DECIMAL | digits with the full scale, such as `42.00` or `-0.05` |
+    /// | DATE | `YYYY-MM-DD` |
+    /// | TIMESTAMP | `YYYY-MM-DDTHH:MM:SS.ffffffZ`, in UTC |
+    /// | TIMESTAMP_NTZ | `YYYY-MM-DD HH:MM:SS.ffffff` |
+    /// | BINARY | the bytes read as UTF-8; invalid UTF-8 is an error |
+    ///
+    /// Interval, struct, array and map inputs are an error.
+    // TODO(#3320): support interval inputs.
+    PartitionValueToString,
 }
 
 impl UnaryExpressionOp {
@@ -1159,6 +1181,12 @@ impl Expression {
         Self::unary(UnaryExpressionOp::MapLen, self)
     }
 
+    /// Create a new expression `PARTITION_VALUE_TO_STRING(self)`, the Delta partition value
+    /// serialization of a primitive value. See [`UnaryExpressionOp::PartitionValueToString`].
+    pub fn partition_value_to_string(self) -> Self {
+        Self::unary(UnaryExpressionOp::PartitionValueToString, self)
+    }
+
     /// Creates a new unary expression
     pub fn unary(op: UnaryExpressionOp, expr: impl Into<Expression>) -> Self {
         Self::Unary(UnaryExpression::new(op, expr))
@@ -1468,6 +1496,7 @@ impl Display for UnaryExpressionOp {
             ToJson { .. } => write!(f, "TO_JSON"),
             UriEncodeFileLocation => write!(f, "URI_ENCODE_FILE_LOCATION"),
             MapLen => write!(f, "MAP_LEN"),
+            PartitionValueToString => write!(f, "PARTITION_VALUE_TO_STRING"),
         }
     }
 }
@@ -1785,6 +1814,10 @@ mod tests {
                 "MAP<string, string>()",
             ),
             (Expr::map_len(col!("m")), "MAP_LEN(Column(m))"),
+            (
+                Expr::partition_value_to_string(col!("x")),
+                "PARTITION_VALUE_TO_STRING(Column(x))",
+            ),
             (
                 Expr::unary(UnaryExpressionOp::UriEncodeFileLocation, col!("x")),
                 "URI_ENCODE_FILE_LOCATION(Column(x))",

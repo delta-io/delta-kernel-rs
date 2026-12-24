@@ -77,7 +77,14 @@ enum VariadicType {
   Coalesce,
   ArrayConstructor,
 };
-enum UnaryType { Not, IsNull, HasUriScheme, UriEncodeFileLocation, MapLen };
+enum UnaryType {
+  Not,
+  IsNull,
+  HasUriScheme,
+  UriEncodeFileLocation,
+  MapLen,
+  PartitionValueToString
+};
 typedef struct {
   void* ref;
   enum ExpressionType type;
@@ -505,6 +512,7 @@ DEFINE_UNARY(visit_expr_is_null, IsNull)
 DEFINE_UNARY(visit_expr_has_uri_scheme, HasUriScheme)
 DEFINE_UNARY(visit_expr_uri_encode_file_location, UriEncodeFileLocation)
 DEFINE_UNARY(visit_expr_map_len, MapLen)
+DEFINE_UNARY(visit_expr_partition_value_to_string, PartitionValueToString)
 DEFINE_UNARY(visit_expr_not, Not)
 #undef DEFINE_UNARY
 
@@ -571,6 +579,7 @@ ExpressionItemList construct_expression(SharedExpression* expression) {
     .visit_has_uri_scheme = visit_expr_has_uri_scheme,
     .visit_uri_encode_file_location = visit_expr_uri_encode_file_location,
     .visit_map_len = visit_expr_map_len,
+    .visit_partition_value_to_string = visit_expr_partition_value_to_string,
     .visit_lt = visit_expr_lt,
     .visit_gt = visit_expr_gt,
     .visit_eq = visit_expr_eq,
@@ -629,6 +638,7 @@ ExpressionItemList construct_predicate(SharedPredicate* predicate) {
     .visit_has_uri_scheme = visit_expr_has_uri_scheme,
     .visit_uri_encode_file_location = visit_expr_uri_encode_file_location,
     .visit_map_len = visit_expr_map_len,
+    .visit_partition_value_to_string = visit_expr_partition_value_to_string,
     .visit_lt = visit_expr_lt,
     .visit_gt = visit_expr_gt,
     .visit_eq = visit_expr_eq,
