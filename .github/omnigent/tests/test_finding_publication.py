@@ -450,30 +450,54 @@ class FindingPublicationTest(unittest.TestCase):
                 self.assertEqual("existing thread" in main, severity != "Nit")
 
     def test_rephrased_finding_reuses_verified_prior_comment(self):
+        # GIVEN: A trusted inline finding on the first revision.
         github = FakeGitHub()
         publish(github, [finding(body="The helper rustdoc permits rejecting valid bounds.")])
         original = github.inline[0].copy()
+        # WHEN: The next report rephrases the issue and supplies the prior ID.
         repeat = dict(finding(body="Document that all supported bounds must be accepted."),
                       prior_comment_id=str(original["id"]))
         entries = validate_report(json.dumps(report([repeat])))["findings"]
         result = publish(github, entries, run_url=RUN_URL + "2", head_sha="c" * 40)
+        # THEN: Publication points to the unchanged original comment.
         self.assertEqual(github.inline, [original])
         self.assertEqual(result["findings"][0]["delivery"], "reused")
         self.assertEqual(result["findings"][0]["url"], original["html_url"])
+
+    def test_invalid_prior_comment_ids_fail_report_validation(self):
         for invalid in (None, 2, "", "2.0", "0", "0123", "-1", " 1"):
             with self.assertRaisesRegex(ValueError, "Invalid prior"):
-                validate_report(json.dumps(report([dict(repeat, prior_comment_id=invalid)])))
+                validate_report(json.dumps(report([dict(finding(), prior_comment_id=invalid)])))
 
     def test_prior_comment_cannot_hide_a_different_or_unverified_finding(self):
         for change in ({"path": "other.rs"}, {"line": None}, {"line": 2}, {"side": "LEFT"},
                        {"subject_type": "file"}, {"in_reply_to_id": 9}, {"id": 12345},
                        {"user": {"login": "someone", "type": "User"}}):
             with self.subTest(change=change):
+                # GIVEN: A reworded finding names a published root.
                 github = FakeGitHub()
                 publish(github, [finding()])
                 repeat = dict(finding(body="Rephrased."), prior_comment_id=str(github.inline[0]["id"]))
+                # WHEN: The stored comment fails a trust or location check.
                 github.inline[0].update(change)
                 result = publish(github, [repeat], run_url=RUN_URL + "2")
+                # THEN: The publisher opens a separate discussion.
+                self.assertEqual(result["findings"][0]["delivery"], "new")
+
+    def test_repeated_left_or_unanchored_findings_cannot_use_a_prior_id(self):
+        for side in ("LEFT", None):
+            with self.subTest(side=side):
+                # GIVEN: An old deletion or a comment whose current line is unavailable.
+                github = FakeGitHub()
+                publish(github, [dict(finding(), side="LEFT")])
+                root = github.inline[0]
+                if side is None:
+                    root["line"] = None
+                # WHEN: A rephrased finding names the old discussion.
+                repeat = dict(finding(body="Rephrased.", line=1 if side else None),
+                              side=side, prior_comment_id=str(root["id"]))
+                result = publish(github, [repeat], run_url=RUN_URL + "2")
+                # THEN: Only current RIGHT lines qualify for semantic reuse.
                 self.assertEqual(result["findings"][0]["delivery"], "new")
 
     def test_prior_comment_rejects_pr_text_metadata_and_invalid_markers(self):

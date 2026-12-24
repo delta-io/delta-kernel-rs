@@ -115,6 +115,36 @@ class ReviewHistoryTest(unittest.TestCase):
         del pr["author"]
         self.assertNotIn("PR author reply", format_review_history(document).text)
 
+    def test_chronological_replies_keep_only_latest_author_response(self):
+        document, _, _, comments = self._reply_document()
+        comments.sort(key=lambda item: item["createdAt"])
+        text = format_review_history(document).text
+        self.assertIn("Unnecessary.", text)
+        self.assertNotIn("Earlier reply", text)
+
+    def test_bot_and_anonymous_author_replies_are_ignored(self):
+        for kind, login in (("Bot", "author"), ("User", "")):
+            with self.subTest(kind=kind):
+                document, pr, _, _ = self._reply_document()
+                # The fixture shares the author object with the matching replies.
+                pr["author"].update({"__typename": kind, "login": login})
+                text = format_review_history(document).text
+                self.assertIn("Document the helper contract.", text)
+                self.assertNotIn("PR author reply", text)
+
+    def test_missing_or_invalid_id_keeps_finding_and_reply_without_reuse_hint(self):
+        for value in (None, "0"):
+            with self.subTest(value=value):
+                document, _, root, _ = self._reply_document()
+                if value is None:
+                    del root["fullDatabaseId"]
+                else:
+                    root["fullDatabaseId"] = value
+                text = format_review_history(document).text
+                self.assertIn("Document the helper contract.", text)
+                self.assertIn("PR author reply", text)
+                self.assertNotIn("Prior comment ID", text)
+
     def test_missing_line_omits_prior_comment_id_but_keeps_reply(self):
         document, _, root, _ = self._reply_document()
         # WHEN: The thread loses its current line, retain context without suggesting reuse.
@@ -632,6 +662,14 @@ class ReviewHistoryTest(unittest.TestCase):
                     comments = document["data"]["repository"]["pullRequest"]["comments"]
                     comments["pageInfo"] = {"hasPreviousPage": more}
                 # THEN: Prefer GitHub's pagination flag to the count-based estimate.
+                self.assertEqual(format_review_history(document).stats["upstream_more"], expected)
+
+    def test_review_pagination_estimate_uses_the_review_window(self):
+        for count, expected in ((59, "no"), (60, "possible")):
+            with self.subTest(count=count):
+                document = _document()
+                reviews = document["data"]["repository"]["pullRequest"]["reviews"]
+                reviews["nodes"] = [{} for _ in range(count)]
                 self.assertEqual(format_review_history(document).stats["upstream_more"], expected)
 
     def test_older_reviews_and_missing_inline_pages_are_reported_even_below_limits(self) -> None:

@@ -967,7 +967,7 @@ jobs:
                     pageInfo { hasPreviousPage }
                     nodes { id url author { __typename login } body createdAt }
                   }
-                  reviews(last: 30) {
+                  reviews(last: 60) {
                     pageInfo { hasPreviousPage }
                     nodes {
                       id

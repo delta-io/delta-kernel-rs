@@ -97,7 +97,10 @@ def format_review_history(
 
 def _upstream_more(document: Any) -> str:
     pr = _pull_request(document)
-    connections = [(pr.get(key), "hasPreviousPage", 30) for key in ("comments", "reviews")]
+    connections = [
+        (pr.get("comments"), "hasPreviousPage", 30),
+        (pr.get("reviews"), "hasPreviousPage", 60),
+    ]
     connections.extend((r.get("comments"), "hasNextPage", 50) for r in _review_nodes(document))
     state = "no"
     for connection, flag, limit in connections:
@@ -299,6 +302,7 @@ def _history_entries(document: Any, trusted: Collection[str]) -> tuple[list[_Ent
                 location = f"`{safe_path}`{suffix}\n"
             feedback = ""
             if fingerprint and record is not parent and not record.get("replyTo"):
+                # IDs are advisory. _prior_discussion checks the current REST thread and side.
                 comment_id = str(record.get("fullDatabaseId"))
                 if PRIOR_COMMENT_ID.fullmatch(comment_id) and record.get("line"):
                     location += f"{PRIOR_COMMENT_LABEL}: {comment_id}\n"

@@ -704,7 +704,7 @@ without a reply may still have one. A reply alone cannot dismiss a finding.
 
 The Actions summary shows how much history fit once and how many copies went into tasks.
 Compare selected and available counts with the fetch status. GitHub supplies the last 30
-Conversation comments and last 30 reviews, with up to 50 inline comments per review. Missing
+Conversation comments and last 60 reviews, with up to 50 inline comments per review. Missing
 pages can hide findings even when everything fetched fits. If retrieval fails, the review
 uses the full patch and reports that history is unavailable. Neither shortening history nor
 omitting a finding changes the trusted baseline or the publisher's separate lookup for existing
