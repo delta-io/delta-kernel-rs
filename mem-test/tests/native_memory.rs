@@ -44,7 +44,9 @@ fn write_log(
             writeln!(file, "{add}")?;
         }
         let path = root.join(&format!("_delta_log/{version:020}.json"))?;
-        engine.storage_handler().put(&path, file.into(), false)?;
+        engine
+            .storage_handler()
+            .put(&path, file.into(), false /* overwrite */)?;
     }
     Ok(())
 }
