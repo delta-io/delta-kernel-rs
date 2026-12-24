@@ -258,12 +258,12 @@ fn write_log(
         Ok(())
     };
     match layout {
-        Layout::Json { commits, files } => {
+        Json { commits, files } => {
             for version in 0..commits {
                 commit(version, files)?;
             }
         }
-        Layout::Classic(tail) => {
+        Classic(tail) => {
             commit(0, 1000 /* files */)?;
             Snapshot::builder_for(root.clone())
                 .build(engine)?
@@ -272,7 +272,7 @@ fn write_log(
                 commit(version, 1 /* file */)?;
             }
         }
-        Layout::V2 => {
+        V2 => {
             commit(0, 1 /* file */)?;
             let spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
                 file_actions_per_sidecar_hint: None,
