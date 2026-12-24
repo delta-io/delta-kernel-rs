@@ -6,7 +6,7 @@ use crate::arrow::array::RecordBatch;
 use crate::commit_range::tests::{
     COMMIT_INFO_NO_ICT, ICT_METADATA_ENABLED, ICT_PROTOCOL_LINE, UNSUPPORTED_PROTOCOL_LINE,
     VALID_METADATA_LINE, VALID_PROTOCOL_LINE, commit_info_with_ict, engine_with_commits,
-    mapped_int, stored_as,
+    mapped_int, range_over, stored_as,
 };
 use crate::commit_range::{CommitOrdering, DeltaAction, SchemaChange};
 use crate::engine::arrow_data::ArrowEngineData;
@@ -17,7 +17,7 @@ use crate::schema::{StructType, schema};
 use crate::snapshot::SnapshotRef;
 use crate::unit_test_utils::MockTableConfigurationBuilder;
 use crate::unit_test_utils::plans::execute_plan;
-use crate::{EngineData, Snapshot};
+use crate::{EngineData, Error, Snapshot};
 
 /// The batches that the summary plan of `range` produces on `engine`.
 fn summary_plan_batches(range: &CommitRange, engine: &dyn Engine) -> Vec<RecordBatch> {
@@ -41,19 +41,6 @@ fn summarize(
     state_before_start: Option<TableState>,
 ) -> Result<Vec<CommitSummary>> {
     range.commit_summaries(engine, state_before_start.as_ref())
-}
-
-/// The range `[start_version, end_version]` of the table at `table_root`.
-fn range_over(
-    engine: &dyn Engine,
-    table_root: &str,
-    start_version: Version,
-    end_version: Version,
-) -> CommitRange {
-    CommitRange::builder_for(table_root, start_version)
-        .with_end_version(end_version)
-        .build(engine)
-        .unwrap()
 }
 
 fn snapshot_at(engine: &dyn Engine, table_root: &str, version: Version) -> SnapshotRef {
@@ -864,6 +851,79 @@ async fn commits_that_kernel_cannot_read_are_rejected(
     let result = summarize_commits(commits, 0, 1).await;
 
     assert_result_error_with_message(result, expected_error);
+}
+
+#[rstest]
+#[case::adds(
+    &[
+        ADD_A_WITH_DATA_CHANGE,
+        r#"{"add":{"path":"a","partitionValues":{},"size":1,"modificationTime":1,"dataChange":false}}"#,
+    ],
+    "1 of 2",
+)]
+#[case::removes(
+    &[
+        r#"{"remove":{"path":"a","dataChange":true}}"#,
+        r#"{"remove":{"path":"b","dataChange":true}}"#,
+        r#"{"remove":{"path":"c","dataChange":false}}"#,
+    ],
+    "2 of 3",
+)]
+#[case::deletion_vector_update(
+    &[r#"{"remove":{"path":"a","dataChange":false}}"#, ADD_A_WITH_DATA_CHANGE],
+    "1 of 2",
+)]
+#[case::changing_remove_and_unchanging_add(
+    &[
+        r#"{"remove":{"path":"a","dataChange":true}}"#,
+        r#"{"add":{"path":"b","partitionValues":{},"size":1,"modificationTime":1,"dataChange":false}}"#,
+    ],
+    "1 of 2",
+)]
+#[case::across_paths(
+    &[
+        r#"{"remove":{"path":"b","dataChange":false}}"#,
+        ADD_A_WITH_DATA_CHANGE,
+    ],
+    "1 of 2",
+)]
+#[tokio::test]
+async fn commits_that_mix_data_change_values_are_rejected(
+    #[case] second_commit: &[&str],
+    #[case] counts: &str,
+) {
+    let create = [VALID_PROTOCOL_LINE, VALID_METADATA_LINE].join("\n");
+    let commits: &[(Version, &str)] = &[(0, &create), (1, &second_commit.join("\n"))];
+
+    let result = summarize_commits(commits, 0, 1).await;
+
+    let Err(Error::Kernel(error)) = &result else {
+        panic!("expected a Kernel error, got {result:?}");
+    };
+    assert!(
+        matches!(error.without_backtrace(), KernelError::InvalidProtocol(_)),
+        "{error:?}"
+    );
+    assert_result_error_with_message(result, &format!("commit v=1: found {counts} "));
+}
+
+/// An `add` of path `a` that changes data.
+const ADD_A_WITH_DATA_CHANGE: &str =
+    r#"{"add":{"path":"a","partitionValues":{},"size":1,"modificationTime":1,"dataChange":true}}"#;
+
+#[rstest]
+#[tokio::test]
+async fn commits_whose_file_actions_agree_on_data_change_are_accepted(
+    #[values(false, true)] data_change: bool,
+) {
+    let create = [VALID_PROTOCOL_LINE, VALID_METADATA_LINE].join("\n");
+    let second = [remove_line("a", data_change), add_line("b", data_change)].join("\n");
+    let commits: &[(Version, &str)] = &[(0, &create), (1, &second)];
+
+    let summaries = summarize_commits(commits, 0, 1).await.unwrap();
+
+    let expected: Facts = (Some(data_change), [Some(1), Some(1)]);
+    assert_eq!(facts(&summaries[1]), expected);
 }
 
 #[tokio::test]
