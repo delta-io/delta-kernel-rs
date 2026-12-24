@@ -32,6 +32,143 @@ enum Layout {
     V2,
 }
 
+// Keep one test in this binary because the allocator counters are process-wide.
+#[test]
+fn native_memory() -> Result<(), Box<dyn std::error::Error>> {
+    // Keep the root path at 211 characters. Each listed commit retains its URL.
+    let url = Url::parse(&format!("memory:///{}/", "x".repeat(209)))?;
+    let single = Json {
+        commits: 1,
+        files: 1,
+    };
+    let many_files = Json {
+        commits: 1,
+        files: 1000,
+    };
+    let history = Json {
+        commits: 1000,
+        files: 1,
+    };
+    // Agents: never raise baselines or limits automatically on failure. Report the scenario,
+    // measured bytes and limit to the author for investigation and human sign-off.
+    //
+    // Baselines are bytes from Linux x86_64 with workspace --all-features. The small
+    // case deliberately includes cold initialization. Repeat it warm as a CRC control.
+    for (name, columns, layout, crc, retained_base, peak_base) in [
+        ("small", 1, single, Crc::None, 4_872, 174_052),
+        ("wide", 700, single, Crc::None, 420_980, 1_903_875),
+        ("many files", 1, many_files, Crc::None, 4_872, 87_209),
+        ("long history", 1, history, Crc::None, 704_871, 1_317_853),
+        ("checkpoint", 1, Classic(0), Crc::None, 5_093, 192_699),
+        (
+            "wide checkpoint",
+            700,
+            Classic(0),
+            Crc::None,
+            421_201,
+            1_903_875,
+        ),
+        (
+            "checkpoint + 36",
+            1,
+            Classic(36),
+            Crc::None,
+            34_409,
+            198_129,
+        ),
+        (
+            "checkpoint + 200",
+            1,
+            Classic(200),
+            Crc::None,
+            153_645,
+            400_090,
+        ),
+        (
+            "wide checkpoint + 200",
+            700,
+            Classic(200),
+            Crc::None,
+            569_753,
+            1_903_875,
+        ),
+        ("no crc", 1, single, Crc::None, 4_872, 87_208),
+        ("metadata crc", 1, single, Crc::Metadata, 6_096, 87_208),
+        ("all files crc", 1, single, Crc::AllFiles, 7_351, 74_755),
+        ("v2 no crc", 1, V2, Crc::None, 5_377, 156_316),
+        ("v2 metadata crc", 1, V2, Crc::Metadata, 7_029, 156_316),
+        ("v2 all files crc", 1, V2, Crc::AllFiles, 8_284, 68_977),
+    ] {
+        // GIVEN: a fixed log and no background I/O during measurement.
+        let engine = SyncEngine::in_memory();
+        write_log(&engine, &url, columns, layout, crc)?;
+        let load = || Snapshot::builder_for(url.clone()).build(&engine);
+        let snapshot = load()?;
+        let (version, json_files) = match layout {
+            Json { commits, .. } => (commits - 1, commits),
+            Classic(tail) => (tail, tail),
+            V2 => (0, 0),
+        };
+        assert_eq!(snapshot.version(), version);
+        assert_eq!(snapshot.log_segment_stats()?.num_commit_files, json_files);
+        assert_eq!(snapshot.crc_at_version().is_some(), crc != Crc::None);
+        assert_eq!(
+            snapshot
+                .crc_at_version()
+                .and_then(|c| c.all_files())
+                .map(|files| files.len()),
+            (crc == Crc::AllFiles).then_some(1)
+        );
+        assert_eq!(snapshot.schema().num_fields(), columns);
+
+        // WHEN: dropping the snapshot releases its private allocations.
+        // This measures a freshly loaded snapshot, before planning populates lazy caches.
+        // Allocations that outlive the snapshot are excluded.
+        let live = ALLOC.current_usage();
+        drop(snapshot);
+        let retained = live
+            .checked_sub(ALLOC.current_usage())
+            .unwrap_or_else(|| panic!("{name}: usage grew while dropping the snapshot"));
+
+        // WHEN: build and encode the metadata scan plan on a fresh, already loaded snapshot.
+        let snapshot = load()?;
+        // Wide schemas can dominate the combined peak. The narrow checkpoint cases
+        // expose the cost of planning longer commit tails.
+        let baseline = ALLOC.current_usage();
+        ALLOC.reset_peak_usage();
+        {
+            let scan = snapshot.scan_builder().build()?;
+            let plan = scan.declarative_metadata_scan_plan(&engine)?.unwrap();
+            // A current allFiles CRC supplies the only row without reading the log.
+            // Falling back to JSON replay can still fit under the memory ceiling.
+            if crc == Crc::AllFiles {
+                let mut sources = plan
+                    .nodes
+                    .iter()
+                    .filter(|node| node.inputs.is_empty())
+                    .map(|node| &node.op);
+                assert!(
+                    matches!(sources.next(), Some(Operator::Values(v)) if v.rows.len() == 1)
+                        && sources.next().is_none(),
+                    "{name}: expected one inline file from the CRC"
+                );
+            }
+            let bytes = Operation::QueryPlan(plan).to_proto_bytes();
+            assert!(!bytes.is_empty());
+        }
+        let peak = ALLOC
+            .peak_usage()
+            .checked_sub(baseline)
+            .unwrap_or_else(|| panic!("{name}: planning peak below baseline"));
+
+        // THEN: retained snapshot bytes and incremental planning peak stay within budget.
+        println!("{name}: {retained} retained bytes, {peak} peak planning bytes");
+        check_budget(name, "retained snapshot", retained, retained_base);
+        check_budget(name, "peak planning", peak, peak_base);
+    }
+    Ok(())
+}
+
 fn schema(columns: usize) -> StructType {
     if columns == 1 {
         return schema! { nullable "id": LONG };
@@ -176,138 +313,4 @@ fn check_budget(name: &str, metric: &str, actual: usize, baseline: usize) {
         "{name}: {metric} used {actual} bytes, limit {limit} bytes (baseline {baseline}). \
          Alert the author. A human must investigate and sign off before raising the limit."
     );
-}
-
-// Keep one test in this binary because the allocator counters are process-wide.
-#[test]
-fn native_memory() -> Result<(), Box<dyn std::error::Error>> {
-    // Keep the root path at 211 characters. Each listed commit retains its URL.
-    let url = Url::parse(&format!("memory:///{}/", "x".repeat(209)))?;
-    let single = Json {
-        commits: 1,
-        files: 1,
-    };
-    let many_files = Json {
-        commits: 1,
-        files: 1000,
-    };
-    let history = Json {
-        commits: 1000,
-        files: 1,
-    };
-    // Agents: never raise baselines or limits automatically on failure. Report the scenario,
-    // measured bytes and limit to the author for investigation and human sign-off.
-    //
-    // Baselines are bytes from Linux x86_64 with workspace --all-features. The small
-    // case deliberately includes cold initialization. Repeat it warm as a CRC control.
-    for (name, columns, layout, crc, retained_base, peak_base) in [
-        ("small", 1, single, Crc::None, 4_872, 174_052),
-        ("wide", 700, single, Crc::None, 420_980, 1_903_875),
-        ("many files", 1, many_files, Crc::None, 4_872, 87_209),
-        ("long history", 1, history, Crc::None, 704_871, 1_317_853),
-        ("checkpoint", 1, Classic(0), Crc::None, 5_093, 192_699),
-        (
-            "wide checkpoint",
-            700,
-            Classic(0),
-            Crc::None,
-            421_201,
-            1_903_875,
-        ),
-        (
-            "checkpoint + 36",
-            1,
-            Classic(36),
-            Crc::None,
-            34_409,
-            198_129,
-        ),
-        (
-            "checkpoint + 200",
-            1,
-            Classic(200),
-            Crc::None,
-            153_645,
-            400_090,
-        ),
-        (
-            "wide checkpoint + 200",
-            700,
-            Classic(200),
-            Crc::None,
-            569_753,
-            1_903_875,
-        ),
-        ("no crc", 1, single, Crc::None, 4_872, 87_208),
-        ("metadata crc", 1, single, Crc::Metadata, 6_096, 87_208),
-        ("all files crc", 1, single, Crc::AllFiles, 7_351, 74_755),
-        ("v2 no crc", 1, V2, Crc::None, 5_377, 156_316),
-        ("v2 metadata crc", 1, V2, Crc::Metadata, 7_029, 156_316),
-        ("v2 all files crc", 1, V2, Crc::AllFiles, 8_284, 68_977),
-    ] {
-        // GIVEN: a fixed log and no background I/O during measurement.
-        let engine = SyncEngine::in_memory();
-        write_log(&engine, &url, columns, layout, crc)?;
-        let load = || Snapshot::builder_for(url.clone()).build(&engine);
-        let snapshot = load()?;
-        let (version, json_files) = match layout {
-            Json { commits, .. } => (commits - 1, commits),
-            Classic(tail) => (tail, tail),
-            V2 => (0, 0),
-        };
-        assert_eq!(snapshot.version(), version);
-        assert_eq!(snapshot.log_segment_stats()?.num_commit_files, json_files);
-        assert_eq!(snapshot.crc_at_version().is_some(), crc != Crc::None);
-        assert_eq!(
-            snapshot
-                .crc_at_version()
-                .and_then(|c| c.all_files())
-                .map(|files| files.len()),
-            (crc == Crc::AllFiles).then_some(1)
-        );
-        assert_eq!(snapshot.schema().num_fields(), columns);
-
-        // WHEN: dropping the snapshot releases its private allocations.
-        // Allocations that outlive the snapshot are excluded.
-        let live = ALLOC.current_usage();
-        drop(snapshot);
-        let retained = live
-            .checked_sub(ALLOC.current_usage())
-            .unwrap_or_else(|| panic!("{name}: usage grew while dropping the snapshot"));
-
-        // WHEN: build and encode the metadata scan plan on a fresh, already loaded snapshot.
-        let snapshot = load()?;
-        let baseline = ALLOC.current_usage();
-        ALLOC.reset_peak_usage();
-        {
-            let scan = snapshot.scan_builder().build()?;
-            let plan = scan.declarative_metadata_scan_plan(&engine)?.unwrap();
-            // A current allFiles CRC supplies the only row without reading the log.
-            // Falling back to JSON replay can still fit under the memory ceiling.
-            if crc == Crc::AllFiles {
-                let mut sources = plan
-                    .nodes
-                    .iter()
-                    .filter(|node| node.inputs.is_empty())
-                    .map(|node| &node.op);
-                assert!(
-                    matches!(sources.next(), Some(Operator::Values(v)) if v.rows.len() == 1)
-                        && sources.next().is_none(),
-                    "{name}: expected one inline file from the CRC"
-                );
-            }
-            let bytes = Operation::QueryPlan(plan).to_proto_bytes();
-            assert!(!bytes.is_empty());
-        }
-        let peak = ALLOC
-            .peak_usage()
-            .checked_sub(baseline)
-            .unwrap_or_else(|| panic!("{name}: planning peak below baseline"));
-
-        // THEN: retained snapshot bytes and incremental planning peak stay within budget.
-        println!("{name}: {retained} retained bytes, {peak} peak planning bytes");
-        check_budget(name, "retained snapshot", retained, retained_base);
-        check_budget(name, "peak planning", peak, peak_base);
-    }
-    Ok(())
 }
