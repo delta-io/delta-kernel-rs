@@ -989,7 +989,15 @@ impl MumblingBitmapContainsPredicate {
         &self.bitmap.parsed
     }
 
+    /// The serialized bitmap.
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn bitmap_bytes(&self) -> &[u8] {
+        &self.bitmap.bytes
+    }
+
     /// The value to look up.
+    #[internal_api]
     pub(crate) fn value(&self) -> &Expression {
         &self.value
     }
