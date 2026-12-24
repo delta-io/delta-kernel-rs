@@ -590,15 +590,21 @@ fn test_hint_validates_exhaustion_before_sidecar_count() {
 }
 
 #[test]
-fn test_extra_root_actions_count_rejects_overflow() {
-    let actions = super::ExtraRootActions {
-        num_sidecars: i64::MAX as u64,
-        metadata_actions: 1,
-    };
-    let err = actions.count().unwrap_err();
+fn test_last_checkpoint_hint_rejects_metadata_overflow() {
+    let state = ActionReconciliationIteratorState::new_exhausted(
+        i64::MAX - 1, /* actions_count */
+        0,            /* add_actions_count */
+    );
+    let err = LastCheckpointHintStats::from_parts(
+        state, 0, /* size_in_bytes */
+        1, /* num_sidecars */
+        1, /* metadata_actions */
+    )
+    .unwrap_err();
     assert!(
         matches!(err.without_backtrace(), KernelError::CheckpointWrite(msg)
-        if msg.contains("adding checkpointMetadata: 9223372036854775807 + 1"))
+        if msg.contains("checkpoint action count overflowed i64")
+            && msg.contains("num_sidecars=1, checkpointMetadata=1"))
     );
 }
 
@@ -625,7 +631,7 @@ fn test_last_checkpoint_hint_stats_with_nonzero_num_sidecars() -> KernelResult<(
     0,
     0,
     1,
-    "checkpoint action count overflowed i64: 9223372036854775807 + 1 extra root actions"
+    "checkpoint action count overflowed i64: reconciled=9223372036854775807, num_sidecars=1"
 )]
 #[case::size_precedes_sidecar_count(
     0,
