@@ -161,7 +161,7 @@ pub struct TableProperties {
 
     /// A comma-separated list of column names on which Delta Lake collects statistics to enhance
     /// data skipping functionality. This property takes precedence over
-    /// `delta.dataSkippingNumIndexedCols`.
+    /// `delta.dataSkippingNumIndexedCols`. The names match the table schema ignoring case.
     pub data_skipping_stats_columns: Option<Vec<ColumnName>>,
 
     /// The shortest duration for Delta Lake to keep logically deleted data files before deleting
