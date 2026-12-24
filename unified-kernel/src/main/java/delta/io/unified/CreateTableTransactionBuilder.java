@@ -27,8 +27,8 @@ public interface CreateTableTransactionBuilder extends AutoCloseable {
 
     /**
      * Sets ordered logical clustering column references, replacing any prior layout.
-     * Paths contain literal field-name segments, including nested fields. The kernel requires
-     * at least one column and validates the layout at build.
+     * Paths contain literal field-name segments, including nested fields. An empty list creates
+     * a clustered table with no initial clustering keys.
      */
     CreateTableTransactionBuilder withClusteringColumns(List<Column> columns);
 

@@ -29,6 +29,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import delta.io.unified.exceptions.KernelError;
 import delta.io.unified.exceptions.RustKernelException;
 import delta.io.unified.internal.ffi.bindings.ExternResultUsize;
 import delta.io.unified.internal.ffi.bindings.FfiScope;
@@ -51,6 +52,8 @@ class ErrorCallbackTest {
         info.message.len.set(length);
         info.sources.ptr.set((Pointer) null);
         info.sources.len.set(0);
+        info.parameters.ptr.set((Pointer) null);
+        info.parameters.len.set(0);
         return callback.captureKernel(Struct.getMemory(info));
     }
 
@@ -59,6 +62,33 @@ class ErrorCallbackTest {
         Pointer p = jnr.ffi.Memory.allocateDirect(runtime, bytes.length);
         p.put(0, bytes, 0, bytes.length);
         return p;
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    void gapWithoutReadableParametersKeepsItsDiagnostics(int parameterCount) {
+        Runtime runtime = FfiRuntime.runtime();
+        String message = "Expected commit version 2, but the next available commit is 4.";
+        try (FfiScope scope = FfiScope.confined(runtime)) {
+            ErrorCallback callback = new ErrorCallback(scope, runtime);
+            var text = scope.allocUtf8(message);
+            KernelErrorInfo info = new KernelErrorInfo(runtime);
+            info.code.set(KernelError.CommitVersionGap.discriminant());
+            info.message.ptr.set(text.pointer());
+            info.message.len.set(text.size());
+            info.sources.ptr.set(scope.allocStringSlices(List.of("commit listing")).pointer());
+            info.sources.len.set(1);
+            info.parameters.ptr.set((Pointer) null);
+            info.parameters.len.set(parameterCount);
+
+            assertNotNull(callback.captureKernel(Struct.getMemory(info)));
+            RustKernelException error = assertInstanceOf(
+                RustKernelException.class, callback.toException("commit_range_commit_files_next"));
+            assertEquals(RustKernelException.class, error.getClass());
+            assertEquals(KernelError.CommitVersionGap, error.kind());
+            assertEquals(message, error.getMessage());
+            assertEquals(List.of("commit listing"), error.sourceMessages());
+        }
     }
 
     @Test

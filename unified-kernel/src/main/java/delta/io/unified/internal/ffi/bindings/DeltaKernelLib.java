@@ -2005,10 +2005,9 @@ public interface DeltaKernelLib {
      */
     void free_commit_actions_iter(Pointer iter);
 
-    /** Open an owned lazy iterator over commit-file descriptors. */
-    void kernel_commit_range_commit_files(
-        Pointer commit_range,
-        Pointer engine,
+    /** Consume the builder on success or error and return an owned iterator on success. */
+    void kernel_commit_range_builder_into_commit_files(
+        Pointer builder,
         @Out ExternResultHandleSharedCommitFilesIterator out);
 
     /** Advance the commit-file iterator with a callback-scoped borrowed record. */

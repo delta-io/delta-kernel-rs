@@ -83,6 +83,13 @@ _Static_assert(_Generic((ScanMetadataCompletedFn)0,
                                 uintptr_t): 1,
                        default: 0),
                "ScanMetadataCompletedFn signature changed");
+/* Every identified metric event starts with this context; the metric callbacks read its
+ * operation and correlation IDs. */
+ASSERT_LAYOUT(MetricContext, 88, 8);
+ASSERT_OFFSET(MetricContext, operation_id, 0);
+ASSERT_OFFSET(MetricContext, correlation_id, 16);
+ASSERT_OFFSET(MetricContext, table_id, 40);
+ASSERT_OFFSET(MetricContext, table_path, 64);
 
 ASSERT_LAYOUT(FfiLogSegment, 120, 8);
 ASSERT_OFFSET(FfiLogSegment, log_root, 0);
@@ -232,6 +239,13 @@ ASSERT_ENUM_VALUE(InvalidIntervalError, 56);
 ASSERT_ENUM_VALUE(UnsupportedFileUriError, 57);
 ASSERT_ENUM_VALUE(UnsupportedReferencedFilePathError, 58);
 ASSERT_ENUM_VALUE(OriginalCommitsUnavailable, 59);
+ASSERT_ENUM_VALUE(StatsValidationError, 60);
+ASSERT_ENUM_VALUE(CatalogError, 61);
+ASSERT_ENUM_VALUE(CommitVersionGap, 62);
+ASSERT_ENUM_VALUE(FfiTypeDescriptorDecimal, 12);
+ASSERT_ENUM_VALUE(FfiTypeDescriptorNonPrimitive, 15);
+ASSERT_SIGNATURE(commit_range_builder_into_commit_files,
+                 ExternResultHandleSharedCommitFilesIterator (*)(HandleExclusiveCommitRangeBuilder));
 
 _Static_assert(sizeof(DeltaAction) == 4, "DeltaAction width changed");
 ASSERT_ENUM_VALUE(AddAction, 0);
@@ -249,10 +263,11 @@ ASSERT_LAYOUT(ErrorAllocators, 24, 8);
 ASSERT_OFFSET(ErrorAllocators, context, 0);
 ASSERT_OFFSET(ErrorAllocators, allocate_kernel_error, 8);
 ASSERT_OFFSET(ErrorAllocators, allocate_delta_error, 16);
-ASSERT_LAYOUT(KernelErrorInfo, 40, 8);
+ASSERT_LAYOUT(KernelErrorInfo, 56, 8);
 ASSERT_OFFSET(KernelErrorInfo, code, 0);
 ASSERT_OFFSET(KernelErrorInfo, message, 8);
 ASSERT_OFFSET(KernelErrorInfo, sources, 24);
+ASSERT_OFFSET(KernelErrorInfo, parameters, 40);
 ASSERT_LAYOUT(DeltaErrorInfo, 112, 8);
 ASSERT_OFFSET(DeltaErrorInfo, condition, 0);
 ASSERT_OFFSET(DeltaErrorInfo, sql_state, 16);
@@ -265,12 +280,15 @@ ASSERT_OFFSET(FfiSliceKernelStringSlice, ptr, 0);
 ASSERT_OFFSET(FfiSliceKernelStringSlice, len, 8);
 ASSERT_ENUM_VALUE(InvalidIntervalError, 56);
 ASSERT_ENUM_VALUE(UnsupportedFileUriError, 57);
-ASSERT_LAYOUT(LogSegmentLoadFailure, 48, 8);
-ASSERT_OFFSET(LogSegmentLoadFailure, duration_ns, 40);
-ASSERT_LAYOUT(ProtocolMetadataLoadFailure, 48, 8);
-ASSERT_OFFSET(ProtocolMetadataLoadFailure, duration_ns, 40);
-ASSERT_LAYOUT(SnapshotBuildFailure, 48, 8);
-ASSERT_OFFSET(SnapshotBuildFailure, duration_ns, 40);
+ASSERT_LAYOUT(LogSegmentLoadFailure, 104, 8);
+ASSERT_OFFSET(LogSegmentLoadFailure, ctx, 0);
+ASSERT_OFFSET(LogSegmentLoadFailure, duration_ns, 96);
+ASSERT_LAYOUT(ProtocolMetadataLoadFailure, 104, 8);
+ASSERT_OFFSET(ProtocolMetadataLoadFailure, ctx, 0);
+ASSERT_OFFSET(ProtocolMetadataLoadFailure, duration_ns, 96);
+ASSERT_LAYOUT(SnapshotBuildFailure, 112, 8);
+ASSERT_OFFSET(SnapshotBuildFailure, ctx, 0);
+ASSERT_OFFSET(SnapshotBuildFailure, duration_ns, 96);
 ASSERT_SIGNATURE(allocate_kernel_string,
                  ExternResultHandleExclusiveRustString (*)(KernelStringSlice,
                                                            const ErrorAllocators*));

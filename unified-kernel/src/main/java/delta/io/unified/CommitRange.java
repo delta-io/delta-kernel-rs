@@ -13,9 +13,6 @@ public interface CommitRange extends AutoCloseable {
         public int code() { return code; }
     }
 
-    /** Open a lazy iterator over the commit JSON files in ascending version order. */
-    CloseableIterator<CommitFileStatus> commitFiles();
-
     CloseableIterator<CommitActions> commits(Set<DeltaAction> actions);
     @Override void close();
 }

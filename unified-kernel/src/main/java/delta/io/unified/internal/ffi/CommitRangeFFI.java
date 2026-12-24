@@ -121,15 +121,12 @@ public final class CommitRangeFFI {
 
     // === Commit-file iterator ==============================================
 
-    /** Open an owned iterator over the commit files in {@code commitRangeHandle}. */
-    public static Pointer commitFiles(
-            Pointer commitRangeHandle, EngineImpl engine, Pointer engineHandle) {
-        DeltaKernelLib lib = FfiRuntime.lib();
-        Runtime runtime = FfiRuntime.runtime();
+    /** Consumes the builder on success and error and returns the raw commit-files result. */
+    public static ExternResultHandleSharedCommitFilesIterator intoCommitFilesRaw(Pointer builder) {
         ExternResultHandleSharedCommitFilesIterator res =
-            new ExternResultHandleSharedCommitFilesIterator(runtime);
-        lib.kernel_commit_range_commit_files(commitRangeHandle, engineHandle, res);
-        return KernelErrors.unwrapEngineHandleResult("commit_range_commit_files", engine, res);
+            new ExternResultHandleSharedCommitFilesIterator(FfiRuntime.runtime());
+        FfiRuntime.lib().kernel_commit_range_builder_into_commit_files(builder, res);
+        return res;
     }
 
     /**
