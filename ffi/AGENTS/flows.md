@@ -155,6 +155,11 @@ none. Both return the state at the range's end version. Release every table stat
 `free_table_state`. The module-level docs in `ffi/src/commit_range/summary.rs` are the source of
 truth for the call sequence, the callback and error contract, and the ownership of table states.
 
+With the same feature, `commit_range_file_changes_plan_for_versions` returns the plan that lists
+the files the given commits of a range added and removed, as proto `Operation` bytes freed with
+`free_kernel_bytes`. `ffi/src/commit_range/file_changes.rs` is the source of truth for the call
+sequence.
+
 ## Incremental Scan Flow
 
 An incremental scan streams the file-action diff between a base version and a target snapshot
