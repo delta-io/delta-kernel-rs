@@ -46,6 +46,8 @@ use url::Url;
 
 use self::data_skipping::as_checkpoint_skipping_predicate;
 use self::log_replay::{get_scan_metadata_transform_expr, scan_action_iter};
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::actions::NUM_RECORDS;
 use crate::actions::deletion_vector::{
     DeletionVectorDescriptor, deletion_treemap_to_bools, split_vector,
 };
@@ -128,9 +130,15 @@ pub(crate) static CHECKPOINT_READ_SCHEMA_NO_JSON_STATS: LazyLock<SchemaRef> = La
         },
     }
 });
+#[cfg(feature = "adaptive-metadata-in-dev")]
+static RECORD_COUNT_STATS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    nullable NUM_RECORDS: LONG,
+};
+
 /// Configures structured-stats output and JSON synthesis in scan metadata.
 /// Imperative scans pass existing JSON through for commits and checkpoints without compatible
-/// structured stats unless stats are disabled.
+/// structured stats unless stats are disabled. JSON synthesized from an adaptive metadata tree
+/// contains `numRecords` and the statistics read for the scan; other recorded stats may be omitted.
 ///
 /// Declarative metadata plans emit JSON stats only when JSON output is requested. JSON requests
 /// without structured output disable stats and partition pruning; statically-unsatisfiable
@@ -246,9 +254,11 @@ impl StatsOptions {
         Self::default()
     }
 
-    /// All struct stats without JSON synthesis. Declarative metadata plans omit JSON stats.
-    /// Imperative scans omit JSON for compatible checkpoints and otherwise pass existing JSON
-    /// through.
+    /// Returns all indexed column stats and file-level stats without JSON synthesis.
+    ///
+    /// File-level stats such as `numRecords` are included even when no data column is indexed.
+    /// Declarative metadata plans omit JSON stats. Imperative scans omit JSON for compatible
+    /// checkpoints and otherwise pass existing JSON through.
     pub fn all_struct() -> Self {
         Self {
             synthesize_json: false,
@@ -263,8 +273,9 @@ impl StatsOptions {
     /// behavior of [`Self::all_struct`].
     /// Predicate-only statistics may still be read for data skipping but are not returned.
     ///
-    /// Names that cannot be resolved return an error. Missing per-file values read as NULL and do
-    /// not prune.
+    /// An empty list omits `stats_parsed`. A nonempty list includes file-level stats even when no
+    /// requested column is eligible for per-column stats. Names that cannot be resolved return an
+    /// error. Missing per-file values read as NULL and do not prune.
     pub fn struct_columns(cols: Vec<ColumnName>) -> Self {
         Self {
             synthesize_json: false,
@@ -650,9 +661,11 @@ impl ScanBuilder {
     /// Returns the logical and physical schemas for structured statistics emitted by this scan.
     ///
     /// The result reflects the current [`StatsOptions`]. It is `None` when structured statistics
-    /// are disabled or no data columns are selected. Predicate-only statistics used internally
-    /// for data skipping are not included. Clustering columns are included only when selected by
-    /// the table's stats configuration or passed as extra-indexed columns.
+    /// are disabled or [`StatsOptions::struct_columns`] requests an empty list. Otherwise,
+    /// file-level statistics such as `numRecords` are included even when no data column qualifies.
+    /// Predicate-only statistics used internally for data skipping are not included. Clustering
+    /// columns are included only when selected by the table's stats configuration or passed as
+    /// extra-indexed columns.
     ///
     /// # Errors
     ///
@@ -1180,6 +1193,16 @@ impl Scan {
         (checkpoint_schema, options)
     }
 
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn amt_stats_schema<'a>(&self, stats_schema: Option<&'a StructType>) -> Option<&'a StructType> {
+        // JSON stats need the tree's record count even without a structured stats read schema.
+        stats_schema.or_else(|| {
+            self.stats
+                .synthesize_json
+                .then_some(RECORD_COUNT_STATS_SCHEMA.as_ref())
+        })
+    }
+
     /// Build the read-options bundle passed to [`log_replay::ScanLogReplayProcessor`].
     fn stats_options(&self) -> log_replay::ScanStatsOptions {
         log_replay::ScanStatsOptions {
@@ -1673,13 +1696,15 @@ impl Scan {
                 PhysicalPredicate::Some(predicate, _) => Some(predicate.clone()),
                 PhysicalPredicate::StaticSkipAll | PhysicalPredicate::None => None,
             };
-            let amt_stats_request = checkpoint_options.stats_schema.map(|schema| {
-                AmtStatsRequest::new(
-                    schema,
-                    predicate,
-                    &self.state_info.eligible_physical_stats_columns,
-                )
-            });
+            let amt_stats_request =
+                self.amt_stats_schema(checkpoint_options.stats_schema)
+                    .map(|schema| {
+                        AmtStatsRequest::new(
+                            schema,
+                            predicate,
+                            &self.state_info.eligible_physical_stats_columns,
+                        )
+                    });
             return self
                 .snapshot
                 .log_segment()

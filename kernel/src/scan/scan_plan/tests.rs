@@ -891,6 +891,20 @@ async fn wide_sidecar_schema_falls_back_to_one_footer_read() -> Result<()> {
     StatsOptions::all(),
     (Some(1), &[(2, 2)][..], (1, 0, 1))
 )]
+#[case::v1_mixed_file_level_json(
+    LogState::with_latest_version(2).with_checkpoint_at([1]),
+    FeatureSet::new(),
+    checkpoint_json_stats().num_data_skipping_indexed_cols(0),
+    StatsOptions::all_struct(),
+    (Some(1), &[(2, 2)][..], (1, 0, 1))
+)]
+#[case::v1_mixed_file_level_struct(
+    LogState::with_latest_version(2).with_checkpoint_at([1]),
+    FeatureSet::new(),
+    checkpoint_struct_stats().num_data_skipping_indexed_cols(0),
+    StatsOptions::all_struct(),
+    (Some(1), &[(2, 2)][..], (1, 0, 1))
+)]
 #[case::v2_checkpoint_json(
     LogState::with_latest_version(2)
         .with_checkpoint_at([2])

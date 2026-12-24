@@ -16,7 +16,7 @@ use delta_kernel_derive::internal_api;
 use tracing::warn;
 use url::Url;
 
-use crate::actions::{COLLATION_STATS, MAX_VALUES, MIN_VALUES, Metadata, NULL_COUNT, Protocol};
+use crate::actions::{COLLATION_STATS, MAX_VALUES, MIN_VALUES, Metadata, Protocol};
 use crate::expressions::ColumnName;
 use crate::scan::column_lookup_error;
 use crate::scan::data_skipping::stats_schema::{
@@ -731,11 +731,6 @@ impl TableConfiguration {
             #[cfg(feature = "geo-type-in-dev")]
             geometry_min_max,
         )?;
-        // `expected_stats_schema` emits `nullCount` only when a data column is selected.
-        if logical.field(NULL_COUNT).is_none() {
-            return Ok(None);
-        }
-
         let physical = build_stats_schema_for_columns(
             &self.physical_data_schema_without_partition_columns(),
             physical_columns,
