@@ -1,9 +1,11 @@
 use derive_more::Constructor;
+use rstest::rstest;
 
 use super::*;
 use crate::DataType;
-use crate::expressions::{Expression as Expr, Predicate as Pred, col, expr};
+use crate::expressions::{ArrayData, Expression as Expr, Predicate as Pred, col, expr};
 use crate::kernel_predicates::KernelPredicateEvaluator as _;
+use crate::schema::ArrayType;
 
 const TRUE: Option<bool> = Some(true);
 const FALSE: Option<bool> = Some(false);
@@ -135,8 +137,15 @@ fn test_junctions() {
 struct MinMaxTestFilter {
     min: Option<Scalar>,
     max: Option<Scalar>,
+    nullcount: Option<i64>,
+    rowcount: Option<i64>,
 }
 impl MinMaxTestFilter {
+    /// A filter with only min/max bounds; null-count and row-count stats are absent.
+    fn with_bounds(min: Option<Scalar>, max: Option<Scalar>) -> Self {
+        Self::new(min, max, None, None)
+    }
+
     fn get_stat_value(stat: &Option<Scalar>, data_type: &DataType) -> Option<Scalar> {
         stat.as_ref()
             .filter(|v| v.data_type() == *data_type)
@@ -153,12 +162,121 @@ impl ParquetStatsProvider for MinMaxTestFilter {
     }
 
     fn get_parquet_nullcount_stat(&self, _col: &ColumnName) -> Option<i64> {
-        unimplemented!()
+        self.nullcount
     }
 
     fn get_parquet_rowcount_stat(&self) -> Option<i64> {
-        unimplemented!()
+        self.rowcount
     }
+}
+
+#[test]
+fn in_list_type_mismatch_keeps_parquet_row_group() {
+    let stats = MinMaxTestFilter::with_bounds(Some(Scalar::Long(1)), Some(Scalar::Long(2)));
+    let array = crate::expressions::ArrayData::try_new(
+        crate::schema::ArrayType::new(DataType::INTEGER, false),
+        [Scalar::Integer(1)],
+    )
+    .unwrap();
+    let pred = Pred::binary(BinaryPredicateOp::In, col!("x"), Scalar::Array(array));
+    assert_eq!(stats.eval(&pred), None);
+}
+
+// Exercises the production row-group skipping path (`eval_sql_where`, as used by
+// `RowGroupFilter`): the SQL-WHERE rewrite prepends a `<col> IS NOT NULL` guard, so an
+// all-null row group is prunable even when its bounds cannot exclude the list.
+#[rstest]
+#[case::in_bounds_exclude_list(
+    Some(Scalar::Integer(1)),
+    Some(Scalar::Integer(2)),
+    Some(0),
+    Some(10),
+    false,
+    vec![Some(3), Some(5)],
+    FALSE
+)]
+#[case::in_bounds_overlap_list(
+    Some(Scalar::Integer(2)),
+    Some(Scalar::Integer(4)),
+    Some(0),
+    Some(10),
+    false,
+    vec![Some(3), Some(5)],
+    TRUE
+)]
+#[case::in_all_null(None, None, Some(10), Some(10), false, vec![Some(3)], FALSE)]
+#[case::not_in_single_possible_value(
+    Some(Scalar::Integer(3)),
+    Some(Scalar::Integer(3)),
+    Some(0),
+    Some(10),
+    true,
+    vec![Some(3)],
+    FALSE
+)]
+#[case::not_in_bounds_admit_other_values(
+    Some(Scalar::Integer(3)),
+    Some(Scalar::Integer(4)),
+    Some(0),
+    Some(10),
+    true,
+    vec![Some(3)],
+    TRUE
+)]
+#[case::not_in_null_member(
+    Some(Scalar::Integer(3)),
+    Some(Scalar::Integer(4)),
+    Some(0),
+    Some(10),
+    true,
+    vec![Some(3), None],
+    NULL
+)]
+#[case::in_max_len_list(
+    Some(Scalar::Integer(1)),
+    Some(Scalar::Integer(2)),
+    Some(0),
+    Some(10),
+    false,
+    (3..13).map(Some).collect(),
+    FALSE
+)]
+#[case::in_too_long_list(
+    Some(Scalar::Integer(1)),
+    Some(Scalar::Integer(2)),
+    Some(0),
+    Some(10),
+    false,
+    (3..14).map(Some).collect(),
+    NULL
+)]
+fn in_list_row_group_skipping(
+    #[case] min: Option<Scalar>,
+    #[case] max: Option<Scalar>,
+    #[case] nullcount: Option<i64>,
+    #[case] rowcount: Option<i64>,
+    #[case] inverted: bool,
+    #[case] values: Vec<Option<i32>>,
+    #[case] expected: Option<bool>,
+) {
+    // GIVEN: a row group with optional bounds, null count, and row count stats.
+    let filter = MinMaxTestFilter::new(min, max, nullcount, rowcount);
+
+    // WHEN: evaluating `[NOT] x IN <list>` with SQL WHERE semantics.
+    let pred = int_in_list(values, inverted);
+
+    // THEN: FALSE proves no row can satisfy the predicate and skips the row group; NULL
+    // keeps it.
+    assert_eq!(filter.eval_sql_where(&pred), expected);
+}
+
+fn int_in_list(values: Vec<Option<i32>>, inverted: bool) -> Pred {
+    let values = values
+        .into_iter()
+        .map(|v| v.map_or(Scalar::Null(DataType::INTEGER), Scalar::Integer));
+    let array = ArrayData::try_new(ArrayType::new(DataType::INTEGER, true), values).unwrap();
+    let pred = Pred::binary(BinaryPredicateOp::In, col!("x"), Scalar::Array(array));
+    if inverted { Pred::not(pred) } else { pred }
 }
 
 #[test]
@@ -178,7 +296,7 @@ fn test_eval_binary_comparisons() {
     ];
 
     let do_test = |min: Scalar, max: Scalar, expected: &[Option<bool>]| {
-        let filter = MinMaxTestFilter::new(Some(min.clone()), Some(max.clone()));
+        let filter = MinMaxTestFilter::with_bounds(Some(min.clone()), Some(max.clone()));
         for (pred, expect) in predicates.iter().zip(expected.iter()) {
             expect_eq!(filter.eval(pred), *expect, "{pred:#?} with [{min}..{max}]");
         }

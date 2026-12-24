@@ -3,10 +3,11 @@ use std::collections::HashMap;
 use rstest::rstest;
 
 use super::*;
-use crate::expressions::{col, column_expr_ref, column_name, expr, lit, null_lit};
+use crate::expressions::{ArrayData, col, column_expr_ref, column_name, expr, lit, null_lit};
 use crate::kernel_predicates::{
     DefaultKernelPredicateEvaluator, EmptyColumnResolver, UnimplementedColumnResolver,
 };
+use crate::schema::ArrayType;
 
 const TRUE: Option<bool> = Some(true);
 const FALSE: Option<bool> = Some(false);
@@ -112,6 +113,180 @@ fn test_eval_binary_comparisons() {
 
     // min < value < max (5..15 = 10, 5..15 <= 10, etc)
     do_test(five, fifteen, &[TRUE, TRUE, TRUE, TRUE, TRUE, TRUE]);
+}
+
+fn int_in_list(column: &str, values: Vec<Option<i32>>, inverted: bool) -> Pred {
+    let values = values
+        .into_iter()
+        .map(|v| v.map_or(Scalar::Null(DataType::INTEGER), Scalar::Integer));
+    let array = ArrayData::try_new(ArrayType::new(DataType::INTEGER, true), values).unwrap();
+    let pred = Pred::binary(
+        BinaryPredicateOp::In,
+        Expr::column([column]),
+        lit(Scalar::Array(array)),
+    );
+    if inverted { Pred::not(pred) } else { pred }
+}
+
+#[rstest]
+#[case::outside(Some(1), Some(2), Some(0), vec![Some(3), Some(5)], false, FALSE)]
+#[case::inside(Some(2), Some(4), Some(0), vec![Some(3), Some(5)], false, TRUE)]
+#[case::null_member_miss(Some(1), Some(2), Some(0), vec![Some(3), None], false, FALSE)]
+#[case::null_member_match(Some(1), Some(3), Some(0), vec![Some(3), None], false, TRUE)]
+#[case::all_null(None, None, Some(10), vec![Some(3)], false, FALSE)]
+#[case::missing_bounds(None, Some(5), Some(0), vec![Some(3)], false, NULL)]
+#[case::missing_null_count(Some(1), Some(3), None, vec![Some(3)], false, NULL)]
+#[case::not_single_value(Some(3), Some(3), Some(0), vec![Some(3), Some(5)], true, FALSE)]
+#[case::not_single_value_with_nulls(Some(3), Some(3), Some(2), vec![Some(3)], true, FALSE)]
+#[case::not_mixed_values(Some(3), Some(4), Some(0), vec![Some(3)], true, TRUE)]
+#[case::not_with_null(Some(3), Some(4), Some(0), vec![Some(3), None], true, NULL)]
+#[case::not_all_null(None, None, Some(10), vec![Some(3)], true, FALSE)]
+#[case::max_len_list(Some(1), Some(2), Some(0), (3..13).map(Some).collect(), false, FALSE)]
+#[case::too_long_list(Some(1), Some(2), Some(0), (3..14).map(Some).collect(), false, NULL)]
+#[case::too_long_list_all_null(None, None, Some(10), (3..14).map(Some).collect(), false, FALSE)]
+fn in_list_skipping_stats(
+    #[case] min: Option<i32>,
+    #[case] max: Option<i32>,
+    #[case] null_count: Option<i64>,
+    #[case] values: Vec<Option<i32>>,
+    #[case] inverted: bool,
+    #[case] expected: Option<bool>,
+) {
+    // GIVEN: a file with optional bounds and null-count statistics.
+    let mut stats = HashMap::from([(column_name!("stats_parsed.numRecords"), Scalar::Long(10))]);
+    if let Some(min) = min {
+        stats.insert(
+            column_name!("stats_parsed.minValues.x"),
+            Scalar::Integer(min),
+        );
+    }
+    if let Some(max) = max {
+        stats.insert(
+            column_name!("stats_parsed.maxValues.x"),
+            Scalar::Integer(max),
+        );
+    }
+    if let Some(count) = null_count {
+        stats.insert(
+            column_name!("stats_parsed.nullCount.x"),
+            Scalar::Long(count),
+        );
+    }
+    let evaluator = DefaultKernelPredicateEvaluator::from(stats);
+
+    // WHEN: converting the membership test to the scan's SQL-WHERE skipping predicate.
+    let pred = int_in_list("x", values, inverted);
+    let skip = as_sql_data_skipping_predicate(&pred, &HashSet::new()).unwrap();
+
+    // THEN: a false result proves that no row can satisfy the predicate; NULL keeps the file.
+    assert_eq!(evaluator.eval(&skip), expected);
+}
+
+#[rstest]
+#[case::empty_list(vec![], false)]
+#[case::empty_list_not(vec![], true)]
+#[case::null_only(vec![None], false)]
+fn in_list_skipping_empty_and_null_only_are_conservative(
+    #[case] values: Vec<Option<i32>>,
+    #[case] inverted: bool,
+) {
+    // With no comparable element, the rewrite cannot validate the column's type, so it must
+    // stay unsupported rather than prune.
+    let pred = int_in_list("x", values, inverted);
+    assert!(as_data_skipping_predicate(&pred).is_none());
+}
+
+#[rstest]
+#[case::double_zero(vec![Scalar::Double(0.0)], false)]
+#[case::double_negative_zero(vec![Scalar::Double(-0.0)], false)]
+#[case::double_nan(vec![Scalar::Double(f64::NAN)], false)]
+#[case::double_not_in(vec![Scalar::Double(1.0)], true)]
+#[case::float_zero(vec![Scalar::Float(0.0)], false)]
+#[case::float_nan(vec![Scalar::Float(f32::NAN)], false)]
+#[case::float_not_in(vec![Scalar::Float(1.0)], true)]
+#[case::double_zero_with_other(vec![Scalar::Double(1.0), Scalar::Double(0.0)], false)]
+#[case::double_nan_with_other(vec![Scalar::Double(2.0), Scalar::Double(f64::NAN)], false)]
+#[case::float_negative_zero_with_other(vec![Scalar::Float(1.0), Scalar::Float(-0.0)], false)]
+fn in_list_floating_point_ambiguous_values_are_conservative(
+    #[case] values: Vec<Scalar>,
+    #[case] inverted: bool,
+) {
+    // Signed-zero comparisons and NaNs in bounds cannot safely decide these cases.
+    let ty = values[0].data_type();
+    let array = ArrayData::try_new(ArrayType::new(ty, false), values).unwrap();
+    let pred = Pred::binary(BinaryPredicateOp::In, col!("x"), lit(Scalar::Array(array)));
+    let pred = if inverted { Pred::not(pred) } else { pred };
+    assert!(as_data_skipping_predicate(&pred).is_none());
+}
+
+#[rstest]
+#[case::bounds_exclude_list(3.0, 4.0, FALSE)]
+#[case::bounds_overlap_list(1.0, 4.0, TRUE)]
+fn in_list_double_bounds_prune_and_keep(
+    #[case] min: f64,
+    #[case] max: f64,
+    #[case] expected: Option<bool>,
+) {
+    // GIVEN: a Double column with no nulls and the given [min, max] bounds.
+    let stats = HashMap::from([
+        (column_name!("stats_parsed.numRecords"), Scalar::Long(10)),
+        (column_name!("stats_parsed.nullCount.x"), Scalar::Long(0)),
+        (
+            column_name!("stats_parsed.minValues.x"),
+            Scalar::Double(min),
+        ),
+        (
+            column_name!("stats_parsed.maxValues.x"),
+            Scalar::Double(max),
+        ),
+    ]);
+    let evaluator = DefaultKernelPredicateEvaluator::from(stats);
+
+    // WHEN: converting `x IN [1.0, 2.5]` to the scan's SQL-WHERE skipping predicate.
+    let array = ArrayData::try_new(
+        ArrayType::new(DataType::DOUBLE, false),
+        [Scalar::Double(1.0), Scalar::Double(2.5)],
+    )
+    .unwrap();
+    let pred = Pred::binary(BinaryPredicateOp::In, col!("x"), lit(Scalar::Array(array)));
+    let skip = as_sql_data_skipping_predicate(&pred, &HashSet::new()).unwrap();
+
+    // THEN: bounds that exclude every list element prune the file; overlapping bounds keep it.
+    assert_eq!(evaluator.eval(&skip), expected);
+}
+
+#[rstest]
+#[case::match_add(Some(1), true, false, TRUE)]
+#[case::miss_add(Some(3), true, false, FALSE)]
+#[case::null_add(None, true, false, FALSE)]
+#[case::match_not_in(Some(1), true, true, FALSE)]
+#[case::miss_not_in(Some(3), true, true, TRUE)]
+#[case::null_not_in(None, true, true, FALSE)]
+#[case::removed_miss(Some(3), false, false, TRUE)]
+#[case::removed_null(None, false, false, TRUE)]
+fn in_list_partition_and_remove_guard(
+    #[case] value: Option<i32>,
+    #[case] is_add: bool,
+    #[case] inverted: bool,
+    #[case] expected: Option<bool>,
+) {
+    // GIVEN: an Add or Remove row whose partition value is 1 (matches), 3 (misses), or NULL.
+    let part = value.map_or(Scalar::Null(DataType::INTEGER), Scalar::Integer);
+    let evaluator = DefaultKernelPredicateEvaluator::from(HashMap::from([
+        (column_name!("partitionValues_parsed.part_col"), part),
+        (column_name!("is_add"), Scalar::Boolean(is_add)),
+    ]));
+    let partitions = HashSet::from([column_name!("part_col")]);
+
+    // WHEN: rewriting `part_col [NOT] IN [1, 2]` through the partition-aware SQL-WHERE path.
+    let pred = int_in_list("part_col", vec![Some(1), Some(2)], inverted);
+    let skip = as_sql_data_skipping_predicate(&pred, &partitions).unwrap();
+
+    // THEN: an Add is pruned only when its value provably matches no list element, and a NULL
+    // value satisfies neither IN nor NOT IN. A Remove always survives: the is_add guard ORs
+    // `NOT is_add` in front of every partition comparison, so `removed_null` keeps the row
+    // while the matching Add case `null_not_in` prunes it.
+    assert_eq!(evaluator.eval(&skip), expected);
 }
 
 #[test]
@@ -614,6 +789,104 @@ fn test_checkpoint_skipping_floating_partition_comparison_is_disabled(#[case] va
         NULL,
         "parquet footer min/max exclude NaN partition values"
     );
+}
+
+// Partition IN rewrites to exact per-Add partition values, like equality: a row group whose
+// partition value cannot be any list element is pruned, while unknown values stay unknown.
+#[rstest]
+#[case::matches_first(Scalar::Integer(1), TRUE)]
+#[case::matches_second(Scalar::Integer(2), TRUE)]
+#[case::misses_both(Scalar::Integer(3), FALSE)]
+#[case::null_value(Scalar::Null(DataType::INTEGER), NULL)]
+fn checkpoint_in_list_partition_column(#[case] value: Scalar, #[case] expected: Option<bool>) {
+    // GIVEN: a table partitioned by an integer `part_col`.
+    let partition_columns = HashSet::from([column_name!("part_col")]);
+    let pred = int_in_list("part_col", vec![Some(1), Some(2)], false);
+
+    // WHEN: converting the IN predicate to the checkpoint skipping predicate.
+    let skipping_pred = as_checkpoint_skipping_predicate(
+        &pred,
+        &partition_columns,
+        &HashSet::new(),
+        &HashSet::new(),
+    )
+    .unwrap();
+    let resolver = DefaultKernelPredicateEvaluator::from(HashMap::from_iter([(
+        column_name!("partitionValues_parsed.part_col"),
+        value,
+    )]));
+
+    // THEN: only a partition value matching a list element keeps the row group. A NULL value
+    // matches no element, but the comparison itself is unknown, so the row group is kept.
+    assert_eq!(resolver.eval(&skipping_pred), expected);
+}
+
+// Data-column IN rewrites to per-element stat comparisons guarded by IS NULL, so a row group
+// is pruned only when its [min, max] bounds exclude every list element.
+#[rstest]
+#[case::stats_exclude_list(Some(Scalar::Integer(1)), Some(Scalar::Integer(2)), FALSE)]
+#[case::stats_overlap_list(Some(Scalar::Integer(4)), Some(Scalar::Integer(6)), TRUE)]
+#[case::missing_stats(None, None, NULL)]
+fn checkpoint_in_list_data_column(
+    #[case] min: Option<Scalar>,
+    #[case] max: Option<Scalar>,
+    #[case] expected: Option<bool>,
+) {
+    // GIVEN: a data column `x` with optional [min, max] stats.
+    let pred = int_in_list("x", vec![Some(3), Some(5)], false);
+    let stats_columns = all_referenced_columns(&pred);
+
+    // WHEN: converting the IN predicate to the checkpoint skipping predicate.
+    let skipping_pred =
+        as_checkpoint_skipping_predicate(&pred, &HashSet::new(), &HashSet::new(), &stats_columns)
+            .unwrap();
+    let mut stats = HashMap::new();
+    if let Some(min) = min {
+        stats.insert(column_name!("stats_parsed.minValues.x"), min);
+    }
+    if let Some(max) = max {
+        stats.insert(column_name!("stats_parsed.maxValues.x"), max);
+    }
+    let resolver = DefaultKernelPredicateEvaluator::from(stats);
+
+    // THEN: bounds excluding every element prune the row group; missing or overlapping bounds
+    // keep it.
+    assert_eq!(resolver.eval(&skipping_pred), expected);
+}
+
+// Floating partition columns cannot use footer bounds (they may omit NaNs), so every IN leg
+// folds to unknown and the rewrite keeps every row group.
+#[test]
+fn checkpoint_in_list_floating_partition_is_conservative() {
+    // GIVEN: a DOUBLE partition column flagged as floating, and `part_col IN [1.0, 2.0]`.
+    let partition_columns = HashSet::from([column_name!("part_col")]);
+    let array = ArrayData::try_new(
+        ArrayType::new(DataType::DOUBLE, false),
+        [Scalar::Double(1.0), Scalar::Double(2.0)],
+    )
+    .unwrap();
+    let pred = Pred::binary(
+        BinaryPredicateOp::In,
+        col!("part_col"),
+        lit(Scalar::Array(array)),
+    );
+
+    // WHEN: converting the IN predicate to the checkpoint skipping predicate.
+    let skipping_pred = as_checkpoint_skipping_predicate(
+        &pred,
+        &partition_columns,
+        &partition_columns,
+        &HashSet::new(),
+    )
+    .unwrap();
+
+    // THEN: no stat can decide membership, so each element's comparison degrades to unknown.
+    assert_eq!(skipping_pred.to_string(), "OR(null, null)");
+    let resolver = DefaultKernelPredicateEvaluator::from(HashMap::from_iter([(
+        column_name!("partitionValues_parsed.part_col"),
+        Scalar::Double(1.0),
+    )]));
+    assert_eq!(resolver.eval(&skipping_pred), NULL);
 }
 
 #[test]
@@ -1727,6 +2000,20 @@ const STATS_TABLE: &str = "./tests/data/parsed-stats/";
 
 // -- Partition-only predicates (app-txn-checkpoint) ---------------------------
 
+/// Builds `modified IN <values>` for the app-txn-checkpoint integration table.
+fn modified_in_list(values: &[&str]) -> Pred {
+    let array = ArrayData::try_new(
+        ArrayType::new(DataType::STRING, false),
+        values.iter().map(|v| Scalar::String((*v).into())),
+    )
+    .unwrap();
+    Pred::binary(
+        BinaryPredicateOp::In,
+        col!("modified"),
+        lit(Scalar::Array(array)),
+    )
+}
+
 #[rstest]
 #[case::eq_match(Pred::from_expr(expr!(col("modified") == "2021-02-01")), 2)]
 #[case::eq_no_match(Pred::from_expr(expr!(col("modified") == "2099-01-01")), 0)]
@@ -1739,6 +2026,8 @@ const STATS_TABLE: &str = "./tests/data/parsed-stats/";
     Pred::from_expr(expr!(and(col("modified") >= "2021-02-01", col("modified") <= "2021-02-01"))),
     2
 )]
+#[case::in_list_match(modified_in_list(&["2021-02-01", "2099-01-01"]), 2)]
+#[case::in_list_no_match(modified_in_list(&["2099-01-01"]), 0)]
 fn partition_only_skipping(#[case] pred: Pred, #[case] expected: usize) {
     assert_eq!(count_selected(PARTITIONED_TABLE, Arc::new(pred)), expected);
 }

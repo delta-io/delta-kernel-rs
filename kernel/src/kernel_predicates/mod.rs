@@ -443,8 +443,8 @@ pub trait KernelPredicateEvaluator {
     ///
     /// To prevent wrong data skipping, the predicate evaluator always returns NULL for a NULL check
     /// over anything except for literals and columns with known values. So we must push the NULL
-    /// check down through supported operations (AND as well as null-intolerant comparisons like
-    /// `<`, `!=`, etc) until it reaches columns and literals where it can do some good, e.g.:
+    /// check down through supported operations (listed below) until it reaches columns and
+    /// literals where it can do some good, e.g.:
     ///
     /// ```text
     /// WHERE a < 10 AND (b < 20 OR c < 30)
@@ -473,6 +473,14 @@ pub trait KernelPredicateEvaluator {
     ///   (a IS NOT NULL AND 10 IS NOT NULL AND a < 10) AND
     ///   (b < 20 OR c < 30)
     /// ```
+    ///
+    /// The push-down supports these operations:
+    ///
+    /// - AND, which pushes the NULL check into each of its children.
+    /// - Null-intolerant comparisons like `<`, `!=`, etc, which NULL-check both operands.
+    /// - `<col> [NOT] IN <list>` over a nonempty literal list, which NULL-checks the column. A NULL
+    ///   column satisfies neither `IN` nor `NOT IN` for such a list. An empty list does not
+    ///   qualify, because `NULL NOT IN []` is TRUE.
     ///
     /// Any time the push-down reaches an operator that does not support push-down (such as OR), we
     /// simply drop the NULL check. This way, the top-level NULL check only applies to
@@ -517,6 +525,23 @@ pub trait KernelPredicateEvaluator {
                     .iter()
                     .map(|pred| self.eval_pred_sql_where(pred, inverted));
                 self.finish_eval_pred_junction(*op, &mut preds, inverted)
+            }
+            Binary(BinaryPredicate { op, left, right })
+                if *op == BinaryPredicateOp::In
+                    && matches!(
+                        (left.as_ref(), right.as_ref()),
+                        (Expr::Column(_), Expr::Literal(Scalar::Array(array)))
+                            if !array.array_elements().is_empty()
+                    ) =>
+            {
+                // For a nonempty literal list, NULL on the left cannot satisfy IN or NOT IN.
+                // An empty list is different: NULL NOT IN [] is true.
+                let mut preds = [
+                    self.eval_pred_unary(UnaryPredicateOp::IsNull, left, true),
+                    self.eval_pred_binary(*op, left, right, inverted),
+                ]
+                .into_iter();
+                self.finish_eval_pred_junction(JunctionPredicateOp::And, &mut preds, false)
             }
             Binary(BinaryPredicate { op, left, right }) if op.is_null_intolerant() => {
                 // Perform a nullsafe comparison instead of the usual `eval_pred_binary`
@@ -807,6 +832,20 @@ impl<R: ResolveColumnAsScalar> KernelPredicateEvaluator for DefaultKernelPredica
         self.eval_pred_binary_scalars(BinaryPredicateOp::Equal, &col, val, inverted)
     }
 
+    fn eval_pred_in(&self, col: &ColumnName, val: &Scalar, inverted: bool) -> Option<bool> {
+        let Scalar::Array(array) = val else {
+            return None;
+        };
+        let value = self.resolve_column(col)?;
+        if &value.data_type() != array.array_type().element_type() {
+            return None;
+        }
+        let mut comparisons = array.array_elements().iter().map(|element| {
+            self.eval_pred_binary_scalars(BinaryPredicateOp::Equal, &value, element, inverted)
+        });
+        self.finish_eval_pred_junction(JunctionPredicateOp::Or, &mut comparisons, inverted)
+    }
+
     fn eval_pred_cast(
         &self,
         op: BinaryPredicateOp,
@@ -887,6 +926,13 @@ impl<R: ResolveColumnAsScalar> KernelPredicateEvaluator for DefaultKernelPredica
         KernelPredicateEvaluatorDefaults::finish_eval_pred_junction(op, preds, inverted)
     }
 }
+
+/// The longest IN list that stats-based data skipping rewrites into per-element comparisons.
+///
+/// Tool-generated queries can carry IN lists with thousands of elements. Rewriting those is
+/// expensive and rarely prunes, so longer lists are left unsupported. A connector that wants to
+/// prune on longer lists can apply that filter itself.
+const MAX_DATA_SKIPPING_IN_LIST_LEN: usize = 10;
 
 /// A predicate evaluator that implements data skipping semantics over various column stats. For
 /// example, comparisons involving a column are converted into comparisons over that column's
@@ -1088,6 +1134,51 @@ pub trait DataSkippingPredicateEvaluator {
         };
         self.finish_eval_pred_junction(op, &mut preds.into_iter(), false)
     }
+
+    /// A (possibly inverted) IN-list check, e.g. `<col> [NOT] IN <array-value>`, rewritten as a
+    /// junction of per-element `[NOT] <col> = <element>` stat comparisons.
+    ///
+    /// Returns `None` for shapes stats cannot decide safely: a non-array value, an empty list
+    /// (no element to compare), `NOT IN` over a list containing NULL, and floating lists with
+    /// zero/NaN members or any inverted floating list. Also returns `None` for lists with more
+    /// than 10 elements, whose rewrite costs more than it typically prunes.
+    fn eval_pred_in(&self, col: &ColumnName, val: &Scalar, inverted: bool) -> Option<Self::Output> {
+        let Scalar::Array(array) = val else {
+            return None;
+        };
+        let values = array.array_elements();
+        if values.len() > MAX_DATA_SKIPPING_IN_LIST_LEN {
+            return None;
+        }
+        // NOT IN with a NULL element cannot be true when no value matches. Keep it conservative
+        // rather than turning that fact into a constant that could discard Remove actions.
+        if inverted && values.iter().any(Scalar::is_null) {
+            return None;
+        }
+        // Arrow distinguishes signed zeros, and footer bounds may omit NaNs, so avoid pruning on
+        // zero/NaN IN values and all floating NOT IN lists. This is intentionally stricter than
+        // `=`, whose signed-zero behavior is tracked by
+        // https://github.com/delta-io/delta-kernel-rs/issues/2441.
+        if values.iter().any(|value| match value {
+            Scalar::Float(value) => inverted || *value == 0.0 || value.is_nan(),
+            Scalar::Double(value) => inverted || *value == 0.0 || value.is_nan(),
+            _ => false,
+        }) {
+            return None;
+        }
+        // Comparisons are linear in list length. Do not materialize a list per file or row.
+        let mut comparisons = values.iter().filter(|value| !value.is_null()).peekable();
+        // Without an element to compare, the evaluator cannot validate the column's type.
+        comparisons.peek()?;
+        let mut comparisons = comparisons
+            .map(|value| DataSkippingPredicateEvaluator::eval_pred_eq(self, col, value, inverted));
+        DataSkippingPredicateEvaluator::finish_eval_pred_junction(
+            self,
+            JunctionPredicateOp::Or,
+            &mut comparisons,
+            inverted,
+        )
+    }
 }
 
 impl<T: DataSkippingPredicateEvaluator + ?Sized> KernelPredicateEvaluator for T {
@@ -1115,6 +1206,10 @@ impl<T: DataSkippingPredicateEvaluator + ?Sized> KernelPredicateEvaluator for T 
 
     fn eval_pred_eq(&self, col: &ColumnName, val: &Scalar, inverted: bool) -> Option<Self::Output> {
         self.eval_pred_eq(col, val, inverted)
+    }
+
+    fn eval_pred_in(&self, col: &ColumnName, val: &Scalar, inverted: bool) -> Option<Self::Output> {
+        DataSkippingPredicateEvaluator::eval_pred_in(self, col, val, inverted)
     }
 
     fn eval_pred_binary_scalars(

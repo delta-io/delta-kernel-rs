@@ -22,7 +22,8 @@ use delta_kernel::arrow::datatypes::{
 use delta_kernel::engine::arrow_conversion::TryFromKernel as _;
 use delta_kernel::engine::arrow_data::EngineDataArrowExt as _;
 use delta_kernel::expressions::{
-    Expression as Expr, ExpressionRef, Predicate as Pred, PredicateRef, Scalar, col, expr, lit,
+    ArrayData, BinaryPredicateOp, Expression as Expr, ExpressionRef, Predicate as Pred,
+    PredicateRef, Scalar, col, expr, lit,
 };
 use delta_kernel::log_segment::LogSegment;
 use delta_kernel::object_store::ObjectStoreExt as _;
@@ -32,7 +33,9 @@ use delta_kernel::parquet::file::properties::{EnabledStatistics, WriterPropertie
 use delta_kernel::path::ParsedLogPath;
 use delta_kernel::scan::state::{ScanFile, transform_to_logical};
 use delta_kernel::scan::{Scan, StatsOptions};
-use delta_kernel::schema::{DataType, MetadataColumnSpec, Schema, StructField, schema_ref};
+use delta_kernel::schema::{
+    ArrayType, DataType, MetadataColumnSpec, Schema, StructField, schema_ref,
+};
 use delta_kernel::{Engine, FileMeta, Snapshot};
 use itertools::Itertools;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
@@ -3263,5 +3266,61 @@ fn void_predicate_pruning_scan_file_count(
         scan_files = res?.visit_scan_files(scan_files, scan_metadata_callback)?;
     }
     assert_eq!(scan_files.len(), expected_files);
+    Ok(())
+}
+
+#[test]
+fn literal_in_list_prunes_partition_and_stats() -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: six files with letters a, a, b, c, e, and NULL, and number stats 1-6.
+    let path = std::fs::canonicalize("./tests/data/basic_partitioned/")?;
+    let url = Url::from_directory_path(path).unwrap();
+    let engine = test_utils::create_default_engine(&url)?;
+    let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
+
+    // WHEN: planning a native IN predicate on a partition column and a data column.
+    let string_values = ArrayData::try_new(
+        ArrayType::new(DataType::STRING, false),
+        [Scalar::String("a".into()), Scalar::String("c".into())],
+    )?;
+    let number_values = ArrayData::try_new(
+        ArrayType::new(DataType::LONG, false),
+        [Scalar::Long(2), Scalar::Long(5)],
+    )?;
+    let cases = [
+        (
+            Pred::binary(
+                BinaryPredicateOp::In,
+                col!("letter"),
+                lit(Scalar::Array(string_values)),
+            ),
+            vec!["a", "a", "c"],
+        ),
+        (
+            Pred::binary(
+                BinaryPredicateOp::In,
+                col!("number"),
+                lit(Scalar::Array(number_values)),
+            ),
+            vec!["b", "e"],
+        ),
+    ];
+    for (pred, expected_partitions) in cases {
+        let scan = snapshot
+            .clone()
+            .scan_builder()
+            .with_predicate(Some(Arc::new(pred)))
+            .build()?;
+        let mut files = vec![];
+        for result in scan.scan_metadata(engine.as_ref())? {
+            files = result?.visit_scan_files(files, scan_metadata_callback)?;
+        }
+        // THEN: only files whose partition value or stats can contain a list element survive.
+        let mut partitions: Vec<_> = files
+            .iter()
+            .map(|file| file.partition_values.get("letter").unwrap().as_str())
+            .collect();
+        partitions.sort_unstable();
+        assert_eq!(partitions, expected_partitions);
+    }
     Ok(())
 }
