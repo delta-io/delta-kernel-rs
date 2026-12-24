@@ -591,12 +591,12 @@ fn test_hint_validates_exhaustion_before_sidecar_count() {
 }
 
 #[test]
-fn test_count_extra_root_actions_rejects_overflow() {
-    let err = super::count_extra_root_actions(
-        i64::MAX as u64, /* num_sidecars */
-        1,               /* metadata_actions */
-    )
-    .unwrap_err();
+fn test_extra_root_actions_count_rejects_overflow() {
+    let actions = super::ExtraRootActions {
+        num_sidecars: i64::MAX as u64,
+        metadata_actions: 1,
+    };
+    let err = actions.count().unwrap_err();
     assert!(
         matches!(err.without_backtrace(), KernelError::CheckpointWrite(msg)
         if msg.contains("adding checkpointMetadata: 9223372036854775807 + 1"))

@@ -193,6 +193,26 @@ struct ExtraRootActions {
     metadata_actions: i64,
 }
 
+impl ExtraRootActions {
+    fn count(&self) -> KernelResult<i64> {
+        let Self {
+            num_sidecars,
+            metadata_actions,
+        } = *self;
+        let sidecar_actions = i64::try_from(num_sidecars).map_err(|e| {
+            KernelError::checkpoint_write(format!("num_sidecars {num_sidecars} exceeds i64: {e}"))
+        })?;
+        sidecar_actions
+            .checked_add(metadata_actions)
+            .ok_or_else(|| {
+                KernelError::checkpoint_write(format!(
+                    "checkpoint action count overflowed i64 adding checkpointMetadata: \
+                     {sidecar_actions} + {metadata_actions}"
+                ))
+            })
+    }
+}
+
 impl LastCheckpointHintStats {
     /// Constructs a `LastCheckpointHintStats` from the fully-exhausted reconciliation state.
     ///
@@ -239,19 +259,17 @@ impl LastCheckpointHintStats {
         let size_in_bytes = i64::try_from(size_in_bytes).map_err(|e| {
             KernelError::checkpoint_write(format!("size_in_bytes {size_in_bytes} exceeds i64: {e}"))
         })?;
-        let ExtraRootActions {
-            num_sidecars,
-            metadata_actions,
-        } = extra_root_actions;
-        let extra_count = count_extra_root_actions(num_sidecars, metadata_actions)?;
+        let extra_count = extra_root_actions.count()?;
         let num_actions = state
             .actions_count()
             .checked_add(extra_count)
             .ok_or_else(|| {
                 KernelError::checkpoint_write(format!(
                     "checkpoint action count overflowed i64: {} + {extra_count} extra root actions \
-                     ({num_sidecars} sidecar references, {metadata_actions} checkpointMetadata)",
-                    state.actions_count()
+                     ({} sidecar references, {} checkpointMetadata)",
+                    state.actions_count(),
+                    extra_root_actions.num_sidecars,
+                    extra_root_actions.metadata_actions,
                 ))
             })?;
         Ok(Self {
@@ -1037,21 +1055,6 @@ fn sidecar_schema_tag(schema: &StructType) -> KernelResult<Option<String>> {
         ))
     })?;
     Ok((json.encode_utf16().count() <= MAX_SIDECAR_SCHEMA_LENGTH).then_some(json))
-}
-
-/// Counts sidecar references and metadata rows that bypass the reconciliation iterator.
-fn count_extra_root_actions(num_sidecars: u64, metadata_actions: i64) -> KernelResult<i64> {
-    let sidecar_actions = i64::try_from(num_sidecars).map_err(|e| {
-        KernelError::checkpoint_write(format!("num_sidecars {num_sidecars} exceeds i64: {e}"))
-    })?;
-    sidecar_actions
-        .checked_add(metadata_actions)
-        .ok_or_else(|| {
-            KernelError::checkpoint_write(format!(
-                "checkpoint action count overflowed i64 adding checkpointMetadata: \
-                 {sidecar_actions} + {metadata_actions}"
-            ))
-        })
 }
 
 fn build_written_checkpoint_info(

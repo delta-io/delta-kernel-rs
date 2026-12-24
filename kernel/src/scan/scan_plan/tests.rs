@@ -8,13 +8,15 @@ use rstest::rstest;
 use serde_json::Value;
 
 use super::*;
-use crate::arrow::array::{Array, ArrayRef, BooleanArray, StringArray, StructArray};
+use crate::actions::{Metadata, Protocol};
+use crate::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, StringArray, StructArray};
 use crate::arrow::compute::filter_record_batch;
 use crate::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use crate::arrow::json::WriterBuilder;
 use crate::arrow::json::writer::JsonArray;
 use crate::arrow::record_batch::RecordBatch;
 use crate::arrow::util::pretty::pretty_format_batches;
+use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use crate::engine::DelegatingEngine;
 use crate::engine::arrow_conversion::TryIntoArrow as _;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
@@ -27,14 +29,18 @@ use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::object_store::path::Path;
+use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use crate::plans::Operation as PlanOperation;
 use crate::plans::ir::nodes::Operator;
 use crate::scan::{PartitionValuesOptions, Scan, StatsOptions, StructStats};
+use crate::schema::{DataType, StructField, StructType};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
     commit_files, create_adaptive_metadata_table,
 };
-use crate::unit_test_utils::{assert_scan_plan_metrics, load_test_table};
+use crate::unit_test_utils::{
+    Action, LocalMockTable, assert_scan_plan_metrics, create_add_action, load_test_table,
+};
 use crate::{Engine, Error, KernelResult, PredicateRef, Result, Snapshot, Version};
 
 // Normalizes metadata for comparison: the imperative path splits fields between the data batch
@@ -763,13 +769,6 @@ fn declarative_json_only_disables_metadata_pruning(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wide_sidecar_schema_falls_back_to_one_footer_read() -> Result<()> {
-    use crate::actions::{Metadata, Protocol};
-    use crate::arrow::array::AsArray;
-    use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
-    use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    use crate::schema::{DataType, StructField, StructType};
-    use crate::unit_test_utils::{Action, LocalMockTable, create_add_action};
-
     // GIVEN: Collecting structured stats on all columns puts the sidecar schema over the limit.
     let mut table = LocalMockTable::new();
     let schema = StructType::try_new(
