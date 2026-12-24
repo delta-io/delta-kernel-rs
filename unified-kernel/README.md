@@ -17,7 +17,9 @@ mvn verify
 
 The native build defaults to the commit in [rust-kernel-revision](rust-kernel-revision).
 To update the target for local builds and CI, put the full Git commit SHA on one line in that
-file. To override it for one build, set `RUST_KERNEL_REV` to a full or abbreviated SHA.
+file. CI runs `./check-rust-revision.sh`, which requires a 40-character lowercase SHA of a commit
+already on the target branch; commits that exist only on a PR branch become unreachable after
+squash-merge. To override it for one build, set `RUST_KERNEL_REV` to a full or abbreviated SHA.
 
 ```bash
 RUST_KERNEL_REV=fb70c29c ./build-native.sh
