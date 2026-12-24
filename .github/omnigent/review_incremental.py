@@ -3,8 +3,8 @@
 The workflow supplies PR metadata, bot review history and the complete PR change patch. This
 module finds the newest completed, trusted review's base/head marker and checks the GitHub
 comparison from that head to the current head. Small, linear updates use that comparison;
-missing evidence, changed merge bases, rewritten history and broad or contract-changing edits use the
-complete patch. Callers can also force a full review after a redesign.
+missing evidence, changed merge bases, rewritten history and broad or contract-changing edits use
+the complete patch. Callers can also force a full review after a redesign.
 
 Selection returns a patch and scope instructions without replacing the complete publication
 patch. The publisher stamps the main Conversation comment with the workflow revisions
@@ -30,6 +30,7 @@ from review_history import (
     _review_nodes,
 )
 from review_publish import BOT_MARKER, REVISION_MARKER
+from review_scope import merge_base_problem, review_merge_base
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -152,25 +153,6 @@ FULL_REASONS = {
 }
 
 
-def review_merge_base(
-    repository: str, base: str, head: str,
-    compare: Callable[[str, str, str, bool], Any] | None = None,
-) -> str | None:
-    """Return the start of GitHub's three-dot patch, or None if it cannot be verified."""
-    try:
-        result = (compare or _compare)(repository, base, head, False)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-    if not isinstance(result, dict):
-        return None
-    tip = result.get("base_commit")
-    fork = result.get("merge_base_commit")
-    if not isinstance(tip, dict) or tip.get("sha") != base or not isinstance(fork, dict):
-        return None
-    sha = fork.get("sha")
-    return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None
-
-
 def select_review_diff(
     *,
     metadata: dict[str, Any],
@@ -214,12 +196,15 @@ def select_review_diff(
     previous_base, previous_head, previous_meta, previous_body = entry
     fetch = compare or _compare
     if previous_base != base:
-        previous_fork = review_merge_base(repository, previous_base, previous_head, fetch)
-        current_fork = review_merge_base(repository, base, head, fetch)
-        if previous_fork is None or current_fork is None:
-            return full("comparison_unavailable")
-        if previous_fork != current_fork:
-            return full("merge_base_changed")
+        def comparison_json(tip, revision):
+            return fetch(repository, tip, revision, False)
+
+        problem = merge_base_problem(
+            review_merge_base(previous_base, previous_head, comparison_json),
+            review_merge_base(base, head, comparison_json),
+        )
+        if problem:
+            return full(problem)
     if previous_head == head:
         if metadata_hash and previous_meta.get("metadata_hash") == metadata_hash:
             return ReviewSelection(

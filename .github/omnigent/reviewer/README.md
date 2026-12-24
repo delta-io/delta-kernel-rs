@@ -151,7 +151,7 @@ branch.
 ```mermaid
 flowchart TD
     A["/verdict, workflow_dispatch, or clean ai-review.yml (0 Blockers, 0 Should Fix)"] --> B["authorize: permission/allowlist or caller, App configured"]
-    B --> C["verify (read-only): open non-draft PR with completed AI review on head and merge base?"]
+    B --> C["verify (read-only): open non-draft PR with AI review on head and merge base?"]
     C -->|"no, stacked, or open Blockers / Should Fixes"| R["report: post Not Approved comment (skipped on auto-run)"]
     C -->|yes| D["All review threads resolved?"]
     D -->|no| R
@@ -765,8 +765,8 @@ invalidates the report before publication. The workflow supplies revision IDs an
 +-------------------------------------------+     +-------------------------------------------+
 ```
 
-A `metadata_only` review records the current effective base and head. See [Repeat reviews](#repeat-reviews)
-for how the workflow uses that stamp.
+A `metadata_only` review records the current effective base and head.
+See [Repeat reviews](#repeat-reviews) for how the workflow uses that stamp.
 
 | Term | GitHub object and visible location |
 | --- | --- |
