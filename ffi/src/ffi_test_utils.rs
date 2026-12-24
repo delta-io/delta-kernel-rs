@@ -142,9 +142,13 @@ impl ExternEngine for ErrorOnlyExternEngine {
 
 /// Return a lightweight engine handle for tests that only exercise FFI error allocation.
 pub(crate) fn error_only_engine_handle() -> crate::handle::Handle<SharedExternEngine> {
-    let engine: Arc<dyn ExternEngine> = Arc::new(ErrorOnlyExternEngine {
-        error_allocators: TEST_ERROR_ALLOCATORS,
-    });
+    error_only_engine_handle_with_allocators(TEST_ERROR_ALLOCATORS)
+}
+
+pub(crate) fn error_only_engine_handle_with_allocators(
+    error_allocators: ErrorAllocators,
+) -> crate::handle::Handle<SharedExternEngine> {
+    let engine: Arc<dyn ExternEngine> = Arc::new(ErrorOnlyExternEngine { error_allocators });
     engine.into()
 }
 

@@ -1692,6 +1692,7 @@ version = "0.32.0"
 dependencies = [
  "proc-macro2",
  "quote",
+ "rstest",
  "syn",
 ]
 
