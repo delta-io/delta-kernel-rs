@@ -437,13 +437,8 @@ impl<'a, 'seen> AddRemoveDedupVisitor<'a, 'seen> {
         // valid path. Remove getters are not included when visiting a non-log batch
         // (checkpoint batch), so do not try to extract remove actions in that case.
         let is_log_batch = self.deduplicator.is_log_batch();
-        if !selected {
-            // Data-skipping predicates keep non-Add rows, so an unselected row is an Add. We
-            // don't put it into dedup in favor of performance and memory.
-
-            // TODO(#2945): A stats update can cause the newest Add to be pruned before
-            // deduplication, allowing an older Add for the same file to survive. We should
-            // fix the problem.
+        // Checkpoints are already reconciled and have no older actions to suppress.
+        if !selected && !is_log_batch {
             self.metrics.record_add_file_seen(is_log_batch);
             return Ok(false);
         }
@@ -467,8 +462,8 @@ impl<'a, 'seen> AddRemoveDedupVisitor<'a, 'seen> {
             self.metrics.incr_remove_files_seen_from_delta_files();
         };
 
-        // Check both adds and removes (skipping already-seen), but only transform and return adds
-        if self.deduplicator.check_and_record_seen(file_key) || !is_add {
+        // A pruned stats update must still shadow older Adds with the same path and DV.
+        if self.deduplicator.check_and_record_seen(file_key) || !is_add || !selected {
             return Ok(false);
         }
 
@@ -826,8 +821,7 @@ impl ScanLogReplayProcessor {
         } = actions_batch;
 
         let mut should_retry_transform_and_data_skip = false;
-        // Step 1: Apply transform + data skipping. Do this before deduplication to reduce the size
-        // of the dedup map and avoid String allocations.
+        // Step 1: Transform and filter before allocating keys for checkpoint Adds.
         // This step transforms all Adds, including those superseded by Removes (dead Adds).
         // The transform for a dead Add may fail because it may have a different partition column
         // type. In that case, we get a ParseError and retry after deduplication.
@@ -1002,7 +996,8 @@ mod tests {
     };
     use crate::scan::test_utils::{
         add_batch_for_row_tracking, add_batch_simple, add_batch_with_partition_col,
-        add_batch_with_remove, add_batch_with_remove_and_partition, run_with_validate_callback,
+        add_batch_with_remove, add_batch_with_remove_and_partition, parse_batch,
+        run_with_validate_callback,
     };
     use crate::scan::{COMMIT_READ_SCHEMA, PhysicalPredicate};
     use crate::schema::{DataType, MetadataColumnSpec, SchemaRef, StructField, schema_ref};
@@ -1116,6 +1111,56 @@ mod tests {
             (),
             validate_simple,
         );
+    }
+
+    #[rstest]
+    fn pruned_stats_update_shadows_older_add(#[values(true, false)] older_is_log: bool) {
+        // GIVEN: a stats update rules out a file whose original Add had no stats.
+        let state = get_state_info(
+            schema_ref! { nullable "x": LONG },
+            vec![],
+            Some(Arc::new(col!("x").gt(lit(5i64)))),
+            &[],
+            HashMap::new(),
+            vec![],
+        )
+        .unwrap();
+        let add = |path: &str, stats: Option<&str>| {
+            serde_json::json!({"add": {
+                "path": path, "partitionValues": {}, "size": 1, "modificationTime": 0,
+                "dataChange": stats.is_none(), "stats": stats
+            }})
+            .to_string()
+        };
+        let stats =
+            r#"{"numRecords":1,"minValues":{"x":0},"maxValues":{"x":0},"nullCount":{"x":0}}"#;
+        let update = parse_batch([add("a", Some(stats))], COMMIT_READ_SCHEMA.clone());
+        let older = parse_batch([add("a", None), add("b", None)], COMMIT_READ_SCHEMA.clone());
+
+        // WHEN: replay reaches the original Add in an older commit or checkpoint.
+        let batches = [
+            ActionsBatch::new(update, true),
+            ActionsBatch::new(older, older_is_log),
+        ];
+        let (iter, _) = scan_action_iter(
+            &SyncEngine::new(),
+            batches.into_iter().map(Ok),
+            Arc::new(state),
+            test_checkpoint_info(),
+            ScanStatsOptions::default(),
+            ScanPartitionValuesOptions::default(),
+        )
+        .unwrap();
+
+        // THEN: only the unrelated file with unknown stats survives.
+        let mut paths = vec![];
+        for batch in iter {
+            paths = batch
+                .unwrap()
+                .visit_scan_files(paths, |paths, file| paths.push(file.path.to_string()))
+                .unwrap();
+        }
+        assert_eq!(paths, ["b"]);
     }
 
     #[rstest]
