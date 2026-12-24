@@ -744,9 +744,9 @@ impl CheckpointWriter {
             .map_err(|e| {
                 KernelError::internal_error(format!("sidecar splitter lock poisoned: {e}"))
             })?;
-        let (sidecar_schema, non_file_action_batches) = splitter.into_parts();
+        let (sidecar_file_schema, non_file_action_batches) = splitter.into_parts();
         Ok(CheckpointRootParts {
-            sidecar_schema,
+            sidecar_file_schema,
             sidecar_metadata,
             non_file_action_batches,
             iter_state,
@@ -764,7 +764,7 @@ impl CheckpointWriter {
         let CheckpointRootParts {
             sidecar_metadata,
             mut non_file_action_batches,
-            sidecar_schema,
+            sidecar_file_schema,
             iter_state,
         } = root_parts;
         let sidecar_sizes_sum = sidecar_metadata
@@ -776,7 +776,7 @@ impl CheckpointWriter {
             iter_state.add_actions_count(),
             iter_state.remove_actions_count(),
             sidecar_sizes_sum,
-            sidecar_schema_tag(&sidecar_schema)?,
+            sidecar_schema_tag(&sidecar_file_schema)?,
         )?;
         let metadata =
             Self::create_checkpoint_metadata_batch(engine, &output_schema, checkpoint_metadata)?;
@@ -970,7 +970,7 @@ impl ExtraRootActions {
 
 /// Inputs to the checkpoint root writer after the sidecar writer drains the action stream.
 struct CheckpointRootParts {
-    sidecar_schema: SchemaRef,
+    sidecar_file_schema: SchemaRef,
     sidecar_metadata: Vec<(String, FileMeta)>,
     non_file_action_batches: Vec<Box<dyn EngineData>>,
     iter_state: Arc<ActionReconciliationIteratorState>,
