@@ -323,18 +323,15 @@ fn validate_partition_columns(metadata: &Metadata, logical_schema: &StructType) 
 }
 
 /// Holds all the configuration for a table at a specific version. This includes the supported
-/// reader and writer features, table properties, schema, version, and table root. This can be used
-/// to check whether a table supports a feature or has it enabled. For example, deletion vector
-/// support can be checked with [`TableConfiguration::is_feature_supported`] and deletion
-/// vector write enablement can be checked with [`TableConfiguration::is_feature_enabled`].
+/// reader and writer features, table properties, schema, version, and table root.
 ///
-/// [`TableConfiguration`] performs checks upon construction with `TableConfiguration::try_new`
+/// [`TableConfiguration`] performs checks upon construction with [`TableConfiguration::try_new`]
 /// to validate that Metadata and Protocol are correctly formatted and mutually compatible.
-/// After construction, call `ensure_operation_supported` to verify that the kernel supports the
-/// required operations for the table's protocol features.
-#[internal_api]
+/// Use [`Self::ensure_snapshot_load_supported`], [`Self::ensure_scan_supported`],
+/// [`Self::ensure_cdf_supported`], or [`Self::ensure_write_supported`] to check Kernel support for
+/// the operation you intend to perform.
 #[derive(Debug, Clone)]
-pub(crate) struct TableConfiguration {
+pub struct TableConfiguration {
     metadata: Metadata,
     protocol: Protocol,
     /// Logical schema: field names are the user-facing (logical) column names.
@@ -399,8 +396,7 @@ impl TableConfiguration {
     ///     - Column mapping is the only legacy feature present in kernel. No future delta versions
     ///       will introduce new legacy features.
     /// See: <https://github.com/delta-io/delta-kernel-rs/issues/650>
-    #[internal_api]
-    pub(crate) fn try_new(
+    pub fn try_new(
         metadata: Metadata,
         protocol: Protocol,
         table_root: Url,
@@ -944,15 +940,12 @@ impl TableConfiguration {
     }
 
     /// The [`Metadata`] for this table at this version.
-    #[internal_api]
-    pub(crate) fn metadata(&self) -> &Metadata {
+    pub fn metadata(&self) -> &Metadata {
         &self.metadata
     }
 
     /// The [`Protocol`] of this table at this version.
-    #[allow(unused)]
-    #[internal_api]
-    pub(crate) fn protocol(&self) -> &Protocol {
+    pub fn protocol(&self) -> &Protocol {
         &self.protocol
     }
 
@@ -1080,8 +1073,7 @@ impl TableConfiguration {
     }
 
     /// The [`ColumnMappingMode`] for this table at this version.
-    #[internal_api]
-    pub(crate) fn column_mapping_mode(&self) -> ColumnMappingMode {
+    pub fn column_mapping_mode(&self) -> ColumnMappingMode {
         self.column_mapping_mode
     }
 
@@ -1245,6 +1237,21 @@ impl TableConfiguration {
         }
     }
 
+    /// Checks Kernel support for the table's reader protocol when loading a snapshot.
+    pub fn ensure_snapshot_load_supported(&self) -> Result<()> {
+        self.ensure_operation_supported(Operation::SnapshotLoad)
+    }
+
+    /// Checks whether Kernel supports scanning the table's data under its reader protocol.
+    pub fn ensure_scan_supported(&self) -> Result<()> {
+        self.ensure_operation_supported(Operation::Scan)
+    }
+
+    /// Checks Kernel support for the table's reader protocol when reading change data feed.
+    pub fn ensure_cdf_supported(&self) -> Result<()> {
+        self.ensure_operation_supported(Operation::Cdf)
+    }
+
     /// Returns `Ok` if the kernel supports the given operation on this table. This checks that
     /// the protocol's features are all supported for the requested operation type.
     ///
@@ -1293,8 +1300,9 @@ impl TableConfiguration {
         Ok(())
     }
 
-    /// Internal helper for write operations
-    pub(crate) fn ensure_write_supported(&self) -> Result<()> {
+    /// Checks whether Kernel supports writing table data under the table's writer protocol and
+    /// schema.
+    pub fn ensure_write_supported(&self) -> Result<()> {
         // Version check: kernel supports writer versions
         // MIN_VALID_RW_VERSION..=MAX_VALID_WRITER_VERSION
         require!(
@@ -3301,18 +3309,12 @@ mod test {
     fn adaptive_metadata_loads_but_blocks_scans_cdf_and_writes(#[case] feature: TableFeature) {
         let config = load_only_table_config(&feature, None, Some(ColumnMappingMode::Id));
         config
-            .ensure_operation_supported(Operation::SnapshotLoad)
+            .ensure_snapshot_load_supported()
             .expect("snapshot load is supported");
         for (result, suffix) in [
-            (config.ensure_operation_supported(Operation::Scan), ""),
-            (
-                config.ensure_operation_supported(Operation::Cdf),
-                " for CDF",
-            ),
-            (
-                config.ensure_operation_supported(Operation::Write),
-                " for writes",
-            ),
+            (config.ensure_scan_supported(), ""),
+            (config.ensure_cdf_supported(), " for CDF"),
+            (config.ensure_write_supported(), " for writes"),
             (
                 config.ensure_no_load_only_features().map_err(Into::into),
                 "",

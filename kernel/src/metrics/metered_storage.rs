@@ -171,6 +171,15 @@ impl StorageHandler for MeteredStorageHandler {
         )
     }
 
+    fn check_reference(
+        &self,
+        kind: crate::ReferenceKind,
+        raw: &str,
+        resolved: &Url,
+    ) -> KernelResult<()> {
+        self.inner.check_reference(kind, raw, resolved)
+    }
+
     fn delete(&self, path: &Url) -> KernelResult<()> {
         metered_call(
             || self.inner.delete(path),

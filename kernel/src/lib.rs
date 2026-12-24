@@ -108,6 +108,7 @@ pub mod file_namer;
 mod file_uri;
 pub mod incremental_scan;
 mod log_compaction;
+mod log_file;
 mod log_path;
 pub mod metrics;
 pub(crate) mod mumbling;
@@ -123,14 +124,17 @@ pub mod table_changes;
 pub mod table_configuration;
 pub mod table_features;
 pub mod table_properties;
+mod table_root;
 pub mod transaction;
 pub mod transforms;
 pub(crate) mod uri_reference;
 mod winning_commits;
 
 pub use crc::{FileSizeHistogram, FileStats};
+pub use log_file::{LogFile, LogFileKind, LogFileSet};
 pub use log_path::LogPath;
 pub use row_tracking::ROW_TRACKING_INITIAL_HIGH_WATER_MARK;
+pub use table_root::TableRoot;
 pub use winning_commits::{WinningCommit, WinningCommits};
 
 // Public under test-utils so integration tests can call get_high_water_mark via snapshot.
@@ -747,6 +751,23 @@ pub trait StorageHandler: AsAny {
     /// If the file does not exist, this must return an `Err` with [`KernelError::FileNotFound`].
     fn head(&self, path: &Url) -> KernelResult<FileMeta>;
 
+    /// Checks a reference that table content makes to another object, before kernel opens it or
+    /// returns its resolved location.
+    ///
+    /// A table's log is untrusted input: its data-file, deletion-vector, and sidecar paths may
+    /// name objects outside the table. Kernel calls this hook on the [`Engine`]'s storage handler,
+    /// whichever handler then reads the object, with the reference's `kind`, the `raw` text the
+    /// log (or a connector-supplied hint) recorded, and the URL kernel `resolved` it to. An engine
+    /// that confines what a table may read returns an error to refuse the reference, and kernel
+    /// fails the operation with that error. The raw text lets the engine apply rules that the
+    /// resolved URL no longer shows, such as a `..` segment that URL normalization removed.
+    ///
+    /// The provided implementation accepts every reference.
+    fn check_reference(&self, kind: ReferenceKind, raw: &str, resolved: &Url) -> KernelResult<()> {
+        let _ = (kind, raw, resolved);
+        Ok(())
+    }
+
     /// Delete the file at the given path.
     ///
     /// This operation is idempotent: deleting a path that does not exist should return `Ok(())`.
@@ -909,6 +930,37 @@ pub trait JsonHandler: AsAny {
         check_cancelled(cancellation_token.as_ref())?;
         let iter = self.read_json_files(files, physical_schema, predicate)?;
         Ok(Box::new(CancellableIterator::new(iter, cancellation_token)))
+    }
+
+    /// Read and parse Delta log JSON files, some of whose sizes may be unknown.
+    ///
+    /// This has the ordering and batching contract of [`read_json_files`]. Kernel reads log JSON
+    /// that a connector named without listing (a commit found by name, for example) through this
+    /// method, so that a file of unknown size never reaches an engine as a [`FileMeta`].
+    ///
+    /// The provided implementation passes the files to [`read_json_files`] when every size is
+    /// known, and otherwise fails with [`KernelError::Unsupported`] naming the first file of
+    /// unknown size. An engine that can read a file without knowing its length overrides it.
+    ///
+    /// [`read_json_files`]: Self::read_json_files
+    fn read_json_log_files(
+        &self,
+        files: &[LogFile],
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        let files: Vec<FileMeta> = files
+            .iter()
+            .map(|file| {
+                file.to_file_meta().ok_or_else(|| {
+                    KernelError::unsupported(format!(
+                        "this engine cannot read log file {} of unknown size",
+                        file.location()
+                    ))
+                })
+            })
+            .collect::<KernelResult<_>>()?;
+        self.read_json_files(&files, physical_schema, predicate)
     }
 
     /// Atomically (!) write a single JSON file. Each selected row of the input data must be
@@ -1258,6 +1310,25 @@ pub trait ParquetHandler: AsAny {
     }
 }
 
+/// The kind of object a reference passed to [`StorageHandler::check_reference`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ReferenceKind {
+    /// A data file named by an `add`, `remove`, or `cdc` action's `path`.
+    DataFile,
+    /// A checkpoint sidecar named by a `sidecar` action's `path`, resolved under
+    /// `_delta_log/_sidecars/`.
+    Sidecar,
+    /// A deletion vector stored with storage type `u`: a prefix and a Z85-encoded UUID, resolved
+    /// under the table root.
+    DeletionVectorRelative,
+    /// A deletion vector stored with storage type `p`: an absolute path.
+    DeletionVectorAbsolute,
+    /// A checkpoint file named by log content, such as the V2 checkpoint `_last_checkpoint`
+    /// names.
+    Checkpoint,
+}
+
 /// The `Engine` trait encapsulates the functionality an engine or connector provides to operate
 /// on Delta tables.
 ///
@@ -1309,6 +1380,9 @@ pub trait Engine: AsAny {
 // also be added. https://doc.rust-lang.org/rustdoc/write-documentation/documentation-tests.html#include-items-only-when-collecting-doctests
 #[cfg(doctest)]
 mod doctests;
+
+#[cfg(test)]
+mod reference_check_tests;
 
 #[cfg(test)]
 mod tests {
