@@ -186,33 +186,6 @@ pub struct LastCheckpointHintStats {
     pub(crate) num_of_add_files: i64,
 }
 
-/// Root rows written outside the reconciliation iterator.
-#[derive(Default)]
-struct ExtraRootActions {
-    num_sidecars: u64,
-    metadata_actions: i64,
-}
-
-impl ExtraRootActions {
-    fn count(&self) -> KernelResult<i64> {
-        let Self {
-            num_sidecars,
-            metadata_actions,
-        } = *self;
-        let sidecar_actions = i64::try_from(num_sidecars).map_err(|e| {
-            KernelError::checkpoint_write(format!("num_sidecars {num_sidecars} exceeds i64: {e}"))
-        })?;
-        sidecar_actions
-            .checked_add(metadata_actions)
-            .ok_or_else(|| {
-                KernelError::checkpoint_write(format!(
-                    "checkpoint action count overflowed i64 adding checkpointMetadata: \
-                     {sidecar_actions} + {metadata_actions}"
-                ))
-            })
-    }
-}
-
 impl LastCheckpointHintStats {
     /// Constructs a `LastCheckpointHintStats` from the fully-exhausted reconciliation state.
     ///
@@ -838,26 +811,9 @@ impl CheckpointWriter {
         build_written_checkpoint_info(file_meta, iter_state, sidecar_sizes_sum, extra_root_actions)
     }
 
-    /// Creates the checkpoint metadata action for V2 checkpoints.
-    ///
-    /// This function generates the [`CheckpointMetadata`] action that must be included in the
-    /// V2 spec checkpoint file. This action contains metadata about the checkpoint, particularly
-    /// its version and tags.
-    ///
-    /// # Implementation Details
-    ///
-    /// The function creates a single-row [`EngineData`] batch using the output checkpoint
-    /// schema, with all action fields (add, remove, etc.) set to null except for the
-    /// `checkpointMetadata` field. This ensures the checkpoint metadata batch has the same
-    /// schema as other action batches, allowing them to be written to the same Parquet file.
-    ///
-    /// The batch is created directly with the output schema and does not go through the stats
-    /// transform pipeline, since it contains no `add` actions to transform.
-    ///
-    /// # Returns:
-    /// An [`ActionReconciliationBatch`] including the single-row [`EngineData`] batch along with
-    /// an accompanying selection vector with a single `true` value, indicating the action in
-    /// the batch should be included in the checkpoint.
+    /// Wraps the supplied [`CheckpointMetadata`] action in a single selected row using the
+    /// checkpoint output schema. All other action columns are null. This batch bypasses the
+    /// stats transform because it contains no Add actions.
     fn create_checkpoint_metadata_batch(
         engine: &dyn Engine,
         schema: &SchemaRef,
@@ -983,6 +939,33 @@ pub(crate) fn create_last_checkpoint_data(
             add_actions_counter.into(),
         ]],
     )
+}
+
+/// Root rows written outside the reconciliation iterator.
+#[derive(Default)]
+struct ExtraRootActions {
+    num_sidecars: u64,
+    metadata_actions: i64,
+}
+
+impl ExtraRootActions {
+    fn count(&self) -> KernelResult<i64> {
+        let Self {
+            num_sidecars,
+            metadata_actions,
+        } = *self;
+        let sidecar_actions = i64::try_from(num_sidecars).map_err(|e| {
+            KernelError::checkpoint_write(format!("num_sidecars {num_sidecars} exceeds i64: {e}"))
+        })?;
+        sidecar_actions
+            .checked_add(metadata_actions)
+            .ok_or_else(|| {
+                KernelError::checkpoint_write(format!(
+                    "checkpoint action count overflowed i64 adding checkpointMetadata: \
+                     {sidecar_actions} + {metadata_actions}"
+                ))
+            })
+    }
 }
 
 /// Inputs to the checkpoint root writer after the sidecar writer drains the action stream.

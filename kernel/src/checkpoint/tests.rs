@@ -137,8 +137,7 @@ fn test_verify_written_size(
 
 #[test]
 fn test_create_checkpoint_metadata_batch() -> KernelResult<()> {
-    let (store, _) = new_in_memory_store();
-    let engine = SyncEngine::new_with_store(store);
+    let engine = SyncEngine::new();
     let snapshot_version = 7;
     let metadata = CheckpointMetadata::new(snapshot_version, /* tags */ None);
     let checkpoint_batch = CheckpointWriter::create_checkpoint_metadata_batch(

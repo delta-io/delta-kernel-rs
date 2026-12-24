@@ -8,7 +8,6 @@ use rstest::rstest;
 use serde_json::Value;
 
 use super::*;
-use crate::actions::{Metadata, Protocol};
 use crate::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, StringArray, StructArray};
 use crate::arrow::compute::filter_record_batch;
 use crate::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
@@ -16,31 +15,25 @@ use crate::arrow::json::WriterBuilder;
 use crate::arrow::json::writer::JsonArray;
 use crate::arrow::record_batch::RecordBatch;
 use crate::arrow::util::pretty::pretty_format_batches;
-use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use crate::engine::DelegatingEngine;
 use crate::engine::arrow_conversion::TryIntoArrow as _;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::expressions::{Predicate as Pred, column_name, expr};
 use crate::metrics::{CheckpointSource, ReplayBase, ScanPlanOutcome};
-#[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::object_store::ObjectStoreExt as _;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::object_store::memory::InMemory;
-#[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::object_store::path::Path;
 use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use crate::plans::Operation as PlanOperation;
 use crate::plans::ir::nodes::Operator;
 use crate::scan::{PartitionValuesOptions, Scan, StatsOptions, StructStats};
-use crate::schema::{DataType, StructField, StructType};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
     commit_files, create_adaptive_metadata_table,
 };
-use crate::unit_test_utils::{
-    Action, LocalMockTable, assert_scan_plan_metrics, create_add_action, load_test_table,
-};
+use crate::unit_test_utils::{assert_scan_plan_metrics, load_test_table};
 use crate::{Engine, Error, KernelResult, PredicateRef, Result, Snapshot, Version};
 
 // Normalizes metadata for comparison: the imperative path splits fields between the data batch
@@ -770,47 +763,30 @@ fn declarative_json_only_disables_metadata_pruning(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wide_sidecar_schema_falls_back_to_one_footer_read() -> Result<()> {
     // GIVEN: Collecting structured stats on all columns puts the sidecar schema over the limit.
-    let mut table = LocalMockTable::new();
-    let schema = StructType::try_new(
-        (0..100).map(|i| StructField::nullable(format!("field_{i:04}"), DataType::LONG)),
-    )?;
-    let metadata = Metadata::try_new(
-        /* name */ None,
-        /* description */ None,
-        Arc::new(schema),
-        vec![],
-        0, /* created_time */
-        std::collections::HashMap::from([
-            ("delta.checkpoint.writeStatsAsStruct".into(), "true".into()),
-            ("delta.dataSkippingNumIndexedCols".into(), "-1".into()),
-        ]),
-    )?;
-    let features = vec!["v2Checkpoint"];
-    table
-        .commit([
-            Action::Protocol(Protocol::try_new_modern(features.clone(), features)?),
-            Action::Metadata(metadata),
-            create_add_action("a.parquet"),
-        ])
-        .await;
-    // The sizing hint splits between batches, so put the second Add in a separate commit.
-    table.commit([create_add_action("b.parquet")]).await;
-    let root = url::Url::from_directory_path(table.table_root()).unwrap();
-    let engine = SyncEngine::new();
-    let snapshot = Snapshot::builder_for(root.clone()).build(&engine)?;
+    let base = DataLayoutConfig::Unpartitioned.schema();
+    let long = base.field("long_col").expect("long column");
+    let schema = base
+        .add((0..100).map(|i| long.with_name(format!("field_{i:04}"))))
+        .expect("extend the builder schema");
+    let log_state = LogState::with_latest_version(2)
+        .with_checkpoint_at([2])
+        .with_sidecars_if_enabled(Some(1));
 
-    // WHEN: Each Add goes into its own sidecar.
-    let spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: Some(1),
-    });
-    snapshot.checkpoint(&engine, Some(&spec))?;
+    // WHEN: The writer checkpoints two commits with one file each.
+    let table = TestTableBuilder::new()
+        .with_schema(Arc::new(schema))
+        .with_table_config(checkpoint_struct_stats().num_data_skipping_indexed_cols(-1))
+        .with_features(FeatureSet::new().v2_checkpoint())
+        .with_log_state(log_state)
+        .with_data(1 /* files_per_commit */, 1 /* rows_per_file */)
+        .build()
+        .expect("build wide table with sidecars");
 
     // THEN: The root retains all numeric tags and omits only the schema.
-    let path = table.table_root().join(format!(
-        "_delta_log/{:020}.checkpoint.parquet",
-        snapshot.version()
-    ));
-    let reader = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(path).unwrap())
+    let store = table.store();
+    let path = ::test_utils::delta_path_for_version(2, "checkpoint.parquet");
+    let root = store.get(&path).await.unwrap().bytes().await.unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(root)
         .unwrap()
         .build()
         .unwrap();
@@ -838,18 +814,18 @@ async fn wide_sidecar_schema_falls_back_to_one_footer_read() -> Result<()> {
     assert!(!tags.contains_key("sidecarFileSchema"));
     assert_eq!(tags["numOfAddFiles"], "2");
     assert_eq!(tags["sidecarNumActions"], "2");
-    let sidecars = std::fs::read_dir(table.table_root().join("_delta_log/_sidecars"))
+    let sidecars = store
+        .list_with_delimiter(Some(&Path::from("_delta_log/_sidecars")))
+        .await
         .unwrap()
-        .map(|entry| entry.unwrap().metadata().unwrap().len())
-        .collect::<Vec<_>>();
+        .objects;
     assert_eq!(sidecars.len(), 2);
-    assert_eq!(
-        tags["sidecarSizeInBytes"],
-        sidecars.iter().sum::<u64>().to_string()
-    );
+    let total_size = sidecars.iter().map(|file| file.size).sum::<u64>();
+    assert_eq!(tags["sidecarSizeInBytes"], total_size.to_string());
 
     // WHEN: A fresh scan discovers the schema from the first of the two sidecars.
-    let scan = Snapshot::builder_for(root)
+    let engine = SyncEngine::new_with_store(store.clone());
+    let scan = Snapshot::builder_for(table.table_root())
         .build(&engine)?
         .scan_builder()
         .build()?;
@@ -876,7 +852,11 @@ async fn wide_sidecar_schema_falls_back_to_one_footer_read() -> Result<()> {
         })
         .collect();
     paths.sort_unstable();
-    assert_eq!(paths, ["a.parquet", "b.parquet"]);
+    let files = store.list_with_delimiter(None).await.unwrap().objects;
+    let mut expected: Vec<_> = files.iter().map(|file| file.location.as_ref()).collect();
+    expected.sort_unstable();
+    assert_eq!(expected.len(), 2);
+    assert_eq!(paths, expected);
     Ok(())
 }
 
