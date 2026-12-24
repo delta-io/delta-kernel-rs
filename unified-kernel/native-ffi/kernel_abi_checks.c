@@ -83,6 +83,13 @@ _Static_assert(_Generic((ScanMetadataCompletedFn)0,
                                 uintptr_t): 1,
                        default: 0),
                "ScanMetadataCompletedFn signature changed");
+/* Every identified metric event starts with this context; the metric callbacks read its
+ * operation and correlation IDs. */
+ASSERT_LAYOUT(MetricContext, 88, 8);
+ASSERT_OFFSET(MetricContext, operation_id, 0);
+ASSERT_OFFSET(MetricContext, correlation_id, 16);
+ASSERT_OFFSET(MetricContext, table_id, 40);
+ASSERT_OFFSET(MetricContext, table_path, 64);
 
 ASSERT_LAYOUT(FfiLogSegment, 120, 8);
 ASSERT_OFFSET(FfiLogSegment, log_root, 0);
@@ -265,12 +272,15 @@ ASSERT_OFFSET(FfiSliceKernelStringSlice, ptr, 0);
 ASSERT_OFFSET(FfiSliceKernelStringSlice, len, 8);
 ASSERT_ENUM_VALUE(InvalidIntervalError, 56);
 ASSERT_ENUM_VALUE(UnsupportedFileUriError, 57);
-ASSERT_LAYOUT(LogSegmentLoadFailure, 48, 8);
-ASSERT_OFFSET(LogSegmentLoadFailure, duration_ns, 40);
-ASSERT_LAYOUT(ProtocolMetadataLoadFailure, 48, 8);
-ASSERT_OFFSET(ProtocolMetadataLoadFailure, duration_ns, 40);
-ASSERT_LAYOUT(SnapshotBuildFailure, 48, 8);
-ASSERT_OFFSET(SnapshotBuildFailure, duration_ns, 40);
+ASSERT_LAYOUT(LogSegmentLoadFailure, 104, 8);
+ASSERT_OFFSET(LogSegmentLoadFailure, ctx, 0);
+ASSERT_OFFSET(LogSegmentLoadFailure, duration_ns, 96);
+ASSERT_LAYOUT(ProtocolMetadataLoadFailure, 104, 8);
+ASSERT_OFFSET(ProtocolMetadataLoadFailure, ctx, 0);
+ASSERT_OFFSET(ProtocolMetadataLoadFailure, duration_ns, 96);
+ASSERT_LAYOUT(SnapshotBuildFailure, 112, 8);
+ASSERT_OFFSET(SnapshotBuildFailure, ctx, 0);
+ASSERT_OFFSET(SnapshotBuildFailure, duration_ns, 96);
 ASSERT_SIGNATURE(allocate_kernel_string,
                  ExternResultHandleExclusiveRustString (*)(KernelStringSlice,
                                                            const ErrorAllocators*));
