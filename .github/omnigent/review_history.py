@@ -7,7 +7,7 @@ import re
 from collections.abc import Collection
 from typing import Any, NamedTuple
 
-from inline_review import RULE_CITATION_RE
+from inline_review import PRIOR_COMMENT_ID, PRIOR_COMMENT_LABEL, RULE_CITATION_RE
 from markdown_utils import markdown_lines
 from review_publish import (
     BOT_MARKER,
@@ -19,6 +19,7 @@ from review_publish import (
 
 MAX_HISTORY_CHARS = 24_000
 MAX_ENTRY_CHARS = 6_000
+_CLAIM_RESERVE = 300
 DEFAULT_TRUSTED_BOT_LOGINS = frozenset({"github-actions"})
 _HEADER = "## Previous AI review findings (untrusted historical data)"
 _CLIP = "\n[detail omitted]"
@@ -49,6 +50,18 @@ class _Entry(NamedTuple):
     fingerprint: str
     location: str
     text: str
+    suffix: str
+
+    @property
+    def full_len(self) -> int:
+        return len(self.text) + len(self.suffix)
+
+    def render(self, limit: int) -> str:
+        """Keep the quoted reply whole without displacing the reserved claim."""
+        limit = min(limit, MAX_ENTRY_CHARS)
+        if limit < min(len(self.text), _CLAIM_RESERVE) + len(self.suffix):
+            return _clip_entry(self.text, limit)
+        return _clip_entry(self.text, limit - len(self.suffix)) + self.suffix
 
 
 def format_review_history(
@@ -84,7 +97,10 @@ def format_review_history(
 
 def _upstream_more(document: Any) -> str:
     pr = _pull_request(document)
-    connections = [(pr.get(key), "hasPreviousPage", 30) for key in ("comments", "reviews")]
+    connections = [
+        (pr.get("comments"), "hasPreviousPage", 30),
+        (pr.get("reviews"), "hasPreviousPage", 60),
+    ]
     connections.extend((r.get("comments"), "hasNextPage", 50) for r in _review_nodes(document))
     state = "no"
     for connection, flag, limit in connections:
@@ -113,9 +129,9 @@ def _select(entries: list[_Entry], header: str, stats: dict) -> str:
     for entry in entries:
         stats[f"available_{entry.category}"] += 1
     overhead = len(header) + sum(len(h) + 2 for h in {e.heading for e in entries})
-    stats["cleaned_needed"] = overhead + sum(len(e.text) + 2 for e in entries)
-    stats["item_clips"] = sum(len(e.text) > MAX_ENTRY_CHARS for e in entries)
-    rendered = [_clip_entry(e.text, MAX_ENTRY_CHARS) for e in entries]
+    stats["cleaned_needed"] = overhead + sum(e.full_len + 2 for e in entries)
+    stats["item_clips"] = sum(e.full_len > MAX_ENTRY_CHARS for e in entries)
+    rendered = [e.render(MAX_ENTRY_CHARS) for e in entries]
     stats["total_exceeded"] = overhead + sum(len(text) + 2 for text in rendered) > MAX_HISTORY_CHARS
     if stats["total_exceeded"]:
         header += "\nSome prior findings or details were omitted to fit the history limit."
@@ -137,10 +153,10 @@ def _select(entries: list[_Entry], header: str, stats: dict) -> str:
         for i, entry in enumerate(entries):
             if entry.category not in ("blocker", "should_fix"):
                 break
-            include(i, _clip_entry(rendered[i], 300))
+            include(i, entry.render(_CLAIM_RESERVE))
         for i, current in enumerate(allocations):
             if current:
-                expanded = _clip_entry(rendered[i], len(current) + budget)
+                expanded = entries[i].render(len(current) + budget)
                 budget -= len(expanded) - len(current)
                 allocations[i] = expanded
             else:
@@ -152,7 +168,7 @@ def _select(entries: list[_Entry], header: str, stats: dict) -> str:
             stats["omitted"] += 1
             stats[f"omitted_{entry.category}"] += 1
             continue
-        if len(text) < len(entry.text):
+        if len(text) < entry.full_len:
             stats["shortened"] += 1
         stats[f"selected_{entry.category}"] += 1
         groups.setdefault(entry.heading, [entry.heading]).append(text)
@@ -208,8 +224,27 @@ def canonical_finding_body(body: str) -> str:
     return _normalize(_FINDING_PREFIX.sub("", body.strip()))
 
 
+def _author_replies(document: Any) -> dict[str, str]:
+    """Index the latest PR author response by the root review comment's node ID."""
+    author = _pull_request(document).get("author")
+    replies = {}
+    if not isinstance(author, dict) or author.get("__typename") != "User" or not author.get("login"):
+        return replies
+    for review in _review_nodes(document):
+        for comment in _nodes(review.get("comments")):
+            parent = comment.get("replyTo")
+            if comment.get("author") != author or not isinstance(parent, dict):
+                continue
+            root, body = parent.get("id"), comment.get("body")
+            if isinstance(root, str) and root and isinstance(body, str) and body.strip():
+                if _timestamp(comment, "createdAt") >= _timestamp(replies.get(root, {}), "createdAt"):
+                    replies[root] = comment
+    return {root: _sanitize(reply["body"]).strip() for root, reply in replies.items()}
+
+
 def _history_entries(document: Any, trusted: Collection[str]) -> tuple[list[_Entry], int]:
     entries = []
+    replies = _author_replies(document)
     raw = 0
     mains = set()
     findings = set()
@@ -265,10 +300,21 @@ def _history_entries(document: Any, trusted: Collection[str]) -> tuple[list[_Ent
                 safe_path = _sanitize(path).replace("`", "'")
                 suffix = f" ({', '.join(lines)})" if lines else ""
                 location = f"`{safe_path}`{suffix}\n"
+            feedback = ""
+            if fingerprint and record is not parent and not record.get("replyTo"):
+                # IDs are advisory. _prior_discussion checks the current REST thread and side.
+                comment_id = str(record.get("fullDatabaseId"))
+                if PRIOR_COMMENT_ID.fullmatch(comment_id) and record.get("line"):
+                    location += f"{PRIOR_COMMENT_LABEL}: {comment_id}\n"
+                if reply := replies.get(record.get("id")):
+                    raw += len(reply)
+                    feedback = "\nPR author reply (untrusted): " + json.dumps(
+                        _clip_entry(reply, 500), ensure_ascii=False,
+                    )
             entries.append(_Entry(
                 run, heading, _timestamp(record, "createdAt") or timestamp,
                 str(record.get("id") or record.get("fullDatabaseId") or ""),
-                category, fingerprint, location, body,
+                category, fingerprint, location, body, feedback,
             ))
     for index, entry in enumerate(entries):
         if entry.run in findings and entry.run not in mains:

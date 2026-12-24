@@ -11,6 +11,8 @@ from review_diff import HUNK_HEADER, file_sections
 from review_publish import FINDING_LABELS, FINDING_SEVERITIES, parse_finding_id
 from reviewer_result import decode_json, validate_coordinates
 
+PRIOR_COMMENT_LABEL = "Prior comment ID"
+PRIOR_COMMENT_ID = re.compile(r"[1-9][0-9]*")
 RULE_CITATION_RE = re.compile(r"Rule: rule_[0-9]{2,}")
 _FORBIDDEN = re.compile(r"[\x00-\x08\x0b-\x1f\ud800-\udfff]|<!--\s*ai[-_]review[-_]", re.I)
 _MAX_REPORT_CHARS = 60_000
@@ -37,12 +39,17 @@ def validate_report(text: str) -> dict[str, Any]:
 
     counts = Counter()
     for index, finding in enumerate(report["findings"]):
-        if not isinstance(finding, dict) or finding.keys() - {"target"} != {
+        if not isinstance(finding, dict) or finding.keys() - {"target", "prior_comment_id"} != {
             "id", "path", "line", "side", "body"
         }:
             raise ValueError("Invalid finding fields")
         if "target" in finding and finding["target"] not in ("title", "description"):
             raise ValueError("Invalid PR text target")
+        if "prior_comment_id" in finding and (
+            not isinstance(finding["prior_comment_id"], str)
+            or not PRIOR_COMMENT_ID.fullmatch(finding["prior_comment_id"])
+        ):
+            raise ValueError("Invalid prior comment ID")
         severity, number = parse_finding_id(finding["id"])
         counts[severity] += 1
         if number != str(counts[severity]):
@@ -100,6 +107,9 @@ The assessment is informational. Put every request, suggestion and question in f
 Use Question1, Question2, etc. for questions requiring human input. For a request about the
 PR title or description alone, add "target": "title" or "target": "description" to the
 finding. Omit target for code, file and test changes, even when the PR text mentions them.
+History IDs are advisory. Copy the {PRIOR_COMMENT_LABEL} into "prior_comment_id" as a decimal
+string only for the same issue at the same severity, path and current RIGHT line as the
+prior comment. Omit it for new or uncertain matches and PR text.
 
 - findings: encode the label in the ID ({", ".join(prefix + "1" for prefix in FINDING_LABELS)}).
   Use a repository-relative path without backticks, a positive integer line and RIGHT for added
