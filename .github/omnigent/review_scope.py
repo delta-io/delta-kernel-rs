@@ -1,4 +1,7 @@
-"""Interpret GitStack descriptions for review ranges and model input."""
+"""Interpret GitStack descriptions for review ranges and model input.
+
+Verify GitHub merge bases for review selection and verdicts when the base branch moves.
+"""
 
 from __future__ import annotations
 
@@ -31,14 +34,14 @@ _STACK_ITEM = re.compile(
 _LOG = logging.getLogger(__name__)
 
 
-def _comparison_merge_base(result: dict) -> str:
-    return _validate_sha(result["merge_base_commit"]["sha"], "comparison merge base")
-
-
 def review_merge_base(
     base: str, head: str, compare: Callable[[str, str], dict | None],
 ) -> str | None:
-    """Verify the requested tip and fork before reusing a review across base changes."""
+    """Return the merge-base SHA for ``base...head``, or None if it cannot be verified.
+
+    An unavailable comparison (including when ``compare`` returns None), a malformed response
+    or a different base tip prevents reuse.
+    """
     try:
         result = compare(base, head)
         if result is None or result["base_commit"]["sha"] != base:
@@ -236,6 +239,10 @@ def _stack_entry(body: str, repository: str, number: int) -> tuple[str, str | No
     if has_stack and entry is None:
         raise ValueError("stack description has no entry for the current PR")
     return entry
+
+
+def _comparison_merge_base(result: dict) -> str:
+    return _validate_sha(result["merge_base_commit"]["sha"], "comparison merge base")
 
 
 def _validate_sha(value: str, label: str) -> str:

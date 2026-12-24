@@ -274,7 +274,9 @@ def latest_ai_review_check(comments, head, base, trusted, compare):
         current = merge_base(base) if previous is not None else None
         problem = merge_base_problem(previous, current)
         if problem == "comparison_unavailable":
-            return ("The merge base comparison was unavailable. Retry `/verdict`.", [])
+            command = "/review full" if prior else "/review"
+            return ("The merge base comparison was unavailable. Retry `/verdict`. "
+                    f"If this persists, run `{command}`, then `/verdict`.", [])
         if problem:
             reason = f"The PR merge base changed from `{previous[:8]}` to `{current[:8]}`."
             if prior:

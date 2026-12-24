@@ -588,6 +588,21 @@ class FinalReviewTest(unittest.TestCase):
                 else:
                     self.assertIn(reason, result[0])
 
+    def test_unavailable_comparison_recommends_fresh_review_if_retry_fails(self):
+        # GIVEN: The code review predates a base advance, with or without a later text review.
+        old = "d" * 40
+        code = self.ai_review(100, base=old)
+        for comments, command in (
+            ([code], "/review"),
+            ([code, self.metadata_review(101)], "/review full"),
+        ):
+            with self.subTest(command=command):
+                # WHEN: GitHub cannot verify the old fork.
+                result = self.check_review(*comments, compare=self.comparisons({old: None}))
+                # THEN: Retry first and force a code review if a text review would hide the gap.
+                self.assertIn("Retry `/verdict`", result[0])
+                self.assertIn(f"run `{command}`, then `/verdict`", result[0])
+
     def test_metadata_review_checks_latest_code_review_across_base_advances(self):
         # GIVEN: A metadata review and the latest code review predate a base advance.
         old = "d" * 40
