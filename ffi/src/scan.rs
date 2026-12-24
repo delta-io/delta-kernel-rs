@@ -5,6 +5,8 @@ use std::collections::hash_map::Entry;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "declarative-plans")]
+use delta_kernel::scan::ScanMetadataReplayBase;
 #[cfg(feature = "tracing")]
 use delta_kernel::scan::StructStats;
 use delta_kernel::scan::state::{DvInfo, ScanFile};
@@ -526,6 +528,98 @@ pub unsafe extern "C" fn scan_logical_schema(scan: Handle<SharedScan>) -> Handle
 pub unsafe extern "C" fn scan_physical_schema(scan: Handle<SharedScan>) -> Handle<SharedSchema> {
     let scan = unsafe { scan.as_ref() };
     scan.physical_schema().clone().into()
+}
+
+/// Metadata replay base selected by declarative metadata scan planning.
+///
+/// cbindgen:prefix-with-name=true
+#[cfg(feature = "declarative-plans")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum FfiScanMetadataReplayBaseKind {
+    /// Replay starts from retained CRC `allFiles`.
+    CrcWithAllFiles = 0,
+    /// Replay starts from the selected checkpoint.
+    Checkpoint = 1,
+    /// Replay starts from commit log actions only.
+    LogOnly = 2,
+    /// The snapshot uses scan-planning gates that this zero-I/O signal cannot resolve.
+    Unsupported = 3,
+}
+
+/// Zero-I/O metadata replay-base signal for a snapshot.
+#[cfg(feature = "declarative-plans")]
+#[derive(Debug, PartialEq)]
+#[repr(C)]
+pub struct FfiScanMetadataReplayBase {
+    pub kind: FfiScanMetadataReplayBaseKind,
+    /// Set only when `kind` is `CrcWithAllFiles`.
+    pub crc_version: OptionalValue<u64>,
+    /// Set only when `kind` is `CrcWithAllFiles`.
+    pub tail_commit_count: OptionalValue<u64>,
+}
+
+#[cfg(feature = "declarative-plans")]
+impl From<ScanMetadataReplayBase> for FfiScanMetadataReplayBase {
+    fn from(base: ScanMetadataReplayBase) -> Self {
+        match base {
+            ScanMetadataReplayBase::CrcWithAllFiles {
+                version,
+                tail_commit_count,
+            } => Self {
+                kind: FfiScanMetadataReplayBaseKind::CrcWithAllFiles,
+                crc_version: OptionalValue::Some(version),
+                tail_commit_count: OptionalValue::Some(tail_commit_count),
+            },
+            ScanMetadataReplayBase::Checkpoint => Self {
+                kind: FfiScanMetadataReplayBaseKind::Checkpoint,
+                crc_version: OptionalValue::None,
+                tail_commit_count: OptionalValue::None,
+            },
+            ScanMetadataReplayBase::LogOnly => Self {
+                kind: FfiScanMetadataReplayBaseKind::LogOnly,
+                crc_version: OptionalValue::None,
+                tail_commit_count: OptionalValue::None,
+            },
+            ScanMetadataReplayBase::Unsupported => Self {
+                kind: FfiScanMetadataReplayBaseKind::Unsupported,
+                crc_version: OptionalValue::None,
+                tail_commit_count: OptionalValue::None,
+            },
+            _ => Self {
+                kind: FfiScanMetadataReplayBaseKind::Unsupported,
+                crc_version: OptionalValue::None,
+                tail_commit_count: OptionalValue::None,
+            },
+        }
+    }
+}
+
+/// Returns the replay base that declarative metadata scan planning selects for this snapshot.
+///
+/// This is a cheap, side-effect-free signal. It uses only state already retained by the snapshot
+/// and never reads checkpoint metadata, checkpoint Parquet footers, checkpoint files, or CRC files.
+/// When it returns `CrcWithAllFiles`, building the declarative metadata scan plan for the same
+/// snapshot starts from CRC `allFiles` and does not open any checkpoint file for the replay base.
+/// Adaptive metadata snapshots return `Unsupported` because the planner has checkpoint-action
+/// gates that can require engine I/O.
+/// The engine handle is used only to allocate errors.
+///
+/// # Safety
+/// The snapshot and engine handles are borrowed and must remain valid for this call.
+#[cfg(feature = "declarative-plans")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snapshot_scan_metadata_replay_base(
+    snapshot: Handle<SharedSnapshot>,
+    engine: Handle<SharedExternEngine>,
+) -> ExternResult<FfiScanMetadataReplayBase> {
+    let result: KernelResult<FfiScanMetadataReplayBase> = catch_panic(|| {
+        let snapshot = unsafe { snapshot.as_ref() };
+        Ok(FfiScanMetadataReplayBase::from(
+            snapshot.reader().get_scan_metadata_replay_base(),
+        ))
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
 /// Build the declarative metadata-scan [`Plan`](delta_kernel::plans::ir::plan::Plan) for a scan and
@@ -2390,18 +2484,39 @@ mod tests {
     use delta_kernel::actions::deletion_vector::{
         DeletionVectorDescriptor, DeletionVectorStorageType,
     };
+    #[cfg(feature = "declarative-plans")]
+    use delta_kernel::engine::CountingEngine;
+    #[cfg(feature = "declarative-plans")]
+    use delta_kernel::engine::sync::SyncEngine;
+    #[cfg(feature = "declarative-plans")]
+    use delta_kernel::last_checkpoint_hint::LastCheckpointHint;
     use delta_kernel::object_store::local::LocalFileSystem;
     use delta_kernel::scan::state::DvInfo;
     use delta_kernel::schema::{MetadataKey, MetadataValue};
+    #[cfg(feature = "declarative-plans")]
+    use delta_kernel::snapshot::{
+        PublicationWatermark, Snapshot, SnapshotHint, SnapshotHintFreshness,
+    };
+    #[cfg(feature = "declarative-plans")]
+    use delta_kernel::{Engine, FileMeta, LogPath};
     use rstest::rstest;
     use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
+    #[cfg(feature = "declarative-plans")]
+    use url::Url;
 
+    #[cfg(feature = "declarative-plans")]
+    use super::{
+        FfiScanMetadataReplayBase, FfiScanMetadataReplayBaseKind,
+        snapshot_scan_metadata_replay_base,
+    };
     use super::{cardinality_from_dv, row_indexes_from_dv, selection_vector_from_dv};
     use crate::error::allocation::{DeltaErrorInfo, KernelErrorInfo};
     use crate::error::{ErrorAllocators, ExternResult, FFIKernelError};
     use crate::ffi_test_utils::{
         TEST_ERROR_ALLOCATORS, assert_extern_result_error_contains, ok_or_panic,
     };
+    #[cfg(feature = "declarative-plans")]
+    use crate::free_snapshot;
     use crate::{
         KernelStringSlice, NullableCvoid, OptionalValue, TryFromStringSlice, engine_to_handle,
         free_engine, kernel_string_slice,
@@ -2447,6 +2562,139 @@ mod tests {
             parameters: vec![],
         }))
         .cast()
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn replay_base_snapshot_handles(
+        checkpoint: bool,
+    ) -> (
+        crate::handle::Handle<crate::SharedSnapshot>,
+        crate::handle::Handle<crate::SharedExternEngine>,
+    ) {
+        let schema = r#"{"type":"struct","fields":[]}"#;
+        let filename = "00000000000000000000.checkpoint.11111111-1111-1111-1111-111111111111.json";
+        let path = if checkpoint {
+            filename
+        } else {
+            "00000000000000000000.json"
+        };
+        let last_checkpoint = checkpoint.then(|| {
+            serde_json::from_value::<LastCheckpointHint>(serde_json::json!({
+                "version": 0,
+                "size": 7,
+                "v2Checkpoint": {
+                    "path": filename,
+                    "sidecarFiles": [],
+                    "nonFileActions": [{ "checkpointMetadata": {
+                        "version": 0, "tags": { "sidecarFileSchema": schema }
+                    } }]
+                }
+            }))
+            .unwrap()
+        });
+        let hint = SnapshotHint::try_new(
+            "memory:///scan-replay-base/",
+            0,
+            PublicationWatermark::PublishedThrough(0),
+            vec![
+                LogPath::try_new(FileMeta {
+                    location: Url::parse(&format!("memory:///scan-replay-base/_delta_log/{path}"))
+                        .unwrap(),
+                    last_modified: 11,
+                    size: 17,
+                })
+                .unwrap(),
+            ],
+            serde_json::from_value(
+                serde_json::json!({ "minReaderVersion": 1, "minWriterVersion": 2 }),
+            )
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "scan-replay-base",
+                "format": { "provider": "parquet", "options": {} },
+                "schemaString": schema,
+                "partitionColumns": [],
+                "configuration": {}
+            }))
+            .unwrap(),
+            last_checkpoint,
+            None,
+            SnapshotHintFreshness::Unverified,
+            None,
+        )
+        .unwrap();
+        let engine: Arc<dyn Engine> =
+            Arc::new(CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory())));
+        let snapshot = Snapshot::builder_for("memory:///scan-replay-base/")
+            .with_snapshot_hint(hint)
+            .build(engine.as_ref())
+            .unwrap();
+        (
+            snapshot.into(),
+            engine_to_handle(engine, TEST_ERROR_ALLOCATORS),
+        )
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[test]
+    fn replay_base_signal_reports_each_kind_over_ffi() {
+        let (snapshot, engine) = replay_base_snapshot_handles(false);
+        assert_eq!(
+            ok_or_panic(unsafe {
+                snapshot_scan_metadata_replay_base(snapshot.shallow_copy(), engine.shallow_copy())
+            }),
+            FfiScanMetadataReplayBase {
+                kind: FfiScanMetadataReplayBaseKind::LogOnly,
+                crc_version: OptionalValue::None,
+                tail_commit_count: OptionalValue::None,
+            }
+        );
+        unsafe {
+            free_snapshot(snapshot);
+            free_engine(engine);
+        }
+
+        let (snapshot, engine) = replay_base_snapshot_handles(true);
+        assert_eq!(
+            ok_or_panic(unsafe {
+                snapshot_scan_metadata_replay_base(snapshot.shallow_copy(), engine.shallow_copy())
+            }),
+            FfiScanMetadataReplayBase {
+                kind: FfiScanMetadataReplayBaseKind::Checkpoint,
+                crc_version: OptionalValue::None,
+                tail_commit_count: OptionalValue::None,
+            }
+        );
+        unsafe {
+            free_snapshot(snapshot);
+            free_engine(engine);
+        }
+
+        let table_path = std::fs::canonicalize("../kernel/tests/data/crc-full/").unwrap();
+        let table_root = Url::from_directory_path(&table_path).unwrap();
+        let load_engine: Arc<dyn Engine> =
+            Arc::new(DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build());
+        let snapshot = Snapshot::builder_for(table_root)
+            .build(load_engine.as_ref())
+            .unwrap();
+        let snapshot: crate::handle::Handle<crate::SharedSnapshot> = snapshot.into();
+        let no_io_engine: Arc<dyn Engine> =
+            Arc::new(CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory())));
+        let engine = engine_to_handle(no_io_engine, TEST_ERROR_ALLOCATORS);
+        assert_eq!(
+            ok_or_panic(unsafe {
+                snapshot_scan_metadata_replay_base(snapshot.shallow_copy(), engine.shallow_copy())
+            }),
+            FfiScanMetadataReplayBase {
+                kind: FfiScanMetadataReplayBaseKind::CrcWithAllFiles,
+                crc_version: OptionalValue::Some(0),
+                tail_commit_count: OptionalValue::Some(0),
+            }
+        );
+        unsafe {
+            free_snapshot(snapshot);
+            free_engine(engine);
+        }
     }
 
     #[rstest]
