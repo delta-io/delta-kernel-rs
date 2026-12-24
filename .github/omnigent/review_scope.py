@@ -31,6 +31,32 @@ _STACK_ITEM = re.compile(
 _LOG = logging.getLogger(__name__)
 
 
+def _comparison_merge_base(result: dict) -> str:
+    return _validate_sha(result["merge_base_commit"]["sha"], "comparison merge base")
+
+
+def review_merge_base(
+    base: str, head: str, compare: Callable[[str, str], dict | None],
+) -> str | None:
+    """Verify the requested tip and fork before reusing a review across base changes."""
+    try:
+        result = compare(base, head)
+        if result is None or result["base_commit"]["sha"] != base:
+            return None
+        return _comparison_merge_base(result)
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+        return None
+
+
+def merge_base_problem(previous: str | None, current: str | None) -> str | None:
+    """Return the reason the two review ranges cannot share a baseline."""
+    if previous is None or current is None:
+        return "comparison_unavailable"
+    if previous != current:
+        return "merge_base_changed"
+    return None
+
+
 def resolve_review_base(
     metadata: dict,
     repository: str,
@@ -71,7 +97,7 @@ def resolve_review_base(
         if base == head:
             return {"status": "identical", "merge_base_commit": {"sha": base}}
         result = get_json(f"repos/{repository}/compare/{base}...{head}")
-        _validate_sha(result["merge_base_commit"]["sha"], "comparison merge base")
+        _comparison_merge_base(result)
         if result["status"] not in {"ahead", "behind", "diverged", "identical"}:
             raise ValueError("invalid comparison status")
         return result

@@ -10,9 +10,9 @@ Contributor disclosures belong in [`AI_POLICY.md`](../../../AI_POLICY.md).
 
 Post `/review` on a PR, on its own line. It posts findings on changed lines where possible.
 If the last completed review covered B and the head is D, an eligible update reviews B...D.
-Docs also checks the PR text against the full change. The same base and head need only that
-text check. Use `/review full` to force a full code review, even at the same head. See
-[Repeat reviews](#repeat-reviews) for automatic fallbacks.
+Docs also checks the PR text against the full change. With the same head and merge base,
+only edits to the PR text need review. Use `/review full` to force a full code review, even at
+the same head. See [Repeat reviews](#repeat-reviews) for automatic fallbacks.
 
 Automatic reviews run inline when a non-draft PR is opened, reopened or marked ready for review.
 Pushes do not request another review. Comment commands require write-or-higher permission or an
@@ -151,7 +151,7 @@ branch.
 ```mermaid
 flowchart TD
     A["/verdict, workflow_dispatch, or clean ai-review.yml (0 Blockers, 0 Should Fix)"] --> B["authorize: permission/allowlist or caller, App configured"]
-    B --> C["verify (read-only): open non-draft PR with completed AI review on head and base?"]
+    B --> C["verify (read-only): open non-draft PR with AI review on head and merge base?"]
     C -->|"no, stacked, or open Blockers / Should Fixes"| R["report: post Not Approved comment (skipped on auto-run)"]
     C -->|yes| D["All review threads resolved?"]
     D -->|no| R
@@ -177,12 +177,17 @@ flowchart TD
 The `verify` job requires the newest trusted AI review comment for the PR's current head, full
 or incremental, to be complete with zero Blockers and zero Should Fixes; Nits do not block, but
 must be resolved. If `OMNIGENT_BOT_APP_ID` is set, set `OMNIGENT_BOT_LOGIN` to that App's login,
-or verification fails because it cannot recognize the review comment. The review's base must equal
-so a base-branch merge since the review needs a fresh `/review`. A PR whose description declares
-a stack parent that is not yet merged is never approved, whether it targets `main` or the
-parent's branch. A metadata-only `/review` (no code change since the previous review of the same
-head) cannot clear code Blockers or Should Fixes that an earlier review of that head reported;
-run `/review full` for that. Every review thread, including outdated ones, must be resolved.
+or verification fails because it cannot recognize the review comment.
+
+If the base branch has moved since review, the verdict verifies that the reviewed and current
+patches have the same merge base. A changed or unverifiable merge base blocks approval. The
+head and base tips must still stay fixed between verification and approval.
+
+A metadata-only review also needs a completed code review for that head and merge base.
+The verifier checks the latest code review for the head, so a text edit cannot clear a Blocker
+or Should Fix. Use `/review full` to request another code review. Every review thread, including
+outdated ones, must be resolved. A PR with an unmerged stack parent cannot be approved, whether
+it targets `main` or the parent's branch.
 
 A tool-free model then classifies each public conversation comment, review body and inline
 comment, in chronological order, against the PR title and description, the final patch and
@@ -614,11 +619,12 @@ The first match determines the review mode.
 +---------------------------------------------------------------------------------------------+
 | /review full or manual full override? ----------------> full (explicit_full)                |
 | No trusted completed review? -------------------------> full (no_baseline)                  |
-| Different base? --------------------------------------> full (base_changed)                 |
+| Base moved and comparison unavailable? ---------------> full (comparison_unavailable)       |
+| Base moved and merge base changed? -------------------> full (merge_base_changed)           |
 | Same head and same title/description hash? -----------> unchanged (skip Omnigent)           |
 | Same head (title/description changed or no hash)? ----> metadata_only (unchanged_revision)  |
 +---------------------------------------------------------------------------------------------+
-                                               | same base, new head
+                                               | new head
                                                v
 +---------------------------------------------------------------------------------------------+
 | UPDATE  /  Compare the last reviewed head with the current head                             |
@@ -638,6 +644,11 @@ The first match determines the review mode.
                        | Review the update since the last review.      |
                        +-----------------------------------------------+
 ```
+
+When the effective base moves, the selector compares the merge base of the previous
+base/head pair with that of the current pair. For example, if another PR merges into
+`main` without changing where this PR branched off, a repeat request can skip unchanged
+work, review edited PR text, or consider new commits for incremental review.
 
 A comparison at GitHub's 300-file limit or missing a patch for changed files is incomplete.
 Dependency and wire-format checks cover `Cargo.toml`, `Cargo.lock` and `.proto`.
@@ -760,8 +771,8 @@ invalidates the report before publication. The workflow supplies revision IDs an
 +-------------------------------------------+     +-------------------------------------------+
 ```
 
-A `metadata_only` review reuses the verified base and head. See [Repeat reviews](#repeat-reviews)
-for how the workflow uses that stamp.
+A `metadata_only` review records the current effective base and head.
+See [Repeat reviews](#repeat-reviews) for how the workflow uses that stamp.
 
 | Term | GitHub object and visible location |
 | --- | --- |

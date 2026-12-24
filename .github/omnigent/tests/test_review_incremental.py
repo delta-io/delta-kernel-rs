@@ -3,8 +3,8 @@
 Fixtures model GitHub PR metadata, GraphQL bot history and comparison responses with fixed commit
 IDs. An injected comparison records requests, so assertions check both the selected patch and
 which ancestry/diff lookups occurred. Mutated fixtures cover missing or untrusted baselines,
-changed bases, rebases, incomplete ancestry and broad or contract-changing updates; uncertainty
-must select the complete patch.
+changed merge bases, rebases, incomplete ancestry and broad or contract-changing updates.
+Uncertainty must select the complete patch.
 
 The in-memory GitHub publisher checks that only complete, validated reviews advance a baseline
 and that PR text and previous-head deletions stay in Conversation. Workflow checks
@@ -24,6 +24,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from review_incremental import (
@@ -34,6 +35,7 @@ from review_incremental import (
     revision_marker,
     select_review_diff,
 )
+from review_scope import review_merge_base
 from review_publish import BOT_MARKER, strip_review_body
 from test_finding_publication import FakeGitHub, complete_review, finding, publish, report
 
@@ -173,6 +175,19 @@ class IncrementalReviewTest(unittest.TestCase):
             "full",
         )
 
+        # WHEN: Only the target branch advances.
+        self.set_moved_base("e" * 40, "e" * 40)
+        selection = self.select(doc_with(published_body), metadata_hash=meta_hash)
+        self.assertEqual(selection.mode, "unchanged")
+        # THEN: Skip unchanged work and route text edits to metadata review.
+        self.assertTrue(selection.previous_clean)
+        self.assertEqual([c[1:] for c in self.calls], [
+            (BASE, OLD, False), ("d" * 40, OLD, False),
+        ])
+        self.assertEqual(
+            self.select(doc_with(published_body), metadata_hash=changed).mode, "metadata_only"
+        )
+
     def test_review_has_no_severe_findings_checks_blockers_should_fixes_and_completeness(self):
         # GIVEN / WHEN / THEN: 0/0/0 and 0/0/N pass; Blockers, Should Fixes, incomplete/missing fail.
         for name, body, expected in (
@@ -310,10 +325,97 @@ class IncrementalReviewTest(unittest.TestCase):
         )
         self.assertEqual(self.assertFull().declaration, "function")
 
-    def test_base_change_requires_full_review(self):
+    def set_moved_base(self, old_fork, new_fork):
+        new_base = "d" * 40
+        self.metadata["base"]["sha"] = new_base
+        update = self.compare
+
+        def compare(repository, base, head, diff):
+            if base == OLD:
+                return update(repository, base, head, diff)
+            self.calls.append((repository, base, head, diff))
+            return {
+                "base_commit": {"sha": base},
+                "merge_base_commit": {"sha": old_fork if base == BASE else new_fork},
+            }
+
+        self.compare = compare
+
+    def test_unrelated_base_advance_keeps_incremental_update(self):
+        # GIVEN: The target branch advanced without moving the fork.
+        self.set_moved_base("e" * 40, "e" * 40)
+        # WHEN: The PR adds a small linear update.
+        selection = self.select()
+        # THEN: Only the head-to-head patch goes to the reviewer.
+        self.assertEqual(selection.mode, "incremental")
+        self.assertEqual(selection.diff, self.diff)
+        self.assertEqual([c[1:] for c in self.calls], [
+            (BASE, OLD, False), ("d" * 40, HEAD, False),
+            (OLD, HEAD, False), (OLD, HEAD, True),
+        ])
+
+        # WHEN: The patch changes a declaration or the history diverges.
+        # THEN: The usual risk and ancestry checks still require full review.
+        self.diff = patch_section("a.rs", "+fn changed() {}")
+        self.assertEqual(self.assertFull().reason, "rust_declaration")
+        self.comparison["status"] = "diverged"
+        self.assertEqual(self.assertFull().reason, "unverified_ancestry")
+
+    def test_changed_merge_base_requires_full_review(self):
+        self.set_moved_base("e" * 40, "f" * 40)
+        self.assertEqual(self.assertFull().reason, "merge_base_changed")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_review_merge_base_verifies_comparison_and_requested_tip(self):
+        # GIVEN: A valid fork alone does not prove which base GitHub compared.
+        fork = "e" * 40
+        valid = {"base_commit": {"sha": BASE}, "merge_base_commit": {"sha": fork}}
+        self.assertEqual(review_merge_base(BASE, HEAD, Mock(return_value=valid)), fork)
+
+        # WHEN: The response is malformed, mismatched, or unavailable.
+        for response in (
+            [], "invalid", {"merge_base_commit": valid["merge_base_commit"]},
+            valid | {"base_commit": "invalid"}, valid | {"base_commit": {}},
+            valid | {"base_commit": {"sha": OLD}},
+        ):
+            with self.subTest(response=response):
+                # THEN: A review cannot be reused on this evidence.
+                self.assertIsNone(review_merge_base(BASE, HEAD, Mock(return_value=response)))
+        for error in (OSError(), ValueError(), subprocess.CalledProcessError(1, "gh")):
+            with self.subTest(error=error):
+                self.assertIsNone(review_merge_base(BASE, HEAD, Mock(side_effect=error)))
+
+    def test_one_unverified_range_prevents_reuse(self):
+        # GIVEN: One comparison is valid and the other has a missing fork or wrong tip.
+        new_base = "d" * 40
+        self.metadata["base"]["sha"] = new_base
+        for bad_tip in (BASE, new_base):
+            for invalid in ({"merge_base_commit": None}, {"base_commit": {"sha": OLD}}):
+                with self.subTest(bad_tip=bad_tip, invalid=invalid):
+                    def response(tip):
+                        valid = {"base_commit": {"sha": tip}, "merge_base_commit": {"sha": OLD}}
+                        return valid | invalid if tip == bad_tip else valid
+
+                    # WHEN: The selector compares the two ranges.
+                    self.compare = Mock(side_effect=[response(BASE), response(new_base)])
+                    selection = self.assertFull()
+                    # THEN: Report missing evidence before considering a head-to-head diff.
+                    self.assertEqual(selection.reason, "comparison_unavailable")
+                    self.assertEqual(self.compare.call_count, 2)
+
+    def test_unverified_merge_base_requires_full_review(self):
         self.metadata["base"]["sha"] = "d" * 40
-        self.assertEqual(self.assertFull().reason, "base_changed")
-        self.assertEqual(self.calls, [])
+        for result in (None, {}, {"sha": "invalid"}, {"sha": None}):
+            with self.subTest(result=result):
+                self.compare = lambda repo, base, head, diff: {
+                    "base_commit": {"sha": base}, "merge_base_commit": result,
+                }
+                self.assertEqual(self.assertFull().reason, "comparison_unavailable")
+
+    def test_same_head_with_changed_merge_base_requires_full_review(self):
+        self.metadata["head"]["sha"] = OLD
+        self.set_moved_base("e" * 40, "f" * 40)
+        self.assertEqual(self.assertFull().reason, "merge_base_changed")
 
     def test_untrusted_or_legacy_baselines_require_full_review(self):
         for document in (

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import yaml
 
@@ -478,8 +478,8 @@ class FinalReviewTest(unittest.TestCase):
                 "body": body,
                 "url": f"https://github.com/o/r/pull/7#issuecomment-{number}"}
 
-    def check_review(self, *comments, trusted=("github-actions",)):
-        return gate.latest_ai_review_check(list(comments), HEAD, BASE, set(trusted))
+    def check_review(self, *comments, trusted=("github-actions",), compare=None):
+        return gate.latest_ai_review_check(list(comments), HEAD, BASE, set(trusted), compare)
 
     def test_completed_review_with_no_blockers_or_should_fixes_passes_even_with_nits(self):
         for counts in ((0, 0, 0), (0, 0, 2)):
@@ -558,10 +558,92 @@ class FinalReviewTest(unittest.TestCase):
             with self.subTest(counts=counts):
                 self.assertEqual(tuple(map(int, gate.HEADLINE.search(body).groups())), counts)
 
-    def test_review_check_withholds_when_the_base_moved_since_the_review(self):
-        reason, _ = self.check_review(self.ai_review(base="d" * 40))
-        self.assertIn("The reviewed base (`dddddddd`) differs from the PR base (`bbbbbbbb`)",
-                      reason)
+    @staticmethod
+    def comparisons(forks):
+        def compare(tip, head):
+            return {"base_commit": {"sha": tip}, "merge_base_commit": {"sha": forks[tip]}}
+        return Mock(side_effect=compare)
+
+    def test_base_advance_reuses_review_only_for_verified_same_merge_base(self):
+        # GIVEN: The reviewed and current tips may have different or unknown forks.
+        old, fork = "d" * 40, "e" * 40
+        for previous, current, reason in (
+            (fork, fork, None),
+            (fork, BASE, "merge base changed from `eeeeeeee` to `bbbbbbbb`. Run `/review`"),
+            (None, fork, "comparison was unavailable. Retry `/verdict`"),
+            (fork, None, "comparison was unavailable. Retry `/verdict`"),
+            (None, None, "comparison was unavailable. Retry `/verdict`"),
+        ):
+            with self.subTest(previous=previous, current=current):
+                lookup = self.comparisons({old: previous, BASE: current})
+                # WHEN: Verdict checks a review at the older tip.
+                result = self.check_review(self.ai_review(base=old), compare=lookup)
+                # THEN: Stop at the first unavailable fork and explain how to recover.
+                calls = [call(old, HEAD)]
+                if previous is not None:
+                    calls.append(call(BASE, HEAD))
+                self.assertEqual(lookup.call_args_list, calls)
+                if reason is None:
+                    self.assertIsNone(result)
+                else:
+                    self.assertIn(reason, result[0])
+
+    def test_metadata_review_checks_latest_code_review_across_base_advances(self):
+        # GIVEN: A metadata review and the latest code review predate a base advance.
+        old = "d" * 40
+        metadata = self.metadata_review(103, base=old)
+        for counts, allowed in [((0, 0, 1), True), ((1, 0, 0), False), ((0, 1, 0), False)]:
+            with self.subTest(counts=counts):
+                lookup = self.comparisons({old: "e" * 40, BASE: "e" * 40})
+                # WHEN: An older clean review also exists at the current tip.
+                result = self.check_review(
+                    self.ai_review(100), self.ai_review(102, base=old, counts=counts),
+                    metadata, compare=lookup,
+                )
+                # THEN: The latest code findings decide, with one lookup per tip.
+                self.assertEqual(result is None, allowed)
+                self.assertEqual(lookup.call_count, 2)
+                if not allowed:
+                    self.assertIn("cannot clear", result[0])
+
+    def test_metadata_review_cannot_skip_newer_code_review_at_different_fork(self):
+        # GIVEN: A newer blocking code review covers a different patch.
+        old = "d" * 40
+        blocker = self.ai_review(102, base=old, counts=(1, 0, 0))
+        metadata = self.metadata_review(103)
+        for older in ([], [self.ai_review(100)]):
+            with self.subTest(older_clean=bool(older)):
+                # WHEN: A clean metadata review follows the blocker.
+                lookup = self.comparisons({old: "f" * 40, BASE: "e" * 40})
+                result = self.check_review(*older, blocker, metadata, compare=lookup)
+                # THEN: Even a matching older review cannot establish approval.
+                self.assertIsNotNone(result)
+                self.assertIn("could not be matched", result[0])
+                self.assertIn("/review full", result[0])
+
+    def test_verify_with_advanced_base_checks_both_ranges_and_handles_api_failure(self):
+        # GIVEN: The reviewed and current bases share a fork with the PR.
+        old = "d" * 40
+        comparisons = {
+            f"repos/delta-io/delta-kernel-rs/compare/{tip}...{HEAD}":
+                {"base_commit": {"sha": tip}, "merge_base_commit": {"sha": "e" * 40}}
+            for tip in (old, BASE)
+        }
+        # WHEN: GitHub confirms both comparisons.
+        outputs, _, assess = self.verify_with(
+            comments=[self.ai_review(base=old)], comparisons=comparisons
+        )
+        # THEN: The verifier assesses the discussion before allowing approval.
+        self.assertIn("fingerprint", outputs)
+        assess.assert_called_once()
+
+        # WHEN: The GitHub client fails to read the comparison.
+        outputs, write, assess = self.verify_with(
+            comments=[self.ai_review(base=old)], comparisons={}
+        )
+        # THEN: Withhold approval before assessment.
+        self.assertIn("comparison was unavailable", self.posted(outputs, write))
+        assess.assert_not_called()
 
     STACK_BODY = ("## Stacked PRs\n"
                   "- [parent](https://github.com/delta-io/delta-kernel-rs/pull/6)\n"
@@ -591,17 +673,24 @@ class FinalReviewTest(unittest.TestCase):
             gate.verify("o/r", "7", HEAD, BASE)
 
     def verify_with(self, pr_update=None, comments=CURRENT, threads=(), assessed=None,
-                    parent=None):
+                    parent=None, comparisons=None):
         pr = {"state": "open", "draft": False, "head": {"sha": HEAD}, "base": {"sha": BASE},
               "title": "fix: title", "body": "body"} | (pr_update or {})
         pulls = {"repos/delta-io/delta-kernel-rs/pulls/7": pr,
                  "repos/delta-io/delta-kernel-rs/pulls/6": parent}
+        def read(path):
+            if comparisons is not None and "/compare/" in path:
+                if path not in comparisons:
+                    raise gate.PublicationError("Comparison unavailable")
+                return comparisons[path]
+            return pulls[path]
+
         comments = [self.ai_review()] if comments is CURRENT else comments
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output"
             with patch.object(Path, "read_text", lambda path: self.PATCH_TEXT), \
                  patch.dict(os.environ, GITHUB_OUTPUT=str(output)), \
-                 patch.object(gate.GitHub, "read", side_effect=lambda path: pulls[path]), \
+                 patch.object(gate.GitHub, "read", side_effect=read), \
                  patch.object(gate, "read_comments", return_value=comments), \
                  patch.object(gate, "unresolved_threads", return_value=list(threads)), \
                  patch.object(gate.GitHub, "write") as write, \
@@ -629,8 +718,8 @@ class FinalReviewTest(unittest.TestCase):
                 ("draft", {"pr_update": {"draft": True}}, "closed or a draft", False),
                 ("moved", {"pr_update": {"head": {"sha": "c" * 40}}}, "changed during", False),
                 ("no review", {"comments": []}, "No completed AI review", False),
-                ("base moved", {"comments": [self.ai_review(base="d" * 40)]},
-                 "differs from the PR base", False),
+                ("base moved during verification", {"pr_update": {"base": {"sha": "d" * 40}}},
+                 "changed during", False),
                 ("open parent", {"pr_update": {"body": self.STACK_BODY},
                                  "parent": {"merged_at": None}},
                  "stacked parent PR #6 is not merged", False),
