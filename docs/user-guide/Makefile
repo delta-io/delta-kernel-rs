@@ -27,6 +27,7 @@ test: check-version
 	  --message-format=json-render-diagnostics \
 	  -p delta_kernel -p delta_kernel_default_engine \
 	  --features "delta_kernel/internal-api,delta_kernel/prettyprint,delta_kernel/check-constraints-in-dev,delta_kernel_default_engine/rustls,delta_kernel_default_engine/arrow" \
+	  --features "delta_kernel/declarative-plans,delta_kernel/vendored-protoc" \
 	  > "$$artifacts" && python3 test.py "$$artifacts"
 
 # Keep published dependency snippets aligned with the workspace release version.
