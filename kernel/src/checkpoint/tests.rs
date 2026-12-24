@@ -9,6 +9,8 @@ use test_utils::assert_result_error_with_message;
 use test_utils::{TestAction, actions_to_string, add_commit, delta_path_for_version};
 use url::Url;
 
+#[cfg(feature = "declarative-plans")]
+use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::action_reconciliation::{
     ActionReconciliationIterator, ActionReconciliationIteratorState, DEFAULT_RETENTION_SECS,
     deleted_file_retention_timestamp_with_time,
@@ -53,17 +55,17 @@ fn checkpoint_engine(engine: SyncEngine, declarative: bool) -> DelegatingEngine 
     }
 }
 
-fn checkpoint_batches(
+pub(super) fn checkpoint_batches(
     writer: &CheckpointWriter,
-    engine: &SyncEngine,
+    engine: &dyn Engine,
     declarative: bool,
 ) -> KernelResult<Vec<RecordBatch>> {
     #[cfg(feature = "declarative-plans")]
     if declarative {
-        return crate::unit_test_utils::plans::execute_plan(
-            engine,
-            writer.declarative_checkpoint_data_plan(engine)?,
-        );
+        let mut report = writer.declarative_checkpoint_write_report();
+        let predecessor = writer.get_or_load_checkpoint_info(engine, &mut report)?;
+        let replay = writer.log_replay_plan_for(ActionSet::ALL, predecessor, &mut report)?;
+        return crate::unit_test_utils::plans::execute_plan(engine, replay.build()?);
     }
     #[cfg(not(feature = "declarative-plans"))]
     let _ = declarative;

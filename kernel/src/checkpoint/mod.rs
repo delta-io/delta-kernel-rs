@@ -128,6 +128,7 @@ use crate::engine_data::FilteredEngineData;
 use crate::expressions::Scalar;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::HasSelectionVector;
+use crate::metrics::CheckpointWriteMode;
 use crate::path::{self, ParsedLogPath};
 use crate::schema::{SchemaRef, StructField, StructType, lazy_schema_ref};
 use crate::snapshot::SnapshotRef;
@@ -135,8 +136,8 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::table_properties::TableProperties;
 use crate::{
-    Engine, EngineData, FileMeta, KernelError, KernelResult, KernelResultIterator, Result, Version,
-    version_as_i64,
+    Engine, EngineData, Error, FileMeta, KernelError, KernelResult, KernelResultIterator, Result,
+    Version, version_as_i64,
 };
 
 pub(crate) mod collation_stats;
@@ -381,7 +382,7 @@ pub(crate) static CHECKPOINT_ACTIONS_SCHEMA_V2: LazyLock<SchemaRef> = lazy_schem
 ///
 /// # See Also
 /// See the [module-level documentation](self) for the complete checkpoint workflow
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CheckpointWriter {
     /// Reference to the snapshot (i.e. version) of the table being checkpointed
     pub(crate) snapshot: SnapshotRef,
@@ -393,6 +394,19 @@ pub struct CheckpointWriter {
 
     schema_context: CheckpointSchemaContext,
     read_schema: SchemaRef,
+    file_actions_per_sidecar_hint: Option<usize>,
+}
+
+impl std::fmt::Debug for CheckpointWriter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CheckpointWriter")
+            .field("snapshot", &self.snapshot)
+            .field("version", &self.version)
+            .field("schema_context", &self.schema_context)
+            .field("read_schema", &self.read_schema)
+            .finish()
+    }
 }
 
 impl RetentionCalculator for CheckpointWriter {
@@ -409,7 +423,14 @@ impl CheckpointWriter {
             .ensure_read_write_supported()?;
 
         ensure_standalone_checkpoint_supported(snapshot.table_configuration())?;
+        Self::build(snapshot, engine, None)
+    }
 
+    fn build(
+        snapshot: SnapshotRef,
+        engine: &dyn Engine,
+        file_actions_per_sidecar_hint: Option<usize>,
+    ) -> Result<Self> {
         // We disallow checkpointing if the Snapshot is not published. If we didn't, this could
         // create gaps in the version history, thereby breaking old readers.
         snapshot.log_segment().validate_published()?;
@@ -425,6 +446,7 @@ impl CheckpointWriter {
             snapshot,
             schema_context,
             read_schema,
+            file_actions_per_sidecar_hint,
         })
     }
 
@@ -542,6 +564,90 @@ impl CheckpointWriter {
         )?;
 
         Ok(())
+    }
+
+    pub(crate) fn validate_spec(
+        config: &TableConfiguration,
+        spec: Option<&CheckpointSpec>,
+    ) -> Result<()> {
+        // Reject before validating `spec` so this error wins regardless of the requested format.
+        ensure_standalone_checkpoint_supported(config)?;
+
+        let v2_supported = config.is_feature_supported(&TableFeature::V2Checkpoint);
+        match spec {
+            Some(CheckpointSpec::V2(cfg)) => {
+                if !v2_supported {
+                    return Err(Error::Kernel(KernelError::checkpoint_write(
+                        "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
+                    )));
+                }
+                if let V2CheckpointConfig::WithSidecar {
+                    file_actions_per_sidecar_hint: Some(0),
+                } = cfg
+                {
+                    return Err(Error::Kernel(KernelError::checkpoint_write(
+                        "file_actions_per_sidecar_hint must be greater than 0",
+                    )));
+                }
+            }
+            Some(CheckpointSpec::V1) if v2_supported => {
+                // TODO: remove this once we support writing V1 checkpoints even if table supports
+                // v2Checkpoint See <https://github.com/delta-io/delta-kernel-rs/issues/2454>.
+                return Err(Error::Kernel(KernelError::unsupported(
+                    "Kernel does not support writing V1 checkpoints when the table supports v2Checkpoint",
+                )));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn for_snapshot(
+        snapshot: SnapshotRef,
+        engine: &dyn Engine,
+        spec: Option<&CheckpointSpec>,
+    ) -> Result<Self> {
+        let v2_supported = snapshot
+            .table_configuration()
+            .is_feature_supported(&TableFeature::V2Checkpoint);
+
+        let (mode, hint) = match spec {
+            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+                file_actions_per_sidecar_hint,
+            })) => (
+                CheckpointWriteMode::V2WithSidecars,
+                Some(
+                    file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT),
+                ),
+            ),
+            _ if v2_supported => (CheckpointWriteMode::V2WithoutSidecars, None),
+            _ => (CheckpointWriteMode::V1, None),
+        };
+        tracing::Span::current().record("mode", mode.as_ref());
+
+        snapshot
+            .table_configuration()
+            .ensure_read_write_supported()?;
+        Self::build(snapshot, engine, hint)
+    }
+
+    pub(crate) fn write(
+        &self,
+        engine: &dyn Engine,
+        metrics: &CheckpointMetrics,
+    ) -> KernelResult<WrittenCheckpointInfo> {
+        match self.file_actions_per_sidecar_hint {
+            Some(hint) => self.write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone()),
+            None => self.write_checkpoint_without_sidecars(engine, metrics.clone()),
+        }
+    }
+
+    pub(crate) fn checkpoint_type(&self) -> SelectedCheckpointType {
+        if self.schema_context.is_v2 {
+            SelectedCheckpointType::V2
+        } else {
+            SelectedCheckpointType::V1
+        }
     }
 
     pub(crate) fn write_v2_checkpoint_with_sidecars(
@@ -890,7 +996,7 @@ impl CheckpointWriter {
 /// Returns an error if Kernel does not support writing standalone (V1/V2) checkpoints for the
 /// table.
 #[cfg_attr(not(feature = "adaptive-metadata-in-dev"), allow(unused_variables))]
-pub(crate) fn ensure_standalone_checkpoint_supported(
+fn ensure_standalone_checkpoint_supported(
     table_configuration: &TableConfiguration,
 ) -> KernelResult<()> {
     // TODO(#3683): support standalone checkpoints for adaptiveMetadata tables.
