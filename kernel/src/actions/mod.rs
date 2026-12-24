@@ -79,8 +79,11 @@ pub(crate) const SIDECAR_FILE_SCHEMA_TAG: &str = "sidecarFileSchema";
 /// Optional add-action count from the [checkpoint metadata tags][spec] in the Delta protocol.
 ///
 /// [spec]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#checkpoint-metadata-tags
-#[cfg(feature = "declarative-plans")]
 pub(crate) const CHECKPOINT_NUM_ADD_FILES_TAG: &str = "numOfAddFiles";
+/// Total Add and Remove actions across all sidecars.
+pub(crate) const SIDECAR_NUM_ACTIONS_TAG: &str = "sidecarNumActions";
+/// Total size of all sidecar files, excluding the checkpoint root.
+pub(crate) const SIDECAR_SIZE_IN_BYTES_TAG: &str = "sidecarSizeInBytes";
 #[internal_api]
 pub(crate) const DOMAIN_METADATA_NAME: &str = "domainMetadata";
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -2083,6 +2086,38 @@ pub(crate) struct CheckpointMetadata {
 }
 
 impl CheckpointMetadata {
+    /// Builds the metadata row after writing the sidecars. The byte total must fit a signed Long.
+    pub(crate) fn with_sidecar_tags(
+        version: i64,
+        num_adds: i64,
+        num_removes: i64,
+        size_in_bytes: u64,
+        schema_json: Option<String>,
+    ) -> KernelResult<Self> {
+        let size = i64::try_from(size_in_bytes).map_err(|_| {
+            KernelError::checkpoint_write(format!(
+                "{SIDECAR_SIZE_IN_BYTES_TAG} exceeds i64: {size_in_bytes}"
+            ))
+        })?;
+        let num_actions = num_adds.checked_add(num_removes).ok_or_else(|| {
+            KernelError::checkpoint_write(format!(
+                "sidecar action count overflowed i64: {num_adds} + {num_removes}"
+            ))
+        })?;
+        let mut tags = HashMap::from([
+            (SIDECAR_NUM_ACTIONS_TAG.to_owned(), num_actions.to_string()),
+            (SIDECAR_SIZE_IN_BYTES_TAG.to_owned(), size.to_string()),
+            (
+                CHECKPOINT_NUM_ADD_FILES_TAG.to_owned(),
+                num_adds.to_string(),
+            ),
+        ]);
+        if let Some(schema_json) = schema_json {
+            tags.insert(SIDECAR_FILE_SCHEMA_TAG.to_owned(), schema_json);
+        }
+        Ok(Self::new(version, Some(tags)))
+    }
+
     /// Returns the checkpoint version.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
@@ -2236,6 +2271,53 @@ mod tests {
 
     #[cfg(all(feature = "declarative-plans", feature = "arrow-expression"))]
     mod plan_results;
+
+    #[test]
+    fn sidecar_tags_require_signed_long_totals() -> KernelResult<()> {
+        // GIVEN: Unequal counts so swapping Adds and Removes changes the tags.
+        let num_adds = 3;
+        let num_removes = 2;
+        let metadata = |adds, removes, bytes| {
+            CheckpointMetadata::with_sidecar_tags(
+                7, /* version */
+                adds, removes, bytes, /* schema_json */ None,
+            )
+        };
+
+        // WHEN: The sidecars occupy exactly the largest signed Long.
+        let max_size = i64::MAX as u64;
+        let tags = metadata(num_adds, num_removes, max_size)?.tags.unwrap();
+
+        // THEN: The writer retains all three numeric tags.
+        assert_eq!(tags.len(), 3);
+        assert_eq!(tags[CHECKPOINT_NUM_ADD_FILES_TAG], "3");
+        assert_eq!(tags[SIDECAR_NUM_ACTIONS_TAG], "5");
+        assert_eq!(tags[SIDECAR_SIZE_IN_BYTES_TAG], i64::MAX.to_string());
+
+        // WHEN: The byte total exceeds the limit by one.
+        let err = metadata(num_adds, num_removes, max_size + 1).unwrap_err();
+
+        // THEN: The error identifies the size tag and offending value.
+        assert!(
+            matches!(err.without_backtrace(), KernelError::CheckpointWrite(msg)
+                if msg.contains("sidecarSizeInBytes exceeds i64: 9223372036854775808"))
+        );
+
+        // WHEN: One Remove would overflow the total action count.
+        let err = metadata(
+            i64::MAX, /* adds */
+            1,        /* removes */
+            0,        /* bytes */
+        )
+        .unwrap_err();
+
+        // THEN: The writer rejects the unrepresentable total.
+        assert!(
+            matches!(err.without_backtrace(), KernelError::CheckpointWrite(msg)
+                if msg.contains("sidecar action count overflowed i64"))
+        );
+        Ok(())
+    }
 
     #[rstest]
     #[case::add(ADD_NAME, Some("path"))]
