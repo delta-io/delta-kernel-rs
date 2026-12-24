@@ -1,0 +1,245 @@
+# =============================================================================
+# /merge command: lets a trusted PR author add their own approved PR to the merge queue.
+#
+# Comment exactly `/merge` on your PR. The workflow adds the PR to the `main` merge queue when:
+#   - the commenter is the PR author and has the triage role or higher on this repository;
+#   - the PR is open, not a draft, targets the default branch, and is not already queued;
+#   - the PR's review decision is APPROVED.
+# Branch protection still applies on top of these checks: required approvals, required status
+# checks, and the merge queue's own CI run. On success the bot reacts with a rocket; otherwise it
+# replies with the reason.
+#
+# Required setup (Settings -> Secrets and variables -> Actions):
+#   vars.MERGE_BOT_CLIENT_ID   Client ID (not the numeric App ID) of a GitHub App installed on
+#                              this repository with Contents: write and Pull requests: write.
+#   secrets.MERGE_BOT_APP_KEY  That App's private key.
+# Do NOT add the App to any branch protection or ruleset bypass list: the protection rules must
+# keep applying to its merges.
+#
+# Why an App token instead of GITHUB_TOKEN: events caused by GITHUB_TOKEN do not start workflow
+# runs. A PR it adds to the merge queue would get no `merge_group` CI run, and so would sit in the
+# queue until the required checks time out.
+#
+# Security notes:
+#   - `issue_comment` runs this file from the default branch, so a PR cannot change these checks.
+#   - The workflow never checks out or runs PR code.
+#   - GITHUB_TOKEN is limited to reading the PR and replying; only the enqueue step holds the App
+#     token, scoped to the two permissions it needs.
+#   - Enqueueing passes the checked head SHA as `expectedHeadOid`, so a push that races the checks
+#     makes the enqueue fail instead of queueing commits the checks did not see.
+#   - The role comes from the collaborator permission API, like the check in ai-review.yml, but
+#     this workflow reads `role_name`: the legacy `permission` field reports triage as `read`, and
+#     triage collaborators are the users this command is for. Org membership alone does not count.
+#   - Comment fields reach shell only through `env:` (see ../CLAUDE.md, "Action safety").
+# =============================================================================
+name: Merge command
+
+on:
+  issue_comment:
+    types: [created]
+
+# Empty default; the job opts into the minimum scopes it needs.
+permissions: {}
+
+jobs:
+  merge:
+    name: Handle /merge
+    # Cheap pre-filter; the command step below requires the whole comment to be `/merge`, so a
+    # comment that only mentions it exits quietly.
+    if: >-
+      github.event.issue.pull_request != null &&
+      contains(github.event.comment.body, '/merge') &&
+      !endsWith(github.actor, '[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Serialize /merge comments per PR so two comments cannot both pass the checks and race.
+    concurrency:
+      group: merge-command-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      # Read the commenter's repository role.
+      contents: read
+      # Read the PR and its reviews, react to the comment, and reply on the PR.
+      pull-requests: write
+    steps:
+      - name: Parse command
+        id: command
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+          # Only a comment consisting of `/merge` (plus surrounding whitespace) is a command, so a
+          # comment that quotes or discusses the command does not merge the PR.
+          trimmed="$(printf '%s' "$COMMENT_BODY" | tr -d '\r' | sed -e '/^[[:space:]]*$/d')"
+          if [[ "$trimmed" =~ ^[[:space:]]*/merge[[:space:]]*$ ]]; then
+            echo "is_command=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Comment mentions '/merge' but is not the command; skipping."
+            echo "is_command=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Acknowledge command
+        if: steps.command.outputs.is_command == 'true'
+        continue-on-error: true
+        env:
+          COMMENT_ID: ${{ github.event.comment.id }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh api --method POST "repos/$REPO/issues/comments/$COMMENT_ID/reactions" \
+            -f content=eyes --silent
+
+      - name: Check merge requirements
+        id: check
+        if: steps.command.outputs.is_command == 'true'
+        env:
+          CLIENT_ID: ${{ vars.MERGE_BOT_CLIENT_ID }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          COMMENTER_ID: ${{ github.event.comment.user.id }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # Records why the command was rejected for the report step and stops this step.
+          reject() {
+            echo "reason=$1" >> "$GITHUB_OUTPUT"
+            echo "::notice::$1"
+            exit 0
+          }
+
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] \
+            || { echo "::error::Invalid PR number: $PR_NUMBER" >&2; exit 1; }
+          [[ "$COMMENTER_ID" =~ ^[1-9][0-9]*$ ]] \
+            || { echo "::error::Invalid commenter ID: $COMMENTER_ID" >&2; exit 1; }
+
+          [[ "$COMMENTER" =~ ^[A-Za-z0-9_-]+$ ]] \
+            || { echo "::error::Invalid commenter login: $COMMENTER" >&2; exit 1; }
+
+          # On an API error gh prints the error body to stdout, so treat a failed lookup as an
+          # unconfirmed role instead of parsing its output.
+          role_denied="only users with the triage role or higher on this repository can use /merge."
+          if ! role="$(gh api "repos/${REPO}/collaborators/${COMMENTER}/permission" \
+                --jq '.role_name' 2>/dev/null)"; then
+            reject "$role_denied"
+          fi
+          case "$role" in
+            admin|maintain|write|triage) ;;
+            *) reject "$role_denied" ;;
+          esac
+
+          if [[ -z "$CLIENT_ID" ]]; then
+            reject "the merge bot is not set up for this repository (MERGE_BOT_CLIENT_ID is unset)."
+          fi
+
+          pr_json="$(gh api graphql \
+            -f owner="${REPO%%/*}" -f name="${REPO#*/}" -F number="$PR_NUMBER" \
+            -f query='
+              query($owner: String!, $name: String!, $number: Int!) {
+                repository(owner: $owner, name: $name) {
+                  pullRequest(number: $number) {
+                    id
+                    state
+                    isDraft
+                    isInMergeQueue
+                    baseRefName
+                    headRefOid
+                    reviewDecision
+                    author { ... on User { databaseId } }
+                  }
+                }
+              }' \
+            --jq '.data.repository.pullRequest')"
+
+          # Missing fields print as "null" and fail the comparisons below.
+          field() { jq -r "$1" <<< "$pr_json"; }
+
+          # Compare numeric user IDs rather than logins, which can be renamed and reused.
+          [[ "$(field '.author.databaseId')" == "$COMMENTER_ID" ]] \
+            || reject "only the PR author can use /merge."
+          [[ "$(field '.state')" == "OPEN" ]] || reject "the PR is not open."
+          [[ "$(field '.isDraft')" == "false" ]] || reject "the PR is a draft."
+          [[ "$(field '.baseRefName')" == "$DEFAULT_BRANCH" ]] \
+            || reject "/merge only merges into \`$DEFAULT_BRANCH\`."
+          [[ "$(field '.isInMergeQueue')" == "false" ]] \
+            || reject "the PR is already in the merge queue."
+          [[ "$(field '.reviewDecision')" == "APPROVED" ]] \
+            || reject "the PR does not have the required approvals, or changes were requested."
+
+          head_sha="$(field '.headRefOid')"
+          [[ "$head_sha" =~ ^[a-f0-9]{40,64}$ ]] \
+            || { echo "::error::Invalid head SHA: $head_sha" >&2; exit 1; }
+
+          pr_id="$(field '.id')"
+          [[ "$pr_id" =~ ^[A-Za-z0-9_=-]+$ ]] \
+            || { echo "::error::Invalid PR node ID: $pr_id" >&2; exit 1; }
+          echo "pr_id=$pr_id" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Mint App token
+        id: app-token
+        if: steps.check.outputs.ready == 'true'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ vars.MERGE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_BOT_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Add PR to merge queue
+        id: enqueue
+        if: steps.check.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          HEAD_SHA: ${{ steps.check.outputs.head_sha }}
+          PR_ID: ${{ steps.check.outputs.pr_id }}
+        run: |
+          set -euo pipefail
+          # The merge queue applies branch protection (approvals, required checks) and the repo's
+          # merge method; expectedHeadOid rejects the request if the PR head moved since the checks.
+          if ! out="$(gh api graphql -f id="$PR_ID" -f head="$HEAD_SHA" -f query='
+                mutation($id: ID!, $head: GitObjectID!) {
+                  enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) {
+                    mergeQueueEntry { position }
+                  }
+                }' 2>&1)"; then
+            delimiter="REASON_$(openssl rand -hex 8)"
+            {
+              echo "reason<<$delimiter"
+              echo "GitHub could not add the PR to the merge queue:"
+              echo '```'
+              echo "$out"
+              echo '```'
+              echo "$delimiter"
+            } >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          echo "$out"
+
+      - name: Report result
+        if: always() && steps.command.outputs.is_command == 'true'
+        env:
+          CHECK_REASON: ${{ steps.check.outputs.reason }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          ENQUEUE_OUTCOME: ${{ steps.enqueue.outcome }}
+          ENQUEUE_REASON: ${{ steps.enqueue.outputs.reason }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [[ "$ENQUEUE_OUTCOME" == "success" ]]; then
+            gh api --method POST "repos/$REPO/issues/comments/$COMMENT_ID/reactions" \
+              -f content=rocket --silent
+            exit 0
+          fi
+          reason="${CHECK_REASON:-${ENQUEUE_REASON:-the workflow failed unexpectedly.}}"
+          gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" --silent -F body=@- <<EOF
+          \`/merge\` was not applied: $reason
+
+          [Workflow run]($RUN_URL)
+          EOF
