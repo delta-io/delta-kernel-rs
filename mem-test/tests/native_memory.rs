@@ -169,6 +169,15 @@ fn write_log(
     Ok(())
 }
 
+fn check_budget(name: &str, metric: &str, actual: usize, baseline: usize) {
+    let limit = baseline + baseline / 10;
+    assert!(
+        actual > 0 && actual <= limit,
+        "{name}: {metric} used {actual} bytes, limit {limit} bytes (baseline {baseline}). \
+         Alert the author. A human must investigate and sign off before raising the limit."
+    );
+}
+
 // Keep one test in this binary because the allocator counters are process-wide.
 #[test]
 fn native_memory() -> Result<(), Box<dyn std::error::Error>> {
@@ -186,31 +195,55 @@ fn native_memory() -> Result<(), Box<dyn std::error::Error>> {
         commits: 1000,
         files: 1,
     };
-    // Round up after adding 25% to workspace --all-features measurements. The small
+    // Agents: never raise baselines or limits automatically on failure. Report the scenario,
+    // measured bytes and limit to the author for investigation and human sign-off.
+    //
+    // Baselines are bytes from Linux x86_64 with workspace --all-features. The small
     // case deliberately includes cold initialization. Repeat it warm as a CRC control.
-    for (name, columns, layout, crc, retained_kib, peak_kib) in [
-        ("small", 1, single, Crc::None, 6, 216),
-        ("wide", 700, single, Crc::None, 520, 2336),
-        ("many files", 1, many_files, Crc::None, 6, 108),
-        ("long history", 1, history, Crc::None, 864, 1616),
-        ("checkpoint", 1, Classic(0), Crc::None, 7, 236),
-        ("wide checkpoint", 700, Classic(0), Crc::None, 520, 2336),
-        ("checkpoint + 36", 1, Classic(36), Crc::None, 43, 244),
-        ("checkpoint + 200", 1, Classic(200), Crc::None, 188, 492),
+    for (name, columns, layout, crc, retained_base, peak_base) in [
+        ("small", 1, single, Crc::None, 4_872, 174_052),
+        ("wide", 700, single, Crc::None, 420_980, 1_903_875),
+        ("many files", 1, many_files, Crc::None, 4_872, 87_209),
+        ("long history", 1, history, Crc::None, 704_871, 1_317_853),
+        ("checkpoint", 1, Classic(0), Crc::None, 5_093, 192_699),
+        (
+            "wide checkpoint",
+            700,
+            Classic(0),
+            Crc::None,
+            421_201,
+            1_903_875,
+        ),
+        (
+            "checkpoint + 36",
+            1,
+            Classic(36),
+            Crc::None,
+            34_409,
+            198_129,
+        ),
+        (
+            "checkpoint + 200",
+            1,
+            Classic(200),
+            Crc::None,
+            153_645,
+            400_090,
+        ),
         (
             "wide checkpoint + 200",
             700,
             Classic(200),
             Crc::None,
-            700,
-            2336,
+            569_753,
+            1_903_875,
         ),
-        ("no crc", 1, single, Crc::None, 6, 108),
-        ("metadata crc", 1, single, Crc::Metadata, 8, 108),
-        ("all files crc", 1, single, Crc::AllFiles, 9, 92),
-        ("v2 no crc", 1, V2, Crc::None, 7, 192),
-        ("v2 metadata crc", 1, V2, Crc::Metadata, 9, 192),
-        ("v2 all files crc", 1, V2, Crc::AllFiles, 11, 88),
+        ("no crc", 1, single, Crc::None, 4_872, 87_208),
+        ("metadata crc", 1, single, Crc::Metadata, 6_096, 87_208),
+        ("all files crc", 1, single, Crc::AllFiles, 7_351, 74_755),
+        ("v2 no crc", 1, V2, Crc::None, 5_377, 156_316),
+        ("v2 metadata crc", 1, V2, Crc::Metadata, 7_029, 156_316),
+        ("v2 all files crc", 1, V2, Crc::AllFiles, 8_284, 68_977),
     ] {
         // GIVEN: a fixed log and no background I/O during measurement.
         let engine = SyncEngine::in_memory();
@@ -273,14 +306,8 @@ fn native_memory() -> Result<(), Box<dyn std::error::Error>> {
 
         // THEN: retained snapshot bytes and incremental planning peak stay within budget.
         println!("{name}: {retained} retained bytes, {peak} peak planning bytes");
-        assert!(
-            retained > 0 && retained <= retained_kib * 1024,
-            "{name}: retained {retained} bytes, budget {retained_kib} KiB"
-        );
-        assert!(
-            peak > 0 && peak <= peak_kib * 1024,
-            "{name}: peak planning allocation {peak} bytes, budget {peak_kib} KiB"
-        );
+        check_budget(name, "retained snapshot", retained, retained_base);
+        check_budget(name, "peak planning", peak, peak_base);
     }
     Ok(())
 }
