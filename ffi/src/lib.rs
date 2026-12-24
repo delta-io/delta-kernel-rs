@@ -1946,6 +1946,9 @@ pub unsafe extern "C" fn free_protocol(protocol: Handle<SharedProtocol>) {
 /// - `visit_feature`: called once per feature with `(context, is_reader, feature_name)`.
 ///   `is_reader` is `true` for reader features, `false` for writer features. If the protocol uses
 ///   legacy versioning (no explicit feature lists), the `visit_feature` callback will not fire.
+///   `feature_name` is the canonical protocol name of a recognized feature (for example, the
+///   `timestampWithoutTimezone` alias is reported as `timestampNtz`), or the name as written in the
+///   protocol for a feature this kernel does not recognize.
 ///
 /// # Safety
 /// Caller is responsible for providing a valid protocol handle, a valid `context` pointer, and
@@ -4200,6 +4203,40 @@ mod tests {
         unsafe { free_snapshot(snap) };
         unsafe { free_engine(engine) };
         Ok(())
+    }
+
+    #[test]
+    fn test_visit_protocol_preserves_unknown_feature_names() {
+        // GIVEN: a protocol handle whose reader and writer features include unrecognized names. The
+        // handle is built directly because snapshot loading rejects unrecognized reader features,
+        // so no snapshot could carry one.
+        let reader = ["futureReaderFeature"];
+        let writer = ["futureReaderFeature", "icebergWriterCompatV3", "appendOnly"];
+        let protocol = Protocol::try_new(
+            3, /* min_reader_version */
+            7, /* min_writer_version */
+            Some(reader),
+            Some(writer),
+        )
+        .unwrap();
+        let proto: handle::Handle<SharedProtocol> = Arc::new(protocol).into();
+
+        // WHEN: the protocol is visited through the C entry point
+        let mut state = ProtocolVisitState::new();
+        let ctx = Some(NonNull::from_mut(&mut state).cast());
+        unsafe {
+            visit_protocol(
+                proto.shallow_copy(),
+                ctx,
+                protocol_version_cb,
+                protocol_feature_cb,
+            )
+        };
+        unsafe { free_protocol(proto) };
+
+        // THEN: every name is reported as written, in protocol order
+        assert_eq!(state.reader_features, reader);
+        assert_eq!(state.writer_features, writer);
     }
 
     const METADATA_WITHOUT_CREATED_TIME: &str = concat!(
