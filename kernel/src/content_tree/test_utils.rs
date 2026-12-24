@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use url::Url;
 
-use crate::actions::MAX_VALUES;
+use crate::actions::{DomainMetadata, MAX_VALUES};
 use crate::arrow::array::{AsArray as _, RecordBatch};
-use crate::content_tree::file_metadata::CLUSTERING_PROVIDER_TYPE;
+use crate::content_tree::file_metadata::{ADAPTIVE_METADATA_DOMAIN_NAME, CLUSTERING_PROVIDER_TYPE};
 use crate::content_tree::stats::{
     field_with_id, file_metadata_stats_field, projected_stats_schema, stats_schema,
 };
@@ -230,6 +230,13 @@ fn clustering_field() -> StructField {
     .unwrap()
 }
 
+/// The `delta.adaptiveMetadata` domain mapping `clusteringProvider` to `field_id`.
+pub(crate) fn clustering_mapping_domain(field_id: i32) -> DomainMetadata {
+    let configuration =
+        format!(r#"{{"fileMetadataFieldIds":{{"clusteringProvider":{field_id}}}}}"#);
+    DomainMetadata::new(ADAPTIVE_METADATA_DOMAIN_NAME.to_string(), configuration)
+}
+
 /// The `content_stats` of [`x_full_stats`] followed by the mapped `clusteringProvider` field.
 pub(crate) fn content_stats_with_clustering() -> StructType {
     StructType::new_unchecked(x_full_stats().fields().cloned().chain([clustering_field()]))
@@ -262,6 +269,17 @@ pub(crate) fn with_clustering_stats(x: Scalar, lower_bound: Scalar) -> Scalar {
         .chain([clustering_stats_value(lower_bound)])
         .collect();
     Scalar::Struct(StructData::try_new(content_stats_with_clustering().into(), values).unwrap())
+}
+
+/// The `content_stats` type holding only the mapped `clusteringProvider` field.
+pub(crate) fn clustering_only_stats() -> StructType {
+    StructType::new_unchecked([clustering_field()])
+}
+
+/// A [`clustering_only_stats`] value whose `clusteringProvider` `lower_bound` is `lower_bound`.
+pub(crate) fn clustering_only_stats_value(lower_bound: Scalar) -> Scalar {
+    let values = vec![clustering_stats_value(lower_bound)];
+    Scalar::Struct(StructData::try_new(clustering_only_stats().into(), values).unwrap())
 }
 
 /// A physical table schema whose only column `x` (field ID 1) is a LONG.
