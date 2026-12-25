@@ -8,7 +8,7 @@ use rstest::rstest;
 use serde_json::Value;
 
 use super::*;
-use crate::arrow::array::{Array, ArrayRef, BooleanArray, StringArray, StructArray};
+use crate::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, StringArray, StructArray};
 use crate::arrow::compute::filter_record_batch;
 use crate::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use crate::arrow::json::WriterBuilder;
@@ -21,12 +21,11 @@ use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::expressions::{Predicate as Pred, column_name, expr};
 use crate::metrics::{CheckpointSource, ReplayBase, ScanPlanOutcome};
-#[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::object_store::ObjectStoreExt as _;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::object_store::memory::InMemory;
-#[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::object_store::path::Path;
+use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use crate::plans::Operation as PlanOperation;
 use crate::plans::ir::nodes::Operator;
 use crate::scan::{PartitionValuesOptions, Scan, StatsOptions, StructStats};
@@ -761,6 +760,108 @@ fn declarative_json_only_disables_metadata_pruning(
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wide_sidecar_schema_falls_back_to_one_footer_read() -> Result<()> {
+    // GIVEN: Collecting structured stats on all columns puts the sidecar schema over the limit.
+    let base = DataLayoutConfig::Unpartitioned.schema();
+    let long = base.field("long_col").expect("long column");
+    let schema = base
+        .add((0..100).map(|i| long.with_name(format!("field_{i:04}"))))
+        .expect("extend the builder schema");
+    let log_state = LogState::with_latest_version(2)
+        .with_checkpoint_at([2])
+        .with_sidecars_if_enabled(Some(1));
+
+    // WHEN: The writer checkpoints two commits with one file each.
+    let table = TestTableBuilder::new()
+        .with_schema(Arc::new(schema))
+        .with_table_config(checkpoint_struct_stats().num_data_skipping_indexed_cols(-1))
+        .with_features(FeatureSet::new().v2_checkpoint())
+        .with_log_state(log_state)
+        .with_data(1 /* files_per_commit */, 1 /* rows_per_file */)
+        .build()
+        .expect("build wide table with sidecars");
+
+    // THEN: The root retains all numeric tags and omits only the schema.
+    let store = table.store();
+    let path = ::test_utils::delta_path_for_version(2, "checkpoint.parquet");
+    let root = store.get(&path).await.unwrap().bytes().await.unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(root)
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut tag_rows = Vec::new();
+    for batch in reader {
+        let batch = batch.unwrap();
+        let metadata = batch
+            .column_by_name("checkpointMetadata")
+            .unwrap()
+            .as_struct();
+        let tags = metadata.column_by_name("tags").unwrap().as_map();
+        tag_rows.extend(
+            (0..batch.num_rows())
+                .filter(|&i| metadata.is_valid(i))
+                .map(|i| tags.value(i)),
+        );
+    }
+    assert_eq!(tag_rows.len(), 1);
+    let keys = tag_rows[0].column(0).as_string::<i32>();
+    let values = tag_rows[0].column(1).as_string::<i32>();
+    let tags: std::collections::HashMap<_, _> = (0..keys.len())
+        .map(|i| (keys.value(i), values.value(i)))
+        .collect();
+    assert_eq!(tags.len(), 3);
+    assert!(!tags.contains_key("sidecarFileSchema"));
+    assert_eq!(tags["numOfAddFiles"], "2");
+    assert_eq!(tags["sidecarNumActions"], "2");
+    let sidecars = store
+        .list_with_delimiter(Some(&Path::from("_delta_log/_sidecars")))
+        .await
+        .unwrap()
+        .objects;
+    assert_eq!(sidecars.len(), 2);
+    let total_size = sidecars.iter().map(|file| file.size).sum::<u64>();
+    assert_eq!(tags["sidecarSizeInBytes"], total_size.to_string());
+
+    // WHEN: A fresh scan discovers the schema from the first of the two sidecars.
+    let engine = SyncEngine::new_with_store(store.clone());
+    let scan = Snapshot::builder_for(table.table_root())
+        .build(&engine)?
+        .scan_builder()
+        .build()?;
+    let batches = assert_scan_plan_metrics(
+        || declarative_metadata(&scan, &engine),
+        |event| {
+            let checkpoint = event.checkpoint.as_ref().unwrap();
+            assert_eq!(checkpoint.root_footer_calls, 1);
+            assert_eq!(checkpoint.sidecar_footer_calls, 1);
+            assert_eq!(checkpoint.metadata_query_calls, 1);
+        },
+    )?;
+
+    // THEN: Planning with the footer schema still returns both files.
+    let mut paths: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column_by_name("path")
+                .unwrap()
+                .as_string::<i32>()
+                .iter()
+                .flatten()
+        })
+        .collect();
+    paths.sort_unstable();
+    let files = store.list_with_delimiter(None).await.unwrap().objects;
+    let mut expected: Vec<_> = files.iter().map(|file| file.location.as_ref()).collect();
+    expected.sort_unstable();
+    assert_eq!(expected.len(), 2);
+    assert_eq!(paths, expected);
+    Ok(())
+}
+
+// For V2 checkpoints in the cases below, sidecarFileSchema lets planning resolve the schema from
+// the root. Expect one root footer read, zero sidecar footer reads and one metadata query.
 #[rstest]
 #[case::json_commits(
     LogState::with_latest_version(2),
@@ -797,7 +898,7 @@ fn declarative_json_only_disables_metadata_pruning(
     FeatureSet::new().v2_checkpoint(),
     checkpoint_json_stats(),
     StatsOptions::all(),
-    (Some(2), &[][..], (1, 1, 1))
+    (Some(2), &[][..], (1, 0, 1))
 )]
 #[case::v2_mixed_struct(
     LogState::with_latest_version(2)
@@ -806,7 +907,7 @@ fn declarative_json_only_disables_metadata_pruning(
     FeatureSet::new().v2_checkpoint(),
     checkpoint_struct_stats(),
     StatsOptions::all_struct(),
-    (Some(1), &[(2, 2)][..], (1, 1, 1))
+    (Some(1), &[(2, 2)][..], (1, 0, 1))
 )]
 #[case::v2_mixed_struct_only(
     LogState::with_latest_version(2)
@@ -815,7 +916,7 @@ fn declarative_json_only_disables_metadata_pruning(
     FeatureSet::new().v2_checkpoint(),
     checkpoint_struct_stats(),
     StatsOptions::all(),
-    (Some(1), &[(2, 2)][..], (1, 1, 1))
+    (Some(1), &[(2, 2)][..], (1, 0, 1))
 )]
 #[case::v2_checkpoint_without_stats(
     LogState::with_latest_version(2)
@@ -824,7 +925,7 @@ fn declarative_json_only_disables_metadata_pruning(
     FeatureSet::new().v2_checkpoint(),
     no_checkpoint_stats(),
     StatsOptions::all_struct(),
-    (Some(2), &[][..], (1, 1, 1))
+    (Some(2), &[][..], (1, 0, 1))
 )]
 #[case::compaction(
     LogState::with_latest_version(3).with_compaction_ranges([(0, 2)]),
@@ -839,7 +940,7 @@ fn declarative_json_only_disables_metadata_pruning(
     FeatureSet::new().v2_checkpoint().column_mapping("name"),
     checkpoint_struct_stats(),
     StatsOptions::all_struct(),
-    (Some(2), &[(3, 4)][..], (1, 1, 1))
+    (Some(2), &[(3, 4)][..], (1, 0, 1))
 )]
 fn declarative_metadata_output_options_across_log_shapes(
     #[case] log_state: LogState,
@@ -874,7 +975,7 @@ fn declarative_metadata_output_options_across_log_shapes(
         .with_checkpoint_at([2])
         .with_sidecars_if_enabled(None),
     FeatureSet::new().v2_checkpoint(),
-    (1, 1, 1)
+    (1, 0, 1)
 )]
 fn declarative_metadata_synthesizes_json_for_struct_only_checkpoints(
     #[case] log_state: LogState,

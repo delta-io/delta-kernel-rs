@@ -1293,7 +1293,10 @@ mod tests {
             .unwrap();
         assert!(matches!(
             source.without_backtrace(),
-            KernelError::MissingVersion(3)
+            KernelError::CommitVersionGap {
+                expected: 3,
+                observed: 4
+            }
         ));
 
         Ok(())

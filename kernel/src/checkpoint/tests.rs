@@ -13,7 +13,7 @@ use crate::action_reconciliation::{
     ActionReconciliationIterator, ActionReconciliationIteratorState, DEFAULT_RETENTION_SECS,
     deleted_file_retention_timestamp_with_time,
 };
-use crate::actions::{Add, Metadata, Protocol};
+use crate::actions::{Add, CheckpointMetadata, Metadata, Protocol};
 use crate::arrow::array::{
     Array, AsArray, Int64Array, MapArray, RecordBatch, StructArray, create_array,
 };
@@ -135,31 +135,16 @@ fn test_verify_written_size(
     }
 }
 
-#[tokio::test]
-async fn test_create_checkpoint_metadata_batch() -> Result<()> {
-    let (store, _) = new_in_memory_store();
-    let engine = SyncEngine::new_with_store(store.clone());
-
-    // 1st commit (version 0) - metadata and protocol actions
-    // Protocol action includes the v2Checkpoint reader/writer feature.
-    write_commit_to_store(
-        &store,
-        vec![
-            create_v2_checkpoint_protocol_action(),
-            create_metadata_action(),
-        ],
-        0,
-    )
-    .await?;
-
-    let table_root = Url::parse("memory:///").map_err(KernelError::from)?;
-    let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
-    let snapshot_version = snapshot.version();
-    let writer = snapshot.create_checkpoint_writer(&engine)?;
-
-    // Use V2 schema for the checkpoint metadata batch
-    let checkpoint_batch =
-        writer.create_checkpoint_metadata_batch(&engine, &CHECKPOINT_ACTIONS_SCHEMA_V2)?;
+#[test]
+fn test_create_checkpoint_metadata_batch() -> KernelResult<()> {
+    let engine = SyncEngine::new();
+    let snapshot_version = 7;
+    let metadata = CheckpointMetadata::new(snapshot_version, /* tags */ None);
+    let checkpoint_batch = CheckpointWriter::create_checkpoint_metadata_batch(
+        &engine,
+        &CHECKPOINT_ACTIONS_SCHEMA_V2,
+        metadata,
+    )?;
     assert!(checkpoint_batch.filtered_data.has_selected_rows());
 
     // Verify the underlying EngineData contains the expected fields
@@ -206,7 +191,7 @@ async fn test_create_checkpoint_metadata_batch() -> Result<()> {
         .as_any()
         .downcast_ref::<Int64Array>()
         .expect("version must be an int64");
-    assert_eq!(version.value(0), snapshot_version as i64);
+    assert_eq!(version.value(0), snapshot_version);
 
     // Verify action counts
     assert_eq!(checkpoint_batch.actions_count, 1);
@@ -564,6 +549,65 @@ async fn test_finalize_errors_if_checkpoint_data_iterator_is_not_exhausted() -> 
     Ok(())
 }
 
+#[rstest::rstest]
+#[case::at_limit(0, true)]
+#[case::over_limit(1, false)]
+fn sidecar_schema_tag_length_limit(
+    #[case] excess: usize,
+    #[case] expect_schema: bool,
+) -> KernelResult<()> {
+    // GIVEN: A non-ASCII field name so the JSON byte and UTF-16 lengths differ.
+    let schema_with_name = |name: String| {
+        crate::schema::StructType::try_new([StructField::nullable(name, KernelDataType::LONG)])
+    };
+    let name = "é".to_owned();
+    let base_length = serde_json::to_string(&schema_with_name(name.clone())?)?
+        .encode_utf16()
+        .count();
+    let padding = super::MAX_SIDECAR_SCHEMA_LENGTH + excess - base_length;
+    let schema = schema_with_name(name + &"x".repeat(padding))?;
+
+    // WHEN: The writer prepares the optional tag.
+    let tag = super::sidecar_schema_tag(&schema)?;
+
+    // THEN: The exact limit is inclusive.
+    assert_eq!(tag.is_some(), expect_schema);
+    Ok(())
+}
+
+#[test]
+fn test_hint_validates_exhaustion_before_sidecar_count() {
+    let err = LastCheckpointHintStats::from_reconciliation_state(
+        ActionReconciliationIteratorState::default(),
+        0,        /* size_in_bytes */
+        u64::MAX, /* num_sidecars */
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err.without_backtrace(), KernelError::CheckpointWrite(msg)
+        if msg.contains("reconciliation iterator must be fully consumed"))
+    );
+}
+
+#[test]
+fn test_last_checkpoint_hint_rejects_checkpoint_metadata_overflow() {
+    let state = ActionReconciliationIteratorState::new_exhausted(
+        i64::MAX - 1, /* actions_count */
+        0,            /* add_actions_count */
+    );
+    let err = LastCheckpointHintStats::from_reconciliation_state_with_checkpoint_metadata(
+        state, 0, /* size_in_bytes */
+        1, /* num_sidecars */
+        1, /* num_checkpoint_metadata_actions */
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err.without_backtrace(), KernelError::CheckpointWrite(msg)
+        if msg.contains("checkpoint action count overflowed i64")
+            && msg.contains("num_sidecars=1, checkpointMetadata=1"))
+    );
+}
+
 #[test]
 fn test_last_checkpoint_hint_stats_with_nonzero_num_sidecars() -> KernelResult<()> {
     let state = ActionReconciliationIteratorState::new_exhausted(5, 2);
@@ -587,7 +631,14 @@ fn test_last_checkpoint_hint_stats_with_nonzero_num_sidecars() -> KernelResult<(
     0,
     0,
     1,
-    "checkpoint action count overflowed i64: 9223372036854775807 + 1"
+    "checkpoint action count overflowed i64: reconciled=9223372036854775807, num_sidecars=1"
+)]
+#[case::size_precedes_sidecar_count(
+    0,
+    0,
+    u64::MAX,
+    u64::MAX,
+    "size_in_bytes 18446744073709551615 exceeds i64"
 )]
 #[case::size_in_bytes_exceeds_i64(
     0,
@@ -942,8 +993,8 @@ async fn test_checkpoint_preserves_domain_metadata() -> Result<()> {
         let txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_domain_metadata(domain, value)
-            .build(&engine, Box::new(FileSystemCommitter::new()))?;
-        let result = txn.commit(&engine)?;
+            .build(&engine)?;
+        let result = txn.commit(&engine, &FileSystemCommitter)?;
         assert!(result.is_committed());
         Ok(())
     };
@@ -1019,8 +1070,8 @@ async fn test_checkpoint_excludes_tombstoned_domain_metadata() -> Result<()> {
     let txn = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_domain_metadata("foo", "bar")
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
-    let result = txn.commit(&engine)?;
+        .build(&engine)?;
+    let result = txn.commit(&engine, &FileSystemCommitter)?;
     assert!(result.is_committed());
 
     // Verify domain exists before removal
@@ -1035,8 +1086,8 @@ async fn test_checkpoint_excludes_tombstoned_domain_metadata() -> Result<()> {
     let result = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_domain_metadata_removed("foo")
-        .build(&engine, Box::new(FileSystemCommitter::new()))?
-        .commit(&engine)?;
+        .build(&engine)?
+        .commit(&engine, &FileSystemCommitter)?;
     assert!(result.is_committed());
 
     // Verify domain is gone before checkpoint
@@ -1073,8 +1124,8 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
         "test",
         true,
     )
-    .build(&engine, Box::new(FileSystemCommitter::new()))?
-    .commit(&engine)?;
+    .build(&engine)?
+    .commit(&engine, &FileSystemCommitter)?;
 
     // Version 1
     add_commit(

@@ -7,6 +7,7 @@ use delta_kernel::arrow::datatypes::{
     DataType as ArrowDataType, Field, Int32Type, Int64Type, Schema as ArrowSchema,
 };
 use delta_kernel::arrow::record_batch::RecordBatch;
+use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::object_store::path::Path;
@@ -21,13 +22,15 @@ use tempfile::{TempDir, tempdir};
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::log_compaction::write_compaction_from_commits;
+use test_utils::rstest_reuse::apply;
 use test_utils::table_builder::{FeatureSet, LogState, TestTableBuilder};
 use test_utils::{
-    add_commit, assert_result_error_with_message, begin_transaction_with, collect_row_ids,
-    create_default_engine_mt_executor, create_table, create_table_and_load_snapshot,
-    engine_store_setup, get_materialized_row_tracking_column_names, load_and_begin_transaction,
-    load_and_begin_transaction_with, read_actions_from_commit, read_add_infos, read_scan,
-    record_batch_to_bytes, test_read, test_table_setup,
+    TransactionTestHelper, add_commit, assert_result_error_with_message, begin_transaction_with,
+    collect_row_ids, create_default_engine_mt_executor, create_table,
+    create_table_and_load_snapshot, engine_store_setup, get_materialized_row_tracking_column_names,
+    load_and_begin_transaction, load_and_begin_transaction_with, read_actions_from_commit,
+    read_add_infos, read_scan, record_batch_to_bytes, test_all_txn_modes, test_read,
+    test_table_setup,
 };
 use url::Url;
 
@@ -89,12 +92,15 @@ async fn create_row_tracking_table_with_features(
 }
 
 /// Helper function to write data and return the number of records written.
-async fn write_data_to_table(
+async fn write_data_to_table<M: TransactionTestHelper>(
+    helper: &M,
     table_url: &Url,
     engine: Arc<DefaultEngine<TokioBackgroundExecutor>>,
     data: Vec<ArrowEngineData>,
-) -> delta_kernel::Result<CommitResult> {
+) -> delta_kernel::Result<CommitResult<delta_kernel::transaction::UpdateTable, M>> {
+    let state = helper.new_state(None);
     let mut txn = load_and_begin_transaction_with(
+        helper,
         table_url.clone(),
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Write,
@@ -115,11 +121,11 @@ async fn write_data_to_table(
 
     for meta in add_files_metadata {
         let metadata = meta?;
-        txn.add_files(metadata);
+        helper.stage_file_additions(&mut txn, metadata, &state)?;
     }
 
     // Commit the transaction
-    txn.commit(engine.as_ref())
+    helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)
 }
 
 /// Helper function to create a row-tracking table with a single `number: INTEGER` column.
@@ -274,8 +280,9 @@ async fn verify_row_tracking_in_commit(
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_row_tracking_append() -> delta_kernel::Result<()> {
+async fn test_row_tracking_append(helper: impl TransactionTestHelper) -> delta_kernel::Result<()> {
     // Setup
     let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
@@ -291,7 +298,7 @@ async fn test_row_tracking_append() -> delta_kernel::Result<()> {
         ],
     )?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data)
+        write_data_to_table(&helper, &table_url, engine.clone(), data)
             .await?
             .is_committed()
     );
@@ -327,8 +334,11 @@ async fn test_row_tracking_append() -> delta_kernel::Result<()> {
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_row_tracking_single_record_batches() -> delta_kernel::Result<()> {
+async fn test_row_tracking_single_record_batches(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     // Setup
     let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
@@ -345,7 +355,7 @@ async fn test_row_tracking_single_record_batches() -> delta_kernel::Result<()> {
         ],
     )?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data)
+        write_data_to_table(&helper, &table_url, engine.clone(), data)
             .await?
             .is_committed()
     );
@@ -363,8 +373,11 @@ async fn test_row_tracking_single_record_batches() -> delta_kernel::Result<()> {
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_row_tracking_large_batch() -> delta_kernel::Result<()> {
+async fn test_row_tracking_large_batch(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     // Setup
     let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
@@ -375,7 +388,7 @@ async fn test_row_tracking_large_batch() -> delta_kernel::Result<()> {
     let large_batch: Vec<i32> = (1..=1000).collect();
     let data = generate_data(schema.clone(), [vec![int32_array(large_batch.clone())]])?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data)
+        write_data_to_table(&helper, &table_url, engine.clone(), data)
             .await?
             .is_committed()
     );
@@ -411,8 +424,11 @@ async fn test_row_tracking_large_batch() -> delta_kernel::Result<()> {
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_row_tracking_consecutive_transactions() -> delta_kernel::Result<()> {
+async fn test_row_tracking_consecutive_transactions(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     // Setup
     let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
@@ -428,7 +444,7 @@ async fn test_row_tracking_consecutive_transactions() -> delta_kernel::Result<()
         ],
     )?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data_1)
+        write_data_to_table(&helper, &table_url, engine.clone(), data_1)
             .await?
             .is_committed()
     );
@@ -448,7 +464,7 @@ async fn test_row_tracking_consecutive_transactions() -> delta_kernel::Result<()
     // from 6
     let data_2 = generate_data(schema.clone(), [vec![int32_array(vec![7, 8])]])?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data_2)
+        write_data_to_table(&helper, &table_url, engine.clone(), data_2)
             .await?
             .is_committed()
     );
@@ -484,8 +500,11 @@ async fn test_row_tracking_consecutive_transactions() -> delta_kernel::Result<()
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_row_tracking_three_consecutive_transactions() -> delta_kernel::Result<()> {
+async fn test_row_tracking_three_consecutive_transactions(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     // Setup
     let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
@@ -513,7 +532,7 @@ async fn test_row_tracking_three_consecutive_transactions() -> delta_kernel::Res
         ],
     )?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data_1)
+        write_data_to_table(&helper, &table_url, engine.clone(), data_1)
             .await?
             .is_committed()
     );
@@ -536,7 +555,7 @@ async fn test_row_tracking_three_consecutive_transactions() -> delta_kernel::Res
         ]],
     )?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data_2)
+        write_data_to_table(&helper, &table_url, engine.clone(), data_2)
             .await?
             .is_committed()
     );
@@ -565,7 +584,7 @@ async fn test_row_tracking_three_consecutive_transactions() -> delta_kernel::Res
         ],
     )?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data_3)
+        write_data_to_table(&helper, &table_url, engine.clone(), data_3)
             .await?
             .is_committed()
     );
@@ -582,8 +601,11 @@ async fn test_row_tracking_three_consecutive_transactions() -> delta_kernel::Res
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_row_tracking_with_regular_and_empty_adds() -> delta_kernel::Result<()> {
+async fn test_row_tracking_with_regular_and_empty_adds(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     // Setup
     let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
@@ -600,7 +622,7 @@ async fn test_row_tracking_with_regular_and_empty_adds() -> delta_kernel::Result
         ],
     )?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data)
+        write_data_to_table(&helper, &table_url, engine.clone(), data)
             .await?
             .is_committed()
     );
@@ -636,8 +658,11 @@ async fn test_row_tracking_with_regular_and_empty_adds() -> delta_kernel::Result
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_row_tracking_with_empty_adds() -> delta_kernel::Result<()> {
+async fn test_row_tracking_with_empty_adds(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     // Setup
     let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
@@ -653,7 +678,7 @@ async fn test_row_tracking_with_empty_adds() -> delta_kernel::Result<()> {
         ],
     )?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data)
+        write_data_to_table(&helper, &table_url, engine.clone(), data)
             .await?
             .is_committed()
     );
@@ -682,17 +707,25 @@ async fn test_row_tracking_with_empty_adds() -> delta_kernel::Result<()> {
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_row_tracking_without_adds() -> delta_kernel::Result<()> {
+async fn test_row_tracking_without_adds(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     // Setup
     let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
     let (_schema, table_url, engine, store) =
         setup_number_table(&tmp_test_dir, "test_consecutive_commits").await?;
-    let txn = load_and_begin_transaction(table_url.clone(), engine.as_ref())?;
+    let txn = load_and_begin_transaction(&helper, table_url.clone(), engine.as_ref())?;
 
     // Commit without adding any add files
-    assert!(txn.commit(engine.as_ref())?.is_committed());
+    assert!(
+        helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+            .is_committed()
+    );
 
     // Fetch and parse the commit
     let commit_url = table_url
@@ -718,8 +751,12 @@ async fn test_row_tracking_without_adds() -> delta_kernel::Result<()> {
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_row_tracking_parallel_transactions_conflict() -> delta_kernel::Result<()> {
+async fn test_row_tracking_parallel_transactions_conflict(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     // Setup
     let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
@@ -735,6 +772,7 @@ async fn test_row_tracking_parallel_transactions_conflict() -> delta_kernel::Res
 
     // Create two transactions from the same snapshot (simulating parallel transactions)
     let mut txn1 = begin_transaction_with(
+        &helper,
         snapshot1,
         engine1.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Write,
@@ -743,6 +781,7 @@ async fn test_row_tracking_parallel_transactions_conflict() -> delta_kernel::Res
         |builder| builder,
     )?;
     let mut txn2 = begin_transaction_with(
+        &helper,
         snapshot2,
         engine2.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Write,
@@ -785,11 +824,11 @@ async fn test_row_tracking_parallel_transactions_conflict() -> delta_kernel::Res
         .write_parquet(&ArrowEngineData::new(data2), &write_context2)
         .await?;
 
-    txn1.add_files(metadata1);
-    txn2.add_files(metadata2);
+    helper.stage_file_additions(&mut txn1, metadata1, &state)?;
+    helper.stage_file_additions(&mut txn2, metadata2, &state)?;
 
     // Commit the first transaction - this should succeed
-    let result1 = txn1.commit(engine1.as_ref())?;
+    let result1 = helper.commit(txn1, engine1.as_ref(), &FileSystemCommitter, &state)?;
     match result1 {
         CommitResult::Committed(committed) => {
             assert_eq!(
@@ -810,7 +849,7 @@ async fn test_row_tracking_parallel_transactions_conflict() -> delta_kernel::Res
     }
 
     // Commit the second transaction - this should result in a conflict
-    let result2 = txn2.commit(engine2.as_ref())?;
+    let result2 = helper.commit(txn2, engine2.as_ref(), &FileSystemCommitter, &state)?;
     match result2 {
         CommitResult::Committed(committed) => {
             panic!(
@@ -865,8 +904,11 @@ async fn test_row_tracking_parallel_transactions_conflict() -> delta_kernel::Res
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_no_row_tracking_fields_without_feature() -> delta_kernel::Result<()> {
+async fn test_no_row_tracking_fields_without_feature(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     // Setup
     let _ = tracing_subscriber::fmt::try_init();
     let tmp_test_dir = tempdir().map_err(KernelError::from)?;
@@ -903,7 +945,7 @@ async fn test_no_row_tracking_fields_without_feature() -> delta_kernel::Result<(
 
     // Write data to the table
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data)
+        write_data_to_table(&helper, &table_url, engine.clone(), data)
             .await?
             .is_committed()
     );
@@ -981,8 +1023,9 @@ fn read_row_commit_version_scan(
 }
 
 /// Basic read: write one file with 3 rows, verify row IDs are sequential starting from 0.
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_read_row_ids_basic() -> delta_kernel::Result<()> {
+async fn test_read_row_ids_basic(helper: impl TransactionTestHelper) -> delta_kernel::Result<()> {
     let _ = tracing_subscriber::fmt::try_init();
     let tmp_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, _store) =
@@ -990,7 +1033,7 @@ async fn test_read_row_ids_basic() -> delta_kernel::Result<()> {
 
     let data = generate_data(schema.clone(), [vec![int32_array(vec![10, 20, 30])]])?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data)
+        write_data_to_table(&helper, &table_url, engine.clone(), data)
             .await?
             .is_committed()
     );
@@ -1005,13 +1048,14 @@ async fn test_read_row_ids_basic() -> delta_kernel::Result<()> {
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::none("none")]
 #[case::name("name")]
 #[case::id("id")]
 /// Row-tracking metadata columns directly adjacent to partition columns should preserve their
 /// scan-schema order.
 fn generated_row_tracking_and_partition_columns_preserve_scan_schema_order(
+    helper: impl TransactionTestHelper,
     #[case] column_mapping_mode: &str,
 ) -> delta_kernel::Result<()> {
     let table_schema = schema_ref! {
@@ -1029,7 +1073,7 @@ fn generated_row_tracking_and_partition_columns_preserve_scan_schema_order(
         .with_schema(table_schema)
         .with_partition_columns(["part_a", "part_b"])
         .with_data(1, 3)
-        .build()?;
+        .build_in(&helper)?;
 
     let engine: Arc<dyn delta_kernel::Engine> = Arc::new(table.engine());
     let snapshot = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
@@ -1123,13 +1167,14 @@ impl RowTrackingTestCase {
     }
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::enabled(RowTrackingTestCase::Enabled)]
 #[case::unsupported(RowTrackingTestCase::Unsupported)]
 #[case::supported(RowTrackingTestCase::Supported)]
 #[case::suspended(RowTrackingTestCase::Suspended)]
 #[tokio::test]
 async fn test_read_row_commit_versions_use_add_action_defaults(
+    helper: impl TransactionTestHelper,
     #[case] test_case: RowTrackingTestCase,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
@@ -1137,6 +1182,7 @@ async fn test_read_row_commit_versions_use_add_action_defaults(
     let table_url = Url::from_directory_path(&table_path)
         .map_err(|_| KernelError::generic("Failed to convert table path to URL"))?;
     create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema.clone(),
         engine.as_ref(),
@@ -1144,11 +1190,11 @@ async fn test_read_row_commit_versions_use_add_action_defaults(
     )?;
 
     let first_commit = generate_data(schema.clone(), [vec![int32_array(vec![10, 20])]])?;
-    write_data_to_table(&table_url, engine.clone(), first_commit)
+    write_data_to_table(&helper, &table_url, engine.clone(), first_commit)
         .await?
         .unwrap_committed();
     let second_commit = generate_data(schema, [vec![int32_array(vec![30])]])?;
-    write_data_to_table(&table_url, engine.clone(), second_commit)
+    write_data_to_table(&helper, &table_url, engine.clone(), second_commit)
         .await?
         .unwrap_committed();
 
@@ -1284,7 +1330,7 @@ fn collect_number_to_column(batches: &[RecordBatch], column_name: &str) -> HashM
 }
 
 /// A deletion vector must not change surviving rows' stable Row IDs or Row Commit Versions.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::middle(&[4, 5, 6])]
 #[case::first(&[0, 1, 2])]
 #[case::last(&[7, 8, 9])]
@@ -1292,11 +1338,13 @@ fn collect_number_to_column(batches: &[RecordBatch], column_name: &str) -> HashM
 #[case::first_middle_last(&[0, 4, 5, 9])]
 #[tokio::test]
 async fn test_read_row_tracking_metadata_stable_across_deletion_vector_update(
+    helper: impl TransactionTestHelper,
     #[case] deleted_indexes: &[u64],
     #[values(false, true)] compact: bool,
     #[values(MetadataColumnSpec::RowId, MetadataColumnSpec::RowCommitVersion)]
     metadata_column: MetadataColumnSpec,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let _ = tracing_subscriber::fmt::try_init();
     let tmp_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, store) = setup_number_table_with_features(
@@ -1312,7 +1360,7 @@ async fn test_read_row_tracking_metadata_stable_across_deletion_vector_update(
         schema.clone(),
         [vec![int32_array((100..110).collect::<Vec<_>>())]],
     )?;
-    write_data_to_table(&table_url, engine.clone(), data)
+    write_data_to_table(&helper, &table_url, engine.clone(), data)
         .await?
         .unwrap_committed();
 
@@ -1349,21 +1397,25 @@ async fn test_read_row_tracking_metadata_stable_across_deletion_vector_update(
     // physical index v - 100).
     let mut dv = KernelDeletionVector::new();
     dv.add_deleted_row_indexes(deleted_indexes.iter().copied());
-    let mut txn = create_dv_update_transaction(&table_url, engine.as_ref())?;
+    let mut txn = create_dv_update_transaction(&helper, &table_url, engine.as_ref())?;
     let write_context = txn.write_state()?.write_context_builder().build()?;
     let dv_descriptor = write_deletion_vector_to_store(&store, &write_context, dv, "").await?;
 
     let file_path = read_add_infos(snapshot.as_ref(), engine.as_ref())?[0]
         .path
         .clone();
-    txn.update_deletion_vectors(
+    helper.update_deletion_vectors(
+        &mut txn,
         HashMap::from([(file_path, dv_descriptor)]),
         get_scan_files(snapshot.clone(), engine.as_ref())?
             .into_iter()
             .map(Ok),
+        &state,
     )?;
     txn.ack_row_tracking_preservation();
-    txn.commit(engine.as_ref())?.unwrap_committed();
+    helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_committed();
 
     if compact {
         write_compaction_from_commits(table_url.as_str(), store.as_ref(), 1, 2).await?;
@@ -1400,8 +1452,11 @@ async fn test_read_row_tracking_metadata_stable_across_deletion_vector_update(
 }
 
 /// Multiple files in one commit: each file's row IDs start at its baseRowId with no overlap.
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_read_row_ids_multiple_files_one_commit() -> delta_kernel::Result<()> {
+async fn test_read_row_ids_multiple_files_one_commit(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let _ = tracing_subscriber::fmt::try_init();
     let tmp_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, _store) =
@@ -1416,7 +1471,7 @@ async fn test_read_row_ids_multiple_files_one_commit() -> delta_kernel::Result<(
         ],
     )?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data)
+        write_data_to_table(&helper, &table_url, engine.clone(), data)
             .await?
             .is_committed()
     );
@@ -1451,8 +1506,11 @@ async fn test_read_row_ids_multiple_files_one_commit() -> delta_kernel::Result<(
 }
 
 /// Multiple commits: row IDs are globally unique and monotonically increasing across commits.
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_read_row_ids_multiple_commits() -> delta_kernel::Result<()> {
+async fn test_read_row_ids_multiple_commits(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let _ = tracing_subscriber::fmt::try_init();
     let tmp_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, _store) =
@@ -1461,7 +1519,7 @@ async fn test_read_row_ids_multiple_commits() -> delta_kernel::Result<()> {
     // Commit 1: 3 rows -> IDs 0, 1, 2.
     let data1 = generate_data(schema.clone(), [vec![int32_array(vec![1, 2, 3])]])?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data1)
+        write_data_to_table(&helper, &table_url, engine.clone(), data1)
             .await?
             .is_committed()
     );
@@ -1469,7 +1527,7 @@ async fn test_read_row_ids_multiple_commits() -> delta_kernel::Result<()> {
     // Commit 2: 2 rows -> IDs 3, 4.
     let data2 = generate_data(schema.clone(), [vec![int32_array(vec![4, 5])]])?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data2)
+        write_data_to_table(&helper, &table_url, engine.clone(), data2)
             .await?
             .is_committed()
     );
@@ -1499,8 +1557,11 @@ async fn test_read_row_ids_multiple_commits() -> delta_kernel::Result<()> {
 /// the same background thread (deadlock). `TokioMultiThreadExecutor` uses `block_in_place()`
 /// instead, which requires a multi-threaded runtime to delegate work to other workers.
 /// Writes use the standard `TokioBackgroundExecutor` engine, matching all other tests in this file.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_read_row_tracking_values_after_checkpoint() -> delta_kernel::Result<()> {
+async fn test_read_row_tracking_values_after_checkpoint(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let _ = tracing_subscriber::fmt::try_init();
     let tmp_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, _store) =
@@ -1509,7 +1570,7 @@ async fn test_read_row_tracking_values_after_checkpoint() -> delta_kernel::Resul
     // Write 3 rows -> IDs 0, 1, 2.
     let data = generate_data(schema.clone(), [vec![int32_array(vec![1, 2, 3])]])?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data)
+        write_data_to_table(&helper, &table_url, engine.clone(), data)
             .await?
             .is_committed()
     );
@@ -1546,7 +1607,7 @@ async fn test_read_row_tracking_values_after_checkpoint() -> delta_kernel::Resul
     // Write 2 more rows -> must continue from watermark, no resets or duplicates.
     let data2 = generate_data(schema.clone(), [vec![int32_array(vec![4, 5])]])?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data2)
+        write_data_to_table(&helper, &table_url, engine.clone(), data2)
             .await?
             .is_committed()
     );
@@ -1568,8 +1629,11 @@ async fn test_read_row_tracking_values_after_checkpoint() -> delta_kernel::Resul
 /// Row IDs coexist with row index: both columns are correct when requested together.
 ///
 /// Row index is file-local (resets to 0 per file); row ID is global (baseRowId + row_index).
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_read_row_ids_coexist_with_row_index() -> delta_kernel::Result<()> {
+async fn test_read_row_ids_coexist_with_row_index(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let _ = tracing_subscriber::fmt::try_init();
     let tmp_dir = tempdir().map_err(KernelError::from)?;
     let (schema, table_url, engine, _store) =
@@ -1584,7 +1648,7 @@ async fn test_read_row_ids_coexist_with_row_index() -> delta_kernel::Result<()> 
         ],
     )?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data)
+        write_data_to_table(&helper, &table_url, engine.clone(), data)
             .await?
             .is_committed()
     );
@@ -1656,12 +1720,13 @@ async fn test_read_row_ids_coexist_with_row_index() -> delta_kernel::Result<()> 
 /// and verifies that row IDs still read back
 /// correctly through the scan path. This ensures that `baseRowId` and row-tracking domain
 /// metadata survive compaction without being dropped or corrupted.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::full_history(0, 2)]
 #[case::with_tail(0, 1)]
 #[case::with_base(1, 2)]
 #[tokio::test]
 async fn test_read_row_ids_after_log_compaction(
+    helper: impl TransactionTestHelper,
     #[case] start: Version,
     #[case] end: Version,
 ) -> delta_kernel::Result<()> {
@@ -1673,7 +1738,7 @@ async fn test_read_row_ids_after_log_compaction(
     // Commit 1: 3 rows -> IDs 0, 1, 2.
     let data1 = generate_data(schema.clone(), [vec![int32_array(vec![1, 2, 3])]])?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data1)
+        write_data_to_table(&helper, &table_url, engine.clone(), data1)
             .await?
             .is_committed()
     );
@@ -1681,7 +1746,7 @@ async fn test_read_row_ids_after_log_compaction(
     // Commit 2: 2 rows -> IDs 3, 4.
     let data2 = generate_data(schema.clone(), [vec![int32_array(vec![4, 5])]])?;
     assert!(
-        write_data_to_table(&table_url, engine.clone(), data2)
+        write_data_to_table(&helper, &table_url, engine.clone(), data2)
             .await?
             .is_committed()
     );

@@ -139,7 +139,7 @@ impl<L: Eq + Hash> LabeledCounter<L> {
 /// [`reset`]: Self::reset
 #[derive(Debug, Default)]
 pub struct CountingReporter {
-    // Storage-layer IO counters (StorageHandler::list_from / read_files / copy_atomic)
+    // Storage-layer IO counters
     /// Number of `list_from` calls (one per [`MetricEvent::StorageListCompleted`]).
     pub list_calls: RelaxedCounter,
     /// Total files returned across all list calls.
@@ -153,18 +153,28 @@ pub struct CountingReporter {
     pub storage_bytes_read: RelaxedCounter,
     /// Number of `copy_atomic` calls (one per [`MetricEvent::StorageCopyCompleted`]).
     pub copy_calls: RelaxedCounter,
+    /// Number of `head` calls, including failures.
+    pub head_calls: RelaxedCounter,
+    /// Number of `put` calls, including failures.
+    pub put_calls: RelaxedCounter,
+    /// Number of `delete` calls, including failures.
+    pub delete_calls: RelaxedCounter,
 
-    // JSON handler IO counters (DefaultJsonHandler::read_json_files)
+    // JSON handler IO counters
     /// Number of `read_json_files` calls (one per [`MetricEvent::JsonReadCompleted`]).
     pub json_read_calls: RelaxedCounter,
+    /// Number of `write_json_file` calls, including failures.
+    pub json_write_calls: RelaxedCounter,
     /// Total JSON files requested across all `read_json_files` calls.
     pub json_files_read: RelaxedCounter,
     /// Total on-disk bytes of JSON files requested.
     pub json_bytes_read: RelaxedCounter,
 
-    // Parquet handler IO counters (DefaultParquetHandler::read_parquet_files)
+    // Parquet handler IO counters
     /// Number of `read_parquet_files` calls (one per [`MetricEvent::ParquetReadCompleted`]).
     pub parquet_read_calls: RelaxedCounter,
+    /// Number of `write_parquet_file` calls, including failures.
+    pub parquet_write_calls: RelaxedCounter,
     /// Total Parquet files requested across all `read_parquet_files` calls.
     pub parquet_files_read: RelaxedCounter,
     /// Total on-disk bytes of Parquet files requested.
@@ -257,11 +267,16 @@ impl CountingReporter {
         self.storage_read_calls.reset();
         self.storage_read_files.reset();
         self.storage_bytes_read.reset();
+        self.head_calls.reset();
+        self.put_calls.reset();
+        self.delete_calls.reset();
         self.copy_calls.reset();
         self.json_read_calls.reset();
+        self.json_write_calls.reset();
         self.json_files_read.reset();
         self.json_bytes_read.reset();
         self.parquet_read_calls.reset();
+        self.parquet_write_calls.reset();
         self.parquet_files_read.reset();
         self.parquet_bytes_read.reset();
         self.snapshot_completions.reset();
@@ -307,13 +322,10 @@ impl CountingReporter {
         let storage_reads = self.storage_read_calls.get();
         let storage_files = self.storage_read_files.get();
         let storage_kib = self.storage_bytes_read.get() / 1024;
+        let head_calls = self.head_calls.get();
+        let put_calls = self.put_calls.get();
+        let delete_calls = self.delete_calls.get();
         let copy_calls = self.copy_calls.get();
-        let json_calls = self.json_read_calls.get();
-        let json_files = self.json_files_read.get();
-        let json_kib = self.json_bytes_read.get() / 1024;
-        let parquet_calls = self.parquet_read_calls.get();
-        let parquet_files = self.parquet_files_read.get();
-        let parquet_kib = self.parquet_bytes_read.get() / 1024;
         let crc_calls = self.crc_read_calls.get();
         let crc_kib = self.crc_bytes_read.get() / 1024;
         let log_loads = self.log_segment_loads.get();
@@ -324,14 +336,31 @@ impl CountingReporter {
 
         println!("  [io] {label}");
         println!(
-            "    storage : {list_calls} list ({list_files} files seen)  {storage_reads} raw read ({storage_files} files, {storage_kib} KiB)  {copy_calls} copy"
+            "    storage : {list_calls} list ({list_files} files seen)  \
+             {storage_reads} raw read ({storage_files} files, {storage_kib} KiB)  \
+             {copy_calls} copy  {head_calls} head  {put_calls} put  {delete_calls} delete"
         );
-        println!("    json    : {json_calls} call(s)  {json_files} files  {json_kib} KiB");
-        println!("    parquet : {parquet_calls} call(s)  {parquet_files} files  {parquet_kib} KiB");
+        println!("{}", self.format_handler_summary());
         println!("    crc     : {crc_calls} call(s)  {crc_kib} KiB");
         println!(
             "    log     : {log_loads} segment load(s) -- {commits} commits  {checkpoints} checkpoints  {compactions} compactions  {crc_files_found} latest_crc_files"
         );
+    }
+
+    fn format_handler_summary(&self) -> String {
+        let json_calls = self.json_read_calls.get();
+        let json_writes = self.json_write_calls.get();
+        let json_files = self.json_files_read.get();
+        let json_kib = self.json_bytes_read.get() / 1024;
+        let parquet_calls = self.parquet_read_calls.get();
+        let parquet_writes = self.parquet_write_calls.get();
+        let parquet_files = self.parquet_files_read.get();
+        let parquet_kib = self.parquet_bytes_read.get() / 1024;
+        format!(
+            "    json    : {json_calls} read ({json_files} files, {json_kib} KiB)  {json_writes} write\
+             \n    parquet : {parquet_calls} read ({parquet_files} files, {parquet_kib} KiB)  \
+             {parquet_writes} write"
+        )
     }
 }
 
@@ -347,14 +376,25 @@ impl MetricsReporter for CountingReporter {
                 self.storage_read_files.add(e.num_files);
                 self.storage_bytes_read.add(e.bytes_read);
             }
+            MetricEvent::StorageHeadCompleted(_) => {
+                self.head_calls.inc();
+            }
+            MetricEvent::StoragePutCompleted(_) => {
+                self.put_calls.inc();
+            }
+            MetricEvent::StorageDeleteCompleted(_) => {
+                self.delete_calls.inc();
+            }
             MetricEvent::StorageCopyCompleted(_) => {
                 self.copy_calls.inc();
             }
+            MetricEvent::JsonWriteCompleted(_) => self.json_write_calls.inc(),
             MetricEvent::JsonReadCompleted(e) => {
                 self.json_read_calls.inc();
                 self.json_files_read.add(e.num_files);
                 self.json_bytes_read.add(e.bytes_read);
             }
+            MetricEvent::ParquetWriteCompleted(_) => self.parquet_write_calls.inc(),
             MetricEvent::ParquetReadCompleted(e) => {
                 self.parquet_read_calls.inc();
                 self.parquet_files_read.add(e.num_files);
@@ -470,11 +510,13 @@ mod tests {
     use std::time::Duration;
 
     use delta_kernel::metrics::{
-        CrcReadSuccess, DomainMetadataLoadSuccess, LogSegmentLoadSuccess, LogSegmentLoadType,
-        MetricContext, MetricId, ProtocolMetadataLoadSuccess, ProtocolMetadataSource,
+        CrcReadSuccess, DomainMetadataLoadSuccess, JsonReadCompleted, JsonWriteCompleted,
+        LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricId, ParquetReadCompleted,
+        ParquetWriteCompleted, ProtocolMetadataLoadSuccess, ProtocolMetadataSource,
         SetTransactionLoadSuccess, SnapshotBuildFailure, SnapshotBuildSuccess, SnapshotLoadType,
-        StorageCopyCompleted, StorageListCompleted, StorageReadCompleted, TableType,
-        TransactionCommitFailure, TransactionCommitSuccess,
+        StorageCopyCompleted, StorageDeleteCompleted, StorageHeadCompleted, StorageListCompleted,
+        StoragePutCompleted, StorageReadCompleted, TableType, TransactionCommitFailure,
+        TransactionCommitSuccess,
     };
     use rstest::rstest;
 
@@ -569,14 +611,46 @@ mod tests {
         assert_eq!(reporter.storage_bytes_read.get(), 1024);
     }
 
-    #[test]
-    fn report_storage_copy_completed_increments_copy_counter() {
-        let reporter = CountingReporter::new();
-        reporter.report(MetricEvent::StorageCopyCompleted(StorageCopyCompleted {
+    fn report_storage_calls(reporter: &CountingReporter) {
+        // Distinct totals catch events routed to the wrong counter.
+        reporter.report(MetricEvent::StorageHeadCompleted(StorageHeadCompleted {
             ctx: MetricContext::new(MetricId::new()),
             duration: dur(),
+            success: false,
         }));
-        assert_eq!(reporter.copy_calls.get(), 1);
+        for _ in 0..2 {
+            reporter.report(MetricEvent::StoragePutCompleted(StoragePutCompleted {
+                ctx: MetricContext::new(MetricId::new()),
+                duration: dur(),
+                success: false,
+                payload_bytes: 7,
+            }));
+        }
+        for _ in 0..3 {
+            reporter.report(MetricEvent::StorageDeleteCompleted(
+                StorageDeleteCompleted {
+                    ctx: MetricContext::new(MetricId::new()),
+                    duration: dur(),
+                    success: false,
+                },
+            ));
+        }
+        for _ in 0..4 {
+            reporter.report(MetricEvent::StorageCopyCompleted(StorageCopyCompleted {
+                ctx: MetricContext::new(MetricId::new()),
+                duration: dur(),
+            }));
+        }
+    }
+
+    #[test]
+    fn report_storage_operations_increment_call_counters() {
+        let reporter = CountingReporter::new();
+        report_storage_calls(&reporter);
+        assert_eq!(reporter.head_calls.get(), 1);
+        assert_eq!(reporter.put_calls.get(), 2);
+        assert_eq!(reporter.delete_calls.get(), 3);
+        assert_eq!(reporter.copy_calls.get(), 4);
     }
 
     #[rstest]
@@ -845,8 +919,48 @@ mod tests {
     }
 
     #[test]
+    fn write_events_increment_counters_and_summary() {
+        // GIVEN: distinct read counts and sizes for each handler.
+        let reporter = CountingReporter::new();
+        reporter.report(MetricEvent::JsonReadCompleted(JsonReadCompleted {
+            ctx: MetricContext::new(MetricId::new()),
+            num_files: 3,
+            bytes_read: 2048,
+        }));
+        reporter.report(MetricEvent::ParquetReadCompleted(ParquetReadCompleted {
+            ctx: MetricContext::new(MetricId::new()),
+            num_files: 4,
+            bytes_read: 5120,
+        }));
+
+        // WHEN: a JSON write succeeds and a Parquet write fails.
+        reporter.report(MetricEvent::JsonWriteCompleted(JsonWriteCompleted {
+            ctx: MetricContext::new(MetricId::new()),
+            duration: dur(),
+            bytes_written: Some(42),
+        }));
+        assert_eq!(reporter.json_write_calls.get(), 1);
+        assert_eq!(reporter.parquet_write_calls.get(), 0);
+        reporter.report(MetricEvent::ParquetWriteCompleted(ParquetWriteCompleted {
+            ctx: MetricContext::new(MetricId::new()),
+            duration: dur(),
+            bytes_written: None,
+        }));
+
+        // THEN: both calls count and the summary preserves file counts and sizes.
+        assert_eq!(reporter.json_write_calls.get(), 1);
+        assert_eq!(reporter.parquet_write_calls.get(), 1);
+        assert_eq!(
+            reporter.format_handler_summary(),
+            "    json    : 1 read (3 files, 2 KiB)  1 write\n    parquet : 1 read (4 files, 5 KiB)  1 write"
+        );
+    }
+
+    #[test]
     fn reset_zeros_all_counters() {
         let reporter = Arc::new(CountingReporter::new());
+        reporter.json_write_calls.inc();
+        reporter.parquet_write_calls.inc();
         reporter.report(MetricEvent::StorageListCompleted(StorageListCompleted {
             ctx: MetricContext::new(MetricId::new()),
             duration: dur(),
@@ -858,10 +972,7 @@ mod tests {
             num_files: 3,
             bytes_read: 1024,
         }));
-        reporter.report(MetricEvent::StorageCopyCompleted(StorageCopyCompleted {
-            ctx: MetricContext::new(MetricId::new()),
-            duration: dur(),
-        }));
+        report_storage_calls(&reporter);
         reporter.report(MetricEvent::LogSegmentLoadSuccess(LogSegmentLoadSuccess {
             ctx: MetricContext {
                 correlation_id: None,
@@ -932,11 +1043,16 @@ mod tests {
         assert_eq!(reporter.storage_read_calls.get(), 0);
         assert_eq!(reporter.storage_read_files.get(), 0);
         assert_eq!(reporter.storage_bytes_read.get(), 0);
+        assert_eq!(reporter.head_calls.get(), 0);
+        assert_eq!(reporter.put_calls.get(), 0);
+        assert_eq!(reporter.delete_calls.get(), 0);
         assert_eq!(reporter.copy_calls.get(), 0);
         assert_eq!(reporter.json_read_calls.get(), 0);
+        assert_eq!(reporter.json_write_calls.get(), 0);
         assert_eq!(reporter.json_files_read.get(), 0);
         assert_eq!(reporter.json_bytes_read.get(), 0);
         assert_eq!(reporter.parquet_read_calls.get(), 0);
+        assert_eq!(reporter.parquet_write_calls.get(), 0);
         assert_eq!(reporter.parquet_files_read.get(), 0);
         assert_eq!(reporter.parquet_bytes_read.get(), 0);
         assert_eq!(

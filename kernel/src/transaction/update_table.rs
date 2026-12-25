@@ -9,7 +9,6 @@ use super::{
 };
 use crate::KernelResult;
 use crate::error::KernelError;
-#[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::table_features::TableFeature;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::utils::require;
@@ -85,10 +84,12 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
         Ok(self)
     }
 
-    /// Stages `file` to be committed as the table's root manifest. The root manifest must include
-    /// every file change up to the read snapshot's version.
+    /// Returns the transaction with `file` staged as its root manifest.
     ///
-    /// Mutually exclusive with [`with_manifest_commit`](Transaction::with_manifest_commit), which
+    /// A later call replaces the previously staged root manifest file. The root manifest must
+    /// include every file change up to the read snapshot's version.
+    ///
+    /// Mutually exclusive with [`stage_manifest_commit`](Transaction::stage_manifest_commit), which
     /// has kernel build the tree instead.
     ///
     /// # Errors
@@ -120,13 +121,13 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
         Ok(self)
     }
 
-    /// Enables a manifest (content-tree) commit for this transaction, returning the
-    /// [`ManifestCommitState`] that hands out leaf writers accepting file changes.
+    /// Stages a manifest (content-tree) commit and returns the state used to create leaf writers.
     ///
-    /// Mutually exclusive with [`with_root_manifest_file`](Self::with_root_manifest_file), which
-    /// commits a caller-supplied root manifest instead of having kernel build the tree. Repeated
-    /// calls return the state initialized by the first call. Configure schema changes on the
-    /// transaction builder before building the transaction and staging a manifest commit.
+    /// Initializing the state may read checkpoint metadata from the transaction's snapshot.
+    /// After a successful call, subsequent calls return the same pending [`ManifestCommitState`].
+    /// Configure schema changes on the transaction builder before staging the manifest commit.
+    /// This method and [`with_root_manifest_file`](Self::with_root_manifest_file) are mutually
+    /// exclusive.
     ///
     /// # Errors
     ///
@@ -135,7 +136,7 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
     /// commit (not yet supported).
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[internal_api]
-    pub(crate) fn with_manifest_commit(
+    pub(crate) fn stage_manifest_commit(
         &mut self,
         engine: &dyn Engine,
     ) -> KernelResult<&mut ManifestCommitState> {
@@ -168,5 +169,25 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
                 "manifest commit state missing after initialization",
             )),
         }
+    }
+
+    /// Requires an existing table with deletion vector writes enabled.
+    pub(super) fn ensure_deletion_vectors_enabled(&self) -> KernelResult<()> {
+        if self.is_create_table() {
+            return Err(KernelError::generic(
+                "Deletion vector operations require an existing table",
+            ));
+        }
+        if !self
+            .effective_table_config
+            .is_feature_enabled(&TableFeature::DeletionVectors)
+        {
+            return Err(KernelError::unsupported(
+                "Deletion vector writes require reader version 3, writer version 7, the \
+                 'deletionVectors' feature in both reader and writer features, and the \
+                 `delta.enableDeletionVectors` table property set to `true`",
+            ));
+        }
+        Ok(())
     }
 }

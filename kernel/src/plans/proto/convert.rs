@@ -5,18 +5,21 @@ use super::plan::join_key_type::Kind as JoinKeyTypeKind;
 use super::plan::{JoinKeyPrimitiveType as JoinKeyPrimitive, agg as proto_agg};
 #[cfg(feature = "geo-type-in-dev")]
 use super::schema::EdgeInterpolationAlgorithm as EdgeAlgo;
-use super::schema::SimplePrimitiveType as Simple;
 use super::schema::data_type::Kind as DataTypeKind;
 use super::schema::metadata_value::Value as MetadataValueKind;
 use super::schema::primitive_type::Kind as PrimitiveTypeKind;
+use super::schema::{
+    IntervalYearMonthType as ProtoIntervalYearMonthType,
+    IntervalYearToMonthKind as ProtoIntervalYearToMonthKind, SimplePrimitiveType as Simple,
+};
 use super::{
     expressions as proto_expr, operation as proto_op, plan as proto_plan, schema as proto_schema,
 };
 use crate::expressions::{
     ArrayData, BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp, CastMode,
     ColumnName, DecimalData, Expression, ExpressionFieldPatch, ExpressionStructPatch,
-    JunctionPredicate, JunctionPredicateOp, MUMBLING_BITMAP_CONTAINS_NAME, MapData,
-    MapToStructExpression, MapToStructOptions, OpaqueExpression, OpaquePredicate,
+    IntervalYearMonthData, JunctionPredicate, JunctionPredicateOp, MUMBLING_BITMAP_CONTAINS_NAME,
+    MapData, MapToStructExpression, MapToStructOptions, OpaqueExpression, OpaquePredicate,
     ParseJsonExpression, Predicate, Scalar, StructData, UnaryExpression, UnaryExpressionOp,
     UnaryPredicate, UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
 };
@@ -24,7 +27,7 @@ use crate::file_namer::FileNamer;
 use crate::plans::ir::nodes::{
     Agg, Aggregate, DynamicScan, FileType, Filter, InnerJoin, JoinKey, JoinKeyField, JoinKeyType,
     Operator, ParquetDataPageFormat, PrefixSum, Project, RelationRef, ScanFile, ScanJson,
-    ScanParquet, SemiJoin, StatsAgg, Values, WriteJson, WriteParquet,
+    ScanParquet, SemiJoin, StatsAgg, Values, WriteJson, WriteMultiFileParquet, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation};
@@ -192,6 +195,7 @@ impl From<&Operator> for proto_plan::Operator {
             Operator::PrefixSum(n) => Op::PrefixSum(n.into()),
             Operator::WriteJson(n) => Op::WriteJson(n.into()),
             Operator::WriteParquet(n) => Op::WriteParquet(n.into()),
+            Operator::WriteMultiFileParquet(n) => Op::WriteMultiFileParquet(n.into()),
             Operator::SemiJoin(n) => Op::SemiJoin(n.into()),
             Operator::InnerJoin(n) => Op::InnerJoin(n.into()),
             Operator::UnionAll(_) => Op::UnionAll(proto_plan::UnionAllNode {}),
@@ -304,6 +308,25 @@ impl From<&StatsAgg> for proto_plan::StatsAgg {
     }
 }
 
+impl From<&WriteMultiFileParquet> for proto_plan::WriteMultiFileParquetNode {
+    fn from(node: &WriteMultiFileParquet) -> Self {
+        Self {
+            write_schema: Some(node.write_schema.as_ref().into()),
+            base_url: node.base_url.to_string(),
+            output_schema: Some(node.output_schema.as_ref().into()),
+            stats_agg: node.stats_agg.iter().map(Into::into).collect(),
+            target_rows_per_file: node.target_rows_per_file.map(|target| target.get()),
+            file_namer: Some((&node.file_namer).into()),
+            compression_codec: node
+                .compression_codec
+                .map(|codec| proto_plan::ParquetCompressionCodec::from(codec) as i32),
+            data_page_format: node
+                .data_page_format
+                .map(|format| proto_plan::ParquetDataPageFormat::from(format) as i32),
+        }
+    }
+}
+
 impl From<ParquetCompressionCodec> for proto_plan::ParquetCompressionCodec {
     fn from(codec: ParquetCompressionCodec) -> Self {
         match codec {
@@ -392,6 +415,12 @@ impl From<&Agg> for proto_plan::Agg {
                     value: Some((&operands.value).into()),
                     null_sentinel: Some((&operands.null_sentinel).into()),
                     key: Some((&operands.key).into()),
+                })
+            }
+            Agg::CollectList(operands) => {
+                proto_agg::Func::CollectList(proto_plan::CollectListAgg {
+                    value: Some((&operands.value).into()),
+                    limit: operands.limit,
                 })
             }
         };
@@ -786,7 +815,7 @@ impl From<&Scalar> for proto_expr::Scalar {
             Scalar::Boolean(v) => Value::Boolean(*v),
             Scalar::Timestamp(v) => Value::Timestamp(*v),
             Scalar::TimestampNtz(v) => Value::TimestampNtz(*v),
-            Scalar::IntervalYearMonth(v) => Value::IntervalYearMonth(v.months()),
+            Scalar::IntervalYearMonth(v) => Value::IntervalYearMonthData(v.into()),
             Scalar::IntervalDayTime(v) => Value::IntervalDayTime(v.micros()),
             Scalar::Date(v) => Value::Date(*v),
             Scalar::Binary(v) => Value::Binary(v.clone()),
@@ -805,6 +834,15 @@ impl From<&DecimalData> for proto_expr::DecimalData {
         proto_expr::DecimalData {
             bits: decimal.bits().to_be_bytes().to_vec(),
             decimal_type: Some((*decimal.ty()).into()),
+        }
+    }
+}
+
+impl From<&IntervalYearMonthData> for proto_expr::IntervalYearMonthData {
+    fn from(value: &IntervalYearMonthData) -> Self {
+        Self {
+            months: value.months(),
+            interval_type: Some(value.ty().into()),
         }
     }
 }
@@ -906,9 +944,8 @@ impl From<&PrimitiveType> for proto_schema::PrimitiveType {
                 PrimitiveTypeKind::Geography(geography.as_ref().into())
             }
             PrimitiveType::Void => PrimitiveTypeKind::Simple(Simple::Void as i32),
-            PrimitiveType::IntervalYearMonth(_) => {
-                // The proto tag carries no qualifier; decoding reconstructs the full-range type.
-                PrimitiveTypeKind::Simple(Simple::IntervalYearMonth as i32)
+            PrimitiveType::IntervalYearMonth(qualifier) => {
+                PrimitiveTypeKind::IntervalYearMonth(qualifier.into())
             }
             PrimitiveType::IntervalDayTime(_) => {
                 PrimitiveTypeKind::Simple(Simple::IntervalDayTime as i32)
@@ -924,6 +961,19 @@ impl From<DecimalType> for proto_schema::DecimalType {
             precision: u32::from(decimal.precision()),
             scale: u32::from(decimal.scale()),
         }
+    }
+}
+
+impl From<&IntervalYearToMonthType> for ProtoIntervalYearMonthType {
+    fn from(qualifier: &IntervalYearToMonthType) -> Self {
+        let kind = match qualifier {
+            IntervalYearToMonthType::IntervalYear => ProtoIntervalYearToMonthKind::IntervalYear,
+            IntervalYearToMonthType::IntervalMonth => ProtoIntervalYearToMonthKind::IntervalMonth,
+            IntervalYearToMonthType::IntervalYearToMonth => {
+                ProtoIntervalYearToMonthKind::IntervalYearToMonth
+            }
+        };
+        Self { kind: kind as i32 }
     }
 }
 
@@ -1114,9 +1164,6 @@ impl TryFrom<proto_schema::PrimitiveType> for PrimitiveType {
                     Simple::Timestamp => PrimitiveType::Timestamp,
                     Simple::TimestampNtz => PrimitiveType::TimestampNtz,
                     Simple::Void => PrimitiveType::Void,
-                    Simple::IntervalYearMonth => PrimitiveType::interval_year_month(
-                        IntervalYearToMonthType::IntervalYearToMonth,
-                    ),
                     Simple::IntervalDayTime => PrimitiveType::interval_day_time(
                         IntervalDayToSecondType::IntervalDayToSecond,
                     ),
@@ -1126,6 +1173,9 @@ impl TryFrom<proto_schema::PrimitiveType> for PrimitiveType {
                 }
             }
             PrimitiveTypeKind::Decimal(decimal) => PrimitiveType::Decimal(decimal.try_into()?),
+            PrimitiveTypeKind::IntervalYearMonth(qualifier) => {
+                PrimitiveType::IntervalYearMonth(qualifier.try_into()?)
+            }
             #[cfg(feature = "geo-type-in-dev")]
             PrimitiveTypeKind::Geometry(geometry) => {
                 PrimitiveType::Geometry(Box::new(geometry.try_into()?))
@@ -1144,6 +1194,27 @@ impl TryFrom<proto_schema::PrimitiveType> for PrimitiveType {
             }
         };
         Ok(primitive)
+    }
+}
+
+impl TryFrom<ProtoIntervalYearMonthType> for IntervalYearToMonthType {
+    type Error = KernelError;
+
+    fn try_from(proto: ProtoIntervalYearMonthType) -> KernelResult<Self> {
+        let kind = ProtoIntervalYearToMonthKind::try_from(proto.kind).map_err(|_| {
+            KernelError::schema(format!(
+                "unknown IntervalYearToMonthKind value: {}",
+                proto.kind
+            ))
+        })?;
+        match kind {
+            ProtoIntervalYearToMonthKind::IntervalYear => Ok(Self::IntervalYear),
+            ProtoIntervalYearToMonthKind::IntervalMonth => Ok(Self::IntervalMonth),
+            ProtoIntervalYearToMonthKind::IntervalYearToMonth => Ok(Self::IntervalYearToMonth),
+            ProtoIntervalYearToMonthKind::Unspecified => Err(KernelError::schema(
+                "IntervalYearToMonthKind is unspecified",
+            )),
+        }
     }
 }
 
@@ -1254,9 +1325,11 @@ impl TryFrom<proto_schema::MetadataValue> for MetadataValue {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZero;
     use std::sync::Arc;
 
     use bytes::Bytes;
+    use prost::Message as _;
     use rstest::rstest;
     use url::Url;
 
@@ -1281,7 +1354,7 @@ mod tests {
         Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, InnerJoin, JoinKey,
         JoinKeyField, JoinKeyType, Operator, ParquetDataPageFormat, PrefixSum, Project,
         RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, UnionAll, Values,
-        WriteJson, WriteParquet,
+        WriteJson, WriteMultiFileParquet, WriteParquet,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::expressions::expression::Kind as ExprKind;
@@ -1300,7 +1373,7 @@ mod tests {
     #[cfg(feature = "geo-type-in-dev")]
     use crate::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
     use crate::table_properties::ParquetCompressionCodec;
-    use crate::{FileMeta, FileSlice, KernelResult};
+    use crate::{FileMeta, FileSlice, KernelError, KernelResult};
 
     // === Test helpers ===
 
@@ -1668,6 +1741,11 @@ mod tests {
     #[case(Operator::WriteParquet(WriteParquet::new(
         sample_schema(), Url::parse("memory:///out.parquet").unwrap(),
     )), "write_parquet")]
+    #[case(Operator::WriteMultiFileParquet(WriteMultiFileParquet::try_new(
+        sample_schema(), Url::parse("memory:///files/").unwrap(),
+        FileNamer::UuidParquet { prefix: None },
+        [],
+    ).unwrap()), "write_multi_file_parquet")]
     fn from_operator(#[case] op: Operator, #[case] expected: &str) {
         use proto_plan::operator::Op;
         let kind = match proto_plan::Operator::from(&op).op.unwrap() {
@@ -1685,8 +1763,66 @@ mod tests {
             Op::UnionAll(_) => "union_all",
             Op::WriteJson(_) => "write_json",
             Op::WriteParquet(_) => "write_parquet",
+            Op::WriteMultiFileParquet(_) => "write_multi_file_parquet",
         };
         assert_eq!(kind, expected);
+    }
+
+    #[rstest]
+    #[case::engine_policy(None, &[])]
+    #[case::row_target(Some(10), &[0x18, 0x0a])]
+    #[case::largest_target(
+        Some(u64::MAX),
+        &[0x18, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01],
+    )]
+    fn write_multi_file_parquet_wire_preserves_row_target_options(
+        #[case] target_rows: Option<u64>,
+        #[case] target_wire: &[u8],
+    ) -> crate::Result<()> {
+        // GIVEN: a multi-file write with an optional row target.
+        let defaults = WriteMultiFileParquet::try_new(
+            sample_schema(),
+            Url::parse("memory:///files/").map_err(KernelError::from)?,
+            FileNamer::UuidParquet { prefix: None },
+            [],
+        )?;
+        assert_eq!(defaults.target_rows_per_file, None);
+        let mut write = defaults.clone();
+        if let Some(target_rows) = target_rows {
+            write = write.with_target_rows_per_file(NonZero::new(target_rows).unwrap());
+        }
+        let input = PlanBuilder::scan_parquet([sample_file_meta()], &[], sample_schema())?;
+        let plan = PlanBuilder::write_multi_file_parquet([input], write)?.build()?;
+
+        // WHEN: the operation is encoded and decoded through the public wire API.
+        let Some(proto_op::operation::Op::QueryPlan(plan)) = decode(&Operation::QueryPlan(plan)).op
+        else {
+            panic!("expected QueryPlan");
+        };
+        let Some(proto_plan::operator::Op::WriteMultiFileParquet(write)) =
+            &plan.nodes.last().unwrap().op.as_ref().unwrap().op
+        else {
+            panic!("expected WriteMultiFileParquet");
+        };
+
+        // THEN: option presence, field numbers, and the naming strategy survive serialization.
+        assert_eq!(write.target_rows_per_file, target_rows);
+        assert_eq!(
+            FileNamer::try_from(write.file_namer.clone().unwrap())?,
+            defaults.file_namer
+        );
+        let mut expected = b"\x0a\x0e\x0a\x0c\x0a\x02id\x12\x04\x0a\x02\x08\x03\x18\x01\
+            \x12\x10memory:///files/"
+            .to_vec();
+        expected.extend_from_slice(target_wire);
+        expected.extend([0x3a, 0x02, 0x0a, 0x00]);
+        let output_schema: proto_schema::StructType = FILE_META_SCHEMA.as_ref().into();
+        assert_eq!(write.output_schema, Some(output_schema.clone()));
+        let schema_wire = output_schema.encode_to_vec();
+        expected.extend([0x4a, u8::try_from(schema_wire.len()).unwrap()]);
+        expected.extend(schema_wire);
+        assert_eq!(prost::Message::encode_to_vec(write), expected);
+        Ok(())
     }
 
     #[rstest]
@@ -1715,10 +1851,10 @@ mod tests {
         #[case] format: Option<(ParquetDataPageFormat, i32)>,
         #[values(false, true)] overwrite: bool,
         #[values(false, true)] ordered: bool,
-    ) -> KernelResult<()> {
+    ) -> crate::Result<()> {
         // GIVEN: a JSON or Parquet write plan over one scan, with an optional row count statistic
         // and optional Parquet physical settings
-        let file_path = Url::parse("memory:///output%20file")?;
+        let file_path = Url::parse("memory:///output%20file").map_err(KernelError::from)?;
         let stats_agg = if with_stats {
             vec![StatsAgg::new("row_count", Agg::CountStar)]
         } else {
@@ -1805,6 +1941,82 @@ mod tests {
             format.map(|(_, value)| value),
         );
         assert_eq!(physical, expected_physical);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::defaults(None, None)]
+    #[case::uncompressed(Some((ParquetCompressionCodec::Uncompressed, 1)), None)]
+    #[case::snappy_v1(
+        Some((ParquetCompressionCodec::Snappy, 2)),
+        Some((ParquetDataPageFormat::DataPageV1, 1))
+    )]
+    #[case::gzip_v2(
+        Some((ParquetCompressionCodec::Gzip, 3)),
+        Some((ParquetDataPageFormat::DataPageV2, 2))
+    )]
+    #[case::lz4(Some((ParquetCompressionCodec::Lz4, 4)), None)]
+    #[case::lz4_raw(Some((ParquetCompressionCodec::Lz4Raw, 5)), None)]
+    #[case::zstd(Some((ParquetCompressionCodec::Zstd, 6)), None)]
+    fn from_write_multi_file_parquet(
+        #[case] codec: Option<(ParquetCompressionCodec, i32)>,
+        #[case] format: Option<(ParquetDataPageFormat, i32)>,
+        #[values(None, Some("00000000000000000007.checkpoint."))] prefix: Option<&str>,
+    ) -> crate::Result<()> {
+        // GIVEN: optional naming and physical settings with per-file statistics.
+        let schema = sample_schema();
+        let base_url = Url::parse("memory:///output%20files/").map_err(KernelError::from)?;
+        let file_namer = FileNamer::UuidParquet {
+            prefix: prefix.map(str::to_owned),
+        };
+        let output_schema =
+            FILE_META_SCHEMA.add([StructField::not_null("count", DataType::LONG)])?;
+        let mut write = WriteMultiFileParquet::try_new(
+            schema.clone(),
+            base_url.clone(),
+            file_namer.clone(),
+            [StatsAgg::new("count", Agg::CountStar)],
+        )?;
+        if let Some((codec, _)) = codec {
+            write = write.with_compression_codec(codec);
+        }
+        if let Some((format, _)) = format {
+            write = write.with_data_page_format(format);
+        }
+        assert_eq!(write.output_schema.as_ref(), &output_schema);
+        let input = PlanBuilder::scan_parquet([sample_file_meta()], &[], schema.clone())?;
+        let plan = PlanBuilder::write_multi_file_parquet([input], write)?.build()?;
+        assert_eq!(plan.schema.as_ref(), &output_schema);
+
+        // WHEN: the public wire API serializes the plan and a consumer decodes it.
+        let Some(proto_op::operation::Op::QueryPlan(mut proto)) =
+            decode(&Operation::QueryPlan(plan)).op
+        else {
+            panic!("expected QueryPlan");
+        };
+        let Some(proto_plan::operator::Op::WriteMultiFileParquet(proto)) =
+            proto.nodes.pop().unwrap().op.unwrap().op
+        else {
+            panic!("expected WriteMultiFileParquet");
+        };
+
+        // THEN: physical settings retain presence alongside the schema, path, naming and
+        // statistics.
+        assert_eq!(proto.compression_codec, codec.map(|(_, value)| value));
+        assert_eq!(proto.data_page_format, format.map(|(_, value)| value));
+        assert_eq!(proto.write_schema, Some(schema.as_ref().into()));
+        assert_eq!(proto.base_url, base_url.as_str());
+        assert_eq!(FileNamer::try_from(proto.file_namer.unwrap())?, file_namer);
+        assert_eq!(proto.output_schema, Some((&output_schema).into()));
+        assert_eq!(proto.stats_agg.len(), 1);
+        assert_eq!(proto.stats_agg[0].name, "count");
+        assert_eq!(proto.stats_agg[0].agg, Some((&Agg::CountStar).into()));
+        let stats_wire = proto_plan::WriteMultiFileParquetNode {
+            stats_agg: proto.stats_agg,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert_eq!(stats_wire[0], 0x42);
         Ok(())
     }
 
@@ -1926,7 +2138,7 @@ mod tests {
         #[case] base_url: Url,
         #[case] expected_base_url: &str,
         #[case] dv_column: Option<ColumnName>,
-    ) -> KernelResult<()> {
+    ) -> crate::Result<()> {
         let expect_dv_column = dv_column.is_some();
         let node = DynamicScan::try_new(
             &sample_dynamic_scan_input_schema(),
@@ -2008,6 +2220,7 @@ mod tests {
     #[case(Agg::first_non_null(column_name!("a")), "first_non_null")]
     #[case(Agg::min_non_null_by(column_name!("a"), column_name!("s"), column_name!("k")), "min_non_null_by")]
     #[case(Agg::max_non_null_by(column_name!("a"), column_name!("s"), column_name!("k")), "max_non_null_by")]
+    #[case(Agg::collect_list(column_name!("a"), 3), "collect_list")]
     fn from_agg(#[case] agg: Agg, #[case] expected: &str) {
         use proto_plan::agg::Func;
         let proto = proto_plan::Agg::from(&agg);
@@ -2023,6 +2236,11 @@ mod tests {
             }
             Func::MinNonNullBy(_) => "min_non_null_by",
             Func::MaxNonNullBy(_) => "max_non_null_by",
+            Func::CollectList(agg) => {
+                assert_eq!(agg.value.unwrap().path, ["a"]);
+                assert_eq!(agg.limit, 3);
+                "collect_list"
+            }
         };
         assert_eq!(kind, expected);
     }
@@ -2638,6 +2856,10 @@ mod tests {
     #[case(Scalar::Boolean(true), "boolean")]
     #[case(Scalar::Timestamp(9), "timestamp")]
     #[case(Scalar::TimestampNtz(9), "timestamp_ntz")]
+    #[case(
+        Scalar::interval_year_month(24, IntervalYearToMonthType::IntervalYear).unwrap(),
+        "interval_year_month"
+    )]
     #[case(Scalar::Date(9), "date")]
     #[case(Scalar::Binary(vec![1, 2, 3]), "binary")]
     #[case(
@@ -2683,7 +2905,7 @@ mod tests {
             Value::Boolean(_) => "boolean",
             Value::Timestamp(_) => "timestamp",
             Value::TimestampNtz(_) => "timestamp_ntz",
-            Value::IntervalYearMonth(_) => "interval_year_month",
+            Value::IntervalYearMonthData(_) => "interval_year_month",
             Value::IntervalDayTime(_) => "interval_day_time",
             Value::Date(_) => "date",
             Value::Binary(_) => "binary",
@@ -2697,22 +2919,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case(
-        Scalar::interval_year_month(30, IntervalYearToMonthType::IntervalYearToMonth).unwrap(),
-        proto_expr::scalar::Value::IntervalYearMonth(30)
-    )]
-    #[case(
-        Scalar::interval_year_month(24, IntervalYearToMonthType::IntervalYear).unwrap(),
-        proto_expr::scalar::Value::IntervalYearMonth(24)
-    )]
-    #[case(
-        Scalar::interval_year_month(30, IntervalYearToMonthType::IntervalMonth).unwrap(),
-        proto_expr::scalar::Value::IntervalYearMonth(30)
-    )]
-    #[case(
-        Scalar::interval_year_month(i32::MIN, IntervalYearToMonthType::IntervalYearToMonth).unwrap(),
-        proto_expr::scalar::Value::IntervalYearMonth(i32::MIN)
-    )]
     #[case(
         Scalar::interval_day_time(-5, IntervalDayToSecondType::IntervalDayToSecond).unwrap(),
         proto_expr::scalar::Value::IntervalDayTime(-5)
@@ -2729,7 +2935,7 @@ mod tests {
         Scalar::interval_day_time(93_600_000_000, IntervalDayToSecondType::IntervalDayToHour).unwrap(),
         proto_expr::scalar::Value::IntervalDayTime(93_600_000_000)
     )]
-    fn from_interval_scalar_preserves_payload(
+    fn from_interval_day_time_scalar_preserves_payload(
         #[case] scalar: Scalar,
         #[case] expected: proto_expr::scalar::Value,
     ) {
@@ -2737,17 +2943,47 @@ mod tests {
     }
 
     #[rstest]
+    #[case::year(
+        24,
+        IntervalYearToMonthType::IntervalYear,
+        proto_schema::IntervalYearToMonthKind::IntervalYear
+    )]
+    #[case::month(
+        -13,
+        IntervalYearToMonthType::IntervalMonth,
+        proto_schema::IntervalYearToMonthKind::IntervalMonth
+    )]
+    #[case::year_to_month(
+        i32::MIN,
+        IntervalYearToMonthType::IntervalYearToMonth,
+        proto_schema::IntervalYearToMonthKind::IntervalYearToMonth
+    )]
+    fn from_interval_year_month_scalar_preserves_payload_and_qualifier(
+        #[case] months: i32,
+        #[case] qualifier: IntervalYearToMonthType,
+        #[case] expected_kind: proto_schema::IntervalYearToMonthKind,
+    ) {
+        let proto = scalar_value_of(Scalar::interval_year_month(months, qualifier).unwrap());
+        let proto_expr::scalar::Value::IntervalYearMonthData(data) = proto else {
+            panic!("expected interval year-month data");
+        };
+
+        assert_eq!(data.months, months);
+        assert_eq!(data.interval_type.unwrap().kind, expected_kind as i32);
+    }
+
+    #[rstest]
     #[case(IntervalYearToMonthType::IntervalYear)]
     #[case(IntervalYearToMonthType::IntervalMonth)]
     #[case(IntervalYearToMonthType::IntervalYearToMonth)]
-    fn from_interval_year_month_null_encodes_generic_type(#[case] dtype: IntervalYearToMonthType) {
+    fn from_interval_year_month_null_preserves_qualifier(#[case] dtype: IntervalYearToMonthType) {
         let scalar = Scalar::Null(DataType::interval_year_month(dtype));
         let proto_expr::scalar::Value::Null(data_type) = scalar_value_of(scalar) else {
             panic!("expected a null scalar");
         };
 
         let decoded = DataType::try_from(data_type).unwrap();
-        assert_eq!(decoded, DataType::INTERVAL_YEAR_MONTH);
+        assert_eq!(decoded, DataType::interval_year_month(dtype));
     }
 
     #[rstest]
@@ -2941,18 +3177,6 @@ mod tests {
     )]
     #[case(PrimitiveType::Void, proto_schema::SimplePrimitiveType::Void)]
     #[case(
-        PrimitiveType::interval_year_month(IntervalYearToMonthType::IntervalYearToMonth),
-        proto_schema::SimplePrimitiveType::IntervalYearMonth
-    )]
-    #[case(
-        PrimitiveType::interval_year_month(IntervalYearToMonthType::IntervalYear),
-        proto_schema::SimplePrimitiveType::IntervalYearMonth
-    )]
-    #[case(
-        PrimitiveType::interval_year_month(IntervalYearToMonthType::IntervalMonth),
-        proto_schema::SimplePrimitiveType::IntervalYearMonth
-    )]
-    #[case(
         PrimitiveType::interval_day_time(IntervalDayToSecondType::IntervalDayToSecond),
         proto_schema::SimplePrimitiveType::IntervalDayTime
     )]
@@ -2974,6 +3198,35 @@ mod tests {
             panic!("expected a simple primitive type");
         };
         assert_eq!(simple, expected as i32);
+    }
+
+    #[rstest]
+    #[case(
+        IntervalYearToMonthType::IntervalYear,
+        proto_schema::IntervalYearToMonthKind::IntervalYear
+    )]
+    #[case(
+        IntervalYearToMonthType::IntervalMonth,
+        proto_schema::IntervalYearToMonthKind::IntervalMonth
+    )]
+    #[case(
+        IntervalYearToMonthType::IntervalYearToMonth,
+        proto_schema::IntervalYearToMonthKind::IntervalYearToMonth
+    )]
+    fn from_interval_year_month_primitive_type(
+        #[case] qualifier: IntervalYearToMonthType,
+        #[case] expected_kind: proto_schema::IntervalYearToMonthKind,
+    ) {
+        let primitive = PrimitiveType::interval_year_month(qualifier);
+        let encoded = proto_schema::PrimitiveType::from(&primitive);
+        let Some(proto_schema::primitive_type::Kind::IntervalYearMonth(interval_type)) =
+            encoded.kind.as_ref()
+        else {
+            panic!("expected an interval year-month primitive type");
+        };
+
+        assert_eq!(interval_type.kind, expected_kind as i32);
+        assert_eq!(PrimitiveType::try_from(encoded).unwrap(), primitive);
     }
 
     #[test]
@@ -3203,6 +3456,16 @@ mod tests {
         assert_schema_round_trips(schema);
     }
 
+    #[test]
+    fn round_trip_year_month_schema_qualifiers() {
+        let schema = schema! {
+            nullable "year": (DataType::interval_year_month(IntervalYearToMonthType::IntervalYear)),
+            nullable "month": (DataType::interval_year_month(IntervalYearToMonthType::IntervalMonth)),
+            nullable "year_to_month": (DataType::interval_year_month(IntervalYearToMonthType::IntervalYearToMonth)),
+        };
+        assert_schema_round_trips(schema);
+    }
+
     /// The proto `VariantType` is currently opaque, so any variant (even a shredded one)
     /// decodes to the canonical unshredded form rather than round-tripping its inner struct.
     #[test]
@@ -3256,6 +3519,12 @@ mod tests {
         )))
     }
 
+    fn interval_year_month_data_type(kind: i32) -> proto_schema::DataType {
+        primitive_data_type(Some(proto_schema::primitive_type::Kind::IntervalYearMonth(
+            proto_schema::IntervalYearMonthType { kind },
+        )))
+    }
+
     #[rstest]
     #[case::missing_data_type_kind(proto_schema::DataType { kind: None })]
     #[case::missing_primitive_kind(primitive_data_type(None))]
@@ -3263,6 +3532,12 @@ mod tests {
         proto_schema::SimplePrimitiveType::Unspecified as i32
     ))]
     #[case::unknown_primitive(simple_primitive_data_type(9999))]
+    #[case::legacy_interval_year_month_tag(simple_primitive_data_type(14))]
+    #[case::interval_year_month_unspecified(interval_year_month_data_type(
+        proto_schema::IntervalYearToMonthKind::Unspecified as i32
+    ))]
+    #[case::interval_year_month_negative_kind(interval_year_month_data_type(-1))]
+    #[case::interval_year_month_unknown_kind(interval_year_month_data_type(999))]
     #[case::decimal_zero_precision(decimal_data_type(0, 0))]
     #[case::decimal_precision_too_large(decimal_data_type(39, 0))]
     #[case::decimal_scale_exceeds_precision(decimal_data_type(5, 6))]

@@ -74,6 +74,7 @@ use delta_kernel::schema::{
 };
 use delta_kernel::snapshot::ChecksumWriteResult;
 use delta_kernel::table_features::TableFeature;
+use delta_kernel::transaction::Imperative;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Engine, KernelResult, Result, Snapshot};
@@ -83,6 +84,7 @@ use delta_kernel_default_engine::executor::tokio::{
 };
 use delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
 
+use crate::TransactionTestHelper;
 use crate::log_compaction::write_compaction_from_commits;
 
 // ===========================================================================
@@ -1312,11 +1314,16 @@ impl TestTableBuilder {
     /// Panics if [`LastCheckpointHintState::Stale`] is paired with fewer than two
     /// checkpoints.
     pub fn build(self) -> Result<TestTable> {
-        validate_log_state(&self.log_state);
-        block_on_sync(|| self.build_async())
+        self.build_in(&Imperative::default())
     }
 
-    async fn build_async(self) -> Result<TestTable> {
+    /// Builds the table using the selected mode for the create transaction and every data commit.
+    pub fn build_in(self, helper: &impl TransactionTestHelper) -> Result<TestTable> {
+        validate_log_state(&self.log_state);
+        block_on_sync(|| self.build_async(helper))
+    }
+
+    async fn build_async(self, helper: &impl TransactionTestHelper) -> Result<TestTable> {
         let store: Arc<DynObjectStore> = Arc::new(InMemory::new());
         let table_root = "memory:///";
         let executor = Arc::new(TokioMultiThreadExecutor::new(
@@ -1376,10 +1383,13 @@ impl TestTableBuilder {
         // and restore them at the end.
         let mut stale_hint_bytes: Option<Vec<u8>> = None;
 
-        let mut snapshot = builder
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-            .commit(engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+        let mut snapshot = {
+            let create_state = helper.new_state(Some(store.clone()));
+            let txn = helper.build_txn(builder, engine.as_ref())?;
+            helper
+                .commit(txn, engine.as_ref(), &FileSystemCommitter, &create_state)?
+                .unwrap_post_commit_snapshot()
+        };
 
         let crcs_at = self.log_state.crcs_at();
         if crcs_at.contains(&0) {
@@ -1396,15 +1406,15 @@ impl TestTableBuilder {
         let latest = self.log_state.latest_version();
         for v in 1..=latest {
             snapshot = write_data_commit(
-                snapshot.clone(),
+                helper,
+                snapshot,
                 &engine,
                 self.num_data_files,
                 self.rows_per_file,
                 &self.partition_columns,
                 v,
             )
-            .await?
-            .unwrap_post_commit_snapshot();
+            .await?;
             if crcs_at.contains(&v) {
                 write_crc(&snapshot, engine.as_ref())?;
             }
@@ -1496,24 +1506,20 @@ fn write_crc(snapshot: &Arc<Snapshot>, engine: &dyn Engine) -> Result<()> {
 /// so their data matches the declared partition value; all other nullable columns
 /// (including clustering columns, which kernel permits to be null) get sparse nulls.
 async fn write_data_commit<E: TaskExecutor>(
+    helper: &impl TransactionTestHelper,
     snapshot: Arc<Snapshot>,
     engine: &DefaultEngine<E>,
     num_files: usize,
     rows_per_file: usize,
     partition_columns: &[String],
     version: u64,
-) -> Result<delta_kernel::transaction::CommitResult> {
+) -> Result<Arc<Snapshot>> {
     let logical_schema = snapshot.schema().clone();
     let arrow_schema: ArrowSchema = TryFromKernel::try_from_kernel(logical_schema.as_ref())
         .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
 
-    let mut txn = snapshot
-        .update_table(
-            delta_kernel::transaction::UpdateTableOperation::Write,
-            "test-utils",
-            true,
-        )
-        .build(engine, Box::new(FileSystemCommitter::new()))?;
+    let state = helper.new_state(engine.get_object_store_for_url(snapshot.table_root()));
+    let mut txn = crate::begin_transaction(helper, snapshot, engine)?;
     let write_state = txn.write_state()?;
 
     let partition_set: HashSet<&str> = partition_columns.iter().map(String::as_str).collect();
@@ -1560,10 +1566,12 @@ async fn write_data_commit<E: TaskExecutor>(
         let add_files = engine
             .write_parquet(&ArrowEngineData::new(batch), &write_context)
             .await?;
-        txn.add_files(add_files);
+        helper.stage_file_additions(&mut txn, add_files, &state)?;
     }
 
-    txn.commit(engine)
+    Ok(helper
+        .commit(txn, engine, &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot())
 }
 
 /// Generate a single column of data based on its Arrow type.
@@ -1683,9 +1691,8 @@ fn with_sparse_nulls(array: ArrayRef, every_nth: usize) -> ArrayRef {
 
 /// A built test table backed by an in-memory object store.
 ///
-/// Exposes only the store and table root URL. Does NOT expose kernel types like
-/// `Snapshot` or `Engine` -- the test creates those from its own kernel imports.
-/// This avoids type mismatches between the test crate's kernel and test_utils's kernel.
+/// Use [`Self::engine`] to access the table from integration tests. Kernel unit tests should
+/// construct an engine from [`Self::store`] using their own kernel types.
 pub struct TestTable {
     store: Arc<DynObjectStore>,
     table_root: String,
@@ -1973,6 +1980,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::test_all_txn_modes;
 
     #[test]
     fn test_basic_build() -> delta_kernel::Result<()> {
@@ -1998,11 +2006,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_commits_only() -> delta_kernel::Result<()> {
+    #[rstest_reuse::apply(test_all_txn_modes)]
+    fn test_commits_only(helper: impl TransactionTestHelper) -> delta_kernel::Result<()> {
         let table = TestTableBuilder::new()
             .with_log_state(LogState::with_latest_version(2))
-            .build()?;
+            .build_in(&helper)?;
         let engine = table.engine();
         let snap = Snapshot::builder_for(table.table_root()).build(&engine)?;
         assert_eq!(snap.version(), 2);
@@ -2315,19 +2323,23 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_scan_with_data() -> delta_kernel::Result<()> {
+    #[rstest_reuse::apply(test_all_txn_modes)]
+    fn test_scan_with_data(helper: impl TransactionTestHelper) -> delta_kernel::Result<()> {
+        // GIVEN: Each data commit stages two independent Parquet writes.
         let table = TestTableBuilder::new()
-            .with_log_state(LogState::with_latest_version(1))
-            .with_data(2, 5)
-            .build()?;
-        let engine: Arc<dyn delta_kernel::Engine> =
-            Arc::new(DefaultEngineBuilder::new(table.store().clone()).build());
+            .with_log_state(LogState::with_latest_version(2))
+            .with_data(2 /* files_per_commit */, 5 /* rows_per_file */)
+            .build_in(&helper)?;
+        let engine = Arc::new(table.engine());
+
+        // WHEN: A fresh snapshot reads the table after the staging executors have been dropped.
         let snap = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
         let scan = snap.scan_builder().build()?;
         let batches = crate::read_scan(&scan, engine)?;
+
+        // THEN: Both writes from each commit are visible.
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total, 10);
+        assert_eq!(total, 20);
         Ok(())
     }
 

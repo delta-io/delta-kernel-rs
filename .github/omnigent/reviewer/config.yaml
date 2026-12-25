@@ -10,6 +10,10 @@ description: >-
 skills: none
 tool_groups:
   projects: false
+  scheduled_tasks: false
+  agent_discovery: false
+  comments: false
+  policies: false
 
 # The orchestrator brain runs on the claude-sdk harness against the configured
 # gateway (see ~/.omnigent/config.yaml written by the workflow). It only plans,
@@ -58,6 +62,9 @@ guardrails:
         path: omnigent.policies.builtins.orchestration.headless_subagent_purpose_guard
         arguments:
           allowed_purposes: [review, explore, search]
+    validate_reviewer_result:
+      type: function
+      function: reviewer_result.validate_reviewer_result
     # See "How a subagent task message is assembled" in README.md. Keep this hook last because
     # later policies cannot recognize a rewritten dispatch without its tool name.
     append_child_task_body:
@@ -67,6 +74,9 @@ guardrails:
         arguments:
           pr_data_path: /tmp/child_task_pr_data.md
           root_guidance_path: /tmp/child_task_root_guidance.md
+          scope_path: /tmp/review_scope.json
+          full_diff_path: /tmp/pr_diff.txt
+          title_verification_agent: docs-reviewer
           root_guidance_agents:
             - maintainer-claude-reviewer
             - maintainer-codex-reviewer

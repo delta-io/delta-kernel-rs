@@ -28,15 +28,17 @@ use futures::TryStreamExt;
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
+use test_utils::rstest_reuse::apply;
 use test_utils::table_builder::{FeatureSet, LogState, TestTable, TestTableBuilder};
 use test_utils::{
-    CapturingReporter, assert_result_error_with_message, install_thread_local_metrics_reporter,
+    CapturingReporter, TransactionTestHelper, assert_result_error_with_message,
+    install_thread_local_metrics_reporter, test_all_txn_modes,
 };
 use url::Url;
 
 use crate::common::write_utils::get_scan_files;
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::default_v1(false, None, CheckpointWriteMode::V1, 0)]
 #[case::explicit_v1(false, Some(CheckpointSpec::V1), CheckpointWriteMode::V1, 0)]
 #[case::default_v2(true, None, CheckpointWriteMode::V2WithoutSidecars, 0)]
@@ -56,6 +58,7 @@ use crate::common::write_utils::get_scan_files;
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
+    helper: impl TransactionTestHelper,
     #[case] v2: bool,
     #[case] spec: Option<CheckpointSpec>,
     #[case] mode: CheckpointWriteMode,
@@ -75,7 +78,8 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
                 .maybe_with_checkpoint_at(previous_checkpoint.then_some(1)),
         )
         .with_data(1, 1)
-        .build()?;
+        .build_in(&helper)?;
+    let state = helper.new_state(Some(table.store().clone()));
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let engine = checkpoint_engine(&table, batch_size);
@@ -83,14 +87,15 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
         .at_version(1)
         .build(engine.as_ref())?;
     let snapshot = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
-    let mut transaction = snapshot
-        .update_table(UpdateTableOperation::Write, "checkpoint-metrics-test", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    let mut transaction = helper.build_txn(
+        snapshot.update_table(UpdateTableOperation::Write, "checkpoint-metrics-test", true),
+        engine.as_ref(),
+    )?;
     for files in get_scan_files(first_data, engine.as_ref())? {
-        transaction.remove_files(files);
+        helper.stage_file_removals(&mut transaction, files, &state)?;
     }
-    let snapshot = transaction
-        .commit(engine.as_ref())?
+    let snapshot = helper
+        .commit(transaction, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
 
     let (result, checkpointed) = snapshot.checkpoint(engine.as_ref(), spec.as_ref())?;
@@ -194,11 +199,14 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sidecar_mode_with_no_file_actions_reports_zero_sidecars() -> delta_kernel::Result<()> {
+async fn sidecar_mode_with_no_file_actions_reports_zero_sidecars(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let table = TestTableBuilder::new()
         .with_features(FeatureSet::new().v2_checkpoint())
-        .build()?;
+        .build_in(&helper)?;
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let engine = checkpoint_engine(&table, 1);
@@ -229,7 +237,7 @@ async fn sidecar_mode_with_no_file_actions_reports_zero_sidecars() -> delta_kern
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::v2_not_enabled(false, CheckpointSpec::V2(V2CheckpointConfig::NoSidecar))]
 #[case::v1_on_v2_table(true, CheckpointSpec::V1)]
 #[case::zero_sidecar_hint(
@@ -240,6 +248,7 @@ async fn sidecar_mode_with_no_file_actions_reports_zero_sidecars() -> delta_kern
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_checkpoint_spec_reports_error_without_selecting_mode(
+    helper: impl TransactionTestHelper,
     #[case] v2: bool,
     #[case] spec: CheckpointSpec,
 ) -> delta_kernel::Result<()> {
@@ -249,7 +258,7 @@ async fn invalid_checkpoint_spec_reports_error_without_selecting_mode(
         } else {
             FeatureSet::empty()
         })
-        .build()?;
+        .build_in(&helper)?;
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let engine = checkpoint_engine(&table, 1);
@@ -270,14 +279,15 @@ async fn invalid_checkpoint_spec_reports_error_without_selecting_mode(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_duration_includes_data_writes_and_excludes_hint_writes(
+    helper: impl TransactionTestHelper,
     #[values(false, true)] fail_hint: bool,
 ) -> delta_kernel::Result<()> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(1))
-        .build()?;
+        .build_in(&helper)?;
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let checkpoint_delay = Duration::from_millis(20);
@@ -336,13 +346,14 @@ async fn checkpoint_duration_includes_data_writes_and_excludes_hint_writes(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::complete(false, None)]
 #[case::setup_failure(true, None)]
 #[case::first_pull_failure(false, Some(0))]
 #[case::partial_input_failure(false, Some(1))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
+    helper: impl TransactionTestHelper,
     #[values(false, true)] sidecars: bool,
     #[case] fail_setup: bool,
     #[case] fail_after: Option<usize>,
@@ -350,7 +361,7 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
     let table = TestTableBuilder::new()
         .with_features(FeatureSet::new().v2_checkpoint())
         .with_log_state(LogState::with_latest_version(1))
-        .build()?;
+        .build_in(&helper)?;
     let inner = checkpoint_engine(&table, 1);
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -425,14 +436,15 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::write_error(InjectedWriteError::Generic)]
 #[case::already_exists(InjectedWriteError::AlreadyExists)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_write_errors_preserve_mode_and_duration(
+    helper: impl TransactionTestHelper,
     #[case] error: InjectedWriteError,
 ) -> delta_kernel::Result<()> {
-    let table = TestTableBuilder::new().build()?;
+    let table = TestTableBuilder::new().build_in(&helper)?;
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let delay = Duration::from_millis(20);
@@ -472,12 +484,14 @@ async fn checkpoint_write_errors_preserve_mode_and_duration(
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_with_newer_hint_reports_written_without_publishing_hint()
--> delta_kernel::Result<()> {
+async fn checkpoint_with_newer_hint_reports_written_without_publishing_hint(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(2).with_checkpoint_at([2]))
-        .build()?;
+        .build_in(&helper)?;
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let engine = ControlledCheckpointEngine::new(
@@ -511,13 +525,14 @@ async fn checkpoint_with_newer_hint_reports_written_without_publishing_hint()
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::complete(false, None)]
 #[case::setup_failure(true, None)]
 #[case::first_pull_failure(false, Some(0))]
 #[case::partial_input_failure(false, Some(1))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn previous_checkpoint_input_timing_includes_setup_and_pulls(
+    helper: impl TransactionTestHelper,
     #[values(false, true)] sidecars: bool,
     #[case] fail_setup: bool,
     #[case] fail_after: Option<usize>,
@@ -534,7 +549,7 @@ async fn previous_checkpoint_input_timing_includes_setup_and_pulls(
                 .with_sidecars_if_enabled(Some(1)),
         )
         .with_data(1, 1)
-        .build()?;
+        .build_in(&helper)?;
     let inner = checkpoint_engine(&table, 1);
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -575,13 +590,14 @@ async fn previous_checkpoint_input_timing_includes_setup_and_pulls(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::fourth_sidecar(4, InjectedWriteError::Generic, false)]
 #[case::uploaded_but_failed(4, InjectedWriteError::Generic, true)]
 #[case::main_checkpoint(5, InjectedWriteError::Generic, false)]
 #[case::already_exists(4, InjectedWriteError::AlreadyExists, false)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_retains_successful_sidecar_output_after_write_failure(
+    helper: impl TransactionTestHelper,
     #[case] fail_at: usize,
     #[case] error: InjectedWriteError,
     #[case] write_before_error: bool,
@@ -590,7 +606,7 @@ async fn checkpoint_retains_successful_sidecar_output_after_write_failure(
         .with_features(FeatureSet::new().v2_checkpoint())
         .with_log_state(LogState::with_latest_version(4))
         .with_data(1, 1)
-        .build()?;
+        .build_in(&helper)?;
     let inner = checkpoint_engine(&table, 1);
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -658,12 +674,13 @@ async fn checkpoint_retains_successful_sidecar_output_after_write_failure(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::complete(None)]
 #[case::head_failure(Some(InjectedVerificationError::Head))]
 #[case::size_mismatch(Some(InjectedVerificationError::SizeMismatch))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_output_includes_writes_before_verification_failure(
+    helper: impl TransactionTestHelper,
     #[values(false, true)] sidecars: bool,
     #[case] error: Option<InjectedVerificationError>,
 ) -> delta_kernel::Result<()> {
@@ -671,7 +688,7 @@ async fn checkpoint_output_includes_writes_before_verification_failure(
         .with_features(FeatureSet::new().v2_checkpoint())
         .with_log_state(LogState::with_latest_version(3))
         .with_data(1, 1)
-        .build()?;
+        .build_in(&helper)?;
     let inner = checkpoint_engine(&table, 1);
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -738,11 +755,13 @@ async fn checkpoint_output_includes_writes_before_verification_failure(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn json_checkpoint_input_is_accounted_by_source_role(
+    helper: impl TransactionTestHelper,
     #[values(false, true)] fail_setup: bool,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let name = "v2-checkpoints-json-with-sidecars";
     let test_dir = test_utils::load_test_data("tests/data", name).unwrap();
     let table_root =
@@ -751,10 +770,12 @@ async fn json_checkpoint_input_is_accounted_by_source_role(
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let snapshot = Snapshot::builder_for(table_root).build(inner.as_ref())?;
-    let snapshot = snapshot
-        .update_table(UpdateTableOperation::Write, "checkpoint-metrics-test", true)
-        .build(inner.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(inner.as_ref())?
+    let txn = helper.build_txn(
+        snapshot.update_table(UpdateTableOperation::Write, "checkpoint-metrics-test", true),
+        inner.as_ref(),
+    )?;
+    let snapshot = helper
+        .commit(txn, inner.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
     let mut engine =
         ControlledCheckpointEngine::new(inner, Duration::ZERO, None, Duration::ZERO, false);

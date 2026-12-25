@@ -2,8 +2,13 @@
 
 use std::sync::Arc;
 
+use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::schema::{DataType, schema_ref};
-use test_utils::load_and_begin_transaction_with;
+use test_utils::rstest_reuse::apply;
+use test_utils::{
+    TransactionTestHelper, load_and_begin_transaction_with, test_all_txn_modes,
+    write_batch_to_table,
+};
 
 mod supported {
     use std::collections::HashMap;
@@ -14,14 +19,12 @@ mod supported {
     };
     use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
     use delta_kernel::arrow::record_batch::RecordBatch;
-    use delta_kernel::committer::FileSystemCommitter;
     use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
     use delta_kernel::engine::arrow_data::ArrowEngineData;
     use delta_kernel::transaction::create_table::create_table as create_table_transaction;
     use rstest::rstest;
     use test_utils::{
         get_column, read_actions_from_commit, test_read, test_table_setup, test_table_setup_mt,
-        write_batch_to_table,
     };
 
     use super::*;
@@ -31,7 +34,7 @@ mod supported {
     /// Unpartitioned blind-append round-trip for both interval families, covering null / zero /
     /// negative values in a nested schema. Also verifies that ordinary columns retain their full
     /// statistics while the interval column gets only `nullCount`.
-    #[rstest]
+    #[apply(test_all_txn_modes)]
     #[case::year_month(
         DataType::INTERVAL_YEAR_MONTH,
         Arc::new(Int32Array::from(vec![Some(0), Some(30), None, Some(-18)])) as ArrayRef,
@@ -42,9 +45,11 @@ mod supported {
     )]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_append_interval_roundtrip(
+        helper: impl TransactionTestHelper,
         #[case] interval: DataType,
         #[case] column: ArrayRef,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let state = helper.new_state(None);
         let schema = schema_ref! {
             not_null "id": LONG,
             nullable "nested": {
@@ -54,14 +59,18 @@ mod supported {
         };
 
         let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
-        let snapshot = create_table_transaction(&table_path, schema.clone(), "Test/1.0", true)
-            .with_table_properties([("delta.checkpoint.writeStatsAsStruct", "true")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-            .commit(engine.as_ref())?
+        let txn = helper.build_txn(
+            create_table_transaction(&table_path, schema.clone(), "Test/1.0", true)
+                .with_table_properties([("delta.checkpoint.writeStatsAsStruct", "true")]),
+            engine.as_ref(),
+        )?;
+        let snapshot = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
             .unwrap_post_commit_snapshot();
         let table_url = snapshot.table_root().clone();
 
         let mut txn = load_and_begin_transaction_with(
+            &helper,
             table_url.clone(),
             engine.as_ref(),
             delta_kernel::transaction::UpdateTableOperation::Write,
@@ -95,8 +104,10 @@ mod supported {
         let add_files_metadata = engine
             .write_parquet(&ArrowEngineData::new(data.clone()), &write_context)
             .await?;
-        txn.add_files(add_files_metadata);
-        let snapshot = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+        helper.stage_file_additions(&mut txn, add_files_metadata, &state)?;
+        let snapshot = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+            .unwrap_post_commit_snapshot();
 
         let add_actions = read_actions_from_commit(&table_url, 1, "add")?;
         let add = &add_actions[0];
@@ -189,15 +200,17 @@ mod supported {
     }
 
     /// Interval columns omitted by the configured stats selection produce no statistics.
-    #[rstest]
+    #[apply(test_all_txn_modes)]
     #[case::stats_columns("delta.dataSkippingStatsColumns", "value")]
     #[case::num_indexed_cols("delta.dataSkippingNumIndexedCols", "1")]
     #[tokio::test]
     async fn test_interval_stats_excluded_by_column_selection(
+        helper: impl TransactionTestHelper,
         #[values(DataType::INTERVAL_YEAR_MONTH, DataType::INTERVAL_DAY_TIME)] interval: DataType,
         #[case] property_name: &str,
         #[case] property_value: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let state = helper.new_state(None);
         let schema = schema_ref! {
             not_null "value": LONG,
             nullable "iv": (interval.clone()),
@@ -209,10 +222,13 @@ mod supported {
         };
 
         let (_temp_dir, table_path, engine) = test_table_setup()?;
-        let snapshot = create_table_transaction(&table_path, schema.clone(), "Test/1.0", true)
-            .with_table_properties([(property_name, property_value)])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-            .commit(engine.as_ref())?
+        let txn = helper.build_txn(
+            create_table_transaction(&table_path, schema.clone(), "Test/1.0", true)
+                .with_table_properties([(property_name, property_value)]),
+            engine.as_ref(),
+        )?;
+        let snapshot = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
             .unwrap_post_commit_snapshot();
 
         let arrow_schema: ArrowSchema = schema.as_ref().try_into_arrow()?;
@@ -223,7 +239,8 @@ mod supported {
                 interval_column,
             ],
         )?;
-        let _ = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+        let _ = write_batch_to_table(&helper, &snapshot, engine.as_ref(), batch, HashMap::new())
+            .await?;
 
         let add_actions = read_actions_from_commit(snapshot.table_root(), 1, "add")?;
         let stats: serde_json::Value = serde_json::from_str(

@@ -9,19 +9,25 @@ use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::expressions::Scalar;
 use delta_kernel::schema::schema_ref;
-use delta_kernel::transaction::CommitResult;
 use delta_kernel::transaction::create_table::create_table as create_table_txn;
 use delta_kernel::{KernelError, Snapshot};
+use rstest::rstest;
 use tempfile::tempdir;
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    begin_transaction_with, create_default_engine, setup_test_tables, write_batch_to_table,
+    TransactionTestHelper, begin_transaction_with, create_default_engine, setup_test_tables,
+    test_all_txn_modes, write_batch_to_table,
 };
 use url::Url;
 
 use crate::common::write_utils::get_simple_int_schema;
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_post_commit_snapshot_create_then_insert() -> delta_kernel::Result<()> {
+async fn test_post_commit_snapshot_create_then_insert(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let _ = tracing_subscriber::fmt::try_init();
 
     let temp_dir = tempdir().unwrap();
@@ -29,35 +35,32 @@ async fn test_post_commit_snapshot_create_then_insert() -> delta_kernel::Result<
     let engine = create_default_engine(&table_url)?;
     let schema = get_simple_int_schema();
 
-    // Create table and verify post_commit_snapshot
-    let create_result =
-        create_table_txn(table_url.as_str(), schema, env!("CARGO_PKG_VERSION"), true)
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-            .commit(engine.as_ref())?;
+    // WHEN: Create the table and inspect the commit result.
+    let txn = helper.build_txn(
+        create_table_txn(table_url.as_str(), schema, env!("CARGO_PKG_VERSION"), true),
+        engine.as_ref(),
+    )?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_committed();
 
-    let mut current_snapshot = match create_result {
-        CommitResult::Committed(committed) => {
-            assert_eq!(committed.commit_version(), 0);
-            // CREATE TABLE is the first commit: 1 commit since last checkpoint/compaction
-            assert_eq!(committed.post_commit_stats().commits_since_checkpoint, 1);
-            assert_eq!(
-                committed.post_commit_stats().commits_since_log_compaction,
-                1
-            );
-            let post_snapshot = committed
-                .post_commit_snapshot()
-                .expect("should have post_commit_snapshot");
-            assert_eq!(post_snapshot.version(), 0);
-            post_snapshot.clone()
-        }
-        _ => panic!("Create should succeed"),
-    };
+    // THEN: Version zero starts both maintenance counters at one.
+    assert_eq!(committed.commit_version(), 0);
+    assert_eq!(committed.post_commit_stats().commits_since_checkpoint, 1);
+    assert_eq!(
+        committed.post_commit_stats().commits_since_log_compaction,
+        1
+    );
+    let mut current_snapshot = committed
+        .post_commit_snapshot()
+        .expect("commit must return its snapshot")
+        .clone();
+    assert_eq!(current_snapshot.version(), 0);
 
-    // Do 10 inserts and verify post_commit_snapshot for each
-    for i in 1..11 {
-        let base_version = current_snapshot.version();
-
+    // WHEN: Chain writes from each committed version.
+    for _ in 1..=10 {
         let txn = begin_transaction_with(
+            &helper,
             current_snapshot.clone(),
             engine.as_ref(),
             delta_kernel::transaction::UpdateTableOperation::Write,
@@ -66,28 +69,30 @@ async fn test_post_commit_snapshot_create_then_insert() -> delta_kernel::Result<
             |builder| builder,
         )?;
 
-        match txn.commit(engine.as_ref())? {
-            CommitResult::Committed(committed) => {
-                let post_snapshot = committed
-                    .post_commit_snapshot()
-                    .expect("should have post_commit_snapshot");
+        let committed = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+            .unwrap_committed();
+        let next_snapshot = committed
+            .post_commit_snapshot()
+            .expect("commit must return its snapshot")
+            .clone();
 
-                assert_eq!(post_snapshot.version(), base_version + 1);
-                assert_eq!(post_snapshot.version(), committed.commit_version());
-                assert_eq!(post_snapshot.schema(), current_snapshot.schema());
-                assert_eq!(post_snapshot.table_root(), current_snapshot.table_root());
-
-                current_snapshot = post_snapshot.clone();
-            }
-            _ => panic!("Commit {i} should succeed"),
-        }
+        // THEN: The new version retains the table schema and location.
+        assert_eq!(next_snapshot.version(), current_snapshot.version() + 1);
+        assert_eq!(next_snapshot.version(), committed.commit_version());
+        assert_eq!(next_snapshot.schema(), current_snapshot.schema());
+        assert_eq!(next_snapshot.table_root(), current_snapshot.table_root());
+        current_snapshot = next_snapshot;
     }
 
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_write_parquet_succeed_with_logical_partition_names() -> delta_kernel::Result<()> {
+async fn test_write_parquet_succeed_with_logical_partition_names(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let schema = schema_ref! {
         nullable "id": INTEGER,
         nullable "letter": STRING,
@@ -118,6 +123,7 @@ async fn test_write_parquet_succeed_with_logical_partition_names() -> delta_kern
 
         // Pass partition values with logical name -- should succeed
         let result = write_batch_to_table(
+            &helper,
             &snapshot,
             &engine,
             batch,
@@ -132,9 +138,11 @@ async fn test_write_parquet_succeed_with_logical_partition_names() -> delta_kern
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_write_context_builder_rejects_partition_values_on_unpartitioned_table()
--> delta_kernel::Result<()> {
+async fn test_write_context_builder_rejects_partition_values_on_unpartitioned_table(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let schema = get_simple_int_schema();
 
     for (table_url, engine, _store, _table_name) in
@@ -142,6 +150,7 @@ async fn test_write_context_builder_rejects_partition_values_on_unpartitioned_ta
     {
         let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
         let txn = begin_transaction_with(
+            &helper,
             snapshot.clone(),
             &engine,
             delta_kernel::transaction::UpdateTableOperation::Write,

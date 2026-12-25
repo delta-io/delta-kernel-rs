@@ -11,10 +11,10 @@ use tracing_subscriber::layer::Context;
 
 use super::events::{
     CheckpointWriteSuccess, ChecksumWriteSuccess, CrcReadSuccess, DomainMetadataLoadSuccess,
-    JsonReadCompleted, LastCheckpointReadCompleted, LogSegmentLoadSuccess, MetricEvent,
-    ParquetReadCompleted, ProtocolMetadataLoadSuccess, PublishCompleted, STORAGE_SPAN,
-    ScanMetadataCompleted, SetTransactionLoadSuccess, SnapshotBuildSuccess,
-    TransactionCommitSuccess, storage_metric_from_attrs,
+    JsonReadCompleted, JsonWriteCompleted, LastCheckpointReadCompleted, LogSegmentLoadSuccess,
+    MetricEvent, ParquetReadCompleted, ParquetWriteCompleted, ProtocolMetadataLoadSuccess,
+    PublishCompleted, STORAGE_SPAN, ScanMetadataCompleted, SetTransactionLoadSuccess,
+    SnapshotBuildSuccess, TransactionCommitSuccess, storage_metric_from_attrs,
 };
 use super::{DeclarativeCheckpointWriteReport, ScanPlanReport};
 
@@ -166,6 +166,12 @@ where
             )),
             ChecksumWriteSuccess::SPAN_NAME => Some(MetricEvent::ChecksumWriteSuccess(
                 ChecksumWriteSuccess::from_attrs(attrs),
+            )),
+            JsonWriteCompleted::SPAN_NAME => Some(MetricEvent::JsonWriteCompleted(
+                JsonWriteCompleted::from_attrs(attrs),
+            )),
+            ParquetWriteCompleted::SPAN_NAME => Some(MetricEvent::ParquetWriteCompleted(
+                ParquetWriteCompleted::from_attrs(attrs),
             )),
             JsonReadCompleted::SPAN_NAME => Some(MetricEvent::JsonReadCompleted(
                 JsonReadCompleted::from_attrs(attrs),
@@ -375,8 +381,8 @@ mod tests {
         DeclarativeCheckpointWriteOutcome, DeclarativeCheckpointWriteReport,
         LastCheckpointReadOutcome, MetadataPlanningReport, MetricContext, MetricEvent, MetricId,
         PublishOutcome, PublishPhaseOutcome, ReplayBase, ScanPlanOutcome, ScanPlanReport,
-        WithMetricsReporterLayer as _, emit_declarative_checkpoint_write_completed,
-        emit_scan_plan_completed,
+        StorageOp, WithMetricsReporterLayer as _, emit_declarative_checkpoint_write_completed,
+        emit_scan_plan_completed, emit_storage_span,
     };
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::schema_ref;
@@ -837,13 +843,32 @@ mod tests {
         }
     }
 
+    fn emit_list(id: MetricId, num_files: u64, _: u64) {
+        emit_storage_span(id, Duration::ZERO, StorageOp::List { num_files });
+    }
+
+    fn emit_read(id: MetricId, num_files: u64, bytes_read: u64) {
+        emit_storage_span(
+            id,
+            Duration::ZERO,
+            StorageOp::Read {
+                num_files,
+                bytes_read,
+            },
+        );
+    }
+
+    fn emit_copy(id: MetricId, _: u64, _: u64) {
+        emit_storage_span(id, Duration::ZERO, StorageOp::Copy);
+    }
+
     #[rstest::rstest]
     #[case::json(crate::metrics::emit_json_read_completed, false)]
     #[case::parquet(crate::metrics::emit_parquet_read_completed, false)]
-    #[case::list(|id, n, b| crate::metrics::emit_storage_span(id, "list_completed", Duration::ZERO, n, b), false)]
-    #[case::read(|id, n, b| crate::metrics::emit_storage_span(id, "read_completed", Duration::ZERO, n, b), false)]
-    #[case::copy(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), false)]
-    #[case::copy_with_context(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), true)]
+    #[case::list(emit_list, false)]
+    #[case::read(emit_read, false)]
+    #[case::copy(emit_copy, false)]
+    #[case::copy_with_context(emit_copy, true)]
     fn handler_events_and_logging_preserve_context(
         #[case] emit: fn(MetricId, u64, u64),
         #[case] with_context: bool,

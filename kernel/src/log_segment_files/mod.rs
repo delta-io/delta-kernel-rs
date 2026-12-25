@@ -4,14 +4,15 @@
 //! 2. `list`: Lists all commit and checkpoint files between the provided start and end versions.
 //! 3. `list_with_checkpoint_hint`: Lists all commit and checkpoint files after the provided
 //!    checkpoint hint.
-//! 4. `list_with_backward_checkpoint_scan`: Scans backward from an end version in 1000-version
-//!    windows until a complete checkpoint is found or the log is exhausted.
+//! 4. `list_with_backward_checkpoint_scan`: Scans backward from an end version in fixed-size
+//!    version windows until a complete checkpoint is found or the log is exhausted.
 //!
 //! After listing, one can leverage the [`LogSegmentFiles`] to construct a [`LogSegment`].
 //!
 //! [`LogSegment`]: crate::log_segment::LogSegment
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 
 use delta_kernel_derive::internal_api;
 use itertools::Itertools;
@@ -233,6 +234,13 @@ fn validate_amt_listing(
 /// if empty; the warning ensures the corrupt file is identifiable in logs.
 #[internal_api]
 pub(crate) fn should_process_log_file(file: &ParsedLogPath) -> bool {
+    should_process_log_file_with_compaction_handling(file, EmptyCompactionHandling::Skip)
+}
+
+fn should_process_log_file_with_compaction_handling(
+    file: &ParsedLogPath,
+    empty_compaction_handling: EmptyCompactionHandling,
+) -> bool {
     if file.location.size > 0 {
         return true;
     }
@@ -247,13 +255,14 @@ pub(crate) fn should_process_log_file(file: &ParsedLogPath) -> bool {
             );
             return true;
         }
-        CompactedCommit { .. } => {
-            warn!(
+        CompactedCommit { .. } => match empty_compaction_handling {
+            EmptyCompactionHandling::Retain => return true,
+            EmptyCompactionHandling::Skip => warn!(
                 "Skipping empty (0 byte) compacted log file {}, \
                  falling back to individual commits",
                 file.location.location,
-            );
-        }
+            ),
+        },
         ClassicCheckpoint | UuidCheckpoint | MultiPartCheckpoint { .. } => {
             warn!(
                 "Skipping empty (0 byte) checkpoint file: {}",
@@ -313,6 +322,15 @@ pub(crate) enum CheckpointHandling {
     Ignore,
 }
 
+/// Controls whether to retain compaction files reported as empty.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum EmptyCompactionHandling {
+    /// Skip empty compactions discovered through storage listing.
+    Skip,
+    /// Retain empty compactions supplied by a snapshot hint for replay.
+    Retain,
+}
+
 /// Accumulates and groups log files during listing. Each "group" consists of all files that
 /// share the same version number (e.g., commit, checkpoint parts, CRC files).
 ///
@@ -337,8 +355,12 @@ struct ListingAccumulator {
 }
 
 impl ListingAccumulator {
-    fn process_file(&mut self, file: ParsedLogPath) {
-        if !should_process_log_file(&file) {
+    fn process_file(
+        &mut self,
+        file: ParsedLogPath,
+        empty_compaction_handling: EmptyCompactionHandling,
+    ) {
+        if !should_process_log_file_with_compaction_handling(&file, empty_compaction_handling) {
             return;
         }
         match file.file_type {
@@ -425,8 +447,9 @@ impl ListingAccumulator {
     }
 }
 
-/// Number of versions covered by each backward checkpoint search window.
-const BACKWARD_SCAN_WINDOW_SIZE: u64 = 1000;
+/// Default number of versions covered by each backward checkpoint search window.
+#[internal_api]
+pub(crate) const DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE: NonZeroU64 = NonZeroU64::new(1000).unwrap();
 
 impl LogSegmentFiles {
     /// Latest version represented by an original commit or a complete checkpoint.
@@ -437,21 +460,22 @@ impl LogSegmentFiles {
             .max(self.checkpoint_parts.first().map(|f| f.version))
     }
 
-    /// Assembles a `LogSegmentFiles` from `fs_files` (an iterator of files
-    /// listed from storage) and `log_tail` (catalog-provided commits).
+    /// Assembles a `LogSegmentFiles` from discovered or hinted files and catalog-provided commits.
     ///
-    /// - `fs_files`: files listed from storage in ascending version order
+    /// - `fs_files`: files from storage listing or a hint, in ascending version order
     /// - `log_tail`: list of commits that takes precedence over the filesystem ones
     /// - `start_version`: start version of the entire listing range provided; in practice, this is
     ///   the lower bound (inclusive) for log_tail entries included in the result
     /// - `end_version`: upper bound (inclusive) on versions to include, `None` means no bound
     /// - `checkpoint_handling`: whether complete checkpoints replace the replay base
+    /// - `empty_compaction_handling`: whether to retain compactions reporting a size of zero
     pub(crate) fn build_log_segment_files(
         fs_files: impl KernelResultIterator<ParsedLogPath>,
         log_tail: Vec<ParsedLogPath>,
         start_version: Version,
         end_version: Option<Version>,
         checkpoint_handling: CheckpointHandling,
+        empty_compaction_handling: EmptyCompactionHandling,
     ) -> KernelResult<Self> {
         // `validate_catalog_managed_log_tail` enforces that log_tail is only commits, and
         // LogSegment checks no gaps/duplicates, so we don't duplicate that here
@@ -487,7 +511,7 @@ impl LogSegmentFiles {
             }
 
             acc.maybe_flush_and_advance(file.version);
-            acc.process_file(file);
+            acc.process_file(file, empty_compaction_handling);
         }
 
         let end = end_version.unwrap_or(Version::MAX);
@@ -505,7 +529,7 @@ impl LogSegmentFiles {
             }
 
             acc.maybe_flush_and_advance(file.version);
-            acc.process_file(file);
+            acc.process_file(file, EmptyCompactionHandling::Skip);
         }
 
         // At end of input there is no next version to trigger checkpoint selection.
@@ -685,7 +709,14 @@ impl LogSegmentFiles {
         let start = start_version.unwrap_or(0);
         let end = end_version.unwrap_or(Version::MAX);
         let fs_iter = list_delta_log_from_storage(storage, log_root, start, end)?;
-        Self::build_log_segment_files(fs_iter, log_tail, start, end_version, checkpoint_handling)
+        Self::build_log_segment_files(
+            fs_iter,
+            log_tail,
+            start,
+            end_version,
+            checkpoint_handling,
+            EmptyCompactionHandling::Skip,
+        )
     }
 
     /// Discovers snapshot files using a `_last_checkpoint` hint, up to `end_version` when supplied.
@@ -693,7 +724,8 @@ impl LogSegmentFiles {
     /// The hint determines where listing starts. If the selected checkpoint differs from the
     /// conventional hint, Kernel uses the selected checkpoint's fields. An AMT hint can supply
     /// a replay base through its manifest commit. If a conventional hint yields no complete
-    /// checkpoint, Kernel needs a target version before it can search older history.
+    /// checkpoint, Kernel needs a target version before it can search older history, which it
+    /// does in windows of `checkpoint_search_batch_size` versions.
     #[instrument(name = "log.list", skip_all, fields(enable_call_frame, start = ?Some(checkpoint_metadata.version), end = ?end_version), err)]
     pub(crate) fn list_with_checkpoint_hint(
         checkpoint_metadata: LastCheckpointHint,
@@ -701,6 +733,7 @@ impl LogSegmentFiles {
         log_root: &Url,
         log_tail: Vec<ParsedLogPath>,
         end_version: Option<Version>,
+        checkpoint_search_batch_size: NonZeroU64,
         metric_context: &SnapshotLoadMetricContext,
     ) -> KernelResult<LastCheckpointHintListing> {
         let start = checkpoint_metadata.version;
@@ -735,6 +768,7 @@ impl LogSegmentFiles {
                     log_tail,
                     target_version,
                     Some(start),
+                    checkpoint_search_batch_size,
                 )
                 .map(|files| LastCheckpointHintListing {
                     files,
@@ -783,15 +817,15 @@ impl LogSegmentFiles {
     /// above a gap, which can contain a checkpoint action in a manifest commit.
     ///
     /// To find the checkpoint without a full forward listing from version 0, this scans backward
-    /// from `end_version` in windows of [`BACKWARD_SCAN_WINDOW_SIZE`] versions, stopping at the
-    /// first complete checkpoint. An empty window can be crossed only if the catalog supplies
-    /// every commit in it.
+    /// from `end_version` in windows of `batch_size` versions, stopping at the first complete
+    /// checkpoint. An empty window can be crossed only if the catalog supplies every commit in it.
     /// Then, all files from the windows that were scanned are combined with `log_tail` to produce a
     /// log segment rooted at the checkpoint version (or version 0 if no checkpoint) with all
     /// commits after the checkpoint version. A log_tail commit at exactly the checkpoint
     /// version may be included at this stage but will be filtered out by `LogSegment::try_new`.
     ///
-    /// For example, given the desired end_version = 12500 and a checkpoint at v8900:
+    /// For example, given the desired end_version = 12500, a `batch_size` of 1000 and a checkpoint
+    /// at v8900:
     /// - Window 1 [11501, 12501): no checkpoint -> continue
     /// - Window 2 [10501, 11501): no checkpoint -> continue
     /// - Window 3 [9501, 10501): no checkpoint -> continue
@@ -804,8 +838,9 @@ impl LogSegmentFiles {
         log_root: &Url,
         log_tail: Vec<ParsedLogPath>,
         end_version: Version,
+        batch_size: NonZeroU64,
     ) -> KernelResult<Self> {
-        Self::list_checkpoint_windows(storage, log_root, log_tail, end_version, None)
+        Self::list_checkpoint_windows(storage, log_root, log_tail, end_version, None, batch_size)
     }
 
     /// Searches below a stale hint or through the target when there is no usable hint.
@@ -823,6 +858,7 @@ impl LogSegmentFiles {
         log_tail: Vec<ParsedLogPath>,
         end_version: Version,
         hint_version: Option<Version>,
+        batch_size: NonZeroU64,
     ) -> KernelResult<Self> {
         let mut upper = match hint_version {
             Some(hint) => hint.checked_sub(1),
@@ -838,7 +874,7 @@ impl LogSegmentFiles {
         // Keep the files from each window for replay. Stop at the first complete checkpoint,
         // version zero, or an empty window whose commits the catalog cannot supply in full.
         while let Some(end) = upper {
-            let lower = end.saturating_sub(BACKWARD_SCAN_WINDOW_SIZE - 1);
+            let lower = end.saturating_sub(batch_size.get() - 1);
             let files: Vec<_> =
                 list_delta_log_from_storage(storage, log_root, lower, end)?.try_collect()?;
             if files.is_empty() {
@@ -885,6 +921,7 @@ impl LogSegmentFiles {
             start,
             Some(end_version),
             CheckpointHandling::Adopt,
+            EmptyCompactionHandling::Skip,
         )?;
         // A newer commit may itself contain a manifest checkpoint. The snapshot builder
         // checks that it covers the prefix when no checkpoint file was found.

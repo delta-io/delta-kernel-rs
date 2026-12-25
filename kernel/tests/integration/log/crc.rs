@@ -31,11 +31,12 @@ use delta_kernel::{
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::executor::TaskExecutor;
 use test_utils::delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    CapturingReporter, CountingEngine, add_commit, assert_result_error_with_message,
-    begin_transaction_with, copy_directory, insert_data, insert_data_with,
-    install_thread_local_metrics_reporter, read_actions_from_commit, read_scan, test_table_setup,
-    test_table_setup_mt,
+    CapturingReporter, CountingEngine, TransactionTestHelper, add_commit,
+    assert_result_error_with_message, begin_transaction_with, copy_directory, insert_data,
+    insert_data_and_load, insert_data_with_in, install_thread_local_metrics_reporter,
+    read_actions_from_commit, read_scan, test_all_txn_modes, test_table_setup, test_table_setup_mt,
 };
 use url::Url;
 
@@ -62,8 +63,12 @@ async fn test_get_file_stats_from_crc() -> delta_kernel::Result<()> {
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_get_file_stats_no_crc() -> delta_kernel::Result<()> {
+async fn test_get_file_stats_no_crc(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! {
@@ -71,9 +76,11 @@ async fn test_get_file_stats_no_crc() -> delta_kernel::Result<()> {
         nullable "value": STRING,
     };
 
-    let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true),
+        engine.as_ref(),
+    )?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
@@ -85,9 +92,12 @@ async fn test_get_file_stats_no_crc() -> delta_kernel::Result<()> {
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_get_file_stats_stale_crc_advances_via_safe_commit_serves_stats()
--> delta_kernel::Result<()> {
+async fn test_get_file_stats_stale_crc_advances_via_safe_commit_serves_stats(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     // ===== GIVEN =====
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
@@ -102,16 +112,18 @@ async fn test_get_file_stats_stale_crc_advances_via_safe_commit_serves_stats()
 
     // ===== WHEN =====
     // Safe (WRITE) commit with no file actions advances to version 1 (no new CRC written).
-    begin_transaction_with(
+    let txn = begin_transaction_with(
+        &helper,
         snapshot,
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Write,
         "test-engine",
         true,
         |builder| builder,
-    )?
-    .commit(engine.as_ref())?
-    .unwrap_committed();
+    )?;
+    helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_committed();
 
     // ===== THEN =====
     // The fresh v1 build advances the stale v0 CRC; the safe commit added no files, so file
@@ -152,8 +164,10 @@ async fn test_get_all_files_from_crc() -> delta_kernel::Result<()> {
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_get_all_files_no_crc() -> delta_kernel::Result<()> {
+async fn test_get_all_files_no_crc(helper: impl TransactionTestHelper) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! {
@@ -161,9 +175,11 @@ async fn test_get_all_files_no_crc() -> delta_kernel::Result<()> {
         nullable "value": STRING,
     };
 
-    let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true),
+        engine.as_ref(),
+    )?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
@@ -175,8 +191,12 @@ async fn test_get_all_files_no_crc() -> delta_kernel::Result<()> {
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_get_all_files_none_when_crc_advanced_via_safe_commit() -> delta_kernel::Result<()> {
+async fn test_get_all_files_none_when_crc_advanced_via_safe_commit(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     // ===== GIVEN =====
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
@@ -195,16 +215,18 @@ async fn test_get_all_files_none_when_crc_advanced_via_safe_commit() -> delta_ke
 
     // ===== WHEN =====
     // Safe (WRITE) commit with no file actions advances to version 1 (no new CRC written).
-    begin_transaction_with(
+    let txn = begin_transaction_with(
+        &helper,
         snapshot,
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Write,
         "test-engine",
         true,
         |builder| builder,
-    )?
-    .commit(engine.as_ref())?
-    .unwrap_committed();
+    )?;
+    helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_committed();
 
     // ===== THEN =====
     // The fresh v1 build advances the stale v0 CRC. File stats stay Complete (served at v1), but
@@ -270,7 +292,7 @@ fn test_get_all_files_preserved_via_snapshot_hint() -> delta_kernel::Result<()> 
 
 // Tests incremental CRC replay when building a new snapshot from a base snapshot.
 // Base snapshot has a CRC at v3.
-#[rstest]
+#[apply(test_all_txn_modes)]
 // no checkpoint, no newer CRC -> advance the base snapshot's crc@v3.
 #[case::in_memory_base(None, None, Some(5))]
 // a newer crc@v4 lands on disk and beats the base snapshot's crc@v3 -> advance crc@v4.
@@ -286,6 +308,7 @@ fn test_get_all_files_preserved_via_snapshot_hint() -> delta_kernel::Result<()> 
 #[case::checkpoint_after_base_snap_no_crc(Some(4), None, None)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_incremental_update_advances_crc_with_real_file_stats(
+    helper: impl TransactionTestHelper,
     #[case] checkpoint_version: Option<Version>,
     #[case] crc_version: Option<Version>,
     #[case] expected_num_files: Option<i64>,
@@ -293,16 +316,17 @@ async fn test_incremental_update_advances_crc_with_real_file_stats(
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
 
     // ===== GIVEN: v0 (0 files, crc on disk), then five WRITE inserts (one file each) to v5 =====
-    let committed = create_table_and_commit(&table_path, engine.as_ref())?;
+    let committed = create_table_and_commit(&helper, &table_path, engine.as_ref())?;
     let mut snapshot = committed.post_commit_snapshot().unwrap().clone();
     snapshot.write_checksum(engine.as_ref())?;
     for i in 1..=5i32 {
-        snapshot = insert_data(snapshot, &engine, vec![Arc::new(Int32Array::from(vec![i]))])
-            .await?
-            .unwrap_committed()
-            .post_commit_snapshot()
-            .unwrap()
-            .clone();
+        snapshot = insert_data_and_load(
+            &helper,
+            snapshot,
+            &engine,
+            vec![Arc::new(Int32Array::from(vec![i]))],
+        )
+        .await?;
     }
 
     // ===== AND: load the base snapshot from disk at v3 (will have in-memory CRC) =====
@@ -355,14 +379,20 @@ async fn test_incremental_update_advances_crc_with_real_file_stats(
 
 // An unreadable CRC at the snapshot version must not break loading: the snapshot falls back
 // to log replay for P&M and exposes no CRC.
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_snapshot_loads_when_crc_at_version_is_corrupt() -> delta_kernel::Result<()> {
+async fn test_snapshot_loads_when_crc_at_version_is_corrupt(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! { nullable "id": INTEGER };
-    let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true),
+        engine.as_ref(),
+    )?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
     // Plant a garbage CRC file at the table version.
     let crc_path = _temp_dir.path().join("_delta_log/00000000000000000000.crc");
@@ -415,15 +445,21 @@ async fn test_crc_returns_resolved_crc_at_snapshot_version() -> delta_kernel::Re
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_crc_returns_none_when_no_crc() -> delta_kernel::Result<()> {
+async fn test_crc_returns_none_when_no_crc(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! { nullable "id": INTEGER };
 
-    let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true),
+        engine.as_ref(),
+    )?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
@@ -439,23 +475,33 @@ async fn test_crc_returns_none_when_no_crc() -> delta_kernel::Result<()> {
 // ============================================================================
 
 fn create_table_and_commit(
+    helper: &impl TransactionTestHelper,
     table_path: &str,
     engine: &dyn delta_kernel::Engine,
 ) -> delta_kernel::Result<delta_kernel::transaction::CommittedTransaction> {
+    let state = helper.new_state(None);
     let schema = schema_ref! { nullable "id": INTEGER };
-    let txn = create_table(table_path, schema, "test_engine", true)
-        .with_data_layout(DataLayout::clustered(["id"]))
-        .with_domain_metadata("zip", "zap0")
-        .build(engine, Box::new(FileSystemCommitter::new()))?;
+    let txn = helper.build_txn(
+        create_table(table_path, schema, "test_engine", true)
+            .with_data_layout(DataLayout::clustered(["id"]))
+            .with_domain_metadata("zip", "zap0"),
+        engine,
+    )?;
 
-    Ok(txn.commit(engine)?.unwrap_committed())
+    Ok(helper
+        .commit(txn, engine, &FileSystemCommitter, &state)?
+        .unwrap_committed())
 }
 
+// This assertion requires an in-memory post-commit CRC.
+#[apply(test_utils::skip_declarative)]
 #[tokio::test]
-async fn test_create_table_produces_post_commit_crc() -> delta_kernel::Result<()> {
+async fn test_create_table_produces_post_commit_crc(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     // ===== GIVEN / WHEN: Create the table =====
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let committed = create_table_and_commit(&table_path, engine.as_ref())?;
+    let committed = create_table_and_commit(&helper, &table_path, engine.as_ref())?;
 
     // ===== THEN: should have CRC at v0 =====
     assert_eq!(committed.commit_version(), 0);
@@ -473,15 +519,18 @@ async fn test_create_table_produces_post_commit_crc() -> delta_kernel::Result<()
     Ok(())
 }
 
-#[rstest]
+// This assertion requires an in-memory post-commit CRC.
+#[apply(test_utils::skip_declarative)]
 #[case::with_in_memory_crc(true)]
 #[case::without_crc(false)]
 #[tokio::test]
 async fn test_post_commit_crc_chains_only_if_read_snapshot_has_crc(
+    helper: impl TransactionTestHelper,
     #[case] use_post_commit_snapshot: bool,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let create_committed = create_table_and_commit(&table_path, engine.as_ref())?;
+    let create_committed = create_table_and_commit(&helper, &table_path, engine.as_ref())?;
 
     let read_snapshot = if use_post_commit_snapshot {
         // Post-commit snapshot has in-memory CRC from the previous commit.
@@ -495,16 +544,18 @@ async fn test_post_commit_crc_chains_only_if_read_snapshot_has_crc(
         use_post_commit_snapshot
     );
 
-    let committed = begin_transaction_with(
+    let txn = begin_transaction_with(
+        &helper,
         read_snapshot,
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Write,
         "test-engine",
         true,
         |builder| builder.with_domain_metadata("zip", "zap1"),
-    )?
-    .commit(engine.as_ref())?
-    .unwrap_committed();
+    )?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_committed();
 
     // The new post-commit snapshot should only have a CRC if the read snapshot had one.
     assert_eq!(committed.commit_version(), 1);
@@ -540,19 +591,23 @@ fn write_and_verify_crc(
     crc_from_disk.as_ref().clone()
 }
 
+// This assertion requires an in-memory post-commit CRC.
+#[apply(test_utils::skip_declarative)]
 #[tokio::test]
-async fn test_post_commit_crc_tracks_file_stats_across_inserts() -> delta_kernel::Result<()> {
+async fn test_post_commit_crc_tracks_file_stats_across_inserts(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // ===== GIVEN: Create the table =====
-    let committed = create_table_and_commit(&table_path, engine.as_ref())?;
+    let committed = create_table_and_commit(&helper, &table_path, engine.as_ref())?;
     let snapshot_v0 = committed.post_commit_snapshot().unwrap().clone();
 
     // ===== WHEN: Insert values 1..=10 =====
     let col1: ArrayRef = Arc::new(Int32Array::from((1..=10).collect::<Vec<_>>()));
-    let committed = insert_data(snapshot_v0, &engine, vec![col1])
-        .await?
-        .unwrap_committed();
+    let (result, _) = insert_data(&helper, snapshot_v0, &engine, vec![col1]).await?;
+    let committed = result.unwrap_committed();
 
     // ===== THEN: should have CRC at v1 with right file stats =====
     assert_eq!(committed.commit_version(), 1);
@@ -564,9 +619,8 @@ async fn test_post_commit_crc_tracks_file_stats_across_inserts() -> delta_kernel
 
     // ===== WHEN: Insert values 11..=20 =====
     let col2: ArrayRef = Arc::new(Int32Array::from((11..=20).collect::<Vec<_>>()));
-    let committed = insert_data(snapshot_v1.clone(), &engine, vec![col2])
-        .await?
-        .unwrap_committed();
+    let (result, _) = insert_data(&helper, snapshot_v1.clone(), &engine, vec![col2]).await?;
+    let committed = result.unwrap_committed();
 
     // ===== THEN: should have CRC at v2 with right file stats =====
     assert_eq!(committed.commit_version(), 2);
@@ -580,6 +634,7 @@ async fn test_post_commit_crc_tracks_file_stats_across_inserts() -> delta_kernel
     // ===== WHEN: Remove all files =====
     let scan = snapshot_v2.clone().scan_builder().build()?;
     let mut txn = begin_transaction_with(
+        &helper,
         snapshot_v2.clone(),
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Delete,
@@ -588,9 +643,11 @@ async fn test_post_commit_crc_tracks_file_stats_across_inserts() -> delta_kernel
         |builder| builder,
     )?;
     for sm in scan.scan_metadata(engine.as_ref())? {
-        txn.remove_files(sm?.scan_files);
+        helper.stage_file_removals(&mut txn, sm?.scan_files, &state)?;
     }
-    let committed = txn.commit(engine.as_ref())?.unwrap_committed();
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_committed();
 
     // ===== THEN: should have CRC at v3 with right file stats =====
     assert_eq!(committed.commit_version(), 3);
@@ -603,12 +660,17 @@ async fn test_post_commit_crc_tracks_file_stats_across_inserts() -> delta_kernel
     Ok(())
 }
 
+// This assertion requires an in-memory post-commit CRC.
+#[apply(test_utils::skip_declarative)]
 #[tokio::test]
-async fn test_post_commit_crc_tracks_domain_metadata_changes() -> delta_kernel::Result<()> {
+async fn test_post_commit_crc_tracks_domain_metadata_changes(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // ===== WHEN: CREATE TABLE with zip -> zap0 =====
-    let committed = create_table_and_commit(&table_path, engine.as_ref())?;
+    let committed = create_table_and_commit(&helper, &table_path, engine.as_ref())?;
     let snapshot_v0 = committed.post_commit_snapshot().unwrap();
 
     // ===== THEN: should have CRC at v0 with zip -> zap0 =====
@@ -618,6 +680,7 @@ async fn test_post_commit_crc_tracks_domain_metadata_changes() -> delta_kernel::
 
     // ===== WHEN: update zip -> zap1, add foo -> bar =====
     let txn = begin_transaction_with(
+        &helper,
         snapshot_v0.clone(),
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Write,
@@ -629,7 +692,9 @@ async fn test_post_commit_crc_tracks_domain_metadata_changes() -> delta_kernel::
                 .with_domain_metadata("foo", "bar") // <-- add foo
         },
     )?;
-    let committed = txn.commit(engine.as_ref())?.unwrap_committed();
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_committed();
 
     // ===== THEN: should have CRC at v1 with zip -> zap1, foo -> bar =====
     let snapshot_v1 = committed.post_commit_snapshot().unwrap();
@@ -639,12 +704,16 @@ async fn test_post_commit_crc_tracks_domain_metadata_changes() -> delta_kernel::
     assert_eq!(dms["foo"].configuration(), "bar"); // <-- must be bar
 
     // ===== WHEN: remove zip, keep foo =====
-    let txn = snapshot_v1
-        .clone()
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .with_domain_metadata_removed("zip")
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
-    let committed = txn.commit(engine.as_ref())?.unwrap_committed();
+    let txn = helper.build_txn(
+        snapshot_v1
+            .clone()
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_domain_metadata_removed("zip"),
+        engine.as_ref(),
+    )?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_committed();
 
     // ===== THEN: should have CRC at v2 with zip gone, foo still there =====
     let snapshot_v2 = committed.post_commit_snapshot().unwrap();
@@ -656,32 +725,37 @@ async fn test_post_commit_crc_tracks_domain_metadata_changes() -> delta_kernel::
     Ok(())
 }
 
+// This assertion requires an in-memory post-commit CRC.
+#[apply(test_utils::skip_declarative)]
 #[tokio::test]
-async fn test_post_commit_crc_metadata_only_custom_op_makes_file_stats_indeterminate()
--> delta_kernel::Result<()> {
+async fn test_post_commit_crc_metadata_only_custom_op_makes_file_stats_indeterminate(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // ===== GIVEN: Create table (v0) and insert data (v1) =====
-    let committed = create_table_and_commit(&table_path, engine.as_ref())?;
+    let committed = create_table_and_commit(&helper, &table_path, engine.as_ref())?;
     let snapshot_v0 = committed.post_commit_snapshot().unwrap().clone();
 
     let col: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
-    let committed = insert_data(snapshot_v0, &engine, vec![col])
-        .await?
-        .unwrap_committed();
+    let (result, _) = insert_data(&helper, snapshot_v0, &engine, vec![col]).await?;
+    let committed = result.unwrap_committed();
     let snapshot_v1 = committed.post_commit_snapshot().unwrap();
 
     // ===== WHEN: Commit a custom operation without file actions =====
-    let committed = begin_transaction_with(
+    let txn = begin_transaction_with(
+        &helper,
         snapshot_v1.clone(),
         engine.as_ref(),
         UpdateTableOperation::Custom("ANALYZE STATS".to_string()),
         "test-engine",
         true,
         |builder| builder,
-    )?
-    .commit(engine.as_ref())?
-    .unwrap_committed();
+    )?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_committed();
 
     // ===== THEN: CRC at v2 has indeterminate file stats =====
     assert_eq!(committed.commit_version(), 2);
@@ -708,10 +782,13 @@ async fn test_post_commit_crc_metadata_only_custom_op_makes_file_stats_indetermi
 // Write checksum to disk
 // ============================================================================
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_write_checksum_success_simple() -> delta_kernel::Result<()> {
+async fn test_write_checksum_success_simple(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let committed = create_table_and_commit(&table_path, engine.as_ref())?;
+    let committed = create_table_and_commit(&helper, &table_path, engine.as_ref())?;
     let snapshot = committed.post_commit_snapshot().unwrap();
 
     let (result, _updated) = snapshot.write_checksum(engine.as_ref())?;
@@ -724,15 +801,16 @@ async fn test_write_checksum_success_simple() -> delta_kernel::Result<()> {
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::same_snapshot(false)]
 #[case::fresh_snapshot(true)]
 #[tokio::test]
 async fn test_write_checksum_double_write_returns_already_exists(
+    helper: impl TransactionTestHelper,
     #[case] reload_snapshot: bool,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let committed = create_table_and_commit(&table_path, engine.as_ref())?;
+    let committed = create_table_and_commit(&helper, &table_path, engine.as_ref())?;
     let snapshot = committed.post_commit_snapshot().unwrap();
 
     let (first, updated) = snapshot.write_checksum(engine.as_ref())?;
@@ -751,7 +829,7 @@ async fn test_write_checksum_double_write_returns_already_exists(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::version_zero(WriteRoot::VersionZero, None)]
 #[case::stale_crc_incremental(WriteRoot::StaleCrcIncrementalBuild, None)]
 #[case::stale_crc_non_incremental(WriteRoot::StaleCrcNonIncrementalBuild, None)]
@@ -768,10 +846,12 @@ async fn test_write_checksum_double_write_returns_already_exists(
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_write_checksum_preserves_stats_across_metadata_only_commits(
+    helper: impl TransactionTestHelper,
     #[case] root: WriteRoot,
     #[case] checkpoint: Option<CheckpointSpec>,
     #[values("VACUUM START", "VACUUM END", "SET TBLPROPERTIES", "ANALYZE STATS")] operation: &str,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let mut builder = create_table(
         &table_path,
@@ -783,13 +863,17 @@ async fn test_write_checksum_preserves_stats_across_metadata_only_commits(
     if matches!(&checkpoint, Some(CheckpointSpec::V2(_))) {
         builder = builder.with_table_properties([("delta.checkpointPolicy", "v2")]);
     }
-    let snap = builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(builder, engine.as_ref())?;
+    let snap = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
-    let mut snap = insert_data(snap, &engine, vec![Arc::new(Int32Array::from(vec![1]))])
-        .await?
-        .unwrap_post_commit_snapshot();
+    let mut snap = insert_data_and_load(
+        &helper,
+        snap,
+        &engine,
+        vec![Arc::new(Int32Array::from(vec![1]))],
+    )
+    .await?;
     match root {
         WriteRoot::CheckpointWithTail => {
             snap = snap.checkpoint(engine.as_ref(), checkpoint.as_ref())?.1;
@@ -803,9 +887,13 @@ async fn test_write_checksum_preserves_stats_across_metadata_only_commits(
 
     for version in 2..=4 {
         snap = if version == 3 {
-            insert_data(snap, &engine, vec![Arc::new(Int32Array::from(vec![2]))])
-                .await?
-                .unwrap_post_commit_snapshot()
+            insert_data_and_load(
+                &helper,
+                snap,
+                &engine,
+                vec![Arc::new(Int32Array::from(vec![2]))],
+            )
+            .await?
         } else {
             // Hand-write commits to vary the operation name while keeping them metadata-only.
             let actions = [
@@ -882,9 +970,10 @@ enum WriteRoot {
 
 /// For each resolution root: build a table, load a snapshot, write the CRC, and validate its
 /// contents (file stats, active domains, set transactions).
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_checksum_resolves_correct_crc_from_each_root(
+    helper: impl TransactionTestHelper,
     #[values(
         WriteRoot::VersionZero,
         WriteRoot::CheckpointNoTail,
@@ -895,6 +984,7 @@ async fn test_write_checksum_resolves_correct_crc_from_each_root(
     root: WriteRoot,
     #[values(false, true)] ict_enabled: bool,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
 
     // === Create the table with domain metadata (and optionally ICT) enabled ===
@@ -904,9 +994,9 @@ async fn test_write_checksum_resolves_correct_crc_from_each_root(
     if ict_enabled {
         builder = builder.with_table_properties([("delta.enableInCommitTimestamps", "true")]);
     }
-    let mut snap = builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(builder, engine.as_ref())?;
+    let mut snap = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
 
     const CHECKPOINT_OR_CRC_VERSION: i64 = 4;
@@ -940,13 +1030,15 @@ async fn test_write_checksum_resolves_correct_crc_from_each_root(
         if v == 3 {
             txn = txn.with_domain_metadata_removed(removed_domain.to_string());
         }
-        let mut txn = txn.build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        let mut txn = helper.build_txn(txn, engine.as_ref())?;
         let write_context = txn.write_state()?.write_context_builder().build()?;
         let adds = engine
             .write_parquet(&ArrowEngineData::new(batch), &write_context)
             .await?;
-        txn.add_files(adds);
-        snap = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+        helper.stage_file_additions(&mut txn, adds, &state)?;
+        snap = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+            .unwrap_post_commit_snapshot();
 
         if checkpoint_or_crc_version == Some(v) {
             match root {
@@ -1029,8 +1121,12 @@ async fn test_write_checksum_resolves_correct_crc_from_each_root(
 /// `Some(stale)` while `crc_at_version()` is `None`. Asserting only `crc_at_version().is_none()`
 /// would pass even if retention regressed to a full discard, so this drives the retained base
 /// through the observable write path.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_disabled_load_retains_stale_crc_as_base() -> delta_kernel::Result<()> {
+async fn test_disabled_load_retains_stale_crc_as_base(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     // crc-full has a CRC at version 0.
     let source_path = std::fs::canonicalize(PathBuf::from("./tests/data/crc-full/")).unwrap();
@@ -1038,16 +1134,18 @@ async fn test_disabled_load_retains_stale_crc_as_base() -> delta_kernel::Result<
 
     // Safe WRITE commit advances to v1 without writing a new CRC; the newest on-disk CRC stays v0.
     let snap0 = Snapshot::builder_for(table_path.clone()).build(engine.as_ref())?;
-    begin_transaction_with(
+    let txn = begin_transaction_with(
+        &helper,
         snap0,
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Write,
         "test-engine",
         true,
         |builder| builder,
-    )?
-    .commit(engine.as_ref())?
-    .unwrap_committed();
+    )?;
+    helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_committed();
 
     // Default Disabled load at v1: the stale CRC@0 is not advanced, but it is retained as a base.
     let snap1 = Snapshot::builder_for(table_path).build(engine.as_ref())?;
@@ -1075,25 +1173,30 @@ async fn test_disabled_load_retains_stale_crc_as_base() -> delta_kernel::Result<
 /// Regression: a stale base carried through `checkpoint()` must not break a later `write_checksum`.
 /// The checkpoint drops the commits below it, so the stale base can no longer be advanced over
 /// them; resolution must fall back to the checkpoint root instead of erroring on a missing commit.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_write_checksum_after_checkpoint_with_stale_base_resolves_from_checkpoint()
--> delta_kernel::Result<()> {
+async fn test_write_checksum_after_checkpoint_with_stale_base_resolves_from_checkpoint(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let source_path = std::fs::canonicalize(PathBuf::from("./tests/data/crc-full/")).unwrap();
     copy_directory(&source_path, _temp_dir.path()).unwrap();
 
     // v0 has CRC@0; a safe WRITE commit advances to v1 with no new CRC.
     let snap0 = Snapshot::builder_for(table_path.clone()).build(engine.as_ref())?;
-    begin_transaction_with(
+    let txn = begin_transaction_with(
+        &helper,
         snap0,
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Write,
         "test-engine",
         true,
         |builder| builder,
-    )?
-    .commit(engine.as_ref())?
-    .unwrap_committed();
+    )?;
+    helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_committed();
 
     // Disabled load retains stale CRC@0 as base; checkpoint at v1 carries state forward and drops
     // the v1 commit.
@@ -1120,13 +1223,18 @@ async fn test_write_checksum_after_checkpoint_with_stale_base_resolves_from_chec
 /// base discovers checkpoint@2 and trims the combined segment's commits above v2, leaving the
 /// retained base@1 BELOW the checkpoint.
 async fn setup_incremental_below_checkpoint_base<E: TaskExecutor>(
+    helper: &impl TransactionTestHelper,
     engine: &Arc<DefaultEngine<E>>,
     table_path: &str,
 ) -> delta_kernel::Result<SnapshotRef> {
+    let state = helper.new_state(None);
     let schema = schema_ref! { nullable "id": INTEGER };
-    let mut snap = create_table(table_path, schema, "test_engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        create_table(table_path, schema, "test_engine", true),
+        engine.as_ref(),
+    )?;
+    let mut snap = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
     for v in 1..=3i32 {
         let arrow_schema =
@@ -1136,15 +1244,18 @@ async fn setup_incremental_below_checkpoint_base<E: TaskExecutor>(
             vec![Arc::new(Int32Array::from(vec![v]))],
         )
         .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
-        let mut txn = snap
-            .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        let mut txn = helper.build_txn(
+            snap.update_table(UpdateTableOperation::Write, "test-engine", true),
+            engine.as_ref(),
+        )?;
         let write_context = txn.write_state()?.write_context_builder().build()?;
         let adds = engine
             .write_parquet(&ArrowEngineData::new(batch), &write_context)
             .await?;
-        txn.add_files(adds);
-        snap = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+        helper.stage_file_additions(&mut txn, adds, &state)?;
+        snap = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+            .unwrap_post_commit_snapshot();
         if v == 1 {
             snap.write_checksum(engine.as_ref())?;
         }
@@ -1170,10 +1281,13 @@ async fn setup_incremental_below_checkpoint_base<E: TaskExecutor>(
 /// would otherwise feed CRC@1 into `build_crc_from_base` on a segment whose checkpoint@2 dropped
 /// commit 2, erroring on the missing commit. The below-checkpoint base must be skipped, so the
 /// build falls back to log replay.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_incremental_unlimited_skips_below_checkpoint_base() -> delta_kernel::Result<()> {
+async fn test_incremental_unlimited_skips_below_checkpoint_base(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
-    let base = setup_incremental_below_checkpoint_base(&engine, &table_path).await?;
+    let base = setup_incremental_below_checkpoint_base(&helper, &engine, &table_path).await?;
 
     let updated = Snapshot::builder_from(base)
         .with_incremental_crc_replay(IncrementalReplay::Unlimited)
@@ -1187,11 +1301,13 @@ async fn test_incremental_unlimited_skips_below_checkpoint_base() -> delta_kerne
 /// Regression (incremental write path): after an incremental update retains a base below a
 /// newly-listed checkpoint, `write_checksum` must skip that below-checkpoint base and resolve from
 /// the checkpoint root rather than erroring on the commits the checkpoint subsumed.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_write_checksum_incremental_stale_base_below_new_checkpoint_resolves()
--> delta_kernel::Result<()> {
+async fn test_write_checksum_incremental_stale_base_below_new_checkpoint_resolves(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
-    let base = setup_incremental_below_checkpoint_base(&engine, &table_path).await?;
+    let base = setup_incremental_below_checkpoint_base(&helper, &engine, &table_path).await?;
 
     // Disabled update keeps the below-checkpoint base@1 un-advanced on the combined segment.
     let updated = Snapshot::builder_from(base).build(engine.as_ref())?;
@@ -1216,27 +1332,32 @@ async fn test_write_checksum_incremental_stale_base_below_new_checkpoint_resolve
 
 /// ICT enabled, checkpoint at the current version, but v_end's commit file is unreadable: the
 /// ICT read error propagates instead of being laundered into a generic "CRC unresolved" error.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_write_checksum_from_checkpoint_ict_enabled_but_commit_unreadable_propagates_read_error()
--> delta_kernel::Result<()> {
+async fn test_write_checksum_from_checkpoint_ict_enabled_but_commit_unreadable_propagates_read_error(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
 
     let schema = schema_ref! { nullable "id": INTEGER };
-    let snap = create_table(&table_path, schema, "test_engine", true)
-        .with_table_properties([
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "test_engine", true).with_table_properties([
             ("delta.feature.inCommitTimestamp", "supported"),
             ("delta.enableInCommitTimestamps", "true"),
-        ])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        ]),
+        engine.as_ref(),
+    )?;
+    let snap = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
-    let snap = insert_data(
+    let snap = insert_data_and_load(
+        &helper,
         snap,
         &engine,
         vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
     )
-    .await?
-    .unwrap_post_commit_snapshot();
+    .await?;
     let (_, snap) = snap.checkpoint(engine.as_ref(), None)?;
     let checkpoint_version = snap.version();
 
@@ -1281,12 +1402,14 @@ async fn test_write_checksum_from_checkpoint_ict_enabled_but_commit_unreadable_p
     Ok(())
 }
 
-#[rstest]
+// This assertion requires an in-memory post-commit CRC.
+#[apply(test_utils::skip_declarative)]
 #[case::full_history(WriteRoot::VersionZero)]
 #[case::stale_crc(WriteRoot::StaleCrcIncrementalBuild)]
 #[case::checkpoint(WriteRoot::CheckpointWithTail)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_write_checksum_ignores_excluded_file_actions_and_counts_subsequent_writes(
+    helper: impl TransactionTestHelper,
     #[case] root: WriteRoot,
     #[values(
         "COMPUTE STATS",
@@ -1301,17 +1424,17 @@ async fn test_write_checksum_ignores_excluded_file_actions_and_counts_subsequent
     operation: &str,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
-    let snap = create_table_and_commit(&table_path, engine.as_ref())?
+    let snap = create_table_and_commit(&helper, &table_path, engine.as_ref())?
         .post_commit_snapshot()
         .unwrap()
         .clone();
-    let snap = insert_data(
+    let snap = insert_data_and_load(
+        &helper,
         snap,
         &engine,
         vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
     )
-    .await?
-    .unwrap_post_commit_snapshot();
+    .await?;
     let expected = snap.get_file_stats_if_present().unwrap();
     match root {
         WriteRoot::StaleCrcIncrementalBuild => {
@@ -1364,13 +1487,14 @@ async fn test_write_checksum_ignores_excluded_file_actions_and_counts_subsequent
     let snap = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     assert_eq!(snap.get_file_stats_if_present(), Some(expected));
 
-    insert_data(
+    let (result, _) = insert_data(
+        &helper,
         snap,
         &engine,
         vec![Arc::new(Int32Array::from(vec![4, 5, 6]))],
     )
-    .await?
-    .unwrap_committed();
+    .await?;
+    result.unwrap_committed();
     let snap = Snapshot::builder_for(&table_path)
         .with_incremental_crc_replay(IncrementalReplay::Unlimited)
         .build(engine.as_ref())?;
@@ -1407,35 +1531,37 @@ async fn test_write_checksum_ignores_excluded_file_actions_and_counts_subsequent
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::checkpoint(true, IncrementalReplay::Disabled)]
 #[case::stale_crc(false, IncrementalReplay::Disabled)]
 #[case::advanced_crc(false, IncrementalReplay::Unlimited)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_write_checksum_rejects_file_actions_with_unsafe_operation(
+    helper: impl TransactionTestHelper,
     #[case] with_checkpoint: bool,
     #[case] replay: IncrementalReplay,
     #[values("ANALYZE STATS", "Manual Update", "UNKNOWN", "SET TBLPROPERTIES")] operation: &str,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
-    let snap = create_table_and_commit(&table_path, engine.as_ref())?
+    let snap = create_table_and_commit(&helper, &table_path, engine.as_ref())?
         .post_commit_snapshot()
         .unwrap()
         .clone();
     if !with_checkpoint {
         snap.write_checksum(engine.as_ref())?;
     }
-    let mut snap = insert_data(
+    let mut snap = insert_data_and_load(
+        &helper,
         snap,
         &engine,
         vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
     )
-    .await?
-    .unwrap_post_commit_snapshot();
+    .await?;
     if with_checkpoint {
         snap = snap.checkpoint(engine.as_ref(), None)?.1;
     }
-    insert_data_with(
+    let (result, _) = insert_data_with_in(
+        &helper,
         snap,
         &engine,
         vec![Arc::new(Int32Array::from(vec![4, 5, 6]))],
@@ -1444,8 +1570,8 @@ async fn test_write_checksum_rejects_file_actions_with_unsafe_operation(
         true,
         false,
     )
-    .await?
-    .unwrap_committed();
+    .await?;
+    result.unwrap_committed();
 
     let fresh = Snapshot::builder_for(&table_path)
         .with_incremental_crc_replay(replay)
@@ -1467,20 +1593,22 @@ async fn test_write_checksum_rejects_file_actions_with_unsafe_operation(
     Ok(())
 }
 
+// This assertion requires an in-memory post-commit CRC.
+#[apply(test_utils::skip_declarative)]
 #[tokio::test]
-async fn test_in_memory_crc_chains_across_multiple_commits_then_writes() -> delta_kernel::Result<()>
-{
+async fn test_in_memory_crc_chains_across_multiple_commits_then_writes(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let committed = create_table_and_commit(&table_path, engine.as_ref())?;
+    let committed = create_table_and_commit(&helper, &table_path, engine.as_ref())?;
     let mut snapshot = committed.post_commit_snapshot().unwrap().clone();
     assert!(snapshot.crc_at_version().is_some());
 
     // Chain several commits without writing CRC to disk
     for i in 0..5 {
         let col: ArrayRef = Arc::new(Int32Array::from(vec![i]));
-        let committed = insert_data(snapshot, &engine, vec![col])
-            .await?
-            .unwrap_committed();
+        let (result, _) = insert_data(&helper, snapshot, &engine, vec![col]).await?;
+        let committed = result.unwrap_committed();
         snapshot = committed.post_commit_snapshot().unwrap().clone();
         assert!(
             snapshot.crc_at_version().is_some(),
@@ -1506,20 +1634,23 @@ async fn test_in_memory_crc_chains_across_multiple_commits_then_writes() -> delt
 
 // When an incremental snapshot update picks up a CRC file at the new version from the new log
 // segment, that CRC is resolved and stored on the resulting snapshot.
+// This assertion requires an in-memory post-commit CRC.
+#[apply(test_utils::skip_declarative)]
 #[tokio::test]
-async fn test_incremental_snapshot_preserves_loaded_crc() -> delta_kernel::Result<()> {
+async fn test_incremental_snapshot_preserves_loaded_crc(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Create table at v0 and write its CRC to disk
-    let committed_v0 = create_table_and_commit(&table_path, engine.as_ref())?;
+    let committed_v0 = create_table_and_commit(&helper, &table_path, engine.as_ref())?;
     let snapshot_v0 = committed_v0.post_commit_snapshot().unwrap();
     snapshot_v0.write_checksum(engine.as_ref())?;
 
     // Insert data at v1 and write its CRC to disk
     let col: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
-    let committed_v1 = insert_data(snapshot_v0.clone(), &engine, vec![col])
-        .await?
-        .unwrap_committed();
+    let (result, _) = insert_data(&helper, snapshot_v0.clone(), &engine, vec![col]).await?;
+    let committed_v1 = result.unwrap_committed();
     committed_v1
         .post_commit_snapshot()
         .unwrap()
@@ -1545,9 +1676,8 @@ async fn test_incremental_snapshot_preserves_loaded_crc() -> delta_kernel::Resul
     // Committing from this snapshot produces a post-commit CRC by applying the delta to the
     // chained CRC.
     let col: ArrayRef = Arc::new(Int32Array::from(vec![4, 5, 6]));
-    let committed_v2 = insert_data(incremental_v1, &engine, vec![col])
-        .await?
-        .unwrap_committed();
+    let (result, _) = insert_data(&helper, incremental_v1, &engine, vec![col]).await?;
+    let committed_v2 = result.unwrap_committed();
     assert_eq!(committed_v2.commit_version(), 2);
     let snapshot_v2 = committed_v2.post_commit_snapshot().unwrap();
     assert!(
@@ -1561,12 +1691,15 @@ async fn test_incremental_snapshot_preserves_loaded_crc() -> delta_kernel::Resul
 // Incremental update where only the old segment has a CRC file (no new CRC written).
 // The old segment's CRC file is preserved on the combined segment, but with the default
 // (disabled) replay budget the v0 CRC is not advanced to v1, so the snapshot carries no CRC.
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_incremental_snapshot_old_crc_no_new_crc() -> delta_kernel::Result<()> {
+async fn test_incremental_snapshot_old_crc_no_new_crc(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Create table at v0 and write CRC to disk
-    let committed_v0 = create_table_and_commit(&table_path, engine.as_ref())?;
+    let committed_v0 = create_table_and_commit(&helper, &table_path, engine.as_ref())?;
     committed_v0
         .post_commit_snapshot()
         .unwrap()
@@ -1574,13 +1707,14 @@ async fn test_incremental_snapshot_old_crc_no_new_crc() -> delta_kernel::Result<
 
     // Insert data at v1 -- do NOT write CRC for v1
     let col: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
-    let committed_v1 = insert_data(
+    let (result, _) = insert_data(
+        &helper,
         committed_v0.post_commit_snapshot().unwrap().clone(),
         &engine,
         vec![col],
     )
-    .await?
-    .unwrap_committed();
+    .await?;
+    let committed_v1 = result.unwrap_committed();
     assert_eq!(committed_v1.commit_version(), 1);
 
     // Load a fresh snapshot at v0 (this loads 0.crc during P&M reading)
@@ -1609,13 +1743,16 @@ async fn test_incremental_snapshot_old_crc_no_new_crc() -> delta_kernel::Result<
 
 // CRC should always write domainMetadata as an empty list (not omit the field) when there are
 // no domain metadata actions, regardless of whether the feature is supported.
-#[rstest]
+// This assertion requires an in-memory post-commit CRC.
+#[apply(test_utils::skip_declarative)]
 #[case::dm_feature_supported(true)]
 #[case::dm_feature_not_supported(false)]
 #[tokio::test]
 async fn test_write_checksum_with_no_dms_writes_empty_list(
+    helper: impl TransactionTestHelper,
     #[case] dm_supported: bool,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     use std::collections::HashMap;
 
     let (_temp_dir, table_path, engine) = test_table_setup()?;
@@ -1630,9 +1767,9 @@ async fn test_write_checksum_with_no_dms_writes_empty_list(
         )]);
         builder = builder.with_table_properties(properties);
     }
-    let committed = builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(builder, engine.as_ref())?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
 
     let snapshot = committed.post_commit_snapshot().unwrap();
@@ -1656,16 +1793,22 @@ async fn test_write_checksum_with_no_dms_writes_empty_list(
 // Domain metadata CRC fast path
 // ============================================================================
 
+// This assertion requires an in-memory post-commit CRC.
+#[apply(test_utils::skip_declarative)]
 #[tokio::test]
-async fn test_get_domain_metadata_with_crc_skips_log_replay() -> delta_kernel::Result<()> {
+async fn test_get_domain_metadata_with_crc_skips_log_replay(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // v0: CREATE TABLE with zip -> zap0 (and clustering DM from create_table_and_commit)
-    let committed = create_table_and_commit(&table_path, engine.as_ref())?;
+    let committed = create_table_and_commit(&helper, &table_path, engine.as_ref())?;
     let snapshot_v0 = committed.post_commit_snapshot().unwrap();
 
     // v1: update zip -> zap1, add foo -> bar
-    let committed = begin_transaction_with(
+    let txn = begin_transaction_with(
+        &helper,
         snapshot_v0.clone(),
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Write,
@@ -1676,9 +1819,10 @@ async fn test_get_domain_metadata_with_crc_skips_log_replay() -> delta_kernel::R
                 .with_domain_metadata("zip", "zap1")
                 .with_domain_metadata("foo", "bar")
         },
-    )?
-    .commit(engine.as_ref())?
-    .unwrap_committed();
+    )?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_committed();
 
     // Asserts domain metadata on any snapshot, regardless of how it was loaded.
     let assert_domain_metadata = |snapshot: &Snapshot, engine: &dyn delta_kernel::Engine| {
@@ -1768,12 +1912,17 @@ fn strip_field_from_crc(table_path: &str, version: Version, field: &str) {
     std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
+// This assertion requires an in-memory post-commit CRC.
+#[apply(test_utils::skip_declarative)]
 #[tokio::test]
-async fn test_partial_dm_serves_hits_and_falls_through_for_misses() -> delta_kernel::Result<()> {
+async fn test_partial_dm_serves_hits_and_falls_through_for_misses(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // v0: CREATE TABLE with zip -> zap0 (post-commit writes CRC with full DM).
-    let committed = create_table_and_commit(&table_path, engine.as_ref())?;
+    let committed = create_table_and_commit(&helper, &table_path, engine.as_ref())?;
     let snapshot_v0_orig = committed.post_commit_snapshot().unwrap();
     snapshot_v0_orig.write_checksum(engine.as_ref())?;
 
@@ -1787,16 +1936,18 @@ async fn test_partial_dm_serves_hits_and_falls_through_for_misses() -> delta_ker
     );
 
     // v1: post-commit chain accumulates DM into `Partial(map)`.
-    let committed = begin_transaction_with(
+    let txn = begin_transaction_with(
+        &helper,
         snapshot_v0.clone(),
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Write,
         "test-engine",
         true,
         |builder| builder.with_domain_metadata("foo", "bar"),
-    )?
-    .commit(engine.as_ref())?
-    .unwrap_committed();
+    )?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_committed();
     let snapshot_v1 = committed.post_commit_snapshot().unwrap();
 
     let crc_v1 = snapshot_v1.crc_at_version().unwrap();
@@ -1860,13 +2011,18 @@ async fn test_partial_dm_serves_hits_and_falls_through_for_misses() -> delta_ker
 /// Comprehensive test for set transaction CRC tracking: verifies that set transactions are
 /// correctly tracked in the CRC across commits, round-trip through write/reload, and that
 /// the CRC fast path (no log replay) works for set transaction queries.
+// This assertion requires an in-memory post-commit CRC.
+#[apply(test_utils::skip_declarative)]
 #[tokio::test]
-async fn test_set_transaction_crc_tracking_and_fast_path() -> delta_kernel::Result<()> {
+async fn test_set_transaction_crc_tracking_and_fast_path(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let counting_engine = CountingEngine::new_no_io(engine.clone());
 
     // -- v0: CREATE TABLE (no set transactions) --
-    let committed = create_table_and_commit(&table_path, engine.as_ref())?;
+    let committed = create_table_and_commit(&helper, &table_path, engine.as_ref())?;
     let snapshot_v0 = committed.post_commit_snapshot().unwrap();
 
     // Post-commit CRC has empty Complete set_transaction_state (not Partial).
@@ -1888,12 +2044,15 @@ async fn test_set_transaction_crc_tracking_and_fast_path() -> delta_kernel::Resu
     );
 
     // -- v1: commit with my-app=1 --
-    let committed = snapshot_v0
-        .clone()
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .with_transaction_id("my-app", 1)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        snapshot_v0
+            .clone()
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_transaction_id("my-app", 1),
+        engine.as_ref(),
+    )?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
     let snapshot_v1 = committed.post_commit_snapshot().unwrap();
 
@@ -1937,13 +2096,16 @@ async fn test_set_transaction_crc_tracking_and_fast_path() -> delta_kernel::Resu
     );
 
     // -- v2: commit with my-app=2 (upsert) + other-app=1 (new) --
-    let committed = snapshot_v1
-        .clone()
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .with_transaction_id("my-app", 2)
-        .with_transaction_id("other-app", 1)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        snapshot_v1
+            .clone()
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_transaction_id("my-app", 2)
+            .with_transaction_id("other-app", 1),
+        engine.as_ref(),
+    )?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
     let snapshot_v2 = committed.post_commit_snapshot().unwrap();
 
@@ -1988,20 +2150,27 @@ async fn test_set_transaction_crc_tracking_and_fast_path() -> delta_kernel::Resu
     Ok(())
 }
 
+// This assertion requires an in-memory post-commit CRC.
+#[apply(test_utils::skip_declarative)]
 #[tokio::test]
-async fn test_partial_set_txn_serves_hits_and_falls_through_for_misses() -> delta_kernel::Result<()>
-{
+async fn test_partial_set_txn_serves_hits_and_falls_through_for_misses(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // v0: CREATE TABLE. v1: commit with v1-app=1, then write CRC to disk.
-    let committed = create_table_and_commit(&table_path, engine.as_ref())?;
+    let committed = create_table_and_commit(&helper, &table_path, engine.as_ref())?;
     let snapshot_v0 = committed.post_commit_snapshot().unwrap();
-    let committed = snapshot_v0
-        .clone()
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .with_transaction_id("v1-app", 1)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        snapshot_v0
+            .clone()
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_transaction_id("v1-app", 1),
+        engine.as_ref(),
+    )?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
     let snapshot_v1 = committed.post_commit_snapshot().unwrap();
     snapshot_v1.write_checksum(engine.as_ref())?;
@@ -2019,12 +2188,15 @@ async fn test_partial_set_txn_serves_hits_and_falls_through_for_misses() -> delt
     );
 
     // v2: commit with my-app=1; post-commit CRC accumulates into Partial.
-    let committed = snapshot_v1_reloaded
-        .clone()
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .with_transaction_id("my-app", 1)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        snapshot_v1_reloaded
+            .clone()
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_transaction_id("my-app", 1),
+        engine.as_ref(),
+    )?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
     let snapshot_v2 = committed.post_commit_snapshot().unwrap();
 
@@ -2078,15 +2250,17 @@ async fn test_partial_set_txn_serves_hits_and_falls_through_for_misses() -> delt
 /// Tests the CRC fast path for set transaction expiration filtering. Since `lastUpdated` is set
 /// to now, "interval 0 seconds" yields `expiration_timestamp = now`, so `last_updated <= now`
 /// holds and the txn expires. A large retention or no retention should keep the txn visible.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::zero_retention_expires(Some("interval 0 seconds"), None)]
 #[case::large_retention_not_expired(Some("interval 365 days"), Some(1))]
 #[case::no_retention_no_filtering(None, Some(1))]
 #[tokio::test]
 async fn test_set_txn_expiration_via_crc_fast_path(
+    helper: impl TransactionTestHelper,
     #[case] retention: Option<&str>,
     #[case] expected: Option<i64>,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! { nullable "id": INTEGER };
 
@@ -2095,18 +2269,21 @@ async fn test_set_txn_expiration_via_crc_fast_path(
     if let Some(r) = retention {
         builder = builder.with_table_properties([("delta.setTransactionRetentionDuration", r)]);
     }
-    let committed = builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(builder, engine.as_ref())?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
 
     // v1: commit a set transaction for "my-app" (lastUpdated = now)
     let snapshot_v0 = committed.post_commit_snapshot().unwrap().clone();
-    let committed = snapshot_v0
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .with_transaction_id("my-app", 1)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        snapshot_v0
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_transaction_id("my-app", 1),
+        engine.as_ref(),
+    )?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
 
     // Write CRC at v1 so the fast path is used on reload
@@ -2134,28 +2311,38 @@ async fn test_set_txn_expiration_via_crc_fast_path(
 /// Mirrors `test_set_txn_expiration_via_crc_fast_path` for the `Partial` branch: a cached
 /// transaction whose `lastUpdated` is older than retention must return `None` via the fast path,
 /// without falling through to log replay.
+// This assertion requires an in-memory post-commit CRC.
+#[apply(test_utils::skip_declarative)]
 #[tokio::test]
-async fn test_partial_set_txn_expired_hit_returns_none_via_fast_path() -> delta_kernel::Result<()> {
+async fn test_partial_set_txn_expired_hit_returns_none_via_fast_path(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! { nullable "id": INTEGER };
 
     // v0: create the table with zero-second retention so any past lastUpdated expires.
-    let committed = create_table(&table_path, schema, "test_engine", true)
-        .with_table_properties([(
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "test_engine", true).with_table_properties([(
             "delta.setTransactionRetentionDuration",
             "interval 0 seconds",
-        )])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        )]),
+        engine.as_ref(),
+    )?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
 
     // v1: commit my-app=1, write CRC at v1.
     let snapshot_v0 = committed.post_commit_snapshot().unwrap().clone();
-    let committed = snapshot_v0
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .with_transaction_id("my-app", 1)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        snapshot_v0
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_transaction_id("my-app", 1),
+        engine.as_ref(),
+    )?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
     committed
         .post_commit_snapshot()
@@ -2167,11 +2354,14 @@ async fn test_partial_set_txn_expired_hit_returns_none_via_fast_path() -> delta_
     let snapshot_v1_reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
 
     // v2: commit my-app=2 from the Partial base; post-commit CRC is Partial(map) containing my-app.
-    let committed = snapshot_v1_reloaded
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .with_transaction_id("my-app", 2)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        snapshot_v1_reloaded
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_transaction_id("my-app", 2),
+        engine.as_ref(),
+    )?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
     let snapshot_v2 = committed.post_commit_snapshot().unwrap();
 
@@ -2196,19 +2386,25 @@ async fn test_partial_set_txn_expired_hit_returns_none_via_fast_path() -> delta_
 
 /// Verifies that a set transaction with null `last_updated` never expires, even with the most
 /// aggressive retention ("interval 0 seconds").
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_set_txn_null_last_updated_never_expires_via_log_replay() -> delta_kernel::Result<()> {
+async fn test_set_txn_null_last_updated_never_expires_via_log_replay(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // v0: create table with aggressive retention
     let schema = schema_ref! { nullable "id": INTEGER };
-    create_table(&table_path, schema, "test_engine", true)
-        .with_table_properties([(
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "test_engine", true).with_table_properties([(
             "delta.setTransactionRetentionDuration",
             "interval 0 seconds",
-        )])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        )]),
+        engine.as_ref(),
+    )?;
+    helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
 
     // v1: raw commit with txn action that omits lastUpdated
@@ -2240,16 +2436,24 @@ async fn test_set_txn_null_last_updated_never_expires_via_log_replay() -> delta_
 // The newest txn by log order for an app_id wins, then expiration is applied to it: an expired
 // newest yields None, it does NOT fall back to an older non-expired txn. Uses non-monotonic
 // lastUpdated (v1 far-future, v2 tiny) so the newest-by-log-order txn (v2) is the expired one.
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_set_txn_expired_newest_returns_none_not_older_via_log_replay()
--> delta_kernel::Result<()> {
+async fn test_set_txn_expired_newest_returns_none_not_older_via_log_replay(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! { nullable "id": INTEGER };
-    create_table(&table_path, schema, "test_engine", true)
-        .with_table_properties([("delta.setTransactionRetentionDuration", "interval 365 days")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "test_engine", true).with_table_properties([(
+            "delta.setTransactionRetentionDuration",
+            "interval 365 days",
+        )]),
+        engine.as_ref(),
+    )?;
+    helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
 
     let store = Arc::new(LocalFileSystem::new());
@@ -2364,8 +2568,13 @@ const LARGE_FILE_ROW_COUNT: i32 = (FIRST_BIN_BOUNDARY * 2 / APPROX_BYTES_PER_ROW
 /// - v1: insert small file (< 8KB, bin 0) -> 1 file in bin 0
 /// - v2: insert large file (>= 8KB, bin 1+) -> files span two bins
 /// - v3: remove all files, delete parquet from disk -> histogram returns to all zeros
+// This assertion requires an in-memory post-commit CRC.
+#[apply(test_utils::skip_declarative)]
 #[tokio::test]
-async fn test_file_histogram_tracks_adds_and_removes_across_bins() -> delta_kernel::Result<()> {
+async fn test_file_histogram_tracks_adds_and_removes_across_bins(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! {
         nullable "id": INTEGER,
@@ -2373,9 +2582,12 @@ async fn test_file_histogram_tracks_adds_and_removes_across_bins() -> delta_kern
     };
 
     // ===== v0: empty table =====
-    let committed = create_table(&table_path, schema, "test_engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "test_engine", true),
+        engine.as_ref(),
+    )?;
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
     let snapshot = committed.post_commit_snapshot().unwrap();
     let crc_v0 = write_and_verify_crc(snapshot, &table_path, engine.as_ref());
@@ -2384,9 +2596,8 @@ async fn test_file_histogram_tracks_adds_and_removes_across_bins() -> delta_kern
     // ===== v1: insert small file (< 8KB -> bin 0) =====
     let ids: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
     let data: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
-    let committed = insert_data(snapshot.clone(), &engine, vec![ids, data])
-        .await?
-        .unwrap_committed();
+    let (result, _) = insert_data(&helper, snapshot.clone(), &engine, vec![ids, data]).await?;
+    let committed = result.unwrap_committed();
     let snapshot = committed.post_commit_snapshot().unwrap();
     let disk_sizes = parquet_file_sizes_on_disk(&table_path);
     assert_eq!(disk_sizes.len(), 1);
@@ -2404,9 +2615,8 @@ async fn test_file_histogram_tracks_adds_and_removes_across_bins() -> delta_kern
     let ids: ArrayRef = Arc::new(Int32Array::from((0..n).collect::<Vec<_>>()));
     let strings: Vec<String> = (0..n).map(|i| format!("{i:0>100}")).collect();
     let data: ArrayRef = Arc::new(StringArray::from(strings));
-    let committed = insert_data(snapshot.clone(), &engine, vec![ids, data])
-        .await?
-        .unwrap_committed();
+    let (result, _) = insert_data(&helper, snapshot.clone(), &engine, vec![ids, data]).await?;
+    let committed = result.unwrap_committed();
     let snapshot = committed.post_commit_snapshot().unwrap();
 
     // Cross-check: files land in different bins
@@ -2447,6 +2657,7 @@ async fn test_file_histogram_tracks_adds_and_removes_across_bins() -> delta_kern
     // ===== v3: remove all files =====
     let scan = snapshot.clone().scan_builder().build()?;
     let mut txn = begin_transaction_with(
+        &helper,
         snapshot.clone(),
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Delete,
@@ -2455,9 +2666,11 @@ async fn test_file_histogram_tracks_adds_and_removes_across_bins() -> delta_kern
         |builder| builder,
     )?;
     for sm in scan.scan_metadata(engine.as_ref())? {
-        txn.remove_files(sm?.scan_files);
+        helper.stage_file_removals(&mut txn, sm?.scan_files, &state)?;
     }
-    let committed = txn.commit(engine.as_ref())?.unwrap_committed();
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_committed();
     let snapshot = committed.post_commit_snapshot().unwrap();
 
     // Delete physical parquet files so disk ground truth reflects the empty table
@@ -2474,18 +2687,20 @@ async fn test_file_histogram_tracks_adds_and_removes_across_bins() -> delta_kern
 /// snapshot from disk (which deserializes the v1 CRC from JSON), then insert at v2. The v2
 /// post-commit CRC is computed by applying the v2 delta to the deserialized v1 CRC, testing
 /// that the in-memory chain works with a disk-loaded base.
+// This assertion requires an in-memory post-commit CRC.
+#[apply(test_utils::skip_declarative)]
 #[tokio::test]
-async fn test_file_histogram_survives_disk_round_trip_then_delta_merge() -> delta_kernel::Result<()>
-{
+async fn test_file_histogram_survives_disk_round_trip_then_delta_merge(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let committed = create_table_and_commit(&table_path, engine.as_ref())?;
+    let committed = create_table_and_commit(&helper, &table_path, engine.as_ref())?;
     let snapshot_v0 = committed.post_commit_snapshot().unwrap();
 
     // v1: insert data and write CRC to disk
     let col1: ArrayRef = Arc::new(Int32Array::from((1..=10).collect::<Vec<_>>()));
-    let committed = insert_data(snapshot_v0.clone(), &engine, vec![col1])
-        .await?
-        .unwrap_committed();
+    let (result, _) = insert_data(&helper, snapshot_v0.clone(), &engine, vec![col1]).await?;
+    let committed = result.unwrap_committed();
     let snapshot_v1 = committed.post_commit_snapshot().unwrap();
     let v1_bytes = snapshot_v1
         .crc_at_version()
@@ -2503,9 +2718,8 @@ async fn test_file_histogram_survives_disk_round_trip_then_delta_merge() -> delt
     // v2: insert using the fresh (disk-loaded) snapshot -- the post-commit CRC at v2
     // is computed by applying the v2 delta to the deserialized v1 CRC
     let col2: ArrayRef = Arc::new(Int32Array::from((11..=20).collect::<Vec<_>>()));
-    let committed = insert_data(fresh_v1, &engine, vec![col2])
-        .await?
-        .unwrap_committed();
+    let (result, _) = insert_data(&helper, fresh_v1, &engine, vec![col2]).await?;
+    let committed = result.unwrap_committed();
     assert_eq!(committed.commit_version(), 2);
 
     // Verify the merged histogram: 2 files, bytes match actual parquet files on disk
@@ -2555,21 +2769,23 @@ fn rewrite_crc_with_custom_bins(table_path: &str, version: u64, file_sizes: &[i6
 /// Custom bins are injected by rewriting the on-disk CRC to use 2-bin boundaries `[0, 100]`
 /// before loading a fresh snapshot. The fresh snapshot deserializes the custom-bin CRC, and
 /// the next commit's in-memory delta inherits those boundaries.
-#[rstest]
+// This assertion requires an in-memory post-commit CRC.
+#[apply(test_utils::skip_declarative)]
 #[tokio::test]
 async fn test_file_histogram_with_bin_type_and_operation_type(
+    helper: impl TransactionTestHelper,
     #[values(true, false)] use_custom_bins: bool,
     #[values(true, false)] incremental: bool,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // ===== GIVEN: table with 1 file at v1 and CRC on disk =====
-    let committed = create_table_and_commit(&table_path, engine.as_ref())?;
+    let committed = create_table_and_commit(&helper, &table_path, engine.as_ref())?;
     let snapshot_v0 = committed.post_commit_snapshot().unwrap();
     let col: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
-    let committed = insert_data(snapshot_v0.clone(), &engine, vec![col])
-        .await?
-        .unwrap_committed();
+    let (result, _) = insert_data(&helper, snapshot_v0.clone(), &engine, vec![col]).await?;
+    let committed = result.unwrap_committed();
     let snapshot_v1 = committed.post_commit_snapshot().unwrap();
     snapshot_v1.write_checksum(engine.as_ref())?;
 
@@ -2588,22 +2804,23 @@ async fn test_file_histogram_with_bin_type_and_operation_type(
     // ===== WHEN: perform the operation =====
     let snapshot_v2 = if incremental {
         let col: ArrayRef = Arc::new(Int32Array::from(vec![4, 5, 6]));
-        let committed = insert_data(fresh_v1, &engine, vec![col])
-            .await?
-            .unwrap_committed();
+        let (result, _) = insert_data(&helper, fresh_v1, &engine, vec![col]).await?;
+        let committed = result.unwrap_committed();
         assert_eq!(committed.commit_version(), 2);
         committed.post_commit_snapshot().unwrap().clone()
     } else {
-        let committed = begin_transaction_with(
+        let txn = begin_transaction_with(
+            &helper,
             fresh_v1,
             engine.as_ref(),
             delta_kernel::transaction::UpdateTableOperation::Custom("ANALYZE STATS".to_string()),
             "test-engine",
             true,
             |builder| builder,
-        )?
-        .commit(engine.as_ref())?
-        .unwrap_committed();
+        )?;
+        let committed = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+            .unwrap_committed();
         assert_eq!(committed.commit_version(), 2);
         committed.post_commit_snapshot().unwrap().clone()
     };
@@ -2652,11 +2869,12 @@ async fn test_file_histogram_with_bin_type_and_operation_type(
 // Commit one data file plus DomainMetadata "domain"->"value_{v}" and SetTxn "app"->{v} where `v` is
 // the commit version.
 async fn commit_with_dm_and_txn<E: TaskExecutor>(
+    helper: &impl TransactionTestHelper,
     snapshot: SnapshotRef,
     engine: &Arc<DefaultEngine<E>>,
     v: i64,
 ) -> delta_kernel::Result<SnapshotRef> {
-    commit_data(snapshot, engine, v, |builder| {
+    commit_data(helper, snapshot, engine, v, |builder| {
         builder
             .with_domain_metadata("domain", format!("value_{v}"))
             .with_transaction_id("app", v)
@@ -2667,11 +2885,13 @@ async fn commit_with_dm_and_txn<E: TaskExecutor>(
 /// Commit one data file at version `v`, letting `customize` attach the version-specific actions
 /// (domain metadata, set transactions, removals) to the WRITE transaction builder.
 async fn commit_data<E: TaskExecutor>(
+    helper: &impl TransactionTestHelper,
     snapshot: SnapshotRef,
     engine: &Arc<DefaultEngine<E>>,
     v: i64,
     customize: impl FnOnce(UpdateTableTransactionBuilder) -> UpdateTableTransactionBuilder,
 ) -> delta_kernel::Result<SnapshotRef> {
+    let state = helper.new_state(None);
     let arrow_schema = TryFromKernel::try_from_kernel(snapshot.schema().as_ref())
         .map_err(delta_kernel::KernelError::from)?;
     let batch = RecordBatch::try_new(
@@ -2680,14 +2900,15 @@ async fn commit_data<E: TaskExecutor>(
     )
     .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
     let builder = snapshot.update_table(UpdateTableOperation::Write, "test-engine", true);
-    let mut txn =
-        customize(builder).build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    let mut txn = helper.build_txn(customize(builder), engine.as_ref())?;
     let write_context = txn.write_state()?.write_context_builder().build()?;
     let adds = engine
         .write_parquet(&ArrowEngineData::new(batch), &write_context)
         .await?;
-    txn.add_files(adds);
-    Ok(txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot())
+    helper.stage_file_additions(&mut txn, adds, &state)?;
+    Ok(helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2697,9 +2918,10 @@ enum CrcStaleness {
     Absent,
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_stale_crc_fresh_build_advance_matrix(
+    helper: impl TransactionTestHelper,
     #[values(
         CrcStaleness::MidSegment,
         CrcStaleness::AtCheckpoint,
@@ -2708,6 +2930,7 @@ async fn test_stale_crc_fresh_build_advance_matrix(
     crc_staleness: CrcStaleness,
     #[values(false, true)] crc_missing_opt_fields: bool,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     const CHECKPOINT_VERSION: i64 = 10;
     const LATEST_VERSION: i64 = 20;
     let crc_version = match crc_staleness {
@@ -2719,20 +2942,23 @@ async fn test_stale_crc_fresh_build_advance_matrix(
 
     // === Step 1: Create table with clustering, rowTracking, ICT ===
     let schema = schema_ref! { nullable "id": INTEGER };
-    let mut snap = create_table(&table_path, schema, "test_engine", true)
-        .with_data_layout(DataLayout::clustered(["id"]))
-        .with_table_properties([
-            ("delta.enableRowTracking", "true"),
-            ("delta.enableInCommitTimestamps", "true"),
-        ])
-        .with_domain_metadata("domain_at_create".to_string(), "value_0".to_string())
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "test_engine", true)
+            .with_data_layout(DataLayout::clustered(["id"]))
+            .with_table_properties([
+                ("delta.enableRowTracking", "true"),
+                ("delta.enableInCommitTimestamps", "true"),
+            ])
+            .with_domain_metadata("domain_at_create".to_string(), "value_0".to_string()),
+        engine.as_ref(),
+    )?;
+    let mut snap = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
 
     // === Step 2: Commits up to CHECKPOINT_VERSION, followed by a checkpoint. ===
     // The first update includes transaction state that predates the CRC.
-    snap = commit_data(snap, &engine, 1, |builder| {
+    snap = commit_data(&helper, snap, &engine, 1, |builder| {
         builder
             .with_domain_metadata("domain", "value_1")
             .with_transaction_id("app", 1)
@@ -2740,7 +2966,7 @@ async fn test_stale_crc_fresh_build_advance_matrix(
     })
     .await?;
     for v in 2..=CHECKPOINT_VERSION {
-        snap = commit_with_dm_and_txn(snap, &engine, v).await?;
+        snap = commit_with_dm_and_txn(&helper, snap, &engine, v).await?;
     }
     snap = snap.checkpoint(engine.as_ref(), None)?.1;
 
@@ -2753,7 +2979,7 @@ async fn test_stale_crc_fresh_build_advance_matrix(
         snap.write_checksum(engine.as_ref())?;
     }
     for v in (CHECKPOINT_VERSION + 1)..=LATEST_VERSION {
-        snap = commit_with_dm_and_txn(snap, &engine, v).await?;
+        snap = commit_with_dm_and_txn(&helper, snap, &engine, v).await?;
         if crc_version == Some(v) {
             snap.write_checksum(engine.as_ref())?;
         }
@@ -2859,23 +3085,26 @@ async fn test_stale_crc_fresh_build_advance_matrix(
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_stale_crc_fresh_build_fails_load_when_advance_commit_is_corrupt()
--> delta_kernel::Result<()> {
+async fn test_stale_crc_fresh_build_fails_load_when_advance_commit_is_corrupt(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    let snap = create_table_and_commit(&table_path, engine.as_ref())?
+    let snap = create_table_and_commit(&helper, &table_path, engine.as_ref())?
         .post_commit_snapshot()
         .unwrap()
         .clone();
     snap.write_checksum(engine.as_ref())?;
-    insert_data(
+    let (result, _) = insert_data(
+        &helper,
         snap,
         &engine,
         vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
     )
-    .await?
-    .unwrap_committed();
+    .await?;
+    result.unwrap_committed();
 
     let commit_v1 = _temp_dir
         .path()
@@ -2945,18 +3174,23 @@ fn no_parquet_reads_engine(inner: Arc<dyn Engine>) -> DelegatingEngine {
 /// - `dom_after` set at v18 (new in the tail),
 /// - `dom_removed` set at v8 then tombstoned at v17 (tail removal shadows the base).
 async fn setup_stale_crc_dm_table<E: TaskExecutor>(
+    helper: &impl TransactionTestHelper,
     engine: &Arc<DefaultEngine<E>>,
     table_path: &str,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let schema = schema_ref! { nullable "id": INTEGER };
-    let mut snap = create_table(table_path, schema, "test_engine", true)
-        .with_table_properties([("delta.feature.domainMetadata", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        create_table(table_path, schema, "test_engine", true)
+            .with_table_properties([("delta.feature.domainMetadata", "supported")]),
+        engine.as_ref(),
+    )?;
+    let mut snap = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
 
     for v in 1..=20i64 {
-        snap = commit_data(snap, engine, v, |txn| match v {
+        snap = commit_data(helper, snap, engine, v, |txn| match v {
             5 => txn.with_domain_metadata("dom_before".to_string(), "cfg_before".to_string()),
             6 => txn.with_domain_metadata("dom_updated".to_string(), "cfg_updated".to_string()),
             8 => txn.with_domain_metadata("dom_removed".to_string(), "cfg_removed".to_string()),
@@ -3003,7 +3237,7 @@ enum Query {
 
 // Every query shape resolves against a stale Complete CRC by scanning only the commit tail. The
 // NoParquetReadsHandler panics if the v10 checkpoint is read, proving the checkpoint is skipped.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::base_stands(Query::One("dom_before", Some("cfg_before")))]
 #[case::tail_overrides_base(Query::One("dom_updated", Some("cfg_updated_v16")))]
 #[case::tail_added(Query::One("dom_after", Some("cfg_after")))]
@@ -3015,10 +3249,11 @@ enum Query {
 #[case::unfiltered(Query::All)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_dm_query_rooted_in_stale_complete_crc(
+    helper: impl TransactionTestHelper,
     #[case] query: Query,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
-    setup_stale_crc_dm_table(&engine, &table_path).await?;
+    setup_stale_crc_dm_table(&helper, &engine, &table_path).await?;
 
     let fresh = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     assert_eq!(fresh.version(), 20);
@@ -3056,10 +3291,13 @@ async fn test_dm_query_rooted_in_stale_complete_crc(
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_dm_query_stale_partial_crc_falls_through_to_full_scan() -> delta_kernel::Result<()> {
+async fn test_dm_query_stale_partial_crc_falls_through_to_full_scan(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
-    setup_stale_crc_dm_table(&engine, &table_path).await?;
+    setup_stale_crc_dm_table(&helper, &engine, &table_path).await?;
 
     // Strip domainMetadata from the v15 CRC so it reloads as Partial: not authoritative, so the
     // query must not take the rooted path.
@@ -3110,17 +3348,22 @@ async fn test_dm_query_stale_partial_crc_falls_through_to_full_scan() -> delta_k
 /// - `app_updated` set at v6 then re-set to a higher version at v16 (tail supersedes the base),
 /// - `app_after` set at v18 (new in the tail).
 async fn setup_stale_crc_txn_table<E: TaskExecutor>(
+    helper: &impl TransactionTestHelper,
     engine: &Arc<DefaultEngine<E>>,
     table_path: &str,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let schema = schema_ref! { nullable "id": INTEGER };
-    let mut snap = create_table(table_path, schema, "test_engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        create_table(table_path, schema, "test_engine", true),
+        engine.as_ref(),
+    )?;
+    let mut snap = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
 
     for v in 1..=20i64 {
-        snap = commit_data(snap, engine, v, |builder| match v {
+        snap = commit_data(helper, snap, engine, v, |builder| match v {
             5 => builder.with_transaction_id("app_before", 5),
             6 => builder.with_transaction_id("app_updated", 6),
             16 => builder.with_transaction_id("app_updated", 16),
@@ -3141,18 +3384,19 @@ async fn setup_stale_crc_txn_table<E: TaskExecutor>(
 
 // Every app_id resolves against a stale Complete CRC by scanning only the commit tail. The
 // NoParquetReadsHandler panics if the v10 checkpoint is read, proving the checkpoint is skipped.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::base_stands("app_before", Some(5))]
 #[case::tail_supersedes_base("app_updated", Some(16))]
 #[case::tail_added("app_after", Some(18))]
 #[case::never_existed("app_missing", None)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_txn_query_rooted_in_stale_complete_crc(
+    helper: impl TransactionTestHelper,
     #[case] app_id: &str,
     #[case] expected: Option<i64>,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
-    setup_stale_crc_txn_table(&engine, &table_path).await?;
+    setup_stale_crc_txn_table(&helper, &engine, &table_path).await?;
 
     let fresh = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     assert_eq!(fresh.version(), 20);
@@ -3169,10 +3413,13 @@ async fn test_txn_query_rooted_in_stale_complete_crc(
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_txn_query_stale_partial_crc_falls_through_to_full_scan() -> delta_kernel::Result<()> {
+async fn test_txn_query_stale_partial_crc_falls_through_to_full_scan(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
-    setup_stale_crc_txn_table(&engine, &table_path).await?;
+    setup_stale_crc_txn_table(&helper, &engine, &table_path).await?;
 
     // Strip setTransactions from the v15 CRC so it reloads as Partial: not authoritative, so the
     // query must not take the rooted path.

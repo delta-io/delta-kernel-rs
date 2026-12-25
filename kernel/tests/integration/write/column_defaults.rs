@@ -27,11 +27,12 @@ use delta_kernel::{Engine, KernelError, KernelResult, Snapshot};
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    LoggingTest, copy_directory, create_default_engine, create_table, engine_store_setup,
-    get_column, insert_data, read_actions_from_commit, read_scan, resolve_field,
-    schema_with_column_defaults, test_read, test_table_setup, test_table_setup_mt,
-    write_batch_to_table,
+    LoggingTest, TransactionTestHelper, copy_directory, create_default_engine, create_table,
+    engine_store_setup, get_column, insert_data, read_actions_from_commit, read_scan,
+    resolve_field, schema_with_column_defaults, test_all_txn_modes, test_read, test_table_setup,
+    test_table_setup_mt, write_batch_to_table,
 };
 use url::Url;
 
@@ -103,16 +104,19 @@ fn add_column_defaults_feature_commit(
     Ok(())
 }
 
-fn assert_top_level_default(
+fn assert_top_level_default<M: TransactionTestHelper>(
+    helper: &M,
     snapshot: &Arc<Snapshot>,
     engine: &dyn Engine,
     column: &str,
     expected: Scalar,
 ) -> delta_kernel::Result<()> {
-    let txn = snapshot
-        .clone()
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine, Box::new(FileSystemCommitter::new()))?;
+    let txn = helper.build_txn(
+        snapshot
+            .clone()
+            .update_table(UpdateTableOperation::Write, "test-engine", true),
+        engine,
+    )?;
     assert_eq!(
         txn.top_level_column_defaults()?[column].to_scalar()?,
         Some(expected)
@@ -150,14 +154,18 @@ fn assert_checkpoint_parsed_columns_have_no_column_defaults(
 }
 
 // TODO(#2630): Allow create table to support column defaults
-#[test]
-fn test_create_table_rejects_col_defaults() -> KernelResult<()> {
+#[apply(test_all_txn_modes)]
+
+fn test_create_table_rejects_col_defaults(helper: impl TransactionTestHelper) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! { nullable "id": LONG };
 
-    let err = kernel_create_table(&table_path, schema, "Test/1.0", true)
-        .with_table_properties([("delta.feature.allowColumnDefaults", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+    let err = helper
+        .build_txn(
+            kernel_create_table(&table_path, schema, "Test/1.0", true)
+                .with_table_properties([("delta.feature.allowColumnDefaults", "supported")]),
+            engine.as_ref(),
+        )
         .expect_err("kernel create_table must reject allowColumnDefaults")
         .to_string();
     assert!(
@@ -207,8 +215,11 @@ fn test_schema_with_column_defaults_overwrites_existing_default() {
     );
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_blind_append_to_column_defaults_table_is_supported() -> delta_kernel::Result<()> {
+async fn test_blind_append_to_column_defaults_table_is_supported(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let schema = schema_ref! {
         nullable "id": LONG,
         nullable "name": STRING,
@@ -246,11 +257,8 @@ async fn test_blind_append_to_column_defaults_table_is_supported() -> delta_kern
         Arc::new(Int64Array::from(vec![1, 2, 3])),
         Arc::new(StringArray::from(vec!["a", "b", "c"])),
     ];
-    assert!(
-        insert_data(snapshot, &engine, columns.clone())
-            .await?
-            .is_committed()
-    );
+    let (result, _) = insert_data(&helper, snapshot, &engine, columns.clone()).await?;
+    result.unwrap_committed();
 
     // Round-trip read.
     let data = RecordBatch::try_new(
@@ -268,11 +276,12 @@ async fn test_blind_append_to_column_defaults_table_is_supported() -> delta_kern
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::unpartitioned("unpartitioned", &[])]
 #[case::partitioned("partitioned", &["p"])]
 #[tokio::test]
 async fn write_state_acknowledgement_depends_on_column_defaults(
+    helper: impl TransactionTestHelper,
     #[case] label: &str,
     #[case] partition_columns: &[&str],
     #[values(false, true)] has_default: bool,
@@ -300,9 +309,10 @@ async fn write_state_acknowledgement_depends_on_column_defaults(
     .await?;
 
     let snapshot = Snapshot::builder_for(table_url).build(&engine)?;
-    let mut txn = snapshot
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    let mut txn = helper.build_txn(
+        snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+        &engine,
+    )?;
 
     let defaults = txn.top_level_column_defaults()?;
     if has_default {
@@ -341,7 +351,8 @@ async fn write_state_acknowledgement_depends_on_column_defaults(
 
 /// Creates a single-column table, materializes its default through the connector-facing API,
 /// and asserts the metadata and written value round-trip.
-async fn assert_materialized_column_default_round_trips(
+async fn assert_materialized_column_default_round_trips<M: TransactionTestHelper>(
+    helper: &M,
     data_type: DataType,
     default_sql: &str,
 ) -> delta_kernel::Result<()> {
@@ -386,19 +397,20 @@ async fn assert_materialized_column_default_round_trips(
     assert_eq!(column_default.data_type(), &data_type);
 
     let scalar = {
-        let txn = snapshot
-            .clone()
-            .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        let txn = helper.build_txn(
+            snapshot
+                .clone()
+                .update_table(UpdateTableOperation::Write, "test-engine", true),
+            engine.as_ref(),
+        )?;
         let defaults = txn.top_level_column_defaults()?;
         defaults["c"]
             .to_scalar()?
             .expect("a primitive literal default must materialize")
     };
     let values = scalar.to_array(1)?;
-    insert_data(snapshot, &engine, vec![values.clone()])
-        .await?
-        .unwrap_committed();
+    let (result, _) = insert_data(helper, snapshot, &engine, vec![values.clone()]).await?;
+    result.unwrap_committed();
 
     let expected = RecordBatch::try_new(
         Arc::new(
@@ -415,7 +427,7 @@ async fn assert_materialized_column_default_round_trips(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::integer(DataType::INTEGER, "42")]
 #[case::long(DataType::LONG, "9876543210")]
 #[case::short(DataType::SHORT, "7")]
@@ -431,17 +443,19 @@ async fn assert_materialized_column_default_round_trips(
 #[case::decimal(DataType::decimal(10, 2).unwrap(), "1.23")]
 #[tokio::test]
 async fn test_materialized_primitive_column_default_round_trips(
+    helper: impl TransactionTestHelper,
     #[case] data_type: DataType,
     #[case] default_sql: &str,
 ) -> delta_kernel::Result<()> {
-    assert_materialized_column_default_round_trips(data_type, default_sql).await
+    assert_materialized_column_default_round_trips(&helper, data_type, default_sql).await
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::all_data_columns(&[])]
 #[case::default_on_partition_column(&["b"])]
 #[tokio::test]
 async fn test_transaction_top_level_column_defaults_excludes_nested_defaults(
+    helper: impl TransactionTestHelper,
     #[case] partition_columns: &[&str],
 ) -> delta_kernel::Result<()> {
     let nested_default = StructField::nullable("inner", DataType::INTEGER).add_metadata([(
@@ -475,9 +489,10 @@ async fn test_transaction_top_level_column_defaults_excludes_nested_defaults(
     .await?;
 
     let snapshot = Snapshot::builder_for(table_url).build(&engine)?;
-    let txn = snapshot
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    let txn = helper.build_txn(
+        snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+        &engine,
+    )?;
 
     let defaults = txn.top_level_column_defaults()?;
     assert_eq!(defaults.len(), 2, "only b and c declare a default");
@@ -504,7 +519,7 @@ async fn test_transaction_top_level_column_defaults_excludes_nested_defaults(
 
 /// On an `icebergCompatV3` table, a default kernel cannot verify as a literal produces a
 /// warning rather than an error, so the snapshot loads and a DML transaction constructs.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::non_literal(
     "non_literal",
     DataType::TIMESTAMP,
@@ -519,6 +534,7 @@ async fn test_transaction_top_level_column_defaults_excludes_nested_defaults(
 )]
 #[tokio::test]
 async fn test_load_and_write_tolerate_v3_unverifiable_default(
+    helper: impl TransactionTestHelper,
     #[case] label: &str,
     #[case] field_type: DataType,
     #[case] default_sql: &str,
@@ -538,9 +554,10 @@ async fn test_load_and_write_tolerate_v3_unverifiable_default(
     let snapshot = Snapshot::builder_for(table_url).build(&engine)?;
 
     let logging = LoggingTest::new();
-    snapshot
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    helper.build_txn(
+        snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+        &engine,
+    )?;
     assert!(
         logging.logs().contains(warning_text),
         "logs: {}",
@@ -578,8 +595,11 @@ async fn test_load_rejects_non_string_column_default() -> KernelResult<()> {
 
 /// Orphaned column-default metadata (a `CURRENT_DEFAULT` without the `allowColumnDefaults`
 /// feature) is tolerated: the snapshot loads and a write context builds without error.
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_load_and_write_allow_orphan_default() -> delta_kernel::Result<()> {
+async fn test_load_and_write_allow_orphan_default(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let base = schema! { nullable "c": INTEGER };
     let schema = schema_with_column_defaults(&base, HashMap::from([("c", "42")]))?;
 
@@ -590,9 +610,10 @@ async fn test_load_and_write_allow_orphan_default() -> delta_kernel::Result<()> 
     let snapshot = Snapshot::builder_for(table_url).build(&engine)?;
 
     // Write: a write state and context build without error.
-    let txn = snapshot
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    let txn = helper.build_txn(
+        snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+        &engine,
+    )?;
     assert!(
         txn.top_level_column_defaults()?.is_empty(),
         "orphaned defaults must not be surfaced without allowColumnDefaults",
@@ -602,11 +623,12 @@ async fn test_load_and_write_allow_orphan_default() -> delta_kernel::Result<()> 
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::null_default("null", "NULL", None)]
 #[case::non_null_default("non_null", "'value'", Some("must be NULL"))]
 #[tokio::test]
 async fn test_variant_column_default_validation_at_snapshot_load(
+    helper: impl TransactionTestHelper,
     #[case] label: &str,
     #[case] default_sql: &str,
     #[case] expected_error: Option<&str>,
@@ -638,9 +660,10 @@ async fn test_variant_column_default_validation_at_snapshot_load(
         }
         None => {
             let snapshot = Snapshot::builder_for(table_url).build(&engine)?;
-            let txn = snapshot
-                .update_table(UpdateTableOperation::Write, "test-engine", true)
-                .build(&engine, Box::new(FileSystemCommitter::new()))?;
+            let txn = helper.build_txn(
+                snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+                &engine,
+            )?;
             let defaults = txn.top_level_column_defaults()?;
             let column_default = &defaults["v"];
             assert_eq!(column_default.raw_sql(), default_sql);
@@ -657,11 +680,12 @@ async fn test_variant_column_default_validation_at_snapshot_load(
 }
 
 /// A `file` column's default must be NULL: a non-NULL default is rejected at snapshot load.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::null_default("null", "NULL", None)]
 #[case::non_null_default("non_null", "'value'", Some("must be NULL"))]
 #[tokio::test]
 async fn test_file_column_default_validation_at_snapshot_load(
+    helper: impl TransactionTestHelper,
     #[case] label: &str,
     #[case] default_sql: &str,
     #[case] expected_error: Option<&str>,
@@ -693,9 +717,10 @@ async fn test_file_column_default_validation_at_snapshot_load(
         }
         None => {
             let snapshot = Snapshot::builder_for(table_url).build(&engine)?;
-            let txn = snapshot
-                .update_table(UpdateTableOperation::Write, "test-engine", true)
-                .build(&engine, Box::new(FileSystemCommitter::new()))?;
+            let txn = helper.build_txn(
+                snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+                &engine,
+            )?;
             let defaults = txn.top_level_column_defaults()?;
             let column_default = &defaults["f"];
             assert_eq!(column_default.raw_sql(), default_sql);
@@ -712,7 +737,7 @@ async fn test_file_column_default_validation_at_snapshot_load(
 }
 
 /// Defaults kernel cannot materialize surface via raw SQL so the connector can evaluate them.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::type_mismatch("type_mismatch", DataType::INTEGER, "'not an int'")]
 #[case::non_primitive(
     "non_primitive",
@@ -721,6 +746,7 @@ async fn test_file_column_default_validation_at_snapshot_load(
 )]
 #[tokio::test]
 async fn test_load_tolerates_unmaterializable_default(
+    helper: impl TransactionTestHelper,
     #[case] label: &str,
     #[case] data_type: DataType,
     #[case] default_sql: &str,
@@ -736,9 +762,10 @@ async fn test_load_tolerates_unmaterializable_default(
     .await?;
 
     let snapshot = Snapshot::builder_for(table_url).build(&engine)?;
-    let txn = snapshot
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    let txn = helper.build_txn(
+        snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+        &engine,
+    )?;
     let defaults = txn.top_level_column_defaults()?;
 
     let c = &defaults["c"];
@@ -752,8 +779,11 @@ async fn test_load_tolerates_unmaterializable_default(
     Ok(())
 }
 
-#[test]
-fn test_column_default_composes_with_deletion_vectors() -> delta_kernel::Result<()> {
+#[apply(test_all_txn_modes)]
+
+fn test_column_default_composes_with_deletion_vectors(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let source_path =
         fs::canonicalize("./tests/data/table-with-dv-small/").map_err(KernelError::from)?;
     let temp_dir = tempfile::tempdir().map_err(KernelError::from)?;
@@ -767,7 +797,13 @@ fn test_column_default_composes_with_deletion_vectors() -> delta_kernel::Result<
     let table_url = Url::from_directory_path(&table_path).expect("table path must be a URL");
     let engine = create_default_engine(&table_url)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
-    assert_top_level_default(&snapshot, engine.as_ref(), "value", Scalar::Integer(42))?;
+    assert_top_level_default(
+        &helper,
+        &snapshot,
+        engine.as_ref(),
+        "value",
+        Scalar::Integer(42),
+    )?;
 
     let scan = snapshot.scan_builder().build()?;
     let batches = read_scan(&scan, engine)?;
@@ -782,8 +818,12 @@ fn test_column_default_composes_with_deletion_vectors() -> delta_kernel::Result<
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_defaulted_clustering_column_round_trips_with_stats() -> delta_kernel::Result<()> {
+async fn test_defaulted_clustering_column_round_trips_with_stats(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let base = schema! {
         nullable "id": LONG,
@@ -791,16 +831,25 @@ async fn test_defaulted_clustering_column_round_trips_with_stats() -> delta_kern
     };
     let schema = schema_with_column_defaults(&base, HashMap::from([("c", "42")]))?;
 
-    kernel_create_table(&table_path, schema.clone(), "Test/1.0", true)
-        .with_data_layout(DataLayout::clustered(["c"]))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        kernel_create_table(&table_path, schema.clone(), "Test/1.0", true)
+            .with_data_layout(DataLayout::clustered(["c"])),
+        engine.as_ref(),
+    )?;
+    helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
     add_column_defaults_feature_commit(Path::new(&table_path), 1, None)?;
 
     let table_url = Url::from_directory_path(&table_path).expect("table path must be a URL");
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    assert_top_level_default(&snapshot, engine.as_ref(), "c", Scalar::Integer(42))?;
+    assert_top_level_default(
+        &helper,
+        &snapshot,
+        engine.as_ref(),
+        "c",
+        Scalar::Integer(42),
+    )?;
 
     let columns: Vec<ArrayRef> = vec![
         Arc::new(Int64Array::from(vec![1, 2, 3])),
@@ -816,7 +865,7 @@ async fn test_defaulted_clustering_column_round_trips_with_stats() -> delta_kern
         columns.clone(),
     )
     .map_err(KernelError::from)?;
-    write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+    write_batch_to_table(&helper, &snapshot, engine.as_ref(), batch, HashMap::new()).await?;
 
     let add_actions = read_actions_from_commit(&table_url, 2, "add")?;
     let stats: serde_json::Value = serde_json::from_str(
@@ -843,14 +892,16 @@ async fn test_defaulted_clustering_column_round_trips_with_stats() -> delta_kern
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::cm_none("none")]
 #[case::cm_name("name")]
 #[case::cm_id("id")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_column_default_round_trips_with_column_mapping_and_checkpoint(
+    helper: impl TransactionTestHelper,
     #[case] column_mapping_mode: &str,
 ) -> KernelResult<(), Box<dyn std::error::Error>> {
+    let state = helper.new_state(None);
     let base = schema! {
         nullable "id": LONG,
         nullable "c": INTEGER,
@@ -862,18 +913,27 @@ async fn test_column_default_round_trips_with_column_mapping_and_checkpoint(
     if column_mapping_mode != "none" {
         table_properties.push(("delta.columnMapping.mode", column_mapping_mode));
     }
-    kernel_create_table(&table_path, schema.clone(), "Test/1.0", true)
-        .with_data_layout(DataLayout::partitioned(["p"]))
-        .with_table_properties(table_properties)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        kernel_create_table(&table_path, schema.clone(), "Test/1.0", true)
+            .with_data_layout(DataLayout::partitioned(["p"]))
+            .with_table_properties(table_properties),
+        engine.as_ref(),
+    )?;
+    helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
     add_column_defaults_feature_commit(Path::new(&table_path), 1, None)?;
 
     let table_url = Url::from_directory_path(&table_path).expect("table path must be a URL");
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    assert_top_level_default(&snapshot, engine.as_ref(), "c", Scalar::Integer(42))?;
-    assert_top_level_default(&snapshot, engine.as_ref(), "p", Scalar::Integer(7))?;
+    assert_top_level_default(
+        &helper,
+        &snapshot,
+        engine.as_ref(),
+        "c",
+        Scalar::Integer(42),
+    )?;
+    assert_top_level_default(&helper, &snapshot, engine.as_ref(), "p", Scalar::Integer(7))?;
     let column_mapping_mode = column_mapping_mode.parse::<ColumnMappingMode>()?;
     let physical_name = |logical: &str| -> String {
         get_any_level_column_physical_name(
@@ -903,6 +963,7 @@ async fn test_column_default_round_trips_with_column_mapping_and_checkpoint(
         data_columns.clone(),
     )?;
     let post_commit_snapshot = write_batch_to_table(
+        &helper,
         &snapshot,
         engine.as_ref(),
         batch,
@@ -966,8 +1027,11 @@ async fn test_column_default_round_trips_with_column_mapping_and_checkpoint(
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_partition_column_default_round_trips_on_read() -> delta_kernel::Result<()> {
+async fn test_partition_column_default_round_trips_on_read(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let base = schema! {
         nullable "id": LONG,
         nullable "p": INTEGER,
@@ -996,6 +1060,7 @@ async fn test_partition_column_default_round_trips_on_read() -> delta_kernel::Re
     )
     .map_err(KernelError::from)?;
     write_batch_to_table(
+        &helper,
         &snapshot,
         engine.as_ref(),
         data,
@@ -1024,8 +1089,11 @@ async fn test_partition_column_default_round_trips_on_read() -> delta_kernel::Re
 /// End-to-end: a literal column default composes with `icebergCompatV3`. The default survives
 /// the column-mapping transform (so it is still discoverable by its logical name), and a write
 /// that materializes the default round-trips on read.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_column_default_with_iceberg_compat_v3_e2e() -> delta_kernel::Result<()> {
+async fn test_column_default_with_iceberg_compat_v3_e2e(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let base = schema! {
         nullable "id": LONG,
         nullable "c": INTEGER,
@@ -1066,10 +1134,12 @@ async fn test_column_default_with_iceberg_compat_v3_e2e() -> delta_kernel::Resul
     }
 
     // The default is still keyed by the logical name `c` and parses to its literal.
-    let txn = snapshot
-        .clone()
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    let txn = helper.build_txn(
+        snapshot
+            .clone()
+            .update_table(UpdateTableOperation::Write, "test-engine", true),
+        engine.as_ref(),
+    )?;
     let defaults = txn.top_level_column_defaults()?;
     assert_eq!(defaults["c"].to_scalar()?, Some(Scalar::Integer(42)));
     drop(defaults);
@@ -1080,11 +1150,8 @@ async fn test_column_default_with_iceberg_compat_v3_e2e() -> delta_kernel::Resul
         Arc::new(Int64Array::from(vec![1, 2, 3])),
         Arc::new(Int32Array::from(vec![42, 42, 42])),
     ];
-    assert!(
-        insert_data(snapshot, &engine, columns.clone())
-            .await?
-            .is_committed()
-    );
+    let (result, _) = insert_data(&helper, snapshot, &engine, columns.clone()).await?;
+    result.unwrap_committed();
 
     let data = RecordBatch::try_new(
         Arc::new(

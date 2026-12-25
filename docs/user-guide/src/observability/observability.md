@@ -172,11 +172,37 @@ Storage, JSON, and Parquet events carry an independent operation ID for each han
 They do not inherit a snapshot or request correlation ID. CRC read events share the enclosing
 snapshot build's operation and correlation IDs.
 
+`MeteredStorageHandler` times HEAD, PUT, DELETE, COPY, and small reads until
+the handler returns. LIST and multi-file READ durations include the time you
+spend consuming results, up to the moment you drop the iterator. If the handler
+fails to create the iterator, you won't see an event for that call.
+
+Of the storage operations, only HEAD, PUT, and DELETE report whether the handler returned `Ok`.
+Individual requests and retries within a call don't produce separate events.
+Only calls through `StorageHandler::put` produce `StoragePutCompleted`.
+
+JSON writes through `DefaultEngine::json_handler()` produce `JsonWriteCompleted`.
+The engine wraps `DefaultJsonHandler` in `MeteredJsonHandler`. If you construct
+the JSON handler yourself, wrap it in `MeteredJsonHandler` to get these events.
+The default JSON writer accesses the object store directly, so you won't see
+a storage PUT event for the same write.
+
+Write durations
+include serialization and storage access. A custom format handler can call a metered storage
+handler, so adding their durations can double-count time. The async
+`DefaultEngine::write_parquet` helper uses the concrete Parquet writer directly and
+does not emit the handler event.
+
 | Event | Fields | What it measures |
 |-------|--------|------------------|
 | `StorageListCompleted` | `duration`, `num_files` | A storage list call (e.g., listing the `_delta_log` directory). |
 | `StorageReadCompleted` | `duration`, `num_files`, `bytes_read` | A storage read call. `bytes_read` is the total on-disk size. |
 | `StorageCopyCompleted` | `duration` | A storage copy/rename call. |
+| `StorageHeadCompleted` | `duration`, `success` | One `StorageHandler::head` call. |
+| `StoragePutCompleted` | `duration`, `success`, `payload_bytes` | One `StorageHandler::put` call. The payload size counts submitted bytes even on failure. |
+| `StorageDeleteCompleted` | `duration`, `success` | One `StorageHandler::delete` call. |
+| `JsonWriteCompleted` | `duration`, `bytes_written` | One `JsonHandler::write_json_file` call. File size is absent on error. |
+| `ParquetWriteCompleted` | `duration`, `bytes_written` | One `ParquetHandler::write_parquet_file` call. File size is absent on error. |
 | `JsonReadCompleted` | `num_files`, `bytes_read` | One `JsonHandler::read_json_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
 | `ParquetReadCompleted` | `num_files`, `bytes_read` | One Parquet data read completed, including exact reads. `bytes_read` is the sum of on-disk file sizes. |
 | `CrcReadSuccess` | `ctx.operation_id`, `ctx.correlation_id`, `duration`, `bytes_read` | One CRC file read and parsed successfully. `bytes_read` is the raw byte count from storage. |

@@ -78,21 +78,21 @@ fn validate_manifest_write_rejects_root_manifest_with_file_actions() -> Result<(
     Ok(())
 }
 
-// === with_manifest_commit staging ===
+// === stage_manifest_commit staging ===
 
 #[test]
-fn with_manifest_commit_succeeds_on_adaptive_table() -> Result<()> {
+fn stage_manifest_commit_succeeds_on_adaptive_table() -> Result<()> {
     let (engine, mut txn, _tempdir) = create_existing_table_txn()?;
     txn.effective_table_config = adaptive_table_config();
-    txn.with_manifest_commit(engine.as_ref())?;
+    txn.stage_manifest_commit(engine.as_ref())?;
     assert!(matches!(txn.manifest_write, Some(ManifestWrite::Commit(_))));
     Ok(())
 }
 
 #[test]
-fn with_manifest_commit_rejects_non_adaptive_table() -> Result<()> {
+fn stage_manifest_commit_rejects_non_adaptive_table() -> Result<()> {
     let (engine, mut txn, _tempdir) = create_existing_table_txn()?;
-    let result = txn.with_manifest_commit(engine.as_ref());
+    let result = txn.stage_manifest_commit(engine.as_ref());
     assert_result_error_with_message(result, "adaptiveMetadata-preview");
     Ok(())
 }
@@ -101,13 +101,13 @@ fn with_manifest_commit_rejects_non_adaptive_table() -> Result<()> {
 // in a non-adaptive config after staging: the second call succeeds only if it skips try_new (which
 // rejects non-adaptive configs).
 #[test]
-fn with_manifest_commit_reuses_state_on_repeated_calls() -> Result<()> {
+fn stage_manifest_commit_reuses_state_on_repeated_calls() -> Result<()> {
     let (engine, mut txn, _tempdir) = create_existing_table_txn()?;
     txn.effective_table_config = adaptive_table_config();
-    txn.with_manifest_commit(engine.as_ref())?;
+    txn.stage_manifest_commit(engine.as_ref())?;
     txn.effective_table_config = MockTableConfigurationBuilder::new().build();
     assert!(
-        txn.with_manifest_commit(engine.as_ref()).is_ok(),
+        txn.stage_manifest_commit(engine.as_ref()).is_ok(),
         "repeated call must reuse the staged state instead of re-running try_new"
     );
     Ok(())
@@ -116,13 +116,13 @@ fn with_manifest_commit_reuses_state_on_repeated_calls() -> Result<()> {
 // === mutual exclusion (enforced when staging) ===
 
 #[test]
-fn with_manifest_commit_rejects_when_root_manifest_staged() -> Result<()> {
+fn stage_manifest_commit_rejects_when_root_manifest_staged() -> Result<()> {
     let (engine, mut txn, _tempdir) = create_existing_table_txn()?;
     txn.effective_table_config = adaptive_table_config();
     let file = dummy_root_manifest_file_meta(&txn);
     txn = txn.with_root_manifest_file(file)?;
     assert_result_error_with_message(
-        txn.with_manifest_commit(engine.as_ref()),
+        txn.stage_manifest_commit(engine.as_ref()),
         "mutually exclusive",
     );
     Ok(())
@@ -132,7 +132,7 @@ fn with_manifest_commit_rejects_when_root_manifest_staged() -> Result<()> {
 fn with_root_manifest_file_rejects_when_manifest_commit_staged() -> Result<()> {
     let (engine, mut txn, _tempdir) = create_existing_table_txn()?;
     txn.effective_table_config = adaptive_table_config();
-    txn.with_manifest_commit(engine.as_ref())?;
+    txn.stage_manifest_commit(engine.as_ref())?;
     let file = dummy_root_manifest_file_meta(&txn);
     assert_result_error_with_message(txn.with_root_manifest_file(file), "mutually exclusive");
     Ok(())
@@ -219,15 +219,15 @@ fn manifest_commit_after_schema_change_uses_evolved_schema(
     let mut txn = snapshot
         .update_table(operation, "test-engine", !is_alter)
         .add_column(StructField::nullable("fresh_column", DataType::INTEGER))
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        .build(&engine)?;
     let expected = txn.effective_table_config.physical_schema();
     assert_ne!(expected, initial_schema);
     let writer = txn
-        .with_manifest_commit(&engine)?
+        .stage_manifest_commit(&engine)?
         .new_leaf_node_writer(&engine);
     assert_eq!(writer.physical_schema(), &expected);
     if is_alter {
-        let error = txn.commit(&engine).unwrap_err();
+        let error = txn.commit(&engine, &FileSystemCommitter).unwrap_err();
         assert!(
             matches!(&error, Error::Kernel(KernelError::InvalidTransactionState(message))
             if message == "ALTER TABLE cannot include manifest writes")
@@ -242,8 +242,11 @@ fn manifest_commit_after_schema_change_uses_evolved_schema(
 fn commit_rejects_pending_manifest_commit() -> Result<()> {
     let (engine, mut txn, _tempdir) = create_existing_table_txn()?;
     txn.effective_table_config = adaptive_table_config();
-    txn.with_manifest_commit(engine.as_ref())?;
-    assert_result_error_with_message(txn.commit(engine.as_ref()), "not yet supported");
+    txn.stage_manifest_commit(engine.as_ref())?;
+    assert_result_error_with_message(
+        txn.commit(engine.as_ref(), &FileSystemCommitter),
+        "not yet supported",
+    );
     Ok(())
 }
 
@@ -254,7 +257,7 @@ fn leaf_writer_ops_unsupported() -> Result<()> {
     let (engine, mut txn, _tempdir) = create_existing_table_txn()?;
     txn.effective_table_config = adaptive_table_config();
     let mut leaf_writer = txn
-        .with_manifest_commit(engine.as_ref())?
+        .stage_manifest_commit(engine.as_ref())?
         .new_leaf_node_writer(engine.as_ref());
     let add_batch = create_valid_add_file_batch(false /* all_nullable */);
     assert_result_error_with_message(

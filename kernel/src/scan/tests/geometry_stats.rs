@@ -107,9 +107,9 @@ async fn setup_geometry_stats_table() -> (DelegatingEngine, String) {
         }})
     };
     create_table(&table_root, table_schema, "Test/1.0", true)
-        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .build(&engine)
         .unwrap()
-        .commit(&engine)
+        .commit(&engine, &FileSystemCommitter)
         .unwrap()
         .unwrap_committed();
     // The hand-built checkpoint below reuses the real protocol and metaData actions from the

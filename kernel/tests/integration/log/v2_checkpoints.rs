@@ -21,16 +21,19 @@ use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Engine, KernelError, Snapshot};
 use itertools::Itertools;
+use rstest::rstest;
 use test_utils::delta_kernel_default_engine::executor::TaskExecutor;
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    begin_transaction_with, create_add_files_metadata, create_table_and_load_snapshot, insert_data,
-    load_test_data, read_add_infos, read_scan, test_table_setup_mt, write_batch_to_table,
+    TransactionTestHelper, add_file_metadata, begin_transaction_with,
+    create_table_and_load_snapshot, insert_data, insert_data_and_load, load_test_data,
+    read_add_infos, read_scan, test_all_txn_modes, test_table_setup_mt, write_batch_to_table,
 };
 
 use crate::common::read_utils::read_parquet_file;
 use crate::common::write_utils::{
-    get_simple_schema, load_existing_single_file_checkpoint_path, resolve_struct_field,
-    simple_id_batch,
+    get_scan_files, get_simple_schema, load_existing_single_file_checkpoint_path,
+    resolve_struct_field, simple_id_batch,
 };
 
 fn read_v2_checkpoint_table(test_name: impl AsRef<str>) -> delta_kernel::Result<Vec<RecordBatch>> {
@@ -257,20 +260,27 @@ fn v2_checkpoints_parquet_with_last_checkpoint() -> delta_kernel::Result<()> {
 /// V2 checkpoints include a checkpointMetadata batch in addition to the regular action
 /// batches. All batches in a parquet file must share the same schema. This test verifies
 /// that `snapshot.checkpoint()` can write a V2 checkpoint without schema mismatch errors.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_v2_checkpoint_parquet_write() -> delta_kernel::Result<()> {
+async fn test_v2_checkpoint_parquet_write(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
 
     let schema = schema_ref! { nullable "value": INTEGER };
-    let _ = create_table(&table_path, schema.clone(), "Test/1.0", true)
-        .with_table_properties([("delta.feature.v2Checkpoint", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema.clone(), "Test/1.0", true)
+            .with_table_properties([("delta.feature.v2Checkpoint", "supported")]),
+        engine.as_ref(),
+    )?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
     // Commit an add action via the transaction API so the checkpoint has action batches
     let snapshot0 = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    let result = insert_data(
+    let (result, _) = insert_data(
+        &helper,
         snapshot0,
         &engine,
         vec![Arc::new(Int32Array::from(vec![1]))],
@@ -288,6 +298,19 @@ async fn test_v2_checkpoint_parquet_write() -> delta_kernel::Result<()> {
     // This writes to parquet — will fail if the checkpointMetadata batch has a different
     // schema than the action batches.
     snapshot.checkpoint(engine.as_ref(), None)?;
+
+    let ckpt_file = load_existing_single_file_checkpoint_path(&table_path, snapshot.version());
+    let ckpt_batch = read_parquet_file(&ckpt_file);
+    let metadata = get_struct_column_from_record_batch(&ckpt_batch, "checkpointMetadata");
+    let rows = valid_row_indices(metadata, ckpt_batch.num_rows());
+    assert_eq!(rows.len(), 1);
+    assert!(metadata.column_by_name("tags").unwrap().is_null(rows[0]));
+    // Protocol, table metadata, one inline Add and one checkpointMetadata action.
+    assert_eq!(ckpt_batch.num_rows(), 4);
+    assert_eq!(
+        read_last_checkpoint(&table_path)["size"],
+        ckpt_batch.num_rows()
+    );
 
     // Verify the checkpoint was written and is used by a fresh snapshot
     let snapshot2 = Snapshot::builder_for(table_url).build(engine.as_ref())?;
@@ -329,13 +352,18 @@ async fn test_v2_checkpoint_parquet_write() -> delta_kernel::Result<()> {
 /// delta actions, writes a sidecar checkpoint, then adds more commits on top. Verifies
 /// `_last_checkpoint`, the checkpoint parquet contents, and performs a scan to verify the data
 /// is correct.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_v2_checkpoint_with_sidecars() -> delta_kernel::Result<()> {
+async fn test_v2_checkpoint_with_sidecars(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
 
     // === Step 1: Create V2 table with adds, removes, domain metadata, and set-transactions ===
-    let snapshot = v2_table_with_domain_metadata_and_txn(&table_path, &table_url, &engine).await?;
+    let snapshot =
+        v2_table_with_domain_metadata_and_txn(&helper, &table_path, &table_url, &engine).await?;
     let version = snapshot.version() as i64;
 
     // === Step 2: Write V2 checkpoint with sidecars (hint=2 splits actions across sidecars) ===
@@ -350,24 +378,26 @@ async fn test_v2_checkpoint_with_sidecars() -> delta_kernel::Result<()> {
         info_field,
         Arc::new(StringArray::from(vec![Some("quinn")])) as ArrayRef,
     )]));
-    let post_ckpt_snapshot = insert_data(
+    let post_ckpt_snapshot = insert_data_and_load(
+        &helper,
         Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?,
         &engine,
         vec![Arc::new(Int32Array::from(vec![17])) as ArrayRef, info_array],
     )
-    .await?
-    .unwrap_post_commit_snapshot();
+    .await?;
 
-    let post_ckpt_snapshot = begin_transaction_with(
+    let txn = begin_transaction_with(
+        &helper,
         post_ckpt_snapshot,
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Write,
         "test-engine",
         true,
         |builder| builder.with_domain_metadata("app.settings", r#"{"version":3}"#),
-    )?
-    .commit(engine.as_ref())?
-    .unwrap_post_commit_snapshot();
+    )?;
+    let post_ckpt_snapshot = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
 
     // === Step 4: Validate `_last_checkpoint` (version, size, sizeInBytes, numOfAddFiles) ===
     let last_ckpt = read_last_checkpoint(&table_path);
@@ -469,6 +499,18 @@ async fn test_v2_checkpoint_with_sidecars() -> delta_kernel::Result<()> {
         version,
         "checkpointMetadata version should match checkpoint version"
     );
+
+    let tags = checkpoint_tags(ckpt_meta_col, ckpt_meta_rows[0]);
+    assert_eq!(tags.len(), 4);
+    assert_eq!(tags["numOfAddFiles"], "8");
+    assert_eq!(tags["sidecarNumActions"], "16");
+    assert_eq!(tags["sidecarSizeInBytes"], sidecars_total_size.to_string());
+    let schema: StructType = serde_json::from_str(&tags["sidecarFileSchema"]).unwrap();
+    let expected = ArrowSchema::try_from_kernel(&schema).unwrap();
+    for entry in list_sidecar_parquet_files(&sidecars_dir) {
+        let actual = read_parquet_file(&entry.path()).schema();
+        assert_eq!(actual.fields(), expected.fields());
+    }
 
     // Validate domainMetadata actions: exactly 3 (app.settings, app.feature_flags, app.analytics)
     let dm_col = get_struct_column_from_record_batch(&ckpt_batch, "domainMetadata");
@@ -579,12 +621,16 @@ async fn test_v2_checkpoint_with_sidecars() -> delta_kernel::Result<()> {
 /// E2E test: create a partitioned table with stats, write several commits, checkpoint,
 /// then read the raw checkpoint parquet to verify `stats_parsed`, `stats`, and
 /// `partitionValues_parsed` fields are correctly populated.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_v2_checkpoint_partition_values_parsed_and_stats() -> delta_kernel::Result<()> {
+async fn test_v2_checkpoint_partition_values_parsed_and_stats(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
 
-    let snapshot2 = create_partitioned_stats_table(&table_path, &table_url, &engine).await?;
+    let snapshot2 =
+        create_partitioned_stats_table(&helper, &table_path, &table_url, &engine).await?;
 
     // Write V2 checkpoint with sidecars at version 2
     let checkpoint_spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
@@ -602,6 +648,19 @@ async fn test_v2_checkpoint_partition_values_parsed_and_stats() -> delta_kernel:
         "per-sidecar (adds, removes) distribution"
     );
 
+    // Unequal Add and Remove counts catch swapped arguments in the metadata writer.
+    let root_path = load_existing_single_file_checkpoint_path(&table_path, snapshot2.version());
+    let root = read_parquet_file(&root_path);
+    let metadata = get_struct_column_from_record_batch(&root, "checkpointMetadata");
+    let rows = valid_row_indices(metadata, root.num_rows());
+    assert_eq!(rows.len(), 1);
+    let tags = checkpoint_tags(metadata, rows[0]);
+    assert_eq!(tags.len(), 4);
+    assert_eq!(tags["numOfAddFiles"], "2");
+    assert_eq!(tags["sidecarNumActions"], "2");
+    let tagged_schema: StructType = serde_json::from_str(&tags["sidecarFileSchema"]).unwrap();
+    let expected_schema = ArrowSchema::try_from_kernel(&tagged_schema).unwrap();
+
     // === Read sidecar files and validate stats_parsed, stats JSON, and partitionValues_parsed ===
     let sidecar_files = list_sidecar_parquet_files(&sidecars_dir);
 
@@ -613,6 +672,7 @@ async fn test_v2_checkpoint_partition_values_parsed_and_stats() -> delta_kernel:
 
     for sidecar_entry in &sidecar_files {
         let sidecar_batch = read_parquet_file(&sidecar_entry.path());
+        assert_eq!(sidecar_batch.schema().fields(), expected_schema.fields());
         let add_col = get_struct_column_from_record_batch(&sidecar_batch, "add");
         let add_rows = valid_row_indices(add_col, sidecar_batch.num_rows());
         if add_rows.is_empty() {
@@ -752,7 +812,7 @@ async fn test_v2_checkpoint_partition_values_parsed_and_stats() -> delta_kernel:
 }
 
 /// Parameterized negative tests for writing v2 checkpoint with sidecars.
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[case::v2_spec_requires_v2checkpoint_feature(
     false,
     CheckpointSpec::V2(V2CheckpointConfig::NoSidecar),
@@ -768,10 +828,12 @@ async fn test_v2_checkpoint_partition_values_parsed_and_stats() -> delta_kernel:
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_checkpoint_spec_rejected(
+    helper: impl TransactionTestHelper,
     #[case] enable_v2checkpoint: bool,
     #[case] spec: CheckpointSpec,
     #[case] err_substring: &str,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
 
@@ -781,9 +843,8 @@ async fn test_checkpoint_spec_rejected(
     if enable_v2checkpoint {
         builder = builder.with_table_properties([("delta.feature.v2Checkpoint", "supported")]);
     }
-    let _ = builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(builder, engine.as_ref())?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
@@ -800,18 +861,24 @@ async fn test_checkpoint_spec_rejected(
 /// V2 checkpoint with sidecar on a table that has no file actions: the loop writes zero
 /// sidecar files, the main checkpoint contains no `sidecar` action rows, and `_last_checkpoint`
 /// reports `numOfAddFiles = 0` and `sizeInBytes` equal to the main checkpoint file size.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_v2_sidecar_checkpoint_with_no_file_actions() -> delta_kernel::Result<()> {
+async fn test_v2_sidecar_checkpoint_with_no_file_actions(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
 
     let schema = schema_ref! { nullable "value": INTEGER };
 
     // v2 table, no data commits -> only protocol + metadata at version 0.
-    let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .with_table_properties([("delta.feature.v2Checkpoint", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true)
+            .with_table_properties([("delta.feature.v2Checkpoint", "supported")]),
+        engine.as_ref(),
+    )?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     let version = snapshot.version();
@@ -841,9 +908,21 @@ async fn test_v2_sidecar_checkpoint_with_no_file_actions() -> delta_kernel::Resu
         sidecar_rows.len()
     );
 
+    let metadata = get_struct_column_from_record_batch(&ckpt_batch, "checkpointMetadata");
+    let rows = valid_row_indices(metadata, ckpt_batch.num_rows());
+    assert_eq!(rows.len(), 1);
+    let tags = checkpoint_tags(metadata, rows[0]);
+    assert_eq!(tags.len(), 4);
+    assert_eq!(tags["numOfAddFiles"], "0");
+    assert_eq!(tags["sidecarNumActions"], "0");
+    assert_eq!(tags["sidecarSizeInBytes"], "0");
+    let schema: StructType = serde_json::from_str(&tags["sidecarFileSchema"]).unwrap();
+    assert_eq!(schema.field_names().collect_vec(), ["add", "remove"]);
+
     // `_last_checkpoint` reflects zero adds and a single-file size.
     let last_ckpt = read_last_checkpoint(&table_path);
     assert_eq!(last_ckpt["numOfAddFiles"], 0);
+    assert_eq!(last_ckpt["size"], ckpt_batch.num_rows());
     let ckpt_file_size = std::fs::metadata(&ckpt_file).unwrap().len() as i64;
     assert_eq!(
         last_ckpt["sizeInBytes"].as_i64().unwrap(),
@@ -852,6 +931,15 @@ async fn test_v2_sidecar_checkpoint_with_no_file_actions() -> delta_kernel::Resu
     );
 
     Ok(())
+}
+
+fn checkpoint_tags(metadata: &StructArray, row: usize) -> HashMap<String, String> {
+    let entries = metadata.column_by_name("tags").unwrap().as_map().value(row);
+    let keys = entries.column(0).as_string::<i32>();
+    let values = entries.column(1).as_string::<i32>();
+    (0..entries.len())
+        .map(|i| (keys.value(i).to_owned(), values.value(i).to_owned()))
+        .collect()
 }
 
 /// Reads the `_last_checkpoint` JSON file from the table's `_delta_log` directory.
@@ -871,10 +959,12 @@ fn read_last_checkpoint(table_path: &str) -> serde_json::Value {
 /// Exercises every action in the V2 checkpoint schema except `sidecar`/`checkpointMetadata`,
 /// which are produced by the checkpoint writer itself.
 async fn v2_table_with_domain_metadata_and_txn<E: TaskExecutor>(
+    helper: &impl TransactionTestHelper,
     table_path: &str,
     table_url: &url::Url,
     engine: &Arc<test_utils::delta_kernel_default_engine::DefaultEngine<E>>,
 ) -> delta_kernel::Result<Arc<Snapshot>> {
+    let state = helper.new_state(None);
     fn make_info_array(names: &[&str]) -> ArrayRef {
         let name_array: ArrayRef = Arc::new(StringArray::from(
             names.iter().map(|s| Some(*s)).collect::<Vec<_>>(),
@@ -897,13 +987,14 @@ async fn v2_table_with_domain_metadata_and_txn<E: TaskExecutor>(
         },
     };
 
-    let _ = create_table(table_path, schema.clone(), "Test/1.0", true)
-        .with_table_properties([
+    let txn = helper.build_txn(
+        create_table(table_path, schema.clone(), "Test/1.0", true).with_table_properties([
             ("delta.feature.v2Checkpoint", "supported"),
             ("delta.feature.domainMetadata", "supported"),
-        ])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        ]),
+        engine.as_ref(),
+    )?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
     // Insert 8 files (one per commit) -> ids 1..=8
     let mut snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
@@ -911,14 +1002,14 @@ async fn v2_table_with_domain_metadata_and_txn<E: TaskExecutor>(
         "alice", "bob", "carol", "dave", "eve", "frank", "grace", "heidi",
     ];
     for (i, name) in names.iter().enumerate() {
-        snapshot = insert_data(snapshot, engine, make_columns(i as i32 + 1, name))
-            .await?
-            .unwrap_post_commit_snapshot();
+        snapshot = insert_data_and_load(helper, snapshot, engine, make_columns(i as i32 + 1, name))
+            .await?;
     }
 
     // Domain metadata commit (no data) -- exercises the empty-file-batch skip path in the
     // sidecar splitter. Sets two domains initially.
-    snapshot = begin_transaction_with(
+    let txn = begin_transaction_with(
+        helper,
         snapshot,
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Write,
@@ -929,13 +1020,15 @@ async fn v2_table_with_domain_metadata_and_txn<E: TaskExecutor>(
                 .with_domain_metadata("app.settings", r#"{"version":1}"#)
                 .with_domain_metadata("app.feature_flags", r#"{"dark_mode":true}"#)
         },
-    )?
-    .commit(engine.as_ref())?
-    .unwrap_post_commit_snapshot();
+    )?;
+    snapshot = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
 
     // Another domain metadata commit -- updates "app.settings" to verify reconciliation
     // picks the latest value, and adds a new domain.
-    snapshot = begin_transaction_with(
+    let txn = begin_transaction_with(
+        helper,
         snapshot,
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Write,
@@ -946,28 +1039,32 @@ async fn v2_table_with_domain_metadata_and_txn<E: TaskExecutor>(
                 .with_domain_metadata("app.analytics", r#"{"tracking":false}"#)
                 .with_domain_metadata("app.settings", r#"{"version":2}"#)
         },
-    )?
-    .commit(engine.as_ref())?
-    .unwrap_post_commit_snapshot();
+    )?;
+    snapshot = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
 
     // SetTransaction commits -- exercise `txn` actions in checkpoint. Two distinct app_ids
     // plus a second update to `app1` to verify reconciliation picks the latest version.
     for (app_id, version) in [("app1", 1i64), ("app2", 5), ("app1", 3)] {
-        snapshot = test_utils::begin_transaction_with(
+        let txn = begin_transaction_with(
+            helper,
             snapshot,
             engine.as_ref(),
             delta_kernel::transaction::UpdateTableOperation::Write,
             "test-engine",
             true,
             |builder| builder.with_transaction_id(app_id, version),
-        )?
-        .commit(engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        )?;
+        snapshot = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+            .unwrap_post_commit_snapshot();
     }
 
     // Remove all 8 files -> 8 remove tombstones
     let scan = snapshot.clone().scan_builder().build()?;
     let mut txn = begin_transaction_with(
+        helper,
         snapshot,
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Delete,
@@ -976,18 +1073,19 @@ async fn v2_table_with_domain_metadata_and_txn<E: TaskExecutor>(
         |builder| builder,
     )?;
     for sm in scan.scan_metadata(engine.as_ref())? {
-        txn.remove_files(sm?.scan_files);
+        helper.stage_file_removals(&mut txn, sm?.scan_files, &state)?;
     }
-    snapshot = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+    snapshot = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
 
     // Insert 8 fresh files (one per commit) -> ids 9..=16
     let names = [
         "ivan", "judy", "karl", "lena", "mike", "nina", "omar", "pat",
     ];
     for (i, name) in names.iter().enumerate() {
-        snapshot = insert_data(snapshot, engine, make_columns(i as i32 + 9, name))
-            .await?
-            .unwrap_post_commit_snapshot();
+        snapshot = insert_data_and_load(helper, snapshot, engine, make_columns(i as i32 + 9, name))
+            .await?;
     }
 
     Ok(snapshot)
@@ -1150,24 +1248,28 @@ fn assert_sidecars_contain_only_file_actions(
 /// writes two commits (partition "a" with 2 rows, partition "b" with 3 rows), and returns
 /// the snapshot after both commits.
 async fn create_partitioned_stats_table<E: TaskExecutor>(
+    helper: &impl TransactionTestHelper,
     table_path: &str,
     table_url: &url::Url,
     engine: &Arc<test_utils::delta_kernel_default_engine::DefaultEngine<E>>,
 ) -> delta_kernel::Result<Arc<Snapshot>> {
+    let state = helper.new_state(None);
     let schema = schema_ref! {
         nullable "id": LONG,
         nullable "name": STRING,
         nullable "part_key": STRING,
     };
 
-    let _ = create_table(table_path, schema.clone(), "Test/1.0", true)
-        .with_table_properties([
-            ("delta.feature.v2Checkpoint", "supported"),
-            ("delta.checkpoint.writeStatsAsStruct", "true"),
-        ])
-        .with_data_layout(DataLayout::partitioned(["part_key"]))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(
+        create_table(table_path, schema.clone(), "Test/1.0", true)
+            .with_table_properties([
+                ("delta.feature.v2Checkpoint", "supported"),
+                ("delta.checkpoint.writeStatsAsStruct", "true"),
+            ])
+            .with_data_layout(DataLayout::partitioned(["part_key"])),
+        engine.as_ref(),
+    )?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
     let data_schema = schema! {
         nullable "id": LONG,
@@ -1186,6 +1288,7 @@ async fn create_partitioned_stats_table<E: TaskExecutor>(
     .unwrap();
     let snapshot0 = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let snapshot1 = write_batch_to_table(
+        helper,
         &snapshot0,
         engine.as_ref(),
         batch1,
@@ -1206,6 +1309,7 @@ async fn create_partitioned_stats_table<E: TaskExecutor>(
     )
     .unwrap();
     let snapshot2 = write_batch_to_table(
+        helper,
         &snapshot1,
         engine.as_ref(),
         batch2,
@@ -1219,16 +1323,18 @@ async fn create_partitioned_stats_table<E: TaskExecutor>(
 /// On a V2 table (table with `v2Checkpoint` feature), passing either `None` or
 /// `Some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar))` to `snapshot.checkpoint()` produces
 /// a V2 classic checkpoint with no sidecars.
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[case::none(None)]
 #[case::v2_no_sidecar(Some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar)))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_snapshot_checkpoint_default_on_v2_table(
+    helper: impl TransactionTestHelper,
     #[case] spec: Option<CheckpointSpec>,
 ) -> delta_kernel::Result<()> {
     let schema = get_simple_schema();
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let mut snapshot = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema.clone(),
         engine.as_ref(),
@@ -1236,6 +1342,7 @@ async fn test_snapshot_checkpoint_default_on_v2_table(
     )?;
 
     snapshot = write_batch_to_table(
+        &helper,
         &snapshot,
         engine.as_ref(),
         simple_id_batch(&schema, vec![1, 2]),
@@ -1276,17 +1383,19 @@ async fn test_snapshot_checkpoint_default_on_v2_table(
 /// V2 sidecar checkpoint works end-to-end on a table that combines `v2Checkpoint` with
 /// one other feature/layout. After the checkpoint, a fresh snapshot loads from the
 /// checkpoint with no trailing commits and the scan returns the full 6-row dataset.
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[case::clustered(vec![CrossFeature::Clustered])]
 #[case::column_mapping_and_partitioned(vec![CrossFeature::ColumnMapping, CrossFeature::Partitioned])]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_v2_sidecar_checkpoint_cross_feature(
+    helper: impl TransactionTestHelper,
     #[case] features: Vec<CrossFeature>,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
 
-    let snapshot = build_v2_table_with_feature(&table_path, &table_url, &engine, &features).await?;
+    let snapshot =
+        build_v2_table_with_feature(&helper, &table_path, &table_url, &engine, &features).await?;
     let version = snapshot.version();
 
     // 3 add files with hint=2 -> 2 sidecars: one with 2 adds, one with 1 add.
@@ -1342,13 +1451,17 @@ async fn test_v2_sidecar_checkpoint_cross_feature(
 /// checkpoint, `_last_checkpoint` advances to the latest version, the fresh snapshot
 /// loads from that checkpoint with no trailing commits, and the scan returns the union
 /// of both write phases.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_v2_sidecar_consecutive_checkpoints() -> delta_kernel::Result<()> {
+async fn test_v2_sidecar_consecutive_checkpoints(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
 
     let schema = get_simple_schema();
     let snapshot = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema.clone(),
         engine.as_ref(),
@@ -1361,6 +1474,7 @@ async fn test_v2_sidecar_consecutive_checkpoints() -> delta_kernel::Result<()> {
 
     // === Phase 1: write [1, 2] and [3, 4], then checkpoint. ===
     let snapshot = write_batch_to_table(
+        &helper,
         &snapshot,
         engine.as_ref(),
         simple_id_batch(&schema, vec![1, 2]),
@@ -1368,6 +1482,7 @@ async fn test_v2_sidecar_consecutive_checkpoints() -> delta_kernel::Result<()> {
     )
     .await?;
     let snapshot = write_batch_to_table(
+        &helper,
         &snapshot,
         engine.as_ref(),
         simple_id_batch(&schema, vec![3, 4]),
@@ -1385,6 +1500,7 @@ async fn test_v2_sidecar_consecutive_checkpoints() -> delta_kernel::Result<()> {
     // === Phase 2: write [5, 6] and [7, 8] from a fresh snapshot, then checkpoint again. ===
     let after_first_ckpt = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let snapshot = write_batch_to_table(
+        &helper,
         &after_first_ckpt,
         engine.as_ref(),
         simple_id_batch(&schema, vec![5, 6]),
@@ -1392,6 +1508,7 @@ async fn test_v2_sidecar_consecutive_checkpoints() -> delta_kernel::Result<()> {
     )
     .await?;
     let snapshot = write_batch_to_table(
+        &helper,
         &snapshot,
         engine.as_ref(),
         simple_id_batch(&schema, vec![7, 8]),
@@ -1441,26 +1558,32 @@ async fn test_v2_sidecar_consecutive_checkpoints() -> delta_kernel::Result<()> {
 
 /// On a table with `deletionVectors` + `rowTracking` enabled, insert data, apply DV and write a
 /// V2 sidecar checkpoint. Scan back and make sure the DV and row-tracking columns are present.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_v2_sidecar_preserves_dv_and_row_tracking_on_add() -> delta_kernel::Result<()> {
+async fn test_v2_sidecar_preserves_dv_and_row_tracking_on_add(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let schema = get_simple_schema();
 
     // === Step 1: Create v2 + DV + row-tracking table. ===
-    let _ = create_table(&table_path, schema.clone(), "Test/1.0", true)
-        .with_table_properties([
+    let txn = helper.build_txn(
+        create_table(&table_path, schema.clone(), "Test/1.0", true).with_table_properties([
             ("delta.feature.v2Checkpoint", "supported"),
             ("delta.feature.deletionVectors", "supported"),
             ("delta.enableDeletionVectors", "true"),
             ("delta.enableRowTracking", "true"),
-        ])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        ]),
+        engine.as_ref(),
+    )?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
     // === Step 2: Append one batch. ===
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let snapshot = write_batch_to_table(
+        &helper,
         &snapshot,
         engine.as_ref(),
         simple_id_batch(&schema, vec![1, 2, 3]),
@@ -1479,14 +1602,9 @@ async fn test_v2_sidecar_preserves_dv_and_row_tracking_on_add() -> delta_kernel:
         size_in_bytes: 42,
         cardinality: 1,
     };
-    let scan_files: Vec<_> = snapshot
-        .clone()
-        .scan_builder()
-        .build()?
-        .scan_metadata(engine.as_ref())?
-        .map_ok(|sm| sm.scan_files)
-        .try_collect()?;
+    let scan_files = get_scan_files(snapshot.clone(), engine.as_ref())?;
     let mut txn = begin_transaction_with(
+        &helper,
         snapshot,
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Write,
@@ -1494,12 +1612,16 @@ async fn test_v2_sidecar_preserves_dv_and_row_tracking_on_add() -> delta_kernel:
         true,
         |builder| builder,
     )?;
-    txn.update_deletion_vectors(
+    helper.update_deletion_vectors(
+        &mut txn,
         HashMap::from([(path, dv.clone())]),
         scan_files.into_iter().map(Ok),
+        &state,
     )?;
     txn.ack_row_tracking_preservation();
-    let snapshot = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+    let snapshot = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
 
     // === Step 4: Write a V2 sidecar checkpoint. ===
     snapshot.checkpoint(
@@ -1533,7 +1655,7 @@ async fn test_v2_sidecar_preserves_dv_and_row_tracking_on_add() -> delta_kernel:
     assert_eq!(read_i32(&["deletionVector", "offset"]), 7);
     assert_eq!(read_i32(&["deletionVector", "sizeInBytes"]), 42);
     assert_eq!(read_i64(&["deletionVector", "cardinality"]), 1);
-    // `update_deletion_vectors` preserves the original `baseRowId` (0 -- first file) and
+    // `stage_deletion_vector_updates` preserves the original `baseRowId` (0 -- first file) and
     // `defaultRowCommitVersion` (1 -- version that first wrote the file).
     assert_eq!(read_i64(&["baseRowId"]), 0);
     assert_eq!(read_i64(&["defaultRowCommitVersion"]), 1);
@@ -1544,8 +1666,12 @@ async fn test_v2_sidecar_preserves_dv_and_row_tracking_on_add() -> delta_kernel:
 /// Verify the default `file_actions_per_sidecar_hint` (50_000): staging 60_000 add actions
 /// across 60 batches of 1000 (so the splitter cuts cleanly at the 50k boundary) must
 /// produce exactly 2 sidecar files.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_v2_sidecar_default_hint_splits_at_50k() -> delta_kernel::Result<()> {
+async fn test_v2_sidecar_default_hint_splits_at_50k(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     const PER_COMMIT: usize = 1_000;
     const COMMITS: usize = 60;
 
@@ -1553,15 +1679,18 @@ async fn test_v2_sidecar_default_hint_splits_at_50k() -> delta_kernel::Result<()
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
 
     // === Step 1: Create v2Checkpoint table. ===
-    let _ = create_table(&table_path, get_simple_schema(), "Test/1.0", true)
-        .with_table_properties([("delta.feature.v2Checkpoint", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(
+        create_table(&table_path, get_simple_schema(), "Test/1.0", true)
+            .with_table_properties([("delta.feature.v2Checkpoint", "supported")]),
+        engine.as_ref(),
+    )?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
     // === Step 2: Run 60 commits of 1_000 synthetic adds each (60_000 total). ===
     let mut snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     for c in 0..COMMITS {
         let mut txn = begin_transaction_with(
+            &helper,
             snapshot,
             engine.as_ref(),
             delta_kernel::transaction::UpdateTableOperation::Write,
@@ -1569,7 +1698,6 @@ async fn test_v2_sidecar_default_hint_splits_at_50k() -> delta_kernel::Result<()
             true,
             |builder| builder,
         )?;
-        let add_files_schema = txn.add_files_schema().clone();
         let paths: Vec<String> = (0..PER_COMMIT)
             .map(|i| format!("part-{c:03}-{i:04}.parquet"))
             .collect();
@@ -1578,8 +1706,11 @@ async fn test_v2_sidecar_default_hint_splits_at_50k() -> delta_kernel::Result<()
             .iter()
             .map(|p| (p.as_str(), 100, 0, Some(1)))
             .collect();
-        txn.add_files(create_add_files_metadata(&add_files_schema, files)?);
-        snapshot = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+        let metadata = add_file_metadata(&txn, files)?;
+        helper.stage_file_additions(&mut txn, metadata, &state)?;
+        snapshot = helper
+            .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+            .unwrap_post_commit_snapshot();
     }
 
     // === Step 3: Sidecar checkpoint with default hint (None -> 50_000). ===
@@ -1630,11 +1761,13 @@ fn cross_feature_schema() -> Arc<StructType> {
 /// share [`cross_feature_schema`] so the post-checkpoint scan can be asserted with the
 /// same expected output.
 async fn build_v2_table_with_feature<E: TaskExecutor>(
+    helper: &impl TransactionTestHelper,
     table_path: &str,
     table_url: &url::Url,
     engine: &Arc<test_utils::delta_kernel_default_engine::DefaultEngine<E>>,
     features: &[CrossFeature],
 ) -> delta_kernel::Result<Arc<Snapshot>> {
+    let state = helper.new_state(None);
     let schema = cross_feature_schema();
 
     let mut props: Vec<(&str, &str)> = vec![("delta.feature.v2Checkpoint", "supported")];
@@ -1668,9 +1801,8 @@ async fn build_v2_table_with_feature<E: TaskExecutor>(
     if let Some(layout) = layout {
         builder = builder.with_data_layout(layout);
     }
-    let _ = builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(builder, engine.as_ref())?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
     // For partitioned tables, the data batches must NOT include the partition column --
     // the partition value is supplied separately in `partition_values`.
@@ -1708,7 +1840,7 @@ async fn build_v2_table_with_feature<E: TaskExecutor>(
         } else {
             HashMap::new()
         };
-        snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, pv).await?;
+        snapshot = write_batch_to_table(helper, &snapshot, engine.as_ref(), batch, pv).await?;
     }
 
     Ok(snapshot)
@@ -1716,26 +1848,31 @@ async fn build_v2_table_with_feature<E: TaskExecutor>(
 
 /// A version holding two complete checkpoints must load from the uuid-named one, since it outranks
 /// the classic-named one.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn snapshot_selects_uuid_checkpoint_over_classic_at_one_version() -> delta_kernel::Result<()>
-{
+async fn snapshot_selects_uuid_checkpoint_over_classic_at_one_version(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
 
     let schema = schema_ref! { nullable "value": INTEGER };
-    let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .with_table_properties([("delta.feature.v2Checkpoint", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true)
+            .with_table_properties([("delta.feature.v2Checkpoint", "supported")]),
+        engine.as_ref(),
+    )?;
+    let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
 
     let snapshot0 = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    let snapshot = insert_data(
+    let snapshot = insert_data_and_load(
+        &helper,
         snapshot0,
         &engine,
         vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
     )
-    .await?
-    .unwrap_post_commit_snapshot();
+    .await?;
     let version = snapshot.version();
 
     // Writes `<version>.checkpoint.parquet` plus a `_last_checkpoint` describing it.

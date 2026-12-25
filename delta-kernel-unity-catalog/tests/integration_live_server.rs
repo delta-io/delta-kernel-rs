@@ -6,10 +6,14 @@
 //! `--run-ignored only -E 'test(live_)'` (see the UC CI job). Each also returns early if
 //! `UC_SERVER_URL` is unset.
 //!
-//! Run against a local UC server:
+//! Run both transaction modes against a local UC server with a writable `file://` warehouse.
+//! The declarative test executor requires local storage. Omit `declarative-plans` and
+//! `delta_kernel/vendored-protoc` to run only the imperative mode.
 //! ```bash
 //! UC_SERVER_URL=http://localhost:8080 UC_TOKEN=not-used \
-//!   cargo nextest run -p delta-kernel-unity-catalog --features integration-test
+//!   cargo nextest run -p delta-kernel-unity-catalog \
+//!     --features integration-test,declarative-plans,delta_kernel/vendored-protoc \
+//!     --run-ignored only -E 'test(live_)'
 //! ```
 //!
 //! Optional overrides for the read-path test: `UC_TEST_CATALOG`, `UC_TEST_SCHEMA`,
@@ -36,7 +40,9 @@ use delta_kernel_unity_catalog::{
     UCCommitter, aws_object_store_options, build_uc_create_table_request,
     get_required_properties_for_disk, log_tail_from_commits, snapshot_builder_from_load_table,
 };
-use test_utils::{insert_data_with, read_scan};
+use rstest::rstest;
+use test_utils::rstest_reuse::apply;
+use test_utils::{TransactionTestHelper, insert_data_with_in, read_scan, test_all_txn_modes};
 use unity_catalog_delta_client_api::{
     CreateStagingTableRequest, LoadTableResponse, TableIdentifier,
 };
@@ -125,9 +131,10 @@ async fn live_load_table_builds_log_tail() {
 /// columns are forwarded under `delta.clustering`.
 ///
 /// This mutates the catalog, so point it only at a throwaway server or schema.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a running UC server; run with --run-ignored (UC CI job or manual)"]
-async fn live_create_table() {
+async fn live_create_table(helper: impl TransactionTestHelper) {
     let Some((url, token)) = server_env() else {
         eprintln!("UC_SERVER_URL unset; skipping live_create_table");
         return;
@@ -161,6 +168,7 @@ async fn live_create_table() {
         aws_object_store_options(&resp.storage_credentials, "us-east-1"),
     )
     .expect("failed to build object store from staging credentials");
+    let state = helper.new_state((table_root.scheme() != "file").then(|| store.clone()));
     let engine = Arc::new(DefaultEngineBuilder::new(store).build());
 
     // A server backed by local-FS storage (e.g. the server in CI) allocates the table location
@@ -196,21 +204,25 @@ async fn live_create_table() {
         resp.table_id.clone(),
         TableIdentifier::new(catalog.clone(), schema_name.clone(), name.to_string()),
     ));
-    create_table(
-        table_root.as_str(),
-        schema,
-        "delta-kernel-rs-live-test",
-        true,
-    )
-    .with_table_properties(disk_props)
-    .with_data_layout(DataLayout::Clustered {
-        columns: vec![column_name!("name"), column_name!("address", "city")],
-    })
-    .build(engine.as_ref(), committer)
-    .expect("failed to build create-table transaction")
-    .commit(engine.as_ref())
-    .expect("failed to commit create-table transaction")
-    .unwrap_committed();
+    let txn = helper
+        .build_txn(
+            create_table(
+                table_root.as_str(),
+                schema,
+                "delta-kernel-rs-live-test",
+                true, /* data_change */
+            )
+            .with_table_properties(disk_props)
+            .with_data_layout(DataLayout::Clustered {
+                columns: vec![column_name!("name"), column_name!("address", "city")],
+            }),
+            engine.as_ref(),
+        )
+        .expect("failed to build create-table transaction");
+    helper
+        .commit(txn, engine.as_ref(), committer.as_ref(), &state)
+        .expect("failed to commit create-table transaction")
+        .unwrap_committed();
 
     // ===== Step 5: Load the post-commit v0 snapshot =====
     // The table is catalog-managed, so the snapshot build requires the catalog's max version; the
@@ -291,18 +303,19 @@ async fn live_create_table() {
         resp.table_id.clone(),
         TableIdentifier::new(catalog.clone(), schema_name.clone(), name.to_string()),
     ));
-    insert_data_with(
+    let (result, _) = insert_data_with_in(
+        &helper,
         snapshot,
         &engine,
         vec![id_col, name_col, address_col],
         append_committer,
         "WRITE",
-        true,
-        false,
+        true,  /* data_change */
+        false, /* is_blind_append */
     )
     .await
-    .expect("append failed")
-    .unwrap_committed();
+    .expect("append failed");
+    result.unwrap_committed();
 
     let post = uc_client
         .load_table(&catalog, &schema_name, name)

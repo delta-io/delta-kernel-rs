@@ -34,11 +34,11 @@ pub(crate) mod column_default;
 pub use column_default::ColumnDefault;
 pub(crate) use column_default::{try_collect_column_defaults, validate_column_defaults_metadata};
 pub(crate) mod compare;
-#[cfg(feature = "schema-diff")]
 pub(crate) mod diff;
 pub(crate) mod generated_column;
 pub use generated_column::GeneratedColumn;
 mod metadata_key;
+pub(crate) use metadata_key::EXISTS_DEFAULT;
 pub use metadata_key::MetadataKey;
 
 pub(crate) mod collation_utils;
@@ -550,6 +550,15 @@ impl StructField {
             MetadataValue::Number(n) => Some(*n),
             _ => None,
         }
+    }
+
+    /// Returns this field's `delta.columnMapping.id` annotation. Use it where every field must
+    /// already have an ID. Returns an internal error if the annotation is missing or is not a
+    /// number. It does not check the range or the uniqueness of the ID.
+    pub(crate) fn required_column_mapping_id(&self) -> KernelResult<i64> {
+        self.column_mapping_id().ok_or_else(|| {
+            KernelError::internal_error(format!("Field '{}' has no column mapping ID", self.name()))
+        })
     }
 
     /// Returns this field's column default, parsed from its `CURRENT_DEFAULT`
@@ -2710,6 +2719,11 @@ pub(crate) fn is_null_count_only_file_sub_field(path: &[&StructField]) -> bool {
     )
 }
 
+pub(crate) enum StructPathError {
+    MissingField(KernelError),
+    InvalidTraversal(KernelError),
+}
+
 impl DataType {
     pub const STRING: Self = DataType::Primitive(PrimitiveType::String);
     pub const LONG: Self = DataType::Primitive(PrimitiveType::Long);
@@ -2785,6 +2799,17 @@ impl DataType {
     /// Returns an error if a field does not exist, a path segment does not match the current data
     /// type, or the path target is not a struct.
     pub fn struct_at_path<'a>(&'a mut self, path: &[String]) -> KernelResult<&'a mut StructType> {
+        self.resolve_struct_path(path).map_err(|error| match error {
+            StructPathError::MissingField(source) | StructPathError::InvalidTraversal(source) => {
+                source
+            }
+        })
+    }
+
+    pub(crate) fn resolve_struct_path(
+        &mut self,
+        path: &[String],
+    ) -> KernelResult<&mut StructType, StructPathError> {
         let mut data_type = self;
         for segment in path {
             data_type = match (segment.as_str(), data_type) {
@@ -2799,20 +2824,24 @@ impl DataType {
                             .values_mut()
                             .find(|field| field.name().to_lowercase() == lowered)
                             .ok_or_else(|| {
-                                KernelError::schema(format!("field '{name}' does not exist"))
+                                StructPathError::MissingField(KernelError::schema(format!(
+                                    "field '{name}' does not exist"
+                                )))
                             })?,
                     )
                     .data_type
                 }
                 (segment, data_type) => {
-                    return Err(KernelError::schema(format!(
-                        "path segment {segment:?} does not match {data_type}"
+                    return Err(StructPathError::InvalidTraversal(KernelError::schema(
+                        format!("path segment {segment:?} does not match {data_type}"),
                     )));
                 }
             };
         }
         let DataType::Struct(target) = data_type else {
-            return Err(KernelError::schema("path target is not a struct"));
+            return Err(StructPathError::InvalidTraversal(KernelError::schema(
+                "path target is not a struct",
+            )));
         };
         Ok(target)
     }

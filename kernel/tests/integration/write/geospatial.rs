@@ -11,10 +11,18 @@ use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::TableFeature;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
-use test_utils::{create_add_files_metadata, test_table_setup_mt};
+use rstest::rstest;
+use test_utils::rstest_reuse::apply;
+use test_utils::{
+    TransactionTestHelper, add_file_metadata, test_all_txn_modes, test_table_setup_mt,
+};
 
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_write_and_checkpoint_on_geospatial_table() -> delta_kernel::Result<()> {
+async fn test_write_and_checkpoint_on_geospatial_table(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let geometry: DataType = GeometryType::try_new("OGC:CRS84")?.into();
     let geography: DataType =
         GeographyType::try_new("OGC:CRS84", EdgeInterpolationAlgorithm::Spherical)?.into();
@@ -25,20 +33,24 @@ async fn test_write_and_checkpoint_on_geospatial_table() -> delta_kernel::Result
     };
 
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
-    let snapshot = create_table(&table_path, schema, "Test/1.0", true)
-        .with_table_properties([("delta.checkpoint.writeStatsAsStruct", "true")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true)
+            .with_table_properties([("delta.checkpoint.writeStatsAsStruct", "true")]),
+        engine.as_ref(),
+    )?;
+    let snapshot = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
 
-    let mut txn = snapshot
-        .update_table(UpdateTableOperation::Write, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
-    txn.add_files(create_add_files_metadata(
-        txn.add_files_schema(),
-        vec![("geo.parquet", 1024, 1_000_000, Some(3))],
-    )?);
-    let snapshot = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+    let mut txn = helper.build_txn(
+        snapshot.update_table(UpdateTableOperation::Write, "Test/1.0", true),
+        engine.as_ref(),
+    )?;
+    let metadata = add_file_metadata(&txn, vec![("geo.parquet", 1024, 1_000_000, Some(3))])?;
+    helper.stage_file_additions(&mut txn, metadata, &state)?;
+    let snapshot = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
     snapshot.checkpoint(engine.as_ref(), None)?;
 
     let table_url = snapshot.table_root().clone();

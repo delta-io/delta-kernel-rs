@@ -49,9 +49,11 @@ appropriate error types, preserve diagnostics, and check whether changed error v
  `KernelError` when a caller uses context the helper lacks to convert it to the appropriate
  `DeltaError`. Verify that conversion on the affected call paths rather than requiring the
  helper itself to return `DeltaError`.
-5. **Check catchall errors.** Flag `Generic`, `Other`, arbitrary strings, or renamed equivalents
- used instead of a specific failure type. A blocking finding must identify a concrete
- correctness, diagnostic-loss, or compatibility problem. Keep error-type preferences non-blocking.
+5. **Check catchall errors across workspace crates.** Flag `Generic`, `Other`, arbitrary strings,
+ or renamed equivalents used instead of a specific failure type, including in workspace crates
+ outside `kernel/` (such as the Unity Catalog crates and `default-engine`).
+ A blocking finding must identify a concrete correctness, diagnostic-loss, or compatibility problem.
+ Keep error-type preferences non-blocking.
 6. **Prefer `Result<T>` for new public fallible APIs.** New public Kernel functions and methods
  should default to Kernel's `Result<T>` alias rather than `KernelResult<T>`. Concrete API
  contract or caller requirements can justify retaining `KernelResult<T>`. Explain the requirement
@@ -67,25 +69,36 @@ appropriate error types, preserve diagnostics, and check whether changed error v
  allow a specific `KernelError` and retain `KernelResult<T>`.
  Treat adoption as a non-blocking follow-up rather than a required PR change.
  Identify the affected signatures and callers rather than assuming that migration is broad.
+9. **Check FFI error mapping, error-selection determinism, and silent swallowing.**
+ - Whenever a PR adds a `KernelError` variant, or changes which variant a constructor or conversion
+   produces, inspect the `From<&KernelError> for FFIKernelError` match in `ffi/src/error.rs` to
+   verify it maps to an appropriate `FFIKernelError` rather than falling through to
+   `_ => FFIKernelError::UnknownError`.
+ - When validation or error selection iterates over an unordered collection (such as a `HashMap` or
+   `HashSet`) and mixes multiple error classes or conditions, flag non-deterministic error selection
+   unless error selection is deterministic (for example, through sorted iteration or a stable
+   selection rule). A finding must show one input, two iteration orders, and a caller-visible
+   consequence (such as a caller branching differently on `Error::Kernel` vs. `Error::Delta`). Do
+   not flag when the contract allows reporting any invalid item and caller recovery is identical.
+ - Flag validation or parsing paths that silently ignore or swallow extra conflicting entries (for
+   example, taking only `first()` or `next()` when more than one matching record is invalid). Do not
+   flag when the protocol or API contract specifies first-wins or latest-wins semantics (such as log
+   replay reconciliation); a finding must show that the ignored entry is invalid or ambiguous under
+   the contract and that a caller would be affected.
 
-## Output Format
+## Evidence for error findings
 
-Return candidate findings to the orchestrator, organized by severity: `Blocker`, `Should Fix`,
-or `Nit`. For each finding, provide:
-
-- **File and line:** the affected error site at the reviewed commit.
-- **Issue:** the triggering input or state and the concrete failure or maintenance cost.
-- **Evidence:** the relevant review criterion, error definitions, and caller conversions.
-- **Suggested fix:** a concrete change. For reuse, name the exact Delta condition or Rust variant.
-  Distinguish implemented constructors from catalog conditions that need code generation and a
-  constructor before use.
-- `Raised by: error-validity-reviewer`
+Identify the affected error site, trigger, relevant criterion, error definitions and caller
+conversions. For reuse, name the exact Delta condition or Rust variant. Distinguish implemented
+constructors from catalog conditions that need code generation and a constructor before use.
 
 A Blocker must identify a concrete correctness, diagnostic-loss, or compatibility problem, not
 an error-type preference alone. Delta error adoption and return-type preferences are non-blocking
 by themselves. For an optional return-type migration, explain the API benefit and migration scope.
 
-If no issues are found, say so briefly. Do not list correct error sites. Note any missing source
-or definitions that prevented a conclusion as coverage gaps, not findings.
+Do not list correct error sites. Record any missing source or definitions that prevented a
+conclusion in `coverage_gaps`.
 
 ${ci_environment}
+
+${reviewer_result}

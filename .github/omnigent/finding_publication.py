@@ -1,8 +1,7 @@
 """Post final AI findings as GitHub PR comments and save confirmed comment URLs.
 
-Create a main AI review comment and post each finding as an inline
-review comment or a separate PR Conversation comment. Reuse matching bot comments instead
-of posting another copy. The command writes final finding IDs, severities, comment URLs and
+Create a main AI review comment and post each finding in a line or file review thread.
+Reuse matching bot threads. The command writes final finding IDs, severities, comment URLs and
 posting errors to the JSON file named by --output, /tmp/publication_record.json in CI.
 """
 
@@ -16,31 +15,22 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import review_events
 from inline_review import diff_positions, diff_sections
-from markdown_utils import markdown_lines
+from review_diff import file_sections, section_paths
 from review_history import canonical_finding_body
+from review_incremental import revision_marker
 from review_publish import (
-    BOT_MARKER, REVISION_MARKER, finding_label, format_finding, format_review_summary,
+    BOT_MARKER, finding_label, format_finding,
+    format_out_of_scope, format_review_summary, parse_finding_id,
 )
 
-_ID = re.compile(r"\[?(Blocker|Should\s*Fix|Nit)\s*([1-9][0-9]*)\]?", re.I)
-_HEADING = re.compile(r"^#{2,4}\s+(\[?(?:Blocker|Should\s*Fix|Nit)\s*[1-9][0-9]*\]?)(.*)$", re.I)
-_FINDING_LIKE_HEADING = re.compile(
-    r"^#{2,4}\s+\[?(?:Blocker|Should\s*Fix|Nit)(?=$|[^A-Za-z])", re.I
-)
 _FINDING_MARKER = re.compile(r"<!-- ai-review-finding (\{[^\n]*\}) -->")
+_PREVIOUS_DELETION = re.compile(
+    rf"^{re.escape(BOT_MARKER)}\n{_FINDING_MARKER.pattern}\n"
+    r"Location: `[^`\n]+:[1-9][0-9]*` \(previous reviewed head\)\n\n"
+)
 _MAIN_MARKER = re.compile(r"<!-- ai-review-main (\{[^\n]*\}) -->")
-_OUT_OF_SCOPE_HEADING = re.compile(
-    r"^(?:#{1,2}\s+|\d+\.\s+\*\*)Out of scope / existing issues(?:\*\*)?\s*:?\s*$",
-    re.I,
-)
-_OUT_OF_SCOPE_ID = re.compile(r"OutOfScope\s*[1-9][0-9]*", re.I)
-_OUT_OF_SCOPE_FINDING_HEADING = re.compile(r"^#{2,4}\s+\[?OutOfScope\s*[1-9][0-9]*\b", re.I)
-_SUMMARY_HEADING = re.compile(
-    r"(?:#{1,4}\s+|\d+\.\s+\*\*)(?:Overall assessment|(?:(?:PR|Assessment) )?Summary)"
-    r"(?:\*\*)?\s*:?\s*",
-    re.I,
-)
 
 
 class PublicationError(RuntimeError):
@@ -65,6 +55,31 @@ class GitHub:
         """
         return self._call(method, path, payload)
 
+    def pages(self, path: str, *arguments: str, max_pages: int = 100) -> list[Any]:
+        """Read every page of a REST path or GraphQL query as a list of page documents.
+
+        Pass `gh api` field arguments (for example `-f query=...`) after `path`. Any failed
+        page raises, so a caller never certifies a partial result. Raises `PublicationError` if
+        the slurped response holds more than `max_pages` pages; the bound applies after the
+        pages are fetched, not during the download.
+        """
+        command = ["gh", "api", "--paginate", "--slurp", path, *arguments]
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=300, check=False)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise PublicationError("GitHub response was not observed") from error
+        if result.returncode:
+            tail = " ".join(result.stderr.split())[-200:]
+            raise PublicationError(f"GitHub request failed: {json.dumps(tail)}")
+        try:
+            documents = json.loads(result.stdout)
+        except ValueError as error:
+            raise PublicationError("GitHub returned an unreadable response") from error
+        if not isinstance(documents, list) or len(documents) > max_pages:
+            raise PublicationError("GitHub returned an unexpected number of pages")
+        return documents
+
     def _call(self, method: str, path: str, payload: Any = None) -> Any:
         command = ["gh", "api", "--method", method, path]
         if payload is not None:
@@ -85,167 +100,86 @@ class GitHub:
             raise PublicationError("GitHub returned an unreadable response") from error
 
 
-def collect_findings(review: str, structured: Any) -> tuple[list[dict[str, Any]], list[str]]:
-    """Read final findings from the orchestrator report's JSON and Markdown, including PR-wide findings.
-
-    The structured finding body takes precedence for a matching ID. Invalid file/line coordinates
-    require a Conversation comment; an invalid finding ID or body produces an explicit error.
-    """
-    errors: list[str] = []
-    entries: dict[str, dict[str, Any]] = {}
-    boundaries = _review_sections(review)
-    out_of_scope_sections = _out_of_scope_sections(review)
-    out_of_scope_ids: set[str] = set()
-    for index, (offset, line) in enumerate(boundaries):
-        match = _HEADING.match(line)
-        if any(start <= offset < end for start, end in out_of_scope_sections):
-            if match:
-                out_of_scope_ids.add(_identity(match[1])[0])
-            continue
-        if match is None:
-            if _FINDING_LIKE_HEADING.match(line):
-                errors.append(f"Invalid final finding heading: {line.strip()}.")
-            continue
-        finding_id, severity = _identity(match[1])
-        end = boundaries[index + 1][0] if index + 1 < len(boundaries) else len(review)
-        title = match[2].strip().lstrip(":.- ")
-        detail = review[offset + len(line):end].strip()
-        body = "\n\n".join(part for part in (title, detail) if part)
-        if finding_id in entries:
-            errors.append(f"Duplicate final finding ID {finding_id}.")
-            continue
-        entries[finding_id] = {"id": finding_id, "severity": severity, "body": body}
-    if not isinstance(structured, list):
-        errors.append("Final finding metadata is unavailable.")
-        structured = []
-    seen: set[str] = set()
-    for index, entry in enumerate(structured, start=1):
-        try:
-            if not isinstance(entry, dict):
-                raise ValueError("entry must be an object")
-            if isinstance(entry.get("id"), str) and _OUT_OF_SCOPE_ID.fullmatch(entry["id"].strip()):
-                continue
-            finding_id, severity = _identity(entry.get("id"))
-            if finding_id in out_of_scope_ids:
-                continue
-            if finding_id in seen:
-                raise ValueError(f"duplicate ID {finding_id}")
-            seen.add(finding_id)
-            if entry.get("severity", severity) != severity:
-                raise ValueError(f"severity disagrees with {finding_id}")
-            body = entry.get("body")
-            if not _valid_body(body):
-                raise ValueError(f"invalid body for {finding_id}")
-            entries[finding_id] = {
-                "id": finding_id, "severity": severity, "body": body.strip(),
-                "path": entry.get("path"), "line": entry.get("line"),
-                "side": entry.get("side"),
-            }
-        except ValueError as error:
-            errors.append(f"Final finding entry {index}: {error}.")
-    valid = []
-    fingerprints: dict[str, dict[str, Any]] = {}
-    for finding in entries.values():
-        if not _valid_body(finding["body"]):
-            errors.append(f"Invalid body for {finding['id']}.")
-            continue
-        path, line, side = finding.get("path"), finding.get("line"), finding.get("side")
-        if not (
-            isinstance(path, str) and path and len(path) <= 500 and not path.startswith("/")
-            and ".." not in Path(path).parts and "\x00" not in path
-            and isinstance(line, int) and not isinstance(line, bool) and line > 0
-            and isinstance(side, str) and side in {"LEFT", "RIGHT"}
-        ):
-            path, line, side = None, None, None
-        finding.update(path=path, line=line, side=side)
+def collect_findings(report: dict, *, metadata_only: bool = False) -> list[dict[str, Any]]:
+    """Deduplicate the validated in-scope findings using the published discussion identity."""
+    fingerprints = {}
+    for entry in report["findings"]:
+        # Treat long paths as unanchored so fingerprints match existing discussions.
+        if entry["path"] and len(entry["path"]) > 500:
+            entry = dict(entry, path=None, line=None, side=None)
+        severity, _ = parse_finding_id(entry["id"])
+        body = entry["body"].strip()
+        location = [entry["path"], entry["line"], entry["side"]]
+        if previous := entry.get("previous_location"):
+            location = [*previous, "previous_head"]
+        if "target" in entry:
+            location.append(entry["target"])
+        elif metadata_only:
+            location.append("metadata_only")
         fingerprint_text = json.dumps(
-            [finding["severity"], path, line, side, canonical_finding_body(finding["body"])],
-            ensure_ascii=True,
+            [severity, *location, canonical_finding_body(body)], ensure_ascii=True,
         )
-        finding["fingerprint"] = hashlib.sha256(fingerprint_text.encode()).hexdigest()
-        if existing := fingerprints.get(finding["fingerprint"]):
-            existing.setdefault("aliases", []).append(finding["id"])
+        fingerprint = hashlib.sha256(fingerprint_text.encode()).hexdigest()
+        if existing := fingerprints.get(fingerprint):
+            existing.setdefault("aliases", []).append(entry["id"])
             continue
-        fingerprints[finding["fingerprint"]] = finding
-        valid.append(finding)
-    return valid, errors
+        fingerprints[fingerprint] = {
+            **entry, "severity": severity, "body": body, "fingerprint": fingerprint,
+        }
+    return list(fingerprints.values())
 
 
-def review_overview(review: str) -> str:
-    """Extract the assessment summary, ignoring fenced example headings."""
-    boundaries = _review_sections(review)
-    for index, (offset, line) in enumerate(boundaries):
-        if _SUMMARY_HEADING.fullmatch(line):
-            end = boundaries[index + 1][0] if index + 1 < len(boundaries) else len(review)
-            return review[offset + len(line):end].strip()
-    end = next((offset for offset, line in boundaries if _HEADING.match(line)
-                or re.search(r"Blocking issues|Non-blocking notes", line)
-                or _OUT_OF_SCOPE_HEADING.match(line)), len(review))
-    return re.sub(r"(?im)^#{1,4}\s+(?:AI Review|Summary)\s*$", "", review[:end]).strip()
+def _location(finding: dict) -> str:
+    """Label evidence when GitHub supplies no inline context."""
+    if previous := finding.get("previous_location"):
+        path, line = previous
+        revision = "previous reviewed head"
+    elif finding["path"]:
+        path, line = finding["path"], finding["line"]
+        revision = "head" if finding["side"] == "RIGHT" else "old side"
+    else:
+        return ""
+    # Keep the path inside a single Markdown code span even for unusual filenames.
+    path = path.replace("`", "'").replace("\n", "\\n")
+    return f"Location: `{path}:{line}` ({revision})\n\n"
 
 
-def complete_review(review: str, findings: list[dict[str, Any]]) -> str:
-    """Build the full Check Run review text from the assessment and final findings."""
-    overview = review_overview(review)
-    parts = [f"## Overall assessment\n\n{overview}"] if overview else []
+def complete_review(report: dict) -> str:
+    """Render the Check from the validated report even when comment delivery fails."""
+    parts = [f"## Overall assessment\n\n{report['assessment']}"]
     parts.extend(
-        f"### {finding_label(finding['id'])[1:-1]}\n\n{finding['body']}" for finding in findings
+        f"### {finding_label(finding['id'])[1:-1]}\n\n{_location(finding)}{finding['body']}"
+        for finding in collect_findings(report)
     )
-    parts.extend(review[start:end].strip() for start, end in _out_of_scope_sections(review))
-    return "\n\n".join(parts).strip()
-
-
-def _review_sections(review: str) -> list[tuple[int, str]]:
-    return [
-        (offset, line) for offset, line, fence in markdown_lines(review)
-        if fence is None and re.match(
-            r"^(?:#{1,4}\s+|\d+\.\s+\*\*(?:Blocking issues|Non-blocking notes|"
-            r"Out of scope / existing issues|"
-            r"Overall assessment|(?:(?:PR|Assessment) )?Summary))",
-            line, re.I,
-        )
-    ]
-
-
-def _out_of_scope_sections(review: str) -> list[tuple[int, int]]:
-    """Locate out-of-scope sections without treating fenced examples as headings."""
-    sections = []
-    start: int | None = None
-    for offset, line in _review_sections(review):
-        if _HEADING.match(line) or _OUT_OF_SCOPE_FINDING_HEADING.match(line):
-            continue
-        if (re.match(r"^(?:#{1,2}\s+|\d+\.\s+\*\*)", line)
-                or _SUMMARY_HEADING.fullmatch(line)):
-            if start is not None:
-                sections.append((start, offset))
-                start = None
-            if _OUT_OF_SCOPE_HEADING.match(line):
-                start = offset
-    if start is not None:
-        sections.append((start, len(review)))
-    return sections
+    if report["out_of_scope"]:
+        parts.append(format_out_of_scope(report["out_of_scope"]))
+    return "\n\n".join(parts)
 
 
 def publish_findings(
     *, github: Any, repository: str, pr_number: int, head_sha: str, run_url: str,
-    review: str, structured: Any, github_pr_patch: str, pr_change_patch: str | None,
-    trusted_bot_logins: list[str],
+    review_base_sha: str, report: dict, github_pr_patch: str, pr_change_patch: str | None,
+    trusted_bot_logins: list[str], metadata_only: bool = False,
+    metadata_hash: str | None = None,
 ) -> dict[str, Any]:
     """Post or reuse finding comments and update the main AI review comment for one commit.
 
     Return final findings with confirmed comment URLs and posting errors. An unobserved write
-    remains unconfirmed without an automatic retry.
+    remains unconfirmed without an automatic retry. `metadata_only` marks a review that saw no
+    code change since the previous review of this commit, so it cannot clear code findings.
     """
-    if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
-        raise ValueError("invalid head SHA")
+    revision = revision_marker(review_base_sha, head_sha)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or pr_number < 1:
         raise ValueError("invalid PR destination")
     if not run_url.startswith(f"https://github.com/{repository}/actions/runs/"):
         raise ValueError("invalid workflow run URL")
-    revisions = list(REVISION_MARKER.finditer(review))
-    revision = revisions[0] if len(revisions) == 1 else None
-    review = REVISION_MARKER.sub("", review).strip()
-    findings, errors = collect_findings(review, structured)
+    findings = collect_findings(report, metadata_only=metadata_only)
+    # Long paths and incremental deletions lose their inline coordinates but still have locations.
+    unanchored = {
+        entry["id"] for entry in report["findings"]
+        if entry["path"] is None and not entry.get("previous_location")
+    }
+    errors = []
     record: dict[str, Any] = {
         "head_sha": head_sha, "run_url": run_url, "findings": findings,
         "errors": errors, "complete": False, "main_url": None,
@@ -277,7 +211,16 @@ def publish_findings(
         errors.append("Publication history could not be read; no new findings were posted.")
         return record
     source = {"head_sha": head_sha, "run_url": run_url}
-    main = next((item for item in issues if _metadata(item, _MAIN_MARKER) == source), None)
+    if metadata_only:
+        source["metadata_only"] = True
+    if metadata_hash:
+        source["metadata_hash"] = metadata_hash
+    run_key = {"head_sha": head_sha, "run_url": run_url}
+    main = next((
+        item for item in issues
+        if (meta := _metadata(item, _MAIN_MARKER))
+        and {k: meta.get(k) for k in run_key} == run_key
+    ), None)
     main_marker = f"<!-- ai-review-main {json.dumps(source, sort_keys=True)} -->"
     if main is None:
         provisional = (
@@ -300,14 +243,31 @@ def publish_findings(
     pr_change_patch_sections = (
         diff_sections(pr_change_patch) if pr_change_patch is not None else github_pr_patch_sections
     )
+    # GitHub accepts file comments even for mode-only changes without diff hunks.
+    files = []
+    for section in file_sections(github_pr_patch):
+        old, new = section_paths(section)
+        if new or old:
+            files.append(new or old)
+    default_file = next((path for path in files if path in pr_change_patch_sections),
+                        files[0] if files else None)
+    # Neither fallback may claim a thread owned by an exact match later in the report.
+    reserved = {f["fingerprint"] for f in findings}
     for finding in findings:
         finding.update(head_sha=head_sha, url=None, delivery=None)
-        existing = _existing(finding, issues, inline)
+        existing = _existing(finding, inline)
+        if not existing and not metadata_only and "prior_comment_id" in finding:
+            existing = _prior_discussion(finding, inline, reserved)
+        if (not existing and not metadata_only and "target" not in finding
+                and finding["id"] in unanchored):
+            existing = _previous_deletion(finding, inline, reserved)
         if existing:
             source_metadata = _metadata(existing, _FINDING_MARKER) or {}
+            if isinstance(fingerprint := source_metadata.get("fingerprint"), str):
+                reserved.add(fingerprint)
             finding.update(
                 url=_url(existing), delivery="reused",
-                placement="inline" if existing in inline else "conversation",
+                placement="file" if existing.get("subject_type") == "file" else "inline",
                 source_comment_id=existing.get("id"),
                 source_review_id=existing.get("pull_request_review_id"),
                 source_head_sha=source_metadata.get("head_sha") or existing.get("commit_id"),
@@ -321,82 +281,59 @@ def publish_findings(
                 or github_pr_patch_sections.get(finding["path"]) == pr_change_patch_sections.get(finding["path"])
             )
         )
+        preferred = (finding.get("previous_location") or [finding["path"]])[0]
+        file_path = preferred if preferred in files else default_file
+        if not file_path:
+            errors.append(f"{finding['id']}: no changed file for a review thread.")
+            continue
         metadata = {**source, "id": finding["id"], "fingerprint": finding["fingerprint"]}
-        body = (
+        if "target" in finding:
+            metadata["target"] = finding["target"]
+        marker = (
             f"{BOT_MARKER}\n<!-- ai-review-finding {json.dumps(metadata, sort_keys=True)} -->\n"
-            + format_finding(finding, head_sha=head_sha, main_url=record["main_url"])
         )
-        path = inline_path if can_inline else issue_path
-        payload = {"body": body}
+        body = format_finding(finding, head_sha=head_sha, main_url=record["main_url"])
+        file_payload = dict(commit_id=head_sha, path=file_path, subject_type="file",
+                            body=marker + _location(finding) + body)
+        payloads = [file_payload]
         if can_inline:
-            payload.update(
-                commit_id=head_sha, path=finding["path"],
-                line=finding["line"], side=finding["side"],
-            )
-        try:
-            destination = github.write("POST", path, payload)
-            if not _url(destination):
-                raise PublicationError("Finding URL was not returned")
-        except PublicationError as error:
-            destination = None
-            if can_inline and not error.ambiguous:
-                try:
-                    destination = github.write("POST", issue_path, {"body": body})
-                    can_inline = False
-                    if not _url(destination):
-                        raise PublicationError("Fallback URL was not returned")
-                except PublicationError:
-                    destination = None
-            if destination is None or not _url(destination):
-                finding["error"] = "The finding write could not be confirmed."
-                errors.append(f"{finding['id']}: publication could not be confirmed.")
-                continue
+            payloads.insert(0, dict(commit_id=head_sha, path=finding["path"],
+                                    line=finding["line"], side=finding["side"], body=marker + body))
+        destination = None
+        for payload in payloads:
+            try:
+                destination = github.write("POST", inline_path, payload)
+                break
+            except PublicationError as error:
+                if error.ambiguous:
+                    break
+        if not _url(destination):
+            finding["error"] = "The finding write could not be confirmed."
+            errors.append(f"{finding['id']}: publication could not be confirmed.")
+            continue
         finding.update(
             url=_url(destination), delivery="new",
-            placement="inline" if can_inline else "conversation",
+            placement=payload.get("subject_type", "inline"),
             source_comment_id=destination.get("id"),
             source_review_id=destination.get("pull_request_review_id"),
             source_head_sha=head_sha,
         )
-        (inline if can_inline else issues).append(destination)
+        inline.append(destination)
     summary = format_review_summary(
-        overview=review_overview(review), head_sha=head_sha, findings=findings,
+        overview=report["assessment"], head_sha=head_sha, findings=findings,
         run_url=run_url, errors=errors, counts_available=not errors,
         checks_url=f"https://github.com/{repository}/pull/{pr_number}/checks",
-        out_of_scope="\n\n".join(
-            review[start:end].strip() for start, end in _out_of_scope_sections(review)
-        ),
+        out_of_scope=format_out_of_scope(report["out_of_scope"]),
     )
     final_body = summary.replace(BOT_MARKER, f"{BOT_MARKER}\n{main_marker}", 1)
-    if (
-        not errors and all(finding.get("url") for finding in findings)
-        and revision is not None and revision[2] == head_sha
-    ):
-        final_body += "\n\n" + revision[0]
+    if not errors and all(finding.get("url") for finding in findings):
+        final_body += "\n\n" + revision
     try:
         github.write("PATCH", f"{prefix}/issues/comments/{main['id']}", {"body": final_body})
     except PublicationError:
         errors.append("The final main comment could not be confirmed.")
     record["complete"] = not errors and all(finding.get("url") for finding in findings)
     return record
-
-
-def publication_check(review: str, record: dict[str, Any]) -> str:
-    """Build the AI Review Summary Check Run report from all final findings."""
-    return complete_review(review, record["findings"]) + "\n"
-
-
-def _identity(value: Any) -> tuple[str, str]:
-    if not isinstance(value, str) or (match := _ID.fullmatch(value.strip())) is None:
-        raise ValueError("invalid final finding ID")
-    category = re.sub(r"\s+", "", match[1]).casefold()
-    severity = {"blocker": "Blocker", "shouldfix": "Should Fix", "nit": "Nit"}[category]
-    return severity.replace(" ", "") + match[2], severity
-
-
-def _valid_body(body: Any) -> bool:
-    return (isinstance(body, str) and bool(body.strip()) and len(body) <= 10_000
-            and not any(ord(char) < 32 and char not in "\n\t" for char in body))
 
 
 def _pages(github: Any, path: str) -> list[dict[str, Any]]:
@@ -437,13 +374,13 @@ def _metadata(item: dict[str, Any], pattern: re.Pattern) -> dict[str, Any] | Non
 
 
 def _existing(
-    finding: dict[str, Any], issues: list[dict[str, Any]], inline: list[dict[str, Any]]
+    finding: dict[str, Any], inline: list[dict[str, Any]]
 ) -> dict[str, Any] | None:
-    for item in [*issues, *inline]:
+    for item in inline:
         metadata = _metadata(item, _FINDING_MARKER)
         if metadata and metadata.get("fingerprint") == finding["fingerprint"] and _url(item):
             return item
-        if item in inline and not metadata and (
+        if "target" not in finding and not metadata and (
             item.get("path") == finding["path"]
             and (item.get("line") or item.get("original_line")) == finding["line"]
             and (item.get("side") or item.get("original_side")) == finding["side"]
@@ -455,35 +392,90 @@ def _existing(
     return None
 
 
+def _root_fingerprint(item: dict, severity: str) -> str | None:
+    """Check the shared requirements for fallback matches among trusted bot comments."""
+    metadata = _metadata(item, _FINDING_MARKER) or {}
+    fingerprint = metadata.get("fingerprint")
+    if (
+        not _url(item) or item.get("in_reply_to_id")
+        or metadata.get("target") or metadata.get("metadata_only")
+        or not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+    ):
+        return None
+    try:
+        original_severity, _ = parse_finding_id(metadata.get("id"))
+    except ValueError:
+        return None
+    return fingerprint if original_severity == severity else None
+
+
+def _prior_discussion(finding: dict, inline: list[dict], reserved: set[str]) -> dict | None:
+    """Verify a proposed repeat against trusted, current inline roots on this PR."""
+    if "target" in finding or finding["side"] != "RIGHT" or not finding["line"]:
+        return None
+    for item in inline:
+        if str(item.get("id")) != finding["prior_comment_id"]:
+            continue
+        if (
+            item.get("subject_type") == "file" or item.get("path") != finding["path"]
+            or item.get("line") != finding["line"] or item.get("side") != finding["side"]
+        ):
+            return None
+        fingerprint = _root_fingerprint(item, finding["severity"])
+        if fingerprint and fingerprint not in reserved:
+            return item
+    return None
+
+
+def _previous_deletion(
+    finding: dict[str, Any], inline: list[dict[str, Any]], reserved: set[str]
+) -> dict[str, Any] | None:
+    """Reuse a unique trusted deletion discussion when its line has left the review patch."""
+    claim = canonical_finding_body(finding["body"])
+    match = None
+    for item in inline:
+        body = item.get("body") or ""
+        if not _PREVIOUS_DELETION.match(body):
+            continue
+        fingerprint = _root_fingerprint(item, finding["severity"])
+        if not fingerprint or canonical_finding_body(body) != claim:
+            continue
+        if match or fingerprint in reserved:
+            return None
+        match = item
+    return match
+
+
 def main() -> None:
     """Publish final findings from the orchestrator report and save publication records."""
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in (
-        "review", "findings", "github-pr-patch", "trusted-bot-logins", "output",
-        "check-output",
-    ):
+    for name in ("report", "github-pr-patch", "trusted-bot-logins", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--pr-change-patch", type=Path)
-    for name in ("head-sha", "run-url", "repository"):
+    for name in ("head-sha", "review-base-sha", "run-url", "repository"):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--pr-number", type=int, required=True)
+    parser.add_argument("--metadata-only", action="store_true")
+    parser.add_argument("--metadata-hash")
     args = parser.parse_args()
-    review = args.review.read_text()
+    report = json.loads(args.report.read_text())
     record = publish_findings(
         github=GitHub(), repository=args.repository, pr_number=args.pr_number,
-        head_sha=args.head_sha, run_url=args.run_url, review=review,
-        structured=json.loads(args.findings.read_text()),
+        head_sha=args.head_sha, run_url=args.run_url, review_base_sha=args.review_base_sha,
+        report=report,
         github_pr_patch=args.github_pr_patch.read_bytes().decode("utf-8", errors="replace"),
         pr_change_patch=(
             args.pr_change_patch.read_bytes().decode("utf-8", errors="replace")
             if args.pr_change_patch else None
         ),
         trusted_bot_logins=json.loads(args.trusted_bot_logins.read_text()),
+        metadata_only=args.metadata_only,
+        metadata_hash=args.metadata_hash,
     )
+    review_events.record("publication", complete=record["complete"])
     args.output.write_text(json.dumps(record, indent=2) + "\n")
     for error in record["errors"]:
         print(f"::warning::{error}")
-    args.check_output.write_text(publication_check(review, record))
 
 
 if __name__ == "__main__":

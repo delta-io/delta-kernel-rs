@@ -1,5 +1,6 @@
 # Testing Omnigent before merge
 
+Use the [reviewer authoring guide](AGENTS.md) to identify which behavior to test.
 Test reviewer changes with a manual `workflow_dispatch` run. Normal PR and `/review` events use
 the default branch's reviewer, so they do not exercise unmerged changes. See the
 [reviewer README](reviewer/README.md) for architecture, input limits and output destinations.
@@ -18,9 +19,14 @@ Choose a fixture that exercises the change:
 - Stack boundaries: a child PR with a known immediate parent; inherited changes must be excluded.
   For ambiguous ancestry, expect resolution to stop before model execution and the Check Run to
   explain the boundary error. The scope unit tests also cover this failure.
-- Truncation: a diff above the candidate's [patch limit](reviewer/README.md#input-limits).
-  Verify the supplied/total byte counts and the main comment's warning; smaller diffs test only
-  the normal path.
+- Patch routing. Start with a large [full patch](reviewer/README.md#input-limits) with a
+  distinctive Unicode tail and a testable contradiction in the description. Check one full
+  code copy per prepared or attempted task and no extra patch. After two eligible small
+  commits, verify the update range and the extra full patch only for Docs. Compare the
+  measured sizes with the fixture and verify the tail and its absence from other tasks in
+  the local routing tests. Rerun unchanged for `metadata_only`, then force `full` at the same
+  head. Compare a real fallback such as a changed base with the forced run. See the
+  [recipient table](reviewer/README.md#how-a-subagent-task-message-is-assembled).
 
 Keep the fixture unchanged if possible: dispatch accepts a PR number and reads its current head
 during input collection. Another review of the same PR can cancel yours across workflow branches.
@@ -106,7 +112,7 @@ Inspect the logs even if the run fails:
 
 - Confirm `workflow_dispatch` and the candidate SHA in the run metadata and checkout log.
 - Confirm the fixture head (`HEAD_SHA` in `Materialize PR source reference`) and selected base
-  (scope-resolution log), and the full or incremental range in the `Review scope:` log. If the
+  (scope-resolution log), and the selected mode in the `Review scope:` log. If the
   fixture moved, assess whether it still exercises the test.
 - For live model tests, confirm `Install Omnigent`, `Validate AI reviewer runtime`, `Run AI review`
   and `Validate review output` all executed successfully. Green runs that skip models, including
@@ -115,14 +121,16 @@ Inspect the logs even if the run fails:
 - On the actual reviewed commit, find the `AI Review Summary` check whose summary links to this
   run. Verify its report or expected diagnostic; a neutral conclusion alone proves neither.
 
-Inspect the main Conversation comment and each finding's inline thread or Conversation fallback.
+Inspect the main Conversation comment and each finding's line or file-level thread.
 Match run URLs, timestamps, commit and comment IDs to this run. Compare the findings with the
 expected result, including fallback behavior and duplicate suppression. The main comment must
 link to confirmed finding comments; check logs for publication errors. See
 [finding publication](reviewer/README.md#finding-comments-and-confirmed-comment-urls).
 
 Output validation alone does not prove full input coverage or completion of every reviewer.
-Inspect any completion or coverage records the candidate emits.
+Open the Actions run summary. Compare the mode, deciding reason, revisions, task sizes and
+dispatch attempts with the fixture. Check the published assessment for missed coverage.
+A retry adds a send. An absent result remains unknown.
 
 Record the candidate SHA, actual reviewed head/base and scope, run and comment links, results and
 untested paths in the PR description. Distinguish live execution from replay. If the candidate

@@ -16,8 +16,11 @@ use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::{ColumnMappingMode, TableFeature};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
+use rstest::rstest;
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    column_mapping_fixtures as fixtures, create_table_and_load_snapshot, test_table_setup,
+    TransactionTestHelper, column_mapping_fixtures as fixtures, create_table_and_load_snapshot,
+    test_all_txn_modes, test_table_setup,
 };
 
 use super::simple_schema;
@@ -137,14 +140,17 @@ pub(super) fn assert_column_mapping_config(snapshot: &Snapshot, expected_mode: C
     }
 }
 
-#[test]
-fn test_create_table_with_column_mapping_name_mode() -> delta_kernel::Result<()> {
+#[apply(test_all_txn_modes)]
+fn test_create_table_with_column_mapping_name_mode(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = simple_schema()?;
 
     // Create table and load snapshot (this validates column mapping annotations on read)
     let snapshot = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema,
         engine.as_ref(),
@@ -170,14 +176,17 @@ fn test_create_table_with_column_mapping_name_mode() -> delta_kernel::Result<()>
     Ok(())
 }
 
-#[test]
-fn test_create_table_with_column_mapping_id_mode() -> delta_kernel::Result<()> {
+#[apply(test_all_txn_modes)]
+fn test_create_table_with_column_mapping_id_mode(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! { nullable "id": INTEGER };
 
     // Create table and load snapshot (validates column mapping on read)
     let snapshot = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema,
         engine.as_ref(),
@@ -196,14 +205,17 @@ fn test_create_table_with_column_mapping_id_mode() -> delta_kernel::Result<()> {
     Ok(())
 }
 
-#[test]
-fn test_column_mapping_mode_none_no_annotations() -> delta_kernel::Result<()> {
+#[apply(test_all_txn_modes)]
+fn test_column_mapping_mode_none_no_annotations(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = simple_schema()?;
 
     // Create table WITHOUT column mapping and load snapshot
-    let snapshot = create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[])?;
+    let snapshot =
+        create_table_and_load_snapshot(&helper, &table_path, schema, engine.as_ref(), &[])?;
 
     // Verify protocol does NOT have columnMapping feature
     assert!(
@@ -228,20 +240,28 @@ fn test_column_mapping_mode_none_no_annotations() -> delta_kernel::Result<()> {
 /// Test: setting `delta.feature.columnMapping=supported` without a mode means the feature
 /// is in the protocol but column mapping is not active (mode resolves to `None`).
 /// The schema should NOT have column mapping IDs or physical names.
-#[test]
-fn test_column_mapping_feature_only_without_mode() -> delta_kernel::Result<()> {
+#[apply(test_all_txn_modes)]
+fn test_column_mapping_feature_only_without_mode(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = simple_schema()?;
 
     // Create table with ONLY the feature flag, no delta.columnMapping.mode
-    let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .with_table_properties([("delta.feature.columnMapping", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true)
+            .with_table_properties([("delta.feature.columnMapping", "supported")]),
+        engine.as_ref(),
+    )?;
+    let post = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    assert_eq!(post.table_configuration(), snapshot.table_configuration());
 
     // Feature IS in the protocol (the feature signal put it there)
     assert!(
@@ -257,16 +277,18 @@ fn test_column_mapping_feature_only_without_mode() -> delta_kernel::Result<()> {
     Ok(())
 }
 
-#[test]
-fn test_column_mapping_invalid_mode_rejected() {
+#[apply(test_all_txn_modes)]
+fn test_column_mapping_invalid_mode_rejected(helper: impl TransactionTestHelper) {
     let (_temp_dir, table_path, engine) = test_table_setup().unwrap();
 
     let schema = schema_ref! { nullable "id": INTEGER };
 
     // Try to create table with invalid column mapping mode
-    let result = create_table(&table_path, schema, "Test/1.0", true)
-        .with_table_properties([("delta.columnMapping.mode", "invalid")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+    let result = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true)
+            .with_table_properties([("delta.columnMapping.mode", "invalid")]),
+        engine.as_ref(),
+    );
 
     assert!(result.is_err());
     assert!(
@@ -282,8 +304,9 @@ fn test_column_mapping_invalid_mode_rejected() {
 /// schema carries: a new table has no prior schema, so the annotations are newly introduced and
 /// dropped (matching delta-spark's `dropColumnMappingMetadata`), leaving a clean persisted schema
 /// rather than a self-inconsistent table. Parametrized over each detected key.
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 fn test_create_table_strips_stale_column_mapping_when_disabled(
+    helper: impl TransactionTestHelper,
     #[values(
         ColumnMetadataKey::ColumnMappingId,
         ColumnMetadataKey::ColumnMappingPhysicalName,
@@ -302,7 +325,8 @@ fn test_create_table_strips_stale_column_mapping_when_disabled(
     };
 
     // No column mapping mode set -> mode resolves to None -> the stray annotation is stripped.
-    let snapshot = create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[])?;
+    let snapshot =
+        create_table_and_load_snapshot(&helper, &table_path, schema, engine.as_ref(), &[])?;
 
     // Mode is None and the persisted schema carries no residual column-mapping metadata.
     assert_column_mapping_config(&snapshot, ColumnMappingMode::None);
@@ -318,11 +342,12 @@ fn test_create_table_strips_stale_column_mapping_when_disabled(
 /// The strip is `None`-mode-only. With column mapping enabled (`id` / `name`) a field's
 /// pre-populated annotations are preserved (delta-spark's `assignColumnIdAndPhysicalName` keeps
 /// existing ids); only `None` mode drops them.
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[case::none(ColumnMappingMode::None, &[], false)]
 #[case::id(ColumnMappingMode::Id, &[("delta.columnMapping.mode", "id")], true)]
 #[case::name(ColumnMappingMode::Name, &[("delta.columnMapping.mode", "name")], true)]
 fn test_create_table_column_mapping_strip_is_none_mode_only(
+    helper: impl TransactionTestHelper,
     #[case] expected_mode: ColumnMappingMode,
     #[case] properties: &[(&str, &str)],
     #[case] annotation_kept: bool,
@@ -335,7 +360,7 @@ fn test_create_table_column_mapping_strip_is_none_mode_only(
     };
 
     let snapshot =
-        create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), properties)?;
+        create_table_and_load_snapshot(&helper, &table_path, schema, engine.as_ref(), properties)?;
 
     assert_column_mapping_config(&snapshot, expected_mode);
     let value = snapshot.schema().field("value").unwrap().clone();
@@ -349,28 +374,35 @@ fn test_create_table_column_mapping_strip_is_none_mode_only(
 
 /// Test cases for clustering columns with column mapping enabled.
 /// Each case specifies: (logical_column_names, description)
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[case::single_column(&["id"], "single clustering column")]
 #[case::multiple_columns(&["id", "value"], "multiple clustering columns")]
 #[test]
 fn test_create_clustered_table_with_column_mapping(
+    helper: impl TransactionTestHelper,
     #[case] clustering_cols: &[&str],
     #[case] description: &str,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = simple_schema()?;
 
     // Create clustered table with column mapping enabled
-    let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .with_table_properties([("delta.columnMapping.mode", "name")])
-        .with_data_layout(DataLayout::clustered(clustering_cols.iter().copied()))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true)
+            .with_table_properties([("delta.columnMapping.mode", "name")])
+            .with_data_layout(DataLayout::clustered(clustering_cols.iter().copied())),
+        engine.as_ref(),
+    )?;
+    let post = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
 
     // Load snapshot (validates column mapping annotations on read)
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    assert_eq!(post.table_configuration(), snapshot.table_configuration());
 
     // Verify column mapping configuration
     assert_column_mapping_config(&snapshot, ColumnMappingMode::Name);
@@ -407,8 +439,10 @@ fn test_create_clustered_table_with_column_mapping(
     Ok(())
 }
 
-#[test]
-fn test_column_mapping_nested_schema() -> delta_kernel::Result<()> {
+#[apply(test_all_txn_modes)]
+fn test_column_mapping_nested_schema(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Create nested schema
@@ -422,6 +456,7 @@ fn test_column_mapping_nested_schema() -> delta_kernel::Result<()> {
 
     // Create table and load snapshot (validates column mapping for nested schema on read)
     let snapshot = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema,
         engine.as_ref(),
@@ -466,8 +501,10 @@ fn test_column_mapping_nested_schema() -> delta_kernel::Result<()> {
 
 /// E2E test: create a table with column mapping on a schema containing map and array types,
 /// then read it back via snapshot and verify column mapping metadata survives the roundtrip.
-#[test]
-fn test_column_mapping_schema_with_maps_and_arrays() -> delta_kernel::Result<()> {
+#[apply(test_all_txn_modes)]
+fn test_column_mapping_schema_with_maps_and_arrays(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Schema:
@@ -491,6 +528,7 @@ fn test_column_mapping_schema_with_maps_and_arrays() -> delta_kernel::Result<()>
     // that all fields (including map key/value, array element, and nested structs)
     // have valid column mapping metadata.
     let snapshot = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema.clone(),
         engine.as_ref(),
@@ -522,7 +560,7 @@ fn clustering_cm_test_schema() -> Arc<StructType> {
     }
 }
 
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[case::top_level_cm_none(vec![vec!["id"]], "none")]
 #[case::top_level_cm_name(vec![vec!["id"]], "name")]
 #[case::top_level_cm_id(vec![vec!["id"]], "id")]
@@ -534,9 +572,11 @@ fn clustering_cm_test_schema() -> Arc<StructType> {
 #[case::mixed_cm_id(vec![vec!["id"], vec!["name"], vec!["address", "city"], vec!["address", "zip"], vec!["l1", "l2", "l3", "l4", "value"]], "id")]
 #[test]
 fn test_create_clustered_table_nested_with_column_mapping(
+    helper: impl TransactionTestHelper,
     #[case] col_paths: Vec<Vec<&str>>,
     #[case] cm_mode: &str,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     use delta_kernel::expressions::ColumnName;
 
     let (_temp_dir, table_path, engine) = test_table_setup()?;
@@ -546,16 +586,21 @@ fn test_create_clustered_table_nested_with_column_mapping(
         .map(|p| ColumnName::new(p.iter().copied()))
         .collect();
 
-    let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .with_table_properties([("delta.columnMapping.mode", cm_mode)])
-        .with_data_layout(DataLayout::Clustered {
-            columns: expected_cols.clone(),
-        })
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true)
+            .with_table_properties([("delta.columnMapping.mode", cm_mode)])
+            .with_data_layout(DataLayout::Clustered {
+                columns: expected_cols.clone(),
+            }),
+        engine.as_ref(),
+    )?;
+    let post = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    assert_eq!(post.table_configuration(), snapshot.table_configuration());
 
     let table_configuration = snapshot.table_configuration();
     assert!(
@@ -601,23 +646,30 @@ fn test_create_clustered_table_nested_with_column_mapping(
     Ok(())
 }
 
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[case::single_column(&["id"])]
 #[case::multiple_columns(&["id", "date"])]
 fn test_partitioned_table_stores_logical_column_names_with_column_mapping(
+    helper: impl TransactionTestHelper,
     #[case] partition_cols: &[&str],
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = super::partition_test_schema()?;
 
-    let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .with_table_properties([("delta.columnMapping.mode", "name")])
-        .with_data_layout(DataLayout::partitioned(partition_cols.iter().copied()))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true)
+            .with_table_properties([("delta.columnMapping.mode", "name")])
+            .with_data_layout(DataLayout::partitioned(partition_cols.iter().copied())),
+        engine.as_ref(),
+    )?;
+    let post = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    assert_eq!(post.table_configuration(), snapshot.table_configuration());
 
     assert_column_mapping_config(&snapshot, ColumnMappingMode::Name);
 
@@ -666,25 +718,31 @@ fn test_partitioned_table_stores_logical_column_names_with_column_mapping(
 ///
 /// - **accept**: same leaf physical name under two different parent structs.
 /// - **reject**: two siblings inside `struct -> map -> array -> struct` share same physical name.
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[case::accept(fixtures::same_leaf_phy_name_under_different_parents(), None)]
 #[case::reject(
     fixtures::nested_field_with_same_phy_path(),
     Some("Duplicate `delta.columnMapping.physicalName`")
 )]
 fn test_create_table_dup_physical_name(
+    helper: impl TransactionTestHelper,
     #[case] schema: StructType,
     #[case] expected_error_substring: Option<&str>,
     #[values("name", "id")] cm_mode: &str,
 ) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let result = create_table(&table_path, Arc::new(schema), "Test/1.0", true)
-        .with_table_properties([("delta.columnMapping.mode", cm_mode)])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+    let result = helper.build_txn(
+        create_table(&table_path, Arc::new(schema), "Test/1.0", true)
+            .with_table_properties([("delta.columnMapping.mode", cm_mode)]),
+        engine.as_ref(),
+    );
 
     match expected_error_substring {
         None => {
-            let _commit = result?.commit(engine.as_ref())?;
+            helper
+                .commit(result?, engine.as_ref(), &FileSystemCommitter, &state)?
+                .unwrap_post_commit_snapshot();
         }
         Some(substr) => {
             let msg = result
@@ -708,7 +766,7 @@ fn test_create_table_dup_physical_name(
 /// verbatim, a lone `id` keeps its value and gets a generated `col-<uuid>` physical name, and
 /// a lone `physicalName` is kept while an id is allocated. `assert_column_mapping_config` also
 /// pins `maxColumnId` to the largest reachable id.
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[case::complete(
     fixtures::cm_field("f", 5, "phys-f", DataType::INTEGER),
     Some(5),
@@ -721,6 +779,7 @@ fn test_create_table_dup_physical_name(
     Some("user-supplied")
 )]
 fn test_create_table_preserves_or_fills_cm_metadata(
+    helper: impl TransactionTestHelper,
     #[case] field: StructField,
     #[case] expected_id: Option<i64>,
     #[case] expected_physical: Option<&str>,
@@ -729,6 +788,7 @@ fn test_create_table_preserves_or_fills_cm_metadata(
     let schema = schema_ref! { (field) };
 
     let snapshot = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema,
         engine.as_ref(),
@@ -762,8 +822,10 @@ fn test_create_table_preserves_or_fills_cm_metadata(
 /// Sparse preserved ids (1, 5, 100) seed assignment: bare fields get ids strictly above the
 /// preserved max, in field order, and `maxColumnId` (checked by `assert_column_mapping_config`)
 /// lands on the largest assigned id.
-#[test]
-fn test_create_table_sparse_preserved_ids_seed_assignment() -> delta_kernel::Result<()> {
+#[apply(test_all_txn_modes)]
+fn test_create_table_sparse_preserved_ids_seed_assignment(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = schema_ref! {
@@ -776,6 +838,7 @@ fn test_create_table_sparse_preserved_ids_seed_assignment() -> delta_kernel::Res
     };
 
     let snapshot = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema,
         engine.as_ref(),
@@ -807,8 +870,10 @@ fn test_create_table_sparse_preserved_ids_seed_assignment() -> delta_kernel::Res
 
 /// Preserved CM metadata under a nested struct is kept verbatim; bare fields elsewhere are
 /// assigned ids strictly above the nested preserved max, in field order.
-#[test]
-fn test_create_table_preserves_preexisting_metadata_in_nested_types() -> delta_kernel::Result<()> {
+#[apply(test_all_txn_modes)]
+fn test_create_table_preserves_preexisting_metadata_in_nested_types(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Nested struct with one fully-annotated leaf preserved at id=42.
@@ -820,6 +885,7 @@ fn test_create_table_preserves_preexisting_metadata_in_nested_types() -> delta_k
     };
 
     let snapshot = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema,
         engine.as_ref(),

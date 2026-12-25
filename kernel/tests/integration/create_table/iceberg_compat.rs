@@ -1,6 +1,5 @@
 //! IcebergCompat integration tests for the CreateTable API.
 
-use delta_kernel::KernelResult;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, StructField, schema, schema_ref,
@@ -8,9 +7,14 @@ use delta_kernel::schema::{
 use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::{ColumnMappingMode, TableFeature};
 use delta_kernel::transaction::create_table::create_table;
+use delta_kernel::{DeltaErrorCondition, KernelResult};
 use rstest::rstest;
 use serde_json::json;
-use test_utils::{assert_result_error_with_message, test_table_setup};
+use test_utils::rstest_reuse::apply;
+use test_utils::{
+    TransactionTestHelper, assert_result_delta_error, assert_result_error_with_message,
+    test_all_txn_modes, test_table_setup,
+};
 
 /// V3 create-table negative paths: enabling V3 alongside an incompatible property must fail at
 /// `.build(...)` with a clear error.
@@ -22,14 +26,14 @@ use test_utils::{assert_result_error_with_message, test_table_setup};
 /// `delta.enableIcebergCompatV1` as `recognized(...)`, which CREATE TABLE does not accept. Keep it
 /// here so that in the future when we support that property for create table, we will remember to
 /// update this test.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::cm_mode_none(
     &[("delta.columnMapping.mode", "none")],
     "to be 'name' or 'id', got 'none'",
 )]
 #[case::row_tracking_disabled(
     &[("delta.enableRowTracking", "false")],
-    "to be 'true', got 'false'",
+    "requires table property 'delta.enableRowTracking' to be set to 'true'",
 )]
 #[case::iceberg_compat_v1_active(
     &[("delta.enableIcebergCompatV1", "true")],
@@ -37,9 +41,10 @@ use test_utils::{assert_result_error_with_message, test_table_setup};
 )]
 #[case::iceberg_compat_v2_active(
     &[("delta.enableIcebergCompatV2", "true")],
-    "IcebergCompatV2 cannot be enabled together with 'delta.enableIcebergCompatV3'",
+    "Only one IcebergCompat version can be enabled",
 )]
 fn v3_create_table_rejects_incompatible_props(
+    helper: impl TransactionTestHelper,
     #[case] extra_props: &[(&str, &str)],
     #[case] err_substring: &str,
 ) -> KernelResult<()> {
@@ -47,9 +52,12 @@ fn v3_create_table_rejects_incompatible_props(
     let mut props: Vec<(&str, &str)> = vec![("delta.enableIcebergCompatV3", "true")];
     props.extend_from_slice(extra_props);
 
-    let err = create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
-        .with_table_properties(props)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+    let err = helper
+        .build_txn(
+            create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
+                .with_table_properties(props),
+            engine.as_ref(),
+        )
         .unwrap_err()
         .to_string();
     assert!(
@@ -63,7 +71,7 @@ fn v3_create_table_rejects_incompatible_props(
 /// allowlist (delta-spark cannot consume a void column), so enabling V3 alongside a void column
 /// must fail at `.build(...)` regardless of where the void sits. `create_table` itself does not
 /// reject void placements, so the V3 allowlist (#2587) is the sole rejection point here.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::top_level(StructField::nullable("maybe", DataType::VOID))]
 #[case::in_struct(StructField::nullable(
     "s",
@@ -74,20 +82,26 @@ fn v3_create_table_rejects_incompatible_props(
     "m",
     MapType::new(DataType::STRING, DataType::VOID, true),
 ))]
-fn v3_create_table_rejects_void_column(#[case] void_field: StructField) -> KernelResult<()> {
+fn v3_create_table_rejects_void_column(
+    helper: impl TransactionTestHelper,
+    #[case] void_field: StructField,
+) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! {
         nullable "id": LONG,
         (void_field),
     };
 
-    let err = create_table(&table_path, schema, "Test/1.0", true)
-        .with_table_properties([("delta.enableIcebergCompatV3", "true")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+    let err = helper
+        .build_txn(
+            create_table(&table_path, schema, "Test/1.0", true)
+                .with_table_properties([("delta.enableIcebergCompatV3", "true")]),
+            engine.as_ref(),
+        )
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("does not support type at column") && err.contains("(void)"),
+        err.contains("does not support the data type") && err.contains("void"),
         "expected V3 allowlist rejection of the void column, got: {err}",
     );
     Ok(())
@@ -95,8 +109,9 @@ fn v3_create_table_rejects_void_column(#[case] void_field: StructField) -> Kerne
 
 /// IcebergV3 has no interval type, so icebergCompatV3 omits intervals from
 /// its type allowlist. Enabling V3 alongside an interval column must fail at `.build(...)`.
-#[rstest]
+#[apply(test_all_txn_modes)]
 fn v3_create_table_rejects_interval_column(
+    helper: impl TransactionTestHelper,
     #[values(DataType::INTERVAL_YEAR_MONTH, DataType::INTERVAL_DAY_TIME)] interval: DataType,
     #[values(false, true)] nested: bool,
 ) -> KernelResult<()> {
@@ -111,13 +126,16 @@ fn v3_create_table_rejects_interval_column(
         (interval_field),
     };
 
-    let err = create_table(&table_path, schema, "Test/1.0", true)
-        .with_table_properties([("delta.enableIcebergCompatV3", "true")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+    let err = helper
+        .build_txn(
+            create_table(&table_path, schema, "Test/1.0", true)
+                .with_table_properties([("delta.enableIcebergCompatV3", "true")]),
+            engine.as_ref(),
+        )
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("does not support type at column"),
+        err.contains("does not support the data type"),
         "expected V3 allowlist rejection of the interval column, got: {err}",
     );
     Ok(())
@@ -126,17 +144,21 @@ fn v3_create_table_rejects_interval_column(
 /// TODO(#3769): Stricter than the spec, which only requires column mapping to be supported when
 /// IcebergCompatV3 is supported. CREATE runs the write path checks, which require the
 /// requirements of every listed writer feature to hold.
-#[test]
-fn v3_supported_but_not_enabled_requires_column_mapping() -> KernelResult<()> {
+#[apply(test_all_txn_modes)]
+fn v3_supported_but_not_enabled_requires_column_mapping(
+    helper: impl TransactionTestHelper,
+) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! {
         nullable "data": { INTEGER => nullable [nullable INTEGER] },
     };
 
     assert_result_error_with_message(
-        create_table(&table_path, schema, "Test/1.0", true)
-            .with_table_properties([("delta.feature.icebergCompatV3", "supported")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new())),
+        helper.build_txn(
+            create_table(&table_path, schema, "Test/1.0", true)
+                .with_table_properties([("delta.feature.icebergCompatV3", "supported")]),
+            engine.as_ref(),
+        ),
         "Feature 'icebergCompatV3' requires 'columnMapping' to be enabled",
     );
     Ok(())
@@ -146,19 +168,27 @@ fn v3_supported_but_not_enabled_requires_column_mapping() -> KernelResult<()> {
 /// loadable table that lists IcebergCompatV2 + ColumnMapping, defaults column mapping to `name`,
 /// and — critically — assigns `delta.columnMapping.nested.ids` to a Map column (regression guard
 /// for the nested-id gate that previously keyed only on V3).
-#[test]
-fn v2_create_table_enables_column_mapping_and_nested_ids() -> delta_kernel::Result<()> {
+#[apply(test_all_txn_modes)]
+fn v2_create_table_enables_column_mapping_and_nested_ids(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! {
         nullable "id": LONG,
         nullable "data": { STRING => nullable [nullable INTEGER] },
     };
 
-    let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .with_table_properties([("delta.enableIcebergCompatV2", "true")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+    let txn = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true)
+            .with_table_properties([("delta.enableIcebergCompatV2", "true")]),
+        engine.as_ref(),
+    )?;
+    let post = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_post_commit_snapshot();
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(post.table_configuration(), snapshot.table_configuration());
 
     // 1. IcebergCompatV2 and ColumnMapping are in the protocol; V2 did not pull in RowTracking.
     let writer_features = snapshot
@@ -195,41 +225,51 @@ fn v2_create_table_enables_column_mapping_and_nested_ids() -> delta_kernel::Resu
     Ok(())
 }
 
-#[test]
-fn v2_create_table_rejects_active_deletion_vectors() -> KernelResult<()> {
+#[apply(test_all_txn_modes)]
+fn v2_create_table_rejects_active_deletion_vectors(
+    helper: impl TransactionTestHelper,
+) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    let err = create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
-        .with_table_properties([
-            ("delta.enableIcebergCompatV2", "true"),
-            ("delta.enableDeletionVectors", "true"),
-        ])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("IcebergCompatV2") && err.contains("delta.enableDeletionVectors"),
-        "expected V2/deletion-vector conflict, got: {err}",
+    let result = helper.build_txn(
+        create_table(&table_path, super::simple_schema()?, "Test/1.0", true).with_table_properties(
+            [
+                ("delta.enableIcebergCompatV2", "true"),
+                ("delta.enableDeletionVectors", "true"),
+            ],
+        ),
+        engine.as_ref(),
+    );
+    assert_result_delta_error(
+        result,
+        DeltaErrorCondition::DeltaIcebergCompatViolationDeletionVectorsShouldBeDisabled,
     );
     Ok(())
 }
 
-#[test]
-fn v2_create_table_allows_supported_inactive_deletion_vectors() -> KernelResult<()> {
+#[apply(test_all_txn_modes)]
+fn v2_create_table_allows_supported_inactive_deletion_vectors(
+    helper: impl TransactionTestHelper,
+) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
-        .with_table_properties([
-            ("delta.enableIcebergCompatV2", "true"),
-            ("delta.feature.deletionVectors", "supported"),
-        ])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+    helper
+        .build_txn(
+            create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
+                .with_table_properties([
+                    ("delta.enableIcebergCompatV2", "true"),
+                    ("delta.feature.deletionVectors", "supported"),
+                ]),
+            engine.as_ref(),
+        )
         .unwrap();
     Ok(())
 }
 
-#[test]
-fn v2_create_table_rejects_unsupported_type_change() -> KernelResult<()> {
+#[apply(test_all_txn_modes)]
+fn v2_create_table_rejects_unsupported_type_change(
+    helper: impl TransactionTestHelper,
+) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let widened = StructField::nullable("value", DataType::DOUBLE).add_metadata([(
         ColumnMetadataKey::TypeChanges.as_ref(),
@@ -241,16 +281,17 @@ fn v2_create_table_rejects_unsupported_type_change() -> KernelResult<()> {
     )]);
     let schema = schema_ref! { (widened) };
 
-    let result = create_table(&table_path, schema, "Test/1.0", true)
-        .with_table_properties([
+    let result = helper.build_txn(
+        create_table(&table_path, schema, "Test/1.0", true).with_table_properties([
             ("delta.enableIcebergCompatV2", "true"),
             ("delta.enableTypeWidening", "true"),
-        ])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        ]),
+        engine.as_ref(),
+    );
     let err = result.expect_err("V2 CREATE should reject the type change");
     assert!(
         err.to_string()
-            .contains("icebergCompatV2 does not support type change"),
+            .contains("IcebergCompatV2 is incompatible with a type change"),
         "unexpected error: {err}",
     );
     Ok(())

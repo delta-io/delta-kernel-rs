@@ -8,7 +8,7 @@ use delta_kernel::committer::{
     merge_published_and_ratified_commits,
 };
 #[cfg(feature = "declarative-plans")]
-use delta_kernel::plans::{PlanExecutor, RelationRef};
+use delta_kernel::plans::RelationRef;
 use delta_kernel::{
     Engine, FileMeta, FilteredEngineData, KernelError as DeltaError, KernelResult,
     KernelResultIterator, WinningCommit, WinningCommits,
@@ -217,7 +217,7 @@ impl<C: UpdateTableClient + LoadTableClient> UCCommitter<C> {
         );
         self.validate_catalog_managed_state(&commit_metadata)?;
         Self::validate_no_alter_table_changes(&commit_metadata)?;
-        let staged_commit_path = commit_metadata.staged_commit_path()?;
+        let staged_commit_path = commit_metadata.generate_staged_commit_path()?;
         let committed = write(&staged_commit_path)?;
         debug!("wrote staged commit file: {:?}", committed);
 
@@ -302,17 +302,18 @@ impl<C: UpdateTableClient + LoadTableClient + 'static> Committer for UCCommitter
     #[cfg(feature = "declarative-plans")]
     fn commit_declarative(
         &self,
-        executor: &dyn PlanExecutor,
+        engine: &dyn Engine,
         actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         commit_metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse> {
+        let executor = engine.require_plan_executor()?;
         if commit_metadata.version() == 0 {
             return self.commit_version_0(&commit_metadata, |path| {
-                write_commit_json_declarative(executor, actions, path.clone())
+                write_commit_json_declarative(executor.as_ref(), actions, path.clone())
             });
         }
         self.commit_version_non_zero(commit_metadata, |path| {
-            write_commit_json_declarative(executor, actions, path.clone())
+            write_commit_json_declarative(executor.as_ref(), actions, path.clone())
         })
     }
 
@@ -460,6 +461,8 @@ mod tests {
     use delta_kernel::arrow::array::{Array, RecordBatch, StringArray};
     use delta_kernel::committer::{CatalogCommit, CommitMetadata};
     use delta_kernel::engine::CountingEngine;
+    #[cfg(feature = "declarative-plans")]
+    use delta_kernel::engine::DelegatingEngine;
     use delta_kernel::engine::arrow_data::ArrowEngineData;
     use delta_kernel::engine::sync::SyncEngine;
     #[cfg(feature = "declarative-plans")]
@@ -690,13 +693,41 @@ mod tests {
                         executor.execute_and_retain(&format!("actions-{i}"), source)
                     })
                     .collect::<delta_kernel::KernelResult<Vec<_>>>()?;
+                let commit_engine = DelegatingEngine::new(Arc::new(SyncEngine::new()))
+                    .with_storage_handler(engine.storage_handler())
+                    .with_plan_executor(Arc::new(executor));
                 committer.commit_declarative(
-                    &executor,
+                    &commit_engine,
                     Box::new(actions.into_iter()),
                     commit_metadata,
                 )
             }
         }
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    fn declarative_commit_without_an_engine_executor_has_no_side_effects(
+        #[values(0, 1)] version: Version,
+    ) {
+        let table_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(table_dir.path()).unwrap();
+        let committer = test_committer();
+        let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
+        let error = committer
+            .commit_declarative(
+                &engine,
+                Box::new(std::iter::empty()),
+                catalog_managed_commit_metadata(table_root, version),
+            )
+            .unwrap_err();
+
+        assert!(matches!(
+            error.without_backtrace(),
+            DeltaError::Unsupported(_)
+        ));
+        assert!(committer.table_client.requests.lock().unwrap().is_empty());
+        assert_eq!(fs::read_dir(table_dir.path()).unwrap().count(), 0);
     }
 
     #[rstest]
@@ -911,7 +942,9 @@ mod tests {
     #[rstest]
     #[case::empty(vec![], vec![], "No table version found")]
     #[case::missing_start(vec![], vec![3], "Start version 1 is not available")]
-    #[case::missing_middle(vec![1], vec![3], "Table version 2 is missing")]
+    #[case::missing_middle(
+        vec![1], vec![3], "Expected commit version 2, but the next available commit is 3."
+    )]
     #[case::missing_end(vec![1], vec![], "Table version 2 is missing")]
     #[tokio::test(flavor = "multi_thread")]
     async fn missing_published_history_is_not_relisted(

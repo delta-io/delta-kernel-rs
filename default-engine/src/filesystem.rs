@@ -324,14 +324,16 @@ mod tests {
     use std::ops::Range;
     use std::time::Duration;
 
+    use delta_kernel::committer::FileSystemCommitter;
     use delta_kernel::object_store::ObjectStore as _;
     use delta_kernel::object_store::local::LocalFileSystem;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::schema::schema_ref;
+    use delta_kernel::transaction::create_table::create_table;
     use delta_kernel::{Engine as _, Snapshot};
     use delta_kernel_default_engine_test_utils::current_time_duration;
     use itertools::Itertools;
-    use test_utils::{create_table_and_load_snapshot, delta_path_for_version};
+    use test_utils::delta_path_for_version;
 
     use super::*;
     use crate::DefaultEngineBuilder;
@@ -935,13 +937,17 @@ mod tests {
         #[values("s3://bucket/table/", "s3://bucket/t%61ble/")] table_root: &str,
     ) {
         let engine = DefaultEngineBuilder::new(Arc::new(InMemory::new())).build();
-        let created = create_table_and_load_snapshot(
+        let created = create_table(
             "s3://bucket/table/",
             schema_ref! { nullable "id": LONG },
-            &engine,
-            &[],
+            "test",
+            true, /* data_change */
         )
-        .unwrap();
+        .build(&engine)
+        .unwrap()
+        .commit(&engine, &FileSystemCommitter)
+        .unwrap()
+        .unwrap_post_commit_snapshot();
 
         let loaded = Snapshot::builder_for(table_root).build(&engine).unwrap();
         assert_eq!(loaded.version(), created.version());

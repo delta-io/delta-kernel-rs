@@ -32,6 +32,9 @@ pub struct KernelErrorInfo {
     /// Each entry uses the source's `Display` output. A [`KernelError::Backtraced`] source
     /// includes its own backtrace and is followed by its inner error, so messages can repeat.
     pub sources: FfiSlice<KernelStringSlice>,
+    /// Named fields for this error code, borrowed for the callback. For
+    /// [`FFIKernelError::CommitVersionGap`], `expected` and `observed` are decimal u64 values.
+    pub parameters: FfiStringMap,
 }
 
 /// Delta catalog condition and diagnostic details.
@@ -111,8 +114,21 @@ impl ErrorAllocators {
             .iter()
             .map(|source| kernel_string_slice!(source))
             .collect();
+        let versions = match error.without_backtrace() {
+            KernelError::CommitVersionGap { expected, observed } => {
+                Some((expected.to_string(), observed.to_string()))
+            }
+            _ => None,
+        };
+        let parameters = versions.as_ref().map(|(expected, observed)| {
+            [("expected", expected), ("observed", observed)].map(|(key, value)| FfiStringMapEntry {
+                key: kernel_string_slice!(key),
+                value: kernel_string_slice!(value),
+            })
+        });
         let descriptor = KernelErrorInfo {
-            code: error.into(),
+            code: (&error).into(),
+            parameters: unsafe { FfiSlice::new_unsafe(parameters.as_slice().as_flattened()) },
             message: kernel_string_slice!(message),
             sources: unsafe { FfiSlice::new_unsafe(&source_slices) },
         };
@@ -229,15 +245,21 @@ mod tests {
             .iter()
             .map(|source| unsafe { source.try_to_string().unwrap() })
             .collect();
-        unsafe {
-            capture(
-                context,
-                vec![
-                    ("code".into(), format!("{:?}", error.code)),
-                    ("message".into(), error.message.try_to_string().unwrap()),
-                ],
-            )
+        let mut fields = vec![
+            ("code".into(), format!("{:?}", error.code)),
+            ("message".into(), unsafe {
+                error.message.try_to_string().unwrap()
+            }),
+        ];
+        for parameter in unsafe { error.parameters.try_as_slice().unwrap() } {
+            fields.push(unsafe {
+                (
+                    parameter.key.try_to_string().unwrap(),
+                    parameter.value.try_to_string().unwrap(),
+                )
+            });
         }
+        unsafe { capture(context, fields) }
     }
 
     unsafe extern "C" fn delta(context: *mut c_void, error: *const DeltaErrorInfo) -> *mut c_void {
@@ -275,6 +297,37 @@ mod tests {
             .map(|source| unsafe { source.try_to_string().unwrap() })
             .collect();
         unsafe { capture(context, fields) }
+    }
+
+    #[rstest]
+    fn commit_gap_parameters_survive_backtrace_wrapping(#[values(false, true)] wrapped: bool) {
+        let gap = KernelError::CommitVersionGap {
+            expected: 2,
+            observed: u64::MAX,
+        };
+        let error = if wrapped {
+            KernelError::Backtraced {
+                source: Box::new(gap),
+                backtrace: Box::new(Backtrace::disabled()),
+            }
+        } else {
+            gap
+        };
+        let mut output = Capture::default();
+        let allocators = ErrorAllocators {
+            context: std::ptr::from_mut(&mut output).cast(),
+            allocate_kernel_error: kernel,
+            allocate_delta_error: delta,
+        };
+        unsafe { allocators.allocate_kernel_error(error) };
+        assert_eq!(output.fields[0], ("code".into(), "CommitVersionGap".into()));
+        assert_eq!(
+            output.fields[2..],
+            [
+                ("expected".into(), "2".into()),
+                ("observed".into(), u64::MAX.to_string())
+            ]
+        );
     }
 
     struct AllocationOnlyEngine {

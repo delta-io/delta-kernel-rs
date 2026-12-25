@@ -176,13 +176,12 @@ impl<'a> StatsSchemaBuilder<'a> {
 
     /// Sets the columns whose min/max bounds appear in `statsWithCollation`, by collation
     /// identifier. Only non-partition STRING columns outside File columns that record bounds
-    /// appear, whatever the table's stats-column properties select. `None`, the default, adds no
-    /// bounds.
+    /// appear, whatever the table's stats-column properties select. By default, no bounds appear.
     pub(crate) fn with_collation_stats(
         mut self,
-        physical_columns: Option<&'a BTreeMap<String, Vec<ColumnName>>>,
+        physical_columns: &'a BTreeMap<String, Vec<ColumnName>>,
     ) -> Self {
-        self.collation_stats = physical_columns;
+        self.collation_stats = Some(physical_columns);
         self
     }
 
@@ -234,59 +233,12 @@ impl<'a> StatsSchemaBuilder<'a> {
             self.required_physical_columns,
             self.requested_physical_columns,
         )?;
-        if let Some(collation_stats) = self.collation_stats_field(&physical_data_schema, &config)? {
-            physical_stats_schema = physical_stats_schema.add([collation_stats])?;
+        if let Some(collation_stats) = self.collation_stats
+            && let Some(field) = collation_stats_field(&physical_data_schema, collation_stats)?
+        {
+            physical_stats_schema = physical_stats_schema.add([field])?;
         }
         Ok(strip_metadata(Arc::new(physical_stats_schema)))
-    }
-
-    /// Builds the `statsWithCollation` field, or `None` if no requested column records bounds.
-    fn collation_stats_field(
-        &self,
-        physical_data_schema: &StructType,
-        config: &StatsConfig<'_>,
-    ) -> KernelResult<Option<StructField>> {
-        let mut collations = Vec::new();
-        for (collation, columns) in self.collation_stats.into_iter().flatten() {
-            let columns: Vec<_> = columns
-                .iter()
-                .filter(|column| {
-                    physical_data_schema
-                        .fields_of_path(column)
-                        .is_ok_and(|fields| {
-                            !fields
-                                .iter()
-                                .any(|field| matches!(field.data_type(), DataType::File(_)))
-                                && fields
-                                    .last()
-                                    .is_some_and(|field| field.data_type() == &DataType::STRING)
-                        })
-                })
-                .cloned()
-                .collect();
-            // Skip a collation with no STRING columns: `expected_stats_schema` treats an empty
-            // requested list as no filter, which would add the bounds of every column.
-            if columns.is_empty() {
-                continue;
-            }
-            let bounds = expected_stats_schema(
-                physical_data_schema,
-                config,
-                Some(&columns),
-                Some(&columns),
-            )?;
-            let (Some(min), Some(max)) = (bounds.field(MIN_VALUES), bounds.field(MAX_VALUES))
-            else {
-                continue;
-            };
-            let min_max = StructType::try_new([min.clone(), max.clone()])?;
-            collations.push(StructField::nullable(collation, min_max));
-        }
-        if collations.is_empty() {
-            return Ok(None);
-        }
-        let collations = StructType::try_new(collations)?;
-        Ok(Some(StructField::nullable(COLLATION_STATS, collations)))
     }
 }
 
@@ -313,7 +265,7 @@ fn strip_metadata(schema: SchemaRef) -> SchemaRef {
     }
 }
 
-/// Builds one side of [`StatsOutputSchemas`] for explicitly selected columns.
+/// Builds the stats schema of explicitly selected columns, named as in `data_schema`.
 ///
 /// Logical and physical output schemas both use this path so they follow the canonical stats
 /// selection rules and omit table-column metadata.
@@ -481,8 +433,9 @@ impl TableConfiguration {
         version: Version,
         logical_schema: SchemaRef,
     ) -> Result<Self> {
-        let table_properties = metadata.parse_table_properties();
-        let column_mapping_mode = column_mapping_mode(&protocol, &table_properties);
+        let table_properties = metadata.parse_table_properties()?;
+        let column_mapping_mode =
+            column_mapping_mode(&protocol, table_properties.column_mapping_mode);
 
         MakePhysical::validate_read_column_mapping(column_mapping_mode, &logical_schema)?;
 
@@ -554,10 +507,7 @@ impl TableConfiguration {
     ) -> Result<Self> {
         // simplest case: no new P/M, just return the existing table configuration with new version
         if new_metadata.is_none() && new_protocol.is_none() {
-            return Ok(Self {
-                version: new_version,
-                ..table_configuration.clone()
-            });
+            return Ok(table_configuration.clone_at_version(new_version));
         }
 
         // note that while we could pick apart the protocol/metadata updates and validate them
@@ -571,28 +521,12 @@ impl TableConfiguration {
         )
     }
 
-    /// Creates a new [`TableConfiguration`] representing the table configuration immediately
-    /// after a commit.
-    ///
-    /// This method takes the current table configuration and produces a post-commit
-    /// configuration at the committed version. If the commit included new Protocol or Metadata
-    /// actions (e.g. ALTER TABLE), those are passed in and the configuration is rebuilt with
-    /// full validation. Otherwise the existing configuration is cloned with only the version
-    /// updated.
-    ///
-    /// Returns the new [`TableConfiguration`] at `new_version`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the new metadata/protocol combination fails
-    /// [`TableConfiguration::try_new`] validation (e.g., unsupported features, invalid schema).
-    pub(crate) fn new_post_commit(
-        table_configuration: &Self,
-        new_version: Version,
-        new_metadata: Option<Metadata>,
-        new_protocol: Option<Protocol>,
-    ) -> Result<Self> {
-        Self::try_new_from(table_configuration, new_metadata, new_protocol, new_version)
+    /// Returns a copy of this configuration with only its version changed.
+    pub(crate) fn clone_at_version(&self, version: Version) -> Self {
+        Self {
+            version,
+            ..self.clone()
+        }
     }
 
     /// Builds the structured statistics schemas for all indexed and extra-indexed columns.
@@ -717,6 +651,70 @@ impl TableConfiguration {
             #[cfg(feature = "geo-type-in-dev")]
             geometry_min_max,
         )?)
+    }
+
+    /// Adds to `schemas` the min/max bounds of `collation_stats`, which names logical columns by
+    /// collation identifier.
+    pub(crate) fn add_collation_stats_output(
+        &self,
+        schemas: StatsOutputSchemas,
+        collation_stats: &BTreeMap<String, Vec<ColumnName>>,
+    ) -> KernelResult<StatsOutputSchemas> {
+        if collation_stats.is_empty() {
+            return Ok(schemas);
+        }
+        let logical_field = collation_stats_field(
+            &self.logical_schema_without_partition_columns(),
+            collation_stats,
+        )?;
+        // Scan construction warns about the columns that cannot be resolved.
+        let physical_field = collation_stats_field(
+            &self.physical_data_schema_without_partition_columns(),
+            &self.physical_collation_stats(collation_stats, false),
+        )?;
+        StatsOutputSchemas::try_new(
+            Arc::new(schemas.logical.add(logical_field)?),
+            Arc::new(schemas.physical.add(physical_field)?),
+        )
+    }
+
+    /// Resolves the columns of each collation in `collation_stats` to physical names, as
+    /// [`Self::resolve_physical_columns`] does.
+    pub(crate) fn physical_collation_stats(
+        &self,
+        collation_stats: &BTreeMap<String, Vec<ColumnName>>,
+        warn_on_error: bool,
+    ) -> BTreeMap<String, Vec<ColumnName>> {
+        collation_stats
+            .iter()
+            .map(|(collation, columns)| {
+                let columns = self.resolve_physical_columns(columns, warn_on_error);
+                (collation.clone(), columns)
+            })
+            .collect()
+    }
+
+    /// Resolves logical column names to physical names, omitting those that cannot be resolved
+    /// and warning about each if `warn_on_error`.
+    pub(crate) fn resolve_physical_columns(
+        &self,
+        logical: &[ColumnName],
+        warn_on_error: bool,
+    ) -> Vec<ColumnName> {
+        let logical_schema = self.logical_schema();
+        let column_mapping_mode = self.column_mapping_mode();
+        logical
+            .iter()
+            .filter_map(|col| {
+                get_any_level_column_physical_name(&logical_schema, col, column_mapping_mode)
+                    .inspect_err(|e| {
+                        if warn_on_error {
+                            warn!("Failed to resolve physical name for stats column {col}: {e}");
+                        }
+                    })
+                    .ok()
+            })
+            .collect()
     }
 
     fn build_stats_output_schemas_for_resolved_columns(
@@ -1516,6 +1514,48 @@ struct FilteredDataSchemas {
     physical: SchemaRef,
 }
 
+/// Builds the `statsWithCollation` field holding the min/max bounds of `collation_stats`, whose
+/// columns are named as in `data_schema`. Returns `None` if no requested column records bounds.
+fn collation_stats_field(
+    data_schema: &StructType,
+    collation_stats: &BTreeMap<String, Vec<ColumnName>>,
+) -> KernelResult<Option<StructField>> {
+    let mut collations = Vec::new();
+    for (collation, columns) in collation_stats {
+        let columns: Vec<_> = columns
+            .iter()
+            .filter(|column| {
+                data_schema.fields_of_path(column).is_ok_and(|fields| {
+                    !fields
+                        .iter()
+                        .any(|field| matches!(field.data_type(), DataType::File(_)))
+                        && fields
+                            .last()
+                            .is_some_and(|field| field.data_type() == &DataType::STRING)
+                })
+            })
+            .cloned()
+            .collect();
+        let bounds = build_stats_schema_for_columns(
+            data_schema,
+            &columns,
+            false,
+            #[cfg(feature = "geo-type-in-dev")]
+            false,
+        )?;
+        let (Some(min), Some(max)) = (bounds.field(MIN_VALUES), bounds.field(MAX_VALUES)) else {
+            continue;
+        };
+        let min_max = StructType::try_new([min.clone(), max.clone()])?;
+        collations.push(StructField::nullable(collation, min_max));
+    }
+    if collations.is_empty() {
+        return Ok(None);
+    }
+    let collations = StructType::try_new(collations)?;
+    Ok(Some(StructField::nullable(COLLATION_STATS, collations)))
+}
+
 #[cfg(test)]
 mod test {
 
@@ -1539,7 +1579,7 @@ mod test {
     use crate::table_properties::{
         ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1, ENABLE_ICEBERG_COMPAT_V2,
         ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4, ENABLE_IN_COMMIT_TIMESTAMPS,
-        ENABLE_ROW_TRACKING, TableProperties,
+        ENABLE_ROW_TRACKING, ENABLE_VARIANT_SHREDDING, TableProperties,
     };
     use crate::unit_test_utils::{
         MockProtocolBuilder, MockTableConfigurationBuilder, assert_result_error_with_message,
@@ -3073,6 +3113,64 @@ mod test {
         );
     }
 
+    #[rstest]
+    #[case::no_variant_type(&[TableFeature::VariantShredding], false)]
+    #[case::only_preview_variant_type(
+        &[TableFeature::VariantTypePreview, TableFeature::VariantShredding],
+        false
+    )]
+    #[case::ga_variant_type(&[TableFeature::VariantType, TableFeature::VariantShredding], true)]
+    #[case::preview_shredding_with_preview_variant_type(
+        &[TableFeature::VariantTypePreview, TableFeature::VariantShreddingPreview],
+        true
+    )]
+    fn ga_variant_shredding_requires_ga_variant_type(
+        #[case] features: &[TableFeature],
+        #[case] supported: bool,
+        #[values(Operation::SnapshotLoad, Operation::Scan, Operation::Write)] operation: Operation,
+    ) {
+        let config = MockTableConfigurationBuilder::new()
+            .with_protocol(MockProtocolBuilder::new().with_features(features).build())
+            .build();
+
+        let result = config.ensure_operation_supported(operation);
+        if supported {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            assert_result_error_with_message(
+                result,
+                "Feature 'variantShredding' requires 'variantType' to be supported",
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::flag_unset(None, false)]
+    #[case::flag_false(Some("false"), false)]
+    #[case::flag_true(Some("true"), true)]
+    fn variant_shredding_is_enabled_only_with_its_flag(
+        #[case] flag: Option<&str>,
+        #[case] expected: bool,
+        #[values(TableFeature::VariantShredding, TableFeature::VariantShreddingPreview)]
+        shredding: TableFeature,
+    ) {
+        let variant_type = if shredding == TableFeature::VariantShredding {
+            TableFeature::VariantType
+        } else {
+            TableFeature::VariantTypePreview
+        };
+        let config = MockTableConfigurationBuilder::new()
+            .with_properties(flag.map(|value| (ENABLE_VARIANT_SHREDDING, value)))
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([variant_type, shredding.clone()])
+                    .build(),
+            )
+            .build();
+        assert!(config.is_feature_supported(&shredding));
+        assert_eq!(config.is_feature_enabled(&shredding), expected);
+    }
+
     #[test]
     fn test_ensure_operation_supported_writes() {
         let config = MockTableConfigurationBuilder::new()
@@ -3629,7 +3727,7 @@ mod test {
         ]);
         let stats_schema = config
             .stats_schema_builder()
-            .with_collation_stats(Some(&requested))
+            .with_collation_stats(&requested)
             .build()
             .unwrap();
 
@@ -3647,6 +3745,158 @@ mod test {
             .add([StructField::nullable(COLLATION_STATS, collation_stats)])
             .unwrap();
         assert_eq!(stats_schema.as_ref(), &expected);
+    }
+
+    #[rstest]
+    #[case::name_mapped(
+        test_schema_flat_with_column_mapping(),
+        ColumnMappingMode::Name,
+        vec![column_name!("name"), column_name!("missing"), column_name!("id")],
+        vec![column_name!("phys_name"), column_name!("phys_id")]
+    )]
+    #[case::nested_name_mapped(
+        test_schema_nested_with_column_mapping(),
+        ColumnMappingMode::Name,
+        vec![column_name!("info.age"), column_name!("info.missing")],
+        vec![column_name!("phys_info.phys_age")]
+    )]
+    #[case::no_column_mapping(
+        test_schema_flat(),
+        ColumnMappingMode::None,
+        vec![column_name!("id"), column_name!("missing")],
+        vec![column_name!("id")]
+    )]
+    fn resolve_physical_columns_translates_logical_names_and_drops_unresolvable_columns(
+        #[case] schema: SchemaRef,
+        #[case] mode: ColumnMappingMode,
+        #[case] logical: Vec<ColumnName>,
+        #[case] expected: Vec<ColumnName>,
+        #[values(false, true)] warn_on_error: bool,
+    ) {
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(schema)
+            .with_column_mapping(mode)
+            .with_protocol(MockProtocolBuilder::new().with_versions(2, 5).build())
+            .build();
+
+        let physical = config.resolve_physical_columns(&logical, warn_on_error);
+        assert_eq!(physical, expected);
+    }
+
+    #[rstest]
+    fn physical_collation_stats_resolves_columns_per_collation(
+        #[values(false, true)] warn_on_error: bool,
+    ) {
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(test_schema_flat_with_column_mapping())
+            .with_column_mapping(ColumnMappingMode::Name)
+            .with_protocol(MockProtocolBuilder::new().with_versions(2, 5).build())
+            .build();
+
+        let requested = BTreeMap::from([
+            (
+                "test.ASCII_CI.1".to_string(),
+                vec![column_name!("name"), column_name!("missing")],
+            ),
+            ("test.ASCII_CI.2".to_string(), vec![column_name!("id")]),
+        ]);
+        let resolved = config.physical_collation_stats(&requested, warn_on_error);
+        assert_eq!(
+            resolved,
+            BTreeMap::from([
+                (
+                    "test.ASCII_CI.1".to_string(),
+                    vec![column_name!("phys_name")]
+                ),
+                ("test.ASCII_CI.2".to_string(), vec![column_name!("phys_id")]),
+            ])
+        );
+    }
+
+    #[test]
+    fn add_collation_stats_output_appends_bounds_to_logical_and_physical_schemas() {
+        // GIVEN: a column-mapped table whose stats schemas cover the LONG column.
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(test_schema_flat_with_column_mapping())
+            .with_column_mapping(ColumnMappingMode::Name)
+            .with_protocol(MockProtocolBuilder::new().with_versions(2, 5).build())
+            .build();
+        let schemas = config
+            .build_selected_stats_output_schemas(
+                &[column_name!("id")],
+                false,
+                #[cfg(feature = "geo-type-in-dev")]
+                false,
+            )
+            .unwrap()
+            .unwrap();
+
+        // WHEN: bounds are requested for the STRING column under one collation.
+        let stats = BTreeMap::from([("test.ASCII_CI.1".to_string(), vec![column_name!("name")])]);
+        let output = config
+            .add_collation_stats_output(schemas.clone(), &stats)
+            .unwrap();
+
+        // THEN: both schemas gain the bounds under the requested collation, named logically in
+        // the logical schema and physically in the physical schema.
+        let logical_bounds = schema! {
+            nullable "test.ASCII_CI.1": {
+                nullable MIN_VALUES: { nullable "name": STRING },
+                nullable MAX_VALUES: { nullable "name": STRING },
+            },
+        };
+        let physical_bounds = schema! {
+            nullable "test.ASCII_CI.1": {
+                nullable MIN_VALUES: { nullable "phys_name": STRING },
+                nullable MAX_VALUES: { nullable "phys_name": STRING },
+            },
+        };
+        let expected_logical = schemas
+            .logical
+            .add([StructField::nullable(COLLATION_STATS, logical_bounds)])
+            .unwrap();
+        let expected_physical = schemas
+            .physical
+            .add([StructField::nullable(COLLATION_STATS, physical_bounds)])
+            .unwrap();
+        assert_eq!(output.logical.as_ref(), &expected_logical);
+        assert_eq!(output.physical.as_ref(), &expected_physical);
+    }
+
+    #[rstest]
+    #[case::empty_request(BTreeMap::new())]
+    #[case::unresolvable_and_non_string_columns(BTreeMap::from([(
+        "test.ASCII_CI.1".to_string(),
+        vec![column_name!("missing"), column_name!("data_col")],
+    )]))]
+    #[case::string_partition_column(BTreeMap::from([(
+        "test.ASCII_CI.1".to_string(),
+        vec![column_name!("part_a")],
+    )]))]
+    fn add_collation_stats_output_adds_nothing_without_requested_string_data_columns(
+        #[case] collation_stats: BTreeMap<String, Vec<ColumnName>>,
+    ) {
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(partitioned_schema_with_column_mapping())
+            .with_column_mapping(ColumnMappingMode::Name)
+            .with_partition_columns(["part_a", "part_b"])
+            .with_protocol(MockProtocolBuilder::new().with_versions(2, 5).build())
+            .build();
+        let schemas = config
+            .build_selected_stats_output_schemas(
+                &[column_name!("data_col")],
+                false,
+                #[cfg(feature = "geo-type-in-dev")]
+                false,
+            )
+            .unwrap()
+            .unwrap();
+
+        let output = config
+            .add_collation_stats_output(schemas.clone(), &collation_stats)
+            .unwrap();
+        assert_eq!(output.logical, schemas.logical);
+        assert_eq!(output.physical, schemas.physical);
     }
 
     #[test]
@@ -4790,7 +5040,20 @@ mod test {
                     .build(),
             )
             .try_build();
-        assert_result_error_with_message(result, "does not support type");
+        let Error::Delta(error) = result.unwrap_err() else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_ICEBERG_COMPAT_VIOLATION.UNSUPPORTED_DATA_TYPE"
+        );
+        assert_eq!(error.parameters()[0].value(), "2");
+        assert_eq!(error.parameters()[1].value(), "void");
+        let source = error.try_into_kernel_error().unwrap();
+        assert!(matches!(
+            source.without_backtrace(),
+            KernelError::Generic(_)
+        ));
     }
 
     /// IcebergCompatV2 implies partition-column materialization and the `numRecords` stat

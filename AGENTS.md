@@ -140,11 +140,11 @@ Use `cargo metadata --no-deps` to discover current workspace package names. Read
 - Reuse helpers from `test_utils` and the integration-test fixtures instead of writing custom
   ones, such as `test_table_setup`, `TestTableBuilder`, `add_commit`, `read_actions_from_commit`,
   and `assert_result_error_with_message`. `AGENTS/testing.md` has the full catalog.
-- **Committing in tests:** Use `txn.commit(engine)?.unwrap_committed()` to assert a
-  successful commit and get the `CommittedTransaction`. When you only need the resulting
-  snapshot, use `txn.commit(engine)?.unwrap_post_commit_snapshot()` to get the
-  `SnapshotRef` directly. Do NOT use `match` + `panic!` for either: both helpers provide a clear
-  error message on failure. Available under `#[cfg(test)]` and the `test-utils` feature.
+- **Committing in tests:** Use `txn.commit(engine, &FileSystemCommitter)?.unwrap_committed()` to
+  assert a successful commit and get the `CommittedTransaction`. When you only need the resulting
+  snapshot, use `txn.commit(engine, &FileSystemCommitter)?.unwrap_post_commit_snapshot()` to
+  get the `SnapshotRef` directly. Do NOT use `match` + `panic!` for either: both helpers provide
+  a clear error message on failure. Available under `#[cfg(test)]` and the `test-utils` feature.
 - **Prefer snapshot/public API assertions over reading raw commit JSON.** Only read raw
   commit JSON when the data is inaccessible via public API (e.g., system domain metadata
   is blocked by `get_domain_metadata`). For commit JSON reads, use `read_actions_from_commit`
@@ -267,6 +267,8 @@ Use `cargo metadata --no-deps` to discover current workspace package names. Read
 
 ## Comment & Doc Style
 
+Follow the [API naming conventions](AGENTS/api-naming.md) for function names and rustdoc verbs.
+
 ### Doc comments
 
 - MUST include doc comments for all public modules, types, traits, macros, functions, and methods;
@@ -306,8 +308,15 @@ A separate "Returns an `Option<ColumnName>`" section would add nothing to the si
 ### Code comments
 
 - Code comments state intent and explain "why": don't restate what the code self-documents.
-- Comments earn their place only for hidden invariants, real-bug workarounds, constraints the
-  reader can't see from the code itself, or
+- Label positional literals (such as booleans, numbers, and strings) and `None` when reading the
+  callee's signature or docs is necessary to identify the parameter or interpret the value.
+  Typical cases are boolean flags, numeric counts/units or sentinels, and adjacent same-typed
+  arguments. Use `true /* is_commit */`, `1 /* num_commits */`, or `/* predicate */ None`.
+  Skip labels when a named field, binding, descriptive callee (e.g. `with_num_commits(1)` or
+  `with_predicate(None)`), or existing comment already supplies that information. Apply this
+  guidance in tests too.
+- Comments earn their place only for hidden invariants, real-bug workarounds, call-site clarity,
+  constraints the reader can't see from the code itself, or
   [test phase descriptions](AGENTS/testing.md#test-readability).
 - Don't enumerate what grep can answer. Lists like `// Used by a, b, c` rot the
   moment `d` lands. Describe the shape; let the reader grep.

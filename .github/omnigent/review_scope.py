@@ -31,6 +31,32 @@ _STACK_ITEM = re.compile(
 _LOG = logging.getLogger(__name__)
 
 
+def _comparison_merge_base(result: dict) -> str:
+    return _validate_sha(result["merge_base_commit"]["sha"], "comparison merge base")
+
+
+def review_merge_base(
+    base: str, head: str, compare: Callable[[str, str], dict | None],
+) -> str | None:
+    """Verify the requested tip and fork before reusing a review across base changes."""
+    try:
+        result = compare(base, head)
+        if result is None or result["base_commit"]["sha"] != base:
+            return None
+        return _comparison_merge_base(result)
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+        return None
+
+
+def merge_base_problem(previous: str | None, current: str | None) -> str | None:
+    """Return the reason the two review ranges cannot share a baseline."""
+    if previous is None or current is None:
+        return "comparison_unavailable"
+    if previous != current:
+        return "merge_base_changed"
+    return None
+
+
 def resolve_review_base(
     metadata: dict,
     repository: str,
@@ -60,12 +86,7 @@ def resolve_review_base(
         _LOG.info("Review scope: %s; GitHub base %s", reason, github_base)
         return github_base
 
-    parent_link = re.search(
-        rf"\]\(https://github\.com/{re.escape(repository)}/pull/([0-9]+)\)", entry[1]
-    )
-    if parent_link is None:
-        raise ValueError("stack parent has no PR link; refresh the stack description")
-    parent_number = parent_link[1]
+    parent_number = _parent_number(entry[1], repository)
     parent = get_json(f"repos/{repository}/pulls/{parent_number}")
     parent_head = _validate_sha(parent["head"]["sha"], "stack parent")
     if parent_head == github_base:
@@ -76,7 +97,7 @@ def resolve_review_base(
         if base == head:
             return {"status": "identical", "merge_base_commit": {"sha": base}}
         result = get_json(f"repos/{repository}/compare/{base}...{head}")
-        _validate_sha(result["merge_base_commit"]["sha"], "comparison merge base")
+        _comparison_merge_base(result)
         if result["status"] not in {"ahead", "behind", "diverged", "identical"}:
             raise ValueError("invalid comparison status")
         return result
@@ -149,6 +170,26 @@ def strip_stack_navigation(body: str) -> str:
         elif not re.fullmatch(r"[ \t]*[-*] stack/[^\s]+", line):
             return body
     return body
+
+
+def declared_parent_number(body: str, repository: str, pr_number: int) -> int | None:
+    """Return the parent PR number the description's git-stack list declares, if any.
+
+    Raise ValueError for a malformed or ambiguous stack description.
+    """
+    entry = _stack_entry(body, repository, pr_number)
+    if entry is None or entry[1] is None:
+        return None
+    return int(_parent_number(entry[1], repository))
+
+
+def _parent_number(parent_entry: str, repository: str) -> str:
+    link = re.search(
+        rf"\]\(https://github\.com/{re.escape(repository)}/pull/([0-9]+)\)", parent_entry
+    )
+    if link is None:
+        raise ValueError("stack parent has no PR link; refresh the stack description")
+    return link[1]
 
 
 def _stack_entry(body: str, repository: str, number: int) -> tuple[str, str | None] | None:
