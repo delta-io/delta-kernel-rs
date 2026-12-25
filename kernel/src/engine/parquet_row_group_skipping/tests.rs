@@ -8,7 +8,8 @@ use rstest::rstest;
 
 use super::*;
 use crate::arrow::array::{
-    ArrayRef, AsArray, Decimal128Array, Int64Array, RecordBatch, StringArray, StructArray,
+    ArrayRef, AsArray, Decimal128Array, Float32Array, Float64Array, Int64Array, RecordBatch,
+    StringArray, StructArray,
 };
 use crate::arrow::compute::{CastOptions, cast, cast_with_options};
 use crate::arrow::datatypes::{
@@ -149,20 +150,21 @@ fn test_get_stat_values() {
         Some(0i8.into())
     );
 
+    // The fixture's footer has no NaN count, so its float bounds can't be used.
     assert_eq!(
         filter.get_min_stat(&column_name!("numeric.floats.float64"), &DataType::DOUBLE),
-        Some(1147f64.into())
+        None
     );
 
     // type widening!
     assert_eq!(
         filter.get_min_stat(&column_name!("numeric.floats.float32"), &DataType::DOUBLE),
-        Some(139f64.into())
+        None
     );
 
     assert_eq!(
         filter.get_min_stat(&column_name!("numeric.floats.float32"), &DataType::FLOAT),
-        Some(139f32.into())
+        None
     );
 
     assert_eq!(
@@ -331,20 +333,21 @@ fn test_get_stat_values() {
         Some(4i8.into())
     );
 
+    // The fixture's footer has no NaN count, so its float bounds can't be used.
     assert_eq!(
         filter.get_max_stat(&column_name!("numeric.floats.float64"), &DataType::DOUBLE),
-        Some(1125899906842747f64.into())
+        None
     );
 
     // type widening!
     assert_eq!(
         filter.get_max_stat(&column_name!("numeric.floats.float32"), &DataType::DOUBLE),
-        Some(1048699f64.into())
+        None
     );
 
     assert_eq!(
         filter.get_max_stat(&column_name!("numeric.floats.float32"), &DataType::FLOAT),
-        Some(1048699f32.into())
+        None
     );
 
     assert_eq!(
@@ -634,6 +637,60 @@ fn legacy_string_footer_bounds_do_not_prune_matching_groups(
         .build()
         .unwrap();
     assert_eq!(RowGroupFilter::apply(&row_group, &predicate), deprecated);
+}
+
+/// One row group holding `values` in a FLOAT or DOUBLE column `f`, and `bound` as that type.
+fn float_group(is_float32: bool, values: [f64; 2], bound: f64) -> (Bytes, Expression) {
+    let (values, bound): (ArrayRef, _) = if is_float32 {
+        let values = values.map(|v| v as f32);
+        (
+            Arc::new(Float32Array::from(values.to_vec())),
+            lit(bound as f32),
+        )
+    } else {
+        (Arc::new(Float64Array::from(values.to_vec())), lit(bound))
+    };
+    (write_row_groups(&["f"], [values]), bound)
+}
+
+// Parquet leaves NaN out of float bounds, so `[1.5, NaN]` records 1.5 as both min and max. Arrow
+// orders NaN above +Inf and -NaN below -Inf, so each predicate matches the NaN row.
+#[rstest]
+#[case::nan_gt(f64::NAN, Predicate::gt, 2.0)]
+#[case::negative_nan_lt(-f64::NAN, Predicate::lt, 1.0)]
+#[case::nan_ne(f64::NAN, Predicate::ne, 1.5)]
+#[case::negative_nan_ne(-f64::NAN, Predicate::ne, 1.5)]
+#[case::nan_distinct(f64::NAN, Predicate::distinct, 1.5)]
+#[case::negative_nan_distinct(-f64::NAN, Predicate::distinct, 1.5)]
+fn float_bounds_do_not_prune_groups_with_nan(
+    #[case] nan: f64,
+    #[case] comparison: fn(Expression, Expression) -> Predicate,
+    #[case] bound: f64,
+    #[values(false, true)] is_float32: bool,
+) {
+    let (bytes, bound) = float_group(is_float32, [1.5, nan], bound);
+    assert_partition_filters_keep(bytes, &["f"], comparison, bound, 2);
+}
+
+// A footer that counts zero NaNs keeps its float bounds, which still prune.
+#[rstest]
+fn float_bounds_without_nan_prune_groups(#[values(false, true)] is_float32: bool) {
+    let (bytes, bound) = float_group(is_float32, [1.0, 1.5], 2.0);
+    #[cfg(feature = "arrow-60")]
+    let expected_rows = {
+        let metadata = parquet_reader(bytes.clone()).metadata().clone();
+        let stats = metadata.row_group(0).column(0).statistics().unwrap();
+        assert_eq!(stats.nan_count_opt(), Some(0));
+        0
+    };
+    // `parquet` 59 does not read the NaN count, so there the bounds are never used.
+    #[cfg(not(feature = "arrow-60"))]
+    let expected_rows = 2;
+    let predicate = Predicate::gt(col!("f"), bound);
+    assert_eq!(
+        count_rows(parquet_reader(bytes).with_row_group_filter(&predicate, None)),
+        expected_rows
+    );
 }
 
 #[rstest]
