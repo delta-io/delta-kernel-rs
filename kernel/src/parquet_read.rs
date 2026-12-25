@@ -287,6 +287,14 @@ impl ParquetReadOptions {
         Ok(())
     }
 
+    pub(crate) fn is_plain(&self) -> bool {
+        self.row_filter.is_none()
+            && self.row_selection.is_none()
+            && self.result_offset == 0
+            && self.result_limit.is_none()
+            && self.output_schema.is_none()
+    }
+
     pub(crate) fn read_with_legacy_handler(
         self,
         handler: &(impl ParquetHandler + ?Sized),
@@ -295,12 +303,7 @@ impl ParquetReadOptions {
     ) -> KernelResult<FileDataReadResultIterator> {
         check_cancelled(self.cancellation_token())?;
         self.validate(&read_schema)?;
-        if self.row_filter.is_some()
-            || self.row_selection.is_some()
-            || self.result_offset != 0
-            || self.result_limit.is_some()
-            || self.output_schema.is_some()
-        {
+        if !self.is_plain() {
             return Err(KernelError::unsupported(
                 "Exact Parquet read options are not supported",
             ));

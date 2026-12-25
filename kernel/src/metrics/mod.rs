@@ -62,13 +62,13 @@
 //! # Handler Metrics
 //!
 //! Metered handlers report storage operations and JSON and Parquet reads and writes.
-//! Storage iterators report on drop. JSON and Parquet iterators report on exhaustion or drop.
-//! Calls that fail to create an iterator emit no handler event. Other storage calls report
-//! when they return. The events are
+//! Storage iterators report on drop. JSON and Parquet data iterators, including exact Parquet
+//! reads, report once on exhaustion or drop. Calls that fail to create an iterator emit no
+//! handler event. Other storage calls report when they return. The events are
 //! `StorageListCompleted` / `StorageReadCompleted` / `StorageCopyCompleted` /
 //! `StorageHeadCompleted` / `StoragePutCompleted` / `StorageDeleteCompleted` for storage,
 //! `JsonReadCompleted` for `JsonHandler::read_json_files`, and `ParquetReadCompleted`
-//! for Parquet data reads, including exact reads. `JsonWriteCompleted` and `ParquetWriteCompleted`
+//! for Parquet data reads. `JsonWriteCompleted` and `ParquetWriteCompleted`
 //! report file sizes on success and elapsed time on every return.
 //! `DefaultEngine` wraps its three handlers
 //! in [`MeteredStorageHandler`], [`MeteredJsonHandler`], and [`MeteredParquetHandler`]

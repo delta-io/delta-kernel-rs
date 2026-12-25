@@ -376,13 +376,24 @@ fn without_ordinal(group: &RowGroupMetaData) -> RowGroupMetaData {
         .unwrap()
 }
 
-#[test]
-fn exact_read_row_indexes_use_footer_order_with_missing_ordinal() {
-    // GIVEN: A writer omitted the ordinal of the second row group.
+#[rstest]
+fn exact_read_row_indexes_use_footer_order_with_invalid_ordinal(
+    #[values(false, true)] duplicate: bool,
+) {
+    // GIVEN: The second row group has a missing ordinal or repeats the first group's ordinal.
     let bytes = file_bytes();
     let metadata = ArrowReaderMetadata::load(&bytes, reader_options()).unwrap();
     let mut row_groups = metadata.metadata().row_groups().to_vec();
-    row_groups[1] = without_ordinal(&row_groups[1]);
+    row_groups[1] = if duplicate {
+        row_groups[1]
+            .clone()
+            .into_builder()
+            .set_ordinal(0)
+            .build()
+            .unwrap()
+    } else {
+        without_ordinal(&row_groups[1])
+    };
     let metadata = metadata
         .metadata()
         .as_ref()
@@ -492,6 +503,12 @@ fn exact_read_row_group_limit_depends_on_arrow_version_and_row_indexes(
 
 #[test]
 fn exact_read_dv_selection_preserves_live_tail() {
+    // GIVEN: The inline deletion vector from the Delta protocol excludes six of forty rows.
+    let x = Arc::new(Int32Array::from_iter_values(0..40)) as Arc<dyn Array>;
+    let batch = RecordBatch::try_from_iter([("x", x)]).unwrap();
+    let bytes = Bytes::from(record_batch_to_bytes(&batch));
+    let metadata = ArrowReaderMetadata::load(&bytes, reader_options()).unwrap();
+    let schema = schema_ref! { nullable "x": INTEGER };
     let descriptor = DeletionVectorDescriptor {
         storage_type: DeletionVectorStorageType::Inline,
         path_or_inline_dv: "^Bg9^0rr910000000000iXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L".into(),
@@ -515,6 +532,19 @@ fn exact_read_dv_selection_preserves_live_tail() {
             .unwrap()
             .is_none()
     );
+
+    // WHEN: Pass the decoded selection directly to the reader.
+    let options = ParquetReadOptions::default().with_row_selection(selection);
+    let batches = reader_for(bytes, metadata, schema, options, 2)
+        .unwrap()
+        .collect::<KernelResult<Vec<_>>>()
+        .unwrap();
+
+    // THEN: Every live row survives, including rows 30 through 39 after the last deletion.
+    let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+    let expected =
+        Int32Array::from_iter_values((0..40).filter(|i| ![3, 4, 7, 11, 18, 29].contains(i)));
+    assert_eq!(get_column!(actual, "x", Int32Array), &expected);
 }
 
 #[test]

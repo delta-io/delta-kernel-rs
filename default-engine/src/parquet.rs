@@ -47,6 +47,10 @@ use crate::executor::TaskExecutor;
 use crate::file_stream::{FileOpenFuture, FileOpener, FileStream};
 use crate::stats::collect_stats;
 
+/// Reads and writes Parquet files through an object store.
+///
+/// For presigned URLs, the handler downloads the entire file before decoding it. A projection,
+/// filter or limit can reduce decoding work, but the full file still crosses the network.
 #[derive(Debug)]
 pub struct DefaultParquetHandler<E: TaskExecutor> {
     store: Arc<DynObjectStore>,
@@ -1377,13 +1381,38 @@ mod tests {
     struct GatedFileStore {
         inner: InMemory,
         gated_path: Path,
+        entered: tokio::sync::Notify,
         release: tokio::sync::watch::Receiver<bool>,
     }
 
     impl GatedFileStore {
+        fn new(gated_path: &str) -> (Arc<Self>, tokio::sync::watch::Sender<bool>) {
+            let (tx, release) = tokio::sync::watch::channel(false);
+            let store = Self {
+                inner: InMemory::new(),
+                gated_path: Path::from(gated_path),
+                entered: tokio::sync::Notify::new(),
+                release,
+            };
+            (Arc::new(store), tx)
+        }
+
+        async fn put_values(&self, name: &str, values: Vec<i64>) -> FileMeta {
+            let values = Arc::new(Int64Array::from(values)) as Arc<dyn Array>;
+            let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+            let bytes = record_batch_to_bytes(&batch);
+            let size = bytes.len() as u64;
+            self.inner
+                .put(&Path::from(name), bytes.into())
+                .await
+                .unwrap();
+            FileMeta::new(Url::parse(&format!("memory:///{name}")).unwrap(), 0, size)
+        }
+
         async fn wait_if_gated(&self, location: &Path) {
             if location == &self.gated_path {
                 let mut rx = self.release.clone();
+                self.entered.notify_one();
                 let _ = rx.wait_for(|&released| released).await;
             }
         }
@@ -1471,13 +1500,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exact_read_cancels_while_footer_is_pending() {
+        // GIVEN: The first footer request blocks until the test releases it.
+        let (store, release) = GatedFileStore::new("data.parquet");
+        let file = store.put_values("data.parquet", vec![1, 2]).await;
+        let handler =
+            DefaultParquetHandler::new(store.clone(), Arc::new(TokioBackgroundExecutor::new()));
+        let token = Arc::new(test_utils::TestCancellationToken::default());
+        let options = ParquetReadOptions::default().with_cancellation_token(token.clone());
+        let pending = tokio::task::spawn_blocking(move || {
+            handler.read_parquet_file_with_options(&file, Arc::new(long_schema("value")), options)
+        });
+
+        // WHEN: Cancel after the request reaches the store.
+        let timeout = Duration::from_secs(5);
+        let entered = tokio::time::timeout(timeout, store.entered.notified()).await;
+        token.cancel();
+        let result = tokio::time::timeout(timeout, pending).await;
+        let _ = release.send(true);
+
+        // THEN: The call returned cancellation without waiting for the footer.
+        entered.expect("footer request never reached the store");
+        let read = result
+            .expect("cancellation did not interrupt footer I/O")
+            .unwrap();
+        assert!(matches!(read, Err(KernelError::Cancelled)));
+    }
+
+    #[tokio::test]
     async fn test_multi_file_read_does_not_head_of_line_block() {
         // GIVEN: two Parquet files where `file0.parquet` is blocked on a gate while
         // `file1.parquet` can open immediately, read with `buffer_size = 2`.
-        let inner = InMemory::new();
-        let data_schema = Arc::new(long_schema("value"));
-        let arrow_schema: Arc<ArrowSchema> =
-            Arc::new(data_schema.as_ref().try_into_arrow().unwrap());
+        let (store, release_tx) = GatedFileStore::new("file0.parquet");
+        let files = vec![
+            store.put_values("file0.parquet", vec![0, 1, 2, 3]).await,
+            store
+                .put_values("file1.parquet", vec![10, 11, 12, 13])
+                .await,
+        ];
         let read_schema = Arc::new(
             StructType::try_new([
                 StructField::nullable("value", DataType::LONG),
@@ -1485,28 +1545,6 @@ mod tests {
             ])
             .unwrap(),
         );
-        let mut files = Vec::new();
-        for (name, values) in [
-            ("file0.parquet", vec![0, 1, 2, 3]),
-            ("file1.parquet", vec![10, 11, 12, 13]),
-        ] {
-            let batch = RecordBatch::try_new(
-                arrow_schema.clone(),
-                vec![Arc::new(Int64Array::from(values))],
-            )
-            .unwrap();
-            let bytes = record_batch_to_bytes(&batch);
-            let size = bytes.len() as u64;
-            inner.put(&Path::from(name), bytes.into()).await.unwrap();
-            let location = Url::parse(&format!("memory:///{name}")).unwrap();
-            files.push(FileMeta::new(location, 0, size));
-        }
-        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
-        let store: Arc<DynObjectStore> = Arc::new(GatedFileStore {
-            inner,
-            gated_path: Path::from("file0.parquet"),
-            release: release_rx,
-        });
 
         // WHEN: the multi-file stream is polled before `file0.parquet` is released.
         let mut stream = read_parquet_files_impl(

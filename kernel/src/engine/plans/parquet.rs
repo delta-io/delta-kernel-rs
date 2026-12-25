@@ -14,8 +14,10 @@ use crate::{
 
 /// A [`ParquetHandler`] that delegates to a [`PlanExecutor`].
 ///
-/// Operations not yet implemented on the plan-execution path delegate to `fallback` when one is
-/// configured, and otherwise return an unsupported error.
+/// Plain reads use the executor even when a cancellation token is supplied. Cancellation is
+/// checked before execution and between batches. It cannot interrupt an in-flight executor call.
+/// Operations the executor does not support delegate to `fallback` when configured, and otherwise
+/// return an unsupported error.
 pub struct PlanBasedParquetHandler {
     executor: Arc<dyn PlanExecutor>,
     fallback: Option<Arc<dyn ParquetHandler>>,
@@ -56,10 +58,12 @@ impl ParquetHandler for PlanBasedParquetHandler {
         read_schema: SchemaRef,
         options: ParquetReadOptions,
     ) -> KernelResult<FileDataReadResultIterator> {
-        match &self.fallback {
-            Some(fallback) => fallback.read_parquet_file_with_options(file, read_schema, options),
-            None => options.read_with_legacy_handler(self, file, read_schema),
+        if let Some(fallback) = &self.fallback
+            && !options.is_plain()
+        {
+            return fallback.read_parquet_file_with_options(file, read_schema, options);
         }
+        options.read_with_legacy_handler(self, file, read_schema)
     }
 
     fn write_parquet_file(
@@ -99,6 +103,7 @@ mod tests {
 
     use super::PlanBasedParquetHandler;
     use crate::arrow::array::{Array, Int64Array, RecordBatch};
+    use crate::engine::CountingEngine;
     use crate::engine::arrow_conversion::TryIntoKernel as _;
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::engine::sync::SyncEngine;
@@ -106,6 +111,7 @@ mod tests {
     use crate::expressions::{col, lit};
     use crate::parquet::arrow::arrow_writer::ArrowWriter;
     use crate::schema::{SchemaRef, schema_ref};
+    use crate::unit_test_utils::TestCancellationToken;
     use crate::{
         Engine as _, EngineData, FileMeta, KernelError, ParquetHandler as _, ParquetReadOptions,
     };
@@ -129,16 +135,21 @@ mod tests {
     fn exact_read_requires_fallback_only_for_advanced_options(
         #[values(false, true)] with_fallback: bool,
         #[values(false, true)] filtered: bool,
+        #[values(false, true)] with_token: bool,
     ) {
         // GIVEN: The executor supports plain reads. Only the fallback can filter rows.
         let dir = tempdir().unwrap();
         let (file, schema) =
             make_test_parquet_file(&dir.path().join("data.parquet"), &single_column_batch());
+        let fallback = CountingEngine::new(Arc::new(SyncEngine::new()));
         let handler = PlanBasedParquetHandler::new(
             Arc::new(SyncPlanExecutor::default()),
-            with_fallback.then(|| SyncEngine::new().parquet_handler()),
+            with_fallback.then(|| fallback.parquet_handler()),
         );
         let mut options = ParquetReadOptions::default();
+        if with_token {
+            options = options.with_cancellation_token(Arc::new(TestCancellationToken::default()));
+        }
         if filtered {
             options = options
                 .with_row_filter(Arc::new(col!("value").gt(lit(1i64))))
@@ -149,7 +160,11 @@ mod tests {
         // WHEN: Read all rows or skip the first matching row.
         let result = handler.read_parquet_file_with_options(&file, schema, options);
 
-        // THEN: Forward the complete request or reject it before returning rows.
+        // THEN: Only filtered reads use the fallback, regardless of the cancellation token.
+        assert_eq!(
+            fallback.parquet.op_count(),
+            u64::from(filtered && with_fallback)
+        );
         if filtered && !with_fallback {
             let error = result.err().unwrap();
             assert!(matches!(
