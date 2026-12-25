@@ -1,7 +1,4 @@
-//! [`MeteredParquetHandler`] wraps any [`ParquetHandler`] so its `read_parquet_files`
-//! emits the kernel's standard `ParquetReadCompleted` span, carrying
-//! `(num_files, bytes_read)` exactly once when the returned iterator is exhausted or
-//! dropped. Writes report on return.
+//! Read and write metrics for [`ParquetHandler`] implementations.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -11,11 +8,13 @@ use crate::metrics::{MetricId, PrecountedMetricsIterator};
 use crate::schema::SchemaRef;
 use crate::{
     CancellationTokenRef, EngineData, FileDataReadResultIterator, FileMeta, FileSize, KernelResult,
-    KernelResultIterator, ParquetFooter, ParquetHandler, PredicateRef,
+    KernelResultIterator, ParquetFooter, ParquetHandler, ParquetReadOptions, PredicateRef,
 };
 
-/// Decorator over an engine-provided `Arc<dyn ParquetHandler>` that emits a
-/// `ParquetReadCompleted` span on every `read_parquet_files` call.
+/// Wraps a Parquet handler to report file reads and writes.
+///
+/// Each returned data iterator, including an exact read, emits `ParquetReadCompleted` once
+/// when exhausted or dropped. Reads that fail before returning an iterator emit no event.
 /// Each `write_parquet_file` emits a `ParquetWriteCompleted` metric on success or error.
 pub struct MeteredParquetHandler {
     inner: Arc<dyn ParquetHandler>,
@@ -92,6 +91,19 @@ impl ParquetHandler for MeteredParquetHandler {
         Ok(Self::meter(operation_id, files, inner))
     }
 
+    fn read_parquet_file_with_options(
+        &self,
+        file: &FileMeta,
+        read_schema: SchemaRef,
+        options: ParquetReadOptions,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        let operation_id = MetricId::new();
+        let inner = self
+            .inner
+            .read_parquet_file_with_options(file, read_schema, options)?;
+        Ok(Self::meter(operation_id, std::slice::from_ref(file), inner))
+    }
+
     fn write_parquet_file(
         &self,
         location: url::Url,
@@ -125,9 +137,13 @@ mod tests {
     use url::Url;
 
     use super::*;
+    use crate::KernelError;
+    use crate::expressions::col;
     use crate::metrics::MetricEvent;
     use crate::schema::schema_ref;
-    use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
+    use crate::unit_test_utils::{
+        CapturingReporter, TestCancellationToken, install_thread_local_metrics_reporter,
+    };
 
     const WRITE_DELAY: std::time::Duration = std::time::Duration::from_millis(1);
 
@@ -234,28 +250,74 @@ mod tests {
         assert!((WRITE_DELAY..=elapsed).contains(&write.duration));
     }
 
-    #[test]
-    fn read_parquet_files_emits_parquet_read_completed() {
+    #[rstest::rstest]
+    #[case::filter(ParquetReadOptions::default().with_row_filter(Arc::new(col!("x").is_null())))]
+    #[case::projection(ParquetReadOptions::default().with_output_schema(schema_ref! {}))]
+    #[case::explicit_schema(ParquetReadOptions::default().with_output_schema(delta_schema()))]
+    #[case::offset(ParquetReadOptions::default().with_result_offset(1))]
+    #[case::limit(ParquetReadOptions::default().with_result_limit(0))]
+    #[case::selection(ParquetReadOptions::default().with_row_selection(
+        crate::FileRowSelection::from_ranges(vec![]).unwrap()
+    ))]
+    fn exact_read_default_rejects_options_before_legacy_delegation(
+        #[case] options: ParquetReadOptions,
+    ) {
         let (reporter, _guard) = install_capture();
-        let inner: Arc<dyn ParquetHandler> = Arc::new(StubParquetHandler::default());
-        let handler = MeteredParquetHandler::new(inner);
+        let stub = Arc::new(StubParquetHandler::default());
+        let handler = MeteredParquetHandler::new(stub.clone());
+        let result = handler.read_parquet_file_with_options(
+            &fake_file("data.parquet", 1),
+            delta_schema(),
+            options,
+        );
+        let error = result.err().unwrap();
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::Unsupported(_)
+        ));
+        assert!(reporter.events().is_empty());
+        assert!(
+            !stub
+                .cancellation_read_called
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+    }
 
-        let files = vec![fake_file("a.parquet", 256), fake_file("b.parquet", 1024)];
-        let iter = handler
-            .read_parquet_files(&files, delta_schema(), None)
-            .unwrap();
-        let _: Vec<_> = iter.collect();
+    #[rstest::rstest]
+    #[case::multi_file(None)]
+    #[case::plain(Some(ParquetReadOptions::default()))]
+    #[case::with_token(Some(ParquetReadOptions::default()
+        .with_cancellation_token(Arc::new(TestCancellationToken::default()))))]
+    fn read_parquet_data_emits_parquet_read_completed(#[case] options: Option<ParquetReadOptions>) {
+        // GIVEN: The inner handler relies on the default implementation for exact reads.
+        let (reporter, _guard) = install_capture();
+        let stub = Arc::new(StubParquetHandler::default());
+        let handler = MeteredParquetHandler::new(stub.clone());
+        let files = [fake_file("a.parquet", 256), fake_file("b.parquet", 1024)];
 
+        // WHEN: Exhaust the iterator for a single exact read or a multi-file read.
+        let exact = options.is_some();
+        let iter = match options {
+            Some(options) => {
+                handler.read_parquet_file_with_options(&files[0], delta_schema(), options)
+            }
+            None => handler.read_parquet_files(&files, delta_schema(), None),
+        }
+        .unwrap();
+        assert_eq!(iter.count(), 0);
+
+        // THEN: Plain exact reads delegate to the cancellation-aware method and report once.
+        assert_eq!(
+            stub.cancellation_read_called
+                .load(std::sync::atomic::Ordering::SeqCst),
+            exact
+        );
         let events = reporter.events();
-        let read = events
-            .iter()
-            .find(|e| matches!(e, MetricEvent::ParquetReadCompleted(_)))
-            .expect("expected ParquetReadCompleted event");
-        let MetricEvent::ParquetReadCompleted(e) = read else {
-            unreachable!();
+        let [MetricEvent::ParquetReadCompleted(read)] = events.as_slice() else {
+            panic!("unexpected events: {events:?}");
         };
-        assert_eq!(e.num_files, 2);
-        assert_eq!(e.bytes_read, 1280);
+        assert_eq!(read.num_files, if exact { 1 } else { 2 });
+        assert_eq!(read.bytes_read, if exact { 256 } else { 1280 });
     }
 
     #[rstest::rstest]

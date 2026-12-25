@@ -782,7 +782,7 @@ pub struct JsonReadCompleted {
     pub bytes_read: u64,
 }
 
-/// A `ParquetHandler::read_parquet_files` call completed.
+/// A Parquet data iterator was exhausted or dropped. See [`kernel::ParquetReadCompleted`].
 #[repr(C)]
 pub struct ParquetReadCompleted {
     pub ctx: MetricContext,

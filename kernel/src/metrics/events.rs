@@ -2245,9 +2245,9 @@ impl fmt::Display for JsonReadCompleted {
 // ParquetReadCompleted
 // ====================================================================
 
-/// Emitted once per `ParquetHandler::read_parquet_files` call when the returned iterator is
-/// fully consumed or dropped. `bytes_read` is the sum of on-disk `FileMeta::size`, not the
-/// deserialized payload size.
+/// Emitted once when a Parquet data iterator, including an exact read, is exhausted or dropped.
+/// Reads that fail before returning an iterator emit no event. `bytes_read` sums the on-disk
+/// file sizes even when the reader fetches only part of a file.
 #[derive(Debug, Clone)]
 pub struct ParquetReadCompleted {
     pub ctx: MetricContext,
@@ -3112,8 +3112,8 @@ pub fn emit_json_read_completed(operation_id: MetricId, num_files: u64, bytes_re
 
 /// Emit a [`MetricEvent::ParquetReadCompleted`] via a tracing span.
 ///
-/// Call once per [`crate::ParquetHandler::read_parquet_files`] invocation, at iterator exhaustion
-/// or drop. Create `operation_id` when the read begins and retain it with the iterator.
+/// Call once per returned Parquet data iterator at exhaustion or drop, including for exact reads.
+/// Create `operation_id` when the read begins and retain it with the iterator.
 pub fn emit_parquet_read_completed(operation_id: MetricId, num_files: u64, bytes_read: u64) {
     let _span = tracing::span!(
         tracing::Level::INFO,
