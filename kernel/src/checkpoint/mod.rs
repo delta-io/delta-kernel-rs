@@ -140,6 +140,9 @@ use crate::{
 };
 
 pub(crate) mod collation_stats;
+mod incremental;
+mod request;
+pub use request::*;
 mod info;
 pub(crate) mod metrics;
 #[cfg(feature = "declarative-plans")]
@@ -409,6 +412,17 @@ impl RetentionCalculator for CheckpointWriter {
 impl CheckpointWriter {
     /// Creates a new [`CheckpointWriter`] for the given snapshot.
     pub(crate) fn try_new(snapshot: SnapshotRef, engine: &dyn Engine) -> Result<Self> {
+        let is_v2 = snapshot
+            .table_configuration()
+            .is_feature_supported(&TableFeature::V2Checkpoint);
+        Self::try_new_for_format(snapshot, engine, is_v2)
+    }
+
+    pub(crate) fn try_new_for_format(
+        snapshot: SnapshotRef,
+        engine: &dyn Engine,
+        is_v2: bool,
+    ) -> Result<Self> {
         snapshot
             .table_configuration()
             .ensure_read_write_supported()?;
@@ -419,7 +433,7 @@ impl CheckpointWriter {
         // create gaps in the version history, thereby breaking old readers.
         snapshot.log_segment().validate_published()?;
 
-        let schema_context = Self::checkpoint_schema_context(&snapshot, engine)?;
+        let schema_context = Self::checkpoint_schema_context(&snapshot, engine, is_v2)?;
         let read_schema = build_checkpoint_read_schema(
             &schema_context.checkpoint_base_schema,
             &schema_context.stats_schema,
@@ -480,7 +494,7 @@ impl CheckpointWriter {
     /// writer.finalize(&engine, &last_checkpoint_stats)?;
     /// ```
     // Implementation overview:
-    // 1. Determines whether to write a V1 or V2 checkpoint based on `v2Checkpoints` feature
+    // 1. Uses the V1 or V2 schema selected when constructing the writer.
     // 2. Builds a read schema with stats_parsed for COALESCE expressions
     // 3. Reads actions from the log segment and deduplicates via reconciliation
     // 4. Applies stats transforms (COALESCE/drop) to each reconciled batch
@@ -572,8 +586,7 @@ impl CheckpointWriter {
         )
     }
 
-    /// Writes a checkpoint without sidecars, will automatically choose V1 or V2
-    /// based on the table features.
+    /// Writes an inline checkpoint using the writer's resolved V1 or V2 schema.
     pub(crate) fn write_checkpoint_without_sidecars(
         &self,
         engine: &dyn Engine,
@@ -881,12 +894,11 @@ impl CheckpointWriter {
     fn checkpoint_schema_context(
         snapshot: &SnapshotRef,
         engine: &dyn Engine,
+        is_v2: bool,
     ) -> KernelResult<CheckpointSchemaContext> {
         let tc = snapshot.table_configuration();
         let config = StatsTransformConfig::from_table_properties(snapshot.table_properties());
 
-        // Select schema based on V2 checkpoint support
-        let is_v2 = tc.is_feature_supported(&TableFeature::V2Checkpoint);
         let base_schema = if is_v2 {
             CHECKPOINT_ACTIONS_SCHEMA_V2.clone()
         } else {
@@ -1021,7 +1033,7 @@ fn checked_sum_action_counts(left: i64, right: i64) -> KernelResult<i64> {
         .ok_or_else(|| KernelError::checkpoint_write("checkpoint action count overflow"))
 }
 
-/// Verifies that the size the parquet writer reported matches the size the storage layer reports
+/// Verifies that the size the writer reported matches the size the storage layer reports
 /// via `head`, guarding against a truncated or partially-written file. `path` names the file in
 /// the error message.
 fn verify_written_size(path: &Url, written_size: u64, observed_size: u64) -> KernelResult<()> {

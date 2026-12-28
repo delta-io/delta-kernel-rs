@@ -55,7 +55,7 @@ pub enum ParseIntervalError {
 /// duration.
 ///
 /// [Spark interval parser]: https://github.com/apache/spark/blob/5a57efdcee9e6569d8de4272bda258788cf349e3/sql/api/src/main/scala/org/apache/spark/sql/catalyst/util/SparkIntervalUtils.scala#L134
-pub(super) fn parse_interval(
+pub(crate) fn parse_interval(
     value: &str,
     allow_nanos: bool,
 ) -> Result<Duration, ParseIntervalError> {
