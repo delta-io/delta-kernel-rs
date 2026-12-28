@@ -274,6 +274,15 @@ fn valid_checkpoint_is_classified_by_its_contents(
     // Then it is classified by its contents, and scans still see every file.
     let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
     assert_eq!(info.checkpoint_type(), expected);
+    let has_sidecars = contents == Contents::V2Sidecars;
+    assert_eq!(info.version(), 2);
+    assert_eq!(info.num_sidecars(), usize::from(has_sidecars));
+    assert_eq!(
+        info.oldest_sidecar_modification_time(),
+        has_sidecars.then_some(0)
+    );
+    assert_eq!(info.sidecar_size_in_bytes() > 0, has_sidecars);
+    assert!(info.size_in_bytes() > info.sidecar_size_in_bytes());
     assert_eq!(
         snapshot.reader().get_checkpoint_type(&no_io).unwrap(),
         Some(expected)
