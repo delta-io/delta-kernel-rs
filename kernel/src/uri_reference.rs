@@ -1,8 +1,7 @@
 //! RFC 3986 URI-reference syntax: whether a reference is absolute (has a scheme) or relative, and
 //! percent-encoding or decoding its path while keeping any `scheme:[//authority]` prefix.
 
-// The location helpers are only used by the arrow expression evaluator and the AMT path code, so
-// a build with neither feature leaves them unused. `scheme_len` is always used.
+// The location helpers are used only when their corresponding features are enabled.
 #![cfg_attr(
     not(any(
         feature = "adaptive-metadata-in-dev",
@@ -13,7 +12,13 @@
 
 use std::borrow::Cow;
 
-#[cfg(feature = "adaptive-metadata-in-dev")]
+#[cfg(feature = "default-engine-base")]
+use url::Url;
+
+#[cfg(any(
+    feature = "adaptive-metadata-in-dev",
+    all(feature = "declarative-plans", any(test, feature = "test-utils"))
+))]
 use crate::path_encoding::uri_decode_path;
 use crate::path_encoding::uri_encode_path;
 
@@ -45,10 +50,42 @@ pub(crate) fn uri_encode_location(location: &str) -> Cow<'_, str> {
 /// The inverse of [`uri_encode_location`]: percent-decodes the path with [`uri_decode_path`],
 /// keeping any `scheme:[//authority]` prefix verbatim. Returns `None` if the decoded path is not
 /// valid UTF-8.
-#[cfg(feature = "adaptive-metadata-in-dev")]
+#[cfg(any(
+    feature = "adaptive-metadata-in-dev",
+    all(feature = "declarative-plans", any(test, feature = "test-utils"))
+))]
 pub(crate) fn uri_decode_location(location: &str) -> Option<Cow<'_, str>> {
     let (prefix, path) = split_prefix(location);
     Some(with_prefix(location, prefix, path, uri_decode_path(path)?))
+}
+
+/// Returns whether two hierarchical URLs have the same scheme and authority.
+#[cfg(feature = "default-engine-base")]
+#[cfg_attr(
+    not(all(feature = "declarative-plans", any(test, feature = "test-utils"))),
+    allow(dead_code)
+)]
+pub(crate) fn same_url_authority(left: &Url, right: &Url) -> bool {
+    same_authority_components(left, right) && left.scheme() == right.scheme()
+}
+
+#[cfg(feature = "default-engine-base")]
+#[cfg_attr(
+    not(all(feature = "declarative-plans", any(test, feature = "test-utils"))),
+    allow(dead_code)
+)]
+fn same_authority_components(left: &Url, right: &Url) -> bool {
+    let same_host = match (left.host_str(), right.host_str()) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        (None, None) => true,
+        _ => false,
+    };
+    !left.cannot_be_a_base()
+        && !right.cannot_be_a_base()
+        && left.username() == right.username()
+        && left.password() == right.password()
+        && same_host
+        && left.port_or_known_default() == right.port_or_known_default()
 }
 
 /// Splits `location` into its `scheme:[//authority]` prefix, empty for a relative reference, and
@@ -100,6 +137,27 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "default-engine-base")]
+    #[rstest]
+    #[case::host_case("S3://Bucket/table/", "s3://bucket/table/x", true)]
+    #[case::scheme("s3://bucket/table/", "s3a://bucket/table/x", false)]
+    #[case::container(
+        "abfss://c1@acct.dfs.core.windows.net/table/",
+        "abfss://c2@acct.dfs.core.windows.net/table/x",
+        false
+    )]
+    #[case::different_scheme_and_container(
+        "abfss://c1@acct.dfs.core.windows.net/table/",
+        "abfs://c2@acct.dfs.core.windows.net/table/x",
+        false
+    )]
+    #[case::different_host("s3://bucket/table/", "s3a://other/table/x", false)]
+    fn url_authority_comparison(#[case] left: &str, #[case] right: &str, #[case] same: bool) {
+        let left = Url::parse(left).unwrap();
+        let right = Url::parse(right).unwrap();
+        assert_eq!(same_url_authority(&left, &right), same);
+    }
+
     #[rstest]
     #[case::single_char("s3://b/a", Some(2))]
     #[case::compound("git+ssh://host/repo", Some(7))]
@@ -135,8 +193,17 @@ mod tests {
         "abfss://c1@acct.dfs.core.windows.net/t/a%20b.bin"
     )]
     #[case::authority_only("s3://bucket", "s3://bucket")]
+    #[case::authority_space_is_verbatim("s3://a b/x.parquet", "s3://a b/x.parquet")]
     #[case::no_authority("C:/data dir/a", "C:/data%20dir/a")]
     #[case::non_ascii("data/M\u{fc}nchen", "data/M%C3%BCnchen")]
+    #[case::special_characters(
+        "dir/a b|[c]^\\%#?.parquet",
+        "dir/a%20b%7C%5Bc%5D%5E%5C%25%23%3F.parquet"
+    )]
+    #[case::directory("dir/a b/", "dir/a%20b/")]
+    #[case::colon_filename("a:b.parquet", "a:b.parquet")]
+    #[case::url_like_filename("s3://bucket/victim/x.parquet", "s3://bucket/victim/x.parquet")]
+    #[case::scheme_like_directory("foo:bar/baz.parquet", "foo:bar/baz.parquet")]
     #[case::lone_space(" ", "%20")]
     #[case::lone_hash("#", "%23")]
     #[case::lone_percent("%", "%25")]
@@ -145,11 +212,11 @@ mod tests {
         let actual = uri_encode_location(raw);
         assert_eq!(matches!(actual, Cow::Borrowed(_)), raw == encoded);
         assert_eq!(actual, encoded);
-        #[cfg(feature = "adaptive-metadata-in-dev")]
+        #[cfg(any(feature = "adaptive-metadata-in-dev", feature = "declarative-plans"))]
         assert_eq!(uri_decode_location(encoded).unwrap(), raw);
     }
 
-    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[cfg(any(feature = "adaptive-metadata-in-dev", feature = "declarative-plans"))]
     #[test]
     fn test_uri_decode_location_rejects_invalid_utf8() {
         assert_eq!(uri_decode_location("s3://b/%FF"), None);
