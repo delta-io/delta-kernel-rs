@@ -44,7 +44,7 @@ async fn checkpoint_protection_allows_writes(
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
     let checkpointed = committed
-        .checkpoint(engine.as_ref(), None /* spec */)?
+        .checkpoint(engine.as_ref(), &Default::default())?
         .snapshot;
     checkpointed.write_checksum(engine.as_ref())?;
     test_read(&data, &table_url, engine.clone())?;

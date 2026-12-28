@@ -118,6 +118,13 @@ pub enum ChecksumWriteResult {
     Written,
 }
 
+/// Legacy C callers select a feature-based format until the C API migrates.
+enum CheckpointRequest<'a> {
+    Spec(&'a CheckpointSpec),
+    #[cfg(feature = "internal-api")]
+    Legacy(Option<&'a crate::checkpoint::LegacyCheckpointSpec>),
+}
+
 /// In-memory representation of a specific snapshot of a Delta table. While a `DeltaTable` exists
 /// throughout time, `Snapshot`s represent a view of a table at a specific point in time; they
 /// have a defined schema (which may change over time for any given table), specific version, and
@@ -2040,9 +2047,11 @@ impl Snapshot {
 
     /// Writes a checkpoint and returns its publication outcome, snapshot and work statistics.
     ///
-    /// Pass [`CheckpointSpec::UseCheckpointPolicy`] to honor the table policy and choose a
-    /// construction mode. Existing callers that pass `None` or an explicit format retain
-    /// feature-based full checkpoint selection.
+    /// Kernel uses V2 only when the table supports `v2Checkpoint` and `delta.checkpointPolicy`
+    /// is `v2`. Otherwise Kernel constructs a full classic V1 checkpoint and ignores all V2
+    /// options, including the construction mode. Kernel writes classic Parquet roots. V2 stores
+    /// actions inline by default. Enable sidecars to allow incremental writes.
+    /// [`CheckpointSpec::V1`] constructs a full V1 checkpoint regardless of table policy.
     ///
     /// [`CheckpointMode::Full`] reconciles the entire state. [`CheckpointMode::PreferIncremental`]
     /// continues with a full write if reuse is ineligible and reports the fallback reason.
@@ -2074,6 +2083,25 @@ impl Snapshot {
     /// # Ok(result.snapshot)
     /// # }
     /// ```
+    pub fn checkpoint(
+        self: &SnapshotRef,
+        engine: &dyn Engine,
+        spec: &CheckpointSpec,
+    ) -> Result<CheckpointResult> {
+        self.checkpoint_impl(engine, CheckpointRequest::Spec(spec))
+    }
+
+    /// Preserves the existing C ABI's feature-based full checkpoint selection and validation.
+    #[cfg(feature = "internal-api")]
+    #[doc(hidden)]
+    pub fn checkpoint_for_ffi(
+        self: &SnapshotRef,
+        engine: &dyn Engine,
+        spec: Option<&crate::checkpoint::LegacyCheckpointSpec>,
+    ) -> Result<CheckpointResult> {
+        self.checkpoint_impl(engine, CheckpointRequest::Legacy(spec))
+    }
+
     #[instrument(
         parent = &self.span,
         name = "snap.checkpoint",
@@ -2088,10 +2116,10 @@ impl Snapshot {
             num_sidecars_written),
         err
     )]
-    pub fn checkpoint<'a>(
+    fn checkpoint_impl(
         self: &SnapshotRef,
         engine: &dyn Engine,
-        spec: impl Into<Option<&'a CheckpointSpec>>,
+        request: CheckpointRequest<'_>,
     ) -> Result<CheckpointResult> {
         let start = Instant::now();
         let span = tracing::Span::current();
@@ -2109,8 +2137,8 @@ impl Snapshot {
         let supported = self
             .table_configuration()
             .is_feature_supported(&TableFeature::V2Checkpoint);
-        let (mode, is_v2, hint, max_sidecar_age) = match spec.into() {
-            Some(CheckpointSpec::UseCheckpointPolicy(options)) => {
+        let (mode, is_v2, hint, max_sidecar_age) = match request {
+            CheckpointRequest::Spec(CheckpointSpec::UseCheckpointPolicy(options)) => {
                 let is_v2 = supported
                     && self.table_properties().checkpoint_policy == Some(CheckpointPolicy::V2);
                 let hint = options.sidecars.as_ref().filter(|_| is_v2).map(|sidecars| {
@@ -2132,7 +2160,11 @@ impl Snapshot {
                         .and_then(|options| options.max_sidecar_age),
                 )
             }
-            spec => (
+            CheckpointRequest::Spec(CheckpointSpec::V1) => {
+                (CheckpointMode::Full, false, None, None)
+            }
+            #[cfg(feature = "internal-api")]
+            CheckpointRequest::Legacy(spec) => (
                 CheckpointMode::Full,
                 supported,
                 crate::checkpoint::legacy_sidecar_hint(spec, supported)?,

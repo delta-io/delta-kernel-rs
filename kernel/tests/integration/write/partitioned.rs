@@ -1165,7 +1165,7 @@ fn verify_and_checkpoint(
     let sorted = read_sorted(snapshot, engine.clone())?;
     assert_fn(&sorted);
 
-    snapshot.checkpoint(engine.as_ref(), None)?;
+    snapshot.checkpoint(engine.as_ref(), &Default::default())?;
     let reloaded = Snapshot::builder_for(snapshot.table_root()).build(engine.as_ref())?;
     let sorted = read_sorted(&reloaded, engine)?;
     assert_fn(&sorted);

@@ -33,15 +33,13 @@ pub struct V2CheckpointOptions {
 }
 
 /// Selects the checkpoint format and its construction options.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum CheckpointSpec {
     /// Select V2 when supported and required by table policy, otherwise V1.
     /// All V2 options, including mode, are ignored when policy selects V1.
     UseCheckpointPolicy(V2CheckpointOptions),
-    /// Request a full V1 checkpoint on a table without V2 support.
+    /// Construct a full V1 checkpoint regardless of the table's checkpoint policy.
     V1,
-    /// Request a full V2 checkpoint on a table with V2 support.
-    V2(super::V2CheckpointConfig),
 }
 
 impl Default for CheckpointSpec {

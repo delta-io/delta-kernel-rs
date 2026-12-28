@@ -61,6 +61,8 @@ and Parquet sidecars.
 - `IncrementalOnly` returns `Skipped(reason)` if V2 reuse is ineligible, including for inline
   V2 output. The attempt can leave unreferenced tail sidecars for metadata cleanup.
 
+Use `CheckpointSpec::V1` to write a full V1 checkpoint even when the table policy selects V2.
+This overrides the policy for one write without changing the table properties.
 `CheckpointSpec::default()` follows the table policy and defaults to full inline construction.
 
 The sizing hint controls newly written sidecars. `SidecarOptions::max_sidecar_age`

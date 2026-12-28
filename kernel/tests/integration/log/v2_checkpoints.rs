@@ -297,7 +297,7 @@ async fn test_v2_checkpoint_parquet_write(
 
     // This writes to parquet — will fail if the checkpointMetadata batch has a different
     // schema than the action batches.
-    snapshot.checkpoint(engine.as_ref(), None)?;
+    snapshot.checkpoint(engine.as_ref(), &Default::default())?;
 
     let ckpt_file = load_existing_single_file_checkpoint_path(&table_path, snapshot.version());
     let ckpt_batch = read_parquet_file(&ckpt_file);
@@ -1302,7 +1302,7 @@ async fn test_snapshot_checkpoint_default_on_v2_table(
     .await?;
 
     let version = snapshot.version();
-    snapshot.checkpoint(engine.as_ref(), None)?;
+    snapshot.checkpoint(engine.as_ref(), &Default::default())?;
 
     let sidecars_dir = std::path::Path::new(&table_path).join("_delta_log/_sidecars");
     assert!(
@@ -1828,7 +1828,7 @@ async fn snapshot_selects_uuid_checkpoint_over_classic_at_one_version(
     let version = snapshot.version();
 
     // Writes `<version>.checkpoint.parquet` plus a `_last_checkpoint` describing it.
-    snapshot.checkpoint(engine.as_ref(), None)?;
+    snapshot.checkpoint(engine.as_ref(), &Default::default())?;
 
     // As of v0.27.0 kernel writes only classic names, which this test depends on.
     let classic_path = load_existing_single_file_checkpoint_path(&table_path, version);

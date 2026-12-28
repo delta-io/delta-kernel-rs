@@ -3,11 +3,13 @@
 //! [`SelectedCheckpointType`] describes selected checkpoints and requested writes by V1/V2 format,
 //! independently of the checkpoint write policy.
 //!
-//! If you want an all-in-one API that handles writing the checkpoint, use
-//! [`Snapshot::checkpoint`] instead.
+//! [`Snapshot::checkpoint`] selects V2 when both the feature and policy allow it. Pass a
+//! [`CheckpointMode`] to control reuse and [`V2CheckpointOptions`] to configure sidecars.
+//! Use [`crate::SnapshotReader::get_checkpoint_summary`] to inspect the selected checkpoint
+//! before a write.
 //!
 //! ## Checkpoint Types and Selection Logic
-//! This API supports two checkpoint types, selected based on table features:
+//! The connector-driven writer selects a checkpoint type based on table features:
 //!
 //! | Table Feature    | Resulting Checkpoint Type                   | Description                                                                                                             |
 //! |------------------|---------------------------------------------|-------------------------------------------------------------------------------------------------------------------------|
@@ -91,13 +93,6 @@
 //!
 //! ## Warning
 //! Multi-part (V1) checkpoints are DEPRECATED and UNSAFE.
-//!
-//! ## Note
-//! We currently do not plan to support UUID-named V2 checkpoints, since S3's put-if-absent
-//! semantics remove the need for UUIDs to ensure uniqueness. Supporting only classic-named
-//! checkpoints avoids added complexity, such as coordinating naming decisions between kernel and
-//! engine, and handling coexistence with legacy V1 checkpoints. If a compelling use case arises
-//! in the future, we can revisit this decision.
 //!
 //! [`CheckpointMetadata`]: crate::actions::CheckpointMetadata
 //! [`FileMeta`]: crate::FileMeta
@@ -287,57 +282,43 @@ struct CheckpointSchemaContext {
     is_v2: bool,
 }
 
-/// Default value for [`V2CheckpointConfig::WithSidecar::file_actions_per_sidecar_hint`].
+/// Default value for [`SidecarOptions::file_actions_per_sidecar_hint`].
 /// It's the suggested upper bound of file actions (`add` and `remove`) per sidecar file when
 /// the caller does not provide an explicit hint.
 pub const DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT: usize = 50_000;
 
-/// Configuration for V2 checkpoints.
-///
-/// Note: "File actions" here means `add` and `remove` actions. "Non-file actions" means
-/// the rest (`protocol`, `metaData`, `txn`, etc.).
+/// Compatibility types for the existing C checkpoint entry point.
+#[cfg(feature = "internal-api")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum LegacyCheckpointSpec {
+    V1,
+    V2(V2CheckpointConfig),
+}
+
+#[cfg(feature = "internal-api")]
+#[doc(hidden)]
 #[derive(Debug)]
 pub enum V2CheckpointConfig {
-    /// Write a V2 checkpoint without sidecar files.
     NoSidecar,
-    /// Write a V2 checkpoint with file actions split into [Sidecar Files]. A main
-    /// checkpoint file is written, with one `sidecar` action pointing to each sidecar file.
-    ///
-    /// # Benefits of Sidecars
-    /// - **Read parallelism**: readers can fetch sidecars in parallel.
-    /// - **Smaller main checkpoint**: callers that only need non-file actions (e.g. `protocol`,
-    ///   `metaData`) can skip the sidecars entirely.
-    ///
-    /// # Note
-    /// Sidecars add extra write cost (one parquet file per sidecar).
-    ///
-    /// [Sidecar Files]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#sidecar-files
     WithSidecar {
-        /// Suggested number of file actions per sidecar file. When there are X file actions,
-        /// the number of sidecars will roughly be `X / file_actions_per_sidecar_hint`.
-        ///
-        /// This is a hint, not a strict limit, because file actions are stored in `EngineData`
-        /// batches that cannot be split. For example, if the hint is 99 but a single
-        /// `EngineData` batch contains 100 file actions, all 100 will be written to one sidecar.
-        ///
-        /// When `None`, kernel uses [`DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT`] (50,000) as the
-        /// default.
         file_actions_per_sidecar_hint: Option<usize>,
     },
 }
 
+#[cfg(feature = "internal-api")]
 pub(crate) fn legacy_sidecar_hint(
-    spec: Option<&CheckpointSpec>,
+    spec: Option<&LegacyCheckpointSpec>,
     supported: bool,
 ) -> KernelResult<Option<usize>> {
     match spec {
-        Some(CheckpointSpec::V2(_)) if !supported => Err(KernelError::checkpoint_write(
+        Some(LegacyCheckpointSpec::V2(_)) if !supported => Err(KernelError::checkpoint_write(
             "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
         )),
-        Some(CheckpointSpec::V1) if supported => Err(KernelError::unsupported(
+        Some(LegacyCheckpointSpec::V1) if supported => Err(KernelError::unsupported(
             "Kernel does not support writing V1 checkpoints when the table supports v2Checkpoint",
         )),
-        Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+        Some(LegacyCheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
             file_actions_per_sidecar_hint,
         })) => match file_actions_per_sidecar_hint {
             Some(0) => Err(KernelError::checkpoint_write(

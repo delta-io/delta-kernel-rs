@@ -116,7 +116,7 @@ async fn build_capped_table_with_checkpoint(
         .await?;
     }
 
-    snapshot.checkpoint(engine.as_ref(), None)?;
+    snapshot.checkpoint(engine.as_ref(), &Default::default())?;
     Ok((tmp_dir, table_path, engine))
 }
 
@@ -281,7 +281,7 @@ async fn build_table_with_past_cap_stats(
         &[("delta.dataSkippingNumIndexedCols", "2")],
     )?;
     if checkpoint {
-        snapshot.checkpoint(engine.as_ref(), None)?;
+        snapshot.checkpoint(engine.as_ref(), &Default::default())?;
     }
     Ok((tmp_dir, table_path, engine))
 }
@@ -768,7 +768,7 @@ async fn extended_year_timestamp_round_trip_via_checkpoint_and_remove(
     // Checkpoint at v1: build_stats_parsed_expr COALESCE evaluates parse_json on the v1
     // batch and materializes stats_parsed with file_B's EventTime safe-cast to NULL.
     let snapshot_v1 = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    snapshot_v1.checkpoint(engine.as_ref(), None)?;
+    snapshot_v1.checkpoint(engine.as_ref(), &Default::default())?;
 
     // v2: file_C via JSON commit, post-checkpoint. Reads still see this as JSON stats and
     // run parse_json at scan time.
@@ -1445,7 +1445,7 @@ async fn all_null_files_pruned_regardless_of_source(
     // Checkpoint so the all-null file (and the kept file) are sourced from the checkpoint parquet.
     if use_checkpoint {
         let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-        snapshot.checkpoint(engine.as_ref(), None)?;
+        snapshot.checkpoint(engine.as_ref(), &Default::default())?;
     }
 
     // v2: post-checkpoint JSON commit adding an all-null file (the delta-log source).

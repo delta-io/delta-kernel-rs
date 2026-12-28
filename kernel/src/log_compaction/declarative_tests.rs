@@ -79,7 +79,7 @@ fn compaction_preserves_action_payloads(
     let engine = SyncEngine::new_with_store(table.store().clone());
     if checkpoint {
         build_snapshot!(VersionTarget::Latest, table.table_root(), &engine)
-            .checkpoint(&engine, None)?;
+            .checkpoint(&engine, &Default::default())?;
     }
     for version in 1..=2 {
         futures::executor::block_on(add_commit(

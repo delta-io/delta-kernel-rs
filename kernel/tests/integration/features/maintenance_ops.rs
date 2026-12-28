@@ -49,7 +49,9 @@ async fn test_checkpoint_and_checksum_return_updated_snapshots(
     assert!(seg.listed.latest_crc_file.is_none());
 
     // ===== WHEN: we checkpoint =====
-    let snapshot_w_ckpt = snapshot.checkpoint(engine.as_ref(), None)?.snapshot;
+    let snapshot_w_ckpt = snapshot
+        .checkpoint(engine.as_ref(), &Default::default())?
+        .snapshot;
     let seg = snapshot_w_ckpt.log_segment();
 
     // ===== THEN =====
@@ -108,7 +110,7 @@ async fn test_checkpoint_already_exists(
         outcome: result,
         snapshot: snapshot_w_ckpt,
         ..
-    } = snapshot.checkpoint(engine.as_ref(), None)?;
+    } = snapshot.checkpoint(engine.as_ref(), &Default::default())?;
     assert_eq!(result, CheckpointOutcome::Written);
 
     // Calling checkpoint again on the returned snapshot detects the existing checkpoint
@@ -116,7 +118,7 @@ async fn test_checkpoint_already_exists(
         outcome: result,
         snapshot: unchanged,
         ..
-    } = snapshot_w_ckpt.checkpoint(engine.as_ref(), None)?;
+    } = snapshot_w_ckpt.checkpoint(engine.as_ref(), &Default::default())?;
     assert_eq!(result, CheckpointOutcome::AlreadyExists);
     assert_eq!(unchanged.version(), snapshot_w_ckpt.version());
 
@@ -126,7 +128,9 @@ async fn test_checkpoint_already_exists(
         fresh.log_segment().checkpoint_version,
         Some(snapshot.version())
     );
-    let result = fresh.checkpoint(engine.as_ref(), None)?.outcome;
+    let result = fresh
+        .checkpoint(engine.as_ref(), &Default::default())?
+        .outcome;
     assert_eq!(result, CheckpointOutcome::AlreadyExists);
 
     Ok(())

@@ -134,7 +134,7 @@ async fn snapshot_and_transaction_return_stored_generated_columns_in_schema_orde
 
     let mut snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     if checkpoint {
-        snapshot.checkpoint(engine.as_ref(), None)?;
+        snapshot.checkpoint(engine.as_ref(), &Default::default())?;
         // A reloaded snapshot reads Metadata from the checkpoint instead of the commit.
         snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     }

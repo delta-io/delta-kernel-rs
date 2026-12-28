@@ -308,7 +308,7 @@ async fn checkpoint_duration_includes_data_writes_and_excludes_hint_writes(
     let snapshot = Snapshot::builder_for(table.table_root()).build(&engine.engine())?;
 
     let started = Instant::now();
-    let result = snapshot.checkpoint(&engine.engine(), None);
+    let result = snapshot.checkpoint(&engine.engine(), &Default::default());
     let total_duration = started.elapsed();
 
     let events = checkpoint_events(&reporter);
@@ -470,7 +470,7 @@ async fn checkpoint_write_errors_preserve_mode_and_duration(
     );
     let snapshot = Snapshot::builder_for(table.table_root()).build(&engine.engine())?;
 
-    let result = snapshot.checkpoint(&engine.engine(), None);
+    let result = snapshot.checkpoint(&engine.engine(), &Default::default());
 
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);
@@ -518,7 +518,9 @@ async fn checkpoint_with_newer_hint_reports_written_without_publishing_hint(
         .at_version(1)
         .build(&engine.engine())?;
 
-    let result = snapshot.checkpoint(&engine.engine(), None)?.outcome;
+    let result = snapshot
+        .checkpoint(&engine.engine(), &Default::default())?
+        .outcome;
 
     assert_eq!(result, CheckpointOutcome::Written);
     assert!(engine.json.hint_duration.lock().unwrap().is_none());
@@ -574,7 +576,7 @@ async fn previous_checkpoint_input_timing_includes_setup_and_pulls(
     input.fail_setup = fail_setup;
     input.fail_after = fail_after;
 
-    let result = snapshot.checkpoint(&engine.engine(), None);
+    let result = snapshot.checkpoint(&engine.engine(), &Default::default());
 
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);
@@ -799,7 +801,7 @@ async fn json_checkpoint_input_is_accounted_by_source_role(
     json.checkpoint_input.fail_setup = fail_setup;
     Arc::get_mut(&mut engine.parquet).unwrap().input.delay = Duration::from_millis(5);
 
-    let result = snapshot.checkpoint(&engine.engine(), None);
+    let result = snapshot.checkpoint(&engine.engine(), &Default::default());
 
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);

@@ -993,7 +993,7 @@ async fn test_column_default_round_trips_with_column_mapping_and_checkpoint(
     );
 
     let checkpoint_version = post_commit_snapshot.version();
-    post_commit_snapshot.checkpoint(engine.as_ref(), None)?;
+    post_commit_snapshot.checkpoint(engine.as_ref(), &Default::default())?;
     let checkpoint_path =
         load_existing_single_file_checkpoint_path(&table_path, checkpoint_version);
     let checkpoint_reader =

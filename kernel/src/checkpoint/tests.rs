@@ -89,7 +89,7 @@ fn write_v1_checkpoint(
     }
     #[cfg(not(feature = "declarative-plans"))]
     let _ = declarative;
-    snapshot.checkpoint(engine, None)?;
+    snapshot.checkpoint(engine, &Default::default())?;
     Ok(())
 }
 
@@ -1045,7 +1045,7 @@ async fn test_checkpoint_preserves_domain_metadata() -> Result<()> {
     assert_eq!(domain_value, Some("bar2".to_string()));
 
     // Trigger checkpoint
-    snapshot.checkpoint(&engine, None)?;
+    snapshot.checkpoint(&engine, &Default::default())?;
 
     // ===== Case 2: Verify domain metadata is preserved *after* checkpoint =====
     let snapshot = Snapshot::builder_for(table_url)
@@ -1130,7 +1130,7 @@ async fn test_checkpoint_excludes_tombstoned_domain_metadata() -> Result<()> {
     assert_eq!(snapshot.reader().get_domain_metadata("foo", &engine)?, None);
 
     // ===== Write checkpoint =====
-    snapshot.checkpoint(&engine, None)?;
+    snapshot.checkpoint(&engine, &Default::default())?;
 
     // ===== Verify tombstoned domain is NOT present after loading from checkpoint =====
     let snapshot = Snapshot::builder_for(table_url)
@@ -1350,7 +1350,7 @@ async fn test_stats_config_round_trip(
 
     // Write checkpoint 1 to parquet with (json1, struct1) settings
     let snapshot1 = Snapshot::builder_for(table_root.clone()).build(&engine)?;
-    snapshot1.checkpoint(&engine, None)?;
+    snapshot1.checkpoint(&engine, &Default::default())?;
 
     // Commit 2: update metadata with new settings
     write_commit_to_store(
@@ -1421,7 +1421,7 @@ async fn test_stats_config_round_trip_partitioned(
 
     // Write checkpoint 1 with (json1, struct1) settings
     let snapshot1 = Snapshot::builder_for(table_root.clone()).build(&engine)?;
-    snapshot1.checkpoint(&engine, None)?;
+    snapshot1.checkpoint(&engine, &Default::default())?;
 
     // Commit 2: update metadata with new settings
     write_commit_to_store(
@@ -1527,7 +1527,7 @@ async fn test_checkpoint_with_varchar_metadata_on_field() -> Result<()> {
     let table_root = Url::parse("memory:///").map_err(KernelError::from)?;
     Snapshot::builder_for(table_root.clone())
         .build(&engine)?
-        .checkpoint(&engine, None)?;
+        .checkpoint(&engine, &Default::default())?;
 
     // Version 1: new metadata WITH __CHAR_VARCHAR_TYPE_STRING on the "name" field
     let schema_v1 = schema_ref! {
@@ -1551,7 +1551,7 @@ async fn test_checkpoint_with_varchar_metadata_on_field() -> Result<()> {
     // doesn't see a mismatch
     Snapshot::builder_for(table_root)
         .build(&engine)?
-        .checkpoint(&engine, None)?;
+        .checkpoint(&engine, &Default::default())?;
 
     Ok(())
 }

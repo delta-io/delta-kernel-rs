@@ -431,7 +431,7 @@ async fn load_only_snapshot_rejects_metadata_reads_and_log_maintenance(
     );
     assert_result_error_with_message(snapshot.clone().log_compaction_writer(0, 1), &unsupported);
     assert_result_error_with_message(
-        snapshot.checkpoint(engine.as_ref(), None),
+        snapshot.checkpoint(engine.as_ref(), &Default::default()),
         &format!("{unsupported} for writes"),
     );
     assert_result_error_with_message(
@@ -534,7 +534,7 @@ async fn built_as_latest_is_inherited_by_derived_snapshots(
         outcome: ckpt_result,
         snapshot: after_checkpoint,
         ..
-    } = base.checkpoint(engine.as_ref(), None)?;
+    } = base.checkpoint(engine.as_ref(), &Default::default())?;
     assert_eq!(ckpt_result, CheckpointOutcome::Written);
     assert_eq!(after_checkpoint.is_built_as_latest(), base_is_latest);
 
