@@ -300,6 +300,30 @@ pub(super) async fn parquet_rows(store: &InMemory, path: &str) -> Vec<Value> {
     serde_json::from_slice(&writer.into_inner()).unwrap()
 }
 
+// These checkpoint fixtures use zero-byte Adds. Materialize a protocol-valid checksum without
+// requiring incremental CRC replay to support the operation under test (for example RESTORE).
+pub(super) async fn write_crc_to_store(
+    store: &Arc<InMemory>,
+    snapshot: &Snapshot,
+    num_files: usize,
+) -> KernelResult<()> {
+    let crc = json!({
+        "tableSizeBytes": 0,
+        "numFiles": num_files,
+        "numMetadata": 1,
+        "numProtocol": 1,
+        "metadata": snapshot.table_configuration().metadata(),
+        "protocol": snapshot.table_configuration().protocol(),
+    });
+    store
+        .put(
+            &delta_path_for_version(snapshot.version(), "crc"),
+            serde_json::to_vec(&crc)?.into(),
+        )
+        .await?;
+    Ok(())
+}
+
 /// Create a Protocol action without v2Checkpoint feature support
 fn create_basic_protocol_action() -> Action {
     Action::Protocol(

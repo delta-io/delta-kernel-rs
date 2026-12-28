@@ -1,9 +1,12 @@
 mod eligibility;
+mod metrics;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::Bytes;
 use rstest::rstest;
 use serde_json::{Value, json};
 use url::Url;
@@ -11,21 +14,26 @@ use url::Url;
 use super::SIDECAR_REUSE_WINDOW_MS;
 use super::eligibility::SidecarReuseTailValidator;
 use crate::actions::{CommitInfo, Protocol, SetTransaction};
-use crate::checkpoint::CheckpointMode;
 use crate::checkpoint::tests::{
-    create_metadata_action_with_config, new_in_memory_store,
-    write_commit_to_store as write_actions_to_store,
+    create_metadata_action_with_config, new_in_memory_store, parquet_rows,
+    write_commit_to_store as write_actions_to_store, write_crc_to_store,
+};
+use crate::checkpoint::{
+    CheckpointIneligibility, CheckpointMode, CheckpointSpec, V2CheckpointOptions,
 };
 use crate::engine::DelegatingEngine;
 use crate::engine::sync::SyncEngine;
 use crate::engine_data::FilteredEngineData;
 use crate::log_replay::ActionsBatch;
+use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
+use crate::object_store::path::Path;
 use crate::schema::SchemaRef;
-use crate::unit_test_utils::{Action, create_add_action};
+use crate::unit_test_utils::{Action, create_add_action, create_remove_action};
 use crate::{
-    Engine, EngineData, FileDataReadResultIterator, FileMeta, FileSize, JsonHandler, KernelError,
-    KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler, PredicateRef, Snapshot,
+    Engine, EngineData, FileDataReadResultIterator, FileMeta, FileSize, FileSlice, JsonHandler,
+    KernelError, KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler, PredicateRef,
+    Snapshot, SnapshotRef, StorageHandler,
 };
 
 fn create_metadata_action() -> Action {
@@ -45,6 +53,13 @@ fn create_v2_checkpoint_protocol_action() -> Action {
     )
 }
 
+fn sidecar_spec(mode: CheckpointMode, hint: Option<usize>) -> CheckpointSpec {
+    CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions {
+        mode,
+        ..V2CheckpointOptions::with_sidecars(hint.map(|n| NonZeroUsize::new(n).unwrap()))
+    })
+}
+
 async fn write_base_checkpoint(
     store: &Arc<InMemory>,
     engine: &dyn Engine,
@@ -62,6 +77,13 @@ async fn write_base_checkpoint(
     let info = writer.write_v2_checkpoint_with_sidecars(engine, 1, Default::default())?;
     writer.finalize(engine, &info.last_checkpoint_stats)?;
     Ok(())
+}
+
+async fn latest_with_crc(store: &Arc<InMemory>, num_files: usize) -> crate::Result<SnapshotRef> {
+    let engine = SyncEngine::new_with_store(store.clone());
+    let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
+    write_crc_to_store(store, &snapshot, num_files).await?;
+    Snapshot::builder_for("memory:///").build(&engine)
 }
 
 fn commit_info(operation: Option<&str>) -> Action {
@@ -263,6 +285,178 @@ fn tracked_tail_engine(
             inner: engine.parquet_handler(),
             state,
         }))
+}
+
+fn forbid_inherited_sidecar_input(path: &Url, inherited: &HashSet<String>) {
+    assert!(
+        !inherited.contains(path.path().rsplit('/').next().unwrap()),
+        "inherited sidecar I/O during no-read reuse: {path}"
+    );
+}
+
+struct NoSidecarReadsParquet {
+    inner: Arc<dyn ParquetHandler>,
+    inherited: Arc<HashSet<String>>,
+}
+
+impl ParquetHandler for NoSidecarReadsParquet {
+    fn read_parquet_files(
+        &self,
+        files: &[FileMeta],
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        for file in files {
+            forbid_inherited_sidecar_input(&file.location, &self.inherited);
+        }
+        self.inner
+            .read_parquet_files(files, physical_schema, predicate)
+    }
+
+    fn write_parquet_file(
+        &self,
+        location: Url,
+        data: Box<dyn KernelResultIterator<Box<dyn EngineData>>>,
+    ) -> KernelResult<FileSize> {
+        self.inner.write_parquet_file(location, data)
+    }
+
+    fn read_parquet_footer(&self, file: &FileMeta) -> KernelResult<ParquetFooter> {
+        forbid_inherited_sidecar_input(&file.location, &self.inherited);
+        self.inner.read_parquet_footer(file)
+    }
+}
+
+struct NoSidecarReadsStorage {
+    inner: Arc<dyn StorageHandler>,
+    inherited: Arc<HashSet<String>>,
+}
+
+impl StorageHandler for NoSidecarReadsStorage {
+    fn list_from(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        self.inner.list_from(path, end)
+    }
+
+    fn read_files(
+        &self,
+        files: Vec<FileSlice>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
+        for (path, _) in &files {
+            forbid_inherited_sidecar_input(path, &self.inherited);
+        }
+        self.inner.read_files(files)
+    }
+
+    fn copy_atomic(&self, src: &Url, dest: &Url) -> KernelResult<()> {
+        self.inner.copy_atomic(src, dest)
+    }
+
+    fn put(&self, path: &Url, data: Bytes, overwrite: bool) -> KernelResult<()> {
+        self.inner.put(path, data, overwrite)
+    }
+
+    fn head(&self, path: &Url) -> KernelResult<FileMeta> {
+        forbid_inherited_sidecar_input(path, &self.inherited);
+        self.inner.head(path)
+    }
+
+    fn delete(&self, path: &Url) -> KernelResult<()> {
+        self.inner.delete(path)
+    }
+}
+
+async fn checkpoint_rows(store: &InMemory, version: u64) -> (Vec<Value>, Vec<Value>) {
+    let root = parquet_rows(
+        store,
+        &format!("_delta_log/{version:020}.checkpoint.parquet"),
+    )
+    .await;
+    let mut leaves = Vec::new();
+    for path in sidecars(&root) {
+        leaves.extend(parquet_rows(store, &format!("_delta_log/_sidecars/{path}")).await);
+    }
+    (root, leaves)
+}
+
+fn sidecars(root: &[Value]) -> HashSet<String> {
+    root.iter()
+        .filter_map(|row| row["sidecar"]["path"].as_str().map(str::to_owned))
+        .collect()
+}
+
+async fn replace_base_root_with_json(store: &InMemory, root: &[Value]) {
+    let path = Path::from(
+        "_delta_log/00000000000000000000.checkpoint.00000000-0000-0000-0000-000000000001.json",
+    );
+    let lines = root
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    store
+        .put(&path, Bytes::from(format!("{lines}\n")).into())
+        .await
+        .unwrap();
+    store
+        .delete(&Path::from(
+            "_delta_log/00000000000000000000.checkpoint.parquet",
+        ))
+        .await
+        .unwrap();
+}
+
+fn guarded_engine(store: Arc<InMemory>, inherited: &HashSet<String>) -> DelegatingEngine {
+    let engine = Arc::new(SyncEngine::new_with_store(store));
+    let inherited = Arc::new(inherited.clone());
+    DelegatingEngine::new(engine.clone())
+        .with_parquet_handler(Arc::new(NoSidecarReadsParquet {
+            inner: engine.parquet_handler(),
+            inherited: inherited.clone(),
+        }))
+        .with_storage_handler(Arc::new(NoSidecarReadsStorage {
+            inner: engine.storage_handler(),
+            inherited,
+        }))
+}
+
+async fn assert_hint_counts(store: &InMemory, version: u64) {
+    let (root, leaves) = checkpoint_rows(store, version).await;
+    let hint: Value = serde_json::from_slice(
+        &store
+            .get(&Path::from("_delta_log/_last_checkpoint"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(hint["version"], version);
+    let mut total_bytes = store
+        .head(&Path::from(format!(
+            "_delta_log/{version:020}.checkpoint.parquet"
+        )))
+        .await
+        .unwrap()
+        .size;
+    for path in sidecars(&root) {
+        total_bytes += store
+            .head(&Path::from(format!("_delta_log/_sidecars/{path}")))
+            .await
+            .unwrap()
+            .size;
+    }
+    assert_eq!(hint["size"], json!(root.len() + leaves.len()));
+    assert_eq!(hint["sizeInBytes"], json!(total_bytes));
+    assert_eq!(
+        hint["numOfAddFiles"],
+        json!(leaves.iter().filter(|row| row.get("add").is_some()).count())
+    );
 }
 
 #[tokio::test]
