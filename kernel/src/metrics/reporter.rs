@@ -351,7 +351,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use serde_json::json;
     use test_utils::{LogWriter, ensure_metrics_compatible_global_subscriber};
     use tracing::field::Empty;
     use tracing::span::{Attributes, Id, Record};
@@ -367,8 +366,9 @@ mod tests {
 
     use super::{LoggingMetricsReporter, MetricsReporter as _, ReportGeneratorLayer};
     use crate::FileMeta;
-    use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
+    use crate::checkpoint::{CheckpointInfo, CheckpointSummary, SelectedCheckpointType};
     use crate::expressions::column_name;
+    use crate::last_checkpoint_hint::LastCheckpointHint;
     use crate::metrics::events::{
         SNAPSHOT_COMPLETED_SPAN, SnapshotLoadMetricContext, emit_log_segment_load_failure,
         emit_protocol_metadata_load_failure,
@@ -510,6 +510,37 @@ mod tests {
         );
     }
 
+    fn checkpoint_info(
+        leaf_checkpoint_schema: crate::schema::SchemaRef,
+        counts: Option<(i64, u64)>,
+    ) -> Arc<CheckpointInfo> {
+        let sidecars = [(23, 13), (17, 5)].map(|(last_modified, size)| FileMeta {
+            location: Url::parse(&format!("memory:///private-sidecar-{size}.parquet")).unwrap(),
+            last_modified,
+            size,
+        });
+        let last_checkpoint = LastCheckpointHint {
+            size: 15,
+            size_in_bytes: Some(30),
+            num_of_add_files: counts.map(|(adds, _)| adds),
+            ..Default::default()
+        };
+        let summary = CheckpointSummary::try_new(
+            SelectedCheckpointType::V2,
+            &sidecars,
+            30,
+            &last_checkpoint,
+            counts.map(|(_, removes)| removes),
+        )
+        .unwrap();
+        Arc::new(CheckpointInfo {
+            summary: Arc::new(summary),
+            leaf_checkpoint_schema,
+            sidecars: sidecars.into(),
+            last_checkpoint: Arc::new(last_checkpoint),
+        })
+    }
+
     #[rstest::rstest]
     #[case::written("written", SelectedCheckpointType::V1, true, true)]
     #[case::skipped("skipped", SelectedCheckpointType::V2, true, true)]
@@ -564,28 +595,10 @@ mod tests {
                         duration_ns: 31,
                         source: Some(CheckpointSource::Resolved),
                         info: resolved.then(|| {
-                            Arc::new(CheckpointInfo {
-                                summary: Arc::new(crate::checkpoint::CheckpointSummary {
-                                    version: 0,
-                                    checkpoint_type: SelectedCheckpointType::V1,
-                                    num_sidecars: 1,
-                                    num_add_files: None,
-                                    num_remove_files: None,
-                                    size_in_bytes: 30,
-                                    sidecar_size_in_bytes: 30,
-                                    oldest_sidecar_modification_time: Some(0),
-                                }),
-                                leaf_checkpoint_schema: schema_ref! { nullable "private_schema_field": STRING },
-                                sidecars: vec![FileMeta {
-                                    location: Url::parse("memory:///private-sidecar.parquet").unwrap(),
-                                    last_modified: 0,
-                                    size: 30,
-                                }]
-                                .into(),
-                                last_checkpoint: Arc::new(
-                                    serde_json::from_value(json!({"version":0,"size":2})).unwrap(),
-                                ),
-                            })
+                            checkpoint_info(
+                                schema_ref! { nullable "private_schema_field": STRING },
+                                None,
+                            )
                         }),
                     }),
                 },
@@ -743,31 +756,7 @@ mod tests {
             num_plan_nodes: 3,
             checkpoint: with_checkpoint.then(|| CheckpointMetrics {
                 version: 0,
-                info: Some(Arc::new(CheckpointInfo {
-                    summary: Arc::new(crate::checkpoint::CheckpointSummary {
-                        version: 0,
-                        checkpoint_type: SelectedCheckpointType::V2,
-                        num_sidecars: 1,
-                        num_add_files: None,
-                        num_remove_files: None,
-                        size_in_bytes: 30,
-                        sidecar_size_in_bytes: 13,
-                        oldest_sidecar_modification_time: Some(23),
-                    }),
-                    leaf_checkpoint_schema: leaf_schema,
-                    sidecars: vec![FileMeta {
-                        location: Url::parse("memory:///sidecar.parquet").unwrap(),
-                        last_modified: 23,
-                        size: 13,
-                    }]
-                    .into(),
-                    last_checkpoint: Arc::new(
-                        serde_json::from_value(json!({
-                            "version": 0, "size": 2,
-                        }))
-                        .unwrap(),
-                    ),
-                })),
+                info: Some(checkpoint_info(leaf_schema, Some((7, 3)))),
                 source: Some(CheckpointSource::Resolved),
                 root_footer_calls: 2,
                 sidecar_footer_calls: 3,
@@ -797,6 +786,15 @@ mod tests {
         match (accepted, events.as_slice()) {
             (false, []) => {}
             (true, [MetricEvent::ScanPlanGenerationCompleted(actual)]) => {
+                if with_checkpoint {
+                    let info = actual.checkpoint.as_ref().unwrap().info.as_ref().unwrap();
+                    let summary = info.summary();
+                    assert_eq!(summary.num_add_files(), Some(7));
+                    assert_eq!(summary.num_remove_files(), Some(3));
+                    assert_eq!(summary.sidecar_size_in_bytes(), 18);
+                    assert_eq!(summary.oldest_sidecar_modification_time(), Some(17));
+                    assert_eq!(summary.average_file_actions_per_sidecar(), Some(5.0));
+                }
                 assert_eq!(events[0].context(), &report.ctx);
                 assert_eq!(format!("{actual:?}"), format!("{report:?}"));
             }

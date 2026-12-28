@@ -315,8 +315,8 @@ fn json_field<T: Serialize + ?Sized>(value: &T) -> Option<String> {
         .ok()
 }
 
-// Only compound fields use JSON; this private tuple preserves the complete checkpoint information
-// without adding serialization to its public API or introducing another checkpoint summary type.
+// Kernel emits and decodes this private tuple in the same process through tracing. It is
+// never persisted. The hint supplies the Add count, so only the Remove count needs a new field.
 #[cfg(any(feature = "declarative-plans", test))]
 pub(super) fn checkpoint_info_json(info: &CheckpointInfo) -> Option<String> {
     let sidecars: Vec<_> = info
@@ -330,7 +330,7 @@ pub(super) fn checkpoint_info_json(info: &CheckpointInfo) -> Option<String> {
         sidecars,
         info.size_in_bytes(),
         info.last_checkpoint(),
-        (info.num_add_files(), info.num_remove_files()),
+        info.summary().num_remove_files(),
     ))
 }
 
@@ -341,18 +341,12 @@ pub(super) fn checkpoint_info_from_json(value: &str) -> serde_json::Result<Check
         Vec<(url::Url, i64, u64)>,
         u64,
         Box<LastCheckpointHint>,
-        (Option<u64>, Option<u64>),
+        Option<u64>,
     );
     let mut deserializer = serde_json::Deserializer::from_str(value);
     deserializer.disable_recursion_limit();
-    let (
-        v2,
-        leaf_checkpoint_schema,
-        sidecars,
-        size_in_bytes,
-        last_checkpoint,
-        (num_add_files, num_remove_files),
-    ) = Fields::deserialize(serde_stacker::Deserializer::new(&mut deserializer))?;
+    let (v2, leaf_checkpoint_schema, sidecars, size_in_bytes, last_checkpoint, num_remove_files) =
+        Fields::deserialize(serde_stacker::Deserializer::new(&mut deserializer))?;
     deserializer.end()?;
     let sidecars: Arc<[FileMeta]> = sidecars
         .into_iter()
@@ -362,26 +356,20 @@ pub(super) fn checkpoint_info_from_json(value: &str) -> serde_json::Result<Check
             size,
         })
         .collect();
-    let sidecar_size_in_bytes = sidecars
-        .iter()
-        .try_fold(0_u64, |sum, file| sum.checked_add(file.size))
-        .ok_or_else(|| <serde_json::Error as serde::de::Error>::custom("Sidecar sizes overflow"))?;
-    let summary = Arc::new(CheckpointSummary {
-        version: last_checkpoint.version,
-        checkpoint_type: if v2 {
+    let summary = CheckpointSummary::try_new(
+        if v2 {
             SelectedCheckpointType::V2
         } else {
             SelectedCheckpointType::V1
         },
-        num_sidecars: sidecars.len(),
-        num_add_files,
-        num_remove_files,
+        &sidecars,
         size_in_bytes,
-        sidecar_size_in_bytes,
-        oldest_sidecar_modification_time: sidecars.iter().map(|file| file.last_modified).min(),
-    });
+        &last_checkpoint,
+        num_remove_files,
+    )
+    .map_err(<serde_json::Error as serde::de::Error>::custom)?;
     Ok(CheckpointInfo {
-        summary,
+        summary: Arc::new(summary),
         leaf_checkpoint_schema,
         sidecars,
         last_checkpoint: last_checkpoint.into(),
@@ -441,4 +429,17 @@ impl fmt::Display for ScanPlanReport {
         }
         f.write_str(")")
     }
+}
+
+#[test]
+fn checkpoint_info_rejects_overflowing_sidecar_sizes() {
+    let sidecar = ("memory:///sidecar.parquet", 0, u64::MAX);
+    let value = serde_json::json!([
+        true, crate::schema::schema_ref! {}, [sidecar, sidecar], 0, {"version": 0, "size": 2}, null
+    ]);
+    let error = checkpoint_info_from_json(&value.to_string()).unwrap_err();
+    assert!(
+        error.to_string().contains("Sidecar sizes overflow"),
+        "{error}"
+    );
 }

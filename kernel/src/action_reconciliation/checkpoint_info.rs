@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use crate::actions::{
     CHECKPOINT_METADATA_NAME, CHECKPOINT_NUM_ADD_FILES_TAG, CheckpointMetadata,
-    SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NAME, Sidecar,
+    SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NAME, SIDECAR_NUM_ACTIONS_TAG, Sidecar,
 };
 use crate::checkpoint::{
     CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointInfo, CheckpointSummary, SelectedCheckpointType,
@@ -148,20 +148,16 @@ impl CheckpointInfo {
             root_schema = Some(schema.clone());
             schema
         };
-        let checked_sum = |sum: u64, size: u64| {
-            sum.checked_add(size)
-                .ok_or_else(|| KernelError::invalid_checkpoint("Checkpoint size overflow"))
-        };
-        let sidecar_size_in_bytes = files
-            .iter()
-            .map(|file| file.size)
-            .try_fold(0, checked_sum)?;
         let size_in_bytes = segment
             .listed
             .checkpoint_parts
             .iter()
             .map(|part| part.location.size)
-            .try_fold(sidecar_size_in_bytes, checked_sum)?;
+            .chain(files.iter().map(|file| file.size))
+            .try_fold(0u64, |sum, size| {
+                sum.checked_add(size)
+                    .ok_or_else(|| KernelError::invalid_checkpoint("Checkpoint size overflow"))
+            })?;
         let last_checkpoint = Arc::new(derived_last_checkpoint(
             root,
             segment.checkpoint_hint(),
@@ -171,24 +167,16 @@ impl CheckpointInfo {
             size_in_bytes,
         )?);
         let num_remove_files = metadata
-            .as_ref()
+            .as_deref()
             .filter(|_| !files.is_empty())
-            .and_then(|m| m.tags.as_ref())
-            .and_then(crate::checkpoint::sidecar_action_counts)
-            .filter(|(adds, _)| Some(*adds) == last_checkpoint.num_of_add_files)
-            .map(|(_, removes)| removes as u64);
-        let summary = Arc::new(CheckpointSummary {
-            version: root.version,
+            .and_then(|m| sidecar_remove_count(m, last_checkpoint.num_of_add_files));
+        let summary = Arc::new(CheckpointSummary::try_new(
             checkpoint_type,
-            num_sidecars: files.len(),
-            num_add_files: last_checkpoint
-                .num_of_add_files
-                .and_then(|n| n.try_into().ok()),
-            num_remove_files,
+            &files,
             size_in_bytes,
-            sidecar_size_in_bytes,
-            oldest_sidecar_modification_time: files.iter().map(|file| file.last_modified).min(),
-        });
+            &last_checkpoint,
+            num_remove_files,
+        )?);
         Ok(Arc::new(Self {
             summary,
             leaf_checkpoint_schema,
@@ -196,6 +184,18 @@ impl CheckpointInfo {
             last_checkpoint,
         }))
     }
+}
+
+// The hint's total includes non-file actions. Only subtract matching Add counts from the
+// sidecar total, which includes retained Remove tombstones.
+fn sidecar_remove_count(metadata: &CheckpointMetadata, selected_adds: Option<i64>) -> Option<u64> {
+    let tags = metadata.tags.as_ref()?;
+    let total = tags.get(SIDECAR_NUM_ACTIONS_TAG)?.parse::<i64>().ok()?;
+    let adds = tags
+        .get(CHECKPOINT_NUM_ADD_FILES_TAG)?
+        .parse::<i64>()
+        .ok()?;
+    (Some(adds) == selected_adds && (0..=total).contains(&adds)).then(|| (total - adds) as u64)
 }
 
 /// Derive a portable hint from complete sidecars, retaining the existing hint's `non_file_actions`.
@@ -1189,15 +1189,22 @@ mod tests {
     }
 
     #[rstest]
-    #[case::hint_wins(Some(7), Some("123"), Some(7))]
-    #[case::negative_hint_uses_tag(Some(-1), Some("123"), Some(123))]
-    #[case::negative_counts(Some(-1), Some("-2"), None)]
-    #[case::malformed_tag(None, Some("not a count"), None)]
-    #[case::missing_counts(None, None, None)]
-    fn add_file_count_uses_nonnegative_hint_or_protocol_tag(
+    #[case::complete(None, Some("7"), Some("10"), Some(7), Some(3))]
+    #[case::hint_wins(Some(7), Some("8"), Some("10"), Some(7), None)]
+    #[case::negative_hint_uses_tag(Some(-1), Some("7"), Some("10"), Some(7), Some(3))]
+    #[case::negative_counts(Some(-1), Some("-2"), Some("10"), None, None)]
+    #[case::malformed_tag(None, Some("bad"), Some("10"), None, None)]
+    #[case::missing_counts(None, None, None, None, None)]
+    #[case::missing_add_tag(Some(7), None, Some("10"), Some(7), None)]
+    #[case::missing_total(None, Some("7"), None, Some(7), None)]
+    #[case::malformed_total(None, Some("7"), Some("bad"), Some(7), None)]
+    #[case::too_few_actions(None, Some("7"), Some("6"), Some(7), None)]
+    fn file_counts_use_nonnegative_hint_and_consistent_tags(
         #[case] hint_count: Option<i64>,
         #[case] tag: Option<&str>,
+        #[case] total: Option<&str>,
         #[case] expected: Option<i64>,
+        #[case] removes: Option<u64>,
     ) {
         // Given: a writer hint and checkpoint tag with varying count validity.
         let mut segment = segment_with_manifest_hint("json", true /* compatible */);
@@ -1214,12 +1221,12 @@ mod tests {
         let HintAction::CheckpointMetadata(metadata) = &mut metadata[0] else {
             panic!("fixture metadata action");
         };
+        let tags = metadata.tags.as_mut().unwrap();
         if let Some(tag) = tag {
-            metadata
-                .tags
-                .as_mut()
-                .unwrap()
-                .insert(CHECKPOINT_NUM_ADD_FILES_TAG.to_owned(), tag.to_owned());
+            tags.insert(CHECKPOINT_NUM_ADD_FILES_TAG.to_owned(), tag.to_owned());
+        }
+        if let Some(total) = total {
+            tags.insert(SIDECAR_NUM_ACTIONS_TAG.to_owned(), total.to_owned());
         }
         // When: selected-checkpoint metadata is derived.
         let resolved = resolve_with(Arc::new(CountingExecutor::new()), &segment)
@@ -1229,6 +1236,13 @@ mod tests {
         let derived = resolved.last_checkpoint();
 
         // Then: a valid hint wins; otherwise the tag is used, and serialized checksums are dropped.
+        let summary = resolved.summary();
+        assert_eq!(summary.num_add_files(), expected.map(|n| n as u64));
+        assert_eq!(summary.num_remove_files(), removes);
+        assert_eq!(
+            summary.average_file_actions_per_sidecar(),
+            removes.map(|_| 10.0)
+        );
         assert_eq!(derived.num_of_add_files(), expected);
         assert_eq!(derived.checksum(), None);
         assert_eq!(

@@ -1,15 +1,13 @@
 //! Layout and metadata for the checkpoint selected by a snapshot.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
 
 use super::SelectedCheckpointType;
-use crate::actions::{CHECKPOINT_NUM_ADD_FILES_TAG, SIDECAR_NUM_ACTIONS_TAG};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::schema::SchemaRef;
-use crate::{FileMeta, Version};
+use crate::{FileMeta, KernelError, KernelResult, Version};
 
 /// Where a checkpoint stores its Add and Remove actions, independently of its naming scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,20 +18,20 @@ pub enum CheckpointKind {
     Manifest,
 }
 
-/// Aggregate statistics for the base checkpoint selected by a snapshot.
+/// Statistics for the checkpoint a snapshot starts from.
 ///
-/// Counts are optional. Every getter runs in constant time without I/O. These statistics
-/// describe the base alone and cannot establish whether the tail permits sidecar reuse.
+/// These statistics exclude commits after the checkpoint, so they cannot establish whether
+/// the sidecars still describe the current table state. Getters run in constant time without I/O.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointSummary {
-    pub(crate) version: Version,
-    pub(crate) checkpoint_type: SelectedCheckpointType,
-    pub(crate) num_sidecars: usize,
-    pub(crate) num_add_files: Option<u64>,
-    pub(crate) num_remove_files: Option<u64>,
-    pub(crate) size_in_bytes: u64,
-    pub(crate) sidecar_size_in_bytes: u64,
-    pub(crate) oldest_sidecar_modification_time: Option<i64>,
+    version: Version,
+    checkpoint_type: SelectedCheckpointType,
+    num_sidecars: usize,
+    num_add_files: Option<u64>,
+    num_remove_files: Option<u64>,
+    size_in_bytes: u64,
+    sidecar_size_in_bytes: u64,
+    oldest_sidecar_modification_time: Option<i64>,
 }
 
 /// Complete layout and portable metadata for the checkpoint selected by a snapshot.
@@ -46,17 +44,6 @@ pub struct CheckpointInfo {
     pub(crate) leaf_checkpoint_schema: SchemaRef,
     pub(crate) sidecars: Arc<[FileMeta]>,
     pub(crate) last_checkpoint: Arc<LastCheckpointHint>,
-}
-
-/// Counts physical Adds and Removes in a manifest, including retained tombstones.
-/// The hint's total action count also includes non-file actions and cannot substitute here.
-pub(crate) fn sidecar_action_counts(tags: &HashMap<String, String>) -> Option<(i64, i64)> {
-    let total = tags.get(SIDECAR_NUM_ACTIONS_TAG)?.parse::<i64>().ok()?;
-    let adds = tags
-        .get(CHECKPOINT_NUM_ADD_FILES_TAG)?
-        .parse::<i64>()
-        .ok()?;
-    (0..=total).contains(&adds).then(|| (adds, total - adds))
 }
 
 impl CheckpointSummary {
@@ -116,52 +103,46 @@ impl CheckpointSummary {
     pub fn size_in_bytes(&self) -> u64 {
         self.size_in_bytes
     }
+
+    pub(crate) fn try_new(
+        checkpoint_type: SelectedCheckpointType,
+        sidecars: &[FileMeta],
+        size_in_bytes: u64,
+        last_checkpoint: &LastCheckpointHint,
+        num_remove_files: Option<u64>,
+    ) -> KernelResult<Self> {
+        let mut sidecar_size_in_bytes = 0_u64;
+        let mut oldest = None;
+        for file in sidecars {
+            sidecar_size_in_bytes = sidecar_size_in_bytes
+                .checked_add(file.size)
+                .ok_or_else(|| KernelError::invalid_checkpoint("Sidecar sizes overflow"))?;
+            oldest = Some(file.last_modified.min(oldest.unwrap_or(file.last_modified)));
+        }
+        Ok(Self {
+            version: last_checkpoint.version,
+            checkpoint_type,
+            num_sidecars: sidecars.len(),
+            num_add_files: last_checkpoint
+                .num_of_add_files
+                .and_then(|n| n.try_into().ok()),
+            num_remove_files,
+            size_in_bytes,
+            sidecar_size_in_bytes,
+            oldest_sidecar_modification_time: oldest,
+        })
+    }
 }
 
 impl CheckpointInfo {
     /// Returns the aggregate statistics for the selected checkpoint.
-    pub fn summary(&self) -> &Arc<CheckpointSummary> {
+    pub fn summary(&self) -> &CheckpointSummary {
         &self.summary
     }
 
-    /// See [`CheckpointSummary::version`].
-    pub fn version(&self) -> Version {
-        self.summary.version()
-    }
-
-    /// See [`CheckpointSummary::num_sidecars`].
-    pub fn num_sidecars(&self) -> usize {
-        self.summary.num_sidecars()
-    }
-
-    /// See [`CheckpointSummary::size_in_bytes`].
+    /// Returns the total bytes in the checkpoint parts and all referenced sidecars.
     pub fn size_in_bytes(&self) -> u64 {
         self.summary.size_in_bytes()
-    }
-
-    /// See [`CheckpointSummary::sidecar_size_in_bytes`].
-    pub fn sidecar_size_in_bytes(&self) -> u64 {
-        self.summary.sidecar_size_in_bytes()
-    }
-
-    /// See [`CheckpointSummary::oldest_sidecar_modification_time`].
-    pub fn oldest_sidecar_modification_time(&self) -> Option<i64> {
-        self.summary.oldest_sidecar_modification_time()
-    }
-
-    /// See [`CheckpointSummary::num_add_files`].
-    pub fn num_add_files(&self) -> Option<u64> {
-        self.summary.num_add_files()
-    }
-
-    /// See [`CheckpointSummary::num_remove_files`].
-    pub fn num_remove_files(&self) -> Option<u64> {
-        self.summary.num_remove_files()
-    }
-
-    /// See [`CheckpointSummary::average_file_actions_per_sidecar`].
-    pub fn average_file_actions_per_sidecar(&self) -> Option<f64> {
-        self.summary.average_file_actions_per_sidecar()
     }
 
     /// See [`CheckpointSummary::checkpoint_type`].
@@ -195,5 +176,33 @@ impl CheckpointInfo {
     #[internal_api]
     pub(crate) fn last_checkpoint(&self) -> &LastCheckpointHint {
         &self.last_checkpoint
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[rstest::rstest]
+    #[case::fractional(2, Some(3), Some(2.5))]
+    #[case::missing_count(2, None, None)]
+    #[case::no_sidecars(0, Some(3), None)]
+    #[case::overflow(2, Some(u64::MAX), None)]
+    fn average_requires_sidecars_and_valid_counts(
+        #[case] num_sidecars: usize,
+        #[case] num_remove_files: Option<u64>,
+        #[case] expected: Option<f64>,
+    ) {
+        let summary = CheckpointSummary {
+            version: 0,
+            checkpoint_type: SelectedCheckpointType::V2,
+            num_sidecars,
+            num_add_files: Some(2),
+            num_remove_files,
+            size_in_bytes: 0,
+            sidecar_size_in_bytes: 0,
+            oldest_sidecar_modification_time: None,
+        };
+        assert_eq!(summary.average_file_actions_per_sidecar(), expected);
     }
 }

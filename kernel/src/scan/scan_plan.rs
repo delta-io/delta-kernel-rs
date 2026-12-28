@@ -211,8 +211,8 @@ mod tests {
     use super::*;
     use crate::actions::LOG_ADD_SCHEMA;
     use crate::arrow::array::{Array as _, AsArray as _, StringArray, StructArray};
-    use crate::checkpoint::CheckpointKind;
     use crate::checkpoint::collation_stats::source_collation_stats;
+    use crate::checkpoint::{CheckpointKind, CheckpointSummary, SelectedCheckpointType};
     use crate::crc::Crc;
     use crate::engine::arrow_utils::parse_json_impl;
     use crate::engine::sync::SyncEngine;
@@ -314,31 +314,32 @@ mod tests {
     }
 
     fn shape(kind: CheckpointKind, parsed_stats: Option<SchemaRef>) -> CheckpointInfo {
+        let sidecars: Arc<[crate::FileMeta]> = if kind == CheckpointKind::Manifest {
+            Arc::from([crate::FileMeta {
+                location: log_root().join("_sidecars/leaf.parquet").unwrap(),
+                size: 0,
+                last_modified: 0,
+            }])
+        } else {
+            Arc::from([])
+        };
+        let last_checkpoint = crate::last_checkpoint_hint::LastCheckpointHint {
+            size_in_bytes: Some(0),
+            ..Default::default()
+        };
+        let summary = CheckpointSummary::try_new(
+            SelectedCheckpointType::V2,
+            &sidecars,
+            0,
+            &last_checkpoint,
+            None,
+        )
+        .unwrap();
         CheckpointInfo {
-            summary: Arc::new(crate::checkpoint::CheckpointSummary {
-                version: 0,
-                checkpoint_type: crate::checkpoint::SelectedCheckpointType::V2,
-                num_sidecars: usize::from(kind == CheckpointKind::Manifest),
-                num_add_files: None,
-                num_remove_files: None,
-                size_in_bytes: 0,
-                sidecar_size_in_bytes: 0,
-                oldest_sidecar_modification_time: (kind == CheckpointKind::Manifest).then_some(0),
-            }),
+            summary: Arc::new(summary),
             leaf_checkpoint_schema: parquet_read_schema(parsed_stats.as_ref(), None).unwrap(),
-            sidecars: if kind == CheckpointKind::Manifest {
-                Arc::from([crate::FileMeta {
-                    location: log_root().join("_sidecars/leaf.parquet").unwrap(),
-                    size: 0,
-                    last_modified: 0,
-                }])
-            } else {
-                Arc::from([])
-            },
-            last_checkpoint: Arc::new(crate::last_checkpoint_hint::LastCheckpointHint {
-                size_in_bytes: Some(0),
-                ..Default::default()
-            }),
+            sidecars,
+            last_checkpoint: Arc::new(last_checkpoint),
         }
     }
 

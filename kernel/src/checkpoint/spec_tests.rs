@@ -151,7 +151,15 @@ fn write_table(
         Contents::V2Sidecars | Contents::SidecarsWithoutMetadata => {
             let size = write_parquet(&store, "_delta_log/_sidecars/s1.parquet", &adds, &["add"]);
             if contents == Contents::V2Sidecars {
-                lines.push(checkpoint_metadata(2));
+                lines.push(
+                    serde_json::json!({
+                        "checkpointMetadata": {
+                            "version": 2,
+                            "tags": {"numOfAddFiles": "2", "sidecarNumActions": "2"}
+                        }
+                    })
+                    .to_string(),
+                );
             }
             lines.push(format!(
                 r#"{{"sidecar":{{"path":"s1.parquet","sizeInBytes":{size},"modificationTime":0}}}}"#
@@ -275,14 +283,21 @@ fn valid_checkpoint_is_classified_by_its_contents(
     let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
     assert_eq!(info.checkpoint_type(), expected);
     let has_sidecars = contents == Contents::V2Sidecars;
-    assert_eq!(info.version(), 2);
-    assert_eq!(info.num_sidecars(), usize::from(has_sidecars));
+    let summary = info.summary();
+    assert_eq!(summary.version(), 2);
+    assert_eq!(summary.num_sidecars(), usize::from(has_sidecars));
+    assert_eq!(summary.num_add_files(), has_sidecars.then_some(2));
+    assert_eq!(summary.num_remove_files(), has_sidecars.then_some(0));
     assert_eq!(
-        info.oldest_sidecar_modification_time(),
+        summary.average_file_actions_per_sidecar(),
+        has_sidecars.then_some(2.0)
+    );
+    assert_eq!(
+        summary.oldest_sidecar_modification_time(),
         has_sidecars.then_some(0)
     );
-    assert_eq!(info.sidecar_size_in_bytes() > 0, has_sidecars);
-    assert!(info.size_in_bytes() > info.sidecar_size_in_bytes());
+    assert_eq!(summary.sidecar_size_in_bytes() > 0, has_sidecars);
+    assert!(info.size_in_bytes() > summary.sidecar_size_in_bytes());
     assert_eq!(
         snapshot.reader().get_checkpoint_type(&no_io).unwrap(),
         Some(expected)
