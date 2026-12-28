@@ -6,6 +6,7 @@ use rstest::rstest;
 use url::Url;
 
 use super::CHECKPOINT_SCHEMA_THRESHOLD;
+use crate::checkpoint::tests::checkpoint_batches;
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
@@ -14,7 +15,7 @@ use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::path::ParsedLogPath;
 use crate::schema::DataType;
 use crate::transaction::UpdateTableOperation;
-use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
+use crate::unit_test_utils::plans::json_rows;
 use crate::{Engine, Error, KernelError, KernelResult, Snapshot, SnapshotRef};
 
 pub(super) fn checkpoint_table(
@@ -109,10 +110,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     let log = snapshot.log_segment().log_root.clone();
     let hint_path = log.join("_last_checkpoint")?;
     let storage = engine.storage_handler();
-    let expected = json_rows(
-        &execute(&engine, writer.declarative_checkpoint_data_plan(&engine)?)?,
-        false,
-    )?;
+    let expected = json_rows(&checkpoint_batches(&writer, &engine, true)?, false)?;
     assert_eq!(
         expected.len(),
         match state {
@@ -247,13 +245,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         snapshot.table_configuration().protocol()
     );
     let reloaded_writer = reloaded.clone().create_checkpoint_writer(&engine)?;
-    let reloaded_rows = json_rows(
-        &execute(
-            &engine,
-            reloaded_writer.declarative_checkpoint_data_plan(&engine)?,
-        )?,
-        false,
-    )?;
+    let reloaded_rows = json_rows(&checkpoint_batches(&reloaded_writer, &engine, true)?, false)?;
     assert_eq!(reloaded_rows, expected);
     if matches!(state, "mixed" | "predecessor" | "deletion_vector") {
         assert_eq!(
@@ -298,7 +290,7 @@ fn checkpoint_rejects_v2_output_without_io(
     let no_executor = DelegatingEngine::new(no_io.clone()).without_plan_executor();
     // WHEN: data planning rejects V2 without I/O.
     ::test_utils::assert_result_error_with_message(
-        writer.declarative_checkpoint_data_plan(&no_executor),
+        checkpoint_batches(&writer, &no_executor, true),
         "This plan requires a V1 checkpoint writer",
     );
     // WHEN: execution needs an executor before format validation.
