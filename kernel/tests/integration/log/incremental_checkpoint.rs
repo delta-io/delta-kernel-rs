@@ -7,7 +7,7 @@ use delta_kernel::checkpoint::{
     SelectedCheckpointType, V2CheckpointOptions,
 };
 use delta_kernel::committer::FileSystemCommitter;
-use delta_kernel::metrics::CheckpointWriteMode;
+use delta_kernel::metrics::{CheckpointWriteMode, MetricEvent};
 use delta_kernel::schema::schema_ref;
 use delta_kernel::transaction::Imperative;
 use delta_kernel::transaction::create_table::create_table;
@@ -15,7 +15,10 @@ use delta_kernel::{Snapshot, SnapshotRef};
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::TaskExecutor;
-use test_utils::{insert_data, insert_data_and_load, read_scan, test_table_setup_mt};
+use test_utils::{
+    CapturingReporter, insert_data, insert_data_and_load, install_thread_local_metrics_reporter,
+    read_scan, test_table_setup_mt,
+};
 
 #[rstest]
 #[case::full(CheckpointMode::Full, 1)]
@@ -192,6 +195,8 @@ async fn feature_and_policy_select_format(
     #[case] with_sidecars: bool,
 ) -> delta_kernel::Result<()> {
     // GIVEN: A nonempty table without Row Tracking and a feature/policy combination.
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let (_dir, path, engine) = test_table_setup_mt()?;
     let snapshot = policy_table(&path, &engine, supported, policy).await?;
     let v2 = supported && policy == Some("v2");
@@ -214,6 +219,14 @@ async fn feature_and_policy_select_format(
             mode,
         }),
     )?;
+    let writes: Vec<_> = reporter
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            MetricEvent::CheckpointWriteSuccess(write) => Some((write.mode, write.fallback)),
+            _ => None,
+        })
+        .collect();
 
     // THEN: IncrementalOnly skips only V2 output. V1 ignores every V2 mode and writes in full.
     if v2 && mode == CheckpointMode::IncrementalOnly {
@@ -226,9 +239,24 @@ async fn feature_and_policy_select_format(
                 .join("_delta_log/_last_checkpoint")
                 .exists()
         );
+        let attempted = if with_sidecars {
+            CheckpointWriteMode::V2ReusingEligibleSidecars
+        } else {
+            CheckpointWriteMode::NotAttempted
+        };
+        assert_eq!(writes, [(attempted, None)]);
         return Ok(());
     }
     let expected_fallback = (v2 && mode == CheckpointMode::PreferIncremental).then_some(reason);
+    let expected_mode = if !v2 {
+        CheckpointWriteMode::V1
+    } else if !with_sidecars {
+        CheckpointWriteMode::V2WithoutSidecars
+    } else if mode == CheckpointMode::PreferIncremental {
+        CheckpointWriteMode::V2ReusingEligibleSidecars
+    } else {
+        CheckpointWriteMode::V2WithSidecars
+    };
     assert_eq!(result.outcome, CheckpointOutcome::Written);
     assert_eq!(result.report.format, Some(expected));
     assert_eq!(result.report.fallback, expected_fallback);
@@ -236,6 +264,7 @@ async fn feature_and_policy_select_format(
         result.report.output.num_sidecars_written,
         u64::from(v2 && with_sidecars)
     );
+    assert_eq!(writes, [(expected_mode, expected_fallback)]);
     if !v2 {
         assert!(
             std::path::Path::new(&path)

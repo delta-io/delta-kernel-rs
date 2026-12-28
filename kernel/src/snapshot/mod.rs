@@ -2108,7 +2108,7 @@ impl Snapshot {
         skip_all,
         fields(report, operation_id = %MetricId::new(), version = self.version(), outcome, mode,
             duration_ns, size_in_bytes, num_add_files, num_remove_files, num_actions, num_sidecars,
-            num_reused_sidecars, skipped,
+            num_reused_sidecars, fallback, skipped,
             log_tail_input_duration_ns, checkpoint_input_duration_ns, reconciliation_duration_ns,
             stats_transform_duration_ns, output_preparation_duration_ns,
             num_actions_from_log_tail, num_actions_from_checkpoint,
@@ -2239,6 +2239,9 @@ impl Snapshot {
             u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
         );
         let snapshot = self.complete_checkpoint(engine, writer, &info, format, &span)?;
+        if let Some(reason) = report.fallback {
+            span.record("fallback", reason.as_ref());
+        }
         (report.processing, report.output) = metrics.work();
         report.completed = Some(crate::metrics::CheckpointWriteStats {
             size_in_bytes: info.last_checkpoint_stats.size_in_bytes as u64,

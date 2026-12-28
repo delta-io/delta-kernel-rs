@@ -77,6 +77,8 @@ async fn late_tail_rejection_skips_or_reuses_the_written_sidecar(
         return Ok(());
     }
     // THEN: A preferred attempt continues with full reconstruction, reusing its tail output.
+    assert_eq!(event.fallback, result.report.fallback);
+    assert!(event.to_string().contains("fallback=inherited_file"));
     assert_eq!(
         result.report.fallback,
         Some(CheckpointIneligibility::InheritedFile)
