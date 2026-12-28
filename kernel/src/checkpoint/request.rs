@@ -5,6 +5,9 @@ use std::time::Duration;
 
 use strum::{AsRefStr, Display, EnumString, IntoStaticStr};
 
+use super::SelectedCheckpointType;
+use crate::metrics::{CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteStats};
+
 /// Construction strategy for [`crate::Snapshot::checkpoint`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CheckpointMode {
@@ -85,4 +88,23 @@ pub enum CheckpointIneligibility {
     IncompleteSummary,
     /// The base lacks a matching sidecar schema.
     SchemaMismatch,
+}
+
+/// Separates incurred work from the contents of a completed checkpoint.
+#[derive(Debug, Default)]
+pub struct CheckpointReport {
+    /// Resolved output format. Absent if the target already had a checkpoint.
+    pub format: Option<SelectedCheckpointType>,
+    /// Whether the selected write path uses sidecars, even if the table has no file actions.
+    pub(crate) uses_sidecars: bool,
+    /// Why the incremental attempt fell back to full construction.
+    pub fallback: Option<CheckpointIneligibility>,
+    /// Selected tail rows before base replay, when processed separately.
+    pub selected_tail_actions: Option<u64>,
+    /// Input and reconciliation work.
+    pub processing: CheckpointProcessingStats,
+    /// Newly written bytes and sidecars, excluding inherited sidecars.
+    pub output: CheckpointOutputStats,
+    /// Final counts and bytes, including inherited content. Positive reuse means incremental.
+    pub completed: Option<CheckpointWriteStats>,
 }
