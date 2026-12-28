@@ -9,6 +9,8 @@ use test_utils::assert_result_error_with_message;
 use test_utils::{TestAction, actions_to_string, add_commit, delta_path_for_version};
 use url::Url;
 
+#[cfg(feature = "declarative-plans")]
+use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::action_reconciliation::{
     ActionReconciliationIterator, ActionReconciliationIteratorState, DEFAULT_RETENTION_SECS,
     deleted_file_retention_timestamp_with_time,
@@ -53,17 +55,22 @@ fn checkpoint_engine(engine: SyncEngine, declarative: bool) -> DelegatingEngine 
     }
 }
 
-fn checkpoint_batches(
+pub(super) fn checkpoint_batches(
     writer: &CheckpointWriter,
-    engine: &SyncEngine,
+    engine: &dyn Engine,
     declarative: bool,
 ) -> KernelResult<Vec<RecordBatch>> {
     #[cfg(feature = "declarative-plans")]
     if declarative {
-        return crate::unit_test_utils::plans::execute_plan(
-            engine,
-            writer.declarative_checkpoint_data_plan(engine)?,
-        );
+        if writer.schema_context.is_v2 {
+            return Err(KernelError::unsupported(
+                "This plan requires a V1 checkpoint writer",
+            ));
+        }
+        let mut report = writer.new_write_report();
+        let checkpoint_info = writer.load_checkpoint_info(engine, &mut report)?;
+        let replay = writer.checkpoint_actions(ActionSet::ALL, checkpoint_info, &mut report)?;
+        return crate::unit_test_utils::plans::execute_plan(engine, replay.build()?);
     }
     #[cfg(not(feature = "declarative-plans"))]
     let _ = declarative;
@@ -80,10 +87,11 @@ fn write_v1_checkpoint(
 ) -> Result<()> {
     #[cfg(feature = "declarative-plans")]
     if declarative {
-        return snapshot
+        snapshot
             .clone()
             .create_checkpoint_writer(engine)?
-            .write_declarative_checkpoint(engine);
+            .write_declarative_checkpoint(engine)?;
+        return Ok(());
     }
     #[cfg(not(feature = "declarative-plans"))]
     let _ = declarative;

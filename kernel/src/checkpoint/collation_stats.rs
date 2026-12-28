@@ -880,6 +880,7 @@ mod tests {
             snapshot,
             schema_context,
             read_schema,
+            file_actions_per_sidecar_hint: None,
         })
     }
 
