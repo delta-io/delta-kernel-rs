@@ -3,8 +3,6 @@
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
-
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use crate::actions::{
@@ -12,13 +10,15 @@ use crate::actions::{
     NUM_RECORDS, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME, TIGHT_BOUNDS, get_commit_schema,
 };
 use crate::expressions::{
-    Expression, ExpressionStructPatchBuilder, Scalar, UnaryExpressionOp, col, column_name, lit,
-    null_lit,
+    Expression, ExpressionStructPatchBuilder, Predicate, Scalar, UnaryExpressionOp, col,
+    column_name, lit, null_lit,
 };
 use crate::plans::ir::nodes::Agg;
 use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt, RelationRef};
 use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
-use crate::scan::log_replay::{STATS_NAME, STATS_PARSED_NAME};
+use crate::scan::log_replay::{
+    BASE_ROW_ID_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME, STATS_NAME, STATS_PARSED_NAME,
+};
 use crate::schema::{DataType, StructField, schema_ref};
 use crate::transaction::actions::build_remove_action_projection;
 use crate::transaction::{Declarative, NonfileCommitActions, Transaction};
@@ -50,8 +50,7 @@ impl<S> Transaction<S, Declarative> {
             ));
         }
 
-        // Prepare row tracking metadata
-        let row_tracking_info =
+        let (row_tracking_info, watermark) =
             self.prepare_row_tracking(engine, executor, nonfile.commit_version)?;
 
         // Convert all staged changes into action relations
@@ -64,10 +63,7 @@ impl<S> Transaction<S, Declarative> {
                 row_tracking_info.as_ref(),
             )?);
         }
-        let domain_metadata_changes = self.generate_domain_metadata_actions(
-            engine,
-            row_tracking_info.map(|info| info.watermark),
-        )?;
+        let domain_metadata_changes = self.generate_domain_metadata_actions(engine, watermark)?;
         action_plans.extend([
             actions_as_values(PROTOCOL_NAME, nonfile.protocol.clone())?,
             actions_as_values(METADATA_NAME, nonfile.metadata.clone())?,
@@ -113,43 +109,96 @@ impl<S> Transaction<S, Declarative> {
         })
     }
 
+    /// Prepares Kernel assignment and the row tracking domain update, if needed.
     fn prepare_row_tracking(
         &self,
         engine: &dyn Engine,
         executor: &dyn PlanExecutor,
         commit_version: Version,
-    ) -> KernelResult<Option<RowTrackingInfo>> {
+    ) -> KernelResult<(Option<RowTrackingInfo>, Option<RowTrackingDomainMetadata>)> {
         if !self
             .effective_table_config
             .should_assign_fresh_row_tracking_metadata()
         {
-            return Ok(None);
+            return Ok((None, None));
         }
 
-        // TODO: Move the record-count aggregation into the pre-commit plan.
-        let num_records = if let Some(num_records) =
-            count_add_records(executor, &self.staged_data_changes.add_files)?
-        {
-            num_records
-        } else if self.is_create_table() {
-            // Initialize the row-tracking domain for an empty create.
-            0
-        } else {
-            return Ok(None);
+        // TODO: Move the high-water mark computation into the pre-commit plan.
+        let (info, watermark) =
+            self.compute_high_watermark(engine, executor, version_as_i64(commit_version)?)?;
+        let domain = match watermark {
+            Some(mark) => Some(RowTrackingDomainMetadata::new(mark)),
+            None if self.is_create_table() => Some(RowTrackingDomainMetadata::initial()),
+            None => None,
         };
-        // TODO: Read domain metadata through declarative plans instead of imperative helper
-        let watermark = self
-            .read_row_tracking_high_water_mark(engine)?
-            .unwrap_or(ROW_TRACKING_INITIAL_HIGH_WATER_MARK);
-        let first_row_id = watermark.checked_add(1).ok_or_else(row_id_overflow)?;
-        let new_watermark = watermark
-            .checked_add(num_records)
-            .ok_or_else(row_id_overflow)?;
-        Ok(Some(RowTrackingInfo {
-            first_row_id,
-            commit_version: version_as_i64(commit_version)?,
-            watermark: RowTrackingDomainMetadata::new(new_watermark),
-        }))
+        Ok((info, domain))
+    }
+
+    /// Counts physical rows for Kernel assignment or takes the maximum fresh row ID supplied
+    /// by the connector. Only Kernel assignment needs a starting ID for the prefix sum.
+    fn compute_high_watermark(
+        &self,
+        engine: &dyn Engine,
+        executor: &dyn PlanExecutor,
+        commit_version: i64,
+    ) -> KernelResult<(Option<RowTrackingInfo>, Option<i64>)> {
+        let staged_adds = &self.staged_data_changes.add_files;
+        if staged_adds.is_empty() {
+            return Ok((None, None));
+        }
+        let inputs = staged_adds
+            .iter()
+            .cloned()
+            .map(PlanBuilder::relation_source);
+        let adds = PlanBuilder::union_all(inputs)?;
+        let aggregate = |input: PlanBuilder, op: Agg| -> KernelResult<Option<i64>> {
+            let plan = input
+                .aggregate_ungrouped(|agg| agg.count_star().aggregate_as(op, "value"))?
+                .build()?;
+            let RowTrackingAggregate { count, value } = executor.execute_plan_into(plan)?;
+            if count == 0 {
+                return Ok(None);
+            }
+            value
+                .map(Some)
+                .ok_or_else(|| KernelError::internal_error("Missing row tracking aggregate"))
+        };
+
+        let assign_row_ids = !self.has_staged_row_tracking_values();
+        if assign_row_ids {
+            let Some(num_records) = aggregate(adds, Agg::sum(column_name!("stats", NUM_RECORDS)))?
+            else {
+                return Ok((None, None));
+            };
+            // TODO: Read domain metadata through declarative plans.
+            let previous = self
+                .read_row_tracking_high_water_mark(engine)?
+                .unwrap_or(ROW_TRACKING_INITIAL_HIGH_WATER_MARK);
+            let info = RowTrackingInfo {
+                first_row_id: previous.checked_add(1).ok_or_else(row_id_overflow)?,
+                commit_version,
+            };
+            let watermark = previous
+                .checked_add(num_records)
+                .ok_or_else(row_id_overflow)?;
+            Ok((Some(info), Some(watermark)))
+        } else {
+            // Only nonempty fresh ranges advance the mark. Subtract before adding so that a
+            // single row with baseRowId = LONG_MAX is representable.
+            let num_records = col!("stats", NUM_RECORDS);
+            let last_id = col!(BASE_ROW_ID_NAME) + (num_records.clone() - lit(1i64));
+            let ranges = adds
+                .filter(Predicate::and(
+                    col!(DEFAULT_ROW_COMMIT_VERSION_NAME).eq(lit(commit_version)),
+                    num_records.gt(lit(0i64)),
+                ))?
+                .project(
+                    Expression::struct_from([last_id]),
+                    schema_ref! { nullable "lastId": LONG },
+                )?;
+            let watermark = aggregate(ranges, Agg::max(column_name!("lastId")))?;
+            Ok((None, watermark))
+        }
     }
 }
 
@@ -194,10 +243,15 @@ fn project_to_actions(
     input.project(Expression::struct_from(columns), schema.clone())
 }
 
+#[derive(ToSchema, TryFromStructData)]
+struct RowTrackingAggregate {
+    count: i64,
+    value: Option<i64>,
+}
+
 struct RowTrackingInfo {
     first_row_id: i64,
     commit_version: i64,
-    watermark: RowTrackingDomainMetadata,
 }
 
 const ROW_OFFSET: &str = "rowIdOffset";
@@ -209,7 +263,6 @@ fn prepare_add_files(
 ) -> KernelResult<PlanBuilder> {
     // Assumes all staged actions have already been validated by pre-commit checks (e.g.
     // non-negative num_records, partition values, clusteringProvider, etc.).
-    // TODO: Add additional pre-commit checks to cover all of the above.
     let inputs = staged_adds
         .iter()
         .cloned()
@@ -217,13 +270,17 @@ fn prepare_add_files(
     let mut adds = PlanBuilder::union_all(inputs)?;
     let (base_row_id, commit_version) = match row_tracking_info {
         Some(info) => {
-            // TODO(#4390): Preserve row-tracking metadata when recommitting an active file.
             adds = adds.prefix_sum(column_name!("stats", NUM_RECORDS), ROW_OFFSET, None)?;
             (
                 lit(info.first_row_id) + col!(ROW_OFFSET),
                 lit(info.commit_version),
             )
         }
+        // Preserve the row tracking fields pre-assigned by the connector.
+        None if adds.schema().contains(BASE_ROW_ID_NAME) => (
+            col!(BASE_ROW_ID_NAME),
+            col!(DEFAULT_ROW_COMMIT_VERSION_NAME),
+        ),
         None => (null_lit(DataType::LONG), null_lit(DataType::LONG)),
     };
     let add = Expression::struct_from(ADD_SCHEMA.fields().map(
@@ -268,47 +325,6 @@ fn prepare_adds_removes_from_dv_updates(dv_updates: &RelationRef) -> KernelResul
         _ => null_lit(field.data_type().clone()),
     });
     widened.project(Expression::struct_from(columns), schema.clone())
-}
-
-/// Returns the total physical rows across all staged adds, or None when there are no adds.
-fn count_add_records(
-    executor: &dyn PlanExecutor,
-    staged_adds: &[RelationRef],
-) -> KernelResult<Option<i64>> {
-    if staged_adds.is_empty() {
-        return Ok(None);
-    }
-    let schema = schema_ref! { nullable NUM_RECORDS: LONG };
-    let projection = Arc::new(Expression::struct_from([col!("stats", NUM_RECORDS)]));
-    let inputs = staged_adds
-        .iter()
-        .map(|relation| {
-            PlanBuilder::relation_source(relation.clone())
-                .project(projection.clone(), schema.clone())
-        })
-        .collect::<KernelResult<Vec<_>>>()?;
-    let plan = PlanBuilder::union_all(inputs)?
-        .aggregate_ungrouped(|agg| {
-            agg.count_star()
-                .aggregate_as(Agg::sum(column_name!(NUM_RECORDS)), "totalRecords")
-        })?
-        .build()?;
-    let AddRecordCount {
-        count,
-        total_records,
-    } = executor.execute_plan_into(plan)?;
-    if count == 0 {
-        return Ok(None);
-    }
-    total_records
-        .map(Some)
-        .ok_or_else(|| KernelError::internal_error("Missing row tracking record total"))
-}
-
-#[derive(ToSchema, TryFromStructData)]
-struct AddRecordCount {
-    count: i64,
-    total_records: Option<i64>,
 }
 
 fn row_id_overflow() -> KernelError {

@@ -26,10 +26,12 @@ use crate::crc::FileStatsDelta;
 use crate::expressions::{Expression, col, column_name, lit, null_lit};
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt as _, RelationRef};
+use crate::row_tracking::ROW_TRACKING_INITIAL_HIGH_WATER_MARK;
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
 use crate::scan::log_replay::{
-    CLUSTERING_PROVIDER_NAME, PARTITION_VALUES_PARSED_NAME, STATS_NAME, STATS_PARSED_NAME,
-    TAGS_NAME, scan_row_schema_with_parsed_columns,
+    BASE_ROW_ID_NAME, CLUSTERING_PROVIDER_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME,
+    PARTITION_VALUES_PARSED_NAME, STATS_NAME, STATS_PARSED_NAME, TAGS_NAME,
+    scan_row_schema_with_parsed_columns,
 };
 #[cfg(doc)]
 use crate::scan::scan_row_schema;
@@ -39,7 +41,7 @@ use crate::schema::{
 use crate::struct_patch::project_struct_preserving_nulls;
 use crate::table_features::TableFeature;
 use crate::transaction::actions::{build_dv_add_projection, build_remove_projection};
-use crate::{Engine, KernelError, KernelResult, Result};
+use crate::{Engine, KernelError, KernelResult, Result, version_as_i64};
 
 impl<S> Transaction<S, Declarative> {
     /// Consume the transaction and commit it to the table.
@@ -89,11 +91,7 @@ impl<S> Transaction<S, Declarative> {
         self.validate_operation_compatibility()?;
         self.validate_commit()?;
         let dv_updates = self.prepare_dv_updates(executor)?;
-        let num_dv_updates = self.validate_file_actions(
-            executor,
-            self.stats_schema()?.as_ref(),
-            dv_updates.as_ref(),
-        )?;
+        let num_dv_updates = self.validate_file_actions(engine, executor, dv_updates.as_ref())?;
         self.validate_removal_dependent_guards(num_dv_updates > 0)?;
 
         // === Action generation ===
@@ -141,24 +139,46 @@ impl<S> Transaction<S, Declarative> {
     }
 
     /// Checks the schema and stages a relation describing file additions.
-    /// Each successful call retains another relation for the commit.
+    /// Each successful call retains another relation for the commit. Staging does not execute
+    /// the relation or validate its rows. See [`Declarative`] for relation lifetime requirements.
+    ///
+    /// # Schemas
     ///
     /// The schema must match [`Transaction::add_files_schema`], including its rules for optional
     /// `tags` and `clusteringProvider` columns. [`Transaction::stats_schema`] must be a subset of
     /// the relation's `stats` schema. At each nesting level, required fields must match by
     /// physical name, type, nullability and metadata. Field order is ignored.
     ///
+    /// All Add relations staged in a transaction must have identical schemas, including optional
+    /// columns and the structure of `stats`. Each row's `partitionValues` keys must match the
+    /// table's physical partition column names. Schema errors leave staged relations unchanged.
+    ///
+    /// # Row Tracking
+    ///
+    /// Staging rejects `baseRowId` and `defaultRowCommitVersion` when row tracking is unsupported
+    /// or suspended. Otherwise, choose one assignment mode for all staged Adds, even if
+    /// `delta.enableRowTracking` is false. Staging rejects schemas with only one tracking column.
+    ///
+    /// * Omit both columns for Kernel to assign fresh IDs and the committing version. Use this mode
+    ///   only for new files.
+    /// * Include both as nullable LONG columns to supply the assignments yourself. Commit requires
+    ///   non-null, non-negative values for every file and writes them unchanged. For new files, use
+    ///   the committing version and disjoint row ID ranges above the read snapshot's high-water
+    ///   mark. Kernel advances the mark to cover the highest assigned ID. Blind appends require the
+    ///   committing version on every Add.
+    ///
+    /// For a recommitted path, supply the original Add's tracking values and physical record
+    /// count. If replacing a file with a deletion vector, stage its matching removal as well.
+    /// Kernel checks each assignment against the high-water mark and committing version. The
+    /// connector must verify the original file metadata and identity and ensure that row ID
+    /// ranges do not overlap across files.
+    ///
+    /// # Stats
+    ///
     /// The commit serializes the full input statistics, including extra top-level fields such as
     /// `statsWithCollation`. Extra per-column statistics must use physical column names. Entries
     /// in `minValues` and `maxValues` must be valid bounds for the column or null. Entries in
     /// `nullCount` must be valid null counts for the column.
-    ///
-    /// All add relations staged in a transaction must have identical schemas, including optional
-    /// columns and the structure of `stats`. The `partitionValues` keys of each row must match
-    /// the table's physical partition column names. Schema errors leave staged relations unchanged.
-    ///
-    /// Staging does not execute the relation or validate its rows. See [`Declarative`] for
-    /// relation lifetime requirements.
     pub fn stage_file_additions_ref(&mut self, add_metadata: RelationRef) -> KernelResult<()> {
         let actual = add_metadata.schema();
         let expected_stats = self.stats_schema()?;
@@ -171,13 +191,18 @@ impl<S> Transaction<S, Declarative> {
             )));
         }
 
-        // Use the validated input stats so the rest of the add schema must match exactly.
+        let has_assigned_row_tracking = self.validate_row_tracking_fields(actual)?;
+        let mut schema = add_files_schema_with(
+            actual.contains(TAGS_NAME),
+            actual.contains(CLUSTERING_PROVIDER_NAME),
+        )
+        .clone();
+        if has_assigned_row_tracking {
+            schema = super::with_row_tracking_cols(&schema)?;
+        }
         let expected = SchemaStructPatchBuilder::new()
             .replace(STATS_NAME, StructField::nullable(STATS_NAME, input_stats))
-            .build(add_files_schema_with(
-                actual.contains(TAGS_NAME),
-                actual.contains(CLUSTERING_PROVIDER_NAME),
-            ))?;
+            .build(&schema)?;
         validate_staged_schema(actual, &expected)?;
 
         // Commit assembly unions the staged relations before projecting the add actions.
@@ -187,11 +212,40 @@ impl<S> Transaction<S, Declarative> {
         {
             return Err(KernelError::schema(
                 "Unexpected staged schema; all staged adds must have the same stats schema \
-                 and optional columns (tags and clusteringProvider)",
+                 and optional columns",
             ));
         }
         adds.push(add_metadata);
         Ok(())
+    }
+
+    /// Returns whether the staged schema supplies a valid pair of row tracking fields.
+    fn validate_row_tracking_fields(&self, schema: &StructType) -> KernelResult<bool> {
+        let has_base = schema.contains(BASE_ROW_ID_NAME);
+        if has_base != schema.contains(DEFAULT_ROW_COMMIT_VERSION_NAME) {
+            return Err(KernelError::schema(
+                "Staged adds must include both baseRowId and defaultRowCommitVersion or neither",
+            ));
+        }
+        if has_base
+            && !self
+                .effective_table_config
+                .should_assign_fresh_row_tracking_metadata()
+        {
+            return Err(KernelError::schema(
+                "Cannot stage baseRowId and defaultRowCommitVersion when row tracking is \
+                 unsupported or suspended",
+            ));
+        }
+        Ok(has_base)
+    }
+
+    // Staging requires identical schemas and both tracking fields together.
+    fn has_staged_row_tracking_values(&self) -> bool {
+        self.staged_data_changes
+            .add_files
+            .first()
+            .is_some_and(|adds| adds.schema().contains(BASE_ROW_ID_NAME))
     }
 
     /// Submits actions and returns the committer's response with its elapsed time.
@@ -300,18 +354,18 @@ impl<S> Transaction<S, Declarative> {
     /// plan-based check logic.
     fn validate_file_actions(
         &self,
+        engine: &dyn Engine,
         executor: &dyn PlanExecutor,
-        stats_schema: &StructType,
         dv_updates: Option<&RelationRef>,
     ) -> KernelResult<u64> {
         // TODO(#4632): Add a pre-commit check that compares the number of staged DV requests with
         // the number of matched updates and rejects missing scan files.
-        let checks = self.file_action_checks()?;
+        let checks = self.file_action_checks(engine)?;
         let plan = precommit::build_plan(
             &self.staged_data_changes.add_files,
             &self.staged_data_changes.remove_files,
             &checks,
-            stats_schema,
+            self.stats_schema()?.as_ref(),
             dv_updates,
         )?;
         let result: precommit::CheckResults = executor.execute_plan_into(plan)?;
@@ -322,7 +376,7 @@ impl<S> Transaction<S, Declarative> {
 
     /// Selects which pre-commit check should be run (based on the effective table configuration
     /// and transaction intent.)
-    fn file_action_checks(&self) -> KernelResult<CheckList> {
+    fn file_action_checks(&self, engine: &dyn Engine) -> KernelResult<CheckList> {
         let mut checks: CheckList = vec![
             Box::new(AddFileFieldsCheck),
             Box::new(RemoveFileFieldsCheck),
@@ -369,6 +423,17 @@ impl<S> Transaction<S, Declarative> {
             checks.push(Box::new(NumRecordsCheck {
                 include_adds,
                 include_dvs,
+            }));
+        }
+        if self.has_staged_row_tracking_values() {
+            let watermark = self
+                .read_row_tracking_high_water_mark(engine)?
+                .unwrap_or(ROW_TRACKING_INITIAL_HIGH_WATER_MARK)
+                .max(ROW_TRACKING_INITIAL_HIGH_WATER_MARK);
+            checks.push(Box::new(precommit::AddRowTrackingCheck {
+                commit_version: version_as_i64(self.get_commit_version())?,
+                blind_append: self.is_blind_append,
+                watermark,
             }));
         }
         if include_dvs {
@@ -557,6 +622,22 @@ mod tests {
         SchemaStructPatchBuilder::new().drop(CLUSTERING_PROVIDER_NAME), None)]
     #[case::add_with_only_clustering_provider(true,
         SchemaStructPatchBuilder::new().drop(TAGS_NAME), None)]
+    #[case::add_with_base(true, SchemaStructPatchBuilder::new()
+        .append(StructField::nullable(BASE_ROW_ID_NAME, DataType::LONG)),
+        Some("must include both"))]
+    #[case::add_with_version(true, SchemaStructPatchBuilder::new()
+        .append(StructField::nullable(DEFAULT_ROW_COMMIT_VERSION_NAME, DataType::LONG)),
+        Some("must include both"))]
+    #[case::add_with_tracking(true, SchemaStructPatchBuilder::new()
+        .append(StructField::nullable(BASE_ROW_ID_NAME, DataType::LONG))
+        .append(StructField::nullable(DEFAULT_ROW_COMMIT_VERSION_NAME, DataType::LONG)), None)]
+    #[case::add_wrong_base_type(true, SchemaStructPatchBuilder::new()
+        .append(StructField::nullable(DEFAULT_ROW_COMMIT_VERSION_NAME, DataType::LONG))
+        .append(StructField::nullable(BASE_ROW_ID_NAME, DataType::INTEGER)), EXACT_MISMATCH)]
+    #[case::add_nonnullable_version(true, SchemaStructPatchBuilder::new()
+        .append(StructField::nullable(BASE_ROW_ID_NAME, DataType::LONG))
+        .append(StructField::not_null(DEFAULT_ROW_COMMIT_VERSION_NAME, DataType::LONG)),
+        EXACT_MISMATCH)]
     #[case::add_reordered(true, SchemaStructPatchBuilder::new()
         .drop("path").append(StructField::not_null("path", DataType::STRING)), None)]
     #[case::remove_reordered(false, SchemaStructPatchBuilder::new()
@@ -701,6 +782,7 @@ mod tests {
             "test-engine",
             true,
         )
+        .with_table_properties([("delta.feature.rowTracking", "supported")])
         .build(&engine)?
         .commit(&engine, &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
@@ -763,6 +845,9 @@ mod tests {
     #[case::different_stats(SchemaStructPatchBuilder::new()
         .drop_at([STATS_NAME], "extra")
         .append_at([STATS_NAME], StructField::nullable("other", DataType::LONG)))]
+    #[case::extra_tracking(SchemaStructPatchBuilder::new()
+        .append(StructField::nullable(BASE_ROW_ID_NAME, DataType::LONG))
+        .append(StructField::nullable(DEFAULT_ROW_COMMIT_VERSION_NAME, DataType::LONG)))]
     #[case::missing_tags(SchemaStructPatchBuilder::new().drop(TAGS_NAME))]
     #[case::missing_clustering_provider(
         SchemaStructPatchBuilder::new().drop(CLUSTERING_PROVIDER_NAME))]
@@ -770,7 +855,7 @@ mod tests {
         #[case] patch: SchemaStructPatchBuilder,
         #[values(false, true)] row_tracking: bool,
     ) -> Result<()> {
-        // GIVEN: The first add includes both optional columns and an extra statistic.
+        // GIVEN: The first add includes tags, clusteringProvider, and an extra statistic.
         let engine = SyncEngine::in_memory();
         let mut txn = create_table(
             "memory:///t",
@@ -778,7 +863,10 @@ mod tests {
             "test-engine",
             true,
         )
-        .with_table_properties([("delta.enableRowTracking", row_tracking.to_string())])
+        .with_table_properties([
+            ("delta.feature.rowTracking", "supported".to_owned()),
+            ("delta.enableRowTracking", row_tracking.to_string()),
+        ])
         .with_execution_mode::<Declarative>()
         .build(&engine)?;
         let first = schema_ref! {
@@ -975,7 +1063,7 @@ mod tests {
             RelationRef::new("requests", descriptors),
             RelationRef::new("files", scan),
         )?;
-        let checks = txn.file_action_checks()?;
+        let checks = txn.file_action_checks(&engine)?;
         let names: Vec<_> = checks.iter().map(|check| check.name()).collect();
         // THEN: every update requires a record count, and only row-tracked tables require row IDs.
         assert!(names.contains(&"numRecords"));
@@ -1007,6 +1095,7 @@ mod tests {
         #[values(false, true)] data_change: bool,
         #[values(false, true)] skip_dedup: bool,
     ) -> Result<()> {
+        let engine = SyncEngine::new();
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let builder = create_table(
             tempdir.path().to_string_lossy(),
@@ -1022,8 +1111,8 @@ mod tests {
         } else {
             builder
         };
-        let txn = builder.build(&SyncEngine::new())?;
-        let checks = txn.file_action_checks()?;
+        let txn = builder.build(&engine)?;
+        let checks = txn.file_action_checks(&engine)?;
         let mut expected = vec![
             "addFields",
             "removeFields",
@@ -1057,6 +1146,7 @@ mod tests {
         #[case] columns: &[&str],
         #[values("none", "name")] column_mapping: &str,
     ) -> Result<()> {
+        let engine = SyncEngine::new();
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let layout = if columns.is_empty() {
             DataLayout::None
@@ -1072,7 +1162,7 @@ mod tests {
         .with_table_properties([("delta.columnMapping.mode", column_mapping)])
         .with_data_layout(layout)
         .with_execution_mode::<Declarative>()
-        .build(&SyncEngine::new())?;
+        .build(&engine)?;
         let mut expected = vec![
             "addFields",
             "removeFields",
@@ -1085,7 +1175,7 @@ mod tests {
         } else {
             expected.push("clusteringStats");
         }
-        let checks = txn.file_action_checks()?;
+        let checks = txn.file_action_checks(&engine)?;
         assert_eq!(
             checks.iter().map(|check| check.name()).collect::<Vec<_>>(),
             expected
@@ -1118,6 +1208,7 @@ mod tests {
     ) -> Result<()> {
         // GIVEN: a table partitioned by `part` and a staged add keyed by its logical or physical
         // partition column name.
+        let engine = SyncEngine::new();
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let mut txn = create_table(
             tempdir.path().to_string_lossy(),
@@ -1128,7 +1219,7 @@ mod tests {
         .with_table_properties([("delta.columnMapping.mode", column_mapping)])
         .with_data_layout(DataLayout::partitioned(["part"]))
         .with_execution_mode::<Declarative>()
-        .build(&SyncEngine::new())?;
+        .build(&engine)?;
         let physical_columns: Vec<String> = txn
             .effective_table_config
             .physical_partition_columns()
@@ -1154,7 +1245,7 @@ mod tests {
         txn.stage_file_additions_ref(adds)?;
 
         // WHEN: the transaction validates its staged file actions.
-        let result = txn.validate_file_actions(&executor, txn.stats_schema()?.as_ref(), None);
+        let result = txn.validate_file_actions(&engine, &executor, None);
 
         // THEN: the add passes only when its key is the physical partition column name.
         if is_valid {
@@ -1180,6 +1271,7 @@ mod tests {
         #[values(false, true)] clustered: bool,
     ) -> Result<()> {
         // GIVEN: a table and a staged add with an absent, NULL, or set clusteringProvider.
+        let engine = SyncEngine::new();
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let layout = if clustered {
             DataLayout::clustered(["id"])
@@ -1194,7 +1286,7 @@ mod tests {
         )
         .with_data_layout(layout)
         .with_execution_mode::<Declarative>()
-        .build(&SyncEngine::new())?;
+        .build(&engine)?;
         let schema = Arc::new(
             SchemaStructPatchBuilder::new()
                 .replace("stats", StructField::nullable("stats", txn.stats_schema()?))
@@ -1222,7 +1314,7 @@ mod tests {
         txn.stage_file_additions_ref(stage_rows(&executor, schema, [row])?)?;
 
         // WHEN: the transaction validates its staged file actions.
-        let result = txn.validate_file_actions(&executor, txn.stats_schema()?.as_ref(), None);
+        let result = txn.validate_file_actions(&engine, &executor, None);
 
         // THEN: a set clusteringProvider passes only when the table supports the clustering
         // feature.
@@ -1292,11 +1384,7 @@ mod tests {
         txn.stage_file_removals_ref(stage_rows(&executor, scan_row_schema(), [row])?)?;
 
         // WHEN: the transaction executes its pre-commit plan.
-        let result = txn.validate_file_actions(
-            &executor,
-            txn.stats_schema()?.as_ref(),
-            /* dv_updates */ None,
-        );
+        let result = txn.validate_file_actions(&engine, &executor, /* dv_updates */ None);
 
         // THEN: only enabled tables require both values to be present and non-negative.
         if let Some(message) = error_when_enabled.filter(|_| enabled) {

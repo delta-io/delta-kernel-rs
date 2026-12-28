@@ -31,15 +31,16 @@ mod checks;
 use std::sync::{Arc, LazyLock};
 
 pub(super) use checks::{
-    AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, ComputeNumDvUpdates,
-    DeletionVectorFieldsCheck, DvRowTrackingCheck, FileActionUniquenessCheck,
+    AddFileFieldsCheck, AddRowTrackingCheck, AppendOnlyCheck, ClusteringStatsCheck,
+    ComputeNumDvUpdates, DeletionVectorFieldsCheck, DvRowTrackingCheck, FileActionUniquenessCheck,
     NoClusteringProviderCheck, NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
     RemoveRowTrackingCheck,
 };
 use checks::{
-    AddFileFieldsError, AppendOnlyError, ClusteringStatsError, DeletionVectorFieldsError,
-    DvRowTrackingError, FileActionUniquenessError, NoClusteringProviderError, NumRecordsError,
-    PartitionValuesError, RemoveFileFieldsError, RemoveRowTrackingError,
+    AddFileFieldsError, AddRowTrackingError, AppendOnlyError, ClusteringStatsError,
+    DeletionVectorFieldsError, DvRowTrackingError, FileActionUniquenessError,
+    NoClusteringProviderError, NumRecordsError, PartitionValuesError, RemoveFileFieldsError,
+    RemoveRowTrackingError,
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
@@ -71,6 +72,7 @@ pub(super) struct CheckResults {
     add_fields: Option<AddFileFieldsError>,
     remove_fields: Option<RemoveFileFieldsError>,
     remove_row_tracking: Option<RemoveRowTrackingError>,
+    add_row_tracking: Option<AddRowTrackingError>,
     partition_values: Option<PartitionValuesError>,
     deletion_vector_fields: Option<DeletionVectorFieldsError>,
     file_action_uniqueness: Option<FileActionUniquenessError>,
