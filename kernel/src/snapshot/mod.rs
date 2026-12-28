@@ -2112,7 +2112,34 @@ impl Snapshot {
         );
         let checkpoint_type = writer.checkpoint_type();
         writer.finalize(engine, &info.last_checkpoint_stats)?;
-        let checkpoint_log_path = ParsedLogPath::new(info.file_meta).ok_or_else(|| {
+        let new_snapshot = Arc::new(self.with_written_checkpoint(info.file_meta, checkpoint_type)?);
+        span.record(
+            "size_in_bytes",
+            info.last_checkpoint_stats.size_in_bytes as u64,
+        );
+        span.record(
+            "num_add_files",
+            info.last_checkpoint_stats.num_of_add_files as u64,
+        );
+        span.record("num_remove_files", info.num_remove_files);
+        span.record("num_actions", info.last_checkpoint_stats.num_actions as u64);
+        span.record("num_sidecars", info.num_sidecars);
+        Ok((CheckpointWriteResult::Written, new_snapshot))
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn with_new_checkpoint_info(mut self, info: CheckpointInfo) -> SnapshotRef {
+        self.log_segment.last_checkpoint_metadata = Some(info.last_checkpoint().clone());
+        self.checkpoint_info = OnceLock::from(Some(Arc::new(info)));
+        Arc::new(self)
+    }
+
+    pub(crate) fn with_written_checkpoint(
+        &self,
+        file_meta: FileMeta,
+        checkpoint_type: SelectedCheckpointType,
+    ) -> Result<Self> {
+        let checkpoint_log_path = ParsedLogPath::new(file_meta).ok_or_else(|| {
             KernelError::internal_error("Checkpoint path could not be parsed as a log path")
         })?;
         let new_log_segment = self
@@ -2128,19 +2155,7 @@ impl Snapshot {
             false, /* skipped_new_checkpoints */
         )?;
         new_snapshot.retained_checkpoint_type = Some(checkpoint_type);
-        let new_snapshot = Arc::new(new_snapshot);
-        span.record(
-            "size_in_bytes",
-            info.last_checkpoint_stats.size_in_bytes as u64,
-        );
-        span.record(
-            "num_add_files",
-            info.last_checkpoint_stats.num_of_add_files as u64,
-        );
-        span.record("num_remove_files", info.num_remove_files);
-        span.record("num_actions", info.last_checkpoint_stats.num_actions as u64);
-        span.record("num_sidecars", info.num_sidecars);
-        Ok((CheckpointWriteResult::Written, new_snapshot))
+        Ok(new_snapshot)
     }
 
     /// Publishes all catalog commits at this table version. Applicable only to catalog-managed

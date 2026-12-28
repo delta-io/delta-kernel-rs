@@ -87,10 +87,11 @@ fn write_v1_checkpoint(
 ) -> Result<()> {
     #[cfg(feature = "declarative-plans")]
     if declarative {
-        return snapshot
+        snapshot
             .clone()
             .create_checkpoint_writer(engine)?
-            .write_declarative_checkpoint(engine);
+            .write_declarative_checkpoint(engine)?;
+        return Ok(());
     }
     #[cfg(not(feature = "declarative-plans"))]
     let _ = declarative;

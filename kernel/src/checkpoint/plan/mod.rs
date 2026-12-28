@@ -23,7 +23,8 @@ use crate::scan::{PartitionValuesOptions, StatsOptions};
 use crate::schema::{SchemaRef, ToSchema};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::{
-    DeltaError, Engine, FileMeta, FileMetaRaw, KernelError, KernelResult, Result, Version,
+    DeltaError, Engine, FileMeta, FileMetaRaw, KernelError, KernelResult, Result, SnapshotRef,
+    Version,
 };
 
 // Maximum allowed checkpoint schema size in UTF-16 code units.
@@ -42,6 +43,9 @@ impl CheckpointWriter {
     /// Fails if this version is checkpointed or the target file exists.
     /// The executor must write hints atomically. If the hint write fails, the checkpoint remains.
     ///
+    /// Returns a new snapshot with the written checkpoint and its metadata cached. If a newer
+    /// hint prevents publication, returns the original snapshot.
+    ///
     /// Emits exactly one [`crate::metrics::MetricEvent::DeclarativeCheckpointWriteCompleted`] for
     /// every outcome, with stage timings, validated output and hint outcome, including partial
     /// state on errors.
@@ -51,7 +55,7 @@ impl CheckpointWriter {
         fields(enable_call_frame, metric_context, version = self.snapshot.version()),
         err
     )]
-    pub fn write_declarative_checkpoint(&self, engine: &dyn Engine) -> Result<()> {
+    pub fn write_declarative_checkpoint(&self, engine: &dyn Engine) -> Result<SnapshotRef> {
         let start = Instant::now();
         let mut report = self.new_write_report();
         tracing::Span::current().record("metric_context", tracing::field::debug(&report.ctx));
@@ -78,7 +82,7 @@ impl CheckpointWriter {
         &self,
         engine: &dyn Engine,
         report: &mut DeclarativeCheckpointWriteReport,
-    ) -> Result<()> {
+    ) -> Result<SnapshotRef> {
         let executor = engine.require_plan_executor()?;
         let executor = executor.as_ref();
         if !self.schema_context.is_v2
@@ -112,9 +116,21 @@ impl CheckpointWriter {
         }
         let result = result?;
         report.outcome = DeclarativeCheckpointWriteOutcome::ValidationError;
-        let stats = result.validate(self.snapshot.version(), &self.checkpoint_path()?)?;
-        self.write_checkpoint_hint(executor, &stats, schema, report)?;
-        Ok(())
+        let (root, stats) = result.validate(self.snapshot.version(), &self.checkpoint_path()?)?;
+        let snapshot = self
+            .snapshot
+            .with_written_checkpoint(root.clone(), self.checkpoint_type())?;
+        let Some(hint) = self.write_checkpoint_hint(executor, &stats, schema.clone(), report)?
+        else {
+            return Ok(self.snapshot.clone());
+        };
+        Ok(snapshot.with_new_checkpoint_info(CheckpointInfo {
+            checkpoint_type: self.checkpoint_type(),
+            leaf_checkpoint_schema: schema,
+            sidecars: [].into(),
+            size_in_bytes: root.size,
+            last_checkpoint: Box::new(hint),
+        }))
     }
 
     fn checkpoint_plan(
@@ -310,7 +326,11 @@ struct CheckpointResult {
 }
 
 impl CheckpointResult {
-    fn validate(self, version: Version, expected_root: &Url) -> Result<CheckpointStatistics> {
+    fn validate(
+        self,
+        version: Version,
+        expected_root: &Url,
+    ) -> Result<(FileMeta, CheckpointStatistics)> {
         if self.num_protocols != 1
             || self.num_metadata != 1
             || self.protocol.is_none()
@@ -390,7 +410,7 @@ impl CheckpointResult {
             )
             .into());
         }
-        Ok(statistics)
+        Ok((root, statistics))
     }
 }
 
