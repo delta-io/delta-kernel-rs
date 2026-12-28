@@ -606,6 +606,7 @@ void print_metric(MetricEvent event) {
     PM_U64(cps, version);
     printf("  outcome: %d,\n", cps.outcome.tag);
     PM_U64(cps, mode);
+    PM_BOOL(cps, is_declarative);
     PM_U64(cps, duration_ns);
     PM_U64(cps.processing_stats, log_tail_input_duration_ns);
     PM_U64(cps.processing_stats, checkpoint_input_duration_ns);
@@ -635,6 +636,7 @@ void print_metric(MetricEvent event) {
     print_metric_context(&cpf.ctx);
     PM_U64(cpf, version);
     PM_U64(cpf, mode);
+    PM_BOOL(cpf, is_declarative);
     PM_U64(cpf, duration_ns);
     PM_U64(cpf.processing_stats, log_tail_input_duration_ns);
     PM_U64(cpf.processing_stats, checkpoint_input_duration_ns);

@@ -302,6 +302,7 @@ impl MetricEvent {
             Self::TransactionCommitSuccess(e) => e.record_bool(name, value),
             Self::DomainMetadataLoadSuccess(e) => e.record_bool(name, value),
             Self::SetTransactionLoadSuccess(e) => e.record_bool(name, value),
+            Self::CheckpointWriteSuccess(e) => e.record_bool(name, value),
 
             // No bool fields set during span lifetime — a runtime record() on these is a bug.
             Self::LogSegmentLoadSuccess(_) => Err(LogSegmentLoadSuccess::SPAN_NAME),
@@ -310,7 +311,6 @@ impl MetricEvent {
             Self::CrcReadSuccess(_) => Err(CrcReadSuccess::SPAN_NAME),
             Self::PublishCompleted(_) => Err(PublishCompleted::SPAN_NAME),
             Self::LastCheckpointReadCompleted(_) => Err(LastCheckpointReadCompleted::SPAN_NAME),
-            Self::CheckpointWriteSuccess(_) => Err(CheckpointWriteSuccess::SPAN_NAME),
             Self::ChecksumWriteSuccess(_) => Err(ChecksumWriteSuccess::SPAN_NAME),
             Self::ScanPlanGenerationCompleted(_) => Err(ScanPlanReport::SPAN_NAME),
             Self::DeclarativeCheckpointWriteCompleted(_) => {
@@ -442,6 +442,7 @@ impl MetricEvent {
                     ctx: e.ctx,
                     version: e.version,
                     mode: e.mode,
+                    is_declarative: e.is_declarative,
                     duration: e.duration,
                     processing_stats: e.processing_stats,
                     output_stats: e.output_stats,
@@ -562,6 +563,8 @@ pub struct CheckpointWriteSuccess {
     pub outcome: CheckpointWriteOutcome,
     /// Selected write mode, or [`CheckpointWriteMode::NotAttempted`] for an early return.
     pub mode: CheckpointWriteMode,
+    /// Whether the checkpoint attempt ran through the declarative plan path.
+    pub is_declarative: bool,
     /// Elapsed time from API entry through checkpoint data writes and size verification.
     ///
     /// Hint publication and returned snapshot construction are excluded. Calls that return
@@ -585,6 +588,8 @@ pub struct CheckpointWriteFailure {
     pub version: u64,
     /// Selected write mode, preserved through the failure.
     pub mode: CheckpointWriteMode,
+    /// Whether the checkpoint attempt ran through the declarative plan path.
+    pub is_declarative: bool,
     /// Elapsed time through checkpoint data completion or an earlier error.
     ///
     /// Uses the same timing boundary as [`CheckpointWriteSuccess::duration`].
@@ -689,6 +694,7 @@ impl CheckpointWriteSuccess {
                 stats: CheckpointWriteStats::default(),
             },
             mode: CheckpointWriteMode::NotAttempted,
+            is_declarative: false,
             duration: Duration::ZERO,
             processing_stats: CheckpointProcessingStats::default(),
             output_stats: CheckpointOutputStats::default(),
@@ -750,6 +756,14 @@ impl CheckpointWriteSuccess {
         Ok(())
     }
 
+    fn record_bool(&mut self, name: &str, value: bool) -> Result<(), &'static str> {
+        match name {
+            "is_declarative" => self.is_declarative = value,
+            _ => return Err(Self::SPAN_NAME),
+        }
+        Ok(())
+    }
+
     fn record_str(&mut self, name: &str, value: &str) -> Result<(), &'static str> {
         match name {
             "outcome" if value == CheckpointWriteOutcome::AlreadyExists.as_ref() => {
@@ -780,12 +794,13 @@ impl fmt::Display for CheckpointWriteSuccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "CheckpointWriteSuccess(id={}, version={}, outcome={}, mode={}, \
+            "CheckpointWriteSuccess(id={}, version={}, outcome={}, mode={}, is_declarative={}, \
              duration={:?}, processing_stats={:?}, output_stats={:?}",
             self.ctx.operation_id,
             self.version,
             self.outcome,
             self.mode,
+            self.is_declarative,
             self.duration,
             self.processing_stats,
             self.output_stats,
@@ -801,11 +816,12 @@ impl fmt::Display for CheckpointWriteFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "CheckpointWriteFailure(id={}, version={}, mode={}, \
+            "CheckpointWriteFailure(id={}, version={}, mode={}, is_declarative={}, \
              duration={:?}, processing_stats={:?}, output_stats={:?})",
             self.ctx.operation_id,
             self.version,
             self.mode,
+            self.is_declarative,
             self.duration,
             self.processing_stats,
             self.output_stats,
@@ -3313,6 +3329,7 @@ mod tests {
                 version: 3,
                 outcome: CheckpointWriteOutcome::AlreadyExists,
                 mode: CheckpointWriteMode::NotAttempted,
+                is_declarative: false,
                 duration: Duration::from_millis(4),
                 processing_stats: CheckpointProcessingStats::default(),
                 output_stats: CheckpointOutputStats::default(),
@@ -3433,5 +3450,41 @@ mod tests {
         };
         assert_eq!(event.resolution_mode, mode);
         assert_eq!(event.duration, duration);
+    }
+
+    #[rstest]
+    fn checkpoint_write_is_declarative_records_displays_and_survives_failure(
+        #[values(false, true)] is_declarative: bool,
+    ) {
+        let mut event = MetricEvent::CheckpointWriteSuccess(CheckpointWriteSuccess {
+            ctx: MetricContext::new(MetricId::new()),
+            version: 7,
+            outcome: CheckpointWriteOutcome::AlreadyExists,
+            mode: CheckpointWriteMode::V1,
+            is_declarative: false,
+            duration: Duration::from_nanos(11),
+            processing_stats: CheckpointProcessingStats::default(),
+            output_stats: CheckpointOutputStats::default(),
+        });
+        assert_eq!(event.record_bool("is_declarative", is_declarative), Ok(()));
+        assert_eq!(
+            event.record_bool("unknown_flag", true),
+            Err(CheckpointWriteSuccess::SPAN_NAME)
+        );
+        assert!(
+            event
+                .to_string()
+                .contains(&format!("is_declarative={is_declarative}"))
+        );
+
+        let MetricEvent::CheckpointWriteFailure(failure) = event.into_failure() else {
+            panic!("expected CheckpointWriteFailure");
+        };
+        assert_eq!(failure.is_declarative, is_declarative);
+        assert!(
+            failure
+                .to_string()
+                .contains(&format!("is_declarative={is_declarative}"))
+        );
     }
 }

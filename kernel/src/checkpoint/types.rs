@@ -244,7 +244,10 @@ mod tests {
             checkpointed.reader().get_checkpoint_type(&no_io).unwrap(),
             expected
         );
-        assert!(checkpointed.cached_checkpoint_info().is_none());
+        assert_eq!(
+            checkpointed.cached_checkpoint_info().is_some(),
+            written_type == SelectedCheckpointType::V1
+        );
 
         // When an incremental load selects a newer checkpoint.
         updated.checkpoint(&engine, spec.as_ref()).unwrap();

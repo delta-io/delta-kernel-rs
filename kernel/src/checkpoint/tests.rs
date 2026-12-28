@@ -80,25 +80,6 @@ pub(super) fn checkpoint_batches(
         .collect()
 }
 
-fn write_v1_checkpoint(
-    snapshot: &Arc<Snapshot>,
-    engine: &dyn Engine,
-    declarative: bool,
-) -> Result<()> {
-    #[cfg(feature = "declarative-plans")]
-    if declarative {
-        snapshot
-            .clone()
-            .create_checkpoint_writer(engine)?
-            .write_declarative_checkpoint(engine)?;
-        return Ok(());
-    }
-    #[cfg(not(feature = "declarative-plans"))]
-    let _ = declarative;
-    snapshot.checkpoint(engine, None)?;
-    Ok(())
-}
-
 #[rstest::rstest]
 #[case::default_retention(
     None,
@@ -863,7 +844,7 @@ async fn test_snapshot_checkpoint(#[case] declarative: bool) -> Result<()> {
     let table_root = Url::parse("memory:///").map_err(KernelError::from)?;
     let snapshot = Snapshot::builder_for(table_root.clone()).build(&engine)?;
 
-    write_v1_checkpoint(&snapshot, &engine, declarative)?;
+    snapshot.checkpoint(&engine, None)?;
 
     // First checkpoint: 1 metadata + 1 protocol + 5 add + 3 remove = 10, numOfAddFiles = 5
     let checkpoint_path = Path::from("_delta_log/00000000000000000004.checkpoint.parquet");
@@ -891,7 +872,7 @@ async fn test_snapshot_checkpoint(#[case] declarative: bool) -> Result<()> {
 
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
 
-    write_v1_checkpoint(&snapshot, &engine, declarative)?;
+    snapshot.checkpoint(&engine, None)?;
 
     // Second checkpoint: 1 metadata + 1 protocol + 7 add + 4 remove = 13, numOfAddFiles = 7
     let checkpoint_path = Path::from("_delta_log/00000000000000000006.checkpoint.parquet");
@@ -1072,7 +1053,7 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
 ) -> Result<()> {
     // GIVEN: a table with a checkpoint and hint at version 2.
     let (store, _) = new_in_memory_store();
-    let engine = SyncEngine::new_with_store(store.clone());
+    let engine = checkpoint_engine(SyncEngine::new_with_store(store.clone()), declarative);
 
     let table_root = Url::parse("memory:///").map_err(KernelError::from)?;
     let _ = create_table(
@@ -1107,7 +1088,7 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     // Checkpoint at version 2
     let snapshot_v2 = Snapshot::builder_for(table_root.clone()).build(&engine)?;
     assert_eq!(snapshot_v2.version(), 2);
-    write_v1_checkpoint(&snapshot_v2, &engine, declarative)?;
+    snapshot_v2.checkpoint(&engine, None)?;
     let last_checkpoint = read_last_checkpoint_file(&store).await?;
     let size_in_bytes = last_checkpoint
         .get("sizeInBytes")
@@ -1124,7 +1105,7 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     assert_eq!(snapshot_v1.log_segment().last_checkpoint_version(), Some(2));
     let hint_path = Path::from("_delta_log/_last_checkpoint");
     let previous_hint = store.get(&hint_path).await.unwrap().bytes().await.unwrap();
-    write_v1_checkpoint(&snapshot_v1, &engine, declarative)?;
+    snapshot_v1.checkpoint(&engine, None)?;
 
     // THEN: the checkpoint exists and every byte of the newer hint is unchanged.
     assert_eq!(

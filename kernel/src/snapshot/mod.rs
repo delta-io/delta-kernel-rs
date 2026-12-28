@@ -2015,7 +2015,8 @@ impl Snapshot {
     ///
     /// If a checkpoint already exists at this version, returns
     /// [`CheckpointWriteResult::AlreadyExists`] with the original snapshot unchanged.
-    /// Otherwise, writes a checkpoint parquet file and the `_last_checkpoint` file and returns
+    /// Otherwise, writes a checkpoint and publishes its `_last_checkpoint` hint unless this
+    /// snapshot records a newer checkpoint. Returns
     /// [`CheckpointWriteResult::Written`] with an updated [`SnapshotRef`] whose log segment
     /// reflects the new checkpoint. Commits and compaction files subsumed by the checkpoint are
     /// dropped from the returned snapshot.
@@ -2043,10 +2044,11 @@ impl Snapshot {
     /// Note:
     ///     - It is still possible that an existing checkpoint gets overwritten if that checkpoint
     ///       was written by a concurrent writer.
-    ///     - This function uses [`crate::ParquetHandler::write_parquet_file`] and
-    ///       [`crate::StorageHandler::head`], which may not be implemented by all engines. If you
-    ///       are using the default engine, make sure to build it with the multi-threaded executor
-    ///       if you want to use this method.
+    ///     - V1 uses a full plan executor when available, except for structured statistics on
+    ///       tables with collations. The handler path uses
+    ///       [`crate::ParquetHandler::write_parquet_file`] and [`crate::StorageHandler::head`],
+    ///       which may not be implemented by all engines. If you are using the default engine, make
+    ///       sure to build it with the multi-threaded executor if you want to use this method.
     ///
     /// [`CheckpointSpec`]: crate::checkpoint::CheckpointSpec
     ///
@@ -2057,7 +2059,8 @@ impl Snapshot {
         name = "snap.checkpoint",
         skip_all,
         fields(report, operation_id = %MetricId::new(), version = self.version(), outcome, mode,
-            duration_ns, size_in_bytes, num_add_files, num_remove_files, num_actions, num_sidecars,
+            is_declarative, duration_ns, size_in_bytes, num_add_files, num_remove_files,
+            num_actions, num_sidecars,
             log_tail_input_duration_ns, checkpoint_input_duration_ns, reconciliation_duration_ns,
             stats_transform_duration_ns, output_preparation_duration_ns,
             num_actions_from_log_tail, num_actions_from_checkpoint,
@@ -2086,9 +2089,42 @@ impl Snapshot {
         );
 
         CheckpointWriter::validate_spec(self.table_configuration(), spec)?;
+        let writer = CheckpointWriter::try_new_with_spec(self.clone(), engine, spec)?;
+        #[cfg(feature = "declarative-plans")]
+        if writer.can_use_declarative_write(engine) {
+            span.record("is_declarative", true);
+            return match writer.write_declarative_checkpoint(engine) {
+                Ok(snapshot) => {
+                    let end = Instant::now();
+                    span.record(
+                        "duration_ns",
+                        u64::try_from((end - start).as_nanos()).unwrap_or(u64::MAX),
+                    );
+                    if let Some(hint) = snapshot.log_segment().checkpoint_hint() {
+                        span.record("num_actions", hint.size.max(0) as u64);
+                        if let Some(size) = hint.size_in_bytes {
+                            let size = size.max(0) as u64;
+                            span.record("size_in_bytes", size);
+                            span.record("bytes_written", size);
+                        }
+                        if let Some(adds) = hint.num_of_add_files {
+                            span.record("num_add_files", adds.max(0) as u64);
+                        }
+                    }
+                    Ok((CheckpointWriteResult::Written, snapshot))
+                }
+                Err(Error::Kernel(error))
+                    if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_)) =>
+                {
+                    span.record("outcome", CheckpointWriteOutcome::AlreadyExists.as_ref());
+                    Ok((CheckpointWriteResult::AlreadyExists, Arc::clone(self)))
+                }
+                Err(error) => Err(error),
+            };
+        }
+        span.record("is_declarative", false);
         let metrics = crate::checkpoint::metrics::CheckpointMetrics::new(&span);
         let _metrics_report = metrics.report_on_drop(span.clone());
-        let writer = CheckpointWriter::try_new_with_spec(self.clone(), engine, spec)?;
         let info = match writer.write(engine, &metrics) {
             Ok(info) => info,
             Err(KernelError::FileAlreadyExists(_)) => {

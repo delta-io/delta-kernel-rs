@@ -406,13 +406,14 @@ mod tests {
                 .await;
             }
             let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
-            let writer = checkpoint_writer(snapshot, &engine)?;
-            let written = if sidecars {
-                writer.write_v2_checkpoint_with_sidecars(&engine, 1, Default::default())?
+            if sidecars {
+                let writer = checkpoint_writer(snapshot, &engine)?;
+                let written =
+                    writer.write_v2_checkpoint_with_sidecars(&engine, 1, Default::default())?;
+                writer.finalize(&engine, &written.last_checkpoint_stats)?;
             } else {
-                writer.write_checkpoint_without_sidecars(&engine, Default::default())?
-            };
-            writer.finalize(&engine, &written.last_checkpoint_stats)?;
+                snapshot.checkpoint(&engine, None)?;
+            }
             let reloaded = Snapshot::builder_for("memory:///").build(&engine)?;
             assert_eq!(reloaded.log_segment().checkpoint_version, Some(version));
             let scan = reloaded.scan_builder().build()?;
@@ -762,7 +763,7 @@ mod tests {
         let protocol = if sidecars {
             Protocol::try_new_modern(["v2Checkpoint"], ["v2Checkpoint", "collations"])?
         } else {
-            Protocol::try_new_modern(Vec::<&str>::new(), ["collations"])?
+            Protocol::try_new_modern(Vec::<&str>::new(), ["collations", "domainMetadata"])?
         };
         let adds: Vec<_> = samples()
             .into_iter()

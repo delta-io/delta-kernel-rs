@@ -130,6 +130,8 @@ use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::HasSelectionVector;
 use crate::metrics::CheckpointWriteMode;
 use crate::path::{self, ParsedLogPath};
+#[cfg(feature = "declarative-plans")]
+use crate::plans::PlanExecutorCapabilities;
 use crate::schema::{SchemaRef, StructField, lazy_schema_ref};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
@@ -712,6 +714,20 @@ impl CheckpointWriter {
         } else {
             SelectedCheckpointType::V1
         }
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn can_use_declarative_write(&self, engine: &dyn Engine) -> bool {
+        let config = self.snapshot.table_configuration();
+        !self.schema_context.is_v2
+            && !(config.has_collations_feature()
+                && self
+                    .snapshot
+                    .table_properties()
+                    .should_write_stats_as_struct())
+            && engine
+                .plan_executor()
+                .is_some_and(|executor| executor.capabilities() == PlanExecutorCapabilities::Full)
     }
 
     pub(crate) fn write_v2_checkpoint_with_sidecars(

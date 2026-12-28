@@ -1115,6 +1115,7 @@ mod tests {
     fn checkpoint_recorded_duration_survives_span_close_and_errors(
         #[values(0u64, 17)] duration_ns: u64,
         #[values(false, true)] fail: bool,
+        #[values(false, true)] is_declarative: bool,
     ) {
         let operation_id = MetricId::new();
         let reporter = Arc::new(CapturingReporter::default());
@@ -1127,6 +1128,7 @@ mod tests {
                 version = 42u64,
                 outcome = Empty,
                 mode = Empty,
+                is_declarative = Empty,
                 duration_ns = Empty,
                 bytes_written = Empty,
                 size_in_bytes = Empty,
@@ -1147,6 +1149,7 @@ mod tests {
             );
             let _entered = span.enter();
             span.record("mode", "v2_with_sidecars");
+            span.record("is_declarative", is_declarative);
             span.record("duration_ns", duration_ns);
             span.record("size_in_bytes", 50u64);
             span.record("num_add_files", 1u64);
@@ -1174,41 +1177,45 @@ mod tests {
         }
         let events = reporter.events();
         assert_eq!(events.len(), 1);
-        let (mode, duration, id, version, processing, output) = match (&events[0], fail) {
-            (MetricEvent::CheckpointWriteFailure(event), true) => (
-                event.mode,
-                event.duration,
-                event.ctx.operation_id,
-                event.version,
-                event.processing_stats,
-                event.output_stats,
-            ),
-            (MetricEvent::CheckpointWriteSuccess(event), false) => {
-                assert_eq!(
-                    event.outcome,
-                    CheckpointWriteOutcome::Written {
-                        stats: CheckpointWriteStats {
-                            size_in_bytes: 50,
-                            num_add_files: 1,
-                            num_remove_files: 0,
-                            num_actions: 5,
-                            num_sidecars: 1,
-                        }
-                    }
-                );
-                (
+        let (mode, recorded_declarative, duration, id, version, processing, output) =
+            match (&events[0], fail) {
+                (MetricEvent::CheckpointWriteFailure(event), true) => (
                     event.mode,
+                    event.is_declarative,
                     event.duration,
                     event.ctx.operation_id,
                     event.version,
                     event.processing_stats,
                     event.output_stats,
-                )
-            }
-            (event, _) => panic!("unexpected checkpoint metric: {event:?}"),
-        };
+                ),
+                (MetricEvent::CheckpointWriteSuccess(event), false) => {
+                    assert_eq!(
+                        event.outcome,
+                        CheckpointWriteOutcome::Written {
+                            stats: CheckpointWriteStats {
+                                size_in_bytes: 50,
+                                num_add_files: 1,
+                                num_remove_files: 0,
+                                num_actions: 5,
+                                num_sidecars: 1,
+                            }
+                        }
+                    );
+                    (
+                        event.mode,
+                        event.is_declarative,
+                        event.duration,
+                        event.ctx.operation_id,
+                        event.version,
+                        event.processing_stats,
+                        event.output_stats,
+                    )
+                }
+                (event, _) => panic!("unexpected checkpoint metric: {event:?}"),
+            };
         assert_eq!(duration, Duration::from_nanos(duration_ns));
         assert_eq!(mode, CheckpointWriteMode::V2WithSidecars);
+        assert_eq!(recorded_declarative, is_declarative);
         assert_eq!(id, operation_id);
         assert_eq!(version, 42);
         assert_eq!(

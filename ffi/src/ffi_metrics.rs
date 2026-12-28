@@ -417,6 +417,8 @@ pub struct CheckpointWriteSuccess {
     pub outcome: CheckpointWriteOutcome,
     /// Selected checkpoint write mode.
     pub mode: CheckpointWriteMode,
+    /// Whether the checkpoint attempt ran through the declarative plan path.
+    pub is_declarative: bool,
     /// API entry through checkpoint data completion, or an earlier return, in nanoseconds.
     /// Excludes `_last_checkpoint` publication and returned snapshot construction.
     pub duration_ns: u64,
@@ -437,6 +439,8 @@ pub struct CheckpointWriteFailure {
     pub version: u64,
     /// Selected write mode, preserved when the call fails.
     pub mode: CheckpointWriteMode,
+    /// Whether the checkpoint attempt ran through the declarative plan path.
+    pub is_declarative: bool,
     /// API entry through checkpoint data completion, or an earlier error, in nanoseconds.
     /// Excludes `_last_checkpoint` publication and returned snapshot construction.
     pub duration_ns: u64,
@@ -1196,6 +1200,7 @@ impl MetricEvent {
                 version,
                 outcome,
                 mode,
+                is_declarative,
                 duration,
                 processing_stats,
                 output_stats,
@@ -1204,6 +1209,7 @@ impl MetricEvent {
                 version: *version,
                 outcome: (*outcome).into(),
                 mode: (*mode).into(),
+                is_declarative: *is_declarative,
                 duration_ns: duration_ns(*duration),
                 processing_stats: (*processing_stats).into(),
                 output_stats: (*output_stats).into(),
@@ -1212,6 +1218,7 @@ impl MetricEvent {
                 ctx,
                 version,
                 mode,
+                is_declarative,
                 duration,
                 processing_stats,
                 output_stats,
@@ -1219,6 +1226,7 @@ impl MetricEvent {
                 ctx: ctx.into(),
                 version: *version,
                 mode: (*mode).into(),
+                is_declarative: *is_declarative,
                 duration_ns: duration_ns(*duration),
                 processing_stats: (*processing_stats).into(),
                 output_stats: (*output_stats).into(),
@@ -1562,6 +1570,7 @@ mod tests {
         #[case] mode: kernel::CheckpointWriteMode,
         #[case] expected_mode: CheckpointWriteMode,
         #[values(false, true)] zero_stats: bool,
+        #[values(false, true)] is_declarative: bool,
     ) {
         let operation_id = kernel::MetricId::new();
         let (processing_stats, expected_processing) = checkpoint_processing_stats();
@@ -1590,6 +1599,7 @@ mod tests {
                 },
             },
             mode,
+            is_declarative,
             duration: Duration::from_nanos(123),
             processing_stats,
             output_stats,
@@ -1600,6 +1610,7 @@ mod tests {
                 panic!("expected CheckpointWriteSuccess");
             };
             assert_eq!(e.mode, expected_mode);
+            assert_eq!(e.is_declarative, is_declarative);
             assert_eq!(e.ctx.operation_id.bytes, operation_id.as_bytes());
             assert_eq!(e.version, 42);
             assert_eq!(e.processing_stats, expected_processing);
@@ -1641,6 +1652,7 @@ mod tests {
         #[case] mode: kernel::CheckpointWriteMode,
         #[case] expected_mode: CheckpointWriteMode,
         #[values(false, true)] failed: bool,
+        #[values(false, true)] is_declarative: bool,
         #[values(
             (Duration::ZERO, 0),
             (Duration::from_nanos(456), 456),
@@ -1663,6 +1675,7 @@ mod tests {
                 ctx: kernel::MetricContext::new(operation_id),
                 version: 42,
                 mode,
+                is_declarative,
                 duration,
                 processing_stats,
                 output_stats,
@@ -1673,6 +1686,7 @@ mod tests {
                 version: 42,
                 outcome: kernel::CheckpointWriteOutcome::AlreadyExists,
                 mode,
+                is_declarative,
                 duration,
                 processing_stats,
                 output_stats,
@@ -1680,29 +1694,33 @@ mod tests {
         };
 
         with_ffi_event(&event, |ffi| {
-            let (mode, duration, id, version, processing_stats, output_stats) = match ffi {
-                MetricEvent::CheckpointWriteFailure(e) if failed => (
-                    e.mode,
-                    e.duration_ns,
-                    e.ctx.operation_id,
-                    e.version,
-                    e.processing_stats,
-                    e.output_stats,
-                ),
-                MetricEvent::CheckpointWriteSuccess(e) if !failed => {
-                    assert_eq!(e.outcome, CheckpointWriteOutcome::AlreadyExists);
-                    (
+            let (mode, recorded_declarative, duration, id, version, processing_stats, output_stats) =
+                match ffi {
+                    MetricEvent::CheckpointWriteFailure(e) if failed => (
                         e.mode,
+                        e.is_declarative,
                         e.duration_ns,
                         e.ctx.operation_id,
                         e.version,
                         e.processing_stats,
                         e.output_stats,
-                    )
-                }
-                _ => panic!("expected checkpoint success or failure matching the kernel event"),
-            };
+                    ),
+                    MetricEvent::CheckpointWriteSuccess(e) if !failed => {
+                        assert_eq!(e.outcome, CheckpointWriteOutcome::AlreadyExists);
+                        (
+                            e.mode,
+                            e.is_declarative,
+                            e.duration_ns,
+                            e.ctx.operation_id,
+                            e.version,
+                            e.processing_stats,
+                            e.output_stats,
+                        )
+                    }
+                    _ => panic!("expected checkpoint success or failure matching the kernel event"),
+                };
             assert_eq!(mode, expected_mode);
+            assert_eq!(recorded_declarative, is_declarative);
             assert_eq!(duration, duration_ns);
             assert_eq!(id.bytes, operation_id.as_bytes());
             assert_eq!(version, 42);

@@ -44,10 +44,9 @@ the new checkpoint when `Written`, or the original snapshot when `AlreadyExists`
 This method handles everything in one call: reads the log, reconciles actions, writes the
 checkpoint Parquet file, and updates the `_last_checkpoint` hint file.
 
-> [!NOTE]
-> `checkpoint()` calls `ParquetHandler::write_parquet_file` to write the checkpoint and
-> `StorageHandler::head` to retrieve its metadata. The `DefaultEngine` implements both.
-> If you use a custom engine, make sure it provides working implementations of both.
+For V1 checkpoints, Kernel uses a full plan executor when available, except when writing
+structured statistics on tables with collations. For handler-based writes, your engine must
+implement `ParquetHandler::write_parquet_file` and `StorageHandler::head`.
 
 ## After a commit
 

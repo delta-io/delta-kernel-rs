@@ -153,6 +153,7 @@ mod tests {
     use crate::arrow::util::pretty::pretty_format_batches;
     use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
     use crate::committer::FileSystemCommitter;
+    use crate::engine::DelegatingEngine;
     use crate::engine::arrow_data::EngineDataArrowExt as _;
     use crate::engine::sync::SyncEngine;
     use crate::last_checkpoint_hint::{LastCheckpointHint, LastCheckpointV2};
@@ -160,7 +161,7 @@ mod tests {
     use crate::plans::ir::nodes::Operator;
     use crate::scan::StatsOptions;
     use crate::transaction::UpdateTableOperation;
-    use crate::unit_test_utils::plans::execute_plan;
+    use crate::unit_test_utils::plans::{IOOnlyPlanExecutor, execute_plan};
     use crate::{Engine, FilteredEngineData, RowVisitor as _, Snapshot};
 
     #[rstest]
@@ -260,7 +261,10 @@ mod tests {
             names.len()
         );
 
-        let snapshot = snapshot.checkpoint(&engine, Some(&spec))?.1;
+        let handlers =
+            DelegatingEngine::new(Arc::new(SyncEngine::new_with_store(table.store().clone())))
+                .with_plan_executor(Arc::new(IOOnlyPlanExecutor(Default::default())));
+        let snapshot = snapshot.checkpoint(&handlers, Some(&spec))?.1;
         let mut segment = snapshot.log_segment().clone();
         // V2 hints identify UUID-named manifests; Kernel's writer uses classic naming.
         if matches!(spec, CheckpointSpec::V2(_)) {
