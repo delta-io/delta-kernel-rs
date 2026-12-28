@@ -152,7 +152,9 @@ mod types;
 pub(crate) use info::sidecar_action_counts;
 pub use info::{CheckpointInfo, CheckpointKind, CheckpointSummary};
 use metrics::{CheckpointMetrics, CheckpointPhase};
-use sidecar::{SidecarSplitter, SingleSidecarDataIterator, create_sidecar_action_batch};
+use sidecar::{
+    SidecarReference, SidecarSplitter, SingleSidecarDataIterator, create_sidecar_action_batch,
+};
 pub use types::SelectedCheckpointType;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -264,8 +266,10 @@ pub(crate) struct WrittenCheckpointInfo {
     pub(crate) last_checkpoint_stats: LastCheckpointHintStats,
     /// Retained Remove actions selected by reconciliation.
     pub(crate) num_remove_files: u64,
-    /// Actual sidecar files written, excluding the main checkpoint file.
+    /// Total sidecar references in this checkpoint.
     pub(crate) num_sidecars: u64,
+    /// Sidecar references carried forward without rewriting their Parquet files.
+    pub(crate) num_reused_sidecars: u64,
 }
 
 /// Schemas and configs needed for building the checkpoint read/output schemas.
@@ -559,7 +563,13 @@ impl CheckpointWriter {
             output_schema.clone(),
             &metrics,
         )?;
-        self.write_checkpoint_root(engine, output_schema, root_parts, &metrics)
+        self.write_checkpoint_root(
+            engine,
+            output_schema,
+            root_parts,
+            ReusedSidecars::default(),
+            &metrics,
+        )
     }
 
     /// Writes a checkpoint without sidecars, will automatically choose V1 or V2
@@ -761,6 +771,7 @@ impl CheckpointWriter {
         engine: &dyn Engine,
         output_schema: SchemaRef,
         root_parts: CheckpointRootParts,
+        reused: ReusedSidecars,
         metrics: &CheckpointMetrics,
     ) -> KernelResult<WrittenCheckpointInfo> {
         let CheckpointRootParts {
@@ -769,14 +780,22 @@ impl CheckpointWriter {
             sidecar_file_schema,
             iter_state,
         } = root_parts;
-        let sidecar_sizes_sum = sidecar_metadata
+        let num_reused_sidecars = reused.references.len() as u64;
+        let mut references = reused.references;
+        references.extend(sidecar_metadata);
+        let sidecar_sizes_sum = references
             .iter()
-            .try_fold(0u64, |acc, (_, m)| acc.checked_add(m.size))
+            .try_fold(0u64, |acc, reference| {
+                acc.checked_add(reference.file_meta.size)
+            })
             .ok_or_else(|| KernelError::internal_error("sidecar sizes sum overflowed u64"))?;
+        let num_adds = checked_sum_action_counts(iter_state.add_actions_count(), reused.num_adds)?;
+        let num_removes =
+            checked_sum_action_counts(iter_state.remove_actions_count(), reused.num_removes)?;
         let checkpoint_metadata = CheckpointMetadata::with_sidecar_tags(
             self.version,
-            iter_state.add_actions_count(),
-            iter_state.remove_actions_count(),
+            num_adds,
+            num_removes,
             sidecar_sizes_sum,
             sidecar_schema_tag(&sidecar_file_schema)?,
         )?;
@@ -788,7 +807,7 @@ impl CheckpointWriter {
         // the `sidecar` column, e.g. `sidecar: { path: "<sidecar_filename>.parquet", sizeInBytes:
         // <size>, modificationTime: <time>, tags: null }`, with all other action columns
         // left null.
-        let sidecar_batch = create_sidecar_action_batch(engine, &output_schema, &sidecar_metadata)?;
+        let sidecar_batch = create_sidecar_action_batch(engine, &output_schema, &references)?;
 
         // Write main checkpoint file: non-file actions + sidecar references
         let checkpoint_path = self.checkpoint_path()?;
@@ -806,13 +825,21 @@ impl CheckpointWriter {
         )?;
 
         let file_meta = verify_written_file(engine, &checkpoint_path, main_size, metrics)?;
-        build_written_checkpoint_info(
+        let mut info = build_written_checkpoint_info(
             file_meta,
             iter_state,
             sidecar_sizes_sum,
-            sidecar_metadata.len() as u64,
+            references.len() as u64,
             metadata.actions_count,
-        )
+        )?;
+        // The reconciliation iterator counts only the rows read during this write.
+        let inherited = checked_sum_action_counts(reused.num_adds, reused.num_removes)?;
+        info.last_checkpoint_stats.num_actions =
+            checked_sum_action_counts(info.last_checkpoint_stats.num_actions, inherited)?;
+        info.last_checkpoint_stats.num_of_add_files = num_adds;
+        info.num_remove_files = num_removes as u64;
+        info.num_reused_sidecars = num_reused_sidecars;
+        Ok(info)
     }
 
     /// Wraps the supplied [`CheckpointMetadata`] action in a single selected row using the
@@ -948,7 +975,7 @@ pub(crate) fn create_last_checkpoint_data(
 /// Inputs to the checkpoint root writer after the sidecar writer drains the action stream.
 struct CheckpointRootParts {
     sidecar_file_schema: SchemaRef,
-    sidecar_metadata: Vec<(String, FileMeta)>,
+    sidecar_metadata: Vec<SidecarReference>,
     non_file_action_batches: Vec<Box<dyn EngineData>>,
     iter_state: Arc<ActionReconciliationIteratorState>,
 }
@@ -961,7 +988,7 @@ fn write_single_sidecar(
     table_root: &Url,
     version: Version,
     metrics: &CheckpointMetrics,
-) -> KernelResult<Option<(String, FileMeta)>> {
+) -> KernelResult<Option<SidecarReference>> {
     let mut iter =
         SingleSidecarDataIterator::new(splitter.clone(), file_actions_per_sidecar_hint)?.peekable();
     if iter.peek().is_none() {
@@ -975,7 +1002,23 @@ fn write_single_sidecar(
         true,
     )?;
     let meta = verify_written_file(engine, &sidecar_url, written_size, metrics)?;
-    Ok(Some((filename, meta)))
+    Ok(Some(SidecarReference {
+        path: filename,
+        file_meta: meta,
+        tags: None,
+    }))
+}
+
+#[derive(Default)]
+struct ReusedSidecars {
+    references: Vec<SidecarReference>,
+    num_adds: i64,
+    num_removes: i64,
+}
+
+fn checked_sum_action_counts(left: i64, right: i64) -> KernelResult<i64> {
+    left.checked_add(right)
+        .ok_or_else(|| KernelError::checkpoint_write("checkpoint action count overflow"))
 }
 
 /// Verifies that the size the parquet writer reported matches the size the storage layer reports
@@ -1046,5 +1089,6 @@ fn build_written_checkpoint_info(
         last_checkpoint_stats,
         num_remove_files,
         num_sidecars,
+        num_reused_sidecars: 0,
     })
 }

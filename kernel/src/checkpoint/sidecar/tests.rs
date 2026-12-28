@@ -52,7 +52,7 @@ fn generate_checkpoint_parts(
         sidecar_files: parts
             .sidecar_metadata
             .into_iter()
-            .map(|(_, meta)| meta.location)
+            .map(|reference| reference.file_meta.location)
             .collect(),
         non_file_batches: parts.non_file_action_batches,
         iter_state: parts.iter_state,
