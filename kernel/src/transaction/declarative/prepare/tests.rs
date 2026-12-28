@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use rstest::rstest;
 use serde_json::json;
-use test_utils::{IntoArray, assert_batches_sorted_eq, record_batch_to_bytes};
+use test_utils::{IntoArray, add_commit, assert_batches_sorted_eq, record_batch_to_bytes};
 
 use super::*;
 use crate::Result;
@@ -16,6 +16,7 @@ use crate::engine::arrow_conversion::TryIntoKernel;
 use crate::engine::arrow_data::EngineDataArrowExt;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::SyncPlanExecutor;
+use crate::object_store::local::LocalFileSystem;
 use crate::plans::{Operation, PlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
@@ -1230,11 +1231,13 @@ fn tracked_add_schema(stats: SchemaRef) -> SchemaRef {
 }
 
 fn create_tracked_file(
-    engine: &dyn Engine,
-    executor: &SyncPlanExecutor,
     url: &url::Url,
     enabled: bool,
-) -> Result<crate::SnapshotRef> {
+    base: i64,
+) -> Result<(crate::SnapshotRef, DelegatingEngine, Arc<SyncPlanExecutor>)> {
+    let executor = Arc::new(SyncPlanExecutor::default());
+    let engine =
+        DelegatingEngine::new(Arc::new(SyncEngine::new())).with_plan_executor(executor.clone());
     let mut create = create_table(
         url.as_str(),
         schema_ref! { not_null "id": LONG },
@@ -1249,16 +1252,17 @@ fn create_tracked_file(
         ),
     ])
     .with_execution_mode::<Declarative>()
-    .build(engine)?;
+    .build(&engine)?;
     let schema = tracked_add_schema(create.stats_schema()?);
     create.stage_file_additions_ref(stage_rows(
-        executor,
+        &executor,
         schema,
-        [tracked_add("old", Some(10), Some(0), 3)],
+        [tracked_add("old", Some(base), Some(0), 3)],
     )?)?;
-    Ok(create
-        .commit_declarative(engine, &FileSystemCommitter)?
-        .unwrap_post_commit_snapshot())
+    let snapshot = create
+        .commit_declarative(&engine, &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+    Ok((snapshot, engine, executor))
 }
 
 #[rstest]
@@ -1282,10 +1286,7 @@ fn staged_row_tracking_on_active_and_fresh_paths(
     // GIVEN: An active file uses IDs 10 through 12 from its first commit.
     let dir = tempfile::tempdir().map_err(KernelError::from)?;
     let url = url::Url::from_directory_path(dir.path()).unwrap();
-    let executor = Arc::new(SyncPlanExecutor::default());
-    let engine =
-        DelegatingEngine::new(Arc::new(SyncEngine::new())).with_plan_executor(executor.clone());
-    let snapshot = create_tracked_file(&engine, &executor, &url, enabled)?;
+    let (snapshot, engine, executor) = create_tracked_file(&url, enabled, 10 /* base */)?;
     assert_eq!(
         snapshot
             .reader()
@@ -1429,10 +1430,8 @@ fn supplied_row_tracking_advances_only_for_new_rows(
     // GIVEN: A tracked table has already assigned IDs through 12.
     let dir = tempfile::tempdir().map_err(KernelError::from)?;
     let url = url::Url::from_directory_path(dir.path()).unwrap();
-    let executor = Arc::new(SyncPlanExecutor::default());
-    let engine =
-        DelegatingEngine::new(Arc::new(SyncEngine::new())).with_plan_executor(executor.clone());
-    let snapshot = create_tracked_file(&engine, &executor, &url, true /* enabled */)?;
+    let (snapshot, engine, executor) =
+        create_tracked_file(&url, true /* enabled */, 10 /* base */)?;
     let mut builder = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_execution_mode::<Declarative>();
@@ -1462,5 +1461,117 @@ fn supplied_row_tracking_advances_only_for_new_rows(
             Some(expected_mark)
         );
     }
+    Ok(())
+}
+
+#[rstest]
+#[case::last_two_ids(i64::MAX - 4, 1, None)]
+#[case::first_id_overflows(i64::MAX - 2, 1, Some("overflow LONG"))]
+#[case::last_id_overflows(i64::MAX - 3, 1, Some("overflow LONG"))]
+#[case::count_overflows(10, i64::MAX, Some("overflowed"))]
+fn kernel_assignment_after_connector_assignment(
+    #[case] base: i64,
+    #[case] records: i64,
+    #[case] error: Option<&str>,
+) -> Result<()> {
+    // GIVEN: The connector assigned three IDs starting at base in the previous commit.
+    let dir = tempfile::tempdir().map_err(KernelError::from)?;
+    let url = url::Url::from_directory_path(dir.path()).unwrap();
+    let (snapshot, engine, executor) = create_tracked_file(&url, true /* enabled */, base)?;
+
+    // WHEN: Kernel assigns IDs for two new files without connector-supplied tracking fields.
+    let mut txn = snapshot
+        .update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        )
+        .with_execution_mode::<Declarative>()
+        .build(&engine)?;
+    let stats = txn.stats_schema()?;
+    txn.stage_file_additions_ref(make_ref(
+        &executor,
+        &[
+            add_with_stats("a", Stats::with_num_records(records)).with_stats_schema(stats.clone()),
+            add_with_stats("b", Stats::with_num_records(1)).with_stats_schema(stats),
+        ],
+    )?)?;
+    let result = txn.commit_declarative(&engine, &FileSystemCommitter);
+
+    // THEN: Kernel can allocate through LONG_MAX but cannot publish an overflowing range.
+    if let Some(message) = error {
+        assert_result_error_with_message(result, message);
+        assert_eq!(
+            crate::Snapshot::builder_for(url).build(&engine)?.version(),
+            0
+        );
+    } else {
+        let snapshot = result?.unwrap_post_commit_snapshot();
+        assert_eq!(
+            snapshot
+                .reader()
+                .get_row_tracking_high_water_mark(&engine)?,
+            Some(i64::MAX)
+        );
+        let adds = test_utils::read_actions_from_commit(&url, 1, ADD_NAME).unwrap();
+        let mut bases: Vec<_> = adds
+            .iter()
+            .map(|add| add["baseRowId"].as_i64().unwrap())
+            .collect();
+        bases.sort_unstable();
+        assert_eq!(bases, [i64::MAX - 1, i64::MAX]);
+    }
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn malformed_watermark_blocks_fresh_row_ids(
+    #[values(false, true)] connector_assigned: bool,
+) -> Result<()> {
+    // GIVEN: A later commit replaces a valid row tracking domain with a missing high-water mark.
+    let dir = tempfile::tempdir().map_err(KernelError::from)?;
+    let url = url::Url::from_directory_path(dir.path()).unwrap();
+    let (_, engine, executor) =
+        create_tracked_file(&url, true /* enabled */, 10 /* base */)?;
+    let domain = json!({"domainMetadata": {
+        "domain": ROW_TRACKING_DOMAIN_NAME, "configuration": "{}", "removed": false,
+    }});
+    add_commit(url.as_str(), &LocalFileSystem::new(), 1, domain.to_string())
+        .await
+        .unwrap();
+    let snapshot = crate::Snapshot::builder_for(&url).build(&engine)?;
+
+    // WHEN: A new file needs fresh IDs, either supplied by the connector or assigned by Kernel.
+    let mut txn = snapshot
+        .update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        )
+        .with_execution_mode::<Declarative>()
+        .build(&engine)?;
+    let stats = txn.stats_schema()?;
+    let adds = if connector_assigned {
+        stage_rows(
+            &executor,
+            tracked_add_schema(stats),
+            [tracked_add("new", Some(13), Some(2), 1)],
+        )?
+    } else {
+        make_ref(
+            &executor,
+            &[add_with_stats("new", Stats::with_num_records(1)).with_stats_schema(stats)],
+        )?
+    };
+    txn.stage_file_additions_ref(adds)?;
+    let result = txn.commit_declarative(&engine, &FileSystemCommitter);
+
+    // THEN: Neither mode can assume that the prior ID range is empty and publish a commit.
+    assert_result_error_with_message(result, "rowIdHighWaterMark");
+    assert_eq!(
+        crate::Snapshot::builder_for(url).build(&engine)?.version(),
+        1
+    );
     Ok(())
 }

@@ -64,11 +64,10 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
 
     /// Set an explicit row-tracking high-water mark for this transaction.
     ///
-    /// Use this when row IDs must also be coordinated with another system. Kernel still assigns
-    /// row-tracking fields to added files and rejects this value if it is less than the high-water
-    /// mark calculated from those files. Callers cannot use [`Self::with_domain_metadata`] to
-    /// modify `delta.rowTracking` or other `delta.*` domains. Table-feature and table-state
-    /// validation occurs during commit.
+    /// Use this when row IDs must also be coordinated with another system. Kernel rejects a mark
+    /// below the current mark or any fresh row ID assigned by Kernel or the connector.
+    /// Callers cannot use [`Self::with_domain_metadata`] to modify `delta.rowTracking` or other
+    /// `delta.*` domains. Table-feature and table-state validation occurs during commit.
     #[internal_api]
     #[allow(dead_code)] // used in FFI
     pub(crate) fn with_row_tracking_high_water_mark(
