@@ -149,7 +149,8 @@ mod sidecar;
 mod spec_tests;
 mod types;
 
-pub use info::{CheckpointInfo, CheckpointKind};
+pub(crate) use info::sidecar_action_counts;
+pub use info::{CheckpointInfo, CheckpointKind, CheckpointSummary};
 use metrics::{CheckpointMetrics, CheckpointPhase};
 use sidecar::{SidecarSplitter, SingleSidecarDataIterator, create_sidecar_action_batch};
 pub use types::SelectedCheckpointType;
