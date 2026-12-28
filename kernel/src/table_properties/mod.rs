@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::num::NonZero;
+use std::str::FromStr;
 use std::time::Duration;
 
 use strum::{Display, EnumString, IntoStaticStr};
@@ -407,6 +408,15 @@ impl TryFrom<&str> for DataSkippingNumIndexedCols {
     type Error = KernelError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl FromStr for DataSkippingNumIndexedCols {
+    type Err = KernelError;
+
+    /// Accepts `-1` for all columns or a nonnegative `i64` for a column count.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let num: i64 = value.parse().map_err(|_| {
             KernelError::generic("couldn't parse DataSkippingNumIndexedCols to an integer")
         })?;
@@ -537,6 +547,33 @@ mod tests {
 
     use super::*;
     use crate::expressions::column_name;
+    use crate::unit_test_utils::assert_result_error_with_message;
+
+    #[rstest]
+    #[case("-1", DataSkippingNumIndexedCols::AllColumns)]
+    #[case("0", DataSkippingNumIndexedCols::NumColumns(0))]
+    #[case("32", DataSkippingNumIndexedCols::NumColumns(32))]
+    fn parse_data_skipping_num_indexed_cols(
+        #[case] value: &str,
+        #[case] expected: DataSkippingNumIndexedCols,
+    ) {
+        assert_eq!(
+            value.parse::<DataSkippingNumIndexedCols>().unwrap(),
+            expected
+        );
+        assert_eq!(
+            DataSkippingNumIndexedCols::try_from(value).unwrap(),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case("-2", "positive integer")]
+    #[case("invalid", "to an integer")]
+    fn parse_data_skipping_num_indexed_cols_errors(#[case] value: &str, #[case] message: &str) {
+        assert_result_error_with_message(value.parse::<DataSkippingNumIndexedCols>(), message);
+        assert_result_error_with_message(DataSkippingNumIndexedCols::try_from(value), message);
+    }
 
     #[test]
     fn test_property_key_constants() {

@@ -408,6 +408,10 @@ impl MetricsReporter for FfiMetricsReporter {
             }
         };
         if let Some(callback) = callback {
+            #[allow(
+                clippy::redundant_closure,
+                reason = "extern C callbacks do not implement FnOnce on the MSRV"
+            )]
             with_ffi_event(&event, |ffi_event| callback(ffi_event));
         }
     }
