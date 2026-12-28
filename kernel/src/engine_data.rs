@@ -149,7 +149,6 @@ impl<'a> ListItem<'a> {
     }
 
     /// Iterates over this list's elements, preserving nulls.
-    #[cfg(feature = "declarative-plans")]
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = Option<&'a str>> + use<'a> {
         let values = self.values;
         self.offsets
@@ -199,7 +198,6 @@ impl<'a> MapItem<'a> {
     }
 
     /// Iterates over non-null entries in storage order.
-    #[cfg(feature = "declarative-plans")]
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&'a str, &'a str)> + use<'a> {
         let (keys, values) = (self.keys, self.values);
         self.offsets
@@ -663,7 +661,16 @@ pub(crate) fn filter_by_predicate(
     filter: &dyn crate::PredicateEvaluator,
     batch: Box<dyn EngineData>,
 ) -> KernelResult<Box<dyn EngineData>> {
-    let predicate_result = filter.evaluate(batch.as_ref())?;
+    let selection = evaluate_predicate(filter, batch.as_ref())?;
+    batch.apply_selection_vector(selection)
+}
+
+/// Evaluate a non-nullable predicate and return one boolean per input row.
+pub(crate) fn evaluate_predicate(
+    predicate: &dyn crate::PredicateEvaluator,
+    batch: &dyn EngineData,
+) -> KernelResult<Vec<bool>> {
+    let predicate_result = predicate.evaluate(batch)?;
     let mut visitor = SelectionVectorVisitor::default();
     visitor.visit_rows_of(predicate_result.as_ref())?;
     require!(
@@ -674,7 +681,7 @@ pub(crate) fn filter_by_predicate(
             batch.len()
         ))
     );
-    batch.apply_selection_vector(visitor.selection_vector)
+    Ok(visitor.selection_vector)
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::TryFromStructRows;
-use crate::engine_data::{EngineData, GetData, RowVisitor};
+use crate::engine_data::{GetData, RowVisitor};
 use crate::expressions::{ArrayData, MapData, Scalar, StructData};
 use crate::schema::{
     ColumnName, DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema,
@@ -12,7 +12,7 @@ use crate::schema::{
 use crate::{KernelError, KernelResult};
 
 pub(super) struct StructVisitor<'a, T: TryFromStructRows> {
-    pub(super) batch: &'a dyn EngineData,
+    pub(super) nulls: &'a dyn Fn(&ColumnName) -> KernelResult<Vec<bool>>,
     pub(super) state: &'a mut T::State,
 }
 
@@ -29,7 +29,7 @@ impl<T: TryFromStructRows> RowVisitor for StructVisitor<'_, T> {
         }
         let schema = T::Row::schema_ref();
         let fields = read_fields(
-            self.batch,
+            self.nulls,
             schema,
             &mut ColumnName::default(),
             &mut getters.iter().copied(),
@@ -49,7 +49,7 @@ enum FieldReader<'a> {
 }
 
 fn read_fields<'a>(
-    batch: &dyn EngineData,
+    read_nulls: &dyn Fn(&ColumnName) -> KernelResult<Vec<bool>>,
     schema: &'a StructType,
     path: &mut ColumnName,
     getters: &mut impl Iterator<Item = &'a dyn GetData<'a>>,
@@ -59,8 +59,8 @@ fn read_fields<'a>(
         .map(|field| {
             if let DataType::Struct(children) = field.data_type() {
                 path.path_mut().push(field.name().clone());
-                let nulls = batch.is_null(path)?;
-                let fields = read_fields(batch, children, path, getters)?;
+                let nulls = read_nulls(path)?;
+                let fields = read_fields(read_nulls, children, path, getters)?;
                 path.path_mut().pop();
                 Ok(FieldReader::Struct {
                     schema: Arc::new(children.as_ref().clone()),

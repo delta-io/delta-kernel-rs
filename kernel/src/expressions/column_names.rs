@@ -106,7 +106,6 @@ impl ColumnName {
         &self.path
     }
 
-    #[cfg(feature = "declarative-plans")]
     pub(crate) fn path_mut(&mut self) -> &mut Vec<String> {
         &mut self.path
     }

@@ -24,16 +24,12 @@
 
 use delta_kernel_derive::internal_api;
 
-use super::StructData;
-#[cfg(feature = "declarative-plans")]
-use crate::KernelResultIterator;
-#[cfg(feature = "declarative-plans")]
+use super::{ColumnName, StructData};
 use crate::engine_data::{EngineData, RowVisitor as _};
 use crate::error::add_scalar_path_context;
 use crate::schema::ToSchema;
-use crate::{KernelError, KernelResult};
+use crate::{KernelError, KernelResult, KernelResultIterator};
 
-#[cfg(feature = "declarative-plans")]
 pub(crate) mod engine_rows;
 
 /// Collects struct rows into a row, optional row, vector, or named payload collections.
@@ -68,22 +64,32 @@ pub(crate) trait TryFromStructRows: Sized {
     /// Unsupported requested schemas are rejected even for empty streams.
     #[cfg(feature = "declarative-plans")]
     fn collect_batches(
-        mut batches: impl KernelResultIterator<Box<dyn EngineData>>,
+        batches: impl KernelResultIterator<Box<dyn EngineData>>,
     ) -> KernelResult<Self> {
-        Self::Row::schema_ref()
-            .fields()
-            .try_for_each(engine_rows::ensure_supported)?;
-        let mut state = Self::new_state();
-        batches.try_for_each(|batch| {
-            let batch = batch?;
-            engine_rows::StructVisitor::<Self> {
-                batch: batch.as_ref(),
-                state: &mut state,
-            }
-            .visit_rows_of(batch.as_ref())
-        })?;
-        Self::finish(state)
+        collect_batches_with_nulls(batches, |batch, name| batch.is_null(name))
     }
+}
+
+/// Decode nested structs using the caller's null checks. A missing struct and a present struct
+/// with all-null children have identical leaf values. The callback must return one null flag per
+/// row for the struct at the requested path.
+pub(crate) fn collect_batches_with_nulls<T: TryFromStructRows>(
+    mut batches: impl KernelResultIterator<Box<dyn EngineData>>,
+    nulls: impl Fn(&dyn EngineData, &ColumnName) -> KernelResult<Vec<bool>>,
+) -> KernelResult<T> {
+    T::Row::schema_ref()
+        .fields()
+        .try_for_each(engine_rows::ensure_supported)?;
+    let mut state = T::new_state();
+    batches.try_for_each(|batch| {
+        let batch = batch?;
+        engine_rows::StructVisitor::<T> {
+            nulls: &|path| nulls(batch.as_ref(), path),
+            state: &mut state,
+        }
+        .visit_rows_of(batch.as_ref())
+    })?;
+    T::finish(state)
 }
 
 macro_rules! impl_row_result {
