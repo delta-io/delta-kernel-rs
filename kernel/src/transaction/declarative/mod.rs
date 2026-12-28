@@ -168,10 +168,13 @@ impl<S> Transaction<S, Declarative> {
     ///   committing version on every Add.
     ///
     /// For a recommitted path, supply the original Add's tracking values and physical record
-    /// count. If replacing a file with a deletion vector, stage its matching removal as well.
-    /// Kernel checks each assignment against the high-water mark and committing version. The
-    /// connector must verify the original file metadata and identity and ensure that row ID
-    /// ranges do not overlap across files.
+    /// count. This API cannot recommit a file whose active Add has a deletion vector. Staged
+    /// Adds cannot carry the deletion vector, so replacing the active Add would expose deleted
+    /// rows.
+    ///
+    /// Kernel checks each assignment against the high-water mark and committing version.
+    /// The connector must verify the original file metadata and identity and ensure that row ID
+    /// ranges do not overlap across files. Kernel does not compare ranges between Adds.
     ///
     /// # Stats
     ///
@@ -212,7 +215,8 @@ impl<S> Transaction<S, Declarative> {
         {
             return Err(KernelError::schema(
                 "Unexpected staged schema; all staged adds must have the same stats schema \
-                 and optional columns",
+                 and optional columns (tags, clusteringProvider, baseRowId and \
+                 defaultRowCommitVersion)",
             ));
         }
         adds.push(add_metadata);

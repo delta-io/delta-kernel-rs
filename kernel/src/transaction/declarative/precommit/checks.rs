@@ -173,6 +173,11 @@ pub(in crate::transaction::declarative) struct AddRowTrackingCheck {
 pub(in crate::transaction::declarative) struct AddRowTrackingError {
     path: Option<String>,
     message: String,
+    base_row_id: Option<i64>,
+    default_row_commit_version: Option<i64>,
+    num_records: Option<i64>,
+    commit_version: i64,
+    watermark: i64,
 }
 
 impl StagedDataCheck for AddRowTrackingCheck {
@@ -248,14 +253,32 @@ impl StagedDataCheck for AddRowTrackingCheck {
             col!("replacedDv").is_null(),
             message.clone().is_not_null(),
         ]);
-        Expression::struct_with_nullability_from([col!("path"), message], Expression::from(failed))
+        Expression::struct_with_nullability_from(
+            [
+                col!("path"),
+                message,
+                col!("add.baseRowId"),
+                col!("add.defaultRowCommitVersion"),
+                col!("add.stats.numRecords"),
+                lit(self.commit_version),
+                lit(self.watermark),
+            ],
+            Expression::from(failed),
+        )
     }
 
     fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        let value = |v: Option<i64>| v.map_or_else(|| "NULL".to_owned(), |n| n.to_string());
         Ok(KernelError::invalid_transaction_state(format!(
-            "AddFile {} {}",
+            "AddFile {} {} (baseRowId={}, defaultRowCommitVersion={}, numRecords={}, \
+             commitVersion={}, rowIdHighWaterMark={})",
             file_context(sample.path.as_deref()),
             sample.message,
+            value(sample.base_row_id),
+            value(sample.default_row_commit_version),
+            value(sample.num_records),
+            sample.commit_version,
+            sample.watermark,
         )))
     }
 }
