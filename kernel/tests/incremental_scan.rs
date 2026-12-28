@@ -2376,7 +2376,9 @@ async fn predicate_pushdown_reconciled_with_base_matches_full_scan_across_checkp
         )
         .await?;
     }
-    let (_, snapshot) = snapshot.checkpoint(engine.as_ref(), None)?;
+    let snapshot = snapshot
+        .checkpoint(engine.as_ref(), &Default::default())?
+        .snapshot;
     let base_version = snapshot.version();
 
     // Files added after the checkpoint: id 35, 45. These live only in raw commit JSON.

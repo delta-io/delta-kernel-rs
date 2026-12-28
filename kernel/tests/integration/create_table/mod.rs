@@ -405,7 +405,9 @@ async fn test_create_table_empty_schema_checkpoint_round_trip(
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let v0 = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    let (_, _ckpt_snapshot) = v0.checkpoint(engine.as_ref(), None)?;
+    let _ckpt_snapshot = v0
+        .checkpoint(engine.as_ref(), &Default::default())?
+        .snapshot;
 
     let reloaded = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     assert_eq!(reloaded.version(), 0);

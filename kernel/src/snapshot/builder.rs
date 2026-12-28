@@ -1650,7 +1650,11 @@ pub(super) mod tests {
                 .with_max_catalog_version(0)
                 .build(engine.as_ref())?;
             let base = if checkpointed {
-                base.checkpoint(engine.as_ref(), None)?.1
+                base.checkpoint(
+                    engine.as_ref(),
+                    &delta_kernel::checkpoint::CheckpointSpec::default(),
+                )?
+                .snapshot
             } else {
                 base
             };
@@ -1831,7 +1835,10 @@ pub(super) mod tests {
                         .at_version(version)
                         .with_max_catalog_version(version)
                         .build(engine.as_ref())?
-                        .checkpoint(engine.as_ref(), None)?;
+                        .checkpoint(
+                            engine.as_ref(),
+                            &delta_kernel::checkpoint::CheckpointSpec::default(),
+                        )?;
                 }
                 DowngradeRefresh::FilesystemSuccessor | DowngradeRefresh::Upgrade => {
                     let actions = if refresh == DowngradeRefresh::Upgrade {
@@ -1968,7 +1975,10 @@ pub(super) mod tests {
                 Snapshot::builder_for(&table_root)
                     .at_version(1)
                     .build(engine.as_ref())?
-                    .checkpoint(engine.as_ref(), None)?;
+                    .checkpoint(
+                        engine.as_ref(),
+                        &delta_kernel::checkpoint::CheckpointSpec::default(),
+                    )?;
             }
             // When: refresh from the snapshot using the catalog tail, including cached versions.
             let updated = Snapshot::builder_from(source)

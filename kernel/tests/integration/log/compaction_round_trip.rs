@@ -198,7 +198,7 @@ async fn partial_compaction_preserves_suppression(
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
     if checkpoint_prefix {
-        prefix.checkpoint(engine.as_ref(), None)?;
+        prefix.checkpoint(engine.as_ref(), &Default::default())?;
     }
     // The builder cannot express historical or missing deletion/transaction timestamps.
     let mut remove = json!({"path": data_path.as_ref(), "dataChange": true});
@@ -396,7 +396,7 @@ async fn checkpoint_from_compacted_log_preserves_rows(
     let (engine, reads) = test_engine(table.store().clone(), 1);
     let compacted = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
     let expected = scan_results(compacted.clone(), engine.clone())?;
-    compacted.checkpoint(engine.as_ref(), None)?;
+    compacted.checkpoint(engine.as_ref(), &Default::default())?;
     assert!(
         reads
             .successful_paths()

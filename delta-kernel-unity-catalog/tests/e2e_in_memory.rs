@@ -308,7 +308,7 @@ async fn test_snapshot_from_catalog_response_with_published_commits(
     // Checkpointing a new commit requires publishing it on top of the mixed log tail.
     commit(&helper, &snapshot, &client, &engine)?
         .publish(engine.as_ref(), &uc_committer(&client))?
-        .checkpoint(engine.as_ref(), None)?;
+        .checkpoint(engine.as_ref(), &Default::default())?;
     let snapshot = Snapshot::builder_for(table_uri)
         .with_max_catalog_version(3)
         .build(engine.as_ref())?;
@@ -428,7 +428,7 @@ async fn test_checkpoint_after_publish(
 
     commit(&helper, &snapshot, &update_table_client, &engine)?
         .publish(&engine, &uc_committer(&update_table_client))?
-        .checkpoint(&engine, None)?;
+        .checkpoint(&engine, &Default::default())?;
 
     // Load a fresh snapshot and verify checkpoint was written
     let snapshot = Snapshot::builder_for(table_uri)
@@ -531,7 +531,9 @@ async fn test_published_snapshot_reads_after_staged_files_are_deleted(
         .map(|batch| batch.num_rows())
         .sum();
     assert_eq!(rows, 200);
-    let (_, checkpointed) = published.checkpoint(engine.as_ref(), None)?;
+    let checkpointed = published
+        .checkpoint(engine.as_ref(), &Default::default())?
+        .snapshot;
     assert_eq!(checkpointed.log_segment().checkpoint_version, Some(2));
     assert_eq!(checkpointed.reader().get_timestamp(engine.as_ref())?, ict);
     Ok(())
@@ -551,7 +553,7 @@ async fn test_published_snapshot_reads_timestamp_at_checkpoint_version() -> Resu
     } = setup().await?;
     snapshot
         .publish(&engine, &uc_committer(&update_table_client))?
-        .checkpoint(&engine, None)?;
+        .checkpoint(&engine, &Default::default())?;
 
     let source = build_snapshot(&update_table_client, &engine, &table_uri)?;
     let source_segment = source.log_segment();
@@ -646,7 +648,9 @@ async fn test_cannot_checkpoint_unpublished_snapshot(
     } = setup().await?;
 
     let snapshot = commit(&helper, &snapshot, &update_table_client, &engine)?;
-    let err = snapshot.checkpoint(&engine, None).unwrap_err();
+    let err = snapshot
+        .checkpoint(&engine, &Default::default())
+        .unwrap_err();
     assert!(matches!(
         err,
         delta_kernel::Error::Kernel(delta_kernel::KernelError::UnpublishedVersion(1))

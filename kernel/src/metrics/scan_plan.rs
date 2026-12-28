@@ -16,7 +16,7 @@ use tracing::span::Attributes;
 use tracing::warn;
 
 use super::{MetricContext, MetricId};
-use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
+use crate::checkpoint::{CheckpointInfo, CheckpointSummary, SelectedCheckpointType};
 use crate::expressions::ColumnName;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::scan::{PartitionValuesOptions, StatsOptions, StructStats};
@@ -330,6 +330,7 @@ pub(super) fn checkpoint_info_json(info: &CheckpointInfo) -> Option<String> {
         sidecars,
         info.size_in_bytes(),
         info.last_checkpoint(),
+        (info.num_add_files(), info.num_remove_files()),
     ))
 }
 
@@ -340,29 +341,50 @@ pub(super) fn checkpoint_info_from_json(value: &str) -> serde_json::Result<Check
         Vec<(url::Url, i64, u64)>,
         u64,
         Box<LastCheckpointHint>,
+        (Option<u64>, Option<u64>),
     );
     let mut deserializer = serde_json::Deserializer::from_str(value);
     deserializer.disable_recursion_limit();
-    let (v2, leaf_checkpoint_schema, sidecars, size_in_bytes, last_checkpoint) =
-        Fields::deserialize(serde_stacker::Deserializer::new(&mut deserializer))?;
+    let (
+        v2,
+        leaf_checkpoint_schema,
+        sidecars,
+        size_in_bytes,
+        last_checkpoint,
+        (num_add_files, num_remove_files),
+    ) = Fields::deserialize(serde_stacker::Deserializer::new(&mut deserializer))?;
     deserializer.end()?;
-    Ok(CheckpointInfo {
+    let sidecars: Arc<[FileMeta]> = sidecars
+        .into_iter()
+        .map(|(location, last_modified, size)| FileMeta {
+            location,
+            last_modified,
+            size,
+        })
+        .collect();
+    let sidecar_size_in_bytes = sidecars
+        .iter()
+        .try_fold(0_u64, |sum, file| sum.checked_add(file.size))
+        .ok_or_else(|| <serde_json::Error as serde::de::Error>::custom("Sidecar sizes overflow"))?;
+    let summary = Arc::new(CheckpointSummary {
+        version: last_checkpoint.version,
         checkpoint_type: if v2 {
             SelectedCheckpointType::V2
         } else {
             SelectedCheckpointType::V1
         },
-        leaf_checkpoint_schema,
-        sidecars: sidecars
-            .into_iter()
-            .map(|(location, last_modified, size)| FileMeta {
-                location,
-                last_modified,
-                size,
-            })
-            .collect(),
+        num_sidecars: sidecars.len(),
+        num_add_files,
+        num_remove_files,
         size_in_bytes,
-        last_checkpoint,
+        sidecar_size_in_bytes,
+        oldest_sidecar_modification_time: sidecars.iter().map(|file| file.last_modified).min(),
+    });
+    Ok(CheckpointInfo {
+        summary,
+        leaf_checkpoint_schema,
+        sidecars,
+        last_checkpoint: last_checkpoint.into(),
     })
 }
 

@@ -157,7 +157,7 @@ mod supported {
             Some(&serde_json::json!("d"))
         );
 
-        snapshot.checkpoint(engine.as_ref(), None)?;
+        snapshot.checkpoint(engine.as_ref(), &Default::default())?;
         let checkpoint_path =
             load_existing_single_file_checkpoint_path(&table_path, snapshot.version());
         let checkpoint_batch = read_parquet_file(&checkpoint_path);

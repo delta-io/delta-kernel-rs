@@ -1299,6 +1299,28 @@ impl LogSegment {
         )
     }
 
+    /// Reads only the checkpoint input when a writer has already consumed the original commits.
+    pub(crate) fn read_checkpoint_actions_for_checkpoint(
+        &self,
+        engine: &dyn Engine,
+        action_schema: SchemaRef,
+        metrics: CheckpointMetrics,
+    ) -> KernelResult<impl KernelResultIterator<ActionsBatch> + use<>> {
+        let predicate = checkpoint_action_projection_predicate(&action_schema);
+        let checkpoint = {
+            let _timer = metrics.start(CheckpointPhase::CheckpointInput);
+            self.create_checkpoint_stream(
+                engine,
+                action_schema,
+                CheckpointReadOptions {
+                    meta_predicate: predicate,
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(metrics.input_iterator(CheckpointPhase::CheckpointInput, checkpoint.actions))
+    }
+
     /// Read the AMT `checkpoint` action from the manifest commit that `pointer` (the snapshot's
     /// `lastManifestCommit`) refers to.
     ///
