@@ -420,7 +420,9 @@ impl<'a, 'seen> AddRemoveDedupVisitor<'a, 'seen> {
     }
 
     /// True if this row contains an Add action that should survive log replay. Skip it if the row
-    /// is not an Add action, or the file has already been seen previously.
+    /// is not an Add action, the file has already been seen, or data skipping pruned it. Pruned
+    /// commit Adds still record their key so they shadow older actions for the same file, while
+    /// pruned checkpoint Adds skip key recording.
     fn is_valid_add<'b>(
         &mut self,
         row: usize,
@@ -437,6 +439,7 @@ impl<'a, 'seen> AddRemoveDedupVisitor<'a, 'seen> {
         // valid path. Remove getters are not included when visiting a non-log batch
         // (checkpoint batch), so do not try to extract remove actions in that case.
         let is_log_batch = self.deduplicator.is_log_batch();
+        // Data-skipping predicates keep non-Add rows, so an unselected row is an Add.
         // Checkpoints are already reconciled and have no older actions to suppress.
         if !selected && !is_log_batch {
             self.metrics.record_add_file_seen(is_log_batch);
@@ -463,7 +466,8 @@ impl<'a, 'seen> AddRemoveDedupVisitor<'a, 'seen> {
         };
 
         // A pruned stats update must still shadow older Adds with the same path and DV.
-        if self.deduplicator.check_and_record_seen(file_key) || !is_add || !selected {
+        let already_seen = self.deduplicator.check_and_record_seen(file_key);
+        if already_seen || !is_add || !selected {
             return Ok(false);
         }
 
@@ -1115,7 +1119,8 @@ mod tests {
 
     #[rstest]
     fn pruned_stats_update_shadows_older_add(#[values(true, false)] older_is_log: bool) {
-        // GIVEN: a stats update rules out a file whose original Add had no stats.
+        // GIVEN: pruned stats updates rule out files whose older Adds had no stats, both without a
+        // DV and with a matching DV (while a different DV on the same path stays distinct).
         let state = get_state_info(
             schema_ref! { nullable "x": LONG },
             vec![],
@@ -1125,21 +1130,42 @@ mod tests {
             vec![],
         )
         .unwrap();
-        let add = |path: &str, stats: Option<&str>| {
+        let dv = |offset: i32| {
+            serde_json::json!({
+                "storageType": "u",
+                "pathOrInlineDv": "vBn[lx{q8@P<9BNH/isA",
+                "offset": offset,
+                "sizeInBytes": 36,
+                "cardinality": 2,
+            })
+        };
+        let add = |path: &str, stats: Option<&str>, dv_offset: Option<i32>| {
             serde_json::json!({"add": {
                 "path": path, "partitionValues": {}, "size": 1, "modificationTime": 0,
-                "dataChange": stats.is_none(), "stats": stats
+                "dataChange": stats.is_none(), "stats": stats,
+                "deletionVector": dv_offset.map(dv),
             }})
             .to_string()
         };
         let stats =
-            r#"{"numRecords":1,"minValues":{"x":0},"maxValues":{"x":0},"nullCount":{"x":0}}"#;
-        let update = parse_batch([add("a", Some(stats))], COMMIT_READ_SCHEMA.clone());
-        let older = parse_batch([add("a", None), add("b", None)], COMMIT_READ_SCHEMA.clone());
+            r#"{"numRecords":5,"minValues":{"x":0},"maxValues":{"x":0},"nullCount":{"x":0}}"#;
+        let update = parse_batch(
+            [add("a", Some(stats), None), add("c", Some(stats), Some(1))],
+            COMMIT_READ_SCHEMA.clone(),
+        );
+        let older = parse_batch(
+            [
+                add("a", None, None),
+                add("b", None, None),
+                add("c", None, Some(1)),
+                add("c", None, Some(45)),
+            ],
+            COMMIT_READ_SCHEMA.clone(),
+        );
 
-        // WHEN: replay reaches the original Add in an older commit or checkpoint.
+        // WHEN: replay reaches the older Adds in an earlier commit or checkpoint.
         let batches = [
-            ActionsBatch::new(update, true),
+            ActionsBatch::new(update, true /* is_log_batch */),
             ActionsBatch::new(older, older_is_log),
         ];
         let (iter, _) = scan_action_iter(
@@ -1152,15 +1178,21 @@ mod tests {
         )
         .unwrap();
 
-        // THEN: only the unrelated file with unknown stats survives.
-        let mut paths = vec![];
+        // THEN: only the unrelated file and the file with a different DV survive.
+        let mut surviving = vec![];
         for batch in iter {
-            paths = batch
+            surviving = batch
                 .unwrap()
-                .visit_scan_files(paths, |paths, file| paths.push(file.path.to_string()))
+                .visit_scan_files(surviving, |surviving, file| {
+                    let dv_offset = file.dv_info.deletion_vector.as_ref().and_then(|d| d.offset);
+                    surviving.push((file.path, dv_offset));
+                })
                 .unwrap();
         }
-        assert_eq!(paths, ["b"]);
+        assert_eq!(
+            surviving,
+            [("b".to_string(), None), ("c".to_string(), Some(45))]
+        );
     }
 
     #[rstest]
