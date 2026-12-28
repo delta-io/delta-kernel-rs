@@ -217,8 +217,13 @@ reviews and code-owner approvals remain enforced by branch protection. The `appr
 pinned to that SHA, and re-reads the live PR head (self-dismissing the approval and failing the job
 if the head moved or cannot be confirmed). Concurrent approvals for one PR are serialized.
 
-When `verify` withholds approval, `report` posts a comment with the reason and links to each open
-thread or unsubstantiated comment; trusted bot comments of this kind are ignored by later runs.
+The App approval and the explanation for a withheld verdict both show **Eligibility** (PR state
+and stack) and **Review** (AI review, threads and feedback). Verification stops at the first
+failure. The failed row explains what to do next, and later rows show **Not run**. When approval
+is withheld, the Actions summary includes this explanation with links to open threads or
+unverified feedback. Explicit requests also post it in Conversation. Later runs ignore these
+notices from trusted bots.
+
 An App approval is a point-in-time assessment: pushing a new commit dismisses stale App approvals
 on default-branch PRs, whereas a later failed `/verdict` on the same commit says so in its comment
 but does not revoke an earlier approval, so check the latest discussion before merging.
@@ -865,9 +870,20 @@ the reviewed commit and the layout below. Angle-bracket placeholders stand for g
 hidden bot identifiers are omitted from this example.
 
 ```markdown
-## 🤖 AI Review 🧐
+## AI Review - ❌ Changes required for AI approval
 
-**🛑 2 Blockers · 🔧 1 Should Fix · 💡 2 Nits**
+**🛑 1 Blocker · 🔧 1 Should Fix · 💡 2 Nits**
+
+Fix the blocking findings, then run `/review`.
+
+<details open><summary>Key findings</summary>
+
+| Finding | Action | Notes |
+| --- | --- | --- |
+| [Blocker 1](<finding comment URL>) | Fix | <one-line claim> |
+| [Should Fix 1](<finding comment URL>) | Fix | <one-line claim> |
+
+</details>
 
 <details><summary>Overall assessment</summary>
 
@@ -875,22 +891,16 @@ hidden bot identifiers are omitted from this example.
 
 </details>
 
-<details><summary>Key findings</summary>
-
-- **[Blocker 1]** [<one-line claim>](<finding comment URL>)
-- **[Blocker 2]** [<one-line claim>](<finding comment URL>)
-- **[Should Fix 1]** [<one-line claim>](<finding comment URL>)
-
-</details>
-
 <sub>Reviewed `<short SHA>` · [Full AI review → Checks](<PR checks URL>)
 · [Workflow run](<workflow run URL>)</sub>
 ```
 
-`Key findings` links every final Blocker and Should Fix finding, including reused comments.
-It is absent when there are none. Nits count in the headline and have individual comments, but
-no rows in that disclosure. All disclosures start closed. A posting failure can replace the
-count line with `Finding counts unavailable.` and adds an explanation.
+The open table links Blocker and Should Fix findings and Questions, including reused threads.
+Questions ask for an answer. Nits have their own comments and count in the headline. The table
+is omitted when it has no rows. A posting failure replaces counts with `Finding counts unavailable.`
+and an explanation. A review with no Blocker or Should Fix findings directs readers to the
+separate [approval checks](#ai-pr-verdict-verdict). A PR text review also identifies its limited
+scope. Only the App's approval review announces that approval was granted.
 
 ### Individual finding comment format
 
