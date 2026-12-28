@@ -28,14 +28,24 @@ use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
 use crate::schema::{SchemaRef, StructType, ToSchema};
 use crate::{Engine, FileMeta, KernelError, KernelResult};
 
-/// Checkpoint discovery result and metrics, including work performed before an error.
-pub(crate) struct CheckpointResolveResult {
-    pub(crate) result: KernelResult<Arc<CheckpointInfo>>,
+/// A discovery stage and its measurements, including work performed before an error.
+pub(crate) struct CheckpointResolveResult<T = CheckpointInfo> {
+    pub(crate) result: KernelResult<Arc<T>>,
     pub(crate) metrics: CheckpointMetrics,
 }
 
-impl CheckpointInfo {
-    /// Resolves the selected checkpoint and retains work performed before an error.
+/// Owned root metadata shared with the later schema discovery stage.
+#[derive(Clone, Debug)]
+pub(crate) struct CheckpointRoot {
+    pub(crate) summary: Arc<CheckpointSummary>,
+    pub(crate) sidecars: Arc<[FileMeta]>,
+    last_checkpoint: Arc<LastCheckpointHint>,
+    // Only a manifest lacking a usable schema tag needs a sidecar footer.
+    leaf_schema: Option<SchemaRef>,
+}
+
+impl CheckpointRoot {
+    /// Reads a matching hint or the selected root. Never opens a sidecar.
     #[tracing::instrument(
         name = "checkpoint_info.resolve",
         skip_all,
@@ -44,7 +54,7 @@ impl CheckpointInfo {
     pub(crate) fn resolve(
         engine: &dyn Engine,
         segment: &LogSegment,
-    ) -> Option<CheckpointResolveResult> {
+    ) -> Option<CheckpointResolveResult<Self>> {
         let root = segment.listed.checkpoint_parts.first()?;
         let start = Instant::now();
         let mut metrics = CheckpointMetrics {
@@ -52,10 +62,7 @@ impl CheckpointInfo {
             ..Default::default()
         };
         let result = Self::resolve_inner(engine, segment, root, &mut metrics);
-        metrics.source = if metrics.root_footer_calls != 0
-            || metrics.sidecar_footer_calls != 0
-            || metrics.metadata_query_calls != 0
-        {
+        metrics.source = if metrics.root_footer_calls != 0 || metrics.metadata_query_calls != 0 {
             Some(CheckpointSource::Resolved)
         } else if segment.checkpoint_hint().is_some() {
             Some(CheckpointSource::LastCheckpoint)
@@ -120,33 +127,25 @@ impl CheckpointInfo {
             .iter()
             .map(|sidecar| sidecar.to_filemeta(&segment.log_root))
             .collect::<KernelResult<Arc<[FileMeta]>>>()?;
-        let leaf_checkpoint_schema = if let Some(first) = files.first() {
-            let tagged = segment.checkpoint_hint_sidecar_file_schema().or_else(|| {
-                metadata
-                    .as_ref()
-                    .and_then(|m| m.tags.as_ref())
-                    .and_then(|tags| tags.get(SIDECAR_FILE_SCHEMA_TAG))
-                    .and_then(|json| serde_json::from_str::<StructType>(json).ok())
-            });
-            match tagged {
-                Some(schema) => Arc::new(schema),
-                None => {
-                    metrics.sidecar_footer_calls += 1;
-                    read_parquet_footer_schema(engine, first.clone())?
-                }
-            }
+        let leaf_schema = if !files.is_empty() {
+            segment
+                .checkpoint_hint_sidecar_file_schema()
+                .or_else(|| {
+                    metadata
+                        .as_ref()
+                        .and_then(|m| m.tags.as_ref())
+                        .and_then(|tags| tags.get(SIDECAR_FILE_SCHEMA_TAG))
+                        .and_then(|json| serde_json::from_str::<StructType>(json).ok())
+                })
+                .map(Arc::new)
         } else if root.is_json() {
-            CHECKPOINT_ACTIONS_SCHEMA_V2.clone()
+            Some(CHECKPOINT_ACTIONS_SCHEMA_V2.clone())
         } else {
-            let schema = match root_schema {
-                Some(ref schema) => schema.clone(),
-                None => {
-                    metrics.root_footer_calls += 1;
-                    read_parquet_footer_schema(engine, root.location.clone())?
-                }
-            };
-            root_schema = Some(schema.clone());
-            schema
+            if root_schema.is_none() {
+                metrics.root_footer_calls += 1;
+                root_schema = Some(read_parquet_footer_schema(engine, root.location.clone())?);
+            }
+            root_schema.clone()
         };
         let size_in_bytes = segment
             .listed
@@ -175,10 +174,34 @@ impl CheckpointInfo {
         )?;
         Ok(Arc::new(Self {
             summary: Arc::new(summary),
-            leaf_checkpoint_schema,
+            leaf_schema,
             sidecars: files,
             last_checkpoint,
         }))
+    }
+
+    pub(crate) fn complete(
+        &self,
+        engine: &dyn Engine,
+        metrics: &mut CheckpointMetrics,
+    ) -> KernelResult<CheckpointInfo> {
+        let leaf_checkpoint_schema = match &self.leaf_schema {
+            Some(schema) => schema.clone(),
+            None => {
+                let first = self.sidecars.first().ok_or_else(|| {
+                    KernelError::internal_error("Missing inline checkpoint schema")
+                })?;
+                metrics.sidecar_footer_calls += 1;
+                metrics.source = Some(CheckpointSource::Resolved);
+                read_parquet_footer_schema(engine, first.clone())?
+            }
+        };
+        Ok(CheckpointInfo {
+            summary: self.summary.clone(),
+            leaf_checkpoint_schema,
+            sidecars: self.sidecars.clone(),
+            last_checkpoint: self.last_checkpoint.clone(),
+        })
     }
 }
 
@@ -430,7 +453,12 @@ mod tests {
         segment: &LogSegment,
     ) -> Option<CheckpointResolveResult> {
         let engine = PlanBasedEngine::new(/* fallback */ None, exec);
-        CheckpointInfo::resolve(&engine, segment)
+        let root = CheckpointRoot::resolve(&engine, segment)?;
+        let mut metrics = root.metrics;
+        let result = root
+            .result
+            .and_then(|root| root.complete(&engine, &mut metrics).map(Arc::new));
+        Some(CheckpointResolveResult { result, metrics })
     }
 
     /// Counts discovery I/O and batches, checks query filters, and can split batches or inject
@@ -761,11 +789,13 @@ mod tests {
         };
 
         // When: the checkpoint schema is resolved.
-        let checkpoint_info =
-            CheckpointInfo::resolve(&SyncEngine::default(), snapshot.log_segment())
-                .unwrap()
-                .result
-                .unwrap();
+        let checkpoint_info = resolve_with(
+            Arc::new(SyncPlanExecutor::default()),
+            snapshot.log_segment(),
+        )
+        .unwrap()
+        .result
+        .unwrap();
 
         // Then: incompatible parsed statistics are unavailable.
         assert!(!LogSegment::schema_has_compatible_stats_parsed(
@@ -789,11 +819,13 @@ mod tests {
         let (_engine, snapshot, _tempdir) =
             load_test_table("v1-multi-part-partitioned-struct-stats-only").unwrap();
         // When: its parsed partition schema is resolved.
-        let checkpoint_info =
-            CheckpointInfo::resolve(&SyncEngine::default(), snapshot.log_segment())
-                .unwrap()
-                .result
-                .unwrap();
+        let checkpoint_info = resolve_with(
+            Arc::new(SyncPlanExecutor::default()),
+            snapshot.log_segment(),
+        )
+        .unwrap()
+        .result
+        .unwrap();
 
         // Then: missing columns are allowed, but incompatible column types are rejected.
         assert_eq!(
@@ -1274,6 +1306,12 @@ mod tests {
         std::thread::scope(|scope| {
             let first = scope.spawn(|| snapshot.reader().get_checkpoint_info(&counted));
             entered_rx.recv_timeout(timeout).unwrap();
+            let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
+            let summary = snapshot
+                .reader()
+                .get_checkpoint_summary(&no_io)
+                .unwrap()
+                .unwrap();
 
             // When: a scan or another getter enters without an executor during initialization.
             let (started_tx, started_rx) = mpsc::channel();
@@ -1303,6 +1341,7 @@ mod tests {
                 Err(mpsc::RecvTimeoutError::Timeout)
             ));
             let first = first.join().unwrap().unwrap().unwrap();
+            assert!(std::ptr::eq(first.summary(), summary.as_ref()));
             let second = done_rx.recv_timeout(timeout).unwrap().unwrap().unwrap();
             assert!(Arc::ptr_eq(&first, &second));
         });

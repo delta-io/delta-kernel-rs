@@ -21,6 +21,7 @@ pub enum CheckpointKind {
 
 /// Statistics for the checkpoint a snapshot starts from.
 ///
+/// [`crate::SnapshotReader::get_checkpoint_summary`] reads at most the selected root file.
 /// These statistics exclude commits after the checkpoint, so they cannot establish whether
 /// the sidecars still describe the current table state. Getters run in constant time without I/O.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,8 +38,9 @@ pub struct CheckpointSummary {
 
 /// Complete layout and portable metadata for the checkpoint selected by a snapshot.
 ///
-/// Scan planning and snapshot readers share the selected checkpoint's statistics and schema.
-/// Layout discovery does not validate every required checkpoint action.
+/// [`crate::SnapshotReader::get_checkpoint_info`] and scan planning extend the cached
+/// [`CheckpointSummary`] with the leaf schema. Layout discovery does not validate every
+/// required checkpoint action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointInfo {
     pub(crate) summary: Arc<CheckpointSummary>,
@@ -154,7 +156,7 @@ fn sidecar_remove_count(metadata: &CheckpointMetadata, selected_adds: Option<i64
 }
 
 impl CheckpointInfo {
-    /// Returns the aggregate statistics for the selected checkpoint.
+    /// Shares the same summary as [`crate::SnapshotReader::get_checkpoint_summary`].
     pub fn summary(&self) -> &CheckpointSummary {
         &self.summary
     }

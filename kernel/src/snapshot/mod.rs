@@ -12,7 +12,7 @@ use url::Url;
 #[cfg(feature = "declarative-plans")]
 use crate::FileMeta;
 use crate::action_reconciliation::calculate_transaction_expiration_timestamp;
-use crate::action_reconciliation::checkpoint_info::CheckpointResolveResult;
+use crate::action_reconciliation::checkpoint_info::{CheckpointResolveResult, CheckpointRoot};
 #[cfg(feature = "declarative-plans")]
 use crate::action_reconciliation::plan::action_set::ActionSet;
 #[cfg(feature = "declarative-plans")]
@@ -26,8 +26,9 @@ use crate::actions::{ADD_NAME, REMOVE_NAME};
 use crate::actions::{CheckpointAction, LastManifestCommit};
 use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA_SCHEMA};
 use crate::checkpoint::{
-    CheckpointInfo, CheckpointSpec, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
-    SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
+    CheckpointInfo, CheckpointSpec, CheckpointSummary, CheckpointWriter,
+    DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT, SelectedCheckpointType, V2CheckpointConfig,
+    ensure_standalone_checkpoint_supported,
 };
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
 #[cfg(feature = "declarative-cdf-in-dev")]
@@ -150,6 +151,8 @@ pub struct Snapshot {
     /// an incremental update advanced. Used only when naming and protocol do not decide it, and
     /// replaced by discovery once the checkpoint is read.
     retained_checkpoint_type: Option<SelectedCheckpointType>,
+    /// Root discovery completes independently of any subsequent sidecar footer read.
+    checkpoint_root: OnceLock<Option<Arc<CheckpointRoot>>>,
     /// Complete state for the frozen segment. Readers and scan plans cache only successful reads.
     checkpoint_info: OnceLock<Option<Arc<CheckpointInfo>>>,
     checkpoint_info_init: Mutex<()>,
@@ -364,6 +367,7 @@ impl Snapshot {
             built_as_latest,
             skipped_new_checkpoints,
             retained_checkpoint_type: None,
+            checkpoint_root: OnceLock::new(),
             checkpoint_info: OnceLock::new(),
             checkpoint_info_init: Mutex::new(()),
             #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -379,6 +383,67 @@ impl Snapshot {
     /// Returns only completed metadata, without waiting for or starting checkpoint discovery.
     pub(crate) fn cached_checkpoint_info(&self) -> Option<&Option<Arc<CheckpointInfo>>> {
         self.checkpoint_info.get()
+    }
+
+    /// Fallible OnceLock initialization is unstable on our MSRV. Recheck under the mutex
+    /// and publish only a complete stage. Errors leave the failed stage retryable.
+    fn discover_once<'a, T>(
+        &self,
+        cell: &'a OnceLock<T>,
+        discover: impl FnOnce() -> KernelResult<T>,
+    ) -> KernelResult<&'a T> {
+        if let Some(value) = cell.get() {
+            return Ok(value);
+        }
+        let _guard = self
+            .checkpoint_info_init
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(value) = cell.get() {
+            return Ok(value);
+        }
+        let value = discover()?;
+        Ok(cell.get_or_init(|| value))
+    }
+
+    fn checkpoint_root_with_metrics(
+        &self,
+        engine: &dyn Engine,
+    ) -> Option<CheckpointResolveResult<CheckpointRoot>> {
+        let version = self.log_segment.checkpoint_version?;
+        let cached = || self.checkpoint_root.get().and_then(Option::as_ref).cloned();
+        let from_cache = |root| CheckpointResolveResult {
+            result: Ok(root),
+            metrics: CheckpointMetrics {
+                version,
+                source: Some(CheckpointSource::SnapshotCache),
+                ..Default::default()
+            },
+        };
+        if let Some(root) = cached() {
+            return Some(from_cache(root));
+        }
+        let _guard = self
+            .checkpoint_info_init
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(root) = cached() {
+            return Some(from_cache(root));
+        }
+        let resolved = CheckpointRoot::resolve(engine, self.log_segment())?;
+        if let Ok(root) = &resolved.result {
+            let _ = self.checkpoint_root.set(Some(root.clone()));
+        }
+        Some(resolved)
+    }
+
+    fn checkpoint_summary(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<Option<Arc<CheckpointSummary>>> {
+        self.checkpoint_root_with_metrics(engine)
+            .map(|resolved| resolved.result.map(|root| root.summary.clone()))
+            .transpose()
     }
 
     /// Resolve checkpoint state once, without caching failures or holding an engine reference.
@@ -406,40 +471,35 @@ impl Snapshot {
 
     fn checkpoint_info_inner(&self, engine: &dyn Engine) -> Option<CheckpointResolveResult> {
         let Some(version) = self.log_segment.checkpoint_version else {
+            let _ = self.checkpoint_root.set(None);
             let _ = self.checkpoint_info.set(None);
             return None;
         };
-        let mut metrics = CheckpointMetrics {
-            version,
-            ..Default::default()
-        };
-        if let Some(Some(cached)) = self.checkpoint_info.get() {
-            metrics.source = Some(CheckpointSource::SnapshotCache);
+        if let Some(Some(info)) = self.cached_checkpoint_info() {
             return Some(CheckpointResolveResult {
-                result: Ok(cached.clone()),
-                metrics,
+                result: Ok(info.clone()),
+                metrics: CheckpointMetrics {
+                    version,
+                    source: Some(CheckpointSource::SnapshotCache),
+                    ..Default::default()
+                },
             });
         }
-        // Fallible OnceLock initialization is unstable on our MSRV. Serialize discovery so
-        // concurrent callers share one result while errors leave initialization retryable.
-        let _guard = self
-            .checkpoint_info_init
-            .lock()
-            // A panicking initializer cannot publish partial state, so retry after poisoning.
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(Some(cached)) = self.checkpoint_info.get() {
-            metrics.source = Some(CheckpointSource::SnapshotCache);
-            return Some(CheckpointResolveResult {
-                result: Ok(cached.clone()),
-                metrics,
-            });
-        }
-        let resolved = CheckpointInfo::resolve(engine, self.log_segment())?;
-        // Publish selected-checkpoint metadata only after every fallible operation succeeds.
-        if let Ok(info) = &resolved.result {
-            let _ = self.checkpoint_info.set(Some(info.clone()));
-        }
-        Some(resolved)
+        // Finish root discovery before acquiring the second stage's initialization lock.
+        let resolved = self.checkpoint_root_with_metrics(engine)?;
+        let mut metrics = resolved.metrics;
+        let result = resolved.result.and_then(|root| {
+            self.discover_once(&self.checkpoint_info, || {
+                root.complete(engine, &mut metrics)
+                    .map(|info| Some(Arc::new(info)))
+            })
+            .and_then(|info| {
+                info.as_ref()
+                    .cloned()
+                    .ok_or_else(|| KernelError::internal_error("Missing completed checkpoint info"))
+            })
+        });
+        Some(CheckpointResolveResult { result, metrics })
     }
 
     /// The latest AMT `checkpoint` action this snapshot covers, or `None` when the table has no
@@ -795,8 +855,8 @@ impl Snapshot {
     /// discovery, the Delta protocol's naming and feature rules, or the retained type.
     pub(crate) fn known_checkpoint_type(&self) -> Option<SelectedCheckpointType> {
         let root = self.log_segment.listed.checkpoint_parts.first()?;
-        if let Some(Some(info)) = self.cached_checkpoint_info() {
-            return Some(info.checkpoint_type());
+        if let Some(Some(root)) = self.checkpoint_root.get() {
+            return Some(root.summary.checkpoint_type());
         }
         // TODO(#4057): the retained type is not checked against the checkpoint until it is read.
         SelectedCheckpointType::from_naming_and_protocol(root, self.table_configuration.protocol())
@@ -940,10 +1000,10 @@ impl Snapshot {
                 .schema_string()
                 .capacity()
             + self
-                .checkpoint_info
+                .checkpoint_root
                 .get()
                 .and_then(Option::as_ref)
-                .map(|info| info.sidecars.as_ref())
+                .map(|root| root.sidecars.as_ref())
                 .map_or(0, |sidecars| {
                     std::mem::size_of_val(sidecars)
                         + sidecars

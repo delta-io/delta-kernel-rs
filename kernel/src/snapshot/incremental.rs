@@ -529,7 +529,10 @@ impl Snapshot {
             built_as_latest,
             skipped_new_checkpoints,
             retained_checkpoint_type: existing.retained_checkpoint_type,
+            // Copy the dependent stage first so a concurrent discovery cannot leave the
+            // copy with complete info and an unresolved root.
             checkpoint_info: existing.checkpoint_info.clone(),
+            checkpoint_root: existing.checkpoint_root.clone(),
             checkpoint_info_init: Default::default(),
             #[cfg(feature = "adaptive-metadata-in-dev")]
             checkpoint_action: existing.checkpoint_action.clone(),
