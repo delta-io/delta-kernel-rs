@@ -75,7 +75,10 @@ async fn try_main() -> delta_kernel::Result<()> {
     let snapshot = Snapshot::builder_for(url).build(&engine)?;
 
     if cli.unsafe_i_know_what_im_doing {
-        snapshot.checkpoint(&engine, None)?;
+        snapshot.checkpoint(
+            &engine,
+            &delta_kernel::checkpoint::CheckpointSpec::default(),
+        )?;
         println!("Table checkpointed");
     } else {
         // first we create a checkpoint writer

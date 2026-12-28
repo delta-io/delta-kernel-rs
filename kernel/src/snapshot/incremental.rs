@@ -963,7 +963,10 @@ mod tests {
         Snapshot::builder_for(table_root)
             .at_version(1)
             .build(ctx.engine.as_ref())?
-            .checkpoint(ctx.engine.as_ref(), None)?;
+            .checkpoint(
+                ctx.engine.as_ref(),
+                &delta_kernel::checkpoint::CheckpointSpec::default(),
+            )?;
 
         commit(table_root, &ctx.store, 2, vec![add_action("file2.parquet")]).await;
         commit(table_root, &ctx.store, 3, vec![add_action("file3.parquet")]).await;
@@ -986,7 +989,10 @@ mod tests {
         Snapshot::builder_for(table_root)
             .at_version(5)
             .build(ctx.engine.as_ref())?
-            .checkpoint(ctx.engine.as_ref(), None)?;
+            .checkpoint(
+                ctx.engine.as_ref(),
+                &delta_kernel::checkpoint::CheckpointSpec::default(),
+            )?;
         commit(table_root, &ctx.store, 6, vec![add_action("file6.parquet")]).await;
 
         // ===== WHEN =====
@@ -1237,7 +1243,10 @@ mod tests {
             outcome: result,
             snapshot: checkpointed,
             ..
-        } = snapshot.checkpoint(ctx.engine.as_ref(), None)?;
+        } = snapshot.checkpoint(
+            ctx.engine.as_ref(),
+            &delta_kernel::checkpoint::CheckpointSpec::default(),
+        )?;
 
         // ===== THEN =====
         assert_eq!(result, CheckpointOutcome::Written);
@@ -1263,7 +1272,10 @@ mod tests {
         Snapshot::builder_for(table_root)
             .at_version(4)
             .build(ctx.engine.as_ref())?
-            .checkpoint(ctx.engine.as_ref(), None)?;
+            .checkpoint(
+                ctx.engine.as_ref(),
+                &delta_kernel::checkpoint::CheckpointSpec::default(),
+            )?;
         ctx.store
             .delete(&delta_path_for_version(3, "json"))
             .await
@@ -1320,7 +1332,10 @@ mod tests {
             .build(ctx.engine.as_ref())?;
         assert_eq!(snapshot_v1.log_segment.checkpoint_version, None);
 
-        snapshot_v1.clone().checkpoint(ctx.engine.as_ref(), None)?;
+        snapshot_v1.clone().checkpoint(
+            ctx.engine.as_ref(),
+            &delta_kernel::checkpoint::CheckpointSpec::default(),
+        )?;
 
         let fresh = Snapshot::builder_for(ctx.url.as_str()).build(ctx.engine.as_ref())?;
         assert_eq!(fresh.version(), 1);
@@ -1344,7 +1359,10 @@ mod tests {
         Snapshot::builder_for(ctx.url.as_str())
             .at_version(1)
             .build(ctx.engine.as_ref())?
-            .checkpoint(ctx.engine.as_ref(), None)?;
+            .checkpoint(
+                ctx.engine.as_ref(),
+                &delta_kernel::checkpoint::CheckpointSpec::default(),
+            )?;
 
         let snapshot_v3 = Snapshot::builder_for(ctx.url.as_str())
             .at_version(3)
@@ -1354,7 +1372,10 @@ mod tests {
         Snapshot::builder_for(ctx.url.as_str())
             .at_version(2)
             .build(ctx.engine.as_ref())?
-            .checkpoint(ctx.engine.as_ref(), None)?;
+            .checkpoint(
+                ctx.engine.as_ref(),
+                &delta_kernel::checkpoint::CheckpointSpec::default(),
+            )?;
 
         let fresh = Snapshot::builder_for(ctx.url.as_str()).build(ctx.engine.as_ref())?;
         assert_eq!(fresh.version(), 3);
@@ -1380,7 +1401,10 @@ mod tests {
             .build(ctx.engine.as_ref())?;
         assert_eq!(snapshot_v1.log_segment.checkpoint_version, None);
 
-        snapshot_v1.clone().checkpoint(ctx.engine.as_ref(), None)?;
+        snapshot_v1.clone().checkpoint(
+            ctx.engine.as_ref(),
+            &delta_kernel::checkpoint::CheckpointSpec::default(),
+        )?;
 
         let refreshed = Snapshot::builder_for(ctx.url.as_str()).build(ctx.engine.as_ref())?;
         assert_eq!(refreshed.log_segment.checkpoint_version, Some(1));
@@ -1432,7 +1456,10 @@ mod tests {
         Snapshot::builder_for(table_root)
             .at_version(0)
             .build(ctx.engine.as_ref())?
-            .checkpoint(ctx.engine.as_ref(), None)?;
+            .checkpoint(
+                ctx.engine.as_ref(),
+                &delta_kernel::checkpoint::CheckpointSpec::default(),
+            )?;
 
         // Build snapshot at v3: has checkpoint@v0, protocol (2, 5) from commit 2.
         let snapshot_v3 = Snapshot::builder_for(table_root)
@@ -1459,7 +1486,10 @@ mod tests {
         Snapshot::builder_for(table_root)
             .at_version(1)
             .build(ctx.engine.as_ref())?
-            .checkpoint(ctx.engine.as_ref(), None)?;
+            .checkpoint(
+                ctx.engine.as_ref(),
+                &delta_kernel::checkpoint::CheckpointSpec::default(),
+            )?;
 
         // Commit 4: add file (new state beyond existing_snapshot_version=3).
         commit(table_root, &ctx.store, 4, vec![add_action("file4.parquet")]).await;
@@ -1780,7 +1810,10 @@ mod tests {
         Snapshot::builder_for(ctx.url.as_str())
             .at_version(new_ckpt_v)
             .build(ctx.engine.as_ref())?
-            .checkpoint(ctx.engine.as_ref(), None)?;
+            .checkpoint(
+                ctx.engine.as_ref(),
+                &delta_kernel::checkpoint::CheckpointSpec::default(),
+            )?;
         if let Some(v) = newly_listed_crc_v {
             ctx.store
                 .put(
@@ -1930,7 +1963,10 @@ mod tests {
         Snapshot::builder_for(table_root)
             .at_version(2)
             .build(ctx.engine.as_ref())?
-            .checkpoint(ctx.engine.as_ref(), None)?;
+            .checkpoint(
+                ctx.engine.as_ref(),
+                &delta_kernel::checkpoint::CheckpointSpec::default(),
+            )?;
 
         // Incremental update. With the filter: CRC@v1 dropped, log replay via checkpoint@v2
         // returns the correct new metadata. Without the filter: the inherited CRC@v1 returns
@@ -2018,7 +2054,10 @@ mod tests {
         Snapshot::builder_for(table_root)
             .at_version(1)
             .build(ctx.engine.as_ref())?
-            .checkpoint(ctx.engine.as_ref(), None)?;
+            .checkpoint(
+                ctx.engine.as_ref(),
+                &delta_kernel::checkpoint::CheckpointSpec::default(),
+            )?;
 
         // Incremental update. The pruned replay on commits > 3 is empty. With the stale-
         // CRC skip, the replay returns (None, None) and `TableConfiguration::try_new_from`
@@ -2077,7 +2116,10 @@ mod tests {
         Snapshot::builder_for(ctx.url.as_str())
             .at_version(7)
             .build(ctx.engine.as_ref())?
-            .checkpoint(ctx.engine.as_ref(), None)?;
+            .checkpoint(
+                ctx.engine.as_ref(),
+                &delta_kernel::checkpoint::CheckpointSpec::default(),
+            )?;
 
         // Hop 3: incremental v5 -> v10 (discovers a new checkpoint@v7 ahead of the
         // existing snapshot version, triggering full rebuild). CRC@v5 is below the new
@@ -2717,7 +2759,10 @@ mod tests {
         Snapshot::builder_for(ctx.url.as_str())
             .at_version(3)
             .build(ctx.engine.as_ref())?
-            .checkpoint(ctx.engine.as_ref(), None)?;
+            .checkpoint(
+                ctx.engine.as_ref(),
+                &delta_kernel::checkpoint::CheckpointSpec::default(),
+            )?;
 
         let reporter = Arc::new(CapturingReporter::default());
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
