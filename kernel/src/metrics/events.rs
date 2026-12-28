@@ -26,6 +26,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::{DeclarativeCheckpointWriteReport, ScanPlanReport};
+use crate::checkpoint::CheckpointIneligibility;
 use crate::log_segment::LogSegment;
 
 // ====================================================================
@@ -563,6 +564,8 @@ pub enum CheckpointWriteOutcome {
     },
     /// The API returned [`crate::checkpoint::CheckpointOutcome::AlreadyExists`].
     AlreadyExists,
+    /// An incremental-only request stopped without publishing a checkpoint.
+    Skipped(CheckpointIneligibility),
 }
 
 /// Checkpoint format and sidecar-writing mode selected during a checkpoint call.
@@ -581,9 +584,11 @@ pub enum CheckpointWriteMode {
     V2WithoutSidecars,
     /// A V2 checkpoint using the sidecar-writing path, which may produce zero sidecars.
     V2WithSidecars,
+    /// A V2 checkpoint attempted all-or-nothing reuse of eligible inherited sidecars.
+    V2ReusingEligibleSidecars,
 }
 
-/// A [`crate::Snapshot::checkpoint`] call wrote a checkpoint or reported that one already exists.
+/// A checkpoint call wrote a checkpoint, found one already present or skipped publication.
 ///
 /// [`CheckpointWriteOutcome::Written`] reports completed processing and output. An early
 /// [`CheckpointWriteOutcome::AlreadyExists`] reports zero processing and output values;
@@ -792,6 +797,10 @@ impl CheckpointWriteSuccess {
         match name {
             "outcome" if value == CheckpointWriteOutcome::AlreadyExists.as_ref() => {
                 self.outcome = CheckpointWriteOutcome::AlreadyExists;
+            }
+            "skipped" => {
+                self.outcome =
+                    CheckpointWriteOutcome::Skipped(value.parse().map_err(|_| Self::SPAN_NAME)?);
             }
             "mode" => self.mode = value.parse().map_err(|_| Self::SPAN_NAME)?,
             _ => return Err(Self::SPAN_NAME),

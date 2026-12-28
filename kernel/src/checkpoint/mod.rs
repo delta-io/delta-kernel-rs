@@ -292,22 +292,6 @@ struct CheckpointSchemaContext {
 /// the caller does not provide an explicit hint.
 pub const DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT: usize = 50_000;
 
-/// Specifies the checkpoint format and behavior.
-#[derive(Debug)]
-pub enum CheckpointSpec {
-    /// Write a checkpoint following the V1 spec, the original checkpoint format, without
-    /// sidecar files or checkpoint metadata. See [V1 spec] for more details.
-    ///
-    /// [V1 spec]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#v1-spec
-    V1,
-    /// Write a checkpoint following the V2 spec, which allows putting file actions (`add`
-    /// and `remove`) in sidecar files. Requires the `v2Checkpoint` reader/writer feature.
-    /// See [V2 spec] and [`V2CheckpointConfig::WithSidecar`] for more details.
-    ///
-    /// [V2 spec]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#v2-spec
-    V2(V2CheckpointConfig),
-}
-
 /// Configuration for V2 checkpoints.
 ///
 /// Note: "File actions" here means `add` and `remove` actions. "Non-file actions" means
@@ -340,6 +324,29 @@ pub enum V2CheckpointConfig {
         /// default.
         file_actions_per_sidecar_hint: Option<usize>,
     },
+}
+
+pub(crate) fn legacy_sidecar_hint(
+    spec: Option<&CheckpointSpec>,
+    supported: bool,
+) -> KernelResult<Option<usize>> {
+    match spec {
+        Some(CheckpointSpec::V2(_)) if !supported => Err(KernelError::checkpoint_write(
+            "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
+        )),
+        Some(CheckpointSpec::V1) if supported => Err(KernelError::unsupported(
+            "Kernel does not support writing V1 checkpoints when the table supports v2Checkpoint",
+        )),
+        Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+            file_actions_per_sidecar_hint,
+        })) => match file_actions_per_sidecar_hint {
+            Some(0) => Err(KernelError::checkpoint_write(
+                "file_actions_per_sidecar_hint must be greater than 0",
+            )),
+            hint => Ok(Some(hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT))),
+        },
+        _ => Ok(None),
+    }
 }
 
 /// Schema of the `_last_checkpoint` file

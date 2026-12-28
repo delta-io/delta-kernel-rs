@@ -94,6 +94,8 @@ pub enum CheckpointWriteOutcome {
     },
     /// The API returned that a checkpoint already exists at this version.
     AlreadyExists,
+    /// An incremental-only request stopped without publishing a checkpoint.
+    Skipped,
 }
 
 impl From<kernel::CheckpointWriteOutcome> for CheckpointWriteOutcome {
@@ -103,6 +105,7 @@ impl From<kernel::CheckpointWriteOutcome> for CheckpointWriteOutcome {
                 stats: stats.into(),
             },
             kernel::CheckpointWriteOutcome::AlreadyExists => Self::AlreadyExists,
+            kernel::CheckpointWriteOutcome::Skipped(_) => Self::Skipped,
         }
     }
 }
@@ -130,6 +133,8 @@ impl From<kernel::CheckpointWriteMode> for CheckpointWriteMode {
             kernel::CheckpointWriteMode::V1 => Self::V1,
             kernel::CheckpointWriteMode::V2WithoutSidecars => Self::V2WithoutSidecars,
             kernel::CheckpointWriteMode::V2WithSidecars => Self::V2WithSidecars,
+            // The C API has no incremental entry point or reuse-specific metrics fields.
+            kernel::CheckpointWriteMode::V2ReusingEligibleSidecars => Self::V2WithSidecars,
         }
     }
 }

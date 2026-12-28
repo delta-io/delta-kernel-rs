@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use delta_kernel::checkpoint::{
-    CheckpointOutcome, CheckpointResult, CheckpointSpec, V2CheckpointConfig,
+    CheckpointIneligibility, CheckpointMode, CheckpointOutcome, CheckpointResult,
+    V2CheckpointOptions,
 };
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::DelegatingEngine;
@@ -41,19 +42,10 @@ use crate::common::write_utils::get_scan_files;
 
 #[apply(test_all_txn_modes)]
 #[case::default_v1(false, None, CheckpointWriteMode::V1, 0)]
-#[case::explicit_v1(false, Some(CheckpointSpec::V1), CheckpointWriteMode::V1, 0)]
 #[case::default_v2(true, None, CheckpointWriteMode::V2WithoutSidecars, 0)]
-#[case::explicit_v2(
-    true,
-    Some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar)),
-    CheckpointWriteMode::V2WithoutSidecars,
-    0
-)]
 #[case::v2_sidecars(
     true,
-    Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: Some(1),
-    })),
+    Some(V2CheckpointOptions::with_sidecars(NonZeroUsize::new(1))),
     CheckpointWriteMode::V2WithSidecars,
     2
 )]
@@ -61,12 +53,13 @@ use crate::common::write_utils::get_scan_files;
 async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
     helper: impl TransactionTestHelper,
     #[case] v2: bool,
-    #[case] spec: Option<CheckpointSpec>,
+    #[case] spec: Option<V2CheckpointOptions>,
     #[case] mode: CheckpointWriteMode,
     #[case] num_sidecars: u64,
     #[values(false, true)] previous_checkpoint: bool,
     #[values(1, 16)] batch_size: usize,
 ) -> delta_kernel::Result<()> {
+    let options = spec.unwrap_or_default();
     let features = if v2 {
         FeatureSet::new().v2_checkpoint()
     } else {
@@ -103,7 +96,10 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
         outcome: result,
         snapshot: checkpointed,
         ..
-    } = snapshot.checkpoint(engine.as_ref(), spec.as_ref())?;
+    } = snapshot.checkpoint(
+        engine.as_ref(),
+        &delta_kernel::checkpoint::CheckpointSpec::UseCheckpointPolicy(options.clone()),
+    )?;
 
     assert_eq!(result, CheckpointOutcome::Written);
     assert_eq!(checkpointed.version(), snapshot.version());
@@ -191,7 +187,10 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
         outcome: result,
         snapshot: unchanged,
         ..
-    } = checkpointed.checkpoint(engine.as_ref(), spec.as_ref())?;
+    } = checkpointed.checkpoint(
+        engine.as_ref(),
+        &delta_kernel::checkpoint::CheckpointSpec::UseCheckpointPolicy(options.clone()),
+    )?;
     assert_eq!(result, CheckpointOutcome::AlreadyExists);
     assert!(Arc::ptr_eq(&unchanged, &checkpointed));
     let events = checkpoint_events(&reporter);
@@ -224,9 +223,9 @@ async fn sidecar_mode_with_no_file_actions_reports_zero_sidecars(
         outcome: result, ..
     } = snapshot.checkpoint(
         engine.as_ref(),
-        Some(&CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-            file_actions_per_sidecar_hint: Some(1),
-        })),
+        &delta_kernel::checkpoint::CheckpointSpec::UseCheckpointPolicy(
+            V2CheckpointOptions::with_sidecars(NonZeroUsize::new(1)),
+        ),
     )?;
     assert_eq!(result, CheckpointOutcome::Written);
     let events = checkpoint_events(&reporter);
@@ -249,39 +248,36 @@ async fn sidecar_mode_with_no_file_actions_reports_zero_sidecars(
 }
 
 #[apply(test_all_txn_modes)]
-#[case::v2_not_enabled(false, CheckpointSpec::V2(V2CheckpointConfig::NoSidecar))]
-#[case::v1_on_v2_table(true, CheckpointSpec::V1)]
-#[case::zero_sidecar_hint(
-    true,
-    CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: Some(0),
-    })
-)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn invalid_checkpoint_spec_reports_error_without_selecting_mode(
+async fn strict_inline_v2_request_skips_without_io(
     helper: impl TransactionTestHelper,
-    #[case] v2: bool,
-    #[case] spec: CheckpointSpec,
 ) -> delta_kernel::Result<()> {
     let table = TestTableBuilder::new()
-        .with_features(if v2 {
-            FeatureSet::new().v2_checkpoint()
-        } else {
-            FeatureSet::empty()
-        })
+        .with_features(FeatureSet::new().v2_checkpoint())
         .build_in(&helper)?;
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let engine = checkpoint_engine(&table, 1);
     let snapshot = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
 
-    assert!(snapshot.checkpoint(engine.as_ref(), Some(&spec)).is_err());
+    let result = snapshot.checkpoint(
+        engine.as_ref(),
+        &delta_kernel::checkpoint::CheckpointSpec::UseCheckpointPolicy(
+            delta_kernel::checkpoint::V2CheckpointOptions {
+                mode: CheckpointMode::IncrementalOnly,
+                ..Default::default()
+            },
+        ),
+    )?;
+    let reason = CheckpointIneligibility::SidecarsDisabled;
+    assert_eq!(result.outcome, CheckpointOutcome::Skipped(reason));
 
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);
-    let MetricEvent::CheckpointWriteFailure(event) = &events[0] else {
-        panic!("expected CheckpointWriteFailure");
+    let MetricEvent::CheckpointWriteSuccess(event) = &events[0] else {
+        panic!("expected a completed skip");
     };
+    assert_eq!(event.outcome, CheckpointWriteOutcome::Skipped(reason));
     assert_eq!(event.mode, CheckpointWriteMode::NotAttempted);
     assert_ne!(event.ctx.operation_id.as_bytes(), [0; 16]);
     assert_eq!(event.version, snapshot.version());
@@ -385,15 +381,16 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
     json.input.delay = delay;
     json.input.fail_after = fail_after;
     json.input.fail_setup = fail_setup;
-    let spec = CheckpointSpec::V2(if sidecars {
-        V2CheckpointConfig::WithSidecar {
-            file_actions_per_sidecar_hint: Some(1),
-        }
+    let spec = if sidecars {
+        V2CheckpointOptions::with_sidecars(NonZeroUsize::new(1))
     } else {
-        V2CheckpointConfig::NoSidecar
-    });
+        V2CheckpointOptions::default()
+    };
 
-    let result = snapshot.checkpoint(&engine.engine(), Some(&spec));
+    let result = snapshot.checkpoint(
+        &engine.engine(),
+        &delta_kernel::checkpoint::CheckpointSpec::UseCheckpointPolicy(spec.clone()),
+    );
 
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);
@@ -434,9 +431,12 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
     );
 
     // Reuse the snapshot for a fresh attempt to detect state leaking across calls.
-    let CheckpointResult {
-        outcome: result, ..
-    } = snapshot.checkpoint(engine.inner.as_ref(), Some(&spec))?;
+    let result = snapshot
+        .checkpoint(
+            engine.inner.as_ref(),
+            &delta_kernel::checkpoint::CheckpointSpec::UseCheckpointPolicy(spec.clone()),
+        )?
+        .outcome;
     assert_eq!(result, CheckpointOutcome::Written);
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 2);
@@ -518,9 +518,7 @@ async fn checkpoint_with_newer_hint_reports_written_without_publishing_hint(
         .at_version(1)
         .build(&engine.engine())?;
 
-    let CheckpointResult {
-        outcome: result, ..
-    } = snapshot.checkpoint(&engine.engine(), None)?;
+    let result = snapshot.checkpoint(&engine.engine(), None)?.outcome;
 
     assert_eq!(result, CheckpointOutcome::Written);
     assert!(engine.json.hint_duration.lock().unwrap().is_none());
@@ -638,9 +636,9 @@ async fn checkpoint_retains_successful_sidecar_output_after_write_failure(
 
     let result = snapshot.checkpoint(
         &engine.engine(),
-        Some(&CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-            file_actions_per_sidecar_hint: Some(1),
-        })),
+        &delta_kernel::checkpoint::CheckpointSpec::UseCheckpointPolicy(
+            V2CheckpointOptions::with_sidecars(NonZeroUsize::new(1)),
+        ),
     );
 
     let events = checkpoint_events(&reporter);
@@ -715,15 +713,16 @@ async fn checkpoint_output_includes_writes_before_verification_failure(
     storage.verification_delay = delay;
     storage.verification_error = error;
     storage.fail_verification_at = if sidecars { 2 } else { 1 };
-    let spec = CheckpointSpec::V2(if sidecars {
-        V2CheckpointConfig::WithSidecar {
-            file_actions_per_sidecar_hint: Some(1),
-        }
+    let spec = if sidecars {
+        V2CheckpointOptions::with_sidecars(NonZeroUsize::new(1))
     } else {
-        V2CheckpointConfig::NoSidecar
-    });
+        V2CheckpointOptions::default()
+    };
 
-    let result = snapshot.checkpoint(&engine.engine(), Some(&spec));
+    let result = snapshot.checkpoint(
+        &engine.engine(),
+        &delta_kernel::checkpoint::CheckpointSpec::UseCheckpointPolicy(spec.clone()),
+    );
 
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);

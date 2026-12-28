@@ -6,7 +6,9 @@ use std::time::Duration;
 use strum::{AsRefStr, Display, EnumString, IntoStaticStr};
 
 use super::SelectedCheckpointType;
-use crate::metrics::{CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteStats};
+use crate::metrics::{
+    CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteMode, CheckpointWriteStats,
+};
 use crate::snapshot::SnapshotRef;
 
 /// Construction strategy for [`crate::Snapshot::checkpoint`].
@@ -28,6 +30,24 @@ pub struct V2CheckpointOptions {
     pub sidecars: Option<SidecarOptions>,
     /// Construction strategy for V2 output. Incremental modes require sidecars.
     pub mode: CheckpointMode,
+}
+
+/// Selects the checkpoint format and its construction options.
+#[derive(Debug)]
+pub enum CheckpointSpec {
+    /// Select V2 when supported and required by table policy, otherwise V1.
+    /// All V2 options, including mode, are ignored when policy selects V1.
+    UseCheckpointPolicy(V2CheckpointOptions),
+    /// Request a full V1 checkpoint on a table without V2 support.
+    V1,
+    /// Request a full V2 checkpoint on a table with V2 support.
+    V2(super::V2CheckpointConfig),
+}
+
+impl Default for CheckpointSpec {
+    fn default() -> Self {
+        Self::UseCheckpointPolicy(V2CheckpointOptions::default())
+    }
 }
 
 impl V2CheckpointOptions {
@@ -130,4 +150,20 @@ pub struct CheckpointReport {
     pub output: CheckpointOutputStats,
     /// Final counts and bytes, including inherited content. Positive reuse means incremental.
     pub completed: Option<CheckpointWriteStats>,
+}
+
+impl CheckpointReport {
+    /// Returns the actual write path, or `None` if this call did not complete a new checkpoint.
+    pub fn completed_mode(&self) -> Option<CheckpointWriteMode> {
+        let stats = self.completed.as_ref()?;
+        Some(if self.format? == SelectedCheckpointType::V1 {
+            CheckpointWriteMode::V1
+        } else if !self.uses_sidecars {
+            CheckpointWriteMode::V2WithoutSidecars
+        } else if stats.num_reused_sidecars > 0 {
+            CheckpointWriteMode::V2ReusingEligibleSidecars
+        } else {
+            CheckpointWriteMode::V2WithSidecars
+        })
+    }
 }

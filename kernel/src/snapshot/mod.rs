@@ -26,9 +26,10 @@ use crate::actions::{ADD_NAME, REMOVE_NAME};
 use crate::actions::{CheckpointAction, LastManifestCommit};
 use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA_SCHEMA};
 use crate::checkpoint::{
-    CheckpointInfo, CheckpointOutcome, CheckpointReport, CheckpointResult, CheckpointSpec,
-    CheckpointSummary, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
-    SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
+    CheckpointIneligibility, CheckpointInfo, CheckpointMode, CheckpointOutcome, CheckpointReport,
+    CheckpointResult, CheckpointSpec, CheckpointSummary, CheckpointWriter,
+    DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT, SelectedCheckpointType,
+    ensure_standalone_checkpoint_supported,
 };
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
 #[cfg(feature = "declarative-cdf-in-dev")]
@@ -71,7 +72,7 @@ use crate::table_configuration::{InCommitTimestampEnablement, TableConfiguration
 use crate::table_features::{Operation, TableFeature, physical_to_logical_column_name_and_type};
 #[cfg(feature = "check-constraints-in-dev")]
 use crate::table_properties::CheckConstraint;
-use crate::table_properties::TableProperties;
+use crate::table_properties::{CheckpointPolicy, TableProperties};
 use crate::transaction::{UpdateTableOperation, UpdateTableTransactionBuilder};
 use crate::utils::require;
 use crate::{
@@ -2039,45 +2040,47 @@ impl Snapshot {
 
     /// Writes a checkpoint and returns its publication outcome, snapshot and work statistics.
     ///
-    /// # Parameters
-    /// - `engine`: Engine for data processing and I/O
-    /// - `spec`: Checkpoint format specification. `None` uses the default checkpoint settings
-    ///   (auto-detecting V1/V2 from table features). For V2 checkpoints, the default is to not
-    ///   write sidecar files.
+    /// Pass [`CheckpointSpec::UseCheckpointPolicy`] to honor the table policy and choose a
+    /// construction mode. Existing callers that pass `None` or an explicit format retain
+    /// feature-based full checkpoint selection.
+    ///
+    /// [`CheckpointMode::Full`] reconciles the entire state. [`CheckpointMode::PreferIncremental`]
+    /// continues with a full write if reuse is ineligible and reports the fallback reason.
+    /// [`CheckpointMode::IncrementalOnly`] returns [`CheckpointOutcome::Skipped`] instead,
+    /// including for inline V2 layouts. This may leave unreferenced tail sidecars for cleanup.
+    /// If the snapshot already selects a checkpoint at this version, all modes return
+    /// [`CheckpointOutcome::AlreadyExists`] without writing. Concurrent writers may still race.
+    ///
+    /// # Prototype limits
+    /// Reuse assumes writers preserve file origins on recommits. A writer that reintroduces a
+    /// tombstoned path with a fresh version and no protocol action can evade the reuse check.
+    /// Use [`CheckpointMode::Full`] if this can happen on the table.
     ///
     /// # Errors
-    /// - If Kernel does not support reading or writing the table.
-    /// - If the table has adaptiveMetadata enabled: Kernel does not yet support standalone
-    ///   checkpoints for such tables.
-    /// - If `CheckpointSpec::V2` is used but the table does not support the `v2Checkpoint` feature.
-    /// - If `CheckpointSpec::V1` is used but the table supports `v2Checkpoint` feature. Note: the
-    ///   Delta protocol permits writing V1 checkpoints to such tables; this is a kernel limitation.
-    /// - If `file_actions_per_sidecar_hint` is `Some(0)`.
-    /// - If the checkpoint write fails (e.g. I/O, parquet write). A `FileAlreadyExists` error is
-    ///   not propagated; it returns [`CheckpointOutcome::AlreadyExists`] instead. Note: this
-    ///   also fires on the (unlikely) case of a sidecar UUID filename collision, where
-    ///   it should ideally surface as an error. Tracked in
-    ///   <https://github.com/delta-io/delta-kernel-rs/issues/2503>.
+    /// Returns an error for unsupported tables, unpublished versions, invalid checkpoint data
+    /// or engine failures. Use a multi-threaded executor with the default engine.
     ///
-    /// Note:
-    ///     - It is still possible that an existing checkpoint gets overwritten if that checkpoint
-    ///       was written by a concurrent writer.
-    ///     - This function uses [`crate::ParquetHandler::write_parquet_file`] and
-    ///       [`crate::StorageHandler::head`], which may not be implemented by all engines. If you
-    ///       are using the default engine, make sure to build it with the multi-threaded executor
-    ///       if you want to use this method.
-    ///
-    /// [`CheckpointSpec`]: crate::checkpoint::CheckpointSpec
-    ///
-    /// Note: There is currently no public api for callers to determine whether a table supports V2
-    /// checkpoints directly. Tracked in <https://github.com/delta-io/delta-kernel-rs/issues/2450>.
+    /// # Example
+    /// ```
+    /// # use delta_kernel::{Engine, Result};
+    /// # use delta_kernel::snapshot::SnapshotRef;
+    /// use delta_kernel::checkpoint::{CheckpointMode, CheckpointSpec, V2CheckpointOptions};
+    /// # fn write(snapshot: &SnapshotRef, engine: &dyn Engine) -> Result<SnapshotRef> {
+    /// let spec = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions {
+    ///     mode: CheckpointMode::PreferIncremental,
+    ///     ..V2CheckpointOptions::with_sidecars(None)
+    /// });
+    /// let result = snapshot.checkpoint(engine, &spec)?;
+    /// # Ok(result.snapshot)
+    /// # }
+    /// ```
     #[instrument(
         parent = &self.span,
         name = "snap.checkpoint",
         skip_all,
         fields(report, operation_id = %MetricId::new(), version = self.version(), outcome, mode,
             duration_ns, size_in_bytes, num_add_files, num_remove_files, num_actions, num_sidecars,
-            num_reused_sidecars,
+            num_reused_sidecars, skipped,
             log_tail_input_duration_ns, checkpoint_input_duration_ns, reconciliation_duration_ns,
             stats_transform_duration_ns, output_preparation_duration_ns,
             num_actions_from_log_tail, num_actions_from_checkpoint,
@@ -2085,10 +2088,10 @@ impl Snapshot {
             num_sidecars_written),
         err
     )]
-    pub fn checkpoint(
+    pub fn checkpoint<'a>(
         self: &SnapshotRef,
         engine: &dyn Engine,
-        spec: Option<&CheckpointSpec>,
+        spec: impl Into<Option<&'a CheckpointSpec>>,
     ) -> Result<CheckpointResult> {
         let start = Instant::now();
         let span = tracing::Span::current();
@@ -2103,68 +2106,96 @@ impl Snapshot {
             return Ok(unchanged(CheckpointOutcome::AlreadyExists, report));
         }
         ensure_standalone_checkpoint_supported(self.table_configuration())?;
-        let is_v2 = self
+        let supported = self
             .table_configuration()
             .is_feature_supported(&TableFeature::V2Checkpoint);
-        match spec {
-            Some(CheckpointSpec::V2(cfg)) => {
-                if !is_v2 {
-                    return Err(Error::Kernel(KernelError::checkpoint_write(
-                        "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
-                    )));
-                }
-                if let V2CheckpointConfig::WithSidecar {
-                    file_actions_per_sidecar_hint: Some(0),
-                } = cfg
-                {
-                    return Err(Error::Kernel(KernelError::checkpoint_write(
-                        "file_actions_per_sidecar_hint must be greater than 0",
-                    )));
-                }
+        let (mode, is_v2, hint, max_sidecar_age) = match spec.into() {
+            Some(CheckpointSpec::UseCheckpointPolicy(options)) => {
+                let is_v2 = supported
+                    && self.table_properties().checkpoint_policy == Some(CheckpointPolicy::V2);
+                let hint = options.sidecars.as_ref().filter(|_| is_v2).map(|sidecars| {
+                    sidecars
+                        .file_actions_per_sidecar_hint
+                        .map_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT, |hint| hint.get())
+                });
+                (
+                    if is_v2 {
+                        options.mode
+                    } else {
+                        CheckpointMode::Full
+                    },
+                    is_v2,
+                    hint,
+                    options
+                        .sidecars
+                        .as_ref()
+                        .and_then(|options| options.max_sidecar_age),
+                )
             }
-            Some(CheckpointSpec::V1) if is_v2 => {
-                // TODO: remove this once we support writing V1 checkpoints even if table supports
-                // v2Checkpoint See <https://github.com/delta-io/delta-kernel-rs/issues/2454>.
-                return Err(Error::Kernel(KernelError::unsupported(
-                    "Kernel does not support writing V1 checkpoints when the table supports v2Checkpoint",
-                )));
-            }
-            _ => {}
-        }
-
+            spec => (
+                CheckpointMode::Full,
+                supported,
+                crate::checkpoint::legacy_sidecar_hint(spec, supported)?,
+                None,
+            ),
+        };
         let format = if is_v2 {
             SelectedCheckpointType::V2
         } else {
             SelectedCheckpointType::V1
         };
         report.format = Some(format);
-        let mode = match spec {
-            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar { .. })) => {
-                CheckpointWriteMode::V2WithSidecars
-            }
-            _ if is_v2 => CheckpointWriteMode::V2WithoutSidecars,
-            _ => CheckpointWriteMode::V1,
+        report.uses_sidecars = hint.is_some();
+        let skip = |reason: CheckpointIneligibility, report| {
+            span.record("skipped", reason.as_ref());
+            unchanged(CheckpointOutcome::Skipped(reason), report)
         };
-        report.uses_sidecars = mode == CheckpointWriteMode::V2WithSidecars;
-        span.record("mode", mode.as_ref());
-
+        let write_mode = match hint {
+            Some(_) if mode != CheckpointMode::Full => {
+                CheckpointWriteMode::V2ReusingEligibleSidecars
+            }
+            Some(_) => CheckpointWriteMode::V2WithSidecars,
+            None => {
+                if mode != CheckpointMode::Full {
+                    let reason = CheckpointIneligibility::SidecarsDisabled;
+                    if mode == CheckpointMode::IncrementalOnly {
+                        return Ok(skip(reason, report));
+                    }
+                    report.fallback = Some(reason);
+                }
+                if is_v2 {
+                    CheckpointWriteMode::V2WithoutSidecars
+                } else {
+                    CheckpointWriteMode::V1
+                }
+            }
+        };
+        span.record("mode", write_mode.as_ref());
         let metrics = crate::checkpoint::metrics::CheckpointMetrics::enabled();
         let _metrics_report = metrics.report_on_drop(span.clone());
-        let writer = Arc::clone(self).create_checkpoint_writer(engine)?;
-
-        let write = match spec {
-            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-                file_actions_per_sidecar_hint,
-            })) => {
-                let hint =
-                    file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT);
-                writer.write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone())
+        let writer = CheckpointWriter::try_new_for_format(self.clone(), engine, is_v2)?;
+        let write = match hint {
+            Some(hint) if mode != CheckpointMode::Full => {
+                match writer.write_incremental_checkpoint(
+                    engine,
+                    mode,
+                    hint,
+                    max_sidecar_age,
+                    metrics.clone(),
+                    &mut report,
+                )? {
+                    Ok(info) => Ok(info),
+                    Err(reason) => {
+                        (report.processing, report.output) = metrics.work();
+                        return Ok(skip(reason, report));
+                    }
+                }
             }
-            _ => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
+            Some(hint) => writer.write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone()),
+            None => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
         };
-
         let info = match write {
-            Err(KernelError::FileAlreadyExists(_)) => {
+            Err(KernelError::FileAlreadyExists(_)) if mode == CheckpointMode::Full => {
                 span.record("outcome", CheckpointWriteOutcome::AlreadyExists.as_ref());
                 (report.processing, report.output) = metrics.work();
                 return Ok(unchanged(CheckpointOutcome::AlreadyExists, report));
