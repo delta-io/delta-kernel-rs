@@ -112,3 +112,313 @@ async fn stats_schema_change_falls_back_and_updates_both_snapshot_views() -> cra
     assert_hint_counts(&store, 1).await;
     Ok(())
 }
+
+#[rstest]
+#[case::clustered("clustering", Some(true))]
+#[case::collations_default("collations", None)]
+#[case::preview_json("collations-preview", Some(false))]
+#[case::collations_struct("collations", Some(true))]
+#[case::preview_struct("collations-preview", Some(true))]
+#[tokio::test]
+async fn reuse_preserves_clustering_and_collation_bounds(
+    #[case] feature: &str,
+    #[case] structured: Option<bool>,
+) -> crate::Result<()> {
+    use crate::actions::Metadata;
+    use crate::schema::{ColumnMetadataKey, DataType, MetadataValue, StructField, schema_ref};
+
+    // GIVEN: a clustered or collated string column outside the normal stats projection.
+    let (store, _) = new_in_memory_store();
+    let engine = SyncEngine::new_with_store(store.clone());
+    let clustered = feature == "clustering";
+    let mut field = StructField::not_null("name", DataType::STRING);
+    let bounds = json!({"minValues":{"name":"A"}, "maxValues":{"name":"Z"}});
+    let mut stats = json!({"numRecords":2, "nullCount":{"name":0}});
+    if clustered {
+        stats["minValues"] = bounds["minValues"].clone();
+        stats["maxValues"] = bounds["maxValues"].clone();
+    } else {
+        field = field.with_metadata([(
+            ColumnMetadataKey::Collations.as_ref(),
+            MetadataValue::Other(json!({"name":"ICU.en_US"})),
+        )]);
+        stats["statsWithCollation"] = json!({"ICU.en_US.72":bounds});
+    }
+    let mut configuration = HashMap::from([
+        ("delta.enableRowTracking".into(), "true".into()),
+        ("delta.checkpointPolicy".into(), "v2".into()),
+        ("delta.dataSkippingNumIndexedCols".into(), "0".into()),
+    ]);
+    if let Some(value) = structured {
+        configuration.insert(
+            "delta.checkpoint.writeStatsAsStruct".into(),
+            value.to_string(),
+        );
+    }
+    let metadata = Metadata::try_new(
+        None,
+        None,
+        schema_ref! { (field) },
+        vec![],
+        0,
+        configuration,
+    )?;
+    let protocol = Protocol::try_new_modern(
+        ["v2Checkpoint"],
+        ["v2Checkpoint", "domainMetadata", "rowTracking", feature],
+    )?;
+    let add = |path: &str, id| {
+        Action::Add(Add {
+            path: path.into(),
+            data_change: true,
+            base_row_id: Some(id),
+            stats: Some(stats.to_string()),
+            ..Default::default()
+        })
+    };
+    let mut base = vec![
+        Action::Protocol(protocol),
+        Action::Metadata(metadata),
+        add("A", 0),
+    ];
+    if clustered {
+        base.push(Action::DomainMetadata(DomainMetadata::new(
+            "delta.clustering".into(),
+            json!({"clusteringColumns":[["name"]]}).to_string(),
+        )));
+    }
+    write_commit_to_store(&store, base, 0).await?;
+    Snapshot::builder_for("memory:///")
+        .build(&engine)?
+        .checkpoint(&engine, &sidecar_spec(CheckpointMode::Full, Some(1)))?;
+    let inherited = sidecars(&checkpoint_rows(&store, 0).await.0);
+    assert_eq!(inherited.len(), 1);
+
+    // WHEN: append a file with the same stats and forbid inherited I/O on eligible paths.
+    write_commit_to_store(&store, vec![add("D", 2)], 1).await?;
+    let target = Snapshot::builder_for("memory:///").build(&engine)?;
+    let guarded = guarded_engine(store.clone(), &inherited);
+    let result = target.checkpoint(
+        &guarded,
+        &sidecar_spec(CheckpointMode::PreferIncremental, Some(1)),
+    )?;
+
+    // THEN: both files keep their bounds without opening the inherited sidecar.
+    assert_eq!(result.report.fallback, None);
+    let (root, rows) = checkpoint_rows(&store, 1).await;
+    assert!(inherited.is_subset(&sidecars(&root)));
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        let add = &row["add"];
+        assert_eq!(
+            serde_json::from_str::<Value>(add["stats"].as_str().unwrap()).unwrap(),
+            stats
+        );
+        let parsed = &add["stats_parsed"];
+        if clustered {
+            assert_eq!(parsed["minValues"]["name"], "A");
+        } else if structured == Some(true) {
+            assert_eq!(parsed["statsWithCollation"]["ICU.en_US.72"], bounds);
+        } else {
+            assert!(parsed.is_null());
+        }
+    }
+    assert_hint_counts(&store, 1).await;
+    Ok(())
+}
+
+#[rstest]
+#[case::no_tail_add("txn", None)]
+#[case::same_version("same", None)]
+#[case::different_version("append", Some(CheckpointIneligibility::SchemaMismatch))]
+#[case::late_fallback("remove", Some(CheckpointIneligibility::InheritedFile))]
+#[case::no_tail_add_missing_tag("txn_missing", Some(CheckpointIneligibility::SchemaMismatch))]
+#[case::missing_tag("missing", Some(CheckpointIneligibility::SchemaMismatch))]
+#[case::changed_projection("change", Some(CheckpointIneligibility::SchemaMismatch))]
+#[tokio::test]
+async fn incremental_collation_versions(
+    #[case] scenario: &str,
+    #[case] fallback: Option<CheckpointIneligibility>,
+    #[values(true, false)] write_json: bool,
+    #[values(CheckpointMode::PreferIncremental, CheckpointMode::IncrementalOnly)]
+    mode: CheckpointMode,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::actions::Metadata;
+    use crate::schema::{ColumnMetadataKey, DataType, MetadataValue, StructField, schema_ref};
+
+    // GIVEN: the base has version 72.1 bounds in a structured field.
+    let (store, _) = new_in_memory_store();
+    let engine = SyncEngine::new_with_store(store.clone());
+    let field = StructField::nullable("name", DataType::STRING).with_metadata([(
+        ColumnMetadataKey::Collations.as_ref(),
+        MetadataValue::Other(json!({"name":"ICU.en_US"})),
+    )]);
+    let metadata = Metadata::try_new(
+        None,
+        None,
+        schema_ref! { (field) },
+        vec![],
+        0,
+        HashMap::from([
+            ("delta.enableRowTracking".into(), "true".into()),
+            ("delta.checkpointPolicy".into(), "v2".into()),
+            ("delta.checkpoint.writeStatsAsStruct".into(), "true".into()),
+            (
+                "delta.checkpoint.writeStatsAsJson".into(),
+                write_json.to_string(),
+            ),
+        ]),
+    )?;
+    let protocol = Protocol::try_new_modern(
+        ["v2Checkpoint"],
+        [
+            "v2Checkpoint",
+            "domainMetadata",
+            "rowTracking",
+            "collations",
+        ],
+    )?;
+    let add = |path: &str, id, version: &str| {
+        let stats = json!({
+            "numRecords":1, "nullCount":{"name":0},
+            "statsWithCollation":{(version):{"minValues":{"name":path},"maxValues":{"name":path}}}
+        });
+        Action::Add(Add {
+            path: path.into(),
+            data_change: true,
+            base_row_id: Some(id),
+            stats: Some(stats.to_string()),
+            ..Default::default()
+        })
+    };
+    let base = vec![
+        Action::Protocol(protocol),
+        Action::Metadata(metadata.clone()),
+        add("A", 0, "ICU.en_US.72.1"),
+    ];
+    write_commit_to_store(&store, base, 0).await?;
+    Snapshot::builder_for("memory:///")
+        .build(&engine)?
+        .checkpoint(&engine, &sidecar_spec(CheckpointMode::Full, Some(1)))?;
+    let (mut root, _) = checkpoint_rows(&store, 0).await;
+    let inherited = sidecars(&root);
+    let schema_tag = |rows: &[Value]| {
+        rows.iter()
+            .find_map(|row| row["checkpointMetadata"]["tags"]["sidecarFileSchema"].as_str())
+            .unwrap()
+            .to_owned()
+    };
+    let original = schema_tag(&root);
+    assert!(original.contains("ICU.en_US.72.1"));
+    if matches!(scenario, "missing" | "txn_missing") {
+        let row = root
+            .iter_mut()
+            .find(|row| row["checkpointMetadata"].is_object())
+            .unwrap();
+        let tags = row["checkpointMetadata"]["tags"].as_object_mut().unwrap();
+        tags.remove("sidecarFileSchema");
+        replace_base_root_with_json(&store, &root).await;
+    }
+
+    // WHEN: the tail carries progress, matching collation bounds, or a different version.
+    let tail_version = if matches!(scenario, "same" | "remove") {
+        "ICU.en_US.72.1"
+    } else {
+        "ICU.en_US.73"
+    };
+    let mut tail = vec![txn(1)];
+    let no_tail_add = matches!(scenario, "txn" | "txn_missing");
+    if !no_tail_add {
+        tail.push(add("B", 1, tail_version));
+    }
+    if scenario == "remove" {
+        tail.push(create_remove_action("A"));
+    }
+    if scenario == "change" {
+        tail.push(Action::Metadata(metadata.with_configuration_entry(
+            "delta.checkpoint.writeStatsAsJson",
+            (!write_json).to_string(),
+        )));
+    }
+    write_commit_to_store(&store, tail, 1).await?;
+    let target = Snapshot::builder_for("memory:///").build(&engine)?;
+    let guarded = guarded_engine(store.clone(), &inherited);
+    let writer: &dyn Engine = if fallback.is_none() || mode == CheckpointMode::IncrementalOnly {
+        &guarded
+    } else {
+        &engine
+    };
+    let result = target.checkpoint(writer, &sidecar_spec(mode, Some(1)))?;
+
+    // THEN: strict ineligibility publishes nothing and never reads inherited sidecars.
+    if mode == CheckpointMode::IncrementalOnly
+        && let Some(reason) = fallback
+    {
+        assert_eq!(result.outcome, CheckpointOutcome::Skipped(reason));
+        assert_eq!(result.report.fallback, None);
+        // A root mismatch is discovered only after writing the tail sidecar.
+        assert_eq!(
+            result.report.output.num_sidecars_written,
+            u64::from(!no_tail_add && scenario != "remove")
+        );
+        assert_unpublished(&store, 1, 0).await;
+        return Ok(());
+    }
+
+    // THEN: differing schemas force full replay; matching schemas preserve inherited files.
+    assert_eq!(result.outcome, CheckpointOutcome::Written);
+    assert_eq!(result.report.fallback, fallback);
+    if fallback.is_none() {
+        assert_eq!(
+            result.report.processing.num_actions_from_checkpoint,
+            root.len() as u64
+        );
+    }
+    let (root, rows) = checkpoint_rows(&store, 1).await;
+    assert_eq!(
+        sidecars(&root).intersection(&inherited).count(),
+        usize::from(fallback.is_none())
+    );
+    assert!(root.iter().any(|r| r["txn"]["version"] == 1));
+    let pinned = no_tail_add || matches!(scenario, "same" | "remove");
+    let schema = schema_tag(&root);
+    assert_eq!(schema.contains("ICU.en_US.73"), !pinned);
+    if pinned {
+        assert_eq!(schema, original);
+    }
+    let mut paths = Vec::new();
+    for row in rows {
+        let Some(add) = row.get("add") else {
+            assert_eq!(scenario, "remove");
+            assert_eq!(row["remove"]["path"], "A");
+            continue;
+        };
+        let path = add["path"].as_str().unwrap();
+        paths.push(path.to_owned());
+        let id = if path == "A" {
+            "ICU.en_US.72.1"
+        } else {
+            tail_version
+        };
+        let typed = &add["stats_parsed"]["statsWithCollation"];
+        if schema.contains(id) {
+            assert_eq!(typed[id]["minValues"]["name"], path);
+        } else {
+            assert!(typed["ICU.en_US.72.1"].is_null() && typed["ICU.en_US.73"].is_null());
+        }
+        if write_json != (scenario == "change") {
+            let stats: Value = serde_json::from_str(add["stats"].as_str().unwrap())?;
+            assert_eq!(stats["statsWithCollation"][id]["maxValues"]["name"], path);
+        } else {
+            assert!(add["stats"].is_null());
+        }
+    }
+    paths.sort();
+    match scenario {
+        "txn" | "txn_missing" => assert_eq!(paths, ["A"]),
+        "remove" => assert_eq!(paths, ["B"]),
+        _ => assert_eq!(paths, ["A", "B"]),
+    }
+    assert_hint_counts(&store, 1).await;
+    Ok(())
+}
