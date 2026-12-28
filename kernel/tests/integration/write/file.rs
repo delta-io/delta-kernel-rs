@@ -11,7 +11,7 @@ use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
 use delta_kernel::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, Int64Type, Schema as ArrowSchema,
 };
-use delta_kernel::checkpoint::CheckpointSpec;
+use delta_kernel::checkpoint::V2CheckpointOptions;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::{FileGroup, file_groups};
@@ -730,7 +730,7 @@ fn scan_file_count(
 async fn write_file_skipping_table<M: TransactionTestHelper>(
     helper: &M,
     properties: &[(&str, &str)],
-    checkpoint: Option<CheckpointSpec>,
+    checkpoint: Option<V2CheckpointOptions>,
 ) -> Result<
     (
         tempfile::TempDir,
@@ -766,7 +766,10 @@ async fn write_file_skipping_table<M: TransactionTestHelper>(
     let mut snapshot =
         write_batch_to_table(helper, &snapshot, engine.as_ref(), batch, HashMap::new()).await?;
     if let Some(spec) = checkpoint {
-        snapshot.checkpoint(engine.as_ref(), Some(&spec))?;
+        snapshot.checkpoint(
+            engine.as_ref(),
+            &delta_kernel::checkpoint::CheckpointSpec::UseCheckpointPolicy(spec.clone()),
+        )?;
         snapshot = Snapshot::builder_for(snapshot.table_root().clone()).build(engine.as_ref())?;
     }
     Ok((tmp_dir, engine, snapshot))
@@ -851,7 +854,7 @@ async fn test_predicate_on_file_sub_field_skips_files(
         ("delta.checkpoint.writeStatsAsStruct", "true"),
         ("delta.checkpoint.writeStatsAsJson", "false"),
     ];
-    let checkpoint = checkpoint.then_some(CheckpointSpec::V1);
+    let checkpoint = checkpoint.then_some(V2CheckpointOptions::default());
     let (_tmp_dir, engine, snapshot) =
         write_file_skipping_table(&helper, &properties, checkpoint).await?;
     let files = scan_file_count(&snapshot, engine.as_ref(), predicate.clone())?;

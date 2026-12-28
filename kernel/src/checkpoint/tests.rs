@@ -19,12 +19,12 @@ use crate::arrow::array::{
 };
 use crate::arrow::datatypes::{DataType, Field, Schema};
 use crate::arrow::json::writer::{JsonArray, WriterBuilder};
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::checkpoint::CheckpointMode;
 use crate::checkpoint::{
-    CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointWriter, LastCheckpointHintStats,
+    CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointWriter, LastCheckpointHintStats, V2CheckpointOptions,
     create_last_checkpoint_data,
 };
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use crate::committer::FileSystemCommitter;
 use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
@@ -824,11 +824,11 @@ async fn test_no_checkpoint_on_unpublished_snapshot() -> Result<()> {
 #[tokio::test]
 async fn test_no_standalone_checkpoint_on_adaptive_metadata_table(
     #[values(
-        None,
-        Some(CheckpointSpec::V1),
-        Some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar))
+        CheckpointMode::Full,
+        CheckpointMode::PreferIncremental,
+        CheckpointMode::IncrementalOnly
     )]
-    spec: Option<CheckpointSpec>,
+    mode: CheckpointMode,
 ) -> Result<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
@@ -847,7 +847,18 @@ async fn test_no_standalone_checkpoint_on_adaptive_metadata_table(
     let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
     let message =
         "Standalone checkpoints are not yet supported for tables with adaptiveMetadata enabled";
-    assert_result_error_with_message(snapshot.checkpoint(&engine, spec.as_ref()), message);
+    assert_result_error_with_message(
+        snapshot.checkpoint(
+            &engine,
+            &delta_kernel::checkpoint::CheckpointSpec::UseCheckpointPolicy(
+                delta_kernel::checkpoint::V2CheckpointOptions {
+                    mode: mode,
+                    ..Default::default()
+                },
+            ),
+        ),
+        message,
+    );
     assert_result_error_with_message(snapshot.create_checkpoint_writer(&engine), message);
     Ok(())
 }
@@ -1587,11 +1598,9 @@ async fn full_sidecar_checkpoint_counts_only_retained_removes(
         .build(&engine)?
         .checkpoint(
             &engine,
-            Some(&crate::checkpoint::CheckpointSpec::V2(
-                crate::checkpoint::V2CheckpointConfig::WithSidecar {
-                    file_actions_per_sidecar_hint: Some(1),
-                },
-            )),
+            &crate::checkpoint::CheckpointSpec::UseCheckpointPolicy(
+                V2CheckpointOptions::with_sidecars(std::num::NonZeroUsize::new(1)),
+            ),
         )?;
 
     // THEN: the root describes the retained file actions and their physical layout.

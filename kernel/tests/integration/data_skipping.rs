@@ -16,7 +16,7 @@ use std::sync::Arc;
 use delta_kernel::arrow::array::{Array, BooleanArray, Int64Array, RecordBatch, StructArray};
 use delta_kernel::arrow::compute::filter_record_batch;
 use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
-use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+use delta_kernel::checkpoint::V2CheckpointOptions;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::expressions::{
@@ -915,7 +915,7 @@ async fn scan_with_replace_table_schema_change(
     let txn = helper.build_txn(
         create_table(&table_path, old_schema, "Test/1.0", true)
             .with_data_layout(DataLayout::partitioned(["part"]))
-            .with_table_properties([("delta.feature.v2Checkpoint", "supported")]),
+            .with_table_properties([("delta.checkpointPolicy", "v2")]),
         engine.as_ref(),
     )?;
     helper
@@ -965,10 +965,11 @@ async fn scan_with_replace_table_schema_change(
 
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     if checkpoint_old_add {
-        let checkpoint_spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-            file_actions_per_sidecar_hint: Some(1),
-        });
-        snapshot.checkpoint(engine.as_ref(), Some(&checkpoint_spec))?;
+        let checkpoint_spec = V2CheckpointOptions::with_sidecars(std::num::NonZeroUsize::new(1));
+        snapshot.checkpoint(
+            engine.as_ref(),
+            &delta_kernel::checkpoint::CheckpointSpec::UseCheckpointPolicy(checkpoint_spec.clone()),
+        )?;
     }
 
     // Commit 3 replaces the table metadata and removes the addFiles.

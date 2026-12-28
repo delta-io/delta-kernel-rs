@@ -9,7 +9,7 @@ use super::action_set::ActionSet;
 use super::*;
 use crate::actions::{DomainMetadata, SetTransaction, get_all_actions_schema};
 use crate::arrow::compute::{concat_batches, filter_record_batch, is_not_null};
-use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+use crate::checkpoint::V2CheckpointOptions;
 use crate::engine::arrow_conversion::TryIntoArrow;
 use crate::engine::sync::SyncEngine;
 use crate::expressions::{col, lit};
@@ -42,19 +42,20 @@ async fn replay_selects_latest_action_without_retention(
     #[values(None, Some(2), Some(4))] remove_version: Option<u64>,
     #[values(
         None,
-        Some(CheckpointSpec::V1),
-        Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-            file_actions_per_sidecar_hint: Some(1),
-        }))
+        Some(V2CheckpointOptions::default()),
+        Some(V2CheckpointOptions::with_sidecars(std::num::NonZeroUsize::new(1)))
     )]
-    checkpoint: Option<CheckpointSpec>,
+    checkpoint: Option<V2CheckpointOptions>,
 ) -> Result<()> {
     // Given: checkpoint and commit actions with independent identities and optional tombstones.
     let engine = SyncEngine::new();
     let mut table = LocalMockTable::new();
     let table_root = Url::from_directory_path(table.table_root()).unwrap();
     let mut features = vec![TableFeature::DomainMetadata];
-    if matches!(checkpoint, Some(CheckpointSpec::V2(_))) {
+    let v2 = checkpoint
+        .as_ref()
+        .is_some_and(|options| options.sidecars.is_some());
+    if v2 {
         features.push(TableFeature::V2Checkpoint);
     }
     let mut protocol = MockProtocolBuilder::new().with_features(&features).build();
@@ -82,15 +83,27 @@ async fn replay_selects_latest_action_without_retention(
         ];
         if version != 3 {
             metadata = metadata.with_configuration_entry("test", configuration);
-            actions.push(Action::Metadata(metadata.clone()));
+            if version == 2 && v2 {
+                actions.push(Action::Metadata(
+                    metadata
+                        .clone()
+                        .with_configuration_entry("delta.checkpointPolicy", "v2"),
+                ));
+            } else {
+                actions.push(Action::Metadata(metadata.clone()));
+            }
         }
         if remove_version == Some(version) {
             actions.push(create_remove_action(path));
         }
         table.commit(actions).await;
-        if version == 3 && checkpoint.is_some() {
-            build_snapshot!(VersionTarget::Latest, &table_root, &engine)
-                .checkpoint(&engine, checkpoint.as_ref())?;
+        if version == 3
+            && let Some(options) = &checkpoint
+        {
+            build_snapshot!(VersionTarget::Latest, &table_root, &engine).checkpoint(
+                &engine,
+                &crate::checkpoint::CheckpointSpec::UseCheckpointPolicy(options.clone()),
+            )?;
         }
     }
     features.push(TableFeature::ChangeDataFeed);
@@ -195,7 +208,7 @@ async fn replay_selects_latest_action_without_retention(
 +------------------------+---------+
 | {test: 4}              | 4       |
 +------------------------+---------+"#.to_string()),
-        ("protocol", &["protocol.writerFeatures"][..], if matches!(checkpoint, Some(CheckpointSpec::V2(_))) {
+        ("protocol", &["protocol.writerFeatures"][..], if v2 {
             r#"+------------------------------------------------+---------+
 | protocol.writerFeatures                        | version |
 +------------------------------------------------+---------+
