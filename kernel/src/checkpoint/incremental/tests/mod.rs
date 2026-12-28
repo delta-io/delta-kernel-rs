@@ -1,3 +1,4 @@
+mod admission;
 mod base;
 mod eligibility;
 mod metrics;
@@ -14,7 +15,7 @@ use url::Url;
 
 use super::SIDECAR_REUSE_WINDOW_MS;
 use super::eligibility::SidecarReuseTailValidator;
-use crate::actions::{CommitInfo, Protocol, SetTransaction};
+use crate::actions::{CommitInfo, Protocol, Remove, SetTransaction};
 use crate::checkpoint::tests::{
     create_metadata_action_with_config, new_in_memory_store, parquet_rows,
     write_commit_to_store as write_actions_to_store, write_crc_to_store,
@@ -26,6 +27,7 @@ use crate::engine::DelegatingEngine;
 use crate::engine::sync::SyncEngine;
 use crate::engine_data::FilteredEngineData;
 use crate::log_replay::ActionsBatch;
+use crate::metrics::CheckpointWriteMode;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
