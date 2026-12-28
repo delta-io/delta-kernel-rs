@@ -2,6 +2,7 @@ mod admission;
 mod base;
 mod eligibility;
 mod metrics;
+mod reconciliation;
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -15,7 +16,7 @@ use url::Url;
 
 use super::SIDECAR_REUSE_WINDOW_MS;
 use super::eligibility::SidecarReuseTailValidator;
-use crate::actions::{CommitInfo, Protocol, Remove, SetTransaction};
+use crate::actions::{Add, CommitInfo, Protocol, Remove, SetTransaction};
 use crate::checkpoint::tests::{
     create_metadata_action_with_config, new_in_memory_store, parquet_rows,
     write_commit_to_store as write_actions_to_store, write_crc_to_store,
