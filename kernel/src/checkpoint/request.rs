@@ -7,6 +7,7 @@ use strum::{AsRefStr, Display, EnumString, IntoStaticStr};
 
 use super::SelectedCheckpointType;
 use crate::metrics::{CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteStats};
+use crate::snapshot::SnapshotRef;
 
 /// Construction strategy for [`crate::Snapshot::checkpoint`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -57,6 +58,17 @@ pub struct SidecarOptions {
     pub max_sidecar_age: Option<Duration>,
 }
 
+/// Publication outcome of a checkpoint attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointOutcome {
+    /// A new checkpoint was published.
+    Written,
+    /// The target version already has a checkpoint.
+    AlreadyExists,
+    /// [`CheckpointMode::IncrementalOnly`] could not reuse the base.
+    Skipped(CheckpointIneligibility),
+}
+
 /// Reason a request could not reuse the selected base. The snake_case names are metric labels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, AsRefStr, Display, EnumString, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
@@ -88,6 +100,17 @@ pub enum CheckpointIneligibility {
     IncompleteSummary,
     /// The base lacks a matching sidecar schema.
     SchemaMismatch,
+}
+
+/// Result of a checkpoint attempt. Only completed writes have final content statistics.
+#[derive(Debug)]
+pub struct CheckpointResult {
+    /// Whether this call published a checkpoint.
+    pub outcome: CheckpointOutcome,
+    /// Updated snapshot on success, or the original snapshot if skipped or already checkpointed.
+    pub snapshot: SnapshotRef,
+    /// Reuse decision and work performed during this call.
+    pub report: CheckpointReport,
 }
 
 /// Separates incurred work from the contents of a completed checkpoint.

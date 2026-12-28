@@ -1686,6 +1686,7 @@ mod tests {
                     num_remove_files: removes,
                     num_actions: actions,
                     num_sidecars: sidecars,
+                    num_reused_sidecars: 0,
                 },
             },
             mode,

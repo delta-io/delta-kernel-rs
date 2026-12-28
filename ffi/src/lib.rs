@@ -17,7 +17,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use delta_kernel::actions::Protocol;
-use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+use delta_kernel::checkpoint::{CheckpointOutcome, CheckpointSpec, V2CheckpointConfig};
 use delta_kernel::history_manager::{
     CommitAt, HistoryCommitType, first_version_after as kernel_first_version_after,
     get_earliest_commit as kernel_get_earliest_commit,
@@ -26,7 +26,7 @@ use delta_kernel::history_manager::{
 #[cfg(feature = "default-engine-base")]
 use delta_kernel::object_store::ObjectStore;
 use delta_kernel::schema::Schema;
-use delta_kernel::snapshot::{CheckpointWriteResult, LogSegmentStats, Snapshot, SnapshotRef};
+use delta_kernel::snapshot::{LogSegmentStats, Snapshot, SnapshotRef};
 use delta_kernel::{Engine, EngineData, FileStats, KernelResult, Version};
 use delta_kernel_ffi_macros::handle_descriptor;
 use tracing::trace;
@@ -1371,10 +1371,11 @@ pub enum FfiCheckpointWriteResult {
 }
 
 impl FfiCheckpointWriteResult {
-    fn from_kernel(result: CheckpointWriteResult, snapshot: SnapshotRef) -> Self {
+    fn from_kernel(result: CheckpointOutcome, snapshot: SnapshotRef) -> Self {
         match result {
-            CheckpointWriteResult::Written => Self::Written(snapshot.into()),
-            CheckpointWriteResult::AlreadyExists => Self::AlreadyExists(snapshot.into()),
+            CheckpointOutcome::Written => Self::Written(snapshot.into()),
+            CheckpointOutcome::AlreadyExists => Self::AlreadyExists(snapshot.into()),
+            CheckpointOutcome::Skipped(_) => unreachable!("FFI always requests full construction"),
         }
     }
 }
@@ -1463,7 +1464,7 @@ pub unsafe extern "C" fn checkpoint_snapshot(
         let kernel_spec = spec.map(|s| s.to_kernel());
         snapshot_ref
             .checkpoint(engine_ref.engine().as_ref(), kernel_spec.as_ref())
-            .map(|(result, updated)| FfiCheckpointWriteResult::from_kernel(result, updated))
+            .map(|result| FfiCheckpointWriteResult::from_kernel(result.outcome, result.snapshot))
     });
     unsafe { result.into_extern_result(&engine.as_ref()) }
 }

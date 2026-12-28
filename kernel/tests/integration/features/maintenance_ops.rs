@@ -4,12 +4,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use delta_kernel::Snapshot;
-use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+use delta_kernel::checkpoint::{
+    CheckpointOutcome, CheckpointResult, CheckpointSpec, V2CheckpointConfig,
+};
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::metrics::{ChecksumWriteResolutionMode, MetricEvent};
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::schema::schema_ref;
-use delta_kernel::snapshot::{CheckpointWriteResult, ChecksumWriteResult};
+use delta_kernel::snapshot::ChecksumWriteResult;
 use delta_kernel::transaction::create_table::create_table;
 use rstest::rstest;
 use serde_json::json;
@@ -49,7 +51,7 @@ async fn test_checkpoint_and_checksum_return_updated_snapshots(
     assert!(seg.listed.latest_crc_file.is_none());
 
     // ===== WHEN: we checkpoint =====
-    let (_, snapshot_w_ckpt) = snapshot.checkpoint(engine.as_ref(), None)?;
+    let snapshot_w_ckpt = snapshot.checkpoint(engine.as_ref(), None)?.snapshot;
     let seg = snapshot_w_ckpt.log_segment();
 
     // ===== THEN =====
@@ -104,12 +106,20 @@ async fn test_checkpoint_already_exists(
     let snapshot = committed.post_commit_snapshot().unwrap();
 
     // First checkpoint writes successfully
-    let (result, snapshot_w_ckpt) = snapshot.checkpoint(engine.as_ref(), None)?;
-    assert_eq!(result, CheckpointWriteResult::Written);
+    let CheckpointResult {
+        outcome: result,
+        snapshot: snapshot_w_ckpt,
+        ..
+    } = snapshot.checkpoint(engine.as_ref(), None)?;
+    assert_eq!(result, CheckpointOutcome::Written);
 
     // Calling checkpoint again on the returned snapshot detects the existing checkpoint
-    let (result, unchanged) = snapshot_w_ckpt.checkpoint(engine.as_ref(), None)?;
-    assert_eq!(result, CheckpointWriteResult::AlreadyExists);
+    let CheckpointResult {
+        outcome: result,
+        snapshot: unchanged,
+        ..
+    } = snapshot_w_ckpt.checkpoint(engine.as_ref(), None)?;
+    assert_eq!(result, CheckpointOutcome::AlreadyExists);
     assert_eq!(unchanged.version(), snapshot_w_ckpt.version());
 
     // A fresh snapshot loaded from storage also returns AlreadyExists
@@ -118,8 +128,10 @@ async fn test_checkpoint_already_exists(
         fresh.log_segment().checkpoint_version,
         Some(snapshot.version())
     );
-    let (result, _) = fresh.checkpoint(engine.as_ref(), None)?;
-    assert_eq!(result, CheckpointWriteResult::AlreadyExists);
+    let CheckpointResult {
+        outcome: result, ..
+    } = fresh.checkpoint(engine.as_ref(), None)?;
+    assert_eq!(result, CheckpointOutcome::AlreadyExists);
 
     Ok(())
 }

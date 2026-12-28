@@ -572,6 +572,7 @@ mod tests {
     use crate::actions::Protocol;
     use crate::arrow::array::StringArray;
     use crate::arrow::record_batch::RecordBatch;
+    use crate::checkpoint::{CheckpointOutcome, CheckpointResult};
     use crate::commit_range::CommitRange;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
@@ -584,7 +585,7 @@ mod tests {
     use crate::parquet::arrow::ArrowWriter;
     use crate::path::LogPathFileType;
     use crate::schema::schema;
-    use crate::snapshot::{CheckpointWriteResult, commit};
+    use crate::snapshot::commit;
     use crate::unit_test_utils::{
         Action, CapturingReporter, install_thread_local_metrics_reporter, serialize_actions,
         string_array_to_engine_data,
@@ -1232,10 +1233,14 @@ mod tests {
 
         // ===== WHEN =====
         // Writing a checkpoint produces a reduced snapshot rooted at that checkpoint.
-        let (result, checkpointed) = snapshot.checkpoint(ctx.engine.as_ref(), None)?;
+        let CheckpointResult {
+            outcome: result,
+            snapshot: checkpointed,
+            ..
+        } = snapshot.checkpoint(ctx.engine.as_ref(), None)?;
 
         // ===== THEN =====
-        assert_eq!(result, CheckpointWriteResult::Written);
+        assert_eq!(result, CheckpointOutcome::Written);
         assert!(!checkpointed.skipped_new_checkpoints());
 
         let logging = LoggingTest::new();

@@ -235,7 +235,10 @@ mod tests {
         let spec = sidecars.then_some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
             file_actions_per_sidecar_hint: Some(1),
         }));
-        let (_, checkpointed) = snapshot.checkpoint(&engine, spec.as_ref()).unwrap();
+        let checkpointed = snapshot
+            .checkpoint(&engine, spec.as_ref())
+            .unwrap()
+            .snapshot;
         // Then the writer's type is available without checkpoint discovery.
         assert_eq!(
             checkpointed.reader().get_checkpoint_type(&no_io).unwrap(),

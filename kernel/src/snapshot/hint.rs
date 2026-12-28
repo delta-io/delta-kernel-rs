@@ -2576,7 +2576,7 @@ mod tests {
             .with_max_catalog_version(0)
             .build(engine.as_ref())?
             .checkpoint(engine.as_ref(), None)?
-            .1;
+            .snapshot;
         add_commit(
             &table_root,
             store.as_ref(),

@@ -1650,7 +1650,7 @@ pub(super) mod tests {
                 .with_max_catalog_version(0)
                 .build(engine.as_ref())?;
             let base = if checkpointed {
-                base.checkpoint(engine.as_ref(), None)?.1
+                base.checkpoint(engine.as_ref(), None)?.snapshot
             } else {
                 base
             };

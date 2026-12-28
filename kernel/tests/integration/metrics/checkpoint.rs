@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+use delta_kernel::checkpoint::{
+    CheckpointOutcome, CheckpointResult, CheckpointSpec, V2CheckpointConfig,
+};
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::DelegatingEngine;
 use delta_kernel::expressions::PredicateRef;
@@ -17,7 +19,6 @@ use delta_kernel::metrics::{
 use delta_kernel::object_store::ObjectStoreExt;
 use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use delta_kernel::schema::SchemaRef;
-use delta_kernel::snapshot::CheckpointWriteResult;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::{
     Engine, EngineData, FileDataReadResultIterator, FileMeta, FileSize, FileSlice,
@@ -98,9 +99,13 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
         .commit(transaction, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
 
-    let (result, checkpointed) = snapshot.checkpoint(engine.as_ref(), spec.as_ref())?;
+    let CheckpointResult {
+        outcome: result,
+        snapshot: checkpointed,
+        ..
+    } = snapshot.checkpoint(engine.as_ref(), spec.as_ref())?;
 
-    assert_eq!(result, CheckpointWriteResult::Written);
+    assert_eq!(result, CheckpointOutcome::Written);
     assert_eq!(checkpointed.version(), snapshot.version());
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);
@@ -182,8 +187,12 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
     assert_eq!(event.output_stats.bytes_written, bytes_written);
     assert_eq!(stats.num_actions, num_actions);
 
-    let (result, unchanged) = checkpointed.checkpoint(engine.as_ref(), spec.as_ref())?;
-    assert_eq!(result, CheckpointWriteResult::AlreadyExists);
+    let CheckpointResult {
+        outcome: result,
+        snapshot: unchanged,
+        ..
+    } = checkpointed.checkpoint(engine.as_ref(), spec.as_ref())?;
+    assert_eq!(result, CheckpointOutcome::AlreadyExists);
     assert!(Arc::ptr_eq(&unchanged, &checkpointed));
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 2);
@@ -211,13 +220,15 @@ async fn sidecar_mode_with_no_file_actions_reports_zero_sidecars(
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let engine = checkpoint_engine(&table, 1);
     let snapshot = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
-    let (result, _checkpointed) = snapshot.checkpoint(
+    let CheckpointResult {
+        outcome: result, ..
+    } = snapshot.checkpoint(
         engine.as_ref(),
         Some(&CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
             file_actions_per_sidecar_hint: Some(1),
         })),
     )?;
-    assert_eq!(result, CheckpointWriteResult::Written);
+    assert_eq!(result, CheckpointOutcome::Written);
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);
     let MetricEvent::CheckpointWriteSuccess(event) = &events[0] else {
@@ -318,7 +329,7 @@ async fn checkpoint_duration_includes_data_writes_and_excludes_hint_writes(
             &event.output_stats,
         )
     } else {
-        assert_eq!(result?.0, CheckpointWriteResult::Written);
+        assert_eq!(result?.outcome, CheckpointOutcome::Written);
         let MetricEvent::CheckpointWriteSuccess(event) = &events[0] else {
             panic!("expected CheckpointWriteSuccess");
         };
@@ -388,7 +399,7 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
     assert_eq!(events.len(), 1);
     let (processing, output, duration, operation_id) = match &events[0] {
         MetricEvent::CheckpointWriteSuccess(event) if !fail_setup && fail_after.is_none() => {
-            assert_eq!(result?.0, CheckpointWriteResult::Written);
+            assert_eq!(result?.outcome, CheckpointOutcome::Written);
             assert_eq!(event.processing_stats.num_actions_from_log_tail, 5);
             (
                 &event.processing_stats,
@@ -423,8 +434,10 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
     );
 
     // Reuse the snapshot for a fresh attempt to detect state leaking across calls.
-    let (result, _) = snapshot.checkpoint(engine.inner.as_ref(), Some(&spec))?;
-    assert_eq!(result, CheckpointWriteResult::Written);
+    let CheckpointResult {
+        outcome: result, ..
+    } = snapshot.checkpoint(engine.inner.as_ref(), Some(&spec))?;
+    assert_eq!(result, CheckpointOutcome::Written);
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 2);
     let MetricEvent::CheckpointWriteSuccess(event) = &events[1] else {
@@ -470,7 +483,7 @@ async fn checkpoint_write_errors_preserve_mode_and_duration(
             (event.mode, event.duration)
         }
         InjectedWriteError::AlreadyExists => {
-            assert_eq!(result?.0, CheckpointWriteResult::AlreadyExists);
+            assert_eq!(result?.outcome, CheckpointOutcome::AlreadyExists);
             let MetricEvent::CheckpointWriteSuccess(event) = &events[0] else {
                 panic!("expected CheckpointWriteSuccess");
             };
@@ -505,9 +518,11 @@ async fn checkpoint_with_newer_hint_reports_written_without_publishing_hint(
         .at_version(1)
         .build(&engine.engine())?;
 
-    let (result, _checkpointed) = snapshot.checkpoint(&engine.engine(), None)?;
+    let CheckpointResult {
+        outcome: result, ..
+    } = snapshot.checkpoint(&engine.engine(), None)?;
 
-    assert_eq!(result, CheckpointWriteResult::Written);
+    assert_eq!(result, CheckpointOutcome::Written);
     assert!(engine.json.hint_duration.lock().unwrap().is_none());
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);
@@ -568,7 +583,7 @@ async fn previous_checkpoint_input_timing_includes_setup_and_pulls(
     let (processing, output, duration) = match &events[0] {
         MetricEvent::CheckpointWriteSuccess(event) => {
             assert!(!fail_setup && fail_after.is_none());
-            assert_eq!(result?.0, CheckpointWriteResult::Written);
+            assert_eq!(result?.outcome, CheckpointOutcome::Written);
             assert_eq!(event.processing_stats.num_actions_from_log_tail, 2);
             assert_eq!(
                 event.processing_stats.num_actions_from_checkpoint,
@@ -636,7 +651,7 @@ async fn checkpoint_retains_successful_sidecar_output_after_write_failure(
             (&event.processing_stats, &event.output_stats, event.duration)
         }
         (MetricEvent::CheckpointWriteSuccess(event), InjectedWriteError::AlreadyExists) => {
-            assert_eq!(result?.0, CheckpointWriteResult::AlreadyExists);
+            assert_eq!(result?.outcome, CheckpointOutcome::AlreadyExists);
             assert_eq!(event.outcome, CheckpointWriteOutcome::AlreadyExists);
             (&event.processing_stats, &event.output_stats, event.duration)
         }
@@ -724,7 +739,7 @@ async fn checkpoint_output_includes_writes_before_verification_failure(
         }
         MetricEvent::CheckpointWriteSuccess(event) => {
             assert!(error.is_none());
-            assert_eq!(result?.0, CheckpointWriteResult::Written);
+            assert_eq!(result?.outcome, CheckpointOutcome::Written);
             (&event.processing_stats, &event.output_stats, event.duration)
         }
         event => panic!("unexpected checkpoint event: {event:?}"),
@@ -792,7 +807,7 @@ async fn json_checkpoint_input_is_accounted_by_source_role(
     let (processing, output, duration) = match &events[0] {
         MetricEvent::CheckpointWriteSuccess(event) => {
             assert!(!fail_setup);
-            assert_eq!(result?.0, CheckpointWriteResult::Written);
+            assert_eq!(result?.outcome, CheckpointOutcome::Written);
             assert!(event.processing_stats.num_actions_from_log_tail > 0);
             assert!(event.processing_stats.num_actions_from_checkpoint > 0);
             (&event.processing_stats, &event.output_stats, event.duration)

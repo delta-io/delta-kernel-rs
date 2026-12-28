@@ -876,7 +876,9 @@ async fn test_write_checksum_preserves_stats_across_metadata_only_commits(
     .await?;
     match root {
         WriteRoot::CheckpointWithTail => {
-            snap = snap.checkpoint(engine.as_ref(), checkpoint.as_ref())?.1;
+            snap = snap
+                .checkpoint(engine.as_ref(), checkpoint.as_ref())?
+                .snapshot;
         }
         WriteRoot::StaleCrcIncrementalBuild | WriteRoot::StaleCrcNonIncrementalBuild => {
             snap.write_checksum(engine.as_ref())?;
@@ -1043,7 +1045,7 @@ async fn test_write_checksum_resolves_correct_crc_from_each_root(
         if checkpoint_or_crc_version == Some(v) {
             match root {
                 WriteRoot::CheckpointNoTail | WriteRoot::CheckpointWithTail => {
-                    snap = snap.checkpoint(engine.as_ref(), None)?.1;
+                    snap = snap.checkpoint(engine.as_ref(), None)?.snapshot;
                 }
                 WriteRoot::StaleCrcIncrementalBuild | WriteRoot::StaleCrcNonIncrementalBuild => {
                     snap.write_checksum(engine.as_ref())?;
@@ -1202,7 +1204,7 @@ async fn test_write_checksum_after_checkpoint_with_stale_base_resolves_from_chec
     // the v1 commit.
     let snap1 = Snapshot::builder_for(table_path).build(engine.as_ref())?;
     assert!(snap1.crc_at_version().is_none());
-    let (_, checkpointed) = snap1.checkpoint(engine.as_ref(), None)?;
+    let checkpointed = snap1.checkpoint(engine.as_ref(), None)?.snapshot;
     assert_eq!(checkpointed.log_segment().checkpoint_version, Some(1));
 
     // Resolution must not trip the below-checkpoint base on the emptied commit tail.
@@ -1358,7 +1360,7 @@ async fn test_write_checksum_from_checkpoint_ict_enabled_but_commit_unreadable_p
         vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
     )
     .await?;
-    let (_, snap) = snap.checkpoint(engine.as_ref(), None)?;
+    let snap = snap.checkpoint(engine.as_ref(), None)?.snapshot;
     let checkpoint_version = snap.version();
 
     // Corrupt v_end's commit file so its ICT can't be read (the snapshot still loads from the
@@ -1558,7 +1560,7 @@ async fn test_write_checksum_rejects_file_actions_with_unsafe_operation(
     )
     .await?;
     if with_checkpoint {
-        snap = snap.checkpoint(engine.as_ref(), None)?.1;
+        snap = snap.checkpoint(engine.as_ref(), None)?.snapshot;
     }
     let (result, _) = insert_data_with_in(
         &helper,
@@ -2968,7 +2970,7 @@ async fn test_stale_crc_fresh_build_advance_matrix(
     for v in 2..=CHECKPOINT_VERSION {
         snap = commit_with_dm_and_txn(&helper, snap, &engine, v).await?;
     }
-    snap = snap.checkpoint(engine.as_ref(), None)?.1;
+    snap = snap.checkpoint(engine.as_ref(), None)?.snapshot;
 
     // === Step 3: Commit up to LATEST_VERSION, writing the CRC at its target version. ===
     //
@@ -3204,7 +3206,7 @@ async fn setup_stale_crc_dm_table<E: TaskExecutor>(
         .await?;
 
         if v == 10 {
-            snap = snap.checkpoint(engine.as_ref(), None)?.1;
+            snap = snap.checkpoint(engine.as_ref(), None)?.snapshot;
         }
         if v == 15 {
             snap.write_checksum(engine.as_ref())?;
@@ -3373,7 +3375,7 @@ async fn setup_stale_crc_txn_table<E: TaskExecutor>(
         .await?;
 
         if v == 10 {
-            snap = snap.checkpoint(engine.as_ref(), None)?.1;
+            snap = snap.checkpoint(engine.as_ref(), None)?.snapshot;
         }
         if v == 15 {
             snap.write_checksum(engine.as_ref())?;

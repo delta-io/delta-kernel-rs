@@ -22,32 +22,26 @@ The easiest way to write a checkpoint is the convenience method on `Snapshot`:
 # use std::sync::Arc;
 # use delta_kernel_default_engine::DefaultEngine;
 # use delta_kernel_default_engine::storage::store_from_url;
-# use delta_kernel::snapshot::CheckpointWriteResult;
+use delta_kernel::checkpoint::CheckpointOutcome;
 # use delta_kernel::Snapshot;
 # fn main() -> delta_kernel::Result<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let engine = DefaultEngine::builder(store_from_url(&url)?).build();
 let snapshot = Snapshot::builder_for(url).build(&engine)?;
-let (result, new_snapshot) = snapshot.checkpoint(&engine, None)?;
-match result {
-    CheckpointWriteResult::Written => println!("Checkpoint written"),
-    CheckpointWriteResult::AlreadyExists => println!("Checkpoint already exists"),
+let result = snapshot.checkpoint(&engine, None)?;
+match result.outcome {
+    CheckpointOutcome::Written => println!("Checkpoint written"),
+    CheckpointOutcome::AlreadyExists => println!("Checkpoint already exists"),
+    CheckpointOutcome::Skipped(reason) => println!("Skipped checkpoint for {reason}"),
 }
+let new_snapshot = result.snapshot;
 # Ok(())
 # }
 ```
 
-`checkpoint()` takes a `&SnapshotRef` (i.e., `&Arc<Snapshot>`) and returns a
-`delta_kernel::Result<(CheckpointWriteResult, SnapshotRef)>`. The returned `SnapshotRef` reflects
-the new checkpoint when `Written`, or the original snapshot when `AlreadyExists`.
-
-This method handles everything in one call: reads the log, reconciles actions, writes the
-checkpoint Parquet file, and updates the `_last_checkpoint` hint file.
-
-> [!NOTE]
-> `checkpoint()` calls `ParquetHandler::write_parquet_file` to write the checkpoint and
-> `StorageHandler::head` to retrieve its metadata. The `DefaultEngine` implements both.
-> If you use a custom engine, make sure it provides working implementations of both.
+A successful write returns an updated snapshot. A skip or an existing checkpoint returns
+the original snapshot. I/O failures propagate as errors. Custom engines need the appropriate
+Parquet and JSON writers and `StorageHandler::head` for size verification.
 
 ## After a commit
 

@@ -531,7 +531,7 @@ async fn test_published_snapshot_reads_after_staged_files_are_deleted(
         .map(|batch| batch.num_rows())
         .sum();
     assert_eq!(rows, 200);
-    let (_, checkpointed) = published.checkpoint(engine.as_ref(), None)?;
+    let checkpointed = published.checkpoint(engine.as_ref(), None)?.snapshot;
     assert_eq!(checkpointed.log_segment().checkpoint_version, Some(2));
     assert_eq!(checkpointed.reader().get_timestamp(engine.as_ref())?, ict);
     Ok(())

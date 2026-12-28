@@ -611,7 +611,7 @@ async fn add_columns_lifecycle(
         let post = committed
             .post_commit_snapshot()
             .expect("post-commit snapshot");
-        let (_, ckpt) = post.clone().checkpoint(engine.as_ref(), None)?;
+        let ckpt = post.clone().checkpoint(engine.as_ref(), None)?.snapshot;
         current = ckpt;
     }
 
@@ -909,7 +909,7 @@ async fn back_to_back_alters_with_checkpoint(
         .expect("post-commit snapshot at v1");
 
     // Checkpoint at v1.
-    let (_, v1_ckpt) = v1_snap.clone().checkpoint(engine.as_ref(), None)?;
+    let v1_ckpt = v1_snap.clone().checkpoint(engine.as_ref(), None)?.snapshot;
 
     // v2: add column "b" on top of the checkpointed snapshot.
     let txn = helper.build_txn(
@@ -1700,7 +1700,7 @@ async fn chain_add_column_and_set_nullable(
     let v1_snap = v1
         .post_commit_snapshot()
         .expect("post-commit snapshot at v1");
-    let (_, v1_ckpt) = v1_snap.clone().checkpoint(engine.as_ref(), None)?;
+    let v1_ckpt = v1_snap.clone().checkpoint(engine.as_ref(), None)?.snapshot;
     let txn = helper.build_txn(
         v1_ckpt
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)

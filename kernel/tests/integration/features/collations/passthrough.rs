@@ -14,7 +14,7 @@ use delta_kernel::Snapshot;
 use delta_kernel::arrow::array::RecordBatch;
 use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
 use delta_kernel::arrow::util::pretty::pretty_format_batches;
-use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+use delta_kernel::checkpoint::{CheckpointOutcome, CheckpointSpec, V2CheckpointConfig};
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::{TryFromArrow, TryIntoArrow};
 use delta_kernel::expressions::{col, column_name, lit};
@@ -22,7 +22,7 @@ use delta_kernel::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, StructField, StructType,
     schema_ref,
 };
-use delta_kernel::snapshot::{CheckpointWriteResult, ChecksumWriteResult};
+use delta_kernel::snapshot::ChecksumWriteResult;
 use delta_kernel::table_features::TableFeature;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
@@ -617,8 +617,8 @@ async fn collation_domain_hints_survive_append_alter_checkpoint_and_crc(
         );
     }
     assert_eq!(
-        altered.checkpoint(engine.as_ref(), Some(&spec))?.0,
-        CheckpointWriteResult::Written
+        altered.checkpoint(engine.as_ref(), Some(&spec))?.outcome,
+        CheckpointOutcome::Written
     );
     let checkpointed = Snapshot::builder_for(&path).build(engine.as_ref())?;
     assert_eq!(
@@ -859,8 +859,8 @@ async fn checkpoint_repeatedly_preserves_multiple_identifiers_and_sparse_bounds(
         .collect();
     for round in 0..3 {
         assert_eq!(
-            snapshot.checkpoint(engine.as_ref(), Some(&spec))?.0,
-            CheckpointWriteResult::Written
+            snapshot.checkpoint(engine.as_ref(), Some(&spec))?.outcome,
+            CheckpointOutcome::Written
         );
         snapshot = Snapshot::builder_for(&path).build(engine.as_ref())?;
         assert_eq!(

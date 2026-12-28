@@ -561,7 +561,7 @@ pub enum CheckpointWriteOutcome {
         /// Size and action counts from the completed checkpoint write.
         stats: CheckpointWriteStats,
     },
-    /// The API returned [`crate::snapshot::CheckpointWriteResult::AlreadyExists`].
+    /// The API returned [`crate::checkpoint::CheckpointOutcome::AlreadyExists`].
     AlreadyExists,
 }
 
@@ -709,6 +709,8 @@ pub struct CheckpointWriteStats {
     pub num_actions: u64,
     /// Total sidecars referenced by the completed checkpoint.
     pub num_sidecars: u64,
+    /// Inherited sidecar files referenced without being rewritten. Zero on full fallback.
+    pub num_reused_sidecars: u64,
 }
 
 impl CheckpointWriteSuccess {
@@ -779,6 +781,7 @@ impl CheckpointWriteSuccess {
             "num_remove_files" => stats.num_remove_files = value,
             "num_actions" => stats.num_actions = value,
             "num_sidecars" => stats.num_sidecars = value,
+            "num_reused_sidecars" => stats.num_reused_sidecars = value,
             _ => return Err(Self::SPAN_NAME),
         }
         self.outcome = CheckpointWriteOutcome::Written { stats };
@@ -3447,6 +3450,7 @@ mod tests {
                 num_remove_files: 2,
                 num_actions: 7,
                 num_sidecars: 1,
+                num_reused_sidecars: 0,
             }
         },
         "written"

@@ -260,7 +260,7 @@ mod tests {
             names.len()
         );
 
-        let snapshot = snapshot.checkpoint(&engine, Some(&spec))?.1;
+        let snapshot = snapshot.checkpoint(&engine, Some(&spec))?.snapshot;
         let mut segment = snapshot.log_segment().clone();
         // V2 hints identify UUID-named manifests; Kernel's writer uses classic naming.
         if matches!(spec, CheckpointSpec::V2(_)) {
