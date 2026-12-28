@@ -70,11 +70,35 @@ controls reuse and defaults to 24 hours. Kernel caps a configured age at the sma
 checkpoint/log retention minus six hours. Both retentions must be at least 48 hours
 for reuse. The margin assumes stable retention settings and accurate timestamps.
 
+To choose a mode, pass the checkpoint summary and the writer's sidecar options to
+`CheckpointMode::suggest`. It suggests `Full` when there are no sidecars to reuse or when
+repacking could roughly halve the sidecar count. Otherwise it suggests `PreferIncremental`.
+The helper performs no additional I/O. The writer still checks whether reuse is safe.
+
 The incremental writer processes commits since the base checkpoint before reading its root.
 For structured collation statistics, the first active Add in those commits determines the
 schema. If there is no active Add, Kernel can use the schema from the base root. If the
 schemas differ, `PreferIncremental` keeps completed sidecars and rewrites the base without
 reading the commits again. `IncrementalOnly` skips publication.
+
+```rust,no_run
+# extern crate delta_kernel;
+# use delta_kernel::{Engine, SnapshotRef};
+use delta_kernel::checkpoint::{
+    CheckpointMode, CheckpointSpec, SidecarOptions, V2CheckpointOptions,
+};
+# fn checkpoint(snapshot: &SnapshotRef, engine: &dyn Engine) -> delta_kernel::Result<()> {
+let sidecar_options = SidecarOptions::default();
+let summary = snapshot.reader().get_checkpoint_summary(engine)?;
+let mode = CheckpointMode::suggest(summary.as_deref(), &sidecar_options);
+let spec = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions {
+    sidecars: Some(sidecar_options),
+    mode,
+});
+snapshot.checkpoint(engine, &spec)?;
+# Ok(())
+# }
+```
 
 A successful write returns an updated snapshot. A skip or an existing checkpoint returns
 the original snapshot. I/O failures propagate as errors. Custom engines need the appropriate

@@ -145,6 +145,7 @@ mod plan;
 mod sidecar;
 #[cfg(test)]
 mod spec_tests;
+mod suggestion;
 mod types;
 
 pub(crate) use info::sidecar_action_counts;
