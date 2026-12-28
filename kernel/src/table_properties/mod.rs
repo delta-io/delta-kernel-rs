@@ -547,19 +547,32 @@ mod tests {
 
     use super::*;
     use crate::expressions::column_name;
+    use crate::unit_test_utils::assert_result_error_with_message;
 
     #[rstest]
-    #[case("-1", Some(DataSkippingNumIndexedCols::AllColumns))]
-    #[case("0", Some(DataSkippingNumIndexedCols::NumColumns(0)))]
-    #[case("32", Some(DataSkippingNumIndexedCols::NumColumns(32)))]
-    #[case("-2", None)]
-    #[case("invalid", None)]
+    #[case("-1", DataSkippingNumIndexedCols::AllColumns)]
+    #[case("0", DataSkippingNumIndexedCols::NumColumns(0))]
+    #[case("32", DataSkippingNumIndexedCols::NumColumns(32))]
     fn parse_data_skipping_num_indexed_cols(
         #[case] value: &str,
-        #[case] expected: Option<DataSkippingNumIndexedCols>,
+        #[case] expected: DataSkippingNumIndexedCols,
     ) {
-        assert_eq!(value.parse::<DataSkippingNumIndexedCols>().ok(), expected);
-        assert_eq!(DataSkippingNumIndexedCols::try_from(value).ok(), expected);
+        assert_eq!(
+            value.parse::<DataSkippingNumIndexedCols>().unwrap(),
+            expected
+        );
+        assert_eq!(
+            DataSkippingNumIndexedCols::try_from(value).unwrap(),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case("-2", "positive integer")]
+    #[case("invalid", "to an integer")]
+    fn parse_data_skipping_num_indexed_cols_errors(#[case] value: &str, #[case] message: &str) {
+        assert_result_error_with_message(value.parse::<DataSkippingNumIndexedCols>(), message);
+        assert_result_error_with_message(DataSkippingNumIndexedCols::try_from(value), message);
     }
 
     #[test]
