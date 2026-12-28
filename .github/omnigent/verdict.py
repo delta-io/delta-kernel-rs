@@ -11,12 +11,13 @@ import sys
 import tempfile
 import time
 import unicodedata
+from functools import cache
 from pathlib import Path
 
 from finding_publication import GitHub, PublicationError
 from review_history import DEFAULT_TRUSTED_BOT_LOGINS
 from review_publish import BOT_MARKER, REVISION_MARKER
-from review_scope import declared_parent_number
+from review_scope import declared_parent_number, merge_base_problem, review_merge_base
 from source_context import read_source_lines
 
 WITHHOLD_MARKER = "<!-- ai-verdict-withheld -->"
@@ -246,12 +247,13 @@ def _complete_for(review, head):
             and "Finding counts unavailable." not in body)
 
 
-def latest_ai_review_check(comments, head, base, trusted):
+def latest_ai_review_check(comments, head, base, trusted, compare):
     """Check the newest trusted main AI review comment covers this head with no open findings.
 
-    Returns None if it does, otherwise `(reason, bullets)`. Full and incremental reviews both
-    carry the revision marker the check reads; Nits do not block approval. A metadata-only
-    review of the head cannot clear code findings that an earlier review of it reported.
+    Return None on success or (reason, bullets) to withhold approval. For an older base,
+    use the injected GitHub comparison to verify the same merge base against this head.
+    A changed or unverifiable fork blocks approval. Metadata-only reviews also require
+    the latest completed code review of this head to pass the same checks.
     """
     short = head[:8]
     missing = (f"No completed AI review exists for `{short}`. "
@@ -260,9 +262,30 @@ def latest_ai_review_check(comments, head, base, trusted):
     if review is None or not _complete_for(review, head):
         return missing
     body, meta, revisions = _review_parts(review)
-    if revisions[0][0] != base:
-        return (f"The reviewed base (`{revisions[0][0][:8]}`) differs from the PR base "
-                f"(`{base[:8]}`). Run `/review`, then `/verdict`.", [])
+
+    @cache
+    def merge_base(tip):
+        return review_merge_base(tip, head, compare)
+
+    def patch_failure(reviewed_base, *, prior=False):
+        if reviewed_base == base:
+            return None
+        previous = merge_base(reviewed_base)
+        current = merge_base(base) if previous is not None else None
+        problem = merge_base_problem(previous, current)
+        if problem == "comparison_unavailable":
+            return ("The merge base comparison was unavailable. Retry `/verdict`.", [])
+        if problem:
+            reason = f"The PR merge base changed from `{previous[:8]}` to `{current[:8]}`."
+            if prior:
+                return (f"{reason} The previous code review could not be matched to the "
+                        "current PR patch. Run `/review full`, then `/verdict`.", [])
+            return (f"{reason} Run `/review`, then `/verdict`.", [])
+        return None
+
+    failure = patch_failure(revisions[0][0])
+    if failure:
+        return failure
     link = comment_link(review)
     counts = HEADLINE.search(body)
     if counts is None or int(counts[1]) or int(counts[2]):
@@ -276,18 +299,22 @@ def latest_ai_review_check(comments, head, base, trusted):
         return (f"The AI review for `{short}` has {found} ({link}). Fix them and run `/review`,"
                 " then `/verdict`.", [])
     if meta.get("metadata_only") is True:
-        return _metadata_only_check(comments, head, base, trusted, short)
+        return _metadata_only_check(comments, head, patch_failure, trusted, short)
     return None
 
 
-def _metadata_only_check(comments, head, base, trusted, short):
+def _metadata_only_check(comments, head, patch_failure, trusted, short):
     priors = [c for c in trusted_reviews(comments, trusted)
-              if _complete_for(c, head) and _review_parts(c)[2][0][0] == base
+              if _complete_for(c, head)
               and not _review_parts(c)[1].get("metadata_only")]
     if not priors:
         return (f"Only a metadata-only AI review exists for `{short}`. "
                 "Run `/review full`, then `/verdict`.", [])
     prior = max(priors, key=lambda c: int(c["id"].rsplit("-", 1)[1]))
+    # Never skip a newer code review in favor of an older clean one.
+    failure = patch_failure(_review_parts(prior)[2][0][0], prior=True)
+    if failure:
+        return failure
     counts = HEADLINE.search(prior["body"])
     if counts is not None and not (int(counts[1]) or int(counts[2])):
         return None
@@ -644,7 +671,14 @@ def verify(repo, number, head, base):
                 head, f"The stacked parent PR #{parent_number} is not merged. Merge it and "
                 "rebase this PR, then run `/review` and `/verdict`.")
     comments = read_comments(github, repo, number, trusted)
-    failure = latest_ai_review_check(comments, head, base, trusted)
+
+    def compare(tip, revision):
+        try:
+            return github.read(f"repos/{repo}/compare/{tip}...{revision}")
+        except PublicationError:
+            return None
+
+    failure = latest_ai_review_check(comments, head, base, trusted, compare)
     if failure:
         return withhold(head, *failure)
     counts = HEADLINE.search(newest_review(comments, trusted)["body"])

@@ -57,6 +57,9 @@ use crate::common::write_utils::{
     set_table_properties, write_data_and_check_result_and_stats,
 };
 
+const APPEND_ONLY_ERROR_PREFIX: &str =
+    "Append-only tables cannot remove files or update deletion vectors when data_change is true";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AppendOnlyWrite {
     Remove,
@@ -118,7 +121,7 @@ fn dv_updates_require_enablement(helper: impl TransactionTestHelper) -> delta_ke
 #[case::data_change_all_selected(
     true, /* data_change */
     &[true, true, true], /* selection_vector */
-    Some("Append-only tables cannot remove files"), /* expected_error */
+    Some(APPEND_ONLY_ERROR_PREFIX), /* expected_error */
 )]
 #[case::no_data_change_partially_selected(
     false, /* data_change */
@@ -128,7 +131,7 @@ fn dv_updates_require_enablement(helper: impl TransactionTestHelper) -> delta_ke
 #[case::data_change_partially_selected(
     true, /* data_change */
     &[true, false, true], /* selection_vector */
-    Some("Append-only tables cannot remove files"), /* expected_error */
+    Some(APPEND_ONLY_ERROR_PREFIX), /* expected_error */
 )]
 #[case::data_change_none_selected(
     true, /* data_change */
@@ -229,7 +232,8 @@ async fn append_only_enforces_data_change_for_file_actions(
         }
         AppendOnlyWrite::DeletionVectorUpdate => {
             let dv_map = selected_paths
-                .into_iter()
+                .iter()
+                .cloned()
                 .enumerate()
                 .map(|(index, path)| {
                     let dv = DeletionVectorDescriptor {
@@ -252,13 +256,25 @@ async fn append_only_enforces_data_change_for_file_actions(
         }
     };
 
+    // THEN: both modes share the error prefix; declarative errors also name a selected file.
     if let Some(expected_error) = expected_error {
-        let message = if helper.uses_relations() {
-            "Append-only table cannot remove file"
-        } else {
-            expected_error
+        let error = commit_result.unwrap_err();
+        let delta_kernel::Error::Kernel(source) = &error else {
+            panic!("expected Kernel error, got {error}");
         };
-        assert_result_error_with_message(commit_result, message);
+        let KernelError::InvalidTransactionState(message) = source.without_backtrace() else {
+            panic!("expected InvalidTransactionState, got {error}");
+        };
+        if helper.uses_relations() {
+            assert!(
+                selected_paths.iter().any(|path| {
+                    message == &format!("{expected_error}: RemoveFile for '{path}'")
+                }),
+                "{error}"
+            );
+        } else {
+            assert_eq!(message, expected_error);
+        }
     } else {
         commit_result?.unwrap_committed();
     }

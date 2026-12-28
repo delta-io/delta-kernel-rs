@@ -962,11 +962,12 @@ jobs:
             -f query='query($owner: String!, $name: String!, $number: Int!) {
               repository(owner: $owner, name: $name) {
                 pullRequest(number: $number) {
+                  author { __typename login }
                   comments(last: 30) {
                     pageInfo { hasPreviousPage }
                     nodes { id url author { __typename login } body createdAt }
                   }
-                  reviews(last: 30) {
+                  reviews(last: 60) {
                     pageInfo { hasPreviousPage }
                     nodes {
                       id
@@ -979,6 +980,7 @@ jobs:
                         pageInfo { hasNextPage }
                         nodes {
                           id url createdAt author { __typename login }
+                          fullDatabaseId replyTo { id }
                           path line originalLine body
                         }
                       }

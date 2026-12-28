@@ -11,6 +11,8 @@ error[E0382]: use of moved value: `h`
 note: `delta_kernel_ffi::handle::Handle::<H>::drop_handle` takes ownership of the receiver `self`, which moves `h`
   --> src/handle.rs
    |
+   |     impl<T, M, S, H> Handle<H>
+...
    |         pub unsafe fn drop_handle(self) {
    |                                   ^^^^
 
@@ -28,5 +30,7 @@ error[E0382]: borrow of moved value: `h`
 note: `delta_kernel_ffi::handle::Handle::<H>::into_inner` takes ownership of the receiver `self`, which moves `h`
   --> src/handle.rs
    |
+   |     impl<T, M, S, H> Handle<H>
+...
    |         pub unsafe fn into_inner(self) -> H::From {
    |                                  ^^^^
