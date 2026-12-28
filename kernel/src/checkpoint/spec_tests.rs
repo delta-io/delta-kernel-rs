@@ -544,7 +544,11 @@ fn checkpoint_breaking_a_writer_rule_is_read_without_error(
 
 #[rstest]
 #[case::metadata_version_mismatch(Contents::MetadataVersionMismatch, "version mismatch")]
-#[case::duplicate_metadata(Contents::DuplicateMetadata, "at most one row")]
+#[case::duplicate_metadata(Contents::DuplicateMetadata, if cfg!(feature = "declarative-plans") {
+    "checkpointMetadata: expected at most one row"
+} else {
+    "Duplicate checkpointMetadata action"
+})]
 fn checkpoint_kernel_cannot_read_correctly_fails_discovery(
     #[case] contents: Contents,
     #[case] message: &str,

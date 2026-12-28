@@ -145,7 +145,7 @@ pub(crate) mod metrics;
 #[cfg(feature = "declarative-plans")]
 mod plan;
 mod sidecar;
-#[cfg(all(test, feature = "declarative-plans"))]
+#[cfg(test)]
 mod spec_tests;
 mod types;
 

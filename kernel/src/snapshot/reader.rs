@@ -7,7 +7,6 @@ use delta_kernel_derive::internal_api;
 
 use super::Snapshot;
 use crate::actions::DomainMetadata;
-#[cfg(feature = "declarative-plans")]
 use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
 use crate::clustering::ClusteringColumnInfo;
 use crate::engine::CancellableEngine;
@@ -80,7 +79,6 @@ impl<'a> SnapshotReader<'a> {
     /// the table dropped the v2Checkpoint feature reports V1 until discovery reads it. A type from
     /// a snapshot hint or the writer is not checked against the checkpoint until it is read.
     /// Adaptive-metadata tables are unsupported.
-    #[cfg(feature = "declarative-plans")]
     pub fn get_checkpoint_type(
         &self,
         engine: &dyn Engine,
@@ -102,17 +100,14 @@ impl<'a> SnapshotReader<'a> {
     /// references sidecars. The portable hint contains no resolved layout and does not
     /// establish complete metadata when deserialized.
     ///
-    /// The first getter or scan that needs checkpoint metadata resolves the complete leaf schema
-    /// and sidecar list through the engine's plan executor. Successful results are shared by all
-    /// readers and scan planning; failures are retried on the next call. Construction and hint
-    /// export do not trigger this read. Reloads and updates that replace the log segment resolve
-    /// independently. Concurrent callers wait for in-progress initialization. Neither that wait
-    /// nor executor reads observe this reader's cancellation token; reads use the executor's own
-    /// cancellation behavior. During initialization, the plan executor must not request checkpoint
-    /// metadata recursively on the same snapshot, including through scan planning: the recursive
-    /// call would wait for the initialization already in progress.
+    /// Readers and scan planning share successful results on this snapshot. Failures are
+    /// retryable. Concurrent callers wait for initialization. Reloads and updates that replace
+    /// the log segment resolve independently. Discovery uses the engine's plan executor when
+    /// available, otherwise its JSON and Parquet handlers. The reader's cancellation token
+    /// applies to handler reads. Executor reads follow the executor's cancellation behavior.
+    /// Waiting for initialization cannot be cancelled. During initialization, engine callbacks
+    /// must avoid requesting checkpoint metadata recursively on this snapshot to prevent deadlock.
     /// Adaptive-metadata tables are unsupported.
-    #[cfg(feature = "declarative-plans")]
     pub fn get_checkpoint_info(
         &self,
         engine: &dyn Engine,
@@ -310,7 +305,6 @@ impl<'a> SnapshotReader<'a> {
         }
     }
 
-    #[cfg(feature = "declarative-plans")]
     fn ensure_checkpoint_info_supported(&self) -> KernelResult<()> {
         #[cfg(feature = "adaptive-metadata-in-dev")]
         if self.snapshot.has_adaptive_metadata() {
