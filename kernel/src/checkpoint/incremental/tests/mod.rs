@@ -1,3 +1,4 @@
+mod base;
 mod eligibility;
 mod metrics;
 
@@ -19,7 +20,7 @@ use crate::checkpoint::tests::{
     write_commit_to_store as write_actions_to_store, write_crc_to_store,
 };
 use crate::checkpoint::{
-    CheckpointIneligibility, CheckpointMode, CheckpointSpec, V2CheckpointOptions,
+    CheckpointIneligibility, CheckpointMode, CheckpointOutcome, CheckpointSpec, V2CheckpointOptions,
 };
 use crate::engine::DelegatingEngine;
 use crate::engine::sync::SyncEngine;
@@ -31,9 +32,9 @@ use crate::object_store::path::Path;
 use crate::schema::SchemaRef;
 use crate::unit_test_utils::{Action, create_add_action, create_remove_action};
 use crate::{
-    Engine, EngineData, FileDataReadResultIterator, FileMeta, FileSize, FileSlice, JsonHandler,
-    KernelError, KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler, PredicateRef,
-    Snapshot, SnapshotRef, StorageHandler,
+    Engine, EngineData, Error, FileDataReadResultIterator, FileMeta, FileSize, FileSlice,
+    JsonHandler, KernelError, KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler,
+    PredicateRef, Snapshot, SnapshotRef, StorageHandler,
 };
 
 fn create_metadata_action() -> Action {
@@ -58,6 +59,15 @@ fn sidecar_spec(mode: CheckpointMode, hint: Option<usize>) -> CheckpointSpec {
         mode,
         ..V2CheckpointOptions::with_sidecars(hint.map(|n| NonZeroUsize::new(n).unwrap()))
     })
+}
+
+fn active_paths(rows: &[Value]) -> Vec<&str> {
+    let mut paths: Vec<_> = rows
+        .iter()
+        .filter_map(|row| row["add"]["path"].as_str())
+        .collect();
+    paths.sort_unstable();
+    paths
 }
 
 async fn write_base_checkpoint(
@@ -422,6 +432,25 @@ fn guarded_engine(store: Arc<InMemory>, inherited: &HashSet<String>) -> Delegati
             inner: engine.storage_handler(),
             inherited,
         }))
+}
+
+async fn assert_unpublished(store: &InMemory, version: u64, previous: u64) {
+    let path = Path::from(format!("_delta_log/{version:020}.checkpoint.parquet"));
+    assert!(matches!(
+        store.head(&path).await,
+        Err(crate::object_store::Error::NotFound { .. })
+    ));
+    let hint = store
+        .get(&Path::from("_delta_log/_last_checkpoint"))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&hint).unwrap()["version"],
+        previous
+    );
 }
 
 async fn assert_hint_counts(store: &InMemory, version: u64) {
