@@ -127,7 +127,7 @@ use crate::actions::{
 use crate::engine_data::FilteredEngineData;
 use crate::expressions::Scalar;
 use crate::last_checkpoint_hint::LastCheckpointHint;
-use crate::log_replay::HasSelectionVector;
+use crate::log_replay::{ActionsBatch, HasSelectionVector};
 use crate::path::{self, ParsedLogPath};
 use crate::schema::{SchemaRef, StructField, StructType, lazy_schema_ref};
 use crate::snapshot::SnapshotRef;
@@ -667,31 +667,79 @@ impl CheckpointWriter {
             self.get_transaction_expiration_timestamp()?,
             self.snapshot.table_configuration().dv_normalization_root(),
         );
-        let reconciliation_metrics = metrics.clone();
-        let mut checkpoint_data = actions
-            .map(move |batch| {
-                let batch = batch?;
-                let _timer = reconciliation_metrics.start(CheckpointPhase::Reconciliation);
-                processor.process_actions_batch(batch)
-            })
-            .filter_ok(HasSelectionVector::has_selected_rows);
+        let mut batches = Self::select_checkpoint_actions(
+            actions,
+            move |batch| processor.process_actions_batch(batch).map(Some),
+            metrics.clone(),
+        );
+        let mut buffered = Vec::new();
+        let stats = self.sample_checkpoint_stats(&mut batches, &mut buffered)?;
+        self.transform_checkpoint_actions(
+            engine,
+            buffered.into_iter().map(Ok).chain(batches),
+            stats.as_ref().unwrap_or(&self.schema_context.stats_schema),
+            metrics,
+        )
+    }
 
+    fn select_checkpoint_actions(
+        actions: impl KernelResultIterator<ActionsBatch> + 'static,
+        mut process: impl FnMut(ActionsBatch) -> KernelResult<Option<ActionReconciliationBatch>>
+        + Send
+        + 'static,
+        metrics: CheckpointMetrics,
+    ) -> impl KernelResultIterator<ActionReconciliationBatch> + 'static {
+        actions
+            // A strict attempt stops pulling batches at the first disqualifying action.
+            .map_while(move |batch| {
+                batch
+                    .and_then(|batch| {
+                        let _timer = metrics.start(CheckpointPhase::Reconciliation);
+                        process(batch)
+                    })
+                    .transpose()
+            })
+            .fuse()
+            .filter_ok(HasSelectionVector::has_selected_rows)
+    }
+
+    fn sample_checkpoint_stats(
+        &self,
+        batches: &mut impl KernelResultIterator<ActionReconciliationBatch>,
+        buffered: &mut Vec<ActionReconciliationBatch>,
+    ) -> KernelResult<Option<SchemaRef>> {
         let context = &self.schema_context;
-        let (stats_schema, buffered) = if context.stats_config.write_stats_as_struct
+        if context.stats_config.write_stats_as_struct
             && self.snapshot.table_configuration().has_collations_feature()
         {
             collation_stats::checkpoint_stats_schema(
                 &self.snapshot,
                 context.stats_schema.clone(),
-                &mut checkpoint_data,
-            )?
+                batches,
+                buffered,
+            )
         } else {
-            (context.stats_schema.clone(), Vec::new())
-        };
+            Ok(Some(context.stats_schema.clone()))
+        }
+    }
+
+    fn transform_checkpoint_actions<
+        T: KernelResultIterator<ActionReconciliationBatch> + 'static,
+    >(
+        &self,
+        engine: &dyn Engine,
+        checkpoint_data: T,
+        stats_schema: &SchemaRef,
+        metrics: CheckpointMetrics,
+    ) -> KernelResult<(
+        impl KernelResultIterator<ActionReconciliationBatch> + use<T>,
+        SchemaRef,
+    )> {
+        let context = &self.schema_context;
         let (output_schema, transform_expr) = build_checkpoint_transform(
             &context.stats_config,
             &self.read_schema,
-            &stats_schema,
+            stats_schema,
             context.partition_schema.as_ref(),
         )?;
 
@@ -704,7 +752,6 @@ impl CheckpointWriter {
         )?;
 
         // Apply stats transform to each reconciled batch
-        let checkpoint_data = buffered.into_iter().map(Ok).chain(checkpoint_data);
         let transformed = checkpoint_data.map(move |batch_result| {
             let batch = batch_result?;
             let _timer = metrics.start(CheckpointPhase::StatsTransform);
