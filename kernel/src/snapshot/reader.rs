@@ -7,7 +7,7 @@ use delta_kernel_derive::internal_api;
 
 use super::Snapshot;
 use crate::actions::DomainMetadata;
-use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
+use crate::checkpoint::{CheckpointInfo, CheckpointSummary, SelectedCheckpointType};
 use crate::clustering::ClusteringColumnInfo;
 use crate::engine::CancellableEngine;
 use crate::expressions::ColumnName;
@@ -71,7 +71,7 @@ impl<'a> SnapshotReader<'a> {
     /// classic-named checkpoint on a table without the v2Checkpoint feature the V1 spec. These
     /// return without I/O, as does a type already read by discovery or supplied by a snapshot hint
     /// or the checkpoint writer. Otherwise the type is resolved through
-    /// [`Self::get_checkpoint_info`], sharing that getter's I/O, caching, and cancellation
+    /// [`Self::get_checkpoint_summary`], sharing that getter's I/O, caching, and cancellation
     /// behavior: a classic-named checkpoint follows the V2 spec when it has a `checkpointMetadata`
     /// action.
     ///
@@ -87,8 +87,36 @@ impl<'a> SnapshotReader<'a> {
         if let Some(checkpoint_type) = self.snapshot.known_checkpoint_type() {
             return Ok(Some(checkpoint_type));
         }
-        self.get_checkpoint_info(engine)
-            .map(|info| info.map(|info| info.checkpoint_type()))
+        self.read(engine, |snapshot, engine| {
+            snapshot.checkpoint_summary(engine)
+        })
+        .map(|summary| summary.map(|s| s.checkpoint_type()))
+    }
+
+    /// Returns statistics for the selected checkpoint, or `None` if there is no checkpoint.
+    ///
+    /// On a loaded snapshot, this reads at most one checkpoint root file (the first part for
+    /// multipart V1). It may issue multiple requests against that file. It never reads sidecars,
+    /// tail commits or table data. A matching hint may suffice. Missing counts and averages
+    /// that depend on them return `None`. A known zero count returns `Some(0)`.
+    ///
+    /// The snapshot caches the summary and resolved references. [`Self::get_checkpoint_info`]
+    /// shares that work and can additionally read the first sidecar's footer. Neither getter
+    /// proves that the writer can reuse the base. The writer validates the root independently.
+    /// Both getters share the same cancellation behavior and exclude adaptive-metadata tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if discovery fails or checkpoint metadata is invalid. Failed discovery
+    /// can be retried.
+    pub fn get_checkpoint_summary(
+        &self,
+        engine: &dyn Engine,
+    ) -> crate::Result<Option<Arc<CheckpointSummary>>> {
+        self.ensure_checkpoint_info_supported()?;
+        Ok(self.read(engine, |snapshot, engine| {
+            snapshot.checkpoint_summary(engine)
+        })?)
     }
 
     /// Returns metadata for the selected checkpoint, or `None` when no checkpoint was selected.
@@ -99,6 +127,11 @@ impl<'a> SnapshotReader<'a> {
     /// UUID-named checkpoints carry `v2Checkpoint`, even when a classic-named checkpoint
     /// references sidecars. The portable hint contains no resolved layout and does not
     /// establish complete metadata when deserialized.
+    ///
+    /// Discovery shares the root read with [`Self::get_checkpoint_summary`]. If the sidecar
+    /// schema is missing or malformed, it also reads the first sidecar's Parquet footer. It
+    /// never replays tail commits or scans sidecar rows. Optional counts may be unavailable.
+    /// These statistics describe the selected checkpoint and cannot establish reuse eligibility.
     ///
     /// Readers and scan planning share successful results on this snapshot. Failures are
     /// retryable. Concurrent callers wait for initialization. Reloads and updates that replace

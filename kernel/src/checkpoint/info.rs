@@ -22,6 +22,7 @@ pub enum CheckpointKind {
 
 /// Aggregate statistics for the base checkpoint selected by a snapshot.
 ///
+/// [`crate::SnapshotReader::get_checkpoint_summary`] reads at most the selected root file.
 /// Counts are optional. Every getter runs in constant time without I/O. These statistics
 /// describe the base alone and cannot establish whether the tail permits sidecar reuse.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,8 +39,9 @@ pub struct CheckpointSummary {
 
 /// Complete layout and portable metadata for the checkpoint selected by a snapshot.
 ///
-/// Scan planning and snapshot readers share the selected checkpoint's statistics and schema.
-/// Layout discovery does not validate every required checkpoint action.
+/// [`crate::SnapshotReader::get_checkpoint_info`] and scan planning extend the cached
+/// [`CheckpointSummary`] with the leaf schema. Layout discovery does not validate every
+/// required checkpoint action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointInfo {
     pub(crate) summary: Arc<CheckpointSummary>,
@@ -119,7 +121,7 @@ impl CheckpointSummary {
 }
 
 impl CheckpointInfo {
-    /// Returns the aggregate statistics for the selected checkpoint.
+    /// Shares the same summary as [`crate::SnapshotReader::get_checkpoint_summary`].
     pub fn summary(&self) -> &Arc<CheckpointSummary> {
         &self.summary
     }
