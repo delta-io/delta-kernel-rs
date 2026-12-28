@@ -83,6 +83,28 @@ fn reader_scopes_are_independent_and_release_their_tokens() {
     );
 }
 
+#[test]
+fn checkpoint_info_retries_after_handler_cancellation() -> crate::Result<()> {
+    // Given: a classic checkpoint that requires a root read through the file handlers.
+    let (engine, snapshot, _tempdir) =
+        crate::unit_test_utils::load_test_table("v2-classic-checkpoint-parquet")?;
+    let engine = crate::engine::DelegatingEngine::new(engine).without_plan_executor();
+
+    // When: the first reader is already cancelled.
+    let token: CancellationTokenRef = Arc::new(TestCancellationToken::cancelled());
+    let result = snapshot
+        .reader()
+        .with_cancellation_token(token)
+        .get_checkpoint_info(&engine);
+
+    // Then: cancellation leaves the cache empty and another reader can retry.
+    assert!(matches!(result, Err(KernelError::Cancelled)));
+    assert!(snapshot.cached_checkpoint_info().is_none());
+    assert!(snapshot.reader().get_checkpoint_info(&engine)?.is_some());
+    assert!(snapshot.cached_checkpoint_info().is_some());
+    Ok(())
+}
+
 /// An unscoped reader preserves cancellation already supplied by the original engine.
 #[test]
 fn unscoped_reader_preserves_engine_cancellation() {

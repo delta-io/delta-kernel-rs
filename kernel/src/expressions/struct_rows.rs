@@ -22,13 +22,17 @@
 //! assert_eq!(items, vec![Item { id: 7 }, Item { id: 11 }]);
 //! ```
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::sync::Arc;
+
 use delta_kernel_derive::internal_api;
 
-use super::{ColumnName, StructData};
-use crate::engine_data::{EngineData, RowVisitor as _};
+use super::{ColumnName, Predicate, StructData};
+use crate::engine_data::{EngineData, RowVisitor as _, evaluate_predicate};
 use crate::error::add_scalar_path_context;
 use crate::schema::ToSchema;
-use crate::{KernelError, KernelResult, KernelResultIterator};
+use crate::{EvaluationHandler, KernelError, KernelResult, KernelResultIterator};
 
 pub(crate) mod engine_rows;
 
@@ -66,16 +70,53 @@ pub(crate) trait TryFromStructRows: Sized {
     fn collect_batches(
         batches: impl KernelResultIterator<Box<dyn EngineData>>,
     ) -> KernelResult<Self> {
-        collect_batches_with_nulls(batches, |batch, name| batch.is_null(name))
+        collect_plan_batches(batches, std::convert::identity)
     }
+}
+
+/// Decodes plan batches using the engine's struct null checks. Only decoding and cardinality
+/// errors are mapped. Source and null-check errors retain their original variants.
+#[cfg(feature = "declarative-plans")]
+pub(crate) fn collect_plan_batches<T: TryFromStructRows>(
+    batches: impl KernelResultIterator<Box<dyn EngineData>>,
+    map_row_error: fn(KernelError) -> KernelError,
+) -> KernelResult<T> {
+    collect_batches_with_nulls(batches, |batch, path| batch.is_null(path), map_row_error)
+}
+
+/// Decodes handler batches matching the schema of `T::Row`. The handler builds one `IS NULL`
+/// evaluator per struct path to distinguish a missing struct from one with all-null fields.
+/// Only decoding and cardinality errors are mapped. Source and evaluator errors are preserved.
+pub(crate) fn collect_handler_batches<T: TryFromStructRows>(
+    batches: impl KernelResultIterator<Box<dyn EngineData>>,
+    handler: &dyn EvaluationHandler,
+    map_row_error: fn(KernelError) -> KernelError,
+) -> KernelResult<T> {
+    let mut evaluators = HashMap::new();
+    collect_batches_with_nulls(
+        batches,
+        |batch, path| {
+            let evaluator = match evaluators.entry(path.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(handler.new_predicate_evaluator(
+                    T::Row::schema_ref().clone(),
+                    Arc::new(Predicate::is_null(path.clone())),
+                )?),
+            };
+            evaluate_predicate(evaluator.as_ref(), batch)
+        },
+        map_row_error,
+    )
 }
 
 /// Decode nested structs using the caller's null checks. A missing struct and a present struct
 /// with all-null children have identical leaf values. The callback must return one null flag per
-/// row for the struct at the requested path.
-pub(crate) fn collect_batches_with_nulls<T: TryFromStructRows>(
+/// row for the struct at the requested path. Only row decoding and cardinality failures go
+/// through `map_row_error`. Source and null-check errors retain their original variants.
+fn collect_batches_with_nulls<T: TryFromStructRows>(
     mut batches: impl KernelResultIterator<Box<dyn EngineData>>,
-    nulls: impl Fn(&dyn EngineData, &ColumnName) -> KernelResult<Vec<bool>>,
+    mut nulls: impl FnMut(&dyn EngineData, &ColumnName) -> KernelResult<Vec<bool>>,
+    map_row_error: fn(KernelError) -> KernelError,
 ) -> KernelResult<T> {
     T::Row::schema_ref()
         .fields()
@@ -84,12 +125,13 @@ pub(crate) fn collect_batches_with_nulls<T: TryFromStructRows>(
     batches.try_for_each(|batch| {
         let batch = batch?;
         engine_rows::StructVisitor::<T> {
-            nulls: &|path| nulls(batch.as_ref(), path),
+            nulls: &mut |path| nulls(batch.as_ref(), path),
+            map_row_error,
             state: &mut state,
         }
         .visit_rows_of(batch.as_ref())
     })?;
-    T::finish(state)
+    T::finish(state).map_err(map_row_error)
 }
 
 macro_rules! impl_row_result {
@@ -181,6 +223,49 @@ mod tests {
     #[derive(Clone, Debug, PartialEq, ToSchema, IntoStructData, TryFromStructData)]
     struct Added {
         id: i32,
+    }
+
+    #[test]
+    fn handler_preserves_nested_struct_nulls() -> KernelResult<()> {
+        use crate::engine::arrow_expression::ArrowEvaluationHandler;
+
+        #[derive(Clone, Debug, PartialEq, ToSchema, IntoStructData, TryFromStructData)]
+        struct Inner {
+            id: Option<i32>,
+        }
+        #[derive(Clone, Debug, PartialEq, ToSchema, IntoStructData, TryFromStructData)]
+        struct Outer {
+            inner: Option<Inner>,
+        }
+        #[derive(Clone, Debug, PartialEq, ToSchema, IntoStructData, TryFromStructData)]
+        struct Row {
+            outer: Option<Outer>,
+        }
+
+        // Given: every leaf is null, but the parent structs differ across the three batches.
+        let rows = vec![
+            Row { outer: None },
+            Row {
+                outer: Some(Outer { inner: None }),
+            },
+            Row {
+                outer: Some(Outer {
+                    inner: Some(Inner { id: None }),
+                }),
+            },
+        ];
+        let batches = rows.clone().into_iter().map(|row| {
+            let values = StructData::from(row).values().to_vec();
+            ArrowEvaluationHandler.create_many(Row::schema_ref().clone(), vec![values])
+        });
+
+        // When: each struct path is evaluated through the file handler decoder.
+        let decoded: Vec<Row> =
+            collect_handler_batches(batches, &ArrowEvaluationHandler, std::convert::identity)?;
+
+        // Then: even a present inner struct with no populated fields survives.
+        assert_eq!(decoded, rows);
+        Ok(())
     }
 
     #[rstest]

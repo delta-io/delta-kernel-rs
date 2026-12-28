@@ -56,6 +56,8 @@ enum Contents {
     MetadataVersionMismatch,
     /// Two `checkpointMetadata` actions.
     DuplicateMetadata,
+    /// One row populated with both a sidecar and checkpoint metadata.
+    MultipleActions,
 }
 
 fn add(path: &str) -> String {
@@ -128,6 +130,15 @@ fn write_table(
         Contents::MetadataVersionMismatch => {
             lines.push(checkpoint_metadata(1));
             lines.extend(adds.clone());
+        }
+        Contents::MultipleActions => {
+            lines.push(
+                serde_json::json!({
+                    "checkpointMetadata": {"version": 2},
+                    "sidecar": {"path": "s1.parquet", "sizeInBytes": 1, "modificationTime": 0},
+                })
+                .to_string(),
+            );
         }
         Contents::DuplicateMetadata => {
             lines.push(checkpoint_metadata(2));
@@ -545,6 +556,7 @@ fn checkpoint_breaking_a_writer_rule_is_read_without_error(
 #[rstest]
 #[case::metadata_version_mismatch(Contents::MetadataVersionMismatch, "version mismatch")]
 #[case::duplicate_metadata(Contents::DuplicateMetadata, "at most one row")]
+#[case::multiple_actions(Contents::MultipleActions, "exactly one non-null variant")]
 fn checkpoint_kernel_cannot_read_correctly_fails_discovery(
     #[case] contents: Contents,
     #[case] message: &str,

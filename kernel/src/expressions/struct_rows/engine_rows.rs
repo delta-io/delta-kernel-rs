@@ -12,7 +12,8 @@ use crate::schema::{
 use crate::{KernelError, KernelResult};
 
 pub(super) struct StructVisitor<'a, T: TryFromStructRows> {
-    pub(super) nulls: &'a dyn Fn(&ColumnName) -> KernelResult<Vec<bool>>,
+    pub(super) map_row_error: fn(KernelError) -> KernelError,
+    pub(super) nulls: &'a mut dyn FnMut(&ColumnName) -> KernelResult<Vec<bool>>,
     pub(super) state: &'a mut T::State,
 }
 
@@ -36,6 +37,7 @@ impl<T: TryFromStructRows> RowVisitor for StructVisitor<'_, T> {
         )?;
         (0..row_count)
             .try_for_each(|row| T::push(self.state, read_struct_row(schema, &fields, row)?))
+            .map_err(self.map_row_error)
     }
 }
 
@@ -49,7 +51,7 @@ enum FieldReader<'a> {
 }
 
 fn read_fields<'a>(
-    read_nulls: &dyn Fn(&ColumnName) -> KernelResult<Vec<bool>>,
+    read_nulls: &mut dyn FnMut(&ColumnName) -> KernelResult<Vec<bool>>,
     schema: &'a StructType,
     path: &mut ColumnName,
     getters: &mut impl Iterator<Item = &'a dyn GetData<'a>>,

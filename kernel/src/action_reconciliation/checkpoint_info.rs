@@ -8,19 +8,23 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::actions::{
-    CHECKPOINT_METADATA_FIELD, CHECKPOINT_METADATA_NAME, CHECKPOINT_NUM_ADD_FILES_TAG,
-    CheckpointMetadata, SIDECAR_FIELD, SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NAME, Sidecar,
+    CHECKPOINT_METADATA_NAME, CHECKPOINT_NUM_ADD_FILES_TAG, CheckpointMetadata,
+    SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NAME, Sidecar,
 };
 use crate::checkpoint::{CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointInfo, SelectedCheckpointType};
-use crate::expressions::{Predicate, col};
+use crate::engine_data::filter_by_predicate;
+use crate::expressions::struct_rows::collect_handler_batches;
+#[cfg(feature = "declarative-plans")]
+use crate::expressions::struct_rows::collect_plan_batches;
+use crate::expressions::{Predicate, TryFromStructRows, col};
 use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint, LastCheckpointV2};
-use crate::log_segment::LogSegment;
+use crate::log_segment::{LogSegment, read_checkpoint_root};
 use crate::metrics::{CheckpointMetrics, CheckpointSource};
 use crate::path::{LogPathFileType, ParsedLogPath};
-use crate::plans::ir::nodes::FileType;
-use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt as _};
-use crate::schema::{SchemaRef, StructType, schema_ref};
-use crate::{FileMeta, KernelError, KernelResult};
+#[cfg(feature = "declarative-plans")]
+use crate::plans::{PlanBuilder, PlanExecutor, declarative_executor, execute_plan_batches};
+use crate::schema::{SchemaRef, StructType, ToSchema};
+use crate::{Engine, FileMeta, KernelError, KernelResult};
 
 /// Checkpoint discovery result and metrics, including work performed before an error.
 pub(crate) struct CheckpointResolveResult {
@@ -36,7 +40,7 @@ impl CheckpointInfo {
         fields(enable_call_frame, metrics = tracing::field::Empty)
     )]
     pub(crate) fn resolve(
-        exec: &dyn PlanExecutor,
+        engine: &dyn Engine,
         segment: &LogSegment,
     ) -> Option<CheckpointResolveResult> {
         let root = segment.listed.checkpoint_parts.first()?;
@@ -45,7 +49,8 @@ impl CheckpointInfo {
             version: root.version,
             ..Default::default()
         };
-        let result = Self::resolve_inner(exec, segment, root, &mut metrics);
+        let reader = CheckpointReader::for_engine(engine);
+        let result = Self::resolve_inner(&reader, segment, root, &mut metrics);
         metrics.source = if metrics.root_footer_calls != 0
             || metrics.sidecar_footer_calls != 0
             || metrics.metadata_query_calls != 0
@@ -65,16 +70,11 @@ impl CheckpointInfo {
     }
 
     fn resolve_inner(
-        exec: &dyn PlanExecutor,
+        reader: &CheckpointReader<'_>,
         segment: &LogSegment,
         root: &ParsedLogPath,
         metrics: &mut CheckpointMetrics,
     ) -> KernelResult<Arc<Self>> {
-        let file_type = if root.is_json() {
-            FileType::Json
-        } else {
-            FileType::Parquet
-        };
         let hint_metadata = segment
             .checkpoint_hint()
             .and_then(|hint| hint.v2_checkpoint.as_ref())
@@ -89,16 +89,15 @@ impl CheckpointInfo {
         let (sidecars, metadata) = match segment.checkpoint_hint_sidecars() {
             Some(sidecars) => (Cow::Borrowed(sidecars.as_slice()), hint_metadata),
             None => {
-                if file_type == FileType::Parquet && root_schema.is_none() {
+                if !root.is_json() && root_schema.is_none() {
                     metrics.root_footer_calls += 1;
-                    root_schema = Some(read_parquet_footer_schema(exec, root.location.clone())?);
+                    root_schema = Some(reader.read_parquet_footer_schema(root.location.clone())?);
                 }
                 let needs_root_read = root_schema.as_ref().is_none_or(|schema| {
                     schema.contains(SIDECAR_NAME) || schema.contains(CHECKPOINT_METADATA_NAME)
                 });
                 if needs_root_read {
-                    let (sidecars, metadata) =
-                        collect_checkpoint_metadata(exec, &root.location, file_type, metrics)?;
+                    let (sidecars, metadata) = reader.collect_checkpoint_metadata(root, metrics)?;
                     (Cow::Owned(sidecars), metadata.map(Cow::Owned))
                 } else {
                     (Cow::Borrowed([].as_slice()), None)
@@ -106,7 +105,7 @@ impl CheckpointInfo {
             }
         };
         if let Some(metadata) = &metadata
-            && metadata.version != root.version_as_i64()?
+            && metadata.version != crate::version_as_i64(root.version)?
         {
             return Err(KernelError::invalid_checkpoint(
                 "Checkpoint metadata version mismatch",
@@ -129,17 +128,17 @@ impl CheckpointInfo {
                 Some(schema) => Arc::new(schema),
                 None => {
                     metrics.sidecar_footer_calls += 1;
-                    read_parquet_footer_schema(exec, first.clone())?
+                    reader.read_parquet_footer_schema(first.clone())?
                 }
             }
-        } else if file_type == FileType::Json {
+        } else if root.is_json() {
             CHECKPOINT_ACTIONS_SCHEMA_V2.clone()
         } else {
             let schema = match root_schema {
                 Some(ref schema) => schema.clone(),
                 None => {
                     metrics.root_footer_calls += 1;
-                    read_parquet_footer_schema(exec, root.location.clone())?
+                    reader.read_parquet_footer_schema(root.location.clone())?
                 }
             };
             root_schema = Some(schema.clone());
@@ -237,57 +236,179 @@ fn derived_last_checkpoint(
     Ok(derived)
 }
 
-#[tracing::instrument(
-    name = "checkpoint_info.read_parquet_footer_schema",
-    skip_all,
-    fields(enable_call_frame),
-    err
-)]
-fn read_parquet_footer_schema(exec: &dyn PlanExecutor, file: FileMeta) -> KernelResult<SchemaRef> {
-    Ok(exec.read_parquet_footer(file)?.schema)
+enum CheckpointReader<'a> {
+    #[cfg(feature = "declarative-plans")]
+    Plan(Arc<dyn PlanExecutor>),
+    Handlers(&'a dyn Engine),
 }
 
-#[tracing::instrument(
-    name = "checkpoint_info.collect_checkpoint_metadata",
-    skip_all,
-    fields(enable_call_frame),
-    err
-)]
-fn collect_checkpoint_metadata(
-    exec: &dyn PlanExecutor,
-    file: &FileMeta,
-    file_type: FileType,
-    metrics: &mut CheckpointMetrics,
-) -> KernelResult<(Vec<Sidecar>, Option<CheckpointMetadata>)> {
-    let schema = schema_ref! { (&SIDECAR_FIELD), (&CHECKPOINT_METADATA_FIELD) };
-    let predicate = Predicate::or(
-        col!(SIDECAR_NAME).is_not_null(),
-        col!(CHECKPOINT_METADATA_NAME).is_not_null(),
-    );
-    let plan = match file_type {
-        FileType::Parquet => PlanBuilder::scan_parquet([file.clone()], &[], schema),
-        FileType::Json => PlanBuilder::scan_json([file.clone()], &[], schema),
-    }?
-    .filter(predicate)?
-    .build()?;
-    #[derive(delta_kernel_derive::TryFromStructRows)]
-    struct CheckpointRows {
-        sidecar: Vec<Sidecar>,
-        checkpoint_metadata: Option<CheckpointMetadata>,
+impl<'a> CheckpointReader<'a> {
+    fn for_engine(engine: &'a dyn Engine) -> Self {
+        #[cfg(feature = "declarative-plans")]
+        if let Some(executor) = declarative_executor(engine) {
+            return Self::Plan(executor);
+        }
+        Self::Handlers(engine)
     }
-    metrics.metadata_query_calls += 1;
-    let rows: CheckpointRows =
-        exec.execute_plan_into(plan)
-            .map_err(|error| match error.without_backtrace() {
-                KernelError::ScalarConversion(_) => {
-                    KernelError::invalid_checkpoint(error.to_string())
-                }
-                _ => error,
-            })?;
-    Ok((rows.sidecar, rows.checkpoint_metadata))
+
+    #[tracing::instrument(
+        name = "checkpoint_info.read_parquet_footer_schema",
+        skip_all,
+        fields(enable_call_frame),
+        err
+    )]
+    fn read_parquet_footer_schema(&self, file: FileMeta) -> KernelResult<SchemaRef> {
+        let footer = match self {
+            #[cfg(feature = "declarative-plans")]
+            Self::Plan(executor) => executor.read_parquet_footer(file)?,
+            Self::Handlers(engine) => engine.parquet_handler().read_parquet_footer(&file)?,
+        };
+        Ok(footer.schema)
+    }
+
+    #[tracing::instrument(
+        name = "checkpoint_info.collect_checkpoint_metadata",
+        skip_all,
+        fields(enable_call_frame),
+        err
+    )]
+    fn collect_checkpoint_metadata(
+        &self,
+        root: &ParsedLogPath,
+        metrics: &mut CheckpointMetrics,
+    ) -> KernelResult<(Vec<Sidecar>, Option<CheckpointMetadata>)> {
+        #[derive(delta_kernel_derive::TryFromStructRows)]
+        struct CheckpointRows {
+            sidecar: Vec<Sidecar>,
+            checkpoint_metadata: Option<CheckpointMetadata>,
+        }
+
+        let predicate = Predicate::or(
+            col!(SIDECAR_NAME).is_not_null(),
+            col!(CHECKPOINT_METADATA_NAME).is_not_null(),
+        );
+        let schema = <CheckpointRows as TryFromStructRows>::Row::schema_ref().clone();
+        let rows: CheckpointRows = match self {
+            #[cfg(feature = "declarative-plans")]
+            Self::Plan(executor) => {
+                let file = &root.location;
+                let scan = if root.is_json() {
+                    PlanBuilder::scan_json([file.clone()], &[], schema)
+                } else {
+                    PlanBuilder::scan_parquet([file.clone()], &[], schema)
+                }?;
+                let plan = scan.filter(predicate)?.build()?;
+                metrics.metadata_query_calls += 1;
+                let batches = execute_plan_batches::<CheckpointRows>(executor.as_ref(), plan)?;
+                collect_plan_batches(batches, checkpoint_row_error)
+            }
+            Self::Handlers(engine) => {
+                let predicate = Arc::new(predicate);
+                let eval = engine.evaluation_handler();
+                let keep = eval.new_predicate_evaluator(schema.clone(), predicate.clone())?;
+                metrics.metadata_query_calls += 1;
+                let batches = read_checkpoint_root(*engine, root, schema, Some(predicate))?;
+                // A handler may ignore pushdown and return unrelated actions.
+                let batches = batches.map(|batch| filter_by_predicate(keep.as_ref(), batch?));
+                collect_handler_batches(batches, eval.as_ref(), checkpoint_row_error)
+            }
+        }?;
+        Ok((rows.sidecar, rows.checkpoint_metadata))
+    }
+}
+
+fn checkpoint_row_error(error: KernelError) -> KernelError {
+    match error.without_backtrace() {
+        KernelError::ScalarConversion(_)
+        | KernelError::InvalidStructData(_)
+        | KernelError::MissingData(_)
+        | KernelError::UnexpectedColumnType(_) => {
+            KernelError::invalid_checkpoint(error.to_string())
+        }
+        _ => error,
+    }
 }
 
 #[cfg(test)]
+mod handler_tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::engine::DelegatingEngine;
+    use crate::engine::arrow_expression::ArrowEvaluationHandler;
+    use crate::expressions::{ExpressionRef, PredicateRef, Scalar};
+    use crate::schema::DataType;
+    use crate::unit_test_utils::load_test_table;
+    use crate::{EngineData, EvaluationHandler, ExpressionEvaluator, PredicateEvaluator};
+
+    #[rstest]
+    fn evaluator_null_is_not_a_corrupt_checkpoint(#[values(false, true)] fail_filter: bool) {
+        struct NullPredicateResult {
+            fail_filter: bool,
+        }
+
+        impl EvaluationHandler for NullPredicateResult {
+            fn new_predicate_evaluator(
+                &self,
+                schema: SchemaRef,
+                predicate: PredicateRef,
+            ) -> KernelResult<Arc<dyn PredicateEvaluator>> {
+                let filter = Predicate::or(
+                    col!(SIDECAR_NAME).is_not_null(),
+                    col!(CHECKPOINT_METADATA_NAME).is_not_null(),
+                );
+                let predicate = if (*predicate == filter) == self.fail_filter {
+                    Arc::new(Predicate::NULL)
+                } else {
+                    predicate
+                };
+                ArrowEvaluationHandler.new_predicate_evaluator(schema, predicate)
+            }
+
+            fn new_expression_evaluator(
+                &self,
+                schema: SchemaRef,
+                expression: ExpressionRef,
+                output_type: DataType,
+            ) -> KernelResult<Arc<dyn ExpressionEvaluator>> {
+                ArrowEvaluationHandler.new_expression_evaluator(schema, expression, output_type)
+            }
+
+            fn create_many(
+                &self,
+                schema: SchemaRef,
+                rows: Vec<Vec<Scalar>>,
+            ) -> KernelResult<Box<dyn EngineData>> {
+                ArrowEvaluationHandler.create_many(schema, rows)
+            }
+        }
+
+        // Given: a valid checkpoint and an engine returning null for the filter or null check.
+        let (engine, snapshot, _dir) = load_test_table("v2-classic-checkpoint-parquet").unwrap();
+        let broken = DelegatingEngine::new(engine.clone())
+            .without_plan_executor()
+            .with_evaluation_handler(Arc::new(NullPredicateResult { fail_filter }));
+
+        // When: discovery evaluates the predicate through the file handlers.
+        let error = snapshot.reader().get_checkpoint_info(&broken).unwrap_err();
+
+        // Then: the evaluator error survives and a working engine can retry.
+        assert!(
+            matches!(error.without_backtrace(), KernelError::MissingData(_)),
+            "{error}"
+        );
+        assert!(snapshot.cached_checkpoint_info().is_none());
+        assert!(
+            snapshot
+                .reader()
+                .get_checkpoint_info(engine.as_ref())
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[cfg(all(test, feature = "declarative-plans"))]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::Path;
@@ -304,20 +425,28 @@ mod tests {
     };
     use crate::checkpoint::CheckpointKind;
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
+    use crate::engine::plans::PlanBasedEngine;
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::SyncPlanExecutor;
     use crate::engine::{CountingEngine, DelegatingEngine, RelaxedCounter};
-    use crate::expressions::Predicate;
     use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint, LastCheckpointV2};
     use crate::log_segment_files::LogSegmentFiles;
     use crate::path::LogPathFileType;
     use crate::plans::ir::nodes::Operator;
-    use crate::plans::{IoOperation, Operation, PlanResult};
+    use crate::plans::{IoOperation, Operation, PlanExecutorCapabilities, PlanResult};
     use crate::schema::{DataType, SchemaStructPatchBuilder, StructField, schema, schema_ref};
     use crate::unit_test_utils::{
         copy_test_table, create_log_path, create_log_path_with_size, load_test_table,
     };
     use crate::{Engine, KernelError, KernelResult, Result, Snapshot};
+
+    fn resolve_with(
+        exec: Arc<dyn PlanExecutor>,
+        segment: &LogSegment,
+    ) -> Option<CheckpointResolveResult> {
+        let engine = PlanBasedEngine::new(/* fallback */ None, exec);
+        CheckpointInfo::resolve(&engine, segment)
+    }
 
     /// Counts discovery I/O and batches, checks query filters, and can split batches or inject
     /// a one-shot batch failure or executor panic.
@@ -327,6 +456,7 @@ mod tests {
         footer_reads: RelaxedCounter,
         batches_read: Arc<RelaxedCounter>,
         rows_in_batch: Option<usize>,
+        capabilities: PlanExecutorCapabilities,
         allow_null_required_fields: bool,
         fail_query_once: AtomicBool,
         panic_once: AtomicBool,
@@ -341,6 +471,7 @@ mod tests {
                 footer_reads: RelaxedCounter::default(),
                 batches_read: Arc::new(RelaxedCounter::default()),
                 rows_in_batch: Some(1),
+                capabilities: PlanExecutorCapabilities::Full,
                 allow_null_required_fields: false,
                 fail_query_once: AtomicBool::new(false),
                 panic_once: AtomicBool::new(false),
@@ -355,6 +486,10 @@ mod tests {
     }
 
     impl PlanExecutor for CountingExecutor {
+        fn capabilities(&self) -> PlanExecutorCapabilities {
+            self.capabilities
+        }
+
         fn execute_op(&self, mut op: Operation) -> KernelResult<PlanResult> {
             match &mut op {
                 Operation::QueryPlan(plan) => {
@@ -362,31 +497,32 @@ mod tests {
                         Operator::Filter(filter) => Some(filter.predicate.as_ref()),
                         _ => None,
                     });
-                    assert_eq!(
-                        predicate,
-                        Some(&Predicate::or(
-                            col!(SIDECAR_NAME).is_not_null(),
-                            col!(CHECKPOINT_METADATA_NAME).is_not_null(),
-                        ))
+                    let filter = Predicate::or(
+                        col!(SIDECAR_NAME).is_not_null(),
+                        col!(CHECKPOINT_METADATA_NAME).is_not_null(),
                     );
+                    match self.capabilities {
+                        PlanExecutorCapabilities::Full => assert_eq!(predicate, Some(&filter)),
+                        PlanExecutorCapabilities::IoOnly => assert!(predicate.is_none()),
+                    }
                     if self.allow_null_required_fields {
                         for node in &mut plan.nodes {
                             if let Operator::ScanJson(scan) = &mut node.op {
                                 // Model readers that leave required-value validation to kernel.
-                                scan.schema = Arc::new(
-                                    SchemaStructPatchBuilder::new()
-                                        .replace_at(
-                                            [SIDECAR_NAME],
-                                            "path",
-                                            StructField::nullable("path", DataType::STRING),
-                                        )
-                                        .replace_at(
-                                            [CHECKPOINT_METADATA_NAME],
-                                            "version",
-                                            StructField::nullable("version", DataType::LONG),
-                                        )
-                                        .build(&scan.schema)?,
-                                );
+                                let mut patch = SchemaStructPatchBuilder::new();
+                                for (action, field, ty) in [
+                                    (SIDECAR_NAME, "path", DataType::STRING),
+                                    (SIDECAR_NAME, "sizeInBytes", DataType::LONG),
+                                    (SIDECAR_NAME, "modificationTime", DataType::LONG),
+                                    (CHECKPOINT_METADATA_NAME, "version", DataType::LONG),
+                                ] {
+                                    patch = patch.replace_at(
+                                        [action],
+                                        field,
+                                        StructField::nullable(field, ty),
+                                    );
+                                }
+                                scan.schema = Arc::new(patch.build(&scan.schema)?);
                             }
                         }
                     }
@@ -523,6 +659,8 @@ mod tests {
         #[case] expect_parsed: bool,
         #[case] unhinted_query_scans: u64,
         #[values(false, true)] omit_hint: bool,
+        #[values(PlanExecutorCapabilities::Full, PlanExecutorCapabilities::IoOnly)]
+        capabilities: PlanExecutorCapabilities,
     ) {
         // Given: a checkpoint layout with or without a matching hint.
         let (_engine, snapshot, _tempdir) = load_test_table(table).unwrap();
@@ -530,10 +668,13 @@ mod tests {
         if omit_hint {
             segment.last_checkpoint_metadata = None;
         }
-        let exec = CountingExecutor::new();
+        let exec = Arc::new(CountingExecutor {
+            capabilities,
+            ..CountingExecutor::new()
+        });
 
         // When: the shared resolver discovers the complete checkpoint.
-        let resolved = CheckpointInfo::resolve(&exec, &segment);
+        let resolved = resolve_with(exec.clone(), &segment);
         assert_eq!(resolved.is_some(), expected_checkpoint.is_some());
         if let Some(resolved) = &resolved {
             let metrics = &resolved.metrics;
@@ -632,11 +773,9 @@ mod tests {
         assert!(info.last_checkpoint().v2_checkpoint().is_none());
         assert!(info.last_checkpoint().parts().is_none());
         let checkpoint_info = snapshot.checkpoint_info(engine.as_ref()).unwrap().unwrap();
-        let sidecar_schema = read_parquet_footer_schema(
-            &SyncPlanExecutor::default(),
-            checkpoint_info.sidecars.as_ref()[0].clone(),
-        )
-        .unwrap();
+        let sidecar_schema = CheckpointReader::Plan(Arc::new(SyncPlanExecutor::default()))
+            .read_parquet_footer_schema(checkpoint_info.sidecars.as_ref()[0].clone())
+            .unwrap();
         assert_eq!(info.leaf_schema(), &sidecar_schema);
     }
 
@@ -653,11 +792,13 @@ mod tests {
         };
 
         // When: the checkpoint schema is resolved.
-        let checkpoint_info =
-            CheckpointInfo::resolve(&SyncPlanExecutor::default(), snapshot.log_segment())
-                .unwrap()
-                .result
-                .unwrap();
+        let checkpoint_info = resolve_with(
+            Arc::new(SyncPlanExecutor::default()),
+            snapshot.log_segment(),
+        )
+        .unwrap()
+        .result
+        .unwrap();
 
         // Then: incompatible parsed statistics are unavailable.
         assert!(!LogSegment::schema_has_compatible_stats_parsed(
@@ -681,11 +822,13 @@ mod tests {
         let (_engine, snapshot, _tempdir) =
             load_test_table("v1-multi-part-partitioned-struct-stats-only").unwrap();
         // When: its parsed partition schema is resolved.
-        let checkpoint_info =
-            CheckpointInfo::resolve(&SyncPlanExecutor::default(), snapshot.log_segment())
-                .unwrap()
-                .result
-                .unwrap();
+        let checkpoint_info = resolve_with(
+            Arc::new(SyncPlanExecutor::default()),
+            snapshot.log_segment(),
+        )
+        .unwrap()
+        .result
+        .unwrap();
 
         // Then: missing columns are allowed, but incompatible column types are rejected.
         assert_eq!(
@@ -717,10 +860,10 @@ mod tests {
                 .unwrap()
                 .non_file_actions = None;
         }
-        let exec = CountingExecutor::new();
+        let exec = Arc::new(CountingExecutor::new());
 
         // When: checkpoint metadata is resolved from the hint.
-        let resolved = CheckpointInfo::resolve(&exec, &segment).unwrap();
+        let resolved = resolve_with(exec.clone(), &segment).unwrap();
         let metrics = resolved.metrics;
         let checkpoint_info = resolved.result.unwrap();
         assert_eq!(metrics.source, Some(CheckpointSource::Resolved));
@@ -854,10 +997,10 @@ mod tests {
             }),
             ..Default::default()
         });
-        let exec = CountingExecutor::new();
+        let exec = Arc::new(CountingExecutor::new());
 
         // When: full metadata is resolved.
-        let resolved = CheckpointInfo::resolve(&exec, &segment).unwrap();
+        let resolved = resolve_with(exec.clone(), &segment).unwrap();
         let checkpoint_info = resolved.result.unwrap();
         let metrics = resolved.metrics;
         assert_eq!(metrics.version, root.version);
@@ -893,9 +1036,9 @@ mod tests {
             load_test_table("v2-checkpoints-parquet-without-sidecars").unwrap();
         let mut segment = snapshot.log_segment().clone();
         let root = segment.listed.checkpoint_parts[0].clone();
-        let expected_schema =
-            read_parquet_footer_schema(&SyncPlanExecutor::default(), root.location.clone())
-                .unwrap();
+        let expected_schema = CheckpointReader::Plan(Arc::new(SyncPlanExecutor::default()))
+            .read_parquet_footer_schema(root.location.clone())
+            .unwrap();
         segment.last_checkpoint_metadata = Some(LastCheckpointHint {
             version: root.version,
             size: -1,
@@ -1005,10 +1148,10 @@ mod tests {
         // Given: a complete manifest hint with a compatible or incompatible sidecar schema.
         let segment = segment_with_manifest_hint(extension, compatible);
         let stats_schema = probe_stats_schema();
-        let exec = CountingExecutor::new();
+        let exec = Arc::new(CountingExecutor::new());
 
         // When: metadata is resolved using that hint.
-        let resolved = CheckpointInfo::resolve(&exec, &segment).unwrap();
+        let resolved = resolve_with(exec.clone(), &segment).unwrap();
         let checkpoint_info = resolved.result.unwrap();
         let metrics = resolved.metrics;
         assert_eq!(Some(metrics.version), segment.checkpoint_version);
@@ -1060,7 +1203,9 @@ mod tests {
             .checkpoint_hint_sidecar_file_schema()
             .expect("table's hint carries the sidecar schema");
         // When: the actual Parquet footer is read.
-        let footer = read_parquet_footer_schema(&exec, sidecar).unwrap();
+        let footer = CheckpointReader::Plan(Arc::new(exec))
+            .read_parquet_footer_schema(sidecar)
+            .unwrap();
 
         // Then: the hint is a faithful substitute for the footer schema.
         assert_eq!(&hint_schema, footer.as_ref());
@@ -1078,7 +1223,7 @@ mod tests {
         #[case] expected: Option<i64>,
     ) {
         // Given: a writer hint and checkpoint tag with varying count validity.
-        let mut segment = segment_with_manifest_hint("json", true);
+        let mut segment = segment_with_manifest_hint("json", true /* compatible */);
         let hint = segment.last_checkpoint_metadata.as_mut().unwrap();
         hint.num_of_add_files = hint_count;
         hint.checksum = Some("original serialized hint checksum".to_owned());
@@ -1100,7 +1245,7 @@ mod tests {
                 .insert(CHECKPOINT_NUM_ADD_FILES_TAG.to_owned(), tag.to_owned());
         }
         // When: selected-checkpoint metadata is derived.
-        let resolved = CheckpointInfo::resolve(&CountingExecutor::new(), &segment)
+        let resolved = resolve_with(Arc::new(CountingExecutor::new()), &segment)
             .unwrap()
             .result
             .unwrap();
@@ -1253,66 +1398,47 @@ mod tests {
     }
 
     #[rstest]
-    fn failed_resolution_can_retry_and_new_snapshots_resolve_independently(
+    fn handler_discovery_is_shared_with_readers_and_scan_planning(
         #[values(false, true)] type_getter: bool,
-    ) {
-        // Given: an unresolved classic-named checkpoint and a getter without an executor.
-        let (engine, snapshot, _tempdir) =
-            load_test_table("v2-classic-checkpoint-parquet").unwrap();
-        let missing = DelegatingEngine::new(engine.clone()).without_plan_executor();
-        let read = |snapshot: &Snapshot, engine: &dyn Engine| {
-            if type_getter {
-                snapshot.reader().get_checkpoint_type(engine).map(|_| ())
-            } else {
-                snapshot.reader().get_checkpoint_info(engine).map(|_| ())
-            }
-        };
+    ) -> Result<()> {
+        // Given: a classic checkpoint whose type requires reading the root.
+        let (engine, snapshot, _tempdir) = load_test_table("v2-classic-checkpoint-parquet")?;
+        let handlers = DelegatingEngine::new(engine.clone()).without_plan_executor();
         assert!(snapshot.known_checkpoint_type().is_none());
-        assert!(read(&snapshot, &missing).is_err());
-        let resolved = snapshot.checkpoint_info_with_metrics(&missing).unwrap();
-        assert!(resolved.result.is_err());
-        let metrics = resolved.metrics;
-        assert_eq!(
-            Some(metrics.version),
-            snapshot.log_segment().checkpoint_version
-        );
-        assert!(metrics.info.is_none());
-        assert!(metrics.source.is_none());
-        assert_eq!(metrics.root_footer_calls, 0);
-        assert_eq!(metrics.sidecar_footer_calls, 0);
-        assert_eq!(metrics.metadata_query_calls, 0);
-        assert!(snapshot.cached_checkpoint_info().is_none());
 
-        // When: a working executor retries the same getter.
-        read(&snapshot, engine.as_ref()).unwrap();
-        let first = resolve_checkpoint_info(&snapshot, &missing);
+        // When: a reader without a plan executor resolves the checkpoint through file handlers.
+        if type_getter {
+            assert_eq!(
+                snapshot.reader().get_checkpoint_type(&handlers)?,
+                Some(SelectedCheckpointType::V2)
+            );
+        }
+        let first = snapshot.reader().get_checkpoint_info(&handlers)?.unwrap();
 
-        // Then: readers and scans can reuse the cache even without an executor.
-        let cached = resolve_checkpoint_info(&snapshot, &missing);
+        // Then: a second reader and scan planning share that result without further I/O.
+        let exec = Arc::new(CountingExecutor::new());
+        let counted = DelegatingEngine::new(engine).with_plan_executor(exec.clone());
+        let cached = snapshot.reader().get_checkpoint_info(&counted)?.unwrap();
         assert!(Arc::ptr_eq(&first, &cached));
         snapshot
             .clone()
             .scan_builder()
-            .build()
-            .unwrap()
-            .declarative_metadata_scan_plan(&missing)
-            .unwrap();
-        // When: another snapshot is constructed from the same log segment.
-        let new_snapshot = Snapshot::new(
+            .build()?
+            .declarative_metadata_scan_plan(&counted)?;
+        assert_eq!(exec.io_counts(), (0, 0));
+
+        // When: rebuilding the snapshot with the same log segment.
+        let rebuilt = Snapshot::new(
             snapshot.log_segment().clone(),
             snapshot.table_configuration().clone(),
-        )
-        .unwrap();
+        )?;
 
-        // Then: neither its getter nor its scan inherits the original cache.
-        assert!(read(&new_snapshot, &missing).is_err());
-        let scan = Arc::new(new_snapshot).scan_builder().build().unwrap();
-        let error = scan.declarative_metadata_scan_plan(&missing).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("does not provide a PlanExecutor")
-        );
+        // Then: the new snapshot resolves an equal result in its own cache.
+        assert!(rebuilt.cached_checkpoint_info().is_none());
+        let other = rebuilt.reader().get_checkpoint_info(&counted)?.unwrap();
+        assert_eq!(first, other);
+        assert!(!Arc::ptr_eq(&first, &other));
+        Ok(())
     }
 
     #[test]
@@ -1397,15 +1523,26 @@ mod tests {
     #[case::multiple_actions("multiple_actions", "exactly one non-null variant")]
     #[case::null_metadata_version(
         "null_metadata_version",
-        "Value for non-nullable field \"version\" cannot be null"
+        r#"Value for non-nullable field "version" cannot be null"#
     )]
-    #[case::null_sidecar_path(
-        "null_sidecar_path",
-        "Value for non-nullable field \"path\" cannot be null"
+    #[case::empty_sidecar(
+        "empty_sidecar",
+        r#"Value for non-nullable field "path" cannot be null"#
+    )]
+    #[case::null_sidecar_path("path", r#"Value for non-nullable field "path" cannot be null"#)]
+    #[case::null_sidecar_size(
+        "sizeInBytes",
+        r#"Value for non-nullable field "sizeInBytes" cannot be null"#
+    )]
+    #[case::null_sidecar_time(
+        "modificationTime",
+        r#"Value for non-nullable field "modificationTime" cannot be null"#
     )]
     fn invalid_checkpoint_metadata_is_rejected(
         #[case] scenario: &str,
         #[case] expected_error: &str,
+        #[values(PlanExecutorCapabilities::Full, PlanExecutorCapabilities::IoOnly)]
+        capabilities: PlanExecutorCapabilities,
         #[values(None, Some(1))] rows_in_batch: Option<usize>,
     ) {
         // GIVEN: an unhinted root with invalid actions and a reader allowing null required fields.
@@ -1428,13 +1565,17 @@ mod tests {
                 lines.push(duplicate);
             }
             "version_mismatch" => metadata["version"] = serde_json::json!(root.version + 1),
-            "null_metadata_version" => metadata["version"] = serde_json::Value::Null,
-            "null_sidecar_path" => {
+            "null_metadata_version" => *metadata = serde_json::json!({"version": null}),
+            "empty_sidecar" | "path" | "sizeInBytes" | "modificationTime" => {
                 let sidecar = lines
                     .iter_mut()
                     .find_map(|action| action.get_mut(SIDECAR_NAME))
                     .unwrap();
-                sidecar["path"] = serde_json::Value::Null;
+                if scenario == "empty_sidecar" {
+                    *sidecar = serde_json::json!({});
+                } else {
+                    sidecar[scenario] = serde_json::Value::Null;
+                }
             }
             "multiple_actions" => {
                 let metadata = metadata.clone();
@@ -1447,14 +1588,15 @@ mod tests {
             _ => unreachable!(),
         }
         write_checkpoint_actions(&path, &lines);
-        let exec = CountingExecutor {
+        let exec = Arc::new(CountingExecutor {
             rows_in_batch,
+            capabilities,
             allow_null_required_fields: true,
             ..CountingExecutor::new()
-        };
+        });
 
         // WHEN: discovery reads the malformed checkpoint actions.
-        let resolved = CheckpointInfo::resolve(&exec, &segment).unwrap();
+        let resolved = resolve_with(exec.clone(), &segment).unwrap();
 
         // THEN: resolution rejects the actions before reading sidecar footers and retains metrics.
         let metrics = resolved.metrics;
@@ -1466,6 +1608,10 @@ mod tests {
         assert_eq!(metrics.sidecar_footer_calls, 0);
         assert_eq!(metrics.metadata_query_calls, 1);
 
+        assert!(
+            matches!(error.without_backtrace(), KernelError::InvalidCheckpoint(_)),
+            "{error}"
+        );
         assert!(error.to_string().contains(expected_error), "{error}");
         assert_eq!(exec.query_scans.get(), 1);
     }
@@ -1482,7 +1628,7 @@ mod tests {
         #[values(false, true)] scan_first: bool,
     ) {
         // Given: hinted file sizes that are negative or exceed the individual or combined limit.
-        let mut segment = segment_with_manifest_hint("json", true);
+        let mut segment = segment_with_manifest_hint("json", true /* compatible */);
         segment.listed.checkpoint_parts[0].location.size = root_bytes;
         segment
             .last_checkpoint_metadata
@@ -1645,11 +1791,9 @@ mod tests {
                 .is_none()
         );
         if malformed_tags {
-            let footer = read_parquet_footer_schema(
-                &SyncPlanExecutor::default(),
-                checkpoint_info.sidecars.as_ref()[0].clone(),
-            )
-            .unwrap();
+            let footer = CheckpointReader::Plan(Arc::new(SyncPlanExecutor::default()))
+                .read_parquet_footer_schema(checkpoint_info.sidecars.as_ref()[0].clone())
+                .unwrap();
             assert_eq!(info.leaf_schema(), &footer);
         } else {
             assert_eq!(info.leaf_schema().as_ref(), &tagged_schema);
@@ -1729,7 +1873,48 @@ mod tests {
     }
 
     #[rstest]
-    fn batch_failure_does_not_cache_partial_sidecars(#[values(false, true)] scan_first: bool) {
+    fn source_errors_survive_open_and_iteration(#[values(false, true)] on_open: bool) {
+        struct FailingReader {
+            on_open: bool,
+        }
+
+        impl PlanExecutor for FailingReader {
+            fn capabilities(&self) -> PlanExecutorCapabilities {
+                PlanExecutorCapabilities::IoOnly
+            }
+
+            fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
+                assert!(matches!(op, Operation::QueryPlan(_)));
+                let error = KernelError::missing_data("source");
+                if self.on_open {
+                    Err(error)
+                } else {
+                    Ok(PlanResult::Data(Box::new(std::iter::once(Err(error)))))
+                }
+            }
+        }
+
+        // Given: a JSON checkpoint whose reader fails before or during iteration.
+        let mut segment = segment_with_manifest_hint("json", true /* compatible */);
+        segment.last_checkpoint_metadata = None;
+
+        // When: the source reports missing data before Kernel can decode a row.
+        let resolved = resolve_with(Arc::new(FailingReader { on_open }), &segment).unwrap();
+
+        // Then: the timing of the failure does not change its error code.
+        let error = resolved.result.unwrap_err();
+        assert!(
+            matches!(error.without_backtrace(), KernelError::MissingData(_)),
+            "{error}"
+        );
+    }
+
+    #[rstest]
+    fn batch_failure_does_not_cache_partial_sidecars(
+        #[values(false, true)] scan_first: bool,
+        #[values(PlanExecutorCapabilities::Full, PlanExecutorCapabilities::IoOnly)]
+        capabilities: PlanExecutorCapabilities,
+    ) {
         // Given: an unhinted manifest whose reader fails after consuming one sidecar.
         let (engine, snapshot, _tempdir) =
             load_test_table("v2-checkpoints-json-with-sidecars").unwrap();
@@ -1752,9 +1937,12 @@ mod tests {
         let snapshot = Snapshot::builder_for(snapshot.table_root().clone())
             .build(engine.as_ref())
             .unwrap();
-        let exec = Arc::new(CountingExecutor::new());
+        let exec = Arc::new(CountingExecutor {
+            capabilities,
+            ..CountingExecutor::new()
+        });
         exec.fail_query_once.store(true, Ordering::Relaxed);
-        let engine = DelegatingEngine::new(engine).with_plan_executor(exec.clone());
+        let engine = PlanBasedEngine::new(Some(engine), exec.clone());
 
         // When: either scan planning or a getter encounters the failure after one sidecar.
         let error = if scan_first {
@@ -1781,6 +1969,10 @@ mod tests {
         };
 
         // Then: the partial result is discarded, so the getter can retry the complete read.
+        assert!(!matches!(
+            error.without_backtrace(),
+            KernelError::InvalidCheckpoint(_)
+        ));
         assert!(error.to_string().contains("injected batch failure"));
         assert_eq!(exec.batches_read.get(), 3);
         assert!(snapshot.cached_checkpoint_info().is_none());

@@ -52,8 +52,8 @@ use crate::schema::{
 };
 use crate::utils::require;
 use crate::{
-    DeltaError, Engine, Error, FileMeta, KernelError, KernelResult, KernelResultIterator,
-    Predicate, PredicateRef, Result, RowVisitor, StorageHandler, Version,
+    DeltaError, Engine, Error, FileDataReadResultIterator, FileMeta, KernelError, KernelResult,
+    KernelResultIterator, Predicate, PredicateRef, Result, RowVisitor, StorageHandler, Version,
 };
 
 mod checkpoint_stats_diagnostics;
@@ -275,6 +275,27 @@ pub(crate) fn validate_catalog_version_bounds(
     }
 
     Ok(())
+}
+
+/// Read projected columns from one checkpoint file. Handlers may ignore the predicate.
+pub(crate) fn read_checkpoint_root(
+    engine: &dyn Engine,
+    root: &ParsedLogPath,
+    schema: SchemaRef,
+    predicate: Option<PredicateRef>,
+) -> KernelResult<FileDataReadResultIterator> {
+    let files = std::slice::from_ref(&root.location);
+    match root.extension.as_str() {
+        "json" => engine
+            .json_handler()
+            .read_json_files(files, schema, predicate),
+        "parquet" => engine
+            .parquet_handler()
+            .read_parquet_files(files, schema, predicate),
+        _ => Err(KernelError::invalid_checkpoint(
+            "Unknown checkpoint file format",
+        )),
+    }
 }
 
 /// Returns the column whose non-nullness identifies a row containing `action_name`.
@@ -1881,20 +1902,7 @@ impl LogSegment {
         engine: &dyn Engine,
         checkpoint: &ParsedLogPath,
     ) -> KernelResult<Vec<FileMeta>> {
-        // Read checkpoint with just the sidecar column
-        let batches = match checkpoint.extension.as_str() {
-            "json" => engine.json_handler().read_json_files(
-                std::slice::from_ref(&checkpoint.location),
-                Self::sidecar_read_schema(),
-                None,
-            )?,
-            "parquet" => engine.parquet_handler().read_parquet_files(
-                std::slice::from_ref(&checkpoint.location),
-                Self::sidecar_read_schema(),
-                None,
-            )?,
-            _ => return Ok(vec![]),
-        };
+        let batches = read_checkpoint_root(engine, checkpoint, Self::sidecar_read_schema(), None)?;
 
         // Extract sidecar file references
         let mut visitor = SidecarVisitor::default();

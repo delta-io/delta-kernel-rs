@@ -2,11 +2,7 @@
 //! has schema etc.)
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-#[cfg(feature = "declarative-plans")]
-use std::sync::Mutex;
-#[cfg(any(feature = "adaptive-metadata-in-dev", feature = "declarative-plans"))]
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use delta_kernel_derive::internal_api;
@@ -16,7 +12,6 @@ use url::Url;
 #[cfg(feature = "declarative-plans")]
 use crate::FileMeta;
 use crate::action_reconciliation::calculate_transaction_expiration_timestamp;
-#[cfg(feature = "declarative-plans")]
 use crate::action_reconciliation::checkpoint_info::CheckpointResolveResult;
 #[cfg(feature = "declarative-plans")]
 use crate::action_reconciliation::plan::action_set::ActionSet;
@@ -30,10 +25,8 @@ use crate::actions::{ADD_NAME, REMOVE_NAME};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::{CheckpointAction, LastManifestCommit};
 use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA_SCHEMA};
-#[cfg(feature = "declarative-plans")]
-use crate::checkpoint::CheckpointInfo;
 use crate::checkpoint::{
-    CheckpointSpec, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
+    CheckpointInfo, CheckpointSpec, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
     SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
 };
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
@@ -57,12 +50,11 @@ use crate::log_segment::{
 use crate::metrics::events::{
     CHECKSUM_WRITE_SPAN, DOMAIN_METADATA_LOADED_SPAN, SET_TRANSACTION_LOADED_SPAN,
 };
-#[cfg(feature = "declarative-plans")]
-use crate::metrics::{CheckpointMetrics, CheckpointSource};
 use crate::metrics::{
-    CheckpointWriteMode, CheckpointWriteOutcome, ChecksumWriteOutcome, ChecksumWriteResolutionMode,
-    MetricId, PublishOutcome, PublishPhaseOutcome, SnapshotLoadMetricContext,
-    emit_protocol_metadata_load, emit_protocol_metadata_load_failure,
+    CheckpointMetrics, CheckpointSource, CheckpointWriteMode, CheckpointWriteOutcome,
+    ChecksumWriteOutcome, ChecksumWriteResolutionMode, MetricId, PublishOutcome,
+    PublishPhaseOutcome, SnapshotLoadMetricContext, emit_protocol_metadata_load,
+    emit_protocol_metadata_load_failure,
 };
 use crate::path::ParsedLogPath;
 #[cfg(feature = "declarative-plans")]
@@ -158,10 +150,8 @@ pub struct Snapshot {
     /// an incremental update advanced. Used only when naming and protocol do not decide it, and
     /// replaced by discovery once the checkpoint is read.
     retained_checkpoint_type: Option<SelectedCheckpointType>,
-    /// Complete state for the frozen segment. Shared with scan plans; failed reads are not cached.
-    #[cfg(feature = "declarative-plans")]
+    /// Complete state for the frozen segment. Readers and scan plans cache only successful reads.
     checkpoint_info: OnceLock<Option<Arc<CheckpointInfo>>>,
-    #[cfg(feature = "declarative-plans")]
     checkpoint_info_init: Mutex<()>,
     /// This snapshot's latest AMT `checkpoint` action (see
     /// [`Snapshot::latest_checkpoint_action`]), filled at build time when P&M replay or the
@@ -374,9 +364,7 @@ impl Snapshot {
             built_as_latest,
             skipped_new_checkpoints,
             retained_checkpoint_type: None,
-            #[cfg(feature = "declarative-plans")]
             checkpoint_info: OnceLock::new(),
-            #[cfg(feature = "declarative-plans")]
             checkpoint_info_init: Mutex::new(()),
             #[cfg(feature = "adaptive-metadata-in-dev")]
             checkpoint_action: match captured_checkpoint_action {
@@ -389,13 +377,11 @@ impl Snapshot {
     }
 
     /// Returns only completed metadata, without waiting for or starting checkpoint discovery.
-    #[cfg(feature = "declarative-plans")]
     pub(crate) fn cached_checkpoint_info(&self) -> Option<&Option<Arc<CheckpointInfo>>> {
         self.checkpoint_info.get()
     }
 
     /// Resolve checkpoint state once, without caching failures or holding an engine reference.
-    #[cfg(feature = "declarative-plans")]
     pub(crate) fn checkpoint_info(
         &self,
         engine: &dyn Engine,
@@ -406,7 +392,6 @@ impl Snapshot {
     }
 
     /// Resolve checkpoint state and retain metrics, including work performed before an error.
-    #[cfg(feature = "declarative-plans")]
     pub(crate) fn checkpoint_info_with_metrics(
         &self,
         engine: &dyn Engine,
@@ -419,7 +404,6 @@ impl Snapshot {
         Some(resolved)
     }
 
-    #[cfg(feature = "declarative-plans")]
     fn checkpoint_info_inner(&self, engine: &dyn Engine) -> Option<CheckpointResolveResult> {
         let Some(version) = self.log_segment.checkpoint_version else {
             let _ = self.checkpoint_info.set(None);
@@ -450,13 +434,7 @@ impl Snapshot {
                 metrics,
             });
         }
-        let resolved = match engine.require_plan_executor() {
-            Ok(executor) => CheckpointInfo::resolve(executor.as_ref(), self.log_segment())?,
-            Err(error) => CheckpointResolveResult {
-                result: Err(error),
-                metrics,
-            },
-        };
+        let resolved = CheckpointInfo::resolve(engine, self.log_segment())?;
         // Publish selected-checkpoint metadata only after every fallible operation succeeds.
         if let Ok(info) = &resolved.result {
             let _ = self.checkpoint_info.set(Some(info.clone()));
@@ -817,7 +795,6 @@ impl Snapshot {
     /// discovery, the Delta protocol's naming and feature rules, or the retained type.
     pub(crate) fn known_checkpoint_type(&self) -> Option<SelectedCheckpointType> {
         let root = self.log_segment.listed.checkpoint_parts.first()?;
-        #[cfg(feature = "declarative-plans")]
         if let Some(Some(info)) = self.cached_checkpoint_info() {
             return Some(info.checkpoint_type());
         }
@@ -955,15 +932,13 @@ impl Snapshot {
     ///
     /// TODO(#2757): Optimize the estimation accuracy.
     pub fn estimated_owned_heap_size_bytes(&self) -> usize {
-        let size = self.log_segment.listed.estimated_heap_size_bytes()
+        self.log_segment.listed.estimated_heap_size_bytes()
             + self.log_segment.log_root.as_str().len()
             + self
                 .table_configuration()
                 .metadata()
                 .schema_string()
-                .capacity();
-        #[cfg(feature = "declarative-plans")]
-        let size = size
+                .capacity()
             + self
                 .checkpoint_info
                 .get()
@@ -975,8 +950,7 @@ impl Snapshot {
                             .iter()
                             .map(|file| file.location.as_str().len())
                             .sum::<usize>()
-                });
-        size
+                })
     }
 
     /// Get the [`TableProperties`] for this [`Snapshot`].

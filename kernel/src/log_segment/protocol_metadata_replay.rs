@@ -41,7 +41,7 @@ use crate::plans::ir::nodes::FileType;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::ir::plan::Plan;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{Operation, PlanBuilder, PlanExecutor, PlanExecutorCapabilities};
+use crate::plans::{Operation, PlanBuilder, PlanExecutor, declarative_executor};
 #[cfg(feature = "declarative-plans")]
 use crate::schema::SchemaRef;
 use crate::schema::{
@@ -450,9 +450,7 @@ impl PmReader {
     #[cfg_attr(not(feature = "declarative-plans"), allow(unused_variables))]
     fn for_engine(engine: &dyn Engine) -> Self {
         #[cfg(feature = "declarative-plans")]
-        if let Some(executor) = engine.plan_executor()
-            && executor.capabilities() == PlanExecutorCapabilities::Full
-        {
+        if let Some(executor) = declarative_executor(engine) {
             return Self::Plan(executor);
         }
         Self::Files

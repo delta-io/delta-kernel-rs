@@ -112,6 +112,8 @@
 //!
 //! This module is opt-in behind the `declarative-plans` feature flag.
 
+use std::sync::Arc;
+
 mod builder;
 pub mod ir;
 pub mod proto;
@@ -127,7 +129,8 @@ use crate::expressions::struct_rows::engine_rows;
 pub use crate::file_namer::FileNamer;
 use crate::schema::ToSchema;
 use crate::{
-    AsAny, EngineData, FileMeta, KernelError, KernelResult, KernelResultIterator, ParquetFooter,
+    AsAny, Engine, EngineData, FileDataReadResultIterator, FileMeta, KernelError, KernelResult,
+    KernelResultIterator, ParquetFooter,
 };
 
 /// Execution capabilities declared by a [`PlanExecutor`].
@@ -213,17 +216,7 @@ pub trait PlanExecutorExt: PlanExecutor {
     /// into a native map. Duplicate-key results are unspecified. Other collections, decimals, and
     /// timestamps are unsupported, including for empty streams.
     fn execute_plan_into<T: TryFromStructRows>(&self, plan: Plan) -> KernelResult<T> {
-        let schema = <T::Row as ToSchema>::schema_ref();
-        for field in schema.fields() {
-            engine_rows::ensure_supported(field)?;
-        }
-        if &plan.schema != schema {
-            return Err(KernelError::invalid_struct_data(format!(
-                "Plan output schema does not match requested schema.\nExpected:\n{schema}\nActual:\n{}",
-                plan.schema
-            )));
-        }
-        T::collect_batches(self.execute_plan(plan)?.into_data()?)
+        T::collect_batches(execute_plan_batches::<T>(self, plan)?)
     }
 }
 
@@ -309,6 +302,31 @@ impl PlanResult {
     fn type_mismatch(&self, expected: &'static str) -> KernelError {
         KernelError::plan_result_type_mismatch(expected, self.variant_name())
     }
+}
+
+/// Check the requested row schema before executing a plan, even if it returns no rows.
+pub(crate) fn execute_plan_batches<T: TryFromStructRows>(
+    executor: &(impl PlanExecutor + ?Sized),
+    plan: Plan,
+) -> KernelResult<FileDataReadResultIterator> {
+    let schema = <T::Row as ToSchema>::schema_ref();
+    for field in schema.fields() {
+        engine_rows::ensure_supported(field)?;
+    }
+    if &plan.schema != schema {
+        return Err(KernelError::invalid_struct_data(format!(
+            "Plan output schema does not match requested schema.\nExpected:\n{schema}\nActual:\n{}",
+            plan.schema
+        )));
+    }
+    executor.execute_plan(plan)?.into_data()
+}
+
+/// Returns an executor that can run relational operators beyond file scans.
+pub(crate) fn declarative_executor(engine: &dyn Engine) -> Option<Arc<dyn PlanExecutor>> {
+    engine
+        .plan_executor()
+        .filter(|executor| executor.capabilities() == PlanExecutorCapabilities::Full)
 }
 
 #[cfg(test)]

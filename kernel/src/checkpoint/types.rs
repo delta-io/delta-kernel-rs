@@ -6,7 +6,7 @@ use crate::table_features::TableFeature;
 
 /// The V1/V2 specification of a selected checkpoint or requested checkpoint write.
 ///
-/// This is independent of the table's configured checkpoint policy. With `declarative-plans`,
+/// This is independent of the table's configured checkpoint policy.
 /// [`crate::snapshot::SnapshotReader`] resolves the selected type through `get_checkpoint_type`
 /// or returns it as part of complete checkpoint information.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +48,6 @@ impl SelectedCheckpointType {
     /// The type of a checkpoint whose contents were read. Naming decides UUID-named and multi-part
     /// checkpoints; a classic-named checkpoint follows the V2 spec when it has a
     /// `checkpointMetadata` action.
-    #[cfg(feature = "declarative-plans")]
     pub(crate) fn from_contents(path: &ParsedLogPath, has_checkpoint_metadata: bool) -> Self {
         Self::from_filename(path).unwrap_or(if has_checkpoint_metadata {
             Self::V2
@@ -125,7 +124,6 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    #[cfg(feature = "declarative-plans")]
     #[rstest]
     #[case::classic_v1(CLASSIC, false, V1)]
     #[case::classic_v2(CLASSIC, true, V2)]
@@ -168,7 +166,7 @@ mod tests {
             .build()
             .unwrap();
         let engine = SyncEngine::new_with_store(table.store().clone());
-        // Without a plan executor, reading the checkpoint to discover its type fails.
+        // Naming and feature support can decide the type before discovery.
         let no_io = CountingEngine::new_no_io(Arc::new(
             DelegatingEngine::new(Arc::new(SyncEngine::new())).without_plan_executor(),
         ));
@@ -183,14 +181,17 @@ mod tests {
         assert!(snapshot.cached_checkpoint_info().is_none());
         if early_type.is_some() {
             assert_eq!(reader.get_checkpoint_type(&no_io).unwrap(), early_type);
-        } else {
-            assert!(reader.get_checkpoint_type(&no_io).is_err());
         }
         assert!(snapshot.cached_checkpoint_info().is_none());
 
         // When the type is requested before or after declarative scan planning.
         if getter_first {
-            assert_eq!(reader.get_checkpoint_type(&engine).unwrap(), expected);
+            let handlers =
+                DelegatingEngine::new(Arc::new(SyncEngine::new_with_store(table.store().clone())))
+                    .without_plan_executor();
+            assert_eq!(reader.get_checkpoint_type(&handlers).unwrap(), expected);
+            assert_eq!(snapshot.known_checkpoint_type(), expected);
+            assert_eq!(reader.get_checkpoint_type(&no_io).unwrap(), expected);
         }
         snapshot
             .clone()

@@ -39,6 +39,8 @@ mod scalars;
 pub(crate) mod struct_rows;
 #[cfg(feature = "internal-api")]
 pub use struct_rows::TryFromStructRows;
+#[cfg(not(feature = "internal-api"))]
+pub(crate) use struct_rows::TryFromStructRows;
 mod sql;
 pub(crate) use self::sql::parse_sql;
 

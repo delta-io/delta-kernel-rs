@@ -192,7 +192,7 @@ impl SnapshotHint {
     }
 
     /// Replaces the selected checkpoint's spec.
-    #[cfg(all(test, feature = "declarative-plans"))]
+    #[cfg(test)]
     pub(crate) fn with_checkpoint_type(
         mut self,
         checkpoint_type: Option<SelectedCheckpointType>,
@@ -275,13 +275,11 @@ impl SnapshotHint {
 
     pub(crate) fn from_snapshot(snapshot: &Snapshot) -> KernelResult<Self> {
         let segment = snapshot.log_segment();
-        let last_checkpoint_hint = segment.checkpoint_hint();
-        #[cfg(feature = "declarative-plans")]
         let last_checkpoint_hint = snapshot
             .cached_checkpoint_info()
             .and_then(Option::as_deref)
             .map(|info| info.last_checkpoint())
-            .or(last_checkpoint_hint);
+            .or_else(|| segment.checkpoint_hint());
         Ok(Self {
             version: snapshot.version(),
             log_segment_files: segment.listed.clone(),
