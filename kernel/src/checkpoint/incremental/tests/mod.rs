@@ -3,6 +3,8 @@ mod base;
 mod eligibility;
 mod metrics;
 mod reconciliation;
+mod schema;
+mod streaming;
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -16,7 +18,7 @@ use url::Url;
 
 use super::SIDECAR_REUSE_WINDOW_MS;
 use super::eligibility::SidecarReuseTailValidator;
-use crate::actions::{Add, CommitInfo, Protocol, Remove, SetTransaction};
+use crate::actions::{Add, CommitInfo, DomainMetadata, Protocol, Remove, SetTransaction};
 use crate::checkpoint::tests::{
     create_metadata_action_with_config, new_in_memory_store, parquet_rows,
     write_commit_to_store as write_actions_to_store, write_crc_to_store,
@@ -28,12 +30,17 @@ use crate::engine::DelegatingEngine;
 use crate::engine::sync::SyncEngine;
 use crate::engine_data::FilteredEngineData;
 use crate::log_replay::ActionsBatch;
-use crate::metrics::CheckpointWriteMode;
+use crate::metrics::{
+    CheckpointWriteMode, CheckpointWriteOutcome, CheckpointWriteSuccess, MetricEvent,
+};
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
 use crate::schema::SchemaRef;
-use crate::unit_test_utils::{Action, create_add_action, create_remove_action};
+use crate::unit_test_utils::{
+    Action, CapturingReporter, create_add_action, create_remove_action,
+    install_thread_local_metrics_reporter,
+};
 use crate::{
     Engine, EngineData, Error, FileDataReadResultIterator, FileMeta, FileSize, FileSlice,
     JsonHandler, KernelError, KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler,
@@ -137,6 +144,16 @@ async fn write_commit_to_store(
 
 fn txn(version: i64) -> Action {
     Action::Txn(SetTransaction::new("checkpoint-test".into(), version, None))
+}
+
+fn stats_only_add_a() -> Action {
+    Action::Add(Add {
+        path: "A".into(),
+        default_row_commit_version: Some(0),
+        data_change: false,
+        stats: Some(r#"{"numRecords":7}"#.into()),
+        ..Default::default()
+    })
 }
 
 #[derive(Clone, Default)]
@@ -489,6 +506,21 @@ async fn assert_hint_counts(store: &InMemory, version: u64) {
         hint["numOfAddFiles"],
         json!(leaves.iter().filter(|row| row.get("add").is_some()).count())
     );
+}
+
+fn single_checkpoint_success(reporter: &CapturingReporter) -> CheckpointWriteSuccess {
+    let events: Vec<_> = reporter
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            MetricEvent::CheckpointWriteSuccess(event) => Some(event),
+            _ => None,
+        })
+        .collect();
+    let [event] = events.as_slice() else {
+        panic!("expected one checkpoint success event, got {events:?}");
+    };
+    event.clone()
 }
 
 #[tokio::test]
