@@ -12,7 +12,9 @@ use crate::actions::{
     CHECKPOINT_METADATA_FIELD, CHECKPOINT_METADATA_NAME, CHECKPOINT_NUM_ADD_FILES_TAG,
     CheckpointMetadata, SIDECAR_FIELD, SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NAME, Sidecar,
 };
-use crate::checkpoint::{CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointInfo, SelectedCheckpointType};
+use crate::checkpoint::{
+    CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointInfo, CheckpointSummary, SelectedCheckpointType,
+};
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::expressions::{ColumnName, Predicate, col};
 use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint, LastCheckpointV2};
@@ -164,17 +166,21 @@ impl CheckpointInfo {
             root_schema = Some(schema.clone());
             schema
         };
+        let checked_sum = |sum: u64, size: u64| {
+            sum.checked_add(size)
+                .ok_or_else(|| KernelError::invalid_checkpoint("Checkpoint size overflow"))
+        };
+        let sidecar_size_in_bytes = files
+            .iter()
+            .map(|file| file.size)
+            .try_fold(0, checked_sum)?;
         let size_in_bytes = segment
             .listed
             .checkpoint_parts
             .iter()
             .map(|part| part.location.size)
-            .chain(files.iter().map(|file| file.size))
-            .try_fold(0u64, |sum, size| {
-                sum.checked_add(size)
-                    .ok_or_else(|| KernelError::invalid_checkpoint("Checkpoint size overflow"))
-            })?;
-        let last_checkpoint = Box::new(derived_last_checkpoint(
+            .try_fold(sidecar_size_in_bytes, checked_sum)?;
+        let last_checkpoint = Arc::new(derived_last_checkpoint(
             root,
             segment.checkpoint_hint(),
             sidecars,
@@ -182,11 +188,29 @@ impl CheckpointInfo {
             root_schema.as_ref(),
             size_in_bytes,
         )?);
-        Ok(Arc::new(Self {
+        let num_remove_files = metadata
+            .as_ref()
+            .filter(|_| !files.is_empty())
+            .and_then(|m| m.tags.as_ref())
+            .and_then(crate::checkpoint::sidecar_action_counts)
+            .filter(|(adds, _)| Some(*adds) == last_checkpoint.num_of_add_files)
+            .map(|(_, removes)| removes as u64);
+        let summary = Arc::new(CheckpointSummary {
+            version: root.version,
             checkpoint_type,
+            num_sidecars: files.len(),
+            num_add_files: last_checkpoint
+                .num_of_add_files
+                .and_then(|n| n.try_into().ok()),
+            num_remove_files,
+            size_in_bytes,
+            sidecar_size_in_bytes,
+            oldest_sidecar_modification_time: files.iter().map(|file| file.last_modified).min(),
+        });
+        Ok(Arc::new(Self {
+            summary,
             leaf_checkpoint_schema,
             sidecars: files,
-            size_in_bytes,
             last_checkpoint,
         }))
     }
