@@ -33,6 +33,11 @@ For code reviews, check documentation touched by or relevant to the selected cha
    When a PR title or description claims to remove a type, trait, method, or concept, check
    whether sibling public symbols with the same concept or prefix remain unmentioned.
 
+   For `unified-kernel/` public APIs, check Javadoc against the caller's obligations, including
+   when a builder is consumed, who closes returned resources and which failures reach the caller.
+   Verify new parity claims in the module README through a public Java call. A raw declaration
+   in `DeltaKernelLib` alone does not establish parity.
+
 2. **Review doc comments on changed items**: For every function, struct, enum, trait, method, or module that was changed or introduced:
    - Flag newly introduced or changed public items (modules, types, traits, macros, functions, and
      methods per `AGENTS.md`) that have no doc comment at all

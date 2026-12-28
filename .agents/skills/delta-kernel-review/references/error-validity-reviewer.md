@@ -86,6 +86,12 @@ appropriate error types, preserve diagnostics, and check whether changed error v
    replay reconciliation); a finding must show that the ignored entry is invalid or ambiguous under
    the contract and that a caller would be affected.
 
+10. **Trace Unified Kernel errors to Java callers.** For changed `unified-kernel/` paths,
+ follow `ExternResult` through `KernelErrors` to the exception class, discriminant, message and
+ any condition, SQLSTATE and parameters. Check thread-local errors are consumed on the calling
+ thread. For callbacks, distinguish a deferred cause from an ABI sentinel such as `Uninit` in
+ `OpaqueEvalContext`. Log and metric sink failures are deliberately contained.
+
 ## Evidence for error findings
 
 Identify the affected error site, trigger, relevant criterion, error definitions and caller

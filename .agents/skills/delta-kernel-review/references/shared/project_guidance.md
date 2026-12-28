@@ -12,3 +12,7 @@ only within its scope. More specific directory rules govern their own subtree.
   defect. It must cite the rule and identify the change that broke it, including a deletion.
   It is non-blocking, even where these instructions list a higher severity for it. Omit what a
   configured linter already enforces for that code.
+- For `unified-kernel/` code, consult `unified-kernel/AGENTS.md` in `guidance` as relevant.
+  The native ABI defaults to `unified-kernel/rust-kernel-revision` in `pr`. Rust at PR head
+  can differ. Identify missing evidence if a conclusion depends on an unavailable pinned
+  definition.

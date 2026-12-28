@@ -25,6 +25,11 @@ For each changed file `src/foo.rs`, search for tests in:
 - `kernel/tests/` (kernel-level integration tests)
 - Any test file that imports or exercises the changed module
 
+For `unified-kernel/`, look for JUnit 5 tests in the affected module's `src/test/java` and
+native checks in `native-ffi/kernel_abi_checks.c` and `native-ffi/kernel_abi_checks_test.c`.
+Distinguish compile-time layout checks from assertions about runtime behavior. Apply Rust test
+idioms only to Rust tests.
+
 Read the existing tests to understand what is already covered.
 
 ### Step 3: Map coverage

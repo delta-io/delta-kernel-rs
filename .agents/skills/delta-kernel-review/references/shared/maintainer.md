@@ -22,6 +22,19 @@ Kernel and FFI enable `clippy::unwrap_used`, `clippy::expect_used`, and `clippy:
 omit convention-only findings those checks already enforce. Verify the affected crate and local
 allowances before assuming lint coverage. Do not extend that suppression to other crates blindly.
 
+## Unified Kernel bindings
+
+For changed `unified-kernel/` calls, trace the Java caller through the JNR declaration and any
+C shim. Check argument order, widths, nullability and the destructor for each owned result.
+For a pin change, check affected generated mirrors and curated declarations against available
+ABI evidence. A hand-maintained `DeltaKernelLib` declaration is expected.
+
+For consuming calls, distinguish setup failure (Java still owns the input) from a native error
+after entry (Rust consumed it). In `consume` and `consumeWith`, decoding inside the lambda can
+throw before transfer is recorded and cause a second free on close. Check whether `replace`
+disarms the consumed input on decode failure under its exclusive borrow. For a close during a
+borrow, check what the final borrower releases.
+
 ## Your Identity and Expertise
 
 You are a systems programming expert with deep knowledge of:

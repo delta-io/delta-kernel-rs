@@ -17,6 +17,10 @@ Ignore line-level bugs and all style. Evaluate ONLY the shape of the change:
 - **Layering.** Does the change put logic at the wrong altitude, e.g. policy decisions inside a mechanism layer, or engine concerns inside protocol code?
 - **Placement & form.** Does a new helper/type/pub item live in the right crate/module and take the right form (inherent method vs free fn vs trait), judged against how sibling items on the same type are organized? For FFI exports under `ffi/src/`, check that handle passing follows the `ffi/AGENTS.md` rules for the function's consume or borrow contract without treating legacy siblings that break those rules as precedent. For public builders and constructors, check whether parameter ordering matches sibling methods on the same type. This is shape, not idiom: where code lives and what form it takes is yours; what it is named is the style reviewers'.
 
+For `unified-kernel/`, trace a new public API to its callers. Check whether raw JNR pointers or
+ABI layout decisions escape the binding layer, or a C shim implements policy beyond marshalling.
+A shim adapting a by-value callback argument is a legitimate boundary.
+
 ## What you do NOT review
 
 - Line-level bugs, off-by-ones, error handling. The correctness reviewers own these.

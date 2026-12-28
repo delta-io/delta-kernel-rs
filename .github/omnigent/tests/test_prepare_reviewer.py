@@ -201,6 +201,31 @@ class PrepareReviewerTest(unittest.TestCase):
         self.assertIn('path="pr_diff.txt"', checker)
         self.assertIn("CONTESTED", checker)
 
+    def test_unified_kernel_checks_reach_their_reviewers(self) -> None:
+        destination = self.root / "prepared"
+        self.prepare_reviewer.prepare_bundle(destination)
+        prompts = {
+            path.parent.name: " ".join(path.read_text(encoding="utf-8").split())
+            for path in destination.glob("agents/*/REVIEW.md")
+        }
+        # The pin is common to all roles. Each role also needs its own investigation.
+        maintainers = {"maintainer-claude-reviewer", "maintainer-codex-reviewer"}
+        self.assertEqual(
+            {role for role, text in prompts.items() if "`consumeWith`" in text}, maintainers
+        )
+        for text in prompts.values():
+            self.assertEqual(text.count("unified-kernel/rust-kernel-revision"), 1)
+        for role, check in {
+            "architecture-reviewer": "JNR pointers",
+            "delta-protocol-reviewer": "Java lookups in `partitionValues`",
+            "docs-reviewer": "Javadoc",
+            "error-validity-reviewer": "`KernelErrors`",
+            "test-coverage-reviewer": "native-ffi/kernel_abi_checks_test.c",
+            CHECKER_ROLE: "transferred Arrow handles",
+        }.items():
+            with self.subTest(role=role):
+                self.assertIn(check, prompts[role])
+
     def test_reviewer_authoring_guidance_stays_out_of_runtime_instructions(self):
         # GIVEN: The two trusted guides live outside the runtime bundle.
         repository = REVIEWER_DIR.parents[2]

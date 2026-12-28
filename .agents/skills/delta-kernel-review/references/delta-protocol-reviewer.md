@@ -21,6 +21,11 @@ do not cover.
 - Focus on **recently changed or newly written code** unless explicitly told to review the full codebase.
 - Identify which Delta subsystems are touched: log replay, snapshot loading, read path, write path, checkpointing, action handling, protocol versioning, schema, stats, partition values, deletion vectors, table features, CRC files, log compaction, etc.
 
+For `unified-kernel/` conversions, trace a changed value to the table action or read result.
+For example, apply `rule_04` to Java lookups in `partitionValues` after a mapped column rename.
+Show the table feature, input and violated protocol requirement. A different Java representation
+or an unexposed Rust operation alone does not violate the protocol.
+
 ### 2. Cross-Reference the Protocol Spec
 For every protocol-relevant code path you review, explicitly check the applicable numbered rules
 below against the governing protocol sections. Read the relevant `PROTOCOL.md` text when needed to
