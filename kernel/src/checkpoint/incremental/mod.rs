@@ -4,14 +4,19 @@
 //! continues from the base with the same reconciliation state and any completed tail sidecars.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use url::Url;
 
-use self::eligibility::tracking_enabled;
+use self::eligibility::{SidecarReuseTailValidator, tracking_enabled};
 use super::metrics::{CheckpointMetrics, CheckpointPhase};
-use super::{CheckpointIneligibility, CheckpointWriter, ReusedSidecars};
+use super::{
+    CheckpointIneligibility, CheckpointMode, CheckpointWriter, ReusedSidecars,
+    WrittenCheckpointInfo,
+};
+use crate::action_reconciliation::log_replay::ActionReconciliationProcessor;
+use crate::action_reconciliation::{ActionReconciliationIterator, RetentionCalculator as _};
 use crate::actions::visitors::{SidecarVisitor, visit_protocol_at};
 use crate::actions::{Protocol, SIDECAR_FILE_SCHEMA_TAG, SIDECAR_SIZE_IN_BYTES_TAG, Sidecar};
 use crate::checkpoint::sidecar::SidecarReference;
@@ -24,13 +29,164 @@ use crate::table_properties::{LOG_RETENTION_DURATION, parse_interval};
 use crate::utils::current_time_ms;
 
 mod eligibility;
-use crate::{Engine, KernelError, KernelResult, RowVisitor, Snapshot, Version};
+use crate::{
+    Engine, KernelError, KernelResult, KernelResultIterator, RowVisitor, Snapshot, Version,
+};
 
 const SIDECAR_REUSE_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
 const PUBLICATION_MARGIN: Duration = Duration::from_secs(6 * 60 * 60);
 const MIN_CLEANUP_RETENTION: Duration = Duration::from_secs(48 * 60 * 60);
 
 impl CheckpointWriter {
+    pub(crate) fn write_incremental_checkpoint(
+        &self,
+        engine: &dyn Engine,
+        mode: CheckpointMode,
+        hint: usize,
+        max_sidecar_age: Option<Duration>,
+        metrics: CheckpointMetrics,
+        report: &mut super::CheckpointReport,
+    ) -> KernelResult<Result<WrittenCheckpointInfo, CheckpointIneligibility>> {
+        let mut full_or_skip = |reason, metrics| {
+            if mode == CheckpointMode::IncrementalOnly {
+                return Ok(Err(reason));
+            }
+            report.fallback = Some(reason);
+            self.write_v2_checkpoint_with_sidecars(engine, hint, metrics)
+                .map(Ok)
+        };
+        if max_sidecar_age.is_some_and(|age| age.is_zero()) {
+            return Err(KernelError::checkpoint_write(
+                "max_sidecar_age must be positive",
+            ));
+        }
+        let segment = self.snapshot.log_segment();
+        let base = match self.snapshot.reuse_prerequisites() {
+            Ok(version) => version,
+            Err(reason) => return full_or_skip(reason, metrics),
+        };
+        let retention = cleanup_retention(
+            self.snapshot
+                .table_configuration()
+                .metadata()
+                .configuration(),
+        )
+        .ok_or_else(|| KernelError::internal_error("Validated retention is unavailable"))?;
+        let reuse_window_ms = effective_reuse_window(retention, max_sidecar_age);
+        let processor = ActionReconciliationProcessor::new(
+            self.deleted_file_retention_timestamp()?,
+            self.get_transaction_expiration_timestamp()?,
+            self.snapshot.table_configuration().dv_normalization_root(),
+        );
+        let validator = SidecarReuseTailValidator::new(base);
+        let tail = {
+            let _timer = metrics.start(CheckpointPhase::LogTailInput);
+            segment.read_commit_actions(engine, self.read_schema.clone())?
+        };
+        let replay = Arc::new(Mutex::new((validator, processor)));
+        let shared = replay.clone();
+        let mut tail = Self::select_checkpoint_actions(
+            metrics.input_iterator(CheckpointPhase::LogTailInput, tail),
+            move |batch| {
+                let mut replay = shared
+                    .lock()
+                    .map_err(|_| KernelError::internal_error("Tail replay poisoned"))?;
+                let batch = replay.0.process_batch(batch)?;
+                if mode == CheckpointMode::IncrementalOnly && replay.0.rejection.is_some() {
+                    return Ok(None);
+                }
+                replay.1.process_actions_batch(batch).map(Some)
+            },
+            metrics.clone(),
+        );
+        let mut buffered = Vec::new();
+        let tail_stats = self.sample_checkpoint_stats(&mut tail, &mut buffered)?;
+        let tail_parts = if let Some(stats) = &tail_stats {
+            let (tail, schema) = self.transform_checkpoint_actions(
+                engine,
+                std::mem::take(&mut buffered)
+                    .into_iter()
+                    .map(Ok)
+                    .chain(tail),
+                stats,
+                metrics.clone(),
+            )?;
+            let tail = ActionReconciliationIterator::new(Box::new(tail));
+            Some(self.write_sidecars(engine, hint, tail, schema, &metrics)?)
+        } else {
+            // Sampling exhausted the tail without an active Add. Keep the buffered Removes and
+            // non-file actions until the base supplies the structured collation fields.
+            drop(tail);
+            None
+        };
+        let (validator, mut processor) = Arc::into_inner(replay)
+            .ok_or_else(|| KernelError::internal_error("Tail replay still in use"))?
+            .into_inner()
+            .map_err(|_| KernelError::internal_error("Tail replay poisoned"))?;
+        report.selected_tail_actions = Some(match &tail_parts {
+            Some(parts) => parts.iter_state.actions_count() as u64,
+            None => buffered
+                .iter()
+                .map(|batch| batch.actions_count as u64)
+                .sum(),
+        });
+        let candidate = match validator.rejection {
+            Some(reason) => Err(reason),
+            None => {
+                self.prepare_reusable_base(engine, &metrics, reuse_window_ms, tail_stats.as_ref())?
+            }
+        };
+        let (actions, inherited, stats): (Box<dyn KernelResultIterator<ActionsBatch>>, _, _) =
+            match candidate {
+                Ok((base, stats)) => (
+                    Box::new(base.captured_root.into_iter().map(Ok)),
+                    base.inherited,
+                    Some(stats),
+                ),
+                Err(reason) if mode == CheckpointMode::IncrementalOnly => return Ok(Err(reason)),
+                Err(reason) => {
+                    report.fallback = Some(reason);
+                    let actions = segment.read_checkpoint_actions_for_checkpoint(
+                        engine,
+                        self.read_schema.clone(),
+                        metrics.clone(),
+                    )?;
+                    (Box::new(actions), ReusedSidecars::default(), tail_stats)
+                }
+            };
+        let mut remaining = Self::select_checkpoint_actions(
+            actions,
+            move |batch| processor.process_actions_batch(batch).map(Some),
+            metrics.clone(),
+        );
+        // During fallback, sample the base only when no tail Add determined the output schema.
+        let stats = match stats {
+            Some(stats) => stats,
+            None => self
+                .sample_checkpoint_stats(&mut remaining, &mut buffered)?
+                .unwrap_or_else(|| self.schema_context.stats_schema.clone()),
+        };
+        let (remaining, schema) = self.transform_checkpoint_actions(
+            engine,
+            buffered.into_iter().map(Ok).chain(remaining),
+            &stats,
+            metrics.clone(),
+        )?;
+        let mut remaining = ActionReconciliationIterator::new(Box::new(remaining));
+        if let Some(parts) = &tail_parts {
+            remaining = remaining.with_shared_state(parts.iter_state.clone());
+        }
+        let mut root = self.write_sidecars(engine, hint, remaining, schema.clone(), &metrics)?;
+        if let Some(mut tail) = tail_parts {
+            tail.sidecar_metadata.append(&mut root.sidecar_metadata);
+            tail.non_file_action_batches
+                .append(&mut root.non_file_action_batches);
+            root = tail;
+        }
+        self.write_checkpoint_root(engine, schema, root, inherited, &metrics)
+            .map(Ok)
+    }
+
     fn prepare_reusable_base(
         &self,
         engine: &dyn Engine,

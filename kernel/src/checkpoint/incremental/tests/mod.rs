@@ -1,21 +1,306 @@
 mod eligibility;
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rstest::rstest;
 use serde_json::{Value, json};
+use url::Url;
 
 use super::SIDECAR_REUSE_WINDOW_MS;
 use super::eligibility::SidecarReuseTailValidator;
-use crate::KernelResult;
-use crate::checkpoint::tests::create_metadata_action_with_config;
+use crate::actions::{CommitInfo, Protocol, SetTransaction};
+use crate::checkpoint::CheckpointMode;
+use crate::checkpoint::tests::{
+    create_metadata_action_with_config, new_in_memory_store,
+    write_commit_to_store as write_actions_to_store,
+};
+use crate::engine::DelegatingEngine;
+use crate::engine::sync::SyncEngine;
+use crate::engine_data::FilteredEngineData;
 use crate::log_replay::ActionsBatch;
-use crate::unit_test_utils::Action;
+use crate::object_store::memory::InMemory;
+use crate::schema::SchemaRef;
+use crate::unit_test_utils::{Action, create_add_action};
+use crate::{
+    Engine, EngineData, FileDataReadResultIterator, FileMeta, FileSize, JsonHandler, KernelError,
+    KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler, PredicateRef, Snapshot,
+};
 
 fn create_metadata_action() -> Action {
     create_metadata_action_with_config(HashMap::from([
         ("delta.enableRowTracking".into(), "true".into()),
         ("delta.checkpointPolicy".into(), "v2".into()),
     ]))
+}
+
+fn create_v2_checkpoint_protocol_action() -> Action {
+    Action::Protocol(
+        Protocol::try_new_modern(
+            ["v2Checkpoint"],
+            ["v2Checkpoint", "domainMetadata", "rowTracking"],
+        )
+        .unwrap(),
+    )
+}
+
+async fn write_base_checkpoint(
+    store: &Arc<InMemory>,
+    engine: &dyn Engine,
+    paths: &[&str],
+) -> crate::Result<()> {
+    let mut actions = vec![
+        create_metadata_action(),
+        create_v2_checkpoint_protocol_action(),
+    ];
+    actions.extend(paths.iter().map(|path| create_add_action(path)));
+    write_commit_to_store(store, actions, 0).await?;
+    let writer = Snapshot::builder_for("memory:///")
+        .build(engine)?
+        .create_checkpoint_writer(engine)?;
+    let info = writer.write_v2_checkpoint_with_sidecars(engine, 1, Default::default())?;
+    writer.finalize(engine, &info.last_checkpoint_stats)?;
+    Ok(())
+}
+
+fn commit_info(operation: Option<&str>) -> Action {
+    Action::CommitInfo(CommitInfo::new(
+        0,
+        None,
+        operation.map(str::to_owned),
+        None,
+        false,
+    ))
+}
+
+async fn write_commit_to_store(
+    store: &Arc<InMemory>,
+    mut actions: Vec<Action>,
+    version: u64,
+) -> KernelResult<()> {
+    for action in &mut actions {
+        match action {
+            Action::Add(add) => {
+                add.default_row_commit_version.get_or_insert(version as i64);
+                add.base_row_id.get_or_insert(0);
+            }
+            Action::Remove(remove) => {
+                remove.default_row_commit_version.get_or_insert(0);
+            }
+            _ => {}
+        }
+    }
+    if !actions
+        .iter()
+        .any(|action| matches!(action, Action::CommitInfo(_)))
+    {
+        actions.push(commit_info(Some("WRITE")));
+    }
+    write_actions_to_store(store, actions, version).await
+}
+
+fn txn(version: i64) -> Action {
+    Action::Txn(SetTransaction::new("checkpoint-test".into(), version, None))
+}
+
+#[derive(Clone, Default)]
+struct TailReadAndSidecarWrites {
+    base_root_reads: usize,
+    tail_batches: usize,
+    written_sidecars: Vec<String>,
+    partial_tail: bool,
+    fail_on_inherited_read: bool,
+}
+
+struct TrackTailJson {
+    inner: Arc<dyn JsonHandler>,
+    state: Arc<Mutex<TailReadAndSidecarWrites>>,
+    fail_on_older_batch: bool,
+}
+
+impl JsonHandler for TrackTailJson {
+    fn parse_json(
+        &self,
+        json_strings: Box<dyn EngineData>,
+        output_schema: SchemaRef,
+    ) -> KernelResult<Box<dyn EngineData>> {
+        self.inner.parse_json(json_strings, output_schema)
+    }
+
+    fn read_json_files(
+        &self,
+        files: &[FileMeta],
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        assert_eq!(self.state.lock().unwrap().base_root_reads, 0);
+        assert_eq!(
+            files.len(),
+            2,
+            "expected the two tail commits in one ordered read"
+        );
+        assert!(files[0].location.path() > files[1].location.path());
+        let mut batches = self
+            .inner
+            .read_json_files(files, physical_schema, predicate)?;
+        let state = self.state.clone();
+        let fail_on_older_batch = self.fail_on_older_batch;
+        Ok(Box::new(std::iter::from_fn(move || {
+            let mut state = state.lock().unwrap();
+            // The sync reader returns one batch per commit. A one-row hint flushes the newest
+            // Add before the writer requests the older commit.
+            if state.tail_batches == 1 {
+                assert!(state.partial_tail || !state.written_sidecars.is_empty());
+                if fail_on_older_batch {
+                    return Some(Err(KernelError::generic("injected older-tail JSON error")));
+                }
+            }
+            let batch = batches.next();
+            if matches!(batch, Some(Ok(_))) {
+                state.tail_batches += 1;
+                assert!(state.tail_batches <= 2, "tail read more than once");
+            }
+            batch
+        })))
+    }
+
+    fn write_json_file(
+        &self,
+        path: &Url,
+        data: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        overwrite: bool,
+    ) -> KernelResult<FileSize> {
+        self.inner.write_json_file(path, data, overwrite)
+    }
+}
+
+struct TrackSidecarWrites {
+    inner: Arc<dyn ParquetHandler>,
+    state: Arc<Mutex<TailReadAndSidecarWrites>>,
+}
+
+impl ParquetHandler for TrackSidecarWrites {
+    fn read_parquet_files(
+        &self,
+        files: &[FileMeta],
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        if files
+            .iter()
+            .any(|file| file.location.path().contains("/_sidecars/"))
+        {
+            let state = self.state.lock().unwrap();
+            if state.fail_on_inherited_read {
+                return Err(KernelError::generic(
+                    "injected inherited-sidecar read failure",
+                ));
+            }
+            assert!(
+                state.base_root_reads > 0,
+                "inspect the root before reading inherited sidecars"
+            );
+        } else {
+            let mut state = self.state.lock().unwrap();
+            assert!(
+                matches!(state.tail_batches, 0 | 2),
+                "tail still in progress"
+            );
+            assert!(
+                !state.written_sidecars.is_empty(),
+                "expected tail output before root I/O"
+            );
+            state.base_root_reads += files.len();
+        }
+        self.inner
+            .read_parquet_files(files, physical_schema, predicate)
+    }
+
+    fn write_parquet_file(
+        &self,
+        location: Url,
+        data: Box<dyn KernelResultIterator<Box<dyn EngineData>>>,
+    ) -> KernelResult<FileSize> {
+        let size = self.inner.write_parquet_file(location.clone(), data)?;
+        if location.path().contains("/_sidecars/") {
+            self.state
+                .lock()
+                .unwrap()
+                .written_sidecars
+                .push(location.to_string());
+        }
+        Ok(size)
+    }
+
+    fn read_parquet_footer(&self, file: &FileMeta) -> KernelResult<ParquetFooter> {
+        if file.location.path().contains("/_sidecars/") {
+            assert!(self.state.lock().unwrap().base_root_reads > 0);
+        } else {
+            let state = self.state.lock().unwrap();
+            assert!(
+                matches!(state.tail_batches, 0 | 2),
+                "tail still in progress"
+            );
+            assert!(!state.written_sidecars.is_empty());
+        }
+        self.inner.read_parquet_footer(file)
+    }
+}
+
+fn tracked_tail_engine(
+    engine: Arc<dyn Engine>,
+    state: Arc<Mutex<TailReadAndSidecarWrites>>,
+    fail_on_older_batch: bool,
+) -> DelegatingEngine {
+    DelegatingEngine::new(engine.clone())
+        .with_json_handler(Arc::new(TrackTailJson {
+            inner: engine.json_handler(),
+            state: state.clone(),
+            fail_on_older_batch,
+        }))
+        .with_parquet_handler(Arc::new(TrackSidecarWrites {
+            inner: engine.parquet_handler(),
+            state,
+        }))
+}
+
+#[tokio::test]
+async fn reuse_reads_each_tail_batch_once_before_the_root() -> crate::Result<()> {
+    // GIVEN: A small sidecar target flushes the newest Add before reading the older commit.
+    let (store, _) = new_in_memory_store();
+    let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
+    write_base_checkpoint(&store, engine.as_ref(), &["A", "B"]).await?;
+    write_commit_to_store(&store, vec![txn(1)], 1).await?;
+    write_commit_to_store(&store, vec![create_add_action("D")], 2).await?;
+    let writer = Snapshot::builder_for("memory:///")
+        .build(engine.as_ref())?
+        .create_checkpoint_writer(engine.as_ref())?;
+    let state = Arc::new(Mutex::new(TailReadAndSidecarWrites {
+        fail_on_inherited_read: true,
+        ..Default::default()
+    }));
+    let tracked = tracked_tail_engine(engine, state.clone(), false);
+
+    // WHEN: The writer processes two commits and validates reuse against the base root.
+    let info = writer
+        .write_incremental_checkpoint(
+            &tracked,
+            CheckpointMode::PreferIncremental,
+            1,
+            None,
+            Default::default(),
+            &mut Default::default(),
+        )?
+        .unwrap();
+
+    // THEN: Both commits were consumed exactly once and only the new Add needed a sidecar.
+    let observed = state.lock().unwrap();
+    assert_eq!(observed.tail_batches, 2);
+    assert_eq!(observed.base_root_reads, 1);
+    assert_eq!(observed.written_sidecars.len(), 1);
+    assert_eq!(info.num_reused_sidecars, 1);
+    assert_eq!(info.num_sidecars, 2);
+    assert_eq!(info.last_checkpoint_stats.num_of_add_files, 3);
+    Ok(())
 }
