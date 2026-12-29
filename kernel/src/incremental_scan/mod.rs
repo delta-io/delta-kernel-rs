@@ -841,12 +841,21 @@ impl RowVisitor for IncrementalDedupVisitor<'_, '_> {
                         key.path()
                     );
                 }
+                let live_records = num_records.zip(deleted).and_then(|(n, deleted)| {
+                    let live = n.checked_sub(deleted);
+                    if live.is_none() {
+                        warn!(
+                            "Deletion vector cardinality {deleted} exceeds numRecords {n} on \
+                             Remove of {}",
+                            key.path()
+                        );
+                    }
+                    live
+                });
                 self.removes.insert(
                     key,
                     RemoveFileStats {
-                        live_records: num_records
-                            .zip(deleted)
-                            .and_then(|(n, deleted)| n.checked_sub(deleted)),
+                        live_records,
                         added_in_range: false,
                     },
                 );
