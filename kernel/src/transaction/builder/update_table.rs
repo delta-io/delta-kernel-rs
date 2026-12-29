@@ -63,6 +63,19 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 /// the staged file actions and rejects any staged data-file batches or manifest writes for
 /// `ALTER TABLE`.
 ///
+/// # Feature Limitations
+///
+/// [`build`](UpdateTableTransactionBuilder::build) rejects schema changes when:
+/// - `icebergCompatV2` or `icebergCompatV3` is supported by the protocol and its corresponding
+///   `delta.enableIcebergCompatV2` or `delta.enableIcebergCompatV3` property is `true`.
+/// - The protocol supports `allowColumnDefaults`, even if no column declares a default.
+/// - The protocol supports generated columns and a top-level column has a generation expression.
+///
+/// These restrictions apply to standalone `ALTER TABLE` and schema evolution during a write,
+/// including queued schema operations that leave the schema unchanged. Property-only updates do
+/// not pass through these schema-change guards; their own validation still applies. A blind append
+/// cannot include schema changes.
+///
 /// cbindgen:ignore
 pub type UpdateTableTransactionBuilder<MODE = Imperative> = TransactionBuilder<UpdateTable, MODE>;
 
@@ -301,6 +314,12 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Appends `changes` in call order and returns the updated builder. Each change observes the
     /// result of prior changes. Empty input is rejected immediately.
     ///
+    /// # Feature Limitations
+    ///
+    /// This API is public only with the unstable `internal-api` Cargo feature. The
+    /// [shared schema-change restrictions](UpdateTableTransactionBuilder#feature-limitations)
+    /// are checked during [`build`](Self::build).
+    ///
     /// # Errors
     ///
     /// Returns an error if `changes` is empty.
@@ -329,6 +348,18 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// Schema changes are applied in call order and validated by [`build`](Self::build). They
     /// cannot be combined with `with_schema`.
+    ///
+    /// # Feature Limitations
+    ///
+    /// Adding a column does not require column mapping, but the
+    /// [shared schema-change restrictions](UpdateTableTransactionBuilder#feature-limitations)
+    /// still apply. The table protocol must already support the added column's data type;
+    /// adding a column does not enable required table features. Generated-column and identity
+    /// metadata are rejected on the added field and its nested fields.
+    ///
+    /// When Change Data Feed is enabled, top-level logical names `_change_type`, `_commit_version`,
+    /// and `_commit_timestamp`, and the top-level physical name `_change_type`, are rejected
+    /// case-insensitively.
     pub fn add_column(mut self, field: StructField) -> Self {
         self.local_state
             .schema_changes
@@ -347,6 +378,11 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// Schema changes are applied in call order and validated by [`build`](Self::build). They
     /// cannot be combined with `with_schema`.
+    ///
+    /// # Feature Limitations
+    ///
+    /// See [`Self::add_column`] for feature requirements and restrictions. Validation occurs during
+    /// [`build`](Self::build).
     pub fn add_column_at(mut self, parent: ColumnName, field: StructField) -> Self {
         self.local_state
             .schema_changes
@@ -359,6 +395,11 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// The column path is resolved after all preceding schema changes. An already-nullable column
     /// is unchanged, but the transaction still emits its metadata action.
+    ///
+    /// # Feature Limitations
+    ///
+    /// The [shared schema-change restrictions](UpdateTableTransactionBuilder#feature-limitations)
+    /// are checked during [`build`](Self::build), even if the column is already nullable.
     pub fn set_nullable(mut self, column: ColumnName) -> Self {
         self.local_state
             .schema_changes
@@ -388,12 +429,21 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// commit; blind append requires `true`. Commit validates file actions staged after building
     /// without inferring or overriding the configured value.
     ///
-    /// # Parameters
+    /// # Feature Limitations
     ///
-    /// - `engine`: Provides table-state reads needed during validation.
+    /// Building enforces the
+    /// [shared schema-change restrictions](UpdateTableTransactionBuilder#feature-limitations)
+    /// before returning a transaction; successfully configuring a setter does not establish that
+    /// the table supports the requested change.
+    ///
+    /// # Performance
     ///
     /// For clustered tables, building performs log replay to load clustering columns from domain
     /// metadata and may therefore incur additional I/O.
+    ///
+    /// # Parameters
+    ///
+    /// - `engine`: Provides table-state reads needed during validation.
     ///
     /// # Errors
     ///
@@ -402,10 +452,6 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// - Unsupported table writes, schema evolution, property updates, or CDF validation failures.
     /// - Conflicting application ids or domain metadata, or reserved or unsupported domains.
     /// - Connector commit information that does not contain exactly one row.
-    ///
-    /// Schema changes are rejected when `icebergCompatV2`, `icebergCompatV3`, or
-    /// `allowColumnDefaults` is enabled, or when the table has generated columns. This applies to
-    /// standalone ALTER TABLE transactions and schema evolution during data-changing writes.
     pub fn build(self, engine: &dyn Engine) -> Result<Transaction<UpdateTable, MODE>> {
         let properties_added = self.validate()?;
         let transaction = try_new_update_table(self, engine, properties_added)?;

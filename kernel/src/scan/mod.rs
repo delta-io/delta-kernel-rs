@@ -1263,6 +1263,17 @@ impl Scan {
     ///   row. The resultant schema for this expression is guaranteed to be
     ///   [`Self::logical_schema()`]. Some entries in this `Vec` may be `None`, and the whole `Vec`
     ///   may be empty. See [`ScanMetadata::scan_file_transforms`] for details of these cases.
+    ///
+    /// # Performance
+    ///
+    /// This method does not reuse earlier scan results or the CRC's live-file list: each call
+    /// starts action replay over the selected checkpoint and commit tail, even for a selective
+    /// query that returns few files. Data skipping can reduce work but does not guarantee that
+    /// little log metadata is examined. Storage work can occur both when creating the iterator
+    /// and while advancing it; the engine may cache the underlying I/O.
+    ///
+    /// Streaming batches does not imply constant memory: file-action reconciliation retains keys
+    /// across batches.
     pub fn scan_metadata(
         &self,
         engine: &dyn Engine,
@@ -1279,7 +1290,7 @@ impl Scan {
     }
 
     /// Get an updated iterator of [`ScanMetadata`]s based on an existing iterator of
-    /// [`EngineData`]s.
+    /// [`EngineData`]s. This unstable API is public only with the `internal-api` feature.
     ///
     /// The existing iterator is assumed to contain data from a previous call to `scan_metadata`.
     /// Engines may decide to cache the results of `scan_metadata` to avoid additional IO operations
@@ -1315,6 +1326,14 @@ impl Scan {
     ///
     /// </div>
     ///
+    /// # Performance
+    ///
+    /// Reusing cached metadata can reduce replay, not guarantee a replay-free refresh. At the
+    /// same table version, this method processes the supplied metadata without replaying log
+    /// actions. Older metadata requires replaying commits after `existing_version`; if a newer
+    /// checkpoint prevents reuse, the cache is discarded and a full scan is performed instead.
+    /// Even without replay, the supplied batches must be consumed and processed.
+    ///
     /// # Parameters
     ///
     /// * `existing_version` - Table version the provided data was read from.
@@ -1327,9 +1346,8 @@ impl Scan {
     /// with `TIMESTAMP` partition columns,
     /// if `existing_version` exceeds the snapshot version, or if scan metadata cannot be
     /// restored or read.
-    /// Advancing cached metadata requires original commits after `existing_version`, or returns
-    /// [`KernelError::OriginalCommitsUnavailable`]. If a newer checkpoint prevents reuse, the
-    /// existing metadata is discarded and a full scan is performed instead.
+    /// Incrementally advancing cached metadata requires original commits after `existing_version`,
+    /// or returns [`KernelError::OriginalCommitsUnavailable`].
     #[allow(unused)]
     #[internal_api]
     pub(crate) fn scan_metadata_from(
@@ -1771,6 +1789,15 @@ impl Scan {
     /// [`ScanBuilder::without_row_transforms`] or
     /// [`PartitionValuesOptions::with_timestamp_timezone`] on a table with `TIMESTAMP` partition
     /// columns; use [`Scan::scan_metadata`] instead.
+    ///
+    /// # Performance
+    ///
+    /// Includes the metadata-replay costs of [`Self::scan_metadata`], then reads selected data
+    /// files and any deletion vectors through the engine as the iterator advances. Files are
+    /// requested one at a time; this method does not schedule concurrent file reads. The scan's
+    /// row predicate is not passed to the data-file Parquet reader, so do not rely on row-group
+    /// predicate pushdown to reduce these reads. Use [`Self::scan_metadata`] when the connector
+    /// needs to schedule data reads or apply its own reader optimizations.
     // This calls [`Scan::scan_metadata`] to get an iterator of `ScanMetadata` actions for the scan,
     // and then uses the `engine`'s [`crate::ParquetHandler`] to read the actual table data.
     pub fn execute(

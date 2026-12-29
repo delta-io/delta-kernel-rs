@@ -248,6 +248,14 @@ impl TableChanges {
     /// Note that this does not check that change data feed is enabled for every commit in the
     /// range. It also does not check that the schema remains the same for the entire range.
     ///
+    /// # Performance
+    ///
+    /// Construction synchronously discovers the commit range and builds its boundary snapshots;
+    /// it does not read the changed rows. The subsequent scan must process the original commits
+    /// in that range, not just compare the boundary snapshots. Checkpoints do not replace this
+    /// per-commit history. See [`TableChangesScan::execute`](scan::TableChangesScan::execute) for
+    /// execution costs.
+    ///
     /// # Parameters
     /// - `table_root`: URL or absolute or relative local directory path containing `_delta_log`.
     ///   Local paths (including `file://` URLs) must name existing directories and are canonicalized.

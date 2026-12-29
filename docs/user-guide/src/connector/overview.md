@@ -112,6 +112,33 @@ The key principle: **Kernel handles the Delta protocol, your connector handles e
 - Query planning integration (pushing filters and projections down to Kernel)
 - Resource management (memory budgets, connection pooling)
 
+## Compatibility and performance
+
+Before choosing Kernel calls for a query or commit path, check the
+[operation support matrix](https://docs.delta.io/kernel/rust/concepts/operation-support.html)
+for feature combinations and connector responsibilities. Use documentation matching your
+connector's Kernel version; for a Git dependency, read the documentation at that revision.
+
+Read the called API's `Feature Limitations` and `Performance` sections, including shared sections
+on its type or module. Feature support alone does not establish a latency or memory bound.
+Start with these API docs for the work you are integrating:
+
+- [SnapshotBuilder][build] for snapshot construction and incremental checksum replay.
+- [Snapshot][snapshot] for checksum writing and checkpointing, and [SnapshotReader][reader] for
+  metadata lookups.
+- [Scan][scan] for metadata discovery, cache reuse, and data-file read scheduling.
+
+On paths with a response-time budget, account for synchronous storage work and log replay. Decide
+where maintenance runs relative to commit acknowledgement, which metadata to reuse, and how to
+schedule data reads. See [version checksums](../maintenance/version_checksums.md),
+[checkpointing](../maintenance/checkpointing.md), and
+[scan metadata](../reading/scan_metadata.md) for the corresponding connector workflows.
+
+[build]: https://docs.rs/delta_kernel/latest/delta_kernel/snapshot/struct.SnapshotBuilder.html
+[snapshot]: https://docs.rs/delta_kernel/latest/delta_kernel/snapshot/struct.Snapshot.html
+[reader]: https://docs.rs/delta_kernel/latest/delta_kernel/snapshot/struct.SnapshotReader.html
+[scan]: https://docs.rs/delta_kernel/latest/delta_kernel/scan/struct.Scan.html
+
 ## The Engine trait: pluggable I/O and compute
 
 Kernel never does I/O directly. When it needs to list files, read Parquet, parse JSON, or
