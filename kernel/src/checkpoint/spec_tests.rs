@@ -11,10 +11,10 @@ use test_utils::LoggingTest;
 use crate::actions::{LOG_ADD_SCHEMA, MAX_VALUES};
 use crate::arrow::array::StringArray;
 use crate::checkpoint::SelectedCheckpointType::{self, V1, V2};
-use crate::engine::CountingEngine;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::json::SyncJsonHandler;
+use crate::engine::{CountingEngine, DelegatingEngine};
 use crate::log_segment::CheckpointReadOptions;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
@@ -58,6 +58,8 @@ enum Contents {
     DuplicateMetadata,
     /// One row populated with both a sidecar and checkpoint metadata.
     MultipleActions,
+    /// A present action with a missing required field.
+    MissingField(&'static str),
 }
 
 fn add(path: &str) -> String {
@@ -131,6 +133,7 @@ fn write_table(
             lines.push(checkpoint_metadata(1));
             lines.extend(adds.clone());
         }
+        Contents::MissingField(action) => lines.push(action.to_owned()),
         Contents::MultipleActions => {
             lines.push(
                 serde_json::json!({
@@ -554,6 +557,14 @@ fn checkpoint_breaking_a_writer_rule_is_read_without_error(
 }
 
 #[rstest]
+#[case::empty_sidecar(
+    Contents::MissingField(r#"{"sidecar":{}}"#),
+    r#"non-nullable field "path""#
+)]
+#[case::null_version(
+    Contents::MissingField(r#"{"checkpointMetadata":{"version":null}}"#),
+    r#"non-nullable field "version""#
+)]
 #[case::metadata_version_mismatch(Contents::MetadataVersionMismatch, "version mismatch")]
 #[case::duplicate_metadata(Contents::DuplicateMetadata, "at most one row")]
 #[case::multiple_actions(Contents::MultipleActions, "exactly one non-null variant")]
@@ -561,12 +572,18 @@ fn checkpoint_kernel_cannot_read_correctly_fails_discovery(
     #[case] contents: Contents,
     #[case] message: &str,
 ) {
-    // Given a checkpoint whose checkpointMetadata cannot describe it unambiguously.
-    let store = write_table(true, Naming::Classic, contents, false);
+    // GIVEN: JSON preserves malformed values that a Parquet writer may reject.
+    let naming = if matches!(contents, Contents::MissingField(_)) {
+        Naming::UuidJson
+    } else {
+        Naming::Classic
+    };
+    let store = write_table(true, naming, contents, false);
     let (engine, snapshot) = load(&store);
-    // When discovery reads it.
+    let engine = DelegatingEngine::new(Arc::new(engine)).without_plan_executor();
+    // WHEN: discovery reads the checkpoint through the native file handlers.
     let error = snapshot.reader().get_checkpoint_info(&engine).unwrap_err();
-    // Then discovery reports the error, and the snapshot caches nothing.
+    // THEN: discovery reports the error and the snapshot caches nothing.
     assert!(
         matches!(error.without_backtrace(), KernelError::InvalidCheckpoint(m) if m.contains(message)),
         "{error}"

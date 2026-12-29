@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use crate::actions::{
@@ -22,6 +22,7 @@ use crate::metrics::{CheckpointMetrics, CheckpointSource};
 use crate::path::{LogPathFileType, ParsedLogPath};
 #[cfg(feature = "declarative-plans")]
 use crate::plans::{PlanBuilder, declarative_executor};
+use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
 use crate::schema::{SchemaRef, StructType, ToSchema};
 use crate::{Engine, FileMeta, KernelError, KernelResult};
 
@@ -268,7 +269,13 @@ fn collect_checkpoint_metadata(
     root: &ParsedLogPath,
     metrics: &mut CheckpointMetrics,
 ) -> KernelResult<CheckpointRows> {
-    let schema = <CheckpointRows as TryFromStructRows>::Row::schema_ref().clone();
+    // Let the row decoder validate required fields. Otherwise a reader can reject a null
+    // while parsing the file, before Kernel can report which checkpoint field is invalid.
+    static READ_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
+        let schema = <CheckpointRows as TryFromStructRows>::Row::schema_ref();
+        Arc::new(schema_with_all_fields_nullable(schema))
+    });
+    let schema = READ_SCHEMA.clone();
     let predicate = Predicate::or(
         col!(SIDECAR_NAME).is_not_null(),
         col!(CHECKPOINT_METADATA_NAME).is_not_null(),
@@ -283,6 +290,8 @@ fn collect_checkpoint_metadata(
         }?;
         let plan = scan.filter(predicate)?.build()?;
         metrics.metadata_query_calls += 1;
+        // Decode here so only malformed rows become InvalidCheckpoint. Errors from the
+        // executor or its batch iterator must keep their original error type.
         let batches = exec.execute_plan(plan)?.into_data()?;
         return collect_batches_with_nulls(
             batches,
@@ -339,31 +348,38 @@ fn checkpoint_row_error(error: KernelError) -> KernelError {
     }
 }
 
-#[test]
-fn checkpoint_null_check_preserves_evaluator_errors() -> KernelResult<()> {
-    // Given: a null result from an evaluator that should return true or false.
-    let eval = crate::engine::sync::SyncEngine::new().evaluation_handler();
-    let schema = <CheckpointRows as TryFromStructRows>::Row::schema_ref().clone();
-    let row = schema
-        .fields()
-        .map(|f| crate::expressions::Scalar::Null(f.data_type().clone()))
-        .collect();
-    let batch = eval.create_many(schema.clone(), vec![row])?;
-    let invalid = eval.new_predicate_evaluator(schema, Arc::new(Predicate::NULL))?;
+#[cfg(test)]
+mod handler_tests {
+    use super::*;
+    use crate::engine::sync::SyncEngine;
+    use crate::expressions::Scalar;
 
-    // When: the decoder checks whether the action is present.
-    let result = collect_batches_with_nulls::<CheckpointRows>(
-        std::iter::once(Ok(batch)),
-        |batch, _| evaluate_predicate(invalid.as_ref(), batch),
-        checkpoint_row_error,
-    );
+    #[test]
+    fn checkpoint_null_check_preserves_evaluator_errors() -> KernelResult<()> {
+        // Given: a null result from an evaluator that should return true or false.
+        let eval = SyncEngine::new().evaluation_handler();
+        let schema = <CheckpointRows as TryFromStructRows>::Row::schema_ref().clone();
+        let row = schema
+            .fields()
+            .map(|f| Scalar::Null(f.data_type().clone()))
+            .collect();
+        let batch = eval.create_many(schema.clone(), vec![row])?;
+        let invalid = eval.new_predicate_evaluator(schema, Arc::new(Predicate::NULL))?;
 
-    // Then: the engine error survives checkpoint row validation.
-    assert!(matches!(
-        result.err().unwrap().without_backtrace(),
-        KernelError::MissingData(_)
-    ));
-    Ok(())
+        // When: the decoder checks whether the action is present.
+        let result = collect_batches_with_nulls::<CheckpointRows>(
+            std::iter::once(Ok(batch)),
+            |batch, _| evaluate_predicate(invalid.as_ref(), batch),
+            checkpoint_row_error,
+        );
+
+        // Then: the engine error survives checkpoint row validation.
+        assert!(matches!(
+            result.err().unwrap().without_backtrace(),
+            KernelError::MissingData(_)
+        ));
+        Ok(())
+    }
 }
 
 #[cfg(all(test, feature = "declarative-plans"))]
@@ -394,7 +410,7 @@ mod tests {
     use crate::plans::{
         IoOperation, Operation, PlanExecutor, PlanExecutorCapabilities, PlanResult,
     };
-    use crate::schema::{DataType, SchemaStructPatchBuilder, StructField, schema, schema_ref};
+    use crate::schema::{schema, schema_ref};
     use crate::unit_test_utils::{
         copy_test_table, create_log_path, create_log_path_with_size, load_test_table,
     };
@@ -417,7 +433,6 @@ mod tests {
         batches_read: Arc<RelaxedCounter>,
         rows_in_batch: Option<usize>,
         capabilities: PlanExecutorCapabilities,
-        allow_null_required_fields: bool,
         fail_query_once: AtomicBool,
         fail_on_open: bool,
         panic_once: AtomicBool,
@@ -433,7 +448,6 @@ mod tests {
                 batches_read: Arc::new(RelaxedCounter::default()),
                 rows_in_batch: Some(1),
                 capabilities: PlanExecutorCapabilities::Full,
-                allow_null_required_fields: false,
                 fail_query_once: AtomicBool::new(false),
                 fail_on_open: false,
                 panic_once: AtomicBool::new(false),
@@ -452,8 +466,8 @@ mod tests {
             self.capabilities
         }
 
-        fn execute_op(&self, mut op: Operation) -> KernelResult<PlanResult> {
-            match &mut op {
+        fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
+            match &op {
                 Operation::QueryPlan(plan) => {
                     let predicate = plan.nodes.iter().find_map(|node| match &node.op {
                         Operator::Filter(filter) => Some(filter.predicate.as_ref()),
@@ -466,40 +480,6 @@ mod tests {
                     match self.capabilities {
                         PlanExecutorCapabilities::Full => assert_eq!(predicate, Some(&filter)),
                         PlanExecutorCapabilities::IoOnly => assert!(predicate.is_none()),
-                    }
-                    if self.allow_null_required_fields {
-                        for node in &mut plan.nodes {
-                            if let Operator::ScanJson(scan) = &mut node.op {
-                                // Model readers that leave required-value validation to kernel.
-                                scan.schema = Arc::new(
-                                    SchemaStructPatchBuilder::new()
-                                        .replace_at(
-                                            [SIDECAR_NAME],
-                                            "path",
-                                            StructField::nullable("path", DataType::STRING),
-                                        )
-                                        .replace_at(
-                                            [SIDECAR_NAME],
-                                            "sizeInBytes",
-                                            StructField::nullable("sizeInBytes", DataType::LONG),
-                                        )
-                                        .replace_at(
-                                            [SIDECAR_NAME],
-                                            "modificationTime",
-                                            StructField::nullable(
-                                                "modificationTime",
-                                                DataType::LONG,
-                                            ),
-                                        )
-                                        .replace_at(
-                                            [CHECKPOINT_METADATA_NAME],
-                                            "version",
-                                            StructField::nullable("version", DataType::LONG),
-                                        )
-                                        .build(&scan.schema)?,
-                                );
-                            }
-                        }
                     }
                     self.query_scans.inc();
                     if self.fail_on_open && self.fail_query_once.swap(false, Ordering::Relaxed) {
@@ -1426,8 +1406,14 @@ mod tests {
 
         // Then: neither its getter nor its scan inherits the original cache.
         assert!(read(&new_snapshot, &missing).is_err());
-        let scan = Arc::new(new_snapshot).scan_builder().build().unwrap();
-        assert!(scan.declarative_metadata_scan_plan(&missing).is_err());
+        let new_snapshot = Arc::new(new_snapshot);
+        let scan = new_snapshot.clone().scan_builder().build().unwrap();
+        let error = scan.declarative_metadata_scan_plan(&missing).err().unwrap();
+        assert!(
+            matches!(error.without_backtrace(), KernelError::FileNotFound(_)),
+            "{error}"
+        );
+        assert!(new_snapshot.cached_checkpoint_info().is_none());
     }
 
     #[test]
@@ -1580,7 +1566,6 @@ mod tests {
         let exec = Arc::new(CountingExecutor {
             rows_in_batch,
             capabilities,
-            allow_null_required_fields: true,
             ..CountingExecutor::new()
         });
 

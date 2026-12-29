@@ -83,22 +83,30 @@ fn reader_scopes_are_independent_and_release_their_tokens() {
     );
 }
 
-#[test]
-fn checkpoint_info_retries_after_handler_cancellation() -> crate::Result<()> {
-    // Given: a classic checkpoint that requires a root read through the file handlers.
-    let (engine, snapshot, _tempdir) =
-        crate::unit_test_utils::load_test_table("v2-classic-checkpoint-parquet")?;
+#[rstest]
+#[case::footer("v2-classic-checkpoint-parquet", 0)]
+#[case::json("v2-checkpoints-json-with-sidecars", 1)]
+fn checkpoint_info_retries_after_handler_cancellation(
+    #[case] table: &str,
+    #[case] metadata_queries: u64,
+) -> crate::Result<()> {
+    // GIVEN: without a hint, discovery must read the Parquet footer or the JSON root.
+    let (engine, snapshot, _tempdir) = crate::unit_test_utils::load_test_table(table)?;
+    let mut segment = snapshot.log_segment().clone();
+    segment.last_checkpoint_metadata = None;
+    let snapshot = Snapshot::new(segment, snapshot.table_configuration().clone())?;
     let engine = crate::engine::DelegatingEngine::new(engine).without_plan_executor();
 
-    // When: the first reader is already cancelled.
+    // WHEN: the first reader is already cancelled.
     let token: CancellationTokenRef = Arc::new(TestCancellationToken::cancelled());
-    let result = snapshot
-        .reader()
-        .with_cancellation_token(token)
-        .get_checkpoint_info(&engine);
+    let reader = snapshot.reader().with_cancellation_token(token);
+    let resolved = reader.read(&engine, |snapshot, engine| {
+        Ok(snapshot.checkpoint_info_with_metrics(engine).unwrap())
+    })?;
 
-    // Then: cancellation leaves the cache empty and another reader can retry.
-    assert!(matches!(result, Err(KernelError::Cancelled)));
+    // THEN: cancellation leaves the cache empty and another reader can retry.
+    assert!(matches!(resolved.result, Err(KernelError::Cancelled)));
+    assert_eq!(resolved.metrics.metadata_query_calls, metadata_queries);
     assert!(snapshot.cached_checkpoint_info().is_none());
     assert!(snapshot.reader().get_checkpoint_info(&engine)?.is_some());
     assert!(snapshot.cached_checkpoint_info().is_some());
