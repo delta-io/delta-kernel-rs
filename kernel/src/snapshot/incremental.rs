@@ -533,7 +533,7 @@ impl Snapshot {
             // copy with complete info and an unresolved root.
             checkpoint_info: existing.checkpoint_info.clone(),
             checkpoint_root: existing.checkpoint_root.clone(),
-            checkpoint_info_init: Default::default(),
+            checkpoint_discovery_init: Default::default(),
             #[cfg(feature = "adaptive-metadata-in-dev")]
             checkpoint_action: existing.checkpoint_action.clone(),
             #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -590,6 +590,33 @@ mod tests {
         string_array_to_engine_data,
     };
     use crate::{DeltaErrorCondition, Engine, Error, KernelResult, Result};
+
+    #[test]
+    fn checkpoint_cache_survives_refresh_after_summary_only() -> Result<()> {
+        // Given: discovery has resolved a classic root but has never requested complete info.
+        let (engine, snapshot, _tempdir) =
+            crate::unit_test_utils::load_test_table("v2-classic-checkpoint-parquet")?;
+        let before = snapshot
+            .reader()
+            .get_checkpoint_summary(engine.as_ref())?
+            .unwrap();
+
+        // When: refreshing changes only the build policy.
+        let refreshed = Snapshot::builder_from(snapshot.clone())
+            .skip_new_checkpoints()
+            .build(engine.as_ref())?;
+
+        // Then: the type and summary are immediately available without completing the schema.
+        assert_eq!(
+            refreshed.known_checkpoint_type(),
+            Some(before.checkpoint_type())
+        );
+        let no_io = crate::engine::CountingEngine::new_no_io(engine);
+        let after = refreshed.reader().get_checkpoint_summary(&no_io)?.unwrap();
+        assert!(Arc::ptr_eq(&before, &after));
+        assert!(refreshed.cached_checkpoint_info().is_none());
+        Ok(())
+    }
 
     #[rstest]
     fn checkpoint_cache_survives_build_metadata_changes(

@@ -8,7 +8,7 @@ use super::super::snapshot_crc::SnapshotCrc;
 use crate::crc::{DomainMetadataState, SetTransactionState};
 use crate::engine::sync::SyncEngine;
 use crate::engine::{CancellableEngine, CountingEngine};
-use crate::metrics::MetricEvent;
+use crate::metrics::{CheckpointSource, MetricEvent};
 use crate::unit_test_utils::recording_reads::{Read, RecordingReads};
 use crate::unit_test_utils::{
     CapturingReporter, TestCancellationToken, install_thread_local_metrics_reporter,
@@ -16,52 +16,110 @@ use crate::unit_test_utils::{
 use crate::{CancellationTokenRef, KernelError, Snapshot};
 
 #[rstest]
-#[case::json("v2-checkpoints-json-with-sidecars", vec![Read::Json])]
-#[case::parquet("v2-checkpoints-parquet-with-sidecars", vec![Read::Footer, Read::Parquet])]
+#[case::json("v2-checkpoints-json-with-sidecars", vec![Read::Json], true)]
+#[case::parquet("v2-checkpoints-parquet-with-sidecars", vec![Read::Footer, Read::Parquet], true)]
+#[case::inline_json("v2-checkpoints-json-without-sidecars", vec![Read::Json], false)]
+#[case::classic("with_checkpoint_no_last_checkpoint", vec![Read::Footer], false)]
+#[case::multipart("v1-multi-part-struct-stats-only", vec![Read::Footer], false)]
 fn checkpoint_summary_shares_root_with_info(
     #[case] table: &str,
     #[case] mut expected: Vec<Read>,
+    #[case] has_sidecars: bool,
     #[values(false, true)] summary_first: bool,
 ) -> crate::Result<()> {
+    // Given: no hint can supply the root and neither manifest fixture has a schema tag.
     let (_, original, _tempdir) = crate::unit_test_utils::load_test_table(table)?;
     let mut segment = original.log_segment().clone();
     segment.last_checkpoint_metadata = None;
     let snapshot = Snapshot::new(segment, original.table_configuration().clone())?;
     let reads = RecordingReads::new(None);
     let engine = reads.engine();
-    let reader = snapshot
-        .reader()
-        .with_cancellation_token(reads.token.clone() as CancellationTokenRef);
-    if summary_first {
-        let summary = reader.get_checkpoint_summary(&engine)?.unwrap();
-        assert!(summary.num_sidecars() > 0);
+    let engine = CancellableEngine::new(&engine, reads.token.clone());
+    let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
+
+    // When: the summary is requested first, only root reads are needed.
+    let info = if summary_first {
+        let summary = snapshot.reader().get_checkpoint_summary(&engine)?.unwrap();
+        assert_eq!(summary.num_sidecars() > 0, has_sidecars);
         assert_eq!(*reads.events.lock().unwrap(), expected);
         assert!(snapshot.cached_checkpoint_info().is_none());
         assert!(Arc::ptr_eq(
             &summary,
-            &snapshot
-                .reader()
-                .get_checkpoint_summary(&CountingEngine::new_no_io(Arc::new(SyncEngine::new())))?
-                .unwrap()
+            &snapshot.reader().get_checkpoint_summary(&no_io)?.unwrap()
         ));
-    }
 
-    // Neither fixture supplies a schema tag. Only complete discovery needs the sidecar footer.
-    let info = reader.get_checkpoint_info(&engine)?.unwrap();
-    expected.push(Read::Footer);
+        // Then: completion charges only the missing schema read to this call.
+        let resolved = snapshot.checkpoint_info_with_metrics(&engine).unwrap();
+        let source = if has_sidecars {
+            CheckpointSource::Resolved
+        } else {
+            CheckpointSource::SnapshotCache
+        };
+        assert_eq!(resolved.metrics.source, Some(source));
+        assert_eq!(resolved.metrics.root_footer_calls, 0);
+        assert_eq!(resolved.metrics.metadata_query_calls, 0);
+        assert_eq!(
+            resolved.metrics.sidecar_footer_calls,
+            u64::from(has_sidecars)
+        );
+        resolved.result?
+    } else {
+        snapshot.reader().get_checkpoint_info(&engine)?.unwrap()
+    };
+
+    // Then: both lookup orders read each required file once and share the cached summary.
+    if has_sidecars {
+        expected.push(Read::Footer);
+    }
     assert_eq!(*reads.events.lock().unwrap(), expected);
-    let summary = snapshot
-        .reader()
-        .get_checkpoint_summary(&CountingEngine::new_no_io(Arc::new(SyncEngine::new())))?
-        .unwrap();
+    let summary = snapshot.reader().get_checkpoint_summary(&no_io)?.unwrap();
     assert!(std::ptr::eq(info.summary(), summary.as_ref()));
     assert!(Arc::ptr_eq(
         &info,
-        &snapshot
-            .reader()
-            .get_checkpoint_info(&CountingEngine::new_no_io(Arc::new(SyncEngine::new())))?
-            .unwrap()
+        &snapshot.reader().get_checkpoint_info(&no_io)?.unwrap()
     ));
+    Ok(())
+}
+
+#[test]
+fn checkpoint_summary_retries_cancelled_root_and_shares_it_with_type() -> crate::Result<()> {
+    // Given: a classic name on a V2 table leaves the checkpoint type unknown.
+    let (_, original, _tempdir) =
+        crate::unit_test_utils::load_test_table("v2-classic-checkpoint-parquet")?;
+    let mut segment = original.log_segment().clone();
+    segment.last_checkpoint_metadata = None;
+    let snapshot = Snapshot::new(segment, original.table_configuration().clone())?;
+    assert_eq!(snapshot.known_checkpoint_type(), None);
+
+    // When: the first summary read is cancelled at the root footer.
+    let cancelled = RecordingReads::new(Some(Read::Footer));
+    let result = snapshot
+        .reader()
+        .with_cancellation_token(cancelled.token.clone() as CancellationTokenRef)
+        .get_checkpoint_summary(&cancelled.engine());
+
+    // Then: the caller sees cancellation and the cache stays empty.
+    assert!(matches!(
+        result,
+        Err(crate::Error::Kernel(KernelError::Cancelled))
+    ));
+    assert_eq!(*cancelled.events.lock().unwrap(), [Read::Footer]);
+    assert!(snapshot.checkpoint_root.get().is_none());
+
+    // When: the type getter retries discovery through the same root cache.
+    let reads = RecordingReads::new(None);
+    let kind = snapshot
+        .reader()
+        .with_cancellation_token(reads.token.clone() as CancellationTokenRef)
+        .get_checkpoint_type(&reads.engine())?;
+
+    // Then: it reads only the root and the summary is available without any more I/O.
+    assert_eq!(kind, Some(crate::checkpoint::SelectedCheckpointType::V2));
+    assert_eq!(*reads.events.lock().unwrap(), [Read::Footer, Read::Parquet]);
+    assert!(snapshot.cached_checkpoint_info().is_none());
+    let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
+    let summary = snapshot.reader().get_checkpoint_summary(&no_io)?.unwrap();
+    assert!(summary.num_sidecars() > 0);
     Ok(())
 }
 
@@ -86,28 +144,32 @@ fn checkpoint_summary_without_a_base_skips_io() -> crate::Result<()> {
 
 #[test]
 fn checkpoint_info_retries_a_cancelled_handler_footer_and_caches_success() -> crate::Result<()> {
-    // The matching hint supplies the sidecars but lacks the sidecar schema.
+    // Given: the matching hint supplies the sidecars but lacks the sidecar schema.
     let (_, snapshot, _tempdir) =
         crate::unit_test_utils::load_test_table("v2-checkpoints-parquet-with-sidecars")?;
     let summary = snapshot
         .reader()
         .get_checkpoint_summary(&CountingEngine::new_no_io(Arc::new(SyncEngine::new())))?
         .unwrap();
+    // When: the sidecar footer read is cancelled.
     let cancelled = RecordingReads::new(Some(Read::Footer));
     let result = snapshot
         .reader()
         .with_cancellation_token(cancelled.token.clone() as CancellationTokenRef)
         .get_checkpoint_info(&cancelled.engine());
+    // Then: completion fails without publishing partial checkpoint info.
     assert!(matches!(result, Err(KernelError::Cancelled)));
     assert_eq!(*cancelled.events.lock().unwrap(), [Read::Footer]);
     assert!(snapshot.cached_checkpoint_info().is_none());
 
+    // When: another reader retries.
     let reads = RecordingReads::new(None);
     let engine = reads.engine();
     let reader = snapshot
         .reader()
         .with_cancellation_token(reads.token.clone() as CancellationTokenRef);
     let info = reader.get_checkpoint_info(&engine)?.unwrap();
+    // Then: the hint-derived summary is reused and the footer is read once.
     assert!(std::ptr::eq(info.summary(), summary.as_ref()));
     assert!(info.summary().num_sidecars() > 0);
     let again = snapshot.reader().get_checkpoint_info(&engine)?.unwrap();
@@ -393,6 +455,7 @@ fn summary_counts_work_without_optional_features(
     #[case] expected_adds: Option<u64>,
     #[case] expected_removes: Option<u64>,
 ) -> crate::Result<()> {
+    // Given: a hint with a schema tag and potentially inconsistent action counts.
     let (_, original, _tempdir) =
         crate::unit_test_utils::load_test_table("v2-checkpoints-json-with-sidecars")?;
     let mut segment = original.log_segment().clone();
@@ -405,6 +468,10 @@ fn summary_counts_work_without_optional_features(
             crate::actions::CheckpointMetadata {
                 version,
                 tags: Some(std::collections::HashMap::from([
+                    (
+                        "sidecarFileSchema".into(),
+                        r#"{"type":"struct","fields":[]}"#.into(),
+                    ),
                     ("numOfAddFiles".into(), "2".into()),
                     ("sidecarNumActions".into(), total.into()),
                 ])),
@@ -413,7 +480,18 @@ fn summary_counts_work_without_optional_features(
     ]);
     let snapshot = Snapshot::new(segment, original.table_configuration().clone())?;
     let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
+    // When: the summary is read before completing the schema.
     let summary = snapshot.reader().get_checkpoint_summary(&no_io)?.unwrap();
+    let resolved = snapshot.checkpoint_info_with_metrics(&no_io).unwrap();
+    // Then: the cached schema avoids all checkpoint reads, even if counts are unknown.
+    resolved.result?;
+    assert_eq!(
+        resolved.metrics.source,
+        Some(CheckpointSource::SnapshotCache)
+    );
+    assert_eq!(resolved.metrics.root_footer_calls, 0);
+    assert_eq!(resolved.metrics.metadata_query_calls, 0);
+    assert_eq!(resolved.metrics.sidecar_footer_calls, 0);
     assert_eq!(summary.num_add_files(), expected_adds);
     assert_eq!(summary.num_remove_files(), expected_removes);
     assert_eq!(

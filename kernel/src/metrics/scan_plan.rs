@@ -51,7 +51,7 @@ pub enum ReplayBase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr, StrumDisplay, EnumString, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub enum CheckpointSource {
-    /// Completed checkpoint information was reused from the snapshot cache.
+    /// The snapshot supplied the root or complete checkpoint info without checkpoint I/O.
     SnapshotCache,
     /// Applicable `_last_checkpoint` metadata was used without checkpoint I/O.
     LastCheckpoint,

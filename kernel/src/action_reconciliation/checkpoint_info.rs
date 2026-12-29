@@ -47,7 +47,7 @@ pub(crate) struct CheckpointRoot {
 impl CheckpointRoot {
     /// Reads a matching hint or the selected root. Never opens a sidecar.
     #[tracing::instrument(
-        name = "checkpoint_info.resolve",
+        name = "checkpoint_root.resolve",
         skip_all,
         fields(enable_call_frame, metrics = tracing::field::Empty)
     )]
@@ -75,6 +75,31 @@ impl CheckpointRoot {
             tracing::error!(error = %error);
         }
         Some(CheckpointResolveResult { result, metrics })
+    }
+
+    /// Resolves the leaf schema, reading a sidecar footer only when the root lacks it.
+    pub(crate) fn complete(
+        &self,
+        engine: &dyn Engine,
+        metrics: &mut CheckpointMetrics,
+    ) -> KernelResult<CheckpointInfo> {
+        let leaf_checkpoint_schema = match &self.leaf_schema {
+            Some(schema) => schema.clone(),
+            None => {
+                let first = self.sidecars.first().ok_or_else(|| {
+                    KernelError::internal_error("Missing inline checkpoint schema")
+                })?;
+                metrics.sidecar_footer_calls += 1;
+                metrics.source = Some(CheckpointSource::Resolved);
+                read_parquet_footer_schema(engine, first.clone())?
+            }
+        };
+        Ok(CheckpointInfo {
+            summary: self.summary.clone(),
+            leaf_checkpoint_schema,
+            sidecars: self.sidecars.clone(),
+            last_checkpoint: self.last_checkpoint.clone(),
+        })
     }
 
     fn resolve_inner(
@@ -178,30 +203,6 @@ impl CheckpointRoot {
             sidecars: files,
             last_checkpoint,
         }))
-    }
-
-    pub(crate) fn complete(
-        &self,
-        engine: &dyn Engine,
-        metrics: &mut CheckpointMetrics,
-    ) -> KernelResult<CheckpointInfo> {
-        let leaf_checkpoint_schema = match &self.leaf_schema {
-            Some(schema) => schema.clone(),
-            None => {
-                let first = self.sidecars.first().ok_or_else(|| {
-                    KernelError::internal_error("Missing inline checkpoint schema")
-                })?;
-                metrics.sidecar_footer_calls += 1;
-                metrics.source = Some(CheckpointSource::Resolved);
-                read_parquet_footer_schema(engine, first.clone())?
-            }
-        };
-        Ok(CheckpointInfo {
-            summary: self.summary.clone(),
-            leaf_checkpoint_schema,
-            sidecars: self.sidecars.clone(),
-            last_checkpoint: self.last_checkpoint.clone(),
-        })
     }
 }
 

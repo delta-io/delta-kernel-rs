@@ -155,7 +155,7 @@ pub struct Snapshot {
     checkpoint_root: OnceLock<Option<Arc<CheckpointRoot>>>,
     /// Complete state for the frozen segment. Readers and scan plans cache only successful reads.
     checkpoint_info: OnceLock<Option<Arc<CheckpointInfo>>>,
-    checkpoint_info_init: Mutex<()>,
+    checkpoint_discovery_init: Mutex<()>,
     /// This snapshot's latest AMT `checkpoint` action (see
     /// [`Snapshot::latest_checkpoint_action`]), filled at build time when P&M replay or the
     /// committing transaction captured it, else on the first successful lookup (a failed
@@ -369,7 +369,7 @@ impl Snapshot {
             retained_checkpoint_type: None,
             checkpoint_root: OnceLock::new(),
             checkpoint_info: OnceLock::new(),
-            checkpoint_info_init: Mutex::new(()),
+            checkpoint_discovery_init: Mutex::new(()),
             #[cfg(feature = "adaptive-metadata-in-dev")]
             checkpoint_action: match captured_checkpoint_action {
                 Some(action) => OnceLock::from(Some(action)),
@@ -387,54 +387,44 @@ impl Snapshot {
 
     /// Fallible OnceLock initialization is unstable on our MSRV. Recheck under the mutex
     /// and publish only a complete stage. Errors leave the failed stage retryable.
-    fn discover_once<'a, T>(
+    fn discover_once<T>(
         &self,
-        cell: &'a OnceLock<T>,
-        discover: impl FnOnce() -> KernelResult<T>,
-    ) -> KernelResult<&'a T> {
-        if let Some(value) = cell.get() {
-            return Ok(value);
+        cell: &OnceLock<Option<Arc<T>>>,
+        discover: impl FnOnce() -> KernelResult<Arc<T>>,
+    ) -> KernelResult<Arc<T>> {
+        if let Some(Some(value)) = cell.get() {
+            return Ok(value.clone());
         }
+        // A panic cannot publish partial state. The mutex only serializes initialization,
+        // so another caller can safely retry after poison.
         let _guard = self
-            .checkpoint_info_init
+            .checkpoint_discovery_init
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(value) = cell.get() {
-            return Ok(value);
+        if let Some(Some(value)) = cell.get() {
+            return Ok(value.clone());
         }
         let value = discover()?;
-        Ok(cell.get_or_init(|| value))
+        let _ = cell.set(Some(value.clone()));
+        Ok(value)
     }
 
     fn checkpoint_root_with_metrics(
         &self,
         engine: &dyn Engine,
     ) -> Option<CheckpointResolveResult<CheckpointRoot>> {
-        let version = self.log_segment.checkpoint_version?;
-        let cached = || self.checkpoint_root.get().and_then(Option::as_ref).cloned();
-        let from_cache = |root| CheckpointResolveResult {
-            result: Ok(root),
-            metrics: CheckpointMetrics {
-                version,
-                source: Some(CheckpointSource::SnapshotCache),
-                ..Default::default()
-            },
+        let mut metrics = CheckpointMetrics {
+            version: self.log_segment.checkpoint_version?,
+            source: Some(CheckpointSource::SnapshotCache),
+            ..Default::default()
         };
-        if let Some(root) = cached() {
-            return Some(from_cache(root));
-        }
-        let _guard = self
-            .checkpoint_info_init
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(root) = cached() {
-            return Some(from_cache(root));
-        }
-        let resolved = CheckpointRoot::resolve(engine, self.log_segment())?;
-        if let Ok(root) = &resolved.result {
-            let _ = self.checkpoint_root.set(Some(root.clone()));
-        }
-        Some(resolved)
+        let result = self.discover_once(&self.checkpoint_root, || {
+            let resolved = CheckpointRoot::resolve(engine, self.log_segment())
+                .ok_or_else(|| KernelError::internal_error("Missing selected checkpoint root"))?;
+            metrics = resolved.metrics;
+            resolved.result
+        });
+        Some(CheckpointResolveResult { result, metrics })
     }
 
     fn checkpoint_summary(
@@ -485,18 +475,13 @@ impl Snapshot {
                 },
             });
         }
-        // Finish root discovery before acquiring the second stage's initialization lock.
+        // The shared mutex is not reentrant. Root discovery must release it before
+        // discover_once acquires it again to complete the schema.
         let resolved = self.checkpoint_root_with_metrics(engine)?;
         let mut metrics = resolved.metrics;
         let result = resolved.result.and_then(|root| {
             self.discover_once(&self.checkpoint_info, || {
-                root.complete(engine, &mut metrics)
-                    .map(|info| Some(Arc::new(info)))
-            })
-            .and_then(|info| {
-                info.as_ref()
-                    .cloned()
-                    .ok_or_else(|| KernelError::internal_error("Missing completed checkpoint info"))
+                root.complete(engine, &mut metrics).map(Arc::new)
             })
         });
         Some(CheckpointResolveResult { result, metrics })

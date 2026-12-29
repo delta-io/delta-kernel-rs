@@ -482,7 +482,7 @@ mod tests {
             &callstacks,
             &[
                 "scan.declarative_metadata_scan_plan",
-                "checkpoint_info.resolve",
+                "checkpoint_root.resolve",
             ],
         );
         assert_contains_callstack(
