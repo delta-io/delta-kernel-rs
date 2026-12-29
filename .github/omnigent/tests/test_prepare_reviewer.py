@@ -240,6 +240,8 @@ class PrepareReviewerTest(unittest.TestCase):
                 self.assertEqual("`OwnedHandle`" in prompt, maintainer)
                 self.assertEqual("`KernelErrors`" in prompt, role == "error-validity-reviewer")
                 self.assertEqual("`partitionValues`" in prompt, role == "delta-protocol-reviewer")
+
+                # Both maintainers apply these checks across languages.
                 if maintainer:
                     shared_text = " ".join(shared.split())
                     for marker in (
