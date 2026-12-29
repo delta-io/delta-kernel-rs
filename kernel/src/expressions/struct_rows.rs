@@ -217,6 +217,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::engine::arrow_expression::ArrowEvaluationHandler;
     use crate::schema::{DataType, StructField, StructType};
     use crate::unit_test_utils::assert_result_error_with_message;
 
@@ -227,8 +228,6 @@ mod tests {
 
     #[test]
     fn handler_preserves_nested_struct_nulls() -> KernelResult<()> {
-        use crate::engine::arrow_expression::ArrowEvaluationHandler;
-
         #[derive(Clone, Debug, PartialEq, ToSchema, IntoStructData, TryFromStructData)]
         struct Inner {
             id: Option<i32>,

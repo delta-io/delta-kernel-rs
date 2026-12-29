@@ -62,14 +62,15 @@ impl From<CheckpointKind> for FfiCheckpointKind {
 
 /// Returns the selected checkpoint's V1 or V2 specification, or absent if none was selected.
 ///
-/// Returns without I/O when the type is known. Otherwise, resolves checkpoint information through
-/// the engine's declarative executor and shares the result with checkpoint-info getters and scan
-/// planning. Failed discovery can be retried.
+/// Returns without I/O when the type is known. Otherwise, discovery uses the plan executor when
+/// it supports relational operators beyond file scans, or the engine's JSON and Parquet handlers.
+/// Checkpoint getters and scan planning share the result. Failed discovery can be retried.
 ///
 /// # Safety
 /// The snapshot and engine handles are borrowed and must remain valid for this call.
-/// During discovery, the executor must not request checkpoint information recursively on the
-/// same snapshot: that call would wait for initialization already in progress.
+/// During discovery, engine callbacks (including the plan executor and JSON and Parquet handlers)
+/// must avoid requesting checkpoint metadata on the same snapshot. A recursive call can deadlock
+/// while waiting for initialization to finish.
 #[cfg(feature = "declarative-plans")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn snapshot_checkpoint_type(
@@ -98,10 +99,10 @@ pub unsafe extern "C" fn snapshot_checkpoint_type(
 /// The snapshot and engine handles are borrowed and must remain valid for this call. The callback
 /// must not consume either handle, retain borrowed pointers, or unwind across the FFI boundary.
 /// The summary and all nested storage remain valid only until the callback returns.
-/// The callback may re-enter with the same snapshot and engine handles: initialization has finished
-/// and its lock is released before the callback runs.
-/// During initialization, the plan executor must not call this function recursively on the same
-/// snapshot: the recursive call would wait for the initialization already in progress.
+/// During discovery, engine callbacks (including the plan executor and JSON and Parquet handlers)
+/// must avoid requesting checkpoint metadata on the same snapshot. A recursive call can deadlock
+/// while waiting for initialization to finish. The visitor may re-enter with the same handles
+/// because initialization releases its lock before invoking the visitor.
 #[cfg(feature = "declarative-plans")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn snapshot_checkpoint_info(
