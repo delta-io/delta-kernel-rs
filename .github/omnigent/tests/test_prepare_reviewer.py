@@ -241,8 +241,18 @@ class PrepareReviewerTest(unittest.TestCase):
                 self.assertEqual("`KernelErrors`" in prompt, role == "error-validity-reviewer")
                 self.assertEqual("`partitionValues`" in prompt, role == "delta-protocol-reviewer")
                 if maintainer:
-                    self.assertIn("worst-case complexity", shared)
-                    self.assertIn("transitive costs", shared)
+                    shared_text = " ".join(shared.split())
+                    for marker in (
+                        "verify the behavior the test claims",
+                        "comments still match the scenario",
+                        "worst-case complexity",
+                        "transitive costs",
+                        "Keep implementation details private",
+                        "Question abstractions",
+                        "Consider a wrapper",
+                        "avoid a second lookup",
+                    ):
+                        self.assertIn(marker, shared_text)
 
     def test_reviewer_authoring_guidance_stays_out_of_runtime_instructions(self):
         # GIVEN: The two trusted guides live outside the runtime bundle.
