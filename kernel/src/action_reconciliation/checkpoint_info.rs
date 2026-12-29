@@ -1460,9 +1460,13 @@ mod tests {
         // When: file handlers with the correct store retry the same getter.
         let handlers = DelegatingEngine::new(engine).without_plan_executor();
         read(&snapshot, &handlers).unwrap();
-        let first = resolve_checkpoint_info(&snapshot, &missing);
 
-        // Then: readers and scans reuse the cache even with the empty store.
+        // Then: the same getter can use the cache. A type lookup caches only the root, so the
+        // first full lookup may still need the sidecar footer from the working store.
+        read(&snapshot, &missing).unwrap();
+        let first = resolve_checkpoint_info(&snapshot, &handlers);
+
+        // Full metadata is now available to readers and scans even with the empty store.
         let cached = resolve_checkpoint_info(&snapshot, &missing);
         assert!(Arc::ptr_eq(&first, &cached));
         snapshot
