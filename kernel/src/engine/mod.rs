@@ -12,6 +12,10 @@ use delta_kernel_derive::internal_api;
 use crate::parquet::arrow::arrow_reader::ArrowReaderOptions;
 #[cfg(feature = "arrow-expression")]
 use crate::parquet::arrow::arrow_writer::ArrowWriterOptions;
+#[cfg(feature = "arrow-expression")]
+use crate::parquet::basic::Compression;
+#[cfg(feature = "arrow-expression")]
+use crate::parquet::file::properties::WriterProperties;
 
 /// Returns the standard [`ArrowReaderOptions`] for all default engine parquet reads.
 ///
@@ -26,11 +30,19 @@ pub(crate) fn reader_options() -> ArrowReaderOptions {
 /// Returns the standard [`ArrowWriterOptions`] for all kernel parquet writes.
 ///
 /// Omitting the Arrow IPC schema from the file metadata keeps Delta files interoperable with
-/// non-Arrow readers and avoids encoding Arrow-specific type information.
+/// non-Arrow readers and avoids encoding Arrow-specific type information. Files are
+/// Snappy-compressed, matching the default codec of other Delta writers.
+// Neither the checkpoint nor the data-file write path receives the table's
+// `delta.parquet.compression.codec`, so this fixed codec applies to every write.
 #[cfg(feature = "arrow-expression")]
 #[internal_api]
 pub(crate) fn writer_options() -> ArrowWriterOptions {
-    ArrowWriterOptions::new().with_skip_arrow_metadata(true)
+    let properties = WriterProperties::builder()
+        .set_compression(Compression::SNAPPY)
+        .build();
+    ArrowWriterOptions::new()
+        .with_skip_arrow_metadata(true)
+        .with_properties(properties)
 }
 
 /// Returns the [`ArrowWriterOptions`] for writing batches of `arrow_schema` as a data file with
