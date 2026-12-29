@@ -947,10 +947,7 @@ mod tests {
         {
             let batch = into_record_batch(batch).unwrap();
             let paths = batch.column_by_name("_file").unwrap().as_string::<i32>();
-            let values = batch
-                .column_by_name("value")
-                .unwrap()
-                .as_primitive::<delta_kernel::arrow::datatypes::Int64Type>();
+            let values = test_utils::get_column!(batch, "value", Int64Array);
             let path = paths.value(0);
             assert!(paths.iter().all(|value| value == Some(path)));
             actual
@@ -1125,10 +1122,7 @@ mod tests {
         let mut record = |data: Box<dyn EngineData>| -> String {
             let batch = into_record_batch(Ok(data)).unwrap();
             let paths = batch.column_by_name("_file").unwrap().as_string::<i32>();
-            let values = batch
-                .column_by_name("value")
-                .unwrap()
-                .as_primitive::<delta_kernel::arrow::datatypes::Int64Type>();
+            let values = test_utils::get_column!(batch, "value", Int64Array);
             let path = paths.value(0).to_owned();
             assert!(paths.iter().all(|p| p == Some(path.as_str())));
             actual

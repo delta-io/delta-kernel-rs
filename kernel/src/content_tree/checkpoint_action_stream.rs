@@ -201,8 +201,7 @@ mod tests {
         ADD_SCHEMA, Add, COMMIT_INFO_NAME, ContentRoot, DomainMetadata, Metadata, Protocol,
         REMOVE_FIELD, SetTransaction, get_commit_schema,
     };
-    use crate::arrow::array::{Array as _, AsArray as _, RecordBatch};
-    use crate::arrow::datatypes::Int64Type;
+    use crate::arrow::array::{Array as _, AsArray as _, Int64Array, RecordBatch};
     use crate::content_tree::test_utils::{action_paths, added_data_entry, write_manifest};
     use crate::content_tree::{ContentTreeNodeEntry, TrackingStatus};
     use crate::engine::CancellableEngine;
@@ -415,9 +414,9 @@ mod tests {
             panic!("expected one batch, got {}", batches.len());
         };
         let add = batch.column_by_name(ADD_NAME).unwrap().as_struct();
-        let modification_time = add.column_by_name("modificationTime").unwrap();
+        let modification_time = test_utils::get_column!(add, "modificationTime", Int64Array);
         let data_change = add.column_by_name("dataChange").unwrap().as_boolean();
-        assert_eq!(modification_time.as_primitive::<Int64Type>().value(0), 1);
+        assert_eq!(modification_time.value(0), 1);
         assert!(!data_change.value(0));
     }
 

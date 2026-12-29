@@ -1611,7 +1611,6 @@ mod tests {
     use crate::arrow::buffer::{BooleanBuffer, OffsetBuffer, ScalarBuffer};
     use crate::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Fields, Schema as ArrowSchema,
-        TimestampMicrosecondType,
     };
     use crate::engine::arrow_conversion::TryIntoKernel;
     use crate::expressions::{
@@ -3113,10 +3112,7 @@ mod tests {
         let result = evaluate_expression(&expr, &batch, None).unwrap();
         let result = result.as_struct();
         for name in ["ts", "ntz"] {
-            let parsed = result
-                .column_by_name(name)
-                .unwrap()
-                .as_primitive::<TimestampMicrosecondType>();
+            let parsed = test_utils::get_column!(result, name, TimestampMicrosecondArray);
             assert_eq!(parsed.value(0), expected_micros, "{name}");
         }
     }
