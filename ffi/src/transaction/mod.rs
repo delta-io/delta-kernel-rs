@@ -1,6 +1,8 @@
 //! This module holds functionality for managing transactions.
 mod committed;
 mod create_table;
+#[cfg(feature = "declarative-plans")]
+mod declarative;
 mod deletion_vector;
 mod deletion_vector_writer;
 mod partition_value;
@@ -16,6 +18,8 @@ pub use committed::{
     free_committed_transaction,
 };
 pub use create_table::*;
+#[cfg(feature = "declarative-plans")]
+pub use declarative::*;
 pub use deletion_vector::{
     ExclusiveDvDescriptor, ExclusiveDvDescriptorMap, KernelDvStorageType, dv_descriptor_map_insert,
     dv_descriptor_map_new, dv_descriptor_new, free_dv_descriptor, free_dv_descriptor_map,
@@ -31,8 +35,8 @@ use delta_kernel::schema::SchemaRef;
 use delta_kernel::transaction::create_table::CreateTableTransactionBuilder;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{
-    CommitResult, CommittedTransaction, CreateTable, Transaction, UpdateTable,
-    UpdateTableOperation, UpdateTableTransactionBuilder,
+    CommitResult, CommittedTransaction, CreateTable, ExecutionMode, Imperative, Transaction,
+    UpdateTable, UpdateTableOperation, UpdateTableTransactionBuilder,
 };
 use delta_kernel::{Engine, EngineData};
 use delta_kernel_ffi_macros::handle_descriptor;
@@ -100,7 +104,7 @@ fn decode_engine_schema(schema: &EngineSchema) -> KernelResult<delta_kernel::sch
 
 /// A handle for a [`CommittedTransaction`].
 ///
-/// Returned by [`update_table_txn_commit`] and [`create_table_txn_commit`]. Carries the committed
+/// Returned by the create-table and update-table commit functions. Carries the committed
 /// version and, when available, the post-commit snapshot. Use [`committed_transaction_version`] and
 /// [`committed_transaction_post_commit_snapshot`] to read the contents, then release with
 /// [`free_committed_transaction`].
@@ -111,36 +115,33 @@ pub struct ExclusiveCommittedTransaction;
 #[handle_descriptor(target = dyn Committer, mutable = true, sized = false)]
 pub struct MutableCommitter;
 
-/// A transaction paired with the committer its C caller chose when building it.
-///
-/// The C API binds the committer at build time and commits without one, so transaction handles
-/// carry both.
+/// A transaction and the committer bound to it at build time.
 #[derive(Deref, DerefMut)]
-pub struct FfiTransaction<STATE = UpdateTable> {
+pub struct FfiTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     #[deref]
     #[deref_mut]
-    transaction: Transaction<STATE>,
+    transaction: Transaction<STATE, MODE>,
     committer: Box<dyn Committer>,
 }
 
 /// The create-table counterpart of [`FfiTransaction`].
 pub type FfiCreateTableTransaction = FfiTransaction<CreateTable>;
 
-impl<STATE: 'static> FfiTransaction<STATE> {
-    fn new(transaction: Transaction<STATE>, committer: Box<dyn Committer>) -> Self {
+impl<STATE: 'static, MODE: ExecutionMode> FfiTransaction<STATE, MODE> {
+    fn new(transaction: Transaction<STATE, MODE>, committer: Box<dyn Committer>) -> Self {
         Self {
             transaction,
             committer,
         }
     }
 
-    fn map(self, map: impl FnOnce(Transaction<STATE>) -> Transaction<STATE>) -> Self {
+    fn map(self, map: impl FnOnce(Transaction<STATE, MODE>) -> Transaction<STATE, MODE>) -> Self {
         Self::new(map(self.transaction), self.committer)
     }
 
     fn try_map(
         self,
-        map: impl FnOnce(Transaction<STATE>) -> KernelResult<Transaction<STATE>>,
+        map: impl FnOnce(Transaction<STATE, MODE>) -> KernelResult<Transaction<STATE, MODE>>,
     ) -> KernelResult<Self> {
         Ok(Self::new(map(self.transaction)?, self.committer))
     }
@@ -148,7 +149,9 @@ impl<STATE: 'static> FfiTransaction<STATE> {
     fn with_operation_metrics(self, metrics: HashMap<String, Option<String>>) -> Self {
         self.map(|txn| txn.with_operation_metrics(metrics))
     }
+}
 
+impl<STATE: 'static> FfiTransaction<STATE> {
     fn with_commit_info(self, commit_info: Box<dyn EngineData>, schema: SchemaRef) -> Self {
         self.map(|txn| txn.with_commit_info(commit_info, schema))
     }
@@ -191,6 +194,10 @@ mod tests {
     use delta_kernel::table_features::TableFeature;
     use delta_kernel::transaction::create_table::create_table;
     use delta_kernel::{KernelError, KernelResult, Snapshot};
+    #[cfg(feature = "declarative-plans")]
+    use delta_kernel::{
+        PlanExecutor, engine::arrow_data::EngineDataArrowExt, engine::sync::plan::SyncPlanExecutor,
+    };
     use delta_kernel_ffi::delta_types::{
         FfiColumnNameArray, FfiNullableStringMap, FfiNullableStringMapEntry, FfiStringArray,
         FfiStringMap, FfiStringMapEntry,
@@ -201,7 +208,8 @@ mod tests {
         TEST_ERROR_ALLOCATORS, allocate_bytes, allocate_str, assert_extern_result_delta_error,
         assert_extern_result_error_contains, assert_extern_result_error_with_message,
         build_snapshot, build_update_table_txn, engine_handle_for_store, error_only_engine_handle,
-        ok_or_panic, recover_bytes, recover_error, recover_string,
+        install_thread_local_metrics_reporter, ok_or_panic, recover_bytes, recover_error,
+        recover_string,
     };
     use delta_kernel_ffi::tests::get_default_engine;
     use itertools::Itertools;
@@ -210,10 +218,7 @@ mod tests {
     use tempfile::tempdir;
     use test_utils::delta_kernel_default_engine::DefaultEngine;
     use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
-    use test_utils::{
-        CapturingReporter, install_thread_local_metrics_reporter, set_json_value,
-        setup_test_tables, test_read,
-    };
+    use test_utils::{CapturingReporter, set_json_value, setup_test_tables, test_read};
     use write_context::{
         FfiRowTrackingMetadataColumns, SharedWriteContext,
         create_table_txn_get_partitioned_write_context,
@@ -231,7 +236,17 @@ mod tests {
     #[cfg(feature = "geo-type-in-dev")]
     use crate::schema_visitor::visit_field_geometry;
     use crate::schema_visitor::{
-        visit_field_integer, visit_field_long, visit_field_string, visit_field_struct,
+        visit_field_boolean, visit_field_integer, visit_field_long, visit_field_map,
+        visit_field_string, visit_field_struct,
+    };
+    #[cfg(feature = "declarative-plans")]
+    use crate::{
+        KernelBytesSlice,
+        error::EngineExecResult,
+        plans::{
+            FfiPlanExecutorCapabilities, get_plan_based_engine, get_plan_executor,
+            get_plan_executor_with_retention, result::CPlanResult,
+        },
     };
     use crate::{
         KernelStringSlice, NullableCvoid, OptionalValue, Url, free_engine, free_schema,
@@ -335,8 +350,7 @@ mod tests {
     ///
     /// # Safety
     ///
-    /// Caller asserts the handle is valid (i.e. produced by [`update_table_txn_commit`] /
-    /// [`create_table_txn_commit`] and not previously freed).
+    /// Caller must supply a valid committed transaction that has not been freed.
     unsafe fn version_and_free(committed: Handle<ExclusiveCommittedTransaction>) -> u64 {
         let version = unsafe { committed_transaction_version(&committed) };
         unsafe { free_committed_transaction(committed) };
@@ -386,13 +400,13 @@ mod tests {
         unsafe { KernelStringSlice::new_unsafe(value) }
     }
 
-    unsafe fn build_update_transaction(
+    fn update_transaction_builder(
         path: &str,
         engine: &Handle<SharedExternEngine>,
         data_change: bool,
         engine_info: &str,
         operation: KernelUpdateTableOperation,
-    ) -> Handle<ExclusiveUpdateTableTransaction> {
+    ) -> Handle<ExclusiveUpdateTableTransactionBuilder> {
         let snapshot = unsafe { build_snapshot(ffi_str(path), engine.shallow_copy()) };
         let builder = ok_or_panic(unsafe {
             new_update_table_txn_builder(
@@ -404,12 +418,535 @@ mod tests {
             )
         });
         unsafe { free_snapshot(snapshot) };
+        builder
+    }
+
+    unsafe fn build_update_transaction(
+        path: &str,
+        engine: &Handle<SharedExternEngine>,
+        data_change: bool,
+        engine_info: &str,
+        operation: KernelUpdateTableOperation,
+    ) -> Handle<ExclusiveUpdateTableTransaction> {
+        let builder = update_transaction_builder(path, engine, data_change, engine_info, operation);
         unsafe {
             ok_or_panic(update_table_txn_builder_build(
                 builder,
                 engine.shallow_copy(),
             ))
         }
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn plan_engine(
+        store: Arc<DynObjectStore>,
+    ) -> (Handle<SharedExternEngine>, Arc<SyncPlanExecutor>) {
+        let executor = Arc::new(SyncPlanExecutor::new(Some(store)));
+        let handle: Arc<dyn PlanExecutor> = executor.clone();
+        let engine = unsafe {
+            get_plan_based_engine(handle.into(), OptionalValue::None, &TEST_ERROR_ALLOCATORS)
+        };
+        (engine, executor)
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn declarative_update(
+        path: &str,
+        engine: &Handle<SharedExternEngine>,
+    ) -> Handle<ExclusiveDeclarativeUpdateTableTransaction> {
+        let builder = update_transaction_builder(
+            path,
+            engine,
+            /* data_change */ true,
+            "test",
+            KernelUpdateTableOperation::Write,
+        );
+        unsafe {
+            ok_or_panic(update_table_txn_builder_build_declarative(
+                builder,
+                engine.shallow_copy(),
+            ))
+        }
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn add_relation_schema() -> SchemaRef {
+        // The connector supplies the write schema for the fixture's single INTEGER column.
+        schema_ref! {
+            not_null "path": STRING,
+            not_null "partitionValues": { STRING => nullable STRING },
+            not_null "size": LONG,
+            not_null "modificationTime": LONG,
+            nullable "stats": {
+                nullable "numRecords": LONG,
+                nullable "nullCount": { nullable "id": LONG },
+                nullable "minValues": { nullable "id": INTEGER },
+                nullable "maxValues": { nullable "id": INTEGER },
+                nullable "tightBounds": BOOLEAN,
+            },
+        }
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn stage_adds(
+        txn: Handle<ExclusiveDeclarativeUpdateTableTransaction>,
+        relation_id: KernelStringSlice,
+        schema: &StructType,
+        engine: &Handle<SharedExternEngine>,
+    ) -> ExternResult<Handle<ExclusiveDeclarativeUpdateTableTransaction>> {
+        let fields = schema.fields().cloned().collect_vec();
+        let schema = EngineSchema {
+            schema: std::ptr::from_ref(&fields).cast_mut().cast(),
+            visitor: visit_test_schema,
+        };
+        unsafe {
+            declarative_update_table_txn_stage_file_additions_ref(
+                txn,
+                relation_id,
+                &schema,
+                engine.shallow_copy(),
+            )
+        }
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[case::without_row_tracking(None, None)]
+    #[case::explicit_mark(Some(7), None)]
+    #[case::below_assigned_row_ids(Some(5), Some("cannot be less than the calculated value 6"))]
+    #[tokio::test]
+    async fn declarative_update_commits_staged_file_relation(
+        #[case] high_water_mark: Option<i64>,
+        #[case] expected_error: Option<&str>,
+    ) -> KernelResult<()> {
+        // GIVEN: two files with seven rows. With row tracking, they receive IDs 0 through 6.
+        let feature = high_water_mark.map(|_| "rowTracking");
+        let (url, store) = create_domain_metadata_table("relation_append", feature).await?;
+        let (engine, executor) = plan_engine(store.clone());
+        let txn = declarative_update(url.as_str(), &engine);
+        let schema = add_relation_schema();
+        let files = [
+            ("first.parquet", 123, 1000, Some(3)),
+            ("second.parquet", 456, 2000, Some(4)),
+        ];
+        let batch = test_utils::create_add_files_metadata(&schema, files.to_vec())?
+            .try_into_record_batch()?;
+        let relation = executor.create_ref("files", schema, batch)?;
+
+        // WHEN: the connector stages the relation, optionally sets a mark and commits.
+        let result = unsafe {
+            let mut txn = ok_or_panic(stage_adds(
+                txn,
+                ffi_str(relation.id()),
+                relation.schema(),
+                &engine,
+            ));
+            if let Some(mark) = high_water_mark {
+                txn = ok_or_panic(
+                    declarative_update_table_txn_with_row_tracking_high_water_mark(
+                        txn,
+                        mark,
+                        engine.shallow_copy(),
+                    ),
+                );
+            }
+            declarative_update_table_txn_commit(txn, engine.shallow_copy())
+        };
+        unsafe { free_engine(engine) };
+
+        // THEN: reject a low mark or publish the supplied mark and both files.
+        if let Some(reason) = expected_error {
+            assert_extern_result_error_contains(result, FFIKernelError::GenericError, reason);
+            return Ok(());
+        }
+        assert_eq!(unsafe { version_and_free(ok_or_panic(result)) }, 1);
+        let rows = read_commit_actions(&*store, &url, 1).await;
+        assert!(rows[0].get("commitInfo").is_some());
+        if let Some(mark) = high_water_mark {
+            let domain = commit_action(&rows, "domainMetadata");
+            assert_eq!(domain["domain"], "delta.rowTracking");
+            let config: serde_json::Value =
+                serde_json::from_str(domain["configuration"].as_str().unwrap())?;
+            assert_eq!(config["rowIdHighWaterMark"], mark);
+        }
+
+        let mut adds = rows.iter().filter_map(|row| row.get("add")).collect_vec();
+        adds.sort_by_key(|add| add["path"].as_str().unwrap());
+        assert_eq!(adds.len(), files.len());
+        let mut row_ids = Vec::new();
+        for (add, (file, size, _, records)) in adds.iter().zip(files) {
+            assert_eq!(add["path"], file);
+            assert_eq!(add["size"], size);
+            assert_eq!(add["dataChange"], true);
+            let stats: serde_json::Value = serde_json::from_str(add["stats"].as_str().unwrap())?;
+            assert_eq!(stats["numRecords"], records.unwrap());
+            if high_water_mark.is_some() {
+                assert_eq!(add["defaultRowCommitVersion"], 1);
+                let start = add["baseRowId"].as_i64().unwrap();
+                row_ids.extend(start..start + stats["numRecords"].as_i64().unwrap());
+            } else {
+                assert!(add["baseRowId"].is_null());
+                assert!(add["defaultRowCommitVersion"].is_null());
+            }
+        }
+        if high_water_mark.is_some() {
+            row_ids.sort_unstable();
+            assert_eq!(row_ids, (0..7).collect_vec());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[case::tags(true, false, false)]
+    #[case::provider(false, true, true)]
+    #[case::both(true, true, true)]
+    #[case::provider_without_feature(false, true, false)]
+    #[tokio::test]
+    async fn declarative_update_optional_add_columns(
+        #[case] tags: bool,
+        #[case] provider: bool,
+        #[case] clustered: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: a retained relation with optional values on just the first file.
+        let (url, store) =
+            create_domain_metadata_table("optional_adds", clustered.then_some("clustering"))
+                .await?;
+        let (engine, executor) = plan_engine(store.clone());
+        let builder = update_transaction_builder(
+            url.as_str(),
+            &engine,
+            /* data_change */ false,
+            "test",
+            KernelUpdateTableOperation::Optimize,
+        );
+        let txn = ok_or_panic(unsafe {
+            update_table_txn_builder_build_declarative(builder, engine.shallow_copy())
+        });
+        let base = add_relation_schema();
+        let optional = schema_ref! {
+            nullable "tags": { STRING => nullable STRING },
+            nullable "clusteringProvider": STRING,
+        };
+        let schema = schema_ref! {
+            ..(base.fields().cloned()),
+            ..(optional.fields()
+                .filter(|field| if field.name() == "tags" { tags } else { provider })
+                .cloned()),
+        };
+        let mut first = json!({
+            "path": "first.parquet", "size": 1, "modificationTime": 2, "partitionValues": {},
+            "stats": {
+                "numRecords": 1, "nullCount": {"id": 0},
+                "minValues": {"id": 1}, "maxValues": {"id": 1},
+            },
+        });
+        let mut second = first.clone();
+        second["path"] = json!("second.parquet");
+        if tags {
+            first["tags"] = json!({"source": "test"});
+        }
+        if provider {
+            first["clusteringProvider"] = json!("custom");
+        }
+        let arrow: ArrowSchema = schema.as_ref().try_into_arrow()?;
+        let mut decoder = ReaderBuilder::new(Arc::new(arrow)).build_decoder()?;
+        decoder.serialize(&[&first, &second])?;
+        let relation = executor.create_ref("files", schema, decoder.flush()?.unwrap())?;
+
+        // WHEN: the connector supplies the actual schema to the staging export.
+        let txn = ok_or_panic(stage_adds(
+            txn,
+            ffi_str(relation.id()),
+            relation.schema(),
+            &engine,
+        ));
+        let result = unsafe { declarative_update_table_txn_commit(txn, engine.shallow_copy()) };
+        unsafe { free_engine(engine) };
+
+        // THEN: commit enforces the writer feature and preserves each file's optional values.
+        if provider && !clustered {
+            assert_extern_result_error_contains(
+                result,
+                FFIKernelError::InvalidTransactionStateError,
+                "sets clusteringProvider",
+            );
+            return Ok(());
+        }
+        assert_eq!(unsafe { version_and_free(ok_or_panic(result)) }, 1);
+        let rows = read_commit_actions(&*store, &url, 1).await;
+        for expected in [first, second] {
+            let add = rows
+                .iter()
+                .filter_map(|row| row.get("add"))
+                .find(|add| add["path"] == expected["path"])
+                .unwrap();
+            assert_eq!(add["tags"], expected["tags"]);
+            assert_eq!(add["clusteringProvider"], expected["clusteringProvider"]);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[case::supported(false)]
+    #[case::engine_commit_info(true)]
+    #[tokio::test]
+    async fn declarative_update_shared_metadata(
+        #[case] engine_commit_info: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: an in-memory table with domain metadata enabled.
+        let (url, store) =
+            create_domain_metadata_table("shared_metadata", /* extra_feature */ None).await?;
+        let (engine, _) = plan_engine(store.clone());
+        let domain = "testDomain";
+        let metrics = [FfiNullableStringMapEntry {
+            key: ffi_str("files"),
+            value: OptionalValue::Some(ffi_str("0")),
+        }];
+
+        // WHEN: an empty commit combines builder metadata and late-bound metrics.
+        let builder = update_transaction_builder(
+            url.as_str(),
+            &engine,
+            /* data_change */ false,
+            "test",
+            KernelUpdateTableOperation::Write,
+        );
+        unsafe {
+            let builder = ok_or_panic(
+                transaction_id::update_table_txn_builder_with_transaction_id(
+                    builder,
+                    ffi_str("app"),
+                    7,
+                    engine.shallow_copy(),
+                ),
+            );
+            let builder = ok_or_panic(update_table_txn_builder_with_domain_metadata(
+                builder,
+                ffi_str(domain),
+                ffi_str("{}"),
+                engine.shallow_copy(),
+            ));
+            let builder = if engine_commit_info {
+                let fields = vec![StructField::nullable("connectorField", DataType::STRING)];
+                let schema = EngineSchema {
+                    schema: std::ptr::from_ref(&fields).cast_mut().cast(),
+                    visitor: visit_test_schema,
+                };
+                ok_or_panic(update_table_txn_builder_with_commit_info(
+                    builder,
+                    commit_info_engine_data("test"),
+                    &schema,
+                    engine.shallow_copy(),
+                ))
+            } else {
+                builder
+            };
+            let txn = ok_or_panic(update_table_txn_builder_build_declarative(
+                builder,
+                engine.shallow_copy(),
+            ));
+            let txn = ok_or_panic(declarative_update_table_txn_with_operation_metrics(
+                txn,
+                &FfiNullableStringMap::new_unsafe(&metrics),
+                engine.shallow_copy(),
+            ));
+            let result = declarative_update_table_txn_commit(txn, engine.shallow_copy());
+            free_engine(engine);
+
+            // THEN: commit rejects imperative-only input supplied through the shared builder.
+            if engine_commit_info {
+                assert_extern_result_error_contains(
+                    result,
+                    FFIKernelError::UnsupportedError,
+                    "EngineData commit info",
+                );
+                return Ok(());
+            }
+            assert_eq!(version_and_free(ok_or_panic(result)), 1);
+        }
+
+        let rows = read_commit_actions(&*store, &url, 1).await;
+        let id = commit_action(&rows, "txn");
+        assert_eq!(id["appId"], "app");
+        assert_eq!(id["version"], 7);
+        let info = commit_action(&rows, "commitInfo");
+        assert_eq!(info["operationMetrics"]["files"], "0");
+        let added = commit_action(&rows, "domainMetadata");
+        assert_eq!(added["domain"], domain);
+        assert_eq!(added["removed"], false);
+
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[tokio::test]
+    async fn declarative_build_requires_retention() -> KernelResult<()> {
+        extern "C" fn execute(
+            _: NullableCvoid,
+            _: KernelBytesSlice,
+            _: *mut EngineExecResult<CPlanResult>,
+        ) {
+        }
+        extern "C" fn retain(
+            _: NullableCvoid,
+            _: u64,
+            _: KernelBytesSlice,
+            _: *mut EngineExecResult<CPlanResult>,
+        ) {
+        }
+
+        // GIVEN: builders sharing a snapshot held by the caller.
+        let (url, _store, engine) =
+            setup_domain_metadata_table("retention", /* row_tracking */ false).await?;
+        unsafe {
+            let snapshot = build_snapshot(ffi_str(url.as_str()), engine.shallow_copy());
+            let shared = snapshot.clone_as_arc();
+            let owners = Arc::strong_count(&shared);
+            let build = |target: &Handle<SharedExternEngine>| {
+                let builder = ok_or_panic(new_update_table_txn_builder(
+                    snapshot.shallow_copy(),
+                    KernelUpdateTableOperation::Write,
+                    ffi_str("test"),
+                    /* data_change */ false,
+                    engine.shallow_copy(),
+                ));
+                update_table_txn_builder_build_declarative(builder, target.shallow_copy())
+            };
+
+            // WHEN: the engine lacks a plan executor or its FFI executor lacks retention.
+            let caps = FfiPlanExecutorCapabilities::Full;
+            let plain = get_plan_based_engine(
+                get_plan_executor(None, execute, caps),
+                OptionalValue::None,
+                &TEST_ERROR_ALLOCATORS,
+            );
+            // THEN: both errors consume the builder and release its snapshot reference.
+            for (target, reason) in [
+                (&engine, "does not provide a PlanExecutor"),
+                (&plain, "does not support retaining relations"),
+            ] {
+                assert_extern_result_error_contains(
+                    build(target),
+                    FFIKernelError::UnsupportedError,
+                    reason,
+                );
+                assert_eq!(Arc::strong_count(&shared), owners);
+            }
+            free_engine(plain);
+
+            // A registered callback is sufficient to build without executing a query.
+            let retaining = get_plan_based_engine(
+                get_plan_executor_with_retention(None, execute, retain, caps),
+                OptionalValue::None,
+                &TEST_ERROR_ALLOCATORS,
+            );
+            free_declarative_update_table_txn(ok_or_panic(build(&retaining)));
+            assert_eq!(Arc::strong_count(&shared), owners);
+            free_engine(retaining);
+            free_snapshot(snapshot);
+            free_engine(engine);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[tokio::test]
+    async fn declarative_update_rejects_invalid_relations_at_staging() -> KernelResult<()> {
+        // GIVEN: each failed staging call consumes its own transaction.
+        let (url, store) =
+            create_domain_metadata_table("invalid_relation", /* extra_feature */ None).await?;
+        let (engine, _) = plan_engine(store);
+        let build = || declarative_update(url.as_str(), &engine);
+        let txn = build();
+        let base = add_relation_schema();
+
+        // WHEN: the connector omits the ID or schema, or supplies malformed tags.
+        // THEN: each staging call rejects the input before commit.
+        let empty_id = KernelStringSlice {
+            ptr: std::ptr::null(),
+            len: 0,
+        };
+        assert_extern_result_error_contains(
+            stage_adds(txn, empty_id, &base, &engine),
+            FFIKernelError::MissingDataError,
+            "file additions relation ID",
+        );
+        assert_extern_result_error_contains(
+            unsafe {
+                declarative_update_table_txn_stage_file_additions_ref(
+                    build(),
+                    ffi_str("files"),
+                    std::ptr::null(),
+                    engine.shallow_copy(),
+                )
+            },
+            FFIKernelError::MissingDataError,
+            "file additions schema",
+        );
+        let invalid = schema_ref! { ..(base.fields().cloned()), nullable "tags": STRING };
+        assert_extern_result_error_contains(
+            stage_adds(build(), ffi_str("files"), &invalid, &engine),
+            FFIKernelError::SchemaError,
+            "Unexpected staged schema",
+        );
+
+        // Valid schemas must still match across additions in one transaction.
+        let tagged = schema_ref! {
+            ..(base.fields().cloned()),
+            nullable "tags": { STRING => nullable STRING },
+        };
+        let txn = ok_or_panic(stage_adds(build(), ffi_str("first"), &tagged, &engine));
+        assert_extern_result_error_contains(
+            stage_adds(txn, ffi_str("second"), &base, &engine),
+            FFIKernelError::SchemaError,
+            "all staged adds must have the same",
+        );
+        unsafe { free_engine(engine) };
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[tokio::test]
+    async fn declarative_update_rejects_invalid_setters() -> KernelResult<()> {
+        // GIVEN: one transaction per failing setter.
+        let (url, store) =
+            create_domain_metadata_table("invalid_setters", Some("rowTracking")).await?;
+        let (engine, _) = plan_engine(store);
+        let build = || declarative_update(url.as_str(), &engine);
+
+        // WHEN: metrics are missing or a second mark would replace an explicit value.
+        let missing_metrics = unsafe {
+            declarative_update_table_txn_with_operation_metrics(
+                build(),
+                std::ptr::null(),
+                engine.shallow_copy(),
+            )
+        };
+        let set_mark = |txn, mark| unsafe {
+            declarative_update_table_txn_with_row_tracking_high_water_mark(
+                txn,
+                mark,
+                engine.shallow_copy(),
+            )
+        };
+        let txn = ok_or_panic(set_mark(build(), 5));
+        let duplicate_mark = set_mark(txn, 6);
+        unsafe { free_engine(engine) };
+
+        // THEN: distinguish missing input from conflicting configuration.
+        assert_extern_result_error_contains(
+            missing_metrics,
+            FFIKernelError::MissingDataError,
+            "operation metrics",
+        );
+        assert_extern_result_error_contains(
+            duplicate_mark,
+            FFIKernelError::GenericError,
+            "high-water mark already specified",
+        );
+        Ok(())
     }
 
     fn create_file_metadata(
@@ -1270,24 +1807,36 @@ mod tests {
         Ok(())
     }
 
-    /// Read the commit log at `version` and return the `domainMetadata` action JSON.
-    async fn read_domain_metadata_action(
+    fn commit_action<'a>(rows: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
+        rows.iter()
+            .find_map(|row| row.get(name))
+            .unwrap_or_else(|| panic!("missing {name} action"))
+    }
+
+    async fn read_commit_actions(
         store: &DynObjectStore,
         table_url: &Url,
         version: u64,
-    ) -> serde_json::Value {
+    ) -> Vec<serde_json::Value> {
         let path = format!("_delta_log/{version:020}.json");
         let commit_url = table_url.join(&path).unwrap();
         let data = store
             .get(&Path::from_url_path(commit_url.path()).unwrap())
             .await
             .unwrap();
-        let actions: Vec<serde_json::Value> =
-            Deserializer::from_slice(&data.bytes().await.unwrap())
-                .into_iter::<serde_json::Value>()
-                .try_collect()
-                .unwrap();
-        actions
+        Deserializer::from_slice(&data.bytes().await.unwrap())
+            .into_iter::<serde_json::Value>()
+            .try_collect()
+            .unwrap()
+    }
+
+    async fn read_domain_metadata_action(
+        store: &DynObjectStore,
+        table_url: &Url,
+        version: u64,
+    ) -> serde_json::Value {
+        read_commit_actions(store, table_url, version)
+            .await
             .into_iter()
             .find(|a| a.get("domainMetadata").is_some())
             .expect("commit should contain a domainMetadata action")
@@ -1298,59 +1847,41 @@ mod tests {
         table_url: &Url,
         version: u64,
     ) -> serde_json::Value {
-        let path = format!("_delta_log/{version:020}.json");
-        let commit_url = table_url.join(&path).unwrap();
-        let data = store
-            .get(&Path::from_url_path(commit_url.path()).unwrap())
+        read_commit_actions(store, table_url, version)
             .await
-            .unwrap();
-        Deserializer::from_slice(&data.bytes().await.unwrap())
-            .into_iter::<serde_json::Value>()
-            .map(KernelResult::unwrap)
+            .into_iter()
             .find(|action| action.get("commitInfo").is_some())
             .expect("commit should contain a commitInfo action")
     }
 
-    async fn read_transaction_action(
-        store: &DynObjectStore,
-        table_url: &Url,
-        version: u64,
-    ) -> serde_json::Value {
-        let path = format!("_delta_log/{version:020}.json");
-        let commit_url = table_url.join(&path).unwrap();
-        let data = store
-            .get(&Path::from_url_path(commit_url.path()).unwrap())
-            .await
-            .unwrap();
-        Deserializer::from_slice(&data.bytes().await.unwrap())
-            .into_iter::<serde_json::Value>()
-            .map(KernelResult::unwrap)
-            .find(|action| action.get("txn").is_some())
-            .expect("commit should contain a txn action")
-    }
-
-    /// Create a table with the requested domain-metadata features.
-    async fn setup_domain_metadata_table(
+    async fn create_domain_metadata_table(
         name: &str,
-        row_tracking: bool,
-    ) -> KernelResult<(Url, Arc<DynObjectStore>, Handle<SharedExternEngine>)> {
+        extra_feature: Option<&str>,
+    ) -> KernelResult<(Url, Arc<DynObjectStore>)> {
         let schema = schema_ref! { nullable "id": INTEGER };
-        let (store, _test_engine, table_location) = test_utils::engine_store_setup(name, None);
-        let writer_features = if row_tracking {
-            vec!["rowTracking", "domainMetadata"]
-        } else {
-            vec!["domainMetadata"]
-        };
+        let (store, _, table_location) =
+            test_utils::engine_store_setup(name, /* local_directory */ None);
+        let mut writer_features = vec!["domainMetadata"];
+        writer_features.extend(extra_feature);
         let table_url = test_utils::create_table(
             store.clone(),
             table_location,
             schema,
             &[],
-            true,
+            /* use_37_protocol */ true,
             vec![],
             writer_features,
         )
         .await?;
+        Ok((table_url, store))
+    }
+
+    async fn setup_domain_metadata_table(
+        name: &str,
+        row_tracking: bool,
+    ) -> KernelResult<(Url, Arc<DynObjectStore>, Handle<SharedExternEngine>)> {
+        let (table_url, store) =
+            create_domain_metadata_table(name, row_tracking.then_some("rowTracking")).await?;
         let engine = engine_handle_for_store(Arc::clone(&store));
         Ok((table_url, store, engine))
     }
@@ -2050,59 +2581,71 @@ mod tests {
         Ok(())
     }
 
-    /// Schema visitor callback for tests: encodes the schema stored in the `schema` pointer
-    /// (which points to a `Vec<StructField>`) into the kernel's `KernelSchemaVisitorState`.
-    /// Only supports primitive fields (no nested structs/arrays/maps) -- sufficient for tests.
+    /// The caller lends a `Vec<StructField>` for the duration of the visit.
     extern "C" fn visit_test_schema(
         schema_ptr: *mut c_void,
         state: &mut KernelSchemaVisitorState,
     ) -> usize {
-        let fields = unsafe { &*(schema_ptr as *const Vec<StructField>) };
-        let field_ids: Vec<usize> = fields
-            .iter()
-            .map(|field| {
-                let name = field.name.as_str();
-                let nullable = field.nullable;
-                unsafe {
-                    ok_or_panic(match field.data_type {
-                        DataType::INTEGER => visit_field_integer(
-                            state,
-                            kernel_string_slice!(name),
-                            nullable,
-                            std::ptr::null(),
-                            &TEST_ERROR_ALLOCATORS,
-                        ),
-                        DataType::STRING => visit_field_string(
-                            state,
-                            kernel_string_slice!(name),
-                            nullable,
-                            std::ptr::null(),
-                            &TEST_ERROR_ALLOCATORS,
-                        ),
-                        DataType::LONG => visit_field_long(
-                            state,
-                            kernel_string_slice!(name),
-                            nullable,
-                            std::ptr::null(),
-                            &TEST_ERROR_ALLOCATORS,
-                        ),
-                        _ => panic!("Unsupported test field type: {:?}", field.data_type),
-                    })
-                }
-            })
-            .collect();
-        let root = "schema";
-        unsafe {
-            ok_or_panic(visit_field_struct(
-                state,
-                kernel_string_slice!(root),
-                field_ids.as_ptr(),
-                field_ids.len(),
-                false,
-                std::ptr::null(),
-                &TEST_ERROR_ALLOCATORS,
-            ))
+        fn visit_struct<'a>(
+            state: &mut KernelSchemaVisitorState,
+            name: &str,
+            fields: impl Iterator<Item = &'a StructField>,
+            nullable: bool,
+        ) -> usize {
+            let ids = fields
+                .map(|field| visit(state, field.name(), field.data_type(), field.nullable))
+                .collect_vec();
+            unsafe {
+                ok_or_panic(visit_field_struct(
+                    state,
+                    ffi_str(name),
+                    ids.as_ptr(),
+                    ids.len(),
+                    nullable,
+                    std::ptr::null(),
+                    &TEST_ERROR_ALLOCATORS,
+                ))
+            }
         }
+
+        fn visit(
+            state: &mut KernelSchemaVisitorState,
+            name: &str,
+            ty: &DataType,
+            nullable: bool,
+        ) -> usize {
+            let metadata = std::ptr::null();
+            let allocators = &TEST_ERROR_ALLOCATORS;
+            let primitive = match ty {
+                DataType::Struct(fields) => {
+                    return visit_struct(state, name, fields.fields(), nullable);
+                }
+                DataType::Map(map) => {
+                    let key = visit(state, "key", &map.key_type, /* nullable */ false);
+                    let value = visit(state, "value", &map.value_type, map.value_contains_null);
+                    return ok_or_panic(unsafe {
+                        visit_field_map(
+                            state,
+                            ffi_str(name),
+                            key,
+                            value,
+                            nullable,
+                            metadata,
+                            allocators,
+                        )
+                    });
+                }
+                &DataType::INTEGER => visit_field_integer,
+                &DataType::STRING => visit_field_string,
+                &DataType::LONG => visit_field_long,
+                &DataType::BOOLEAN => visit_field_boolean,
+                _ => panic!("Unsupported test field type: {ty:?}"),
+            };
+            ok_or_panic(unsafe { primitive(state, ffi_str(name), nullable, metadata, allocators) })
+        }
+
+        let fields = unsafe { &*schema_ptr.cast::<Vec<StructField>>() };
+        visit_struct(state, "schema", fields.iter(), /* nullable */ false)
     }
 
     extern "C" fn visit_invalid_schema_not_struct(
@@ -2762,21 +3305,16 @@ mod tests {
 
         let committed = ok_or_panic(unsafe { create_table_txn_commit(txn, engine.shallow_copy()) });
         assert_eq!(unsafe { version_and_free(committed) }, 0);
-        let commit_info = read_commit_info_action(&store, &table_url, 0).await;
-        assert_eq!(
-            commit_info["commitInfo"]["operationParameters"]["key"],
-            "parameter"
-        );
-        assert!(commit_info["commitInfo"]["operationParameters"]["nullParameter"].is_null());
-        assert_eq!(
-            commit_info["commitInfo"]["operationMetrics"]["key"],
-            "transaction"
-        );
-        assert!(commit_info["commitInfo"]["operationMetrics"]["nullMetric"].is_null());
-        assert_eq!(commit_info["commitInfo"]["connectorField"], "transaction");
-        let transaction = read_transaction_action(&store, &table_url, 0).await;
-        assert_eq!(transaction["txn"]["appId"], "create-app");
-        assert_eq!(transaction["txn"]["version"], 7);
+        let rows = read_commit_actions(&*store, &table_url, 0).await;
+        let info = commit_action(&rows, "commitInfo");
+        assert_eq!(info["operationParameters"]["key"], "parameter");
+        assert!(info["operationParameters"]["nullParameter"].is_null());
+        assert_eq!(info["operationMetrics"]["key"], "transaction");
+        assert!(info["operationMetrics"]["nullMetric"].is_null());
+        assert_eq!(info["connectorField"], "transaction");
+        let txn = commit_action(&rows, "txn");
+        assert_eq!(txn["appId"], "create-app");
+        assert_eq!(txn["version"], 7);
         unsafe { free_engine(engine) };
     }
 

@@ -176,9 +176,10 @@ reuses `ScanMetadataArrowResult` with null `transforms`.
 ## Write Flow
 
 Rust builders are aliases for `TransactionBuilder<CreateTable>` and
-`TransactionBuilder<UpdateTable>`, both using the default `Imperative` execution mode. Rust callers
-can select another mode on the builder; the FFI descriptors expose imperative transactions.
-Keep their concrete opaque FFI descriptors and explicit
+`TransactionBuilder<UpdateTable>`, both using the default `Imperative` execution mode.
+With `declarative-plans`, `update_table_txn_builder_build_declarative` consumes the shared
+update builder and returns a distinct handle. See [declarative.rs](../src/transaction/declarative.rs).
+Keep the builders' concrete opaque FFI descriptors and explicit
 `create_table_txn_builder_*` / `update_table_txn_builder_*` exports. Shared Rust setters do not imply
 a universal C handle; custom setters are exposed only for their applicable builder descriptor.
 Rust-only builder aliases carry `cbindgen:ignore` so header generation uses the descriptors rather
@@ -205,10 +206,12 @@ after decoding the strings. Custom-name restrictions are validated at build. Cre
 constructors likewise require engine info and `data_change`, with the operation fixed to
 `CREATE TABLE`.
 
-`update_table_txn_commit()` and `create_table_txn_commit()` return a `Handle<ExclusiveCommittedTransaction>` that the caller can read via `committed_transaction_version` and `committed_transaction_post_commit_snapshot`, then must release with `free_committed_transaction`. The post-commit snapshot, when present, is a separate `SharedSnapshot` handle that must be freed with `free_snapshot`.
+Successful commits return a `Handle<ExclusiveCommittedTransaction>`. Read it via
+`committed_transaction_version` and `committed_transaction_post_commit_snapshot`, then release
+it with `free_committed_transaction`. Release any returned snapshot separately with `free_snapshot`.
 
 Transaction identifiers can be added before build with the `*_txn_builder_with_transaction_id`
-setters, or after build with `update_table_txn_with_transaction_id` /
+setters, or after an imperative build with `update_table_txn_with_transaction_id` /
 `create_table_txn_with_transaction_id`. The post-build setters consume the transaction on success
 or error and return its replacement on success. Duplicate application ids among builder ids are
 rejected at build. Duplicates involving ids added after build, including collisions with builder

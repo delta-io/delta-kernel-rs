@@ -58,20 +58,38 @@ pub unsafe extern "C" fn get_plan_executor(
     callback: CExecuteOpFn,
     capabilities: FfiPlanExecutorCapabilities,
 ) -> Handle<SharedPlanExecutor> {
-    let executor: Arc<dyn PlanExecutor> =
-        Arc::new(FfiPlanExecutor::new(context, callback, capabilities.into()));
+    let executor = FfiPlanExecutor::new(
+        context,
+        callback,
+        /* retain */ None,
+        capabilities.into(),
+    );
+    let executor: Arc<dyn PlanExecutor> = Arc::new(executor);
     executor.into()
 }
 
-/// Free an executor obtained from [`get_plan_executor`].
+/// Like [`get_plan_executor`], with a callback for retaining intermediate query results.
 ///
-/// Normally the handle is consumed by [`get_plan_based_engine`] and need not be explicitly freed by
-/// the caller. Use this only when discarding the executor without wrapping it in PlanBasedEngine.
+/// # Safety
+/// Same as [`get_plan_executor`]. Both callbacks must be thread-safe and remain valid
+/// for the lifetime of the executor.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn get_plan_executor_with_retention(
+    context: NullableCvoid,
+    callback: CExecuteOpFn,
+    retain: executor::CRetainPlanFn,
+    capabilities: FfiPlanExecutorCapabilities,
+) -> Handle<SharedPlanExecutor> {
+    let executor = FfiPlanExecutor::new(context, callback, Some(retain), capabilities.into());
+    let executor: Arc<dyn PlanExecutor> = Arc::new(executor);
+    executor.into()
+}
+
+/// Free an executor that was not consumed by [`get_plan_based_engine`].
 ///
 /// # Safety
 ///
-/// Caller must pass a valid handle obtained from [`get_plan_executor`] and must not use it
-/// again afterwards.
+/// Consumes a valid [`SharedPlanExecutor`] handle. Do not use it again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn free_plan_executor(executor: Handle<SharedPlanExecutor>) {
     unsafe { executor.drop_handle() }
@@ -93,9 +111,8 @@ pub unsafe extern "C" fn free_plan_executor(executor: Handle<SharedPlanExecutor>
 /// and callbacks must remain valid for every use and support concurrent calls if shared across
 /// threads.
 ///
-/// Caller must pass a valid [`SharedPlanExecutor`] handle obtained from [`get_plan_executor`]
-/// and a valid [`ErrorAllocators`]. When `fallback_engine` is [`OptionalValue::Some`], it must
-/// contain a valid [`SharedExternEngine`] handle.
+/// `plan_executor` must be a valid [`SharedPlanExecutor`] handle. When `fallback_engine` is
+/// [`OptionalValue::Some`], it must contain a valid [`SharedExternEngine`] handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_plan_based_engine(
     plan_executor: Handle<SharedPlanExecutor>,
