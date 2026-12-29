@@ -10,7 +10,6 @@ use delta_kernel::arrow::array::{
 use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
 use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
-use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ColumnName, expr};
 use delta_kernel::schema::{DataType, StructType, schema_ref};
 use delta_kernel::table_features::{ColumnMappingMode, get_any_level_column_physical_name};
@@ -18,8 +17,9 @@ use delta_kernel::{Predicate as Pred, Snapshot};
 use rstest::rstest;
 use test_utils::rstest_reuse::apply;
 use test_utils::{
-    TransactionTestHelper, create_table_and_load_snapshot, read_actions_from_commit,
-    test_all_txn_modes, test_table_setup, test_table_setup_mt, write_batch_to_table,
+    TransactionTestHelper, create_table_and_load_snapshot, into_record_batch,
+    read_actions_from_commit, test_all_txn_modes, test_table_setup, test_table_setup_mt,
+    write_batch_to_table,
 };
 use url::Url;
 
@@ -238,13 +238,7 @@ async fn test_write_stats_for_complex_type_columns(
         .build()?;
     let batches: Vec<RecordBatch> = scan
         .execute(engine.clone())?
-        .map(|r| {
-            let data = r.unwrap();
-            ArrowEngineData::try_from_engine_data(data)
-                .unwrap()
-                .record_batch()
-                .clone()
-        })
+        .map(|result| into_record_batch(result.unwrap()))
         .collect();
 
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();

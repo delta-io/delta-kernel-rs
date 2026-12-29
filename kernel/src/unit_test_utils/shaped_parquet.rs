@@ -4,7 +4,7 @@ use std::{iter, slice};
 use url::Url;
 
 use crate::engine::DelegatingEngine;
-use crate::engine::arrow_data::ArrowEngineData;
+use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
 use crate::schema::SchemaRef;
 use crate::{
     Engine, EngineData, FileDataReadResultIterator, FileMeta, FileSize, KernelResult,
@@ -106,8 +106,8 @@ impl ParquetHandler for ShapedParquetHandler {
 
 /// Splits one read batch into one-row batches interspersed with zero-row batches.
 fn split_batch(batch: KernelResult<Box<dyn EngineData>>) -> Vec<KernelResult<Box<dyn EngineData>>> {
-    let batch = match batch.and_then(ArrowEngineData::try_from_engine_data) {
-        Ok(batch) => batch.record_batch().clone(),
+    let batch = match batch.try_into_record_batch() {
+        Ok(batch) => batch,
         Err(e) => return vec![Err(e)],
     };
     iter::once(batch.slice(0, 0))

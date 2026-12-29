@@ -427,7 +427,7 @@ mod tests {
     use crate::arrow::array::{Array, AsArray, MapArray, StringArray, StructArray};
     use crate::arrow::datatypes::Int64Type;
     use crate::engine::CancellableEngine;
-    use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
+    use crate::engine::arrow_data::EngineDataArrowExt;
     use crate::engine::sync::SyncEngine;
     use crate::engine_data::RowVisitor;
     use crate::object_store::memory::InMemory;
@@ -627,17 +627,8 @@ mod tests {
             .try_into_record_batch()
             .unwrap();
 
-        let commit_info = record_batch
-            .column_by_name("commitInfo")
-            .expect("commitInfo column")
-            .as_struct_opt()
-            .expect("commitInfo should be a struct");
-        let operation_metrics = commit_info
-            .column_by_name("operationMetrics")
-            .expect("commitInfo.operationMetrics column")
-            .as_any()
-            .downcast_ref::<MapArray>()
-            .expect("operationMetrics should be a map");
+        let commit_info = test_utils::get_column!(record_batch, "commitInfo", StructArray);
+        let operation_metrics = test_utils::get_column!(commit_info, "operationMetrics", MapArray);
 
         let entries = operation_metrics.value(0);
         let keys = entries
@@ -831,12 +822,7 @@ mod tests {
             Some(&Some("false".to_string()))
         );
 
-        let operation_metrics = commit_info
-            .column_by_name("operationMetrics")
-            .expect("commitInfo.operationMetrics column")
-            .as_any()
-            .downcast_ref::<MapArray>()
-            .expect("operationMetrics should be a map");
+        let operation_metrics = test_utils::get_column!(commit_info, "operationMetrics", MapArray);
         assert_eq!(operation_metrics.value(0).len(), 0);
 
         let commit = commit_iter.next().expect("v=1 commit").unwrap();
@@ -853,12 +839,7 @@ mod tests {
 
         let commit = commit_iter.next().expect("v=2 commit").unwrap();
         let commit_info = single_commit_info_batch(&commit, engine.as_ref());
-        let operation_metrics = commit_info
-            .column_by_name("operationMetrics")
-            .expect("commitInfo.operationMetrics column")
-            .as_any()
-            .downcast_ref::<MapArray>()
-            .expect("operationMetrics should be a map");
+        let operation_metrics = test_utils::get_column!(commit_info, "operationMetrics", MapArray);
         assert!(
             operation_metrics.is_null(0),
             "absent operationMetrics should project as a null map"
@@ -866,12 +847,7 @@ mod tests {
 
         let commit = commit_iter.next().expect("v=3 commit").unwrap();
         let commit_info = single_commit_info_batch(&commit, engine.as_ref());
-        let operation_metrics = commit_info
-            .column_by_name("operationMetrics")
-            .expect("commitInfo.operationMetrics column")
-            .as_any()
-            .downcast_ref::<MapArray>()
-            .expect("operationMetrics should be a map");
+        let operation_metrics = test_utils::get_column!(commit_info, "operationMetrics", MapArray);
         assert!(
             operation_metrics.is_null(0),
             "explicit null operationMetrics should project as a null map"
@@ -916,11 +892,7 @@ mod tests {
             .try_into_record_batch()
             .unwrap();
 
-        let commit_info = record_batch
-            .column_by_name("commitInfo")
-            .expect("commitInfo column")
-            .as_struct_opt()
-            .expect("commitInfo should be a struct");
+        let commit_info = test_utils::get_column!(record_batch, "commitInfo", StructArray);
         assert!(commit_info.is_valid(0), "first row is commitInfo");
         assert!(
             commit_info.is_null(1),
@@ -934,11 +906,7 @@ mod tests {
         )
         .expect("nullable action children should revalidate");
 
-        let add = record_batch
-            .column_by_name("add")
-            .expect("add column")
-            .as_struct_opt()
-            .expect("add should be a struct");
+        let add = test_utils::get_column!(record_batch, "add", StructArray);
         assert_eq!(add.len(), 2);
         assert!(add.is_null(0), "first row is commitInfo, so add is null");
         assert!(add.is_valid(1), "second row is add");
@@ -966,12 +934,7 @@ mod tests {
             .try_into_record_batch()
             .unwrap();
         assert!(batches.next().is_none(), "single-line commit has one batch");
-        record_batch
-            .column_by_name("commitInfo")
-            .expect("commitInfo column")
-            .as_struct_opt()
-            .expect("commitInfo should be a struct")
-            .clone()
+        test_utils::get_column!(record_batch, "commitInfo", StructArray).clone()
     }
 
     fn commit_info_map(
@@ -1235,12 +1198,10 @@ mod tests {
             let commit = commit.unwrap();
             for batch in commit.get_actions(engine.as_ref()).unwrap() {
                 let batch = batch.unwrap();
-                let arrow = batch
-                    .any_ref()
-                    .downcast_ref::<ArrowEngineData>()
+                let record_batch = batch
+                    .try_into_record_batch()
                     .expect("default engine returns ArrowEngineData");
-                let names = arrow
-                    .record_batch()
+                let names = record_batch
                     .schema()
                     .fields()
                     .iter()

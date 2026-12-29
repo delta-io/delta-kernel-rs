@@ -10,8 +10,7 @@ use serde_json::json;
 use url::Url;
 
 use super::get_files_for_scan;
-use crate::arrow::array::{AsArray as _, StringArray};
-use crate::arrow::datatypes::Int64Type;
+use crate::arrow::array::{AsArray as _, Int64Array, StringArray};
 use crate::content_tree::test_utils::{
     added_data_entry, data_manifest_entry, write_manifest, write_manifest_with_stats, x_full_stats,
     x_stats,
@@ -511,10 +510,7 @@ fn scan_execute_reads_files_whose_locations_need_encoding() {
         .unwrap()
         .flat_map(|data| {
             let batch = data.unwrap().try_into_record_batch().unwrap();
-            let ids = batch
-                .column_by_name("id")
-                .unwrap()
-                .as_primitive::<Int64Type>();
+            let ids = test_utils::get_column!(batch, "id", Int64Array);
             let names = batch.column_by_name("name").unwrap().as_string::<i32>();
             ids.values()
                 .iter()
