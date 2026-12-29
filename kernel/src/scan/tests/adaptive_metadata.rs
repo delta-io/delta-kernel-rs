@@ -20,7 +20,7 @@ use crate::content_tree::{ContentTreeNodeEntry, TrackingInfo, TrackingStatus};
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::expressions::{Predicate as Pred, Scalar, col, column_name, lit};
-use crate::scan::{ScanMetadata, StatsOptions};
+use crate::scan::StatsOptions;
 use crate::schema::{SchemaRef, StructType, schema_ref};
 use crate::table_features::ColumnMappingMode;
 use crate::transaction::BASE_ADD_FILES_SCHEMA;
@@ -31,8 +31,8 @@ use crate::unit_test_utils::adaptive_metadata_fixtures::{
     write_manifest_commit_keeping_pm,
 };
 use crate::unit_test_utils::{
-    assert_result_error_with_message, parse_json_batch, string_array_to_engine_data,
-    test_schema_flat_with_column_mapping,
+    assert_result_error_with_message, cached_scan_metadata, parse_json_batch,
+    string_array_to_engine_data, test_schema_flat_with_column_mapping,
 };
 use crate::{Engine, EngineData, FileMeta, Result, Snapshot, Version};
 
@@ -414,19 +414,6 @@ fn data_skipping_skips_leaf_manifests_by_root_content_stats(
             "reading the missing leaf should fail: {paths:?}"
         ),
     }
-}
-
-/// The scan metadata of `snapshot`, with selection vectors applied, as cached by a caller of
-/// `scan_metadata_from`.
-fn cached_scan_metadata(engine: &SyncEngine, snapshot: Arc<Snapshot>) -> Vec<Box<dyn EngineData>> {
-    let scan = snapshot.scan_builder().build().unwrap();
-    scan.scan_metadata(engine)
-        .unwrap()
-        .map(|metadata| {
-            let ScanMetadata { scan_files, .. } = metadata.unwrap();
-            scan_files.apply_selection_vector().unwrap()
-        })
-        .collect()
 }
 
 #[rstest]
