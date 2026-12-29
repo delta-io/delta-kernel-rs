@@ -90,7 +90,7 @@ def strip_review_body(body: str) -> str:
     body = re.sub(r"^<!-- ai-review-main \{[^\n]*\} -->\s*", "", body)
     if body.startswith(REVIEW_HEADER):
         body = body[len(REVIEW_HEADER) :].lstrip()
-    elif re.match(rf"## (?:{re.escape(AI_REVIEW_TITLE)}|AI Review)(?: - [A-Z ]+)?\n", body):
+    elif re.match(rf"## (?:{re.escape(AI_REVIEW_TITLE)}|AI Review)(?: - [^\n]+)?\n", body):
         summary = re.search(
             r"<details><summary>(?:Overall assessment|(?:(?:PR|Assessment) )?Summary)"
             r"</summary>\s*\n(.*?)\n\s*</details>",
@@ -184,6 +184,18 @@ def format_out_of_scope(notes: list[dict[str, str]]) -> str:
     return "\n\n".join(parts)
 
 
+def _table_claim(body: str) -> str:
+    """Keep links and HTML out of the notes cell while preserving inline code."""
+    claim = " ".join(body.split("\n\n", 1)[0].split())[:400]
+    # GFM splits table cells before parsing code spans, so even code needs escaped pipes.
+    claim = claim.replace("|", "\\|")
+    return re.sub(
+        r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|[<>\[\]]",
+        lambda match: match[0] if match[1] else "\\" + match[0],
+        claim,
+    )
+
+
 def format_review_summary(
     *,
     overview: str,
@@ -192,39 +204,58 @@ def format_review_summary(
     run_url: str,
     errors: list[str] | None = None,
     counts_available: bool = True,
+    metadata_only: bool = False,
     checks_url: str | None = None,
     out_of_scope: str = "",
 ) -> str:
     """Build the main AI review Conversation comment from findings with confirmed comment URLs."""
     confirmed = [finding for finding in findings if finding.get("url")]
     counts = Counter(finding["severity"] for finding in confirmed)
-    headline = f"**{_finding_counts(counts)}**" if counts_available else "Finding counts unavailable."
-    parts = [BOT_MARKER, f"## {AI_REVIEW_TITLE}", headline]
-    if counts_available and (questions := counts["Question"]):
-        parts.append(f"**{questions} Question{'s' if questions != 1 else ''}**")
+    if errors or not counts_available:
+        status = "⚠️ Review incomplete"
+        action = "Check the workflow run and retry `/review`."
+        headline = "Finding counts unavailable."
+    else:
+        headline = f"**{_finding_counts(counts)}**"
+        if questions := counts["Question"]:
+            headline += f" · **{questions} Question{'s' if questions != 1 else ''}**"
+        if counts["Blocker"] or counts["Should Fix"]:
+            status = "❌ Changes required for AI approval"
+            action = "Fix the blocking findings, then run `/review`."
+        else:
+            status = "No Blocker or Should Fix findings"
+            action = (f"AI approval is separate. [Check the verdict in Actions]({run_url}) "
+                      "or run `/verdict` to request approval.")
+            if counts["Nit"] or questions:
+                action = "Address the feedback and resolve its threads. " + action
+    parts = [BOT_MARKER, f"## AI Review - {status}"]
+    if metadata_only:
+        parts.append("**PR title and description only.** Approval also requires a clean code review.")
+    parts.extend([headline, action])
     if errors:
         parts.append("Publication incomplete: " + " ".join(dict.fromkeys(errors)))
+    rows = []
+    for finding in confirmed:
+        if finding["severity"] == "Nit":
+            continue
+        claim = _table_claim(finding["body"])
+        reused = " (existing thread)" if finding.get("delivery") == "reused" else ""
+        task = "Answer" if finding["severity"] == "Question" else "Fix"
+        rows.append(
+            f"| {finding_label(finding['id'])}({finding['url']}){reused} | {task} | {claim} |"
+        )
+    if rows:
+        parts.append(
+            "<details><summary>Key findings</summary>\n\n"
+            "| Finding | Action | Notes |\n| --- | --- | --- |\n"
+            + "\n".join(rows)
+            + "\n\n</details>"
+        )
     parts.append(
         "<details><summary>Overall assessment</summary>\n\n"
         + (overview.strip() or "See the full AI review in Checks.")
         + "\n\n</details>"
     )
-    rows = []
-    for finding in confirmed:
-        if finding["severity"] == "Nit":
-            continue
-        claim = " ".join(finding["body"].split("\n\n", 1)[0].split())[:400]
-        claim = claim.replace("[", "\\[").replace("]", "\\]")
-        reused = " (existing thread)" if finding.get("delivery") == "reused" else ""
-        rows.append(
-            f"- **{finding_label(finding['id'])}** [{claim}]({finding['url']}){reused}"
-        )
-    if rows:
-        parts.append(
-            "<details><summary>Key findings</summary>\n\n"
-            + "\n".join(rows)
-            + "\n\n</details>"
-        )
     parts.append(f"{OUT_OF_SCOPE_START}\n\n{out_of_scope.strip()}\n\n{OUT_OF_SCOPE_END}")
     checks_url = checks_url or run_url
     parts.append(

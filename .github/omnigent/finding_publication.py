@@ -321,7 +321,7 @@ def publish_findings(
         inline.append(destination)
     summary = format_review_summary(
         overview=report["assessment"], head_sha=head_sha, findings=findings,
-        run_url=run_url, errors=errors, counts_available=not errors,
+        run_url=run_url, errors=errors, metadata_only=metadata_only,
         checks_url=f"https://github.com/{repository}/pull/{pr_number}/checks",
         out_of_scope=format_out_of_scope(report["out_of_scope"]),
     )
