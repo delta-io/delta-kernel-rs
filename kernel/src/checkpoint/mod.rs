@@ -140,6 +140,7 @@ use crate::{
 };
 
 pub(crate) mod collation_stats;
+mod hint;
 mod info;
 pub(crate) mod metrics;
 #[cfg(feature = "declarative-plans")]
@@ -159,11 +160,8 @@ pub(crate) mod tests;
 /// Information about a freshly-written checkpoint. Pass it to
 /// [`CheckpointWriter::finalize`] to produce the `_last_checkpoint` hint file.
 ///
-/// Unlike [`LastCheckpointHint`], which is used on the read path and has many optional
-/// fields, this struct focuses on the write path and all fields are required. Note this
-/// is a kernel requirement; the Delta protocol itself marks some of these fields as
-/// optional in the `_last_checkpoint` hint. See the [Last Checkpoint File Schema] for
-/// more details.
+/// Kernel requires the action count, byte size, and Add count even though the
+/// [Last Checkpoint File Schema] makes some of these fields optional.
 ///
 /// Construct via [`LastCheckpointHintStats::from_reconciliation_state`].
 ///
@@ -184,6 +182,8 @@ pub struct LastCheckpointHintStats {
     pub(crate) size_in_bytes: i64,
     /// The number of Add-file actions in the checkpoint.
     pub(crate) num_of_add_files: i64,
+    /// The complete hint prepared by the V2 sidecar writer for publication.
+    pub(crate) hint: Option<LastCheckpointHint>,
 }
 
 impl LastCheckpointHintStats {
@@ -251,6 +251,7 @@ impl LastCheckpointHintStats {
             num_actions,
             size_in_bytes,
             num_of_add_files: state.add_actions_count(),
+            hint: None,
         })
     }
 }
@@ -439,11 +440,7 @@ impl CheckpointWriter {
     /// For example, if the table root is `s3://bucket/path` and the version is `10`,
     /// the checkpoint path will be: `s3://bucket/path/00000000000000000010.checkpoint.parquet`
     pub fn checkpoint_path(&self) -> KernelResult<Url> {
-        ParsedLogPath::new_classic_parquet_checkpoint(
-            self.snapshot.table_root(),
-            self.snapshot.version(),
-        )
-        .map(|parsed| parsed.location)
+        Ok(self.classic_checkpoint_path()?.location)
     }
 
     /// Returns the checkpoint data to be written to the checkpoint file.
@@ -501,9 +498,6 @@ impl CheckpointWriter {
     ///   the `_last_checkpoint` file.
     ///
     /// # Returns: `Ok` if the checkpoint was successfully finalized
-    // Internally, this method:
-    // 1. Creates the `_last_checkpoint` data with `create_last_checkpoint_data`
-    // 2. Writes the `_last_checkpoint` data to the `_last_checkpoint` file in the delta log
     pub fn finalize(
         self,
         engine: &dyn Engine,
@@ -523,18 +517,25 @@ impl CheckpointWriter {
             return Ok(());
         }
 
+        let last_checkpoint_path = LastCheckpointHint::path(&self.snapshot.log_segment().log_root)?;
+        if let Some(hint) = &last_checkpoint_stats.hint {
+            return engine.storage_handler().put(
+                &last_checkpoint_path,
+                serde_json::to_vec(hint)?.into(),
+                true, /* overwrite */
+            );
+        }
+
         let data = create_last_checkpoint_data(
             engine,
             self.version,
             last_checkpoint_stats.num_actions,
             last_checkpoint_stats.num_of_add_files,
             last_checkpoint_stats.size_in_bytes,
-        );
-
-        let last_checkpoint_path = LastCheckpointHint::path(&self.snapshot.log_segment().log_root)?;
+        )?;
 
         // Write the `_last_checkpoint` file to `table/_delta_log/_last_checkpoint`
-        let filtered_data = FilteredEngineData::with_all_rows_selected(data?);
+        let filtered_data = FilteredEngineData::with_all_rows_selected(data);
         engine.json_handler().write_json_file(
             &last_checkpoint_path,
             Box::new(std::iter::once(Ok(filtered_data))),
@@ -590,6 +591,13 @@ impl CheckpointWriter {
             file_meta, state, 0, /* sidecar_sizes_sum */
             0, /* num_sidecars */
             0, /* num_checkpoint_metadata_actions */
+        )
+    }
+
+    fn classic_checkpoint_path(&self) -> KernelResult<ParsedLogPath<Url>> {
+        ParsedLogPath::new_classic_parquet_checkpoint(
+            self.snapshot.table_root(),
+            self.snapshot.version(),
         )
     }
 
@@ -779,6 +787,8 @@ impl CheckpointWriter {
             sidecar_sizes_sum,
             sidecar_schema_tag(&sidecar_file_schema)?,
         )?;
+        let non_file_actions =
+            hint::non_file_actions(&non_file_action_batches, &checkpoint_metadata)?;
         let metadata =
             Self::create_checkpoint_metadata_batch(engine, &output_schema, checkpoint_metadata)?;
         non_file_action_batches.push(metadata.filtered_data.apply_selection_vector()?);
@@ -788,9 +798,10 @@ impl CheckpointWriter {
         // <size>, modificationTime: <time>, tags: null }`, with all other action columns
         // left null.
         let sidecar_batch = create_sidecar_action_batch(engine, &output_schema, &sidecar_metadata)?;
+        let sidecar_files = hint::sidecar_files(sidecar_batch.as_deref())?;
 
         // Write main checkpoint file: non-file actions + sidecar references
-        let checkpoint_path = self.checkpoint_path()?;
+        let root = self.classic_checkpoint_path()?;
         let main_data: Box<dyn KernelResultIterator<Box<dyn EngineData>>> = Box::new(
             non_file_action_batches
                 .into_iter()
@@ -799,19 +810,22 @@ impl CheckpointWriter {
         );
         let main_size = metrics.write_parquet_file(
             engine.parquet_handler().as_ref(),
-            checkpoint_path.clone(),
+            root.location.clone(),
             main_data,
             false,
         )?;
 
-        let file_meta = verify_written_file(engine, &checkpoint_path, main_size, metrics)?;
-        build_written_checkpoint_info(
+        let file_meta = verify_written_file(engine, &root.location, main_size, metrics)?;
+        let mut info = build_written_checkpoint_info(
             file_meta,
             iter_state,
             sidecar_sizes_sum,
             sidecar_metadata.len() as u64,
             metadata.actions_count,
-        )
+        )?;
+        info.last_checkpoint_stats.hint =
+            Some(hint::build(&info, root, sidecar_files, non_file_actions)?);
+        Ok(info)
     }
 
     /// Wraps the supplied [`CheckpointMetadata`] action in a single selected row using the
@@ -924,7 +938,6 @@ pub(crate) fn ensure_standalone_checkpoint_supported(
 /// TODO(#838): Add `checksum` field to `_last_checkpoint` file
 /// TODO(#839): Add `checkpoint_schema` field to `_last_checkpoint` file
 /// TODO(#1054): Add `tags` field to `_last_checkpoint` file
-/// TODO(#1052): Add `v2Checkpoint` field to `_last_checkpoint` file
 pub(crate) fn create_last_checkpoint_data(
     engine: &dyn Engine,
     version: i64,

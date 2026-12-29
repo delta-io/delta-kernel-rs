@@ -28,8 +28,8 @@ const LAST_CHECKPOINT_FILE_NAME: &str = "_last_checkpoint";
 /// Delta-Spark defaults for `lastCheckpoint.{sidecars,nonFileActions}.threshold` (both 30), which
 /// drop the whole field by count when it exceeds the cap:
 /// <https://github.com/delta-io/delta/blob/83002ef0bfdae90914edbcb0cae23dae5a9b9af5/spark/src/main/scala/org/apache/spark/sql/delta/sources/DeltaSQLConf.scala#L1431-L1461>
-const LAST_CHECKPOINT_SIDECARS_THRESHOLD: usize = 30;
-const LAST_CHECKPOINT_NON_FILE_ACTIONS_THRESHOLD: usize = 30;
+pub(crate) const LAST_CHECKPOINT_SIDECARS_THRESHOLD: usize = 30;
+pub(crate) const LAST_CHECKPOINT_NON_FILE_ACTIONS_THRESHOLD: usize = 30;
 
 /// Portable checkpoint metadata matching the fields of `_last_checkpoint`.
 // Note: Schema can not be derived because the checkpoint schema is only known at runtime.
@@ -57,8 +57,7 @@ pub(crate) struct LastCheckpointHint {
     pub(crate) checksum: Option<String>,
     /// Additional metadata about the last checkpoint.
     pub(crate) tags: Option<HashMap<String, String>>,
-    /// For a V2 checkpoint, the embedded V2 checkpoint info. Identifies the specific checkpoint
-    /// file the hint describes. Absent for V1 / classic checkpoints.
+    /// Identifies the V2 checkpoint file, which may have a classic or UUID-based name.
     pub(crate) v2_checkpoint: Option<LastCheckpointV2>,
 
     /// The checkpoint format the writer recorded in `_last_checkpoint`.
@@ -162,8 +161,7 @@ pub(crate) struct AmtCheckpoint {
 /// The `v2Checkpoint` object embedded in a `_last_checkpoint` hint for a V2 checkpoint.
 ///
 /// Carries the V2 checkpoint file's identity and metadata plus the actions a reader would otherwise
-/// read from the checkpoint itself -- its sidecar references and its non-file actions. Absent for
-/// V1 / classic checkpoints.
+/// read from the checkpoint itself, including sidecar references and non-file actions.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(Default))]
 #[serde(rename_all = "camelCase")]
@@ -185,11 +183,13 @@ pub(crate) struct LastCheckpointV2 {
     /// Empty/absent for a leaf checkpoint that inlines its file actions. Also dropped to `None` by
     /// [`LastCheckpointHint::drop_oversized_fields`] when the count exceeds the threshold, so
     /// absence is a missing optimization, never a signal that the checkpoint is a leaf.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) sidecar_files: Option<Vec<Sidecar>>,
 
     /// The checkpoint's non-file actions (see [`HintAction`]), letting a reader obtain them
     /// without reading the checkpoint file. Dropped to `None` by
     /// [`LastCheckpointHint::drop_oversized_fields`] when the count exceeds the threshold.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) non_file_actions: Option<Vec<HintAction>>,
 }
 
