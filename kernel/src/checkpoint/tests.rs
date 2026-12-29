@@ -335,7 +335,7 @@ fn try_finalize_checkpoint(
 }
 
 /// Helper to verify the contents of the `_last_checkpoint` file
-async fn assert_last_checkpoint_contents(
+pub(super) async fn assert_last_checkpoint_contents(
     store: &Arc<InMemory>,
     expected_version: u64,
     expected_size: u64,
