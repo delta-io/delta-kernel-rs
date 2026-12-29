@@ -83,7 +83,7 @@ use crate::transaction::{UpdateTableOperation, UpdateTableTransactionBuilder};
 use crate::utils::require;
 use crate::{
     DeltaError, Engine, Error, KernelError, KernelResult, KernelResultIterator,
-    LogCompactionWriter, Result, Version,
+    LogCompactionWriter, Result, TableRoot, Version,
 };
 
 #[cfg(all(test, feature = "adaptive-metadata-in-dev"))]
@@ -236,6 +236,15 @@ impl Snapshot {
     /// using [`Snapshot::builder_from`] instead.
     pub fn builder_for(table_root: impl AsRef<str>) -> SnapshotBuilder {
         SnapshotBuilder::new_for(table_root)
+    }
+
+    /// Create a new [`SnapshotBuilder`] for a table whose root is already resolved.
+    ///
+    /// Unlike [`Snapshot::builder_for`], the builder uses the root as given: it does not parse a
+    /// string or consult the local filesystem, so every access to the table goes through the
+    /// [`Engine`]. Build the root with [`TableRoot::caller_validated`] to avoid local I/O entirely.
+    pub fn builder_for_root(table_root: TableRoot) -> SnapshotBuilder {
+        SnapshotBuilder::new_for_root(table_root)
     }
 
     /// Create a new [`IncrementalSnapshotBuilder`] to incrementally update an existing [`Snapshot`]

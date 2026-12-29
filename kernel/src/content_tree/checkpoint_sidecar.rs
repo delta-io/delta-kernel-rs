@@ -28,7 +28,7 @@ pub(super) fn read_sidecar_actions(
     }
     let files = sidecars
         .iter()
-        .map(|sidecar| sidecar.to_filemeta(log_root.log_root()))
+        .map(|sidecar| sidecar.to_checked_filemeta(engine, log_root.log_root()))
         .collect::<KernelResult<Vec<_>>>()?;
     let projector = ActionProjector::try_new(engine, action, source_schema.clone(), read_schema)?;
     let batches = engine

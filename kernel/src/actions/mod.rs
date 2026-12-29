@@ -32,10 +32,11 @@ use crate::table_features::{
 use crate::table_properties::TableProperties;
 use crate::utils::{require, to_file_size};
 use crate::{
-    DeltaError, EngineData, Error, FileMeta, KernelError, KernelResult, Result, RowVisitor as _,
+    DeltaError, Engine, EngineData, Error, FileMeta, KernelError, KernelResult, ReferenceKind,
+    Result, RowVisitor as _,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::{Engine, Version, create_row};
+use crate::{Version, create_row};
 
 const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SCHEMA_RECURSION_LIMIT: usize = 1000;
@@ -2059,6 +2060,23 @@ impl Sidecar {
             last_modified: self.modification_time,
             size: to_file_size(self.size_in_bytes, "sidecar")?,
         })
+    }
+
+    /// Converts the sidecar to a [`FileMeta`] as [`Self::to_filemeta`] does, then passes the
+    /// recorded path and its resolved location to
+    /// [`StorageHandler::check_reference`](crate::StorageHandler::check_reference).
+    pub(crate) fn to_checked_filemeta(
+        &self,
+        engine: &dyn Engine,
+        log_root: &Url,
+    ) -> KernelResult<FileMeta> {
+        let file = self.to_filemeta(log_root)?;
+        engine.storage_handler().check_reference(
+            ReferenceKind::Sidecar,
+            &self.path,
+            &file.location,
+        )?;
+        Ok(file)
     }
 }
 
