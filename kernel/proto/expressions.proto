@@ -21,6 +21,7 @@ import "schema.proto";
 enum UnaryPredicateOp {
   UNARY_PREDICATE_OP_UNSPECIFIED = 0;
   UNARY_PREDICATE_OP_IS_NULL = 1;
+  UNARY_PREDICATE_OP_HAS_URI_SCHEME = 2;
 }
 
 enum BinaryPredicateOp {
@@ -30,11 +31,14 @@ enum BinaryPredicateOp {
   BINARY_PREDICATE_OP_EQUAL = 3;
   BINARY_PREDICATE_OP_DISTINCT = 4;
   BINARY_PREDICATE_OP_IN = 5;
+  BINARY_PREDICATE_OP_MAP_HAS_KEY = 6;
 }
 
 enum UnaryExpressionOp {
   UNARY_EXPRESSION_OP_UNSPECIFIED = 0;
   UNARY_EXPRESSION_OP_TO_JSON = 1;
+  UNARY_EXPRESSION_OP_URI_ENCODE_FILE_LOCATION = 2;
+  UNARY_EXPRESSION_OP_MAP_LEN = 3;
 }
 
 enum BinaryExpressionOp {
@@ -49,6 +53,16 @@ enum VariadicExpressionOp {
   VARIADIC_EXPRESSION_OP_UNSPECIFIED = 0;
   VARIADIC_EXPRESSION_OP_COALESCE = 1;
   VARIADIC_EXPRESSION_OP_ARRAY = 2;
+}
+
+// How to handle a value that cannot be represented in the cast's target type.
+enum CastMode {
+  // The value becomes NULL, like SQL TRY_CAST.
+  CAST_MODE_SAFE = 0;
+  // Evaluation fails, like ANSI SQL CAST.
+  // See delta_kernel::expressions::CastMode::Strict for unsupported type pairs and checks of
+  // nested and dictionary-encoded inputs.
+  CAST_MODE_STRICT = 1;
 }
 
 enum JunctionPredicateOp {
@@ -66,6 +80,13 @@ enum JunctionPredicateOp {
 message DecimalData {
   bytes bits = 1;
   delta.kernel.schema.DecimalType decimal_type = 2;
+}
+
+message IntervalYearMonthData {
+  // Signed month count; INTERVAL YEAR values must be divisible by 12.
+  int32 months = 1;
+  // Qualifier used to interpret and validate the month count.
+  delta.kernel.schema.IntervalYearMonthType interval_type = 2;
 }
 
 message ArrayData {
@@ -92,6 +113,9 @@ message StructData {
 
 // `Null` carries a `DataType` so the evaluator can produce a NULL of the right type.
 message Scalar {
+  reserved 18;
+  reserved "interval_year_month";
+
   oneof value {
     int32 integer = 1;
     int64 long = 2;
@@ -110,8 +134,8 @@ message Scalar {
     StructData struct = 15;
     ArrayData array = 16;
     MapData map = 17;
-    int32 interval_year_month = 18; // year-month interval: signed month count
     int64 interval_day_time = 19;   // day-time interval: signed microsecond count
+    IntervalYearMonthData interval_year_month_data = 20;
   }
 }
 
@@ -126,6 +150,8 @@ message ColumnName {
 message UnaryExpression {
   UnaryExpressionOp op = 1;
   Expression expr = 2;
+  // TO_JSON only: encode timestamps with all six microsecond digits instead of three.
+  bool to_json_full_precision_timestamps = 3;
 }
 
 message BinaryExpression {
@@ -139,6 +165,27 @@ message VariadicExpression {
   repeated Expression exprs = 2;
 }
 
+// Producer inputs must match map_type, with unique non-null keys and values respecting
+// value nullability. Executors may assume valid inputs. Empty entries produce a present map.
+message MapExpression {
+  delta.kernel.schema.MapType map_type = 1;
+  repeated MapExpressionEntry entries = 2;
+}
+
+message MapExpressionEntry {
+  Expression key = 1;
+  Expression value = 2;
+}
+
+// Casts an expression to the target type using the requested failure mode.
+// Failure handling has a single scalar setting, so the mode is stored directly.
+message CastExpression {
+  Expression expr = 1;
+  delta.kernel.schema.DataType target = 2;
+  // An omitted mode means CAST_MODE_SAFE. Consumers MUST reject unrecognized mode numbers.
+  CastMode mode = 3;
+}
+
 message CaseWhenBranch {
   Predicate condition = 1;
   Expression result = 2;
@@ -150,15 +197,18 @@ message CaseWhenExpression {
   Expression else_expr = 2;
 }
 
+// See delta_kernel::expressions::ParseJsonExpression for NULL-input and parse-failure semantics.
 message ParseJsonExpression {
   Expression json_expr = 1;
   delta.kernel.schema.StructType output_schema = 2;
 }
 
 message MapToStructOptions {
-  // Optional connector-supplied IANA timezone or normalized fixed offset (`+HH:MM` or `-HH:MM`)
-  // for offset-less TIMESTAMP values. Kernel never infers this from the host or table metadata. A
-  // timezone or offset in a value takes precedence; absence means UTC.
+  // Optional connector-supplied IANA timezone, normalized fixed offset (`+HH:MM[:SS]` or
+  // `-HH:MM[:SS]`), or `Z` (UTC) for offset-less TIMESTAMP values. Kernel never infers this from
+  // the host or table metadata. Exact uppercase EST, MST, and HST use fixed offsets -05:00,
+  // -07:00, and -10:00, respectively. Full IANA region names preserve historical clock transitions.
+  // A timezone or offset in a value takes precedence; absence means UTC.
   optional string timestamp_timezone = 1;
 }
 
@@ -251,5 +301,7 @@ message Expression {
     ParseJsonExpression parse_json = 11;
     MapToStructExpression map_to_struct = 12;
     string unknown = 13;
+    CastExpression cast = 14;
+    MapExpression map = 15;
   }
 }

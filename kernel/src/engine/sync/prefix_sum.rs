@@ -3,10 +3,8 @@
 use std::sync::Arc;
 
 use crate::arrow::array::{Array as _, Int64Array, RecordBatch};
-use crate::arrow::buffer::NullBuffer;
 use crate::arrow::datatypes::Schema as ArrowSchema;
 use crate::engine::arrow_conversion::TryFromKernel as _;
-use crate::engine::arrow_expression::evaluate_expression::extract_column_ref;
 use crate::plans::ir::nodes::PrefixSum;
 use crate::{KernelError, KernelResult};
 
@@ -16,23 +14,14 @@ pub(super) fn eval_prefix_sum(
     input: &[RecordBatch],
 ) -> KernelResult<Vec<RecordBatch>> {
     let output_schema = Arc::new(ArrowSchema::try_from_kernel(&prefix_sum.schema)?);
-    let mut running_total = 0i64;
+    let mut running_total = prefix_sum.start;
     let mut output = Vec::with_capacity(input.len());
     for batch in input {
         let values = super::extract_long_column(batch, &prefix_sum.input)?;
-        let path = prefix_sum.input.path();
-
-        // Compute a null buffer ny unioning across the entire path because a child may contain
-        // hidden values that should be masked by an ancestor's nulls.
-        let mut nulls = values.nulls().cloned();
-        for len in 1..path.len() {
-            let ancestor = extract_column_ref(batch, &path[..len])?;
-            nulls = NullBuffer::union(nulls.as_ref(), ancestor.nulls());
-        }
 
         let mut offsets = Vec::with_capacity(batch.num_rows());
         for row_idx in 0..batch.num_rows() {
-            if nulls.as_ref().is_none_or(|nulls| nulls.is_valid(row_idx)) {
+            if values.is_valid(row_idx) {
                 offsets.push(Some(running_total));
                 running_total =
                     i64::checked_add(running_total, values.value(row_idx)).ok_or_else(|| {
@@ -53,8 +42,13 @@ pub(super) fn eval_prefix_sum(
 mod tests {
     use super::*;
     use crate::arrow::array::{ArrayRef, StringArray, StructArray};
+    use crate::arrow::buffer::NullBuffer;
     use crate::arrow::util::pretty::pretty_format_batches;
+    use crate::engine::arrow_data::EngineDataArrowExt;
+    use crate::engine::arrow_expression::evaluate_expression::extract_column;
+    use crate::engine::sync::plan::SyncPlanExecutor;
     use crate::expressions::column_name;
+    use crate::plans::{Operation, PlanBuilder, PlanExecutor};
     use crate::schema::{DataType, StructField, schema, schema_ref};
 
     /// Asserts `batches` pretty-print equal to `expected` (row order must match).
@@ -63,13 +57,15 @@ mod tests {
         assert_eq!(formatted.trim(), expected.trim());
     }
 
-    /// Prefix-sums `numRecords` of the fixture schema into an appended `offset` column.
-    fn test_eval_prefix_sum(input: &[RecordBatch]) -> KernelResult<Vec<RecordBatch>> {
+    /// Prefix-sums `numRecords` of the fixture schema, starting at `start`, into an appended
+    /// `offset` column.
+    fn test_eval_prefix_sum(input: &[RecordBatch], start: i64) -> KernelResult<Vec<RecordBatch>> {
         let schema = schema_ref! {
             not_null "path": STRING,
             nullable "numRecords": LONG,
         };
-        let prefix_sum = PrefixSum::try_new(&schema, column_name!("numRecords"), "offset")?;
+        let prefix_sum =
+            PrefixSum::try_new(&schema, column_name!("numRecords"), "offset")?.with_start(start);
         eval_prefix_sum(&prefix_sum, input)
     }
 
@@ -81,6 +77,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case::encounter_order(
+        0,
         vec![batch(&["a", "b", "c"], vec![Some(10), Some(5), Some(20)])],
         "\
 +------+------------+--------+
@@ -92,6 +89,7 @@ mod tests {
 +------+------------+--------+"
     )]
     #[case::nulls_and_zeros(
+        0,
         vec![batch(
             &["a", "b", "c", "d"],
             vec![Some(10), None, Some(0), Some(5)],
@@ -108,6 +106,7 @@ mod tests {
     )]
     // pretty_format_batches concatenates rows from every batch into one table.
     #[case::across_batches(
+        0,
         vec![
             batch(&["a"], vec![Some(10)]),
             batch(&["b", "c"], vec![Some(5), Some(20)]),
@@ -121,11 +120,39 @@ mod tests {
 | c    | 20         | 15     |
 +------+------------+--------+"
     )]
+    #[case::positive_start(
+        101,
+        vec![
+            batch(&["a", "b"], vec![Some(10), None]),
+            batch(&["c", "d"], vec![Some(0), Some(5)]),
+        ],
+        "\
++------+------------+--------+
+| path | numRecords | offset |
++------+------------+--------+
+| a    | 10         | 101    |
+| b    |            |        |
+| c    | 0          | 111    |
+| d    | 5          | 111    |
++------+------------+--------+"
+    )]
+    #[case::negative_start(
+        -3,
+        vec![batch(&["a", "b"], vec![Some(3), Some(4)])],
+        "\
++------+------------+--------+
+| path | numRecords | offset |
++------+------------+--------+
+| a    | 3          | -3     |
+| b    | 4          | 0      |
++------+------------+--------+"
+    )]
     fn exclusive_prefix_sum(
+        #[case] start: i64,
         #[case] input: Vec<RecordBatch>,
         #[case] expected: &str,
     ) -> KernelResult<()> {
-        assert_batches_eq(&test_eval_prefix_sum(&input)?, expected);
+        assert_batches_eq(&test_eval_prefix_sum(&input, start)?, expected);
         Ok(())
     }
 
@@ -180,12 +207,25 @@ mod tests {
         } else {
             vec![batch.slice(1, 5)]
         };
-        let prefix_sum = PrefixSum::try_new(
-            &input_schema,
-            column_name!("outer.stats.numRecords"),
-            "offset",
-        )?;
-        let output = eval_prefix_sum(&prefix_sum, &input)?;
+        let executor = SyncPlanExecutor::default();
+        let sources = input
+            .into_iter()
+            .enumerate()
+            .map(|(index, batch)| {
+                let source =
+                    executor.create_ref(&format!("batch-{index}"), input_schema.clone(), batch)?;
+                Ok(PlanBuilder::relation_source(source))
+            })
+            .collect::<KernelResult<Vec<_>>>()?;
+        let plan = PlanBuilder::union_all(sources)?
+            .prefix_sum(column_name!("outer.stats.numRecords"), "offset", None)?
+            .build()?;
+        let output = executor
+            .execute_op(Operation::QueryPlan(plan))?
+            .into_data()?
+            .map(|data| data.try_into_record_batch())
+            .collect::<KernelResult<Vec<_>>>()?;
+        assert_eq!(output.len(), if split_batches { 2 } else { 1 });
         let offsets: Vec<_> = output
             .iter()
             .flat_map(|batch| {
@@ -207,22 +247,43 @@ mod tests {
                 Some(if leaf_nullable { 10 } else { 15 }),
             ]
         );
-        for (input, output) in input.iter().zip(&output) {
-            assert_eq!(input.column(0), output.column(0));
-        }
+        let effective_values: Vec<_> = output
+            .iter()
+            .flat_map(|batch| {
+                let values = extract_column(batch, &["outer", "stats", "numRecords"]).unwrap();
+                values
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            effective_values,
+            [
+                Some(10),
+                None,
+                None,
+                if leaf_nullable { None } else { Some(5) },
+                Some(20),
+            ]
+        );
         Ok(())
     }
 
     #[test]
     fn empty_input_yields_empty_output() -> KernelResult<()> {
-        assert!(test_eval_prefix_sum(&[])?.is_empty());
+        assert!(test_eval_prefix_sum(&[], 0)?.is_empty());
         Ok(())
     }
 
-    #[test]
-    fn overflow_is_an_error() {
-        let input = batch(&["a", "b"], vec![Some(i64::MAX), Some(1)]);
-        let err = test_eval_prefix_sum(&[input]).unwrap_err();
+    #[rstest::rstest]
+    #[case::from_zero(0, batch(&["a", "b"], vec![Some(i64::MAX), Some(1)]))]
+    #[case::from_start(1, batch(&["a"], vec![Some(i64::MAX)]))]
+    #[case::start_at_max(i64::MAX, batch(&["a"], vec![Some(1)]))]
+    fn overflow_is_an_error(#[case] start: i64, #[case] input: RecordBatch) {
+        let err = test_eval_prefix_sum(&[input], start).unwrap_err();
         assert!(err.to_string().contains("overflowed i64"), "{err}");
     }
 }

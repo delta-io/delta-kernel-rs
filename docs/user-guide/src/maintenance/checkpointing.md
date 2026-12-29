@@ -38,7 +38,7 @@ match result {
 ```
 
 `checkpoint()` takes a `&SnapshotRef` (i.e., `&Arc<Snapshot>`) and returns a
-`KernelResult<(CheckpointWriteResult, SnapshotRef)>`. The returned `SnapshotRef` reflects
+`delta_kernel::Result<(CheckpointWriteResult, SnapshotRef)>`. The returned `SnapshotRef` reflects
 the new checkpoint when `Written`, or the original snapshot when `AlreadyExists`.
 
 This method handles everything in one call: reads the log, reconciles actions, writes the
@@ -55,7 +55,7 @@ The most common time to checkpoint is right after a successful commit. The post-
 snapshot gives you a checkpoint-ready `SnapshotRef`:
 
 ```rust,ignore
-let committed = match txn.commit(&engine)? {
+let committed = match txn.commit(&engine, &FileSystemCommitter)? {
     CommitResult::Committed(c) => c,
     _ => panic!("unexpected result"),
 };
@@ -144,7 +144,7 @@ The typical pattern is to check `commits_since_checkpoint` against the table's
 `delta.checkpointInterval` property and checkpoint when the threshold is reached:
 
 ```rust,ignore
-let committed = match txn.commit(&engine)? {
+let committed = match txn.commit(&engine, &FileSystemCommitter)? {
     CommitResult::Committed(c) => c,
     _ => panic!("unexpected result"),
 };
@@ -172,16 +172,21 @@ post-commit pattern that includes writing a CRC file before checkpointing.
 
 ## Log compaction
 
-**Log compaction** aggregates multiple commit JSON files into a single compacted file,
-reducing the number of files Kernel must read during log replay. The API follows a similar
-pattern to the `CheckpointWriter` API: create a `LogCompactionWriter` from a `Snapshot`,
-retrieve the compaction path and data, then write the data to storage.
+Log compaction aggregates an inclusive range of commit JSON files into a compacted file,
+reducing the number of files Kernel reads when planning scans. Kernel automatically
+selects available compactions for scans that fit the target version and checkpoint boundaries
+when the table does not enable adaptive metadata. Snapshot reconstruction from a storage listing
+uses original commits and checkpoints. Kernel skips empty compactions discovered through storage
+listing. A snapshot hint can supply an empty compaction for a range with no surviving actions.
+
+Keep the original commits: commit-level APIs such as Change Data Feed and timestamp lookup
+still need them.
 
 > [!NOTE]
-> Log compaction is currently disabled on both reads and writes due to insufficient
-> integration test coverage. See [issue #2337](https://github.com/delta-io/delta-kernel-rs/issues/2337)
-> for tracking. The `Snapshot::log_compaction_writer()` method exists but returns an error
-> if called. This section will be updated when the feature is re-enabled.
+> Writes are supported only with `declarative-plans`, via `Snapshot::compact_log()`,
+> and require an engine with a plan executor. `Snapshot::log_compaction_writer()` still
+> returns an error, and `should_compact()` returns `false`.
+> See [issue #2337](https://github.com/delta-io/delta-kernel-rs/issues/2337) for tracking.
 
 ## What's next
 

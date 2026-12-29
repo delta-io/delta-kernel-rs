@@ -1,0 +1,106 @@
+id: test-error-substring
+snapshots:
+  ? |
+    #[rstest]
+    #[case("input")]
+    fn rejects_invalid_input(#[case] input: &str) {
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains(r"missing"));
+    }
+  : fixed: |
+      #[rstest]
+      #[case("input")]
+      fn rejects_invalid_input(#[case] input: &str) {
+          ::test_utils::assert_result_error_with_message(result, r"missing");
+      }
+    labels:
+    - source: |-
+        assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains(r"missing"));
+      style: primary
+      start: 79
+      end: 168
+    - source: '#[rstest]'
+      style: secondary
+      start: 0
+      end: 9
+    - source: |-
+        fn rejects_invalid_input(#[case] input: &str) {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains(r"missing"));
+        }
+      style: secondary
+      start: 27
+      end: 170
+  ? |
+    #[test]
+    fn preserves_other_assertions() {
+        assert!(other.is_err());
+        assert!(result.unwrap_err().to_string()
+            .contains("missing"));
+    }
+  : fixed: |
+      #[test]
+      fn preserves_other_assertions() {
+          assert!(other.is_err());
+          ::test_utils::assert_result_error_with_message(result, "missing");
+      }
+    labels:
+    - source: |-
+        assert!(result.unwrap_err().to_string()
+                .contains("missing"));
+      style: primary
+      start: 75
+      end: 145
+    - source: '#[test]'
+      style: secondary
+      start: 0
+      end: 7
+    - source: |-
+        fn preserves_other_assertions() {
+            assert!(other.is_err());
+            assert!(result.unwrap_err().to_string()
+                .contains("missing"));
+        }
+      style: secondary
+      start: 8
+      end: 147
+  ? |
+    #[tokio::test]
+    async fn rejects_invalid_input() {
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("missing"));
+    }
+  : fixed: |
+      #[tokio::test]
+      async fn rejects_invalid_input() {
+          assert!(result.is_err());
+          ::test_utils::assert_result_error_with_message(result, "missing");
+      }
+    labels:
+    - source: assert!(result.unwrap_err().to_string().contains("missing"));
+      style: primary
+      start: 84
+      end: 145
+    - source: assert!(result.is_err());
+      style: secondary
+      start: 54
+      end: 79
+    - source: '#[tokio::test]'
+      style: secondary
+      start: 0
+      end: 14
+    - source: |-
+        async fn rejects_invalid_input() {
+            assert!(result.is_err());
+            assert!(result.unwrap_err().to_string().contains("missing"));
+        }
+      style: secondary
+      start: 15
+      end: 147

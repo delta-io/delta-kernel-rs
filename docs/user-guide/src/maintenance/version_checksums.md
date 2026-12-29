@@ -20,7 +20,7 @@ written or already existed.
 ```rust,ignore
 use delta_kernel::snapshot::ChecksumWriteResult;
 
-let committed = match txn.commit(&engine)? {
+let committed = match txn.commit(&engine, &FileSystemCommitter)? {
     CommitResult::Committed(c) => c,
     _ => panic!("unexpected result"),
 };
@@ -41,7 +41,7 @@ writers must not overwrite existing checksum files.
 
 ## ChecksumWriteResult
 
-The return type is `KernelResult<(ChecksumWriteResult, SnapshotRef)>`:
+The return type is `delta_kernel::Result<(ChecksumWriteResult, SnapshotRef)>`:
 
 | Variant | Meaning |
 |---------|---------|
@@ -65,7 +65,7 @@ After every commit, write the checksum first, then decide whether to
 checkpoint:
 
 ```rust,ignore
-let committed = match txn.commit(&engine)? {
+let committed = match txn.commit(&engine, &FileSystemCommitter)? {
     CommitResult::Committed(c) => c,
     _ => panic!("unexpected result"),
 };

@@ -1,11 +1,11 @@
 //! Remove-file validations.
 
+use std::borrow::Borrow;
 use std::sync::LazyLock;
 
 use super::utils::{
     DELETION_VECTOR_NAME, OFFSET_NAME, PATH_OR_INLINE_DV_NAME, STORAGE_TYPE_NAME,
     columns_and_types_from_schema, dv_id_at, validate_required_field_exist,
-    validate_row_tracking_metadata,
 };
 use super::{
     FileActionUniquenessValidator, RowTrackingEnablement, StagedDataValidator, Validation,
@@ -18,6 +18,7 @@ use crate::scan::log_replay::{
 };
 use crate::scan::scan_row_schema;
 use crate::schema::ColumnNamesAndTypes;
+use crate::transaction::validate_row_tracking_metadata;
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
 
@@ -47,7 +48,7 @@ static REMOVE_FILE_COLUMNS_FOR_VALIDATION: LazyLock<KernelResult<ColumnNamesAndT
 /// removeFile) already recorded in it.
 /// For example, this can detect a file staged for both removal and a DV update.
 pub(crate) fn validate_remove_files(
-    removes: &[FilteredEngineData],
+    removes: &[impl Borrow<FilteredEngineData>],
     row_tracking_enablement: RowTrackingEnablement,
     uniqueness_validator: Option<&mut FileActionUniquenessValidator>,
 ) -> KernelResult<()> {

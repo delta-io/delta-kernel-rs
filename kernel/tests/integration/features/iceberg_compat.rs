@@ -26,17 +26,22 @@ use delta_kernel::schema::{
 };
 use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::{ColumnMappingMode, get_any_level_column_physical_name};
-use delta_kernel::transaction::UpdateTableOperation;
+#[cfg(feature = "declarative-plans")]
+use delta_kernel::transaction::Declarative;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
+use delta_kernel::transaction::{Imperative, UpdateTableOperation};
 use delta_kernel::transforms::{SchemaTransform, transform_output_type};
+use delta_kernel::{Error, KernelError};
+use rstest::rstest;
 use test_utils::delta_kernel_default_engine::executor::tokio::{
     TokioBackgroundExecutor, TokioMultiThreadExecutor,
 };
 use test_utils::delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    add_commit, create_add_files_metadata, into_record_batch, read_add_infos, test_table_setup_mt,
-    write_batch_to_table,
+    TransactionTestHelper, add_commit, add_file_metadata, into_record_batch, read_add_infos,
+    test_all_txn_modes, test_table_setup_mt, write_batch_to_table,
 };
 use url::Url;
 
@@ -142,8 +147,11 @@ async fn snapshot_blocked_when_v3_schema_has_legacy_nested_ids() {
     );
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn v3_invalid_type_change_blocks_writes_but_not_snapshot_loading() {
+async fn v3_invalid_type_change_blocks_writes_but_not_snapshot_loading(
+    helper: impl TransactionTestHelper,
+) {
     let (storage, engine) = make_default_engine_and_store();
     let schema = schema! {
         (StructField::nullable("a", DataType::STRING).with_metadata([
@@ -224,13 +232,15 @@ async fn v3_invalid_type_change_blocks_writes_but_not_snapshot_loading() {
     let snapshot = Snapshot::builder_for(TABLE_ROOT)
         .build(engine.as_ref())
         .unwrap();
-    let err = snapshot
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+    let err = helper
+        .build_txn(
+            snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+            engine.as_ref(),
+        )
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("icebergCompatV3 does not support type change")
+        err.contains("IcebergCompatV3 is incompatible with a type change")
             && err.contains("a")
             && err.contains("integer")
             && err.contains("double"),
@@ -238,8 +248,9 @@ async fn v3_invalid_type_change_blocks_writes_but_not_snapshot_loading() {
     );
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn v2_and_deletion_vectors_active_blocks_writes() {
+async fn v2_and_deletion_vectors_active_blocks_writes(helper: impl TransactionTestHelper) {
     let (storage, engine) = make_default_engine_and_store();
     let schema = schema! {
         (StructField::nullable("id", DataType::INTEGER).with_metadata([
@@ -290,9 +301,11 @@ async fn v2_and_deletion_vectors_active_blocks_writes() {
     let snapshot = Snapshot::builder_for(TABLE_ROOT)
         .build(engine.as_ref())
         .unwrap();
-    let err = snapshot
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+    let err = helper
+        .build_txn(
+            snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+            engine.as_ref(),
+        )
         .unwrap_err()
         .to_string();
     assert!(
@@ -301,49 +314,95 @@ async fn v2_and_deletion_vectors_active_blocks_writes() {
     );
 }
 
-#[rstest::rstest]
+#[rstest]
+#[case::imperative_missing(Imperative::default(), None)]
+#[case::imperative_present(Imperative::default(), Some(3))]
+#[cfg_attr(
+    feature = "declarative-plans",
+    case::declarative_missing(Declarative::default(), None)
+)]
+#[cfg_attr(
+    feature = "declarative-plans",
+    case::declarative_present(Declarative::default(), Some(3))
+)]
+#[cfg_attr(feature = "declarative-plans", case::declarative_negative(Declarative::default(), Some(-1)))]
 #[tokio::test]
 async fn iceberg_compat_commit_validates_num_records(
+    #[case] helper: impl TransactionTestHelper,
     #[values("delta.enableIcebergCompatV2", "delta.enableIcebergCompatV3")] feature_property: &str,
-    #[values(None, Some(3))] num_records: Option<i64>,
+    #[case] num_records: Option<i64>,
 ) {
-    let (_, engine) = make_default_engine_and_store();
+    // GIVEN: an Iceberg-compatible table that requires record counts on every Add.
+    let (storage, engine) = make_default_engine_and_store();
+    let state = helper.new_state(Some(storage.clone()));
 
-    let _ = create_table(TABLE_ROOT, simple_schema(), "Test/1.0", true)
-        .with_table_properties([(feature_property, "true")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
-        .unwrap()
-        .commit(engine.as_ref())
+    let txn = helper
+        .build_txn(
+            create_table(TABLE_ROOT, simple_schema(), "Test/1.0", true)
+                .with_table_properties([(feature_property, "true")]),
+            engine.as_ref(),
+        )
+        .unwrap();
+    let _ = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)
         .unwrap();
     let snapshot = Snapshot::builder_for(TABLE_ROOT)
         .build(engine.as_ref())
         .unwrap();
 
-    let mut txn = snapshot
-        .update_table(UpdateTableOperation::Write, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+    let mut txn = helper
+        .build_txn(
+            snapshot.update_table(UpdateTableOperation::Write, "Test/1.0", true),
+            engine.as_ref(),
+        )
         .unwrap();
-    let add_files = create_add_files_metadata(
-        txn.add_files_schema(),
+    // WHEN: a staged Add has a missing, positive, or declarative-only negative record count.
+    let add_files = add_file_metadata(
+        &txn,
         vec![("part-fake.parquet", 1024, 1_000_000, num_records)],
     )
     .unwrap();
-    txn.add_files(add_files);
+    helper
+        .stage_file_additions(&mut txn, add_files, &state)
+        .unwrap();
 
-    if num_records.is_some() {
-        let committed = txn.commit(engine.as_ref()).unwrap().unwrap_committed();
+    let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state);
+
+    // THEN: valid counts commit; missing and declarative negative counts fail before publication.
+    if num_records.is_some_and(|count| count >= 0) {
+        let committed = result.unwrap().unwrap_committed();
         assert_eq!(committed.commit_version(), 1);
     } else {
-        let err = txn.commit(engine.as_ref()).unwrap_err().to_string();
-        assert!(
-            err.contains("'stats.numRecords' is required") && err.contains("part-fake.parquet"),
-            "expected missing numRecords error for part-fake.parquet, got: {err}",
+        let error = result.unwrap_err();
+        let Error::Kernel(source) = &error else {
+            panic!("expected Kernel error, got {error}");
+        };
+        let KernelError::StatsValidation(message) = source.without_backtrace() else {
+            panic!("expected StatsValidation, got {error}");
+        };
+        let expected = if num_records.is_none() {
+            "'stats.numRecords' is required"
+        } else {
+            "numRecords must be non-negative, found -1"
+        };
+        assert!(message.contains(expected), "{error}");
+        assert!(message.contains("part-fake.parquet"), "{error}");
+        assert_eq!(
+            Snapshot::builder_for(TABLE_ROOT)
+                .build(engine.as_ref())
+                .unwrap()
+                .version(),
+            0
         );
     }
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn v2_partitioned_write_materializes_partition_and_nested_field_ids() {
+async fn v2_partitioned_write_materializes_partition_and_nested_field_ids(
+    helper: impl TransactionTestHelper,
+) {
+    let state = helper.new_state(None);
     let (_tmp_dir, table_path, _) = test_table_setup_mt().unwrap();
     let table_url = Url::from_directory_path(&table_path).unwrap();
     let store: Arc<DynObjectStore> = Arc::new(LocalFileSystem::new());
@@ -359,12 +418,16 @@ async fn v2_partitioned_write_materializes_partition_and_nested_field_ids() {
         nullable "id": INTEGER,
         nullable "data": { INTEGER => nullable [nullable INTEGER] },
     };
-    let snapshot = create_table(&table_path, schema, "Test/1.0", true)
-        .with_table_properties([("delta.enableIcebergCompatV2", "true")])
-        .with_data_layout(DataLayout::partitioned(["region"]))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
-        .unwrap()
-        .commit(engine.as_ref())
+    let txn = helper
+        .build_txn(
+            create_table(&table_path, schema, "Test/1.0", true)
+                .with_table_properties([("delta.enableIcebergCompatV2", "true")])
+                .with_data_layout(DataLayout::partitioned(["region"])),
+            engine.as_ref(),
+        )
+        .unwrap();
+    let snapshot = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)
         .unwrap()
         .unwrap_post_commit_snapshot();
 
@@ -384,9 +447,10 @@ async fn v2_partitioned_write_materializes_partition_and_nested_field_ids() {
     .unwrap();
     let partition_values =
         HashMap::from([("region".to_string(), Scalar::String("west".to_string()))]);
-    let snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, partition_values)
-        .await
-        .unwrap();
+    let snapshot =
+        write_batch_to_table(&helper, &snapshot, engine.as_ref(), batch, partition_values)
+            .await
+            .unwrap();
 
     let add_actions = read_add_infos(&snapshot, engine.as_ref()).unwrap();
     assert_eq!(add_actions.len(), 1);
@@ -422,7 +486,7 @@ async fn v2_partitioned_write_materializes_partition_and_nested_field_ids() {
 /// - `max`: maximum feature set we are able to enable through create table, with exceptions for:
 ///   `materializePartitionColumns` (omitted so the partition-materialization check below proves V3
 ///   implies it) and `catalogManaged` (requires a catalog committer).
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[case::min(
     /* extra_props */ &[],
     /* enable_features */ &[],
@@ -441,10 +505,12 @@ async fn v2_partitioned_write_materializes_partition_and_nested_field_ids() {
 )]
 #[tokio::test(flavor = "multi_thread")]
 async fn v3_e2e_partitioned_writes_with_field_ids(
+    helper: impl TransactionTestHelper,
     #[case] extra_props: &[(&str, &str)],
     #[case] enable_features: &[&str],
     #[case] expected_features: &[&[&str]],
 ) {
+    let state = helper.new_state(None);
     // === Setup ===
     let (_tmp_dir, table_path, _) = test_table_setup_mt().unwrap();
     let table_url = Url::from_directory_path(&table_path).unwrap();
@@ -477,17 +543,21 @@ async fn v3_e2e_partitioned_writes_with_field_ids(
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str())),
     );
-    let _ = create_table(&table_path, schema.clone(), "Test/1.0", true)
-        .with_table_properties(props)
-        .with_data_layout(DataLayout::partitioned(["region"]))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
-        .unwrap()
-        .commit(engine.as_ref())
+    let txn = helper
+        .build_txn(
+            create_table(&table_path, schema.clone(), "Test/1.0", true)
+                .with_table_properties(props)
+                .with_data_layout(DataLayout::partitioned(["region"])),
+            engine.as_ref(),
+        )
+        .unwrap();
+    let _ = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)
         .unwrap();
 
     // === 4 commits (2 outer iters x 2 partitions), checkpoint, 4 more commits ===
     for commit_idx in 0..2_i32 {
-        write_partitioned_data(&table_url, engine.clone(), commit_idx).await;
+        write_partitioned_data(&helper, &table_url, engine.clone(), commit_idx).await;
     }
     Snapshot::builder_for(table_url.clone())
         .build(engine.as_ref())
@@ -495,7 +565,7 @@ async fn v3_e2e_partitioned_writes_with_field_ids(
         .checkpoint(engine.as_ref(), None)
         .unwrap();
     for commit_idx in 2..4_i32 {
-        write_partitioned_data(&table_url, engine.clone(), commit_idx).await;
+        write_partitioned_data(&helper, &table_url, engine.clone(), commit_idx).await;
     }
 
     let final_snap = Snapshot::builder_for(table_url.clone())
@@ -800,7 +870,8 @@ fn entries_field_arrays_empty(entries_field: &ArrowField) -> Vec<ArrayRef> {
 /// Write one commit per partition (regions "a" and "b"). Stats and
 /// `numRecords` are auto-collected by the default engine, so the numRecords invariant is
 /// satisfied. Assume the table schema is [`nested_schema_with_all_delta_types`].
-async fn write_partitioned_data(
+async fn write_partitioned_data<M: TransactionTestHelper>(
+    helper: &M,
     table_url: &Url,
     engine: Arc<DefaultEngine<TokioMultiThreadExecutor>>,
     random_seed: i32,
@@ -826,9 +897,10 @@ async fn write_partitioned_data(
         let batch = build_data_batch(random_seed);
         let partition_values =
             HashMap::from([("region".to_string(), Scalar::String(region.to_string()))]);
-        snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, partition_values)
-            .await
-            .unwrap();
+        snapshot =
+            write_batch_to_table(helper, &snapshot, engine.as_ref(), batch, partition_values)
+                .await
+                .unwrap();
     }
 }
 

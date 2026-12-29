@@ -5,8 +5,10 @@
 //!
 //! By default, [`CommitRangeBuilder::build`] validates that the range's commits are present and
 //! contiguous. With the `internal-api` feature, a path-based builder may disable that build-time
-//! validation; `CommitRange::commit_files` then detects version gaps lazily, and
-//! [`CommitRange::commits`] returns [`KernelError::CommitRange`].
+//! validation to allow empty or reversed ranges; [`CommitRange::commits`] then returns
+//! [`KernelError::CommitRange`].
+//! For a single ascending pass over file metadata, `CommitRangeBuilder::into_commit_files`
+//! reads from the listing directly without materializing a `CommitRange`.
 //!
 //! Two construction paths, differing only in how `_delta_log/` is listed at build time:
 //! - [`CommitRange::builder_for`]: lists `_delta_log/` for the requested range.
@@ -18,7 +20,25 @@
 //! `latest_protocol` / `latest_metadata` from it and the snapshot's version must match the
 //! range's `start_version` (in ascending order) or `end_version` (in descending order). When
 //! the snapshot is `None`, validation is purely commit-driven. See [`CommitRange::commits`]
-//! for protocol-validation details.
+//! for protocol-validation details. Reading commits or summaries rejects malformed retention
+//! properties in any metadata encountered, even if a later commit repairs them.
+//!
+//! # Commit summaries
+//!
+//! With the experimental `declarative-cdf-in-dev` feature, `CommitRange::commit_summaries`
+//! describes each commit of the range without exposing its actions: its version and timestamp,
+//! the table's schema and partition columns, the schema changes it made, whether it changed data,
+//! how many files it added and removed, and the operation and metrics its writer recorded. Prefer
+//! it to [`CommitRange::commits`] when a connector needs these facts for many commits and its
+//! engine provides a `PlanExecutor`: the executor can read the commit files in parallel, where
+//! the iterator reads them one at a time.
+//!
+//! Kernel builds a declarative plan over the commit files, has the engine's plan executor run
+//! it, validates every commit in ascending version order, and returns the summaries in the
+//! range's [`CommitOrdering`]. Kernel checks what the Delta protocol defines, namely that it can
+//! read each commit's protocol and metadata and which timestamp a commit has. Connector policy
+//! stays with the connector: whether a schema change is compatible with a read, and which change
+//! data feed processing a range of commits needs.
 //!
 //! # Example
 //! ```no_run
@@ -51,33 +71,41 @@
 
 mod actions;
 mod builder;
+#[cfg(feature = "declarative-cdf-in-dev")]
+mod schema_changes;
+#[cfg(feature = "declarative-cdf-in-dev")]
+mod summary;
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
 pub use actions::{CommitAction, DeltaAction};
 pub use builder::{CommitOrdering, CommitRangeBuilder};
-use delta_kernel_derive::internal_api;
+#[cfg(feature = "declarative-cdf-in-dev")]
+pub use schema_changes::SchemaChange;
+#[cfg(feature = "declarative-cdf-in-dev")]
+pub use summary::{CommitSummary, TableState};
 use url::Url;
 
 use crate::actions::{
-    ADD_FIELD, CDC_FIELD, CHECKPOINT_METADATA_FIELD, COMMIT_INFO_FIELD, DOMAIN_METADATA_FIELD,
-    METADATA_FIELD, Metadata, PROTOCOL_FIELD, Protocol, REMOVE_FIELD, SET_TRANSACTION_FIELD,
-    SIDECAR_FIELD,
+    ADD_FIELD, CDC_FIELD, CHECKPOINT_METADATA_FIELD, COMMIT_INFO_FIELD, COMMIT_INFO_NAME,
+    DOMAIN_METADATA_FIELD, METADATA_FIELD, Metadata, PROTOCOL_FIELD, Protocol, REMOVE_FIELD,
+    SET_TRANSACTION_FIELD, SIDECAR_FIELD,
 };
 use crate::path::ParsedLogPath;
 use crate::schema::{ArrayType, MapType, SchemaRef, StructField, StructType};
 use crate::snapshot::SnapshotRef;
+use crate::table_configuration::TableConfiguration;
 use crate::table_features::Operation;
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
-use crate::{Engine, KernelError, KernelResult, KernelResultIterator, Version};
+use crate::{Engine, Error, KernelError, KernelResult, Result, Version};
 
 /// A range of Delta commits, holding resolved `[start_version, end_version]` bounds plus the
 /// materialized commit-file pointers in `commit_files`.
 ///
 /// The commit files are contiguous when the range was built with commit range validation
-/// enabled. Otherwise, they may contain gaps.
+/// enabled. Otherwise, the range may be empty or contain gaps, and its bounds may be reversed.
 ///
 /// The pointer order matches the [`CommitOrdering`] requested at build time (ascending by
 /// default; reversed if [`CommitOrdering::DescendingOrder`]). Reading the underlying actions is
@@ -90,8 +118,6 @@ pub struct CommitRange {
     end_version: Version,
     commit_ordering: CommitOrdering,
     supports_commit_actions: bool,
-    supports_commit_files: bool,
-    fail_on_data_loss: bool,
 }
 
 impl CommitRange {
@@ -124,37 +150,6 @@ impl CommitRange {
         &self.table_root
     }
 
-    /// Iterator over the range's commit files in ascending version order.
-    ///
-    /// Version gaps are detected lazily as the iterator advances. When the range was built with
-    /// `fail_on_data_loss` enabled, a missing start version yields
-    /// [`KernelError::StartVersionNotFound`], and any later gap up to the end version, including
-    /// one after the last listed file, yields [`KernelError::MissingVersion`]. The iterator ends
-    /// after its first error. Otherwise, available files are yielded across gaps.
-    ///
-    /// Returns [`KernelError::CommitRange`] if the range was not built with
-    /// [`CommitOrdering::AscendingOrder`].
-    #[internal_api]
-    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-    pub(crate) fn commit_files(
-        &self,
-    ) -> KernelResult<impl KernelResultIterator<ParsedLogPath> + use<>> {
-        require!(
-            self.supports_commit_files,
-            KernelError::CommitRange(
-                "Commit file iteration is not supported for this range".to_string()
-            )
-        );
-        Ok(CommitFileIterator {
-            files: self.commit_files.clone().into_iter(),
-            start_version: self.start_version,
-            end_version: self.end_version,
-            expected_version: Some(self.start_version),
-            fail_on_data_loss: self.fail_on_data_loss,
-            done: false,
-        })
-    }
-
     /// Iterator over the commits in the range, yielding one [`CommitAction`] per commit.
     ///
     /// - `engine`: performs the per-commit JSON reads.
@@ -172,51 +167,40 @@ impl CommitRange {
     /// In ascending order, each commit is validated against the protocol and metadata carried
     /// forward from earlier versions, so the range must be contiguous as validated by
     /// [`CommitRangeBuilder::build`]. Ranges built with commit range validation disabled may
-    /// contain gaps; enumerate their raw files with `commit_files` instead.
+    /// contain gaps; enumerate raw files with `CommitRangeBuilder::into_commit_files` instead.
     ///
     /// Returns [`KernelError::CommitRange`] if the range was built with commit range validation
     /// disabled, if `actions` is empty, or if `start_snapshot` belongs to a different table or its
-    /// version does not match the range anchor. Returns `Err` if `actions` contains duplicate kinds
-    /// or the table does not support scanning.
+    /// version does not match the range anchor. Returns `Err` if `actions` repeats a kind (two
+    /// `CommitInfo` entries conflict whatever their schemas) or the table does not support
+    /// scanning.
     pub fn commits(
         &self,
         engine: Arc<dyn Engine>,
         start_snapshot: Option<SnapshotRef>,
         actions: &[DeltaAction],
-    ) -> KernelResult<impl KernelResultIterator<CommitAction> + use<>> {
-        require!(
-            self.supports_commit_actions,
-            KernelError::CommitRange(
-                "Commit action iteration is not supported for this range".to_string()
-            )
-        );
+    ) -> Result<impl Iterator<Item = Result<CommitAction>> + Send + use<>> {
+        self.require_commit_actions_supported("Commit action iteration")?;
         if actions.is_empty() {
-            return Err(KernelError::CommitRange(
+            return Err(Error::Kernel(KernelError::CommitRange(
                 "at least one DeltaAction must be requested".to_string(),
-            ));
+            )));
         }
 
         let (latest_protocol, latest_metadata) = match &start_snapshot {
             Some(snapshot) => {
-                if snapshot.table_root() != &self.table_root {
-                    return Err(KernelError::CommitRange(format!(
-                        "snapshot table root ({}) does not match commit range table root ({})",
-                        snapshot.table_root(),
-                        self.table_root,
-                    )));
-                }
                 let (anchor_version, anchor_name) = match self.commit_ordering {
                     CommitOrdering::AscendingOrder => (self.start_version, "start_version"),
                     CommitOrdering::DescendingOrder => (self.end_version, "end_version"),
                 };
-                if snapshot.version() != anchor_version {
-                    return Err(KernelError::CommitRange(format!(
-                        "snapshot version {} does not match {anchor_name} ({anchor_version})",
-                        snapshot.version(),
-                    )));
-                }
                 let table_config = snapshot.table_configuration();
-                table_config.ensure_operation_supported(Operation::Scan)?;
+                self.ensure_table_at(
+                    table_config,
+                    snapshot.version(),
+                    "snapshot",
+                    anchor_version,
+                    anchor_name,
+                )?;
                 (
                     Some(table_config.protocol().clone()),
                     Some(table_config.metadata().clone()),
@@ -237,56 +221,41 @@ impl CommitRange {
             latest_metadata,
         })
     }
-}
 
-/// Iterator yielded by [`CommitRange::commit_files`]. Tracks the next expected version to detect
-/// gaps lazily, and fuses after its first error.
-#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-struct CommitFileIterator {
-    files: std::vec::IntoIter<ParsedLogPath>,
-    start_version: Version,
-    end_version: Version,
-    /// `None` once a file at `Version::MAX` was yielded, so no later version can be expected.
-    expected_version: Option<Version>,
-    fail_on_data_loss: bool,
-    done: bool,
-}
+    /// Checks that the commits of this range can be read, which `operation` needs. `operation`
+    /// starts the error message.
+    fn require_commit_actions_supported(&self, operation: &str) -> KernelResult<()> {
+        require!(
+            self.supports_commit_actions,
+            KernelError::CommitRange(format!("{operation} is not supported for this range"))
+        );
+        Ok(())
+    }
 
-impl Iterator for CommitFileIterator {
-    type Item = KernelResult<ParsedLogPath>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
+    /// Checks that `table_config` is the configuration of this range's table at `version`, that
+    /// `version` is `anchor_version`, and that kernel can scan the table. In errors, `state_name`
+    /// names where the configuration comes from and `anchor_name` names the anchor.
+    fn ensure_table_at(
+        &self,
+        table_config: &TableConfiguration,
+        version: Version,
+        state_name: &str,
+        anchor_version: Version,
+        anchor_name: &str,
+    ) -> Result<()> {
+        if table_config.table_root() != &self.table_root {
+            return Err(Error::Kernel(KernelError::CommitRange(format!(
+                "{state_name} table root ({}) does not match commit range table root ({})",
+                table_config.table_root(),
+                self.table_root,
+            ))));
         }
-        let Some(file) = self.files.next() else {
-            self.done = true;
-            return match self.expected_version {
-                Some(expected) if self.fail_on_data_loss && expected <= self.end_version => {
-                    Some(Err(KernelError::MissingVersion(expected)))
-                }
-                _ => None,
-            };
-        };
-        if self.fail_on_data_loss && self.expected_version != Some(file.version) {
-            self.done = true;
-            let err = match self.expected_version {
-                Some(expected) if expected == self.start_version => {
-                    KernelError::StartVersionNotFound {
-                        requested: self.start_version,
-                        earliest: file.version,
-                    }
-                }
-                Some(expected) => KernelError::MissingVersion(expected),
-                None => KernelError::internal_error(format!(
-                    "Commit file version {} follows the maximum version",
-                    file.version
-                )),
-            };
-            return Some(Err(err));
+        if version != anchor_version {
+            return Err(Error::Kernel(KernelError::CommitRange(format!(
+                "{state_name} version {version} does not match {anchor_name} ({anchor_version})",
+            ))));
         }
-        self.expected_version = file.version.checked_add(1);
-        Some(Ok(file))
+        table_config.ensure_operation_supported(Operation::Scan)
     }
 }
 
@@ -313,7 +282,7 @@ impl CommitActionsIterator {
     /// Commits below the anchor are validated/timestamped best-effort against only their own
     /// actions. Another solution is to walk the commit in ascending then reversing in the
     /// [`CommitOrdering::DescendingOrder`] scenario.
-    fn try_advance(&mut self, log_path: ParsedLogPath) -> KernelResult<CommitAction> {
+    fn try_advance(&mut self, log_path: ParsedLogPath) -> Result<CommitAction> {
         let version = log_path.version;
         let commit_action = CommitAction::try_new(
             self.engine.as_ref(),
@@ -323,7 +292,7 @@ impl CommitActionsIterator {
             self.latest_protocol.clone(),
             self.latest_metadata.clone(),
         )
-        .map_err(|e| with_version_context(version, e))?;
+        .map_err(|error| add_version_context(version, error))?;
 
         match self.commit_ordering {
             CommitOrdering::AscendingOrder => {
@@ -339,22 +308,37 @@ impl CommitActionsIterator {
     }
 }
 
-/// Adds commit-version context while preserving protocol error kinds and typed cancellation.
+/// Adds commit-version context where the diagnostic can carry it.
+fn add_version_context(version: Version, error: Error) -> Error {
+    match error {
+        Error::Kernel(error) => Error::Kernel(with_version_context(version, error)),
+        Error::Delta(error) => Error::Delta(error.with_context(format!("commit v={version}"))),
+    }
+}
+
+/// Adds commit-version context to textual diagnostics, preserving structured interval errors,
+/// cancellation, and captured backtraces.
 fn with_version_context(version: Version, err: KernelError) -> KernelError {
     match err {
+        KernelError::Backtraced { source, backtrace } => KernelError::Backtraced {
+            source: Box::new(with_version_context(version, *source)),
+            backtrace,
+        },
         KernelError::Cancelled => KernelError::Cancelled,
+        error @ KernelError::ParseIntervalError(_) => error,
         KernelError::Unsupported(msg) => {
             KernelError::Unsupported(format!("commit v={version}: {msg}"))
         }
         KernelError::InvalidProtocol(msg) => {
             KernelError::InvalidProtocol(format!("commit v={version}: {msg}"))
         }
+        KernelError::Schema(msg) => KernelError::Schema(format!("commit v={version}: {msg}")),
         other => KernelError::generic(format!("commit v={version}: {other}")),
     }
 }
 
 impl Iterator for CommitActionsIterator {
-    type Item = KernelResult<CommitAction>;
+    type Item = Result<CommitAction>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let log_path = self.log_path_iter.next()?;
@@ -364,13 +348,20 @@ impl Iterator for CommitActionsIterator {
 
 /// Build the nullable [`StructField`] that represents this action kind in the read schema.
 fn action_to_field(action: &DeltaAction) -> StructField {
+    let caller_commit_info;
     NullableActionTransform
         .transform_struct_field(match action {
             DeltaAction::Add => &ADD_FIELD,
             DeltaAction::Remove => &REMOVE_FIELD,
             DeltaAction::Metadata => &METADATA_FIELD,
             DeltaAction::Protocol => &PROTOCOL_FIELD,
-            DeltaAction::CommitInfo => &COMMIT_INFO_FIELD,
+            DeltaAction::CommitInfo { read_schema: None } => &COMMIT_INFO_FIELD,
+            DeltaAction::CommitInfo {
+                read_schema: Some(schema),
+            } => {
+                caller_commit_info = StructField::nullable(COMMIT_INFO_NAME, schema.clone());
+                &caller_commit_info
+            }
             DeltaAction::Cdc => &CDC_FIELD,
             DeltaAction::DomainMetadata => &DOMAIN_METADATA_FIELD,
             DeltaAction::SetTxn => &SET_TRANSACTION_FIELD,
@@ -422,24 +413,31 @@ impl<'a> SchemaTransform<'a> for NullableActionTransform {
 
 #[cfg(test)]
 mod tests {
+    use std::backtrace::Backtrace;
     use std::collections::HashMap;
+    use std::mem::discriminant;
     use std::path::PathBuf;
     use std::sync::Arc;
 
     use test_utils::{add_commit, assert_result_error_with_message};
 
     use super::*;
-    use crate::Snapshot;
     use crate::actions::visitors::{AddVisitor, RemoveVisitor};
     use crate::actions::{Add, Remove};
     use crate::arrow::array::{Array, AsArray, MapArray, StringArray, StructArray};
+    use crate::arrow::datatypes::Int64Type;
     use crate::engine::CancellableEngine;
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
     use crate::engine::sync::SyncEngine;
     use crate::engine_data::RowVisitor;
     use crate::object_store::memory::InMemory;
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    use crate::schema::{ColumnMetadataKey, DataType, MetadataValue};
+    use crate::schema::{DUPLICATE_FIELD_NAME_ERROR_PREFIX, schema_ref};
+    use crate::table_properties::ParseIntervalError;
     use crate::unit_test_utils::TestCancellationToken;
     use crate::utils::FoldWithOption as _;
+    use crate::{DeltaError, DeltaErrorCondition, Error, LogPath, Snapshot};
 
     /// Open a `CommitRange` over `table-with-dv-small` with a matching anchor snapshot.
     /// `start_version` drives both the range's start version and the snapshot's version.
@@ -460,6 +458,74 @@ mod tests {
     }
 
     #[test]
+    fn delta_commit_error_preserves_catalog_metadata_and_version_context() {
+        let error = DeltaError::invalid_version(
+            -1,
+            Some(Box::new(KernelError::generic("negative version"))),
+        )
+        .with_context("commit v=7".to_owned());
+        assert_eq!(error.condition(), DeltaErrorCondition::DeltaVersionInvalid);
+        assert_eq!(error.parameters()[0].value(), "-1");
+        let context = std::error::Error::source(&error).unwrap();
+        assert_eq!(context.to_string(), "commit v=7");
+        assert!(matches!(
+            context.source().unwrap().downcast_ref::<KernelError>(),
+            Some(KernelError::Generic(message)) if message == "negative version"
+        ));
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn commit_iterator_preserves_delta_error_and_version_context(
+        #[values(CommitOrdering::AscendingOrder, CommitOrdering::DescendingOrder)]
+        ordering: CommitOrdering,
+    ) {
+        let valid_commit = format!("{VALID_PROTOCOL_LINE}\n{VALID_METADATA_LINE}");
+        let mut metadata: serde_json::Value = serde_json::from_str(VALID_METADATA_LINE).unwrap();
+        metadata["metaData"]["schemaString"] = serde_json::json!(
+            r#"{"type":"struct","fields":[{"name":"p","type":"integer","nullable":true,"metadata":{}}]}"#
+        );
+        metadata["metaData"]["partitionColumns"] = serde_json::json!(["p", "p"]);
+        let invalid_commit = format!("{VALID_PROTOCOL_LINE}\n{metadata}");
+        let (engine, table_root) =
+            engine_with_commits(&[(0, &valid_commit), (1, &invalid_commit), (2, &valid_commit)])
+                .await;
+        let range = CommitRange::builder_for(table_root, 0)
+            .with_end_version(2)
+            .with_ordering(ordering)
+            .build(engine.as_ref())
+            .unwrap();
+        let mut commits = range
+            .commits(engine, None, &[DeltaAction::Metadata])
+            .unwrap();
+        let first_version = if ordering == CommitOrdering::AscendingOrder {
+            0
+        } else {
+            2
+        };
+        assert_eq!(commits.next().unwrap().unwrap().version(), first_version);
+        let Err(Error::Delta(error)) = commits.next().unwrap() else {
+            panic!("duplicate partition columns must produce a Delta error");
+        };
+        assert_eq!(
+            error.condition(),
+            DeltaErrorCondition::DeltaDuplicateColumnsFoundPartitionColumns
+        );
+        assert_eq!(error.parameters()[0].value(), "p");
+        let context = std::error::Error::source(&error).unwrap();
+        assert_eq!(context.to_string(), "commit v=1");
+        let source = context
+            .source()
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .unwrap();
+        assert!(matches!(
+            source.without_backtrace(),
+            KernelError::Generic(message) if message == "Duplicate partition column: 'p'"
+        ));
+    }
+
+    #[test]
     fn test_commits_yields_one_per_commit_in_range() {
         let (range, engine, anchor_snapshot) = open_test_range_at(0);
         let files = &range.commit_files;
@@ -473,7 +539,7 @@ mod tests {
         let collected = range
             .commits(engine, Some(anchor_snapshot), &actions)
             .unwrap()
-            .collect::<KernelResult<Vec<_>>>()
+            .collect::<Result<Vec<_>>>()
             .unwrap();
 
         assert_eq!(collected.len(), 2, "yield one CommitAction per commit");
@@ -500,7 +566,7 @@ mod tests {
         }
         let result = commits.next().unwrap();
         if cancelled {
-            assert!(matches!(result, Err(KernelError::Cancelled)));
+            assert!(matches!(result, Err(Error::Kernel(KernelError::Cancelled))));
         } else {
             assert_eq!(result.unwrap().version(), 0);
         }
@@ -546,7 +612,11 @@ mod tests {
             .unwrap();
 
         let mut commit_iter = range
-            .commits(engine.clone(), None, &[DeltaAction::CommitInfo])
+            .commits(
+                engine.clone(),
+                None,
+                &[DeltaAction::CommitInfo { read_schema: None }],
+            )
             .unwrap();
         let commit = commit_iter.next().expect("v=0 commit").unwrap();
         let mut batches = commit.get_actions(engine.as_ref()).unwrap();
@@ -591,6 +661,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_commits_read_commit_info_with_caller_schema() {
+        // GIVEN: v=0 records keys that kernel does not read. v=1 lacks `userId` and
+        // `pipeline.runId`, which the caller declares not null.
+        let v0 = r#"{"commitInfo":{"inCommitTimestamp":700000,"timestamp":0,"operation":"WRITE","userId":"42","pipeline":{"runId":17}}}"#;
+        let v0 = format!("{v0}\n{ICT_PROTOCOL_LINE}\n{ICT_METADATA_ENABLED}");
+        let v1 = r#"{"commitInfo":{"inCommitTimestamp":700001,"timestamp":0,"operation":"WRITE","pipeline":{}}}"#;
+        let (engine, table_root) = engine_with_commits(&[(0, v0.as_str()), (1, v1)]).await;
+        let range = CommitRange::builder_for(table_root, 0)
+            .with_end_version(1)
+            .build(engine.as_ref())
+            .unwrap();
+        let schema = schema_ref! {
+            nullable "operation": STRING,
+            not_null "userId": STRING,
+            nullable "pipeline": { not_null "runId": LONG },
+        };
+
+        // WHEN: the caller reads commitInfo with its own schema.
+        let actions = [DeltaAction::CommitInfo {
+            read_schema: Some(schema),
+        }];
+        let commits = range
+            .commits(engine.clone(), None, &actions)
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+
+        // THEN: the timestamps do not depend on the schema, v=0 returns the caller's keys, and
+        // v=1 returns nulls for the keys it lacks.
+        assert_eq!(commits[0].timestamp(), 700_000);
+        assert_eq!(commits[1].timestamp(), 700_001);
+        let first = single_commit_info_batch(&commits[0], engine.as_ref());
+        assert_eq!(first.column_names(), ["operation", "userId", "pipeline"]);
+        assert_eq!(first.column(0).as_string::<i32>().value(0), "WRITE");
+        assert_eq!(first.column(1).as_string::<i32>().value(0), "42");
+        let run_id = first.column(2).as_struct().column(0);
+        assert_eq!(run_id.as_primitive::<Int64Type>().value(0), 17);
+        let second = single_commit_info_batch(&commits[1], engine.as_ref());
+        assert_eq!(second.column(0).as_string::<i32>().value(0), "WRITE");
+        assert!(second.column(1).is_null(0));
+        assert!(second.column(2).is_valid(0));
+        assert!(second.column(2).as_struct().column(0).is_null(0));
+    }
+
+    #[tokio::test]
+    async fn test_commits_caller_schema_ignores_commit_info_keys_outside_it() {
+        // GIVEN: a commit whose `operationParameters` holds an object, which kernel's `commitInfo`
+        // schema cannot decode.
+        let commit = r#"{"commitInfo":{"inCommitTimestamp":700000,"timestamp":0,"operation":"WRITE","operationParameters":{"predicate":{"column":"id"}}}}"#;
+        let commit = format!("{commit}\n{ICT_PROTOCOL_LINE}\n{ICT_METADATA_ENABLED}");
+        let (engine, table_root) = engine_with_commits(&[(0, commit.as_str())]).await;
+        let range = CommitRange::builder_for(table_root, 0)
+            .with_end_version(0)
+            .build(engine.as_ref())
+            .unwrap();
+        let schema = schema_ref! { nullable "operation": STRING };
+
+        // WHEN: the caller reads only `operation`.
+        let actions = [DeltaAction::CommitInfo {
+            read_schema: Some(schema),
+        }];
+        let commits = range
+            .commits(engine.clone(), None, &actions)
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+
+        // THEN: the commit resolves its timestamp and returns `operation`.
+        assert_eq!(commits[0].timestamp(), 700_000);
+        let commit_info = single_commit_info_batch(&commits[0], engine.as_ref());
+        assert_eq!(commit_info.column(0).as_string::<i32>().value(0), "WRITE");
+    }
+
+    #[tokio::test]
+    async fn test_commits_caller_schema_unconvertible_value_fails_commit_batches() {
+        // GIVEN: a commit whose `operation` is a string that is not a number.
+        let commit = commit_info_with_ict(700_000);
+        let commit = format!("{commit}\n{ICT_PROTOCOL_LINE}\n{ICT_METADATA_ENABLED}");
+        let (engine, table_root) = engine_with_commits(&[(0, commit.as_str())]).await;
+        let range = CommitRange::builder_for(table_root, 0)
+            .with_end_version(0)
+            .build(engine.as_ref())
+            .unwrap();
+        let schema = schema_ref! { nullable "operation": LONG };
+
+        // WHEN: the caller reads `operation` as a number, and the protocol with it.
+        let actions = [
+            DeltaAction::CommitInfo {
+                read_schema: Some(schema),
+            },
+            DeltaAction::Protocol,
+        ];
+        let commits = range
+            .commits(engine.clone(), None, &actions)
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+
+        // THEN: the commit keeps its timestamp, and its batch fails with the protocol in it.
+        assert_eq!(commits[0].timestamp(), 700_000);
+        let mut batches = commits[0].get_actions(engine.as_ref()).unwrap();
+        let batch = batches.next().expect("commit action batch");
+        assert_result_error_with_message(batch.map(|_| ()), "whilst decoding field 'operation'");
+    }
+
+    #[test]
+    fn test_commits_errors_on_commit_info_requested_twice() {
+        let (range, engine, anchor_snapshot) = open_test_range_at(0);
+        let schema = schema_ref! { nullable "operation": STRING };
+        let actions = [
+            DeltaAction::CommitInfo { read_schema: None },
+            DeltaAction::CommitInfo {
+                read_schema: Some(schema),
+            },
+        ];
+        let result = range.commits(engine, Some(anchor_snapshot), &actions);
+        assert_result_error_with_message(
+            result.map(|_| ()),
+            &format!("{DUPLICATE_FIELD_NAME_ERROR_PREFIX}: 'commitInfo'"),
+        );
+    }
+
+    #[tokio::test]
     async fn test_commits_project_commit_info_map_value_shapes() {
         let commits = [
             (
@@ -618,7 +811,11 @@ mod tests {
             .unwrap();
 
         let mut commit_iter = range
-            .commits(engine.clone(), None, &[DeltaAction::CommitInfo])
+            .commits(
+                engine.clone(),
+                None,
+                &[DeltaAction::CommitInfo { read_schema: None }],
+            )
             .unwrap();
 
         let commit = commit_iter.next().expect("v=0 commit").unwrap();
@@ -682,8 +879,18 @@ mod tests {
         assert!(commit_iter.next().is_none(), "four-commit range");
     }
 
+    #[rstest::rstest]
+    #[case::kernel_schema(None)]
+    #[case::caller_schema(Some(schema_ref! {
+        not_null "operation": STRING,
+        not_null "tags": [ not_null STRING ],
+        not_null "params": { STRING => not_null STRING },
+        not_null "pipeline": { not_null "runId": LONG },
+    }))]
     #[tokio::test]
-    async fn test_commits_project_nullable_children_for_absent_actions() {
+    async fn test_commits_project_nullable_children_for_absent_actions(
+        #[case] read_schema: Option<SchemaRef>,
+    ) {
         let commit = r#"{"commitInfo":{"timestamp":1000,"operation":"WRITE"}}
 {"add":{"path":"part-00000.parquet","partitionValues":{},"size":1,"modificationTime":1000,"dataChange":true}}"#;
         let (engine, table_root) = engine_with_commits(&[(0, commit)]).await;
@@ -697,7 +904,7 @@ mod tests {
             .commits(
                 engine.clone(),
                 None,
-                &[DeltaAction::CommitInfo, DeltaAction::Add],
+                &[DeltaAction::CommitInfo { read_schema }, DeltaAction::Add],
             )
             .unwrap();
         let commit = commit_iter.next().expect("v=0 commit").unwrap();
@@ -708,6 +915,24 @@ mod tests {
             .unwrap()
             .try_into_record_batch()
             .unwrap();
+
+        let commit_info = record_batch
+            .column_by_name("commitInfo")
+            .expect("commitInfo column")
+            .as_struct_opt()
+            .expect("commitInfo should be a struct");
+        assert!(commit_info.is_valid(0), "first row is commitInfo");
+        assert!(
+            commit_info.is_null(1),
+            "second row is add, so commitInfo is null"
+        );
+
+        StructArray::try_new(
+            commit_info.fields().clone(),
+            commit_info.columns().to_vec(),
+            commit_info.nulls().cloned(),
+        )
+        .expect("nullable action children should revalidate");
 
         let add = record_batch
             .column_by_name("add")
@@ -786,7 +1011,9 @@ mod tests {
     /// Build an in-memory engine pre-loaded with `commits` (each `(version, body)` pair becomes
     /// a commit JSON file) and return `(engine, table_root)`. Tests that need a forged commit
     /// log use this instead of touching the filesystem.
-    async fn engine_with_commits(commits: &[(u64, &str)]) -> (Arc<dyn Engine>, &'static str) {
+    pub(super) async fn engine_with_commits(
+        commits: &[(u64, &str)],
+    ) -> (Arc<dyn Engine>, &'static str) {
         let store = Arc::new(InMemory::new());
         let table_root = "memory:///";
         let engine: Arc<dyn Engine> = Arc::new(SyncEngine::new_with_store(store.clone()));
@@ -805,7 +1032,7 @@ mod tests {
         engine: Arc<dyn Engine>,
         start_snapshot: Option<SnapshotRef>,
         actions: &[DeltaAction],
-    ) -> KernelResult<()> {
+    ) -> Result<()> {
         for commit_res in range.commits(engine.clone(), start_snapshot, actions)? {
             let commit = commit_res?;
             for batch_res in commit.get_actions(engine.as_ref())? {
@@ -815,9 +1042,10 @@ mod tests {
         Ok(())
     }
 
-    const VALID_PROTOCOL_LINE: &str = r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":1}}"#;
-    const UNSUPPORTED_PROTOCOL_LINE: &str = r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["futureFeature"],"writerFeatures":["futureFeature"]}}"#;
-    const VALID_METADATA_LINE: &str = r#"{"metaData":{"id":"00000000-0000-0000-0000-000000000000","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{},"createdTime":1000}}"#;
+    pub(super) const VALID_PROTOCOL_LINE: &str =
+        r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":1}}"#;
+    pub(super) const UNSUPPORTED_PROTOCOL_LINE: &str = r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["futureFeature"],"writerFeatures":["futureFeature"]}}"#;
+    pub(super) const VALID_METADATA_LINE: &str = r#"{"metaData":{"id":"00000000-0000-0000-0000-000000000000","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{},"createdTime":1000}}"#;
     /// Like [`VALID_METADATA_LINE`] but with a non-empty `configuration` (`foo=bar`), used to
     /// forge a metadata-only change in a later commit.
     const METADATA_CONFIG_CHANGE_LINE: &str = r#"{"metaData":{"id":"00000000-0000-0000-0000-000000000000","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{"foo":"bar"},"createdTime":2000}}"#;
@@ -852,7 +1080,10 @@ mod tests {
         let actions = [DeltaAction::Add, DeltaAction::Remove];
         let err = drain_commits(&range, engine, Some(anchor_snapshot), &actions)
             .expect_err("v=1 reader version must be rejected");
-        assert!(is_expected_err(&err), "unexpected error variant: {err:?}");
+        assert!(
+            matches!(&err, Error::Kernel(error) if is_expected_err(error)),
+            "unexpected error variant: {err:?}"
+        );
     }
 
     #[rstest::rstest]
@@ -944,7 +1175,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             err,
-            KernelError::CommitRange(message) if message.contains(expected_anchor_name)
+            Error::Kernel(KernelError::CommitRange(message)) if message.contains(expected_anchor_name)
         ));
     }
 
@@ -965,7 +1196,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             err,
-            KernelError::CommitRange(message) if message.contains("table root")
+            Error::Kernel(KernelError::CommitRange(message)) if message.contains("table root")
         ));
     }
 
@@ -978,7 +1209,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             err,
-            KernelError::CommitRange(message) if message.contains("DeltaAction")
+            Error::Kernel(KernelError::CommitRange(message)) if message.contains("DeltaAction")
         ));
     }
 
@@ -1088,7 +1319,7 @@ mod tests {
     )]
     #[case::skip_when_neither_pm(
         vec![(0u64, r#"{"commitInfo":{"timestamp":1000,"operation":"WRITE"}}"#.to_string())],
-        &[DeltaAction::CommitInfo],
+        &[DeltaAction::CommitInfo { read_schema: None }],
         false,
     )]
     #[tokio::test]
@@ -1113,11 +1344,78 @@ mod tests {
         if expects_unsupported {
             let err = result.expect_err("commit-driven validation must reject");
             assert!(
-                matches!(err, KernelError::Unsupported(_)),
+                matches!(err, Error::Kernel(KernelError::Unsupported(_))),
                 "expected KernelError::Unsupported, got: {err:?}",
             );
         } else {
             result.expect("snapshot-less range must drain cleanly");
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::partial_ascending(CommitOrdering::AscendingOrder, 1, false)]
+    #[case::descending(CommitOrdering::DescendingOrder, 0, false)]
+    #[case::seeded_descending(CommitOrdering::DescendingOrder, 0, true)]
+    #[tokio::test]
+    async fn test_commits_validate_retention_without_protocol(
+        #[case] ordering: CommitOrdering,
+        #[case] start_version: Version,
+        #[case] with_snapshot: bool,
+        #[values(
+            "delta.logRetentionDuration",
+            "delta.deletedFileRetentionDuration",
+            "delta.setTransactionRetentionDuration"
+        )]
+        key: &str,
+        #[values(false, true)] valid: bool,
+    ) {
+        // GIVEN: v1 changes only metadata, with the protocol outside the range or later in
+        // iteration.
+        let value = if valid {
+            "interval 1 day 1 nanosecond"
+        } else {
+            "interval 30 days foo"
+        };
+        let mut metadata: serde_json::Value = serde_json::from_str(VALID_METADATA_LINE).unwrap();
+        metadata["metaData"]["configuration"][key] = value.into();
+        let v0 = format!("{VALID_PROTOCOL_LINE}\n{VALID_METADATA_LINE}");
+        let v1 = metadata.to_string();
+        let (engine, table_root) =
+            engine_with_commits(&[(0, &v0), (1, &v1), (2, VALID_METADATA_LINE)]).await;
+        let snapshot = with_snapshot.then(|| {
+            Snapshot::builder_for(table_root)
+                .at_version(2)
+                .build(engine.as_ref())
+                .unwrap()
+        });
+        let range = CommitRange::builder_for(table_root, start_version)
+            .with_end_version(2)
+            .with_ordering(ordering)
+            .build(engine.as_ref())
+            .unwrap();
+
+        // WHEN: iteration encounters v1 without a protocol to build a full table configuration.
+        let result = drain_commits(&range, engine, snapshot, &[DeltaAction::Metadata]);
+
+        // THEN: every retention key retains its typed diagnostic, and stored nanos remain valid.
+        if valid {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            let Error::Kernel(error) = &error else {
+                panic!("unexpected commit error: {error}");
+            };
+            let KernelError::ParseIntervalError(actual) = error.without_backtrace() else {
+                panic!("unexpected commit error: {error}");
+            };
+            assert_eq!(
+                actual,
+                &ParseIntervalError::InvalidProperty {
+                    key: key.into(),
+                    value: value.into(),
+                    source: Box::new(ParseIntervalError::ParseIntError("foo".into())),
+                }
+            );
         }
     }
 
@@ -1142,16 +1440,17 @@ mod tests {
         let v0_result = iter.next().expect("v=0 commit yield slot");
         match v0_result {
             Ok(_) => panic!("v=0 must reject during iter.next()"),
-            Err(KernelError::Unsupported(msg)) => {
+            Err(Error::Kernel(KernelError::Unsupported(msg))) => {
                 assert!(msg.contains("futureFeature"), "got: {msg}")
             }
             Err(other) => panic!("expected KernelError::Unsupported, got: {other:?}"),
         }
     }
 
-    const ICT_PROTOCOL_LINE: &str = r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],"writerFeatures":["inCommitTimestamp"]}}"#;
-    const ICT_METADATA_ENABLED: &str = r#"{"metaData":{"id":"00000000-0000-0000-0000-000000000000","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{"delta.enableInCommitTimestamps":"true"},"createdTime":1000}}"#;
-    const COMMIT_INFO_NO_ICT: &str = r#"{"commitInfo":{"timestamp":0,"operation":"WRITE"}}"#;
+    pub(super) const ICT_PROTOCOL_LINE: &str = r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],"writerFeatures":["inCommitTimestamp"]}}"#;
+    pub(super) const ICT_METADATA_ENABLED: &str = r#"{"metaData":{"id":"00000000-0000-0000-0000-000000000000","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{"delta.enableInCommitTimestamps":"true"},"createdTime":1000}}"#;
+    pub(super) const COMMIT_INFO_NO_ICT: &str =
+        r#"{"commitInfo":{"timestamp":0,"operation":"WRITE"}}"#;
 
     fn ict_metadata_enabled_at(enablement_version: Version, enablement_ts: i64) -> String {
         format!(
@@ -1159,10 +1458,48 @@ mod tests {
         )
     }
 
-    fn commit_info_with_ict(ts: i64) -> String {
+    pub(super) fn commit_info_with_ict(ts: i64) -> String {
         format!(
             r#"{{"commitInfo":{{"inCommitTimestamp":{ts},"timestamp":0,"operation":"WRITE"}}}}"#
         )
+    }
+
+    /// Gives `field` the column mapping ID `id` and the physical name `physical_name`.
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    fn mapped_as(field: StructField, id: i64, physical_name: &str) -> StructField {
+        field.with_metadata([
+            (
+                ColumnMetadataKey::ColumnMappingId.as_ref(),
+                MetadataValue::Number(id),
+            ),
+            (
+                ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                MetadataValue::String(physical_name.to_string()),
+            ),
+        ])
+    }
+
+    /// Gives `field` the column mapping ID `id` and a physical name derived from it.
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    pub(super) fn mapped(field: StructField, id: i64) -> StructField {
+        mapped_as(field, id, &format!("col-{id}"))
+    }
+
+    /// A nullable INTEGER field with the column mapping ID `id` that the table's data files
+    /// store as `physical_name`.
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    pub(super) fn stored_as(name: &str, id: i64, physical_name: &str) -> StructField {
+        mapped_as(
+            StructField::nullable(name, DataType::INTEGER),
+            id,
+            physical_name,
+        )
+    }
+
+    /// A nullable INTEGER field with the column mapping ID `id`.
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    pub(super) fn mapped_int(name: &str, id: i64) -> StructField {
+        mapped(StructField::nullable(name, DataType::INTEGER), id)
     }
 
     #[derive(Clone, Copy)]
@@ -1293,146 +1630,222 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::validated_ascending_supports_both(true, CommitOrdering::AscendingOrder, None, None)]
-    #[case::validated_descending_rejects_commit_files(
-        true,
-        CommitOrdering::DescendingOrder,
-        None,
-        Some("Commit file iteration is not supported for this range")
-    )]
-    #[case::relaxed_ascending_rejects_commits_even_when_contiguous(
-        false,
-        CommitOrdering::AscendingOrder,
-        Some("Commit action iteration is not supported for this range"),
-        None
-    )]
+    #[case::validated_ascending(true, CommitOrdering::AscendingOrder)]
+    #[case::validated_descending(true, CommitOrdering::DescendingOrder)]
+    #[case::relaxed_ascending(false, CommitOrdering::AscendingOrder)]
     #[tokio::test]
-    async fn test_iterator_support_follows_validation_and_ordering(
-        #[case] commit_range_validation: bool,
+    async fn commit_actions_require_validation(
+        #[case] validation: bool,
         #[case] ordering: CommitOrdering,
-        #[case] expected_commits_err: Option<&str>,
-        #[case] expected_commit_files_err: Option<&str>,
     ) {
+        // GIVEN: a two-commit range with the requested ordering and validation mode.
         let (engine, table_root) =
             engine_with_commits(&[(0, VALID_PROTOCOL_LINE), (1, VALID_PROTOCOL_LINE)]).await;
         let range = CommitRange::builder_for(table_root, 0)
             .with_ordering(ordering)
-            .with_commit_range_validation(commit_range_validation)
+            .with_commit_range_validation(validation)
             .build(engine.as_ref())
             .unwrap();
-        let ordered_versions: &[Version] = match ordering {
-            CommitOrdering::AscendingOrder => &[0, 1],
-            CommitOrdering::DescendingOrder => &[1, 0],
-        };
-
+        // WHEN: request commit actions from the range.
         let commits = range.commits(engine, None, &[DeltaAction::Protocol]);
-        match expected_commits_err {
-            Some(msg) => {
-                assert!(matches!(commits, Err(KernelError::CommitRange(_))));
-                assert_result_error_with_message(commits, msg);
-            }
-            None => {
-                let versions: Vec<_> = commits
-                    .unwrap()
-                    .map(|commit| commit.unwrap().version())
-                    .collect();
-                assert_eq!(versions, ordered_versions);
-            }
-        }
 
-        let commit_files = range.commit_files();
-        match expected_commit_files_err {
-            Some(msg) => {
-                assert!(matches!(commit_files, Err(KernelError::CommitRange(_))));
-                assert_result_error_with_message(commit_files, msg);
-            }
-            None => {
-                let versions: Vec<_> = commit_files
-                    .unwrap()
-                    .map(|file| file.unwrap().version)
-                    .collect();
-                assert_eq!(versions, [0, 1]);
-            }
+        // THEN: validated ranges return actions in order; relaxed ranges reject action reads.
+        if validation {
+            let versions: Vec<_> = commits.unwrap().map(|c| c.unwrap().version()).collect();
+            let expected = if ordering == CommitOrdering::AscendingOrder {
+                [0, 1]
+            } else {
+                [1, 0]
+            };
+            assert_eq!(versions, expected);
+        } else {
+            assert_result_error_with_message(
+                commits,
+                "Commit action iteration is not supported for this range",
+            );
         }
     }
 
     #[rstest::rstest]
-    #[case::fail_on_data_loss_errors_at_internal_gap(
-        &[0, 1, 3, 4],
-        None,
-        true,
-        &[0, 1],
-        Some(KernelError::MissingVersion(2)),
-    )]
-    #[case::no_fail_on_data_loss_skips_internal_gap(
-        &[0, 1, 3, 4],
-        None,
-        false,
-        &[0, 1, 3, 4],
-        None,
-    )]
-    #[case::fail_on_data_loss_yields_contiguous_commits(
-        &[0, 1, 2, 3],
-        None,
-        true,
-        &[0, 1, 2, 3],
-        None,
-    )]
-    #[case::fail_on_data_loss_errors_before_earliest_commit(
-        &[2, 3],
-        None,
-        true,
-        &[],
-        Some(KernelError::StartVersionNotFound { requested: 0, earliest: 2 }),
-    )]
-    #[case::no_fail_on_data_loss_starts_at_earliest_commit(
-        &[2, 3],
-        None,
-        false,
-        &[2, 3],
-        None,
-    )]
-    #[case::fail_on_data_loss_errors_at_missing_suffix(
-        &[0, 1],
-        Some(3),
-        true,
-        &[0, 1],
-        Some(KernelError::MissingVersion(2)),
-    )]
-    #[case::no_fail_on_data_loss_ignores_missing_suffix(&[0, 1], Some(3), false, &[0, 1], None)]
-    #[case::fail_on_data_loss_errors_when_final_version_is_missing(
-        &[0, 1],
-        Some(2),
-        true,
-        &[0, 1],
-        Some(KernelError::MissingVersion(2)),
-    )]
+    #[case::unratified_successor(7, None)]
+    #[case::ratified_successor(8, Some(7))]
     #[tokio::test]
-    async fn test_relaxed_commit_files_reports_gaps_per_fail_on_data_loss(
+    async fn test_relaxed_probe_respects_max_catalog_version(
+        #[case] max_catalog_version: Version,
+        #[case] missing_version: Option<Version>,
+        #[values(false, true)] from_catalog: bool,
+        #[values(false, true)] fail_on_data_loss: bool,
+    ) {
+        // GIVEN: v8 is the only evidence that v7 is missing, either in storage or in the catalog.
+        let mut commits = vec![(5, VALID_PROTOCOL_LINE), (6, VALID_PROTOCOL_LINE)];
+        if !from_catalog {
+            commits.push((8, VALID_PROTOCOL_LINE));
+        }
+        let (engine, table_root) = engine_with_commits(&commits).await;
+        let mut builder = CommitRange::builder_for(table_root, 5)
+            .with_end_version(7)
+            .with_max_catalog_version(max_catalog_version)
+            .with_commit_range_validation(false)
+            .with_fail_on_data_loss(fail_on_data_loss);
+        if from_catalog {
+            let tail = LogPath::staged_commit(
+                Url::parse(table_root).unwrap(),
+                "00000000000000000008.00000000-0000-4000-8000-000000000008.json",
+                0,
+                1,
+            )
+            .unwrap();
+            builder = builder.with_log_tail(vec![tail], max_catalog_version);
+        }
+        // WHEN: read through the explicit end at v7.
+        let mut files = builder.into_commit_files(engine.as_ref()).unwrap();
+
+        // THEN: only a ratified successor proves the gap.
+        assert_eq!(files.next().unwrap().unwrap().version, 5);
+        assert_eq!(files.next().unwrap().unwrap().version, 6);
+        match missing_version.filter(|_| fail_on_data_loss) {
+            Some(expected) => {
+                let error = files.next().unwrap().unwrap_err();
+                assert!(
+                    matches!(
+                        error.without_backtrace(),
+                        KernelError::CommitVersionGap { expected: missing, observed: 8 }
+                            if *missing == expected
+                    ),
+                    "{error:?}"
+                );
+            }
+            None => assert!(files.next().is_none()),
+        }
+        assert!(files.next().is_none());
+    }
+
+    #[rstest::rstest]
+    #[case::start_present(&[7, 8], None)]
+    #[case::start_missing(&[8], Some(8))]
+    #[case::no_later_commit(&[], None)]
+    #[tokio::test]
+    async fn test_relaxed_reversed_range_with_partial_catalog_tail(
         #[case] versions: &[Version],
-        #[case] end_version: Option<Version>,
-        #[case] fail_on_data_loss: bool,
-        #[case] expected_versions: &[Version],
-        #[case] expected_err: Option<KernelError>,
+        #[case] expected_earliest: Option<Version>,
+        #[values(false, true)] fail_on_data_loss: bool,
     ) {
         let commits: Vec<_> = versions.iter().map(|v| (*v, VALID_PROTOCOL_LINE)).collect();
         let (engine, table_root) = engine_with_commits(&commits).await;
-        let range = CommitRange::builder_for(table_root, 0)
+        let tail = LogPath::staged_commit(
+            Url::parse(table_root).unwrap(),
+            "00000000000000000005.00000000-0000-4000-8000-000000000005.json",
+            0,
+            1,
+        )
+        .unwrap();
+        // GIVEN: the catalog tail ends before the requested start of a reversed range.
+        let builder = CommitRange::builder_for(table_root, 7)
+            .with_end_version(5)
+            .with_log_tail(vec![tail], 10)
+            .with_commit_range_validation(false)
+            .with_fail_on_data_loss(fail_on_data_loss);
+
+        // WHEN: open the reversed range.
+        let mut files = builder.into_commit_files(engine.as_ref()).unwrap();
+
+        // THEN: there are no files; only a proven missing start can cause an error.
+        match expected_earliest.filter(|_| fail_on_data_loss) {
+            Some(expected) => {
+                let error = files.next().unwrap().unwrap_err();
+                assert!(matches!(
+                    error.without_backtrace(),
+                    KernelError::StartVersionNotFound { requested: 7, earliest }
+                        if *earliest == expected
+                ));
+            }
+            None => assert!(files.next().is_none()),
+        }
+        assert!(files.next().is_none());
+    }
+
+    #[rstest::rstest]
+    #[case::contiguous(&[5, 6, 7], (5, Some(7)), &[5, 6, 7], &[5, 6, 7], None)]
+    #[case::missing_start(
+        &[6, 7], (5, Some(7)), &[6, 7], &[],
+        Some(KernelError::StartVersionNotFound { requested: 5, earliest: 6 }),
+    )]
+    #[case::missing_interior(
+        &[5, 7], (5, Some(7)), &[5, 7], &[5],
+        Some(KernelError::CommitVersionGap { expected: 6, observed: 7 }),
+    )]
+    #[case::multiple_missing_versions(
+        &[5, 9], (5, Some(7)), &[5], &[5],
+        Some(KernelError::CommitVersionGap { expected: 6, observed: 9 }),
+    )]
+    #[case::proven_missing_tail(
+        &[5, 6, 8], (5, Some(7)), &[5, 6], &[5, 6],
+        Some(KernelError::CommitVersionGap { expected: 7, observed: 8 }),
+    )]
+    #[case::unproven_missing_tail(&[5, 6], (5, Some(7)), &[5, 6], &[5, 6], None)]
+    #[case::only_beyond_end(
+        &[8], (5, Some(7)), &[], &[],
+        Some(KernelError::StartVersionNotFound { requested: 5, earliest: 8 }),
+    )]
+    #[case::empty_table_bounded(&[], (5, Some(7)), &[], &[], None)]
+    #[case::empty_table_unbounded(&[], (5, None), &[], &[], None)]
+    #[case::maximum_bounded(&[Version::MAX], (Version::MAX, Some(Version::MAX)), &[Version::MAX], &[Version::MAX], None)]
+    #[case::empty_bounded(&[4], (5, Some(7)), &[], &[], None)]
+    #[case::empty_unbounded(&[4], (5, None), &[], &[], None)]
+    #[case::reversed_start_present(&[7, 9], (7, Some(5)), &[], &[], None)]
+    #[case::reversed_start_only(&[7], (7, Some(5)), &[], &[], None)]
+    #[case::reversed_empty(&[6], (7, Some(5)), &[], &[], None)]
+    #[case::reversed_start_missing(
+        &[8], (7, Some(5)), &[], &[],
+        Some(KernelError::StartVersionNotFound { requested: 7, earliest: 8 }),
+    )]
+    #[case::gap_beyond_complete_range(&[5, 6, 7, 9], (5, Some(7)), &[5, 6, 7], &[5, 6, 7], None)]
+    #[case::unbounded_interior(
+        &[5, 6, 8, 9], (5, None), &[5, 6, 8, 9], &[5, 6],
+        Some(KernelError::CommitVersionGap { expected: 7, observed: 8 }),
+    )]
+    #[case::unbounded_missing_start(
+        &[7, 8], (5, None), &[7, 8], &[],
+        Some(KernelError::StartVersionNotFound { requested: 5, earliest: 7 }),
+    )]
+    #[case::maximum_version(&[Version::MAX], (Version::MAX, None), &[Version::MAX], &[Version::MAX], None)]
+    #[tokio::test]
+    async fn test_relaxed_commit_files_reports_gaps_per_fail_on_data_loss(
+        #[case] versions: &[Version],
+        #[case] bounds: (Version, Option<Version>),
+        #[case] in_range_versions: &[Version],
+        #[case] yielded_before_error: &[Version],
+        #[case] expected_err: Option<KernelError>,
+        #[values(true, false)] fail_on_data_loss: bool,
+    ) {
+        // GIVEN: a relaxed range with the requested bounds and gap policy.
+        let (start_version, end_version) = bounds;
+        let commits: Vec<_> = versions.iter().map(|v| (*v, VALID_PROTOCOL_LINE)).collect();
+        let (engine, table_root) = engine_with_commits(&commits).await;
+        let builder = CommitRange::builder_for(table_root, start_version)
             .with_commit_range_validation(false)
             .with_fail_on_data_loss(fail_on_data_loss)
-            .fold_with(end_version, CommitRangeBuilder::with_end_version)
-            .build(engine.as_ref())
-            .unwrap();
-        if let Some(end_version) = end_version {
-            assert_eq!(range.end_version(), end_version);
-        }
+            .fold_with(end_version, CommitRangeBuilder::with_end_version);
 
-        let mut iter = range.commit_files().unwrap();
+        // WHEN: open the single-pass listing.
+        let mut iter = builder.into_commit_files(engine.as_ref()).unwrap();
+
+        // THEN: the iterator yields the requested versions and stops after the first proven gap.
+        let (expected_versions, expected_err) = if fail_on_data_loss {
+            (yielded_before_error, expected_err)
+        } else {
+            (in_range_versions, None)
+        };
+
         let mut yielded = Vec::new();
         let mut first_err = None;
         for file in iter.by_ref() {
             match file {
-                Ok(file) => yielded.push(file.version),
+                Ok(file) => {
+                    assert!(file.version >= start_version);
+                    assert!(end_version.is_none_or(|end| file.version <= end));
+                    yielded.push(file.version);
+                }
                 Err(err) => {
                     first_err = Some(err);
                     break;
@@ -1441,15 +1854,19 @@ mod tests {
         }
         // The iterator is exhausted or fused after its first error.
         assert!(iter.next().is_none());
+        assert!(iter.next().is_none());
 
         assert_eq!(yielded, expected_versions);
         match (&first_err, &expected_err) {
             (None, None) => {}
             (
-                Some(KernelError::MissingVersion(actual)),
-                Some(KernelError::MissingVersion(expected)),
+                Some(KernelError::CommitVersionGap { expected, observed }),
+                Some(KernelError::CommitVersionGap {
+                    expected: first_missing,
+                    observed: successor,
+                }),
             ) => {
-                assert_eq!(actual, expected)
+                assert_eq!((expected, observed), (first_missing, successor))
             }
             (
                 Some(KernelError::StartVersionNotFound {
@@ -1466,5 +1883,49 @@ mod tests {
             ),
             _ => panic!("expected error {expected_err:?}, got {first_err:?}"),
         }
+    }
+
+    #[rstest::rstest]
+    #[case::schema(
+        KernelError::schema("shares its physical name"),
+        Some("Schema error: commit v=3: shares its physical name")
+    )]
+    #[case::interval(
+        KernelError::ParseIntervalError(ParseIntervalError::InvalidProperty {
+            key: "delta.logRetentionDuration".into(),
+            value: "interval 30 days foo".into(),
+            source: Box::new(ParseIntervalError::ParseIntError("foo".into())),
+        }),
+        None,
+    )]
+    fn version_context_preserves_typed_errors_and_backtraces(
+        #[case] error: KernelError,
+        #[case] versioned_message: Option<&str>,
+        #[values(false, true)] with_backtrace: bool,
+    ) {
+        // GIVEN: a typed diagnostic, optionally wrapped in a captured backtrace.
+        let kind = discriminant(error.without_backtrace());
+        let expected_message = versioned_message
+            .map(str::to_owned)
+            .unwrap_or_else(|| error.to_string());
+        let error = if with_backtrace {
+            KernelError::Backtraced {
+                source: Box::new(error),
+                backtrace: Box::new(Backtrace::force_capture()),
+            }
+        } else {
+            error
+        };
+
+        // WHEN: history processing adds commit-version context.
+        let error = with_version_context(3, error);
+
+        // THEN: structured interval diagnostics and the optional backtrace retain their kinds.
+        assert_eq!(
+            matches!(&error, KernelError::Backtraced { .. }),
+            with_backtrace
+        );
+        assert_eq!(discriminant(error.without_backtrace()), kind);
+        assert_eq!(error.without_backtrace().to_string(), expected_message);
     }
 }

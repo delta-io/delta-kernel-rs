@@ -4,6 +4,7 @@
 //! [`PlanResult`](crate::plans::PlanResult).
 
 use bytes::Bytes;
+use prost::Message as _;
 use url::Url;
 
 use super::plan::Plan;
@@ -26,7 +27,6 @@ pub enum Operation {
 impl Operation {
     /// Serializes this [`Operation`] into its proto wire representation.
     pub fn to_proto_bytes(&self) -> Vec<u8> {
-        use prost::Message as _;
         crate::plans::proto::operation::Operation::from(self).encode_to_vec()
     }
 }
@@ -35,15 +35,20 @@ impl Operation {
 ///
 /// Each variant describes an operation and its parameters. The shape of the result it produces
 /// is documented on the variant in terms of [`PlanResult`](crate::plans::PlanResult).
+///
+/// Kernel must request standalone I/O through [`Engine`](crate::Engine) handler APIs rather
+/// than constructing `IoOperation` requests and submitting them directly to a
+/// [`PlanExecutor`](crate::plans::PlanExecutor).
 #[derive(Debug)]
 pub enum IoOperation {
     /// Recursively list files at the given URL.
     ///
     /// Should return a [`PlanResult::FileMeta`](crate::plans::PlanResult::FileMeta) with one entry
-    /// per file. See [`StorageHandler::list_from`] for more details on the ordering contract.
+    /// per file. When `end` is set, every yielded location must sort strictly before it. See
+    /// [`StorageHandler::list_from`] for the ordering and bound contract.
     ///
     /// [`StorageHandler::list_from`]: crate::StorageHandler::list_from
-    FileListing { url: Url },
+    FileListing { url: Url, end: Option<Url> },
     /// Read raw bytes from one or more files (or byte ranges within files).
     ///
     /// Each [`FileSlice`] specifies a file URL and an optional byte range. Results are returned
@@ -85,9 +90,9 @@ pub enum IoOperation {
 }
 
 impl IoOperation {
-    /// Constructs an [`IoOperation::FileListing`] for the given URL.
-    pub fn file_listing(url: Url) -> Self {
-        Self::FileListing { url }
+    /// Constructs an [`IoOperation::FileListing`] for the given URL and optional exclusive end.
+    pub fn file_listing(url: Url, end: Option<Url>) -> Self {
+        Self::FileListing { url, end }
     }
 
     /// Constructs an [`IoOperation::ReadBytes`] for the given file slices.

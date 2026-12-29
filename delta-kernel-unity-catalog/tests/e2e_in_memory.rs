@@ -4,6 +4,7 @@ use std::sync::Arc;
 use delta_kernel::arrow::array::{ArrayRef, Int32Array, StringArray};
 use delta_kernel::commit_range::CommitRange;
 use delta_kernel::object_store::local::LocalFileSystem;
+use delta_kernel::path::LogPathFileType;
 use delta_kernel::schema::schema_ref;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
@@ -15,7 +16,8 @@ use delta_kernel_unity_catalog::{
     snapshot_builder_from_load_table,
 };
 use rstest::rstest;
-use test_utils::{insert_data_with, read_scan};
+use test_utils::rstest_reuse::apply;
+use test_utils::{TransactionTestHelper, insert_data_with_in, read_scan, test_all_txn_modes};
 use unity_catalog_delta_client_api::{
     Commit, InMemoryUpdateTableClient, TableData, TableIdentifier,
 };
@@ -118,17 +120,24 @@ fn uc_committer(
     )
 }
 
-/// Commits an empty transaction and returns the post-commit snapshot.
-fn commit(
+/// Commits an empty transaction and reads the version ratified by the catalog.
+fn commit<M: TransactionTestHelper>(
+    helper: &M,
     snapshot: &Arc<Snapshot>,
     update_table_client: &Arc<InMemoryUpdateTableClient>,
     engine: &DefaultEngine<TokioMultiThreadExecutor>,
 ) -> Result<Arc<Snapshot>, TestError> {
-    Ok(snapshot
-        .clone()
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine, Box::new(uc_committer(update_table_client)))?
-        .commit(engine)?
+    let state = helper.new_state(None);
+    let txn = helper.build_txn(
+        snapshot.clone().update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        ),
+        engine,
+    )?;
+    Ok(helper
+        .commit(txn, engine, &uc_committer(update_table_client), &state)?
         .unwrap_post_commit_snapshot())
 }
 
@@ -176,12 +185,13 @@ async fn test_scan_returns_fixture_rows() -> Result<(), TestError> {
 /// `published_names[i]` selects whether the catalog names version `i + 1` by its published or
 /// staged filename. Every version up to the last published name also gets a published file,
 /// matching in-order backfill.
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::published_prefix(&[true, false])]
 #[case::published_suffix(&[false, true])]
 #[case::all_published(&[true, true])]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_snapshot_from_catalog_response_with_published_commits(
+    helper: impl TransactionTestHelper,
     #[case] published_names: &[bool],
     #[values(0, 1)] base_version: u64,
 ) -> Result<(), TestError> {
@@ -296,7 +306,7 @@ async fn test_snapshot_from_catalog_response_with_published_commits(
     assert_eq!(range.end_version(), 2);
 
     // Checkpointing a new commit requires publishing it on top of the mixed log tail.
-    commit(&snapshot, &client, &engine)?
+    commit(&helper, &snapshot, &client, &engine)?
         .publish(engine.as_ref(), &uc_committer(&client))?
         .checkpoint(engine.as_ref(), None)?;
     let snapshot = Snapshot::builder_for(table_uri)
@@ -365,8 +375,12 @@ async fn test_catalog_response_rejects_duplicate_commit_versions(
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_insert_without_publish_hits_limit() -> Result<(), TestError> {
+async fn test_insert_without_publish_hits_limit(
+    helper: impl TransactionTestHelper,
+) -> Result<(), TestError> {
+    let state = helper.new_state(None);
     let TestSetup {
         update_table_client,
         engine,
@@ -378,26 +392,32 @@ async fn test_insert_without_publish_hits_limit() -> Result<(), TestError> {
     // Start with 2 unpublished (v1, v2). Insert up to MAX, then the next should fail.
     let max = TableData::MAX_UNPUBLISHED_COMMITS as u64;
     for _ in 3..=max {
-        snapshot = commit(&snapshot, &update_table_client, &engine)?;
+        snapshot = commit(&helper, &snapshot, &update_table_client, &engine)?;
     }
     assert_eq!(snapshot.version(), max);
 
     // Next insert should fail with MaxUnpublishedCommitsExceeded
-    let committer = Box::new(uc_committer(&update_table_client));
-    let err = snapshot
-        .clone()
-        .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(&engine, committer)?
-        .commit(&engine)
-        .unwrap_err();
+    let committer = uc_committer(&update_table_client);
+    let txn = helper.build_txn(
+        snapshot.clone().update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        ),
+        &engine,
+    )?;
+    let err = helper.commit(txn, &engine, &committer, &state).unwrap_err();
     assert!(
-        matches!(err, delta_kernel::KernelError::Generic(msg) if msg.contains("Max unpublished commits"))
+        matches!(err, delta_kernel::Error::Kernel(delta_kernel::KernelError::Generic(msg)) if msg.contains("Max unpublished commits"))
     );
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_checkpoint_after_publish() -> Result<(), TestError> {
+async fn test_checkpoint_after_publish(
+    helper: impl TransactionTestHelper,
+) -> Result<(), TestError> {
     let TestSetup {
         update_table_client,
         engine,
@@ -406,7 +426,7 @@ async fn test_checkpoint_after_publish() -> Result<(), TestError> {
         _tmp_dir,
     } = setup().await?;
 
-    commit(&snapshot, &update_table_client, &engine)?
+    commit(&helper, &snapshot, &update_table_client, &engine)?
         .publish(&engine, &uc_committer(&update_table_client))?
         .checkpoint(&engine, None)?;
 
@@ -419,8 +439,204 @@ async fn test_checkpoint_after_publish() -> Result<(), TestError> {
     Ok(())
 }
 
+/// The catalog names staged commits 1 and 2 even after published files exist for those versions.
+/// Verify actual reads after staged-file deletion, both with and without new commits to publish.
+#[rstest]
+#[case::commit_2_needs_publishing(1)]
+#[case::all_commits_already_published(2)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_cannot_checkpoint_unpublished_snapshot() -> Result<(), TestError> {
+async fn test_published_snapshot_reads_after_staged_files_are_deleted(
+    #[case] published_through: u64,
+) -> Result<(), TestError> {
+    // GIVEN: catalog-supplied staged paths for 1 and 2, and published files through 1 or 2.
+    let TestSetup {
+        update_table_client,
+        engine,
+        snapshot,
+        table_uri,
+        _tmp_dir: tmp_dir,
+    } = setup().await?;
+    let engine = Arc::new(engine);
+    let log_dir = tmp_dir.path().join("_delta_log");
+    for file in &snapshot.log_segment().listed.ascending_commit_files {
+        if file.file_type == LogPathFileType::StagedCommit && file.version <= published_through {
+            std::fs::copy(
+                file.location.location.to_file_path().unwrap(),
+                log_dir.join(format!("{:020}.json", file.version)),
+            )?;
+        }
+    }
+
+    // The catalog still names the staged files, even where listing establishes publication.
+    let source = build_snapshot(&update_table_client, &engine, &table_uri)?;
+    assert_eq!(
+        source.log_segment().listed.max_published_version,
+        Some(published_through)
+    );
+    assert_eq!(
+        source
+            .log_segment()
+            .listed
+            .latest_commit_file
+            .as_ref()
+            .unwrap()
+            .file_type,
+        LogPathFileType::StagedCommit
+    );
+
+    // WHEN: publish and remove staged files. If all commits are already published, remove them
+    // first to verify that publish() does not need to read the staged files.
+    let staged_dir = log_dir.join("_staged_commits");
+    if published_through == source.version() {
+        std::fs::remove_dir_all(&staged_dir)?;
+    }
+    let published = source.publish(engine.as_ref(), &uc_committer(&update_table_client))?;
+    if staged_dir.exists() {
+        std::fs::remove_dir_all(&staged_dir)?;
+    }
+
+    // THEN: every retained commit reference carries its published file's storage metadata.
+    let listed = &published.log_segment().listed;
+    let storage = engine.storage_handler();
+    for file in listed
+        .ascending_commit_files
+        .iter()
+        .chain(listed.latest_commit_file.iter())
+    {
+        assert_eq!(file.file_type, LogPathFileType::Commit);
+        assert_eq!(
+            file.location,
+            storage.head(&file.location.location)?,
+            "commit {}",
+            file.version
+        );
+    }
+
+    let latest = published
+        .log_segment()
+        .listed
+        .latest_commit_file
+        .as_ref()
+        .unwrap();
+    let ict = 1749830881799;
+
+    // With no CRC at version 2, get_timestamp() must read commitInfo from the published file.
+    assert_ne!(latest.location.last_modified, ict);
+    assert!(published.crc_at_version().is_none());
+    assert_eq!(published.reader().get_timestamp(engine.as_ref())?, ict);
+
+    let scan = published.clone().scan_builder().build()?;
+    let rows: usize = read_scan(&scan, engine.clone() as Arc<dyn Engine>)?
+        .iter()
+        .map(|batch| batch.num_rows())
+        .sum();
+    assert_eq!(rows, 200);
+    let (_, checkpointed) = published.checkpoint(engine.as_ref(), None)?;
+    assert_eq!(checkpointed.log_segment().checkpoint_version, Some(2));
+    assert_eq!(checkpointed.reader().get_timestamp(engine.as_ref())?, ict);
+    Ok(())
+}
+
+/// A checkpoint at version 2 supplies the table state, but timestamp reads still need commit 2.
+/// `publish()` must replace its staged path even though `ascending_commit_files` is empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_published_snapshot_reads_timestamp_at_checkpoint_version() -> Result<(), TestError> {
+    // GIVEN: checkpoint 2 and a catalog response that still names staged commit 2.
+    let TestSetup {
+        update_table_client,
+        engine,
+        snapshot,
+        table_uri,
+        _tmp_dir: tmp_dir,
+    } = setup().await?;
+    snapshot
+        .publish(&engine, &uc_committer(&update_table_client))?
+        .checkpoint(&engine, None)?;
+
+    let source = build_snapshot(&update_table_client, &engine, &table_uri)?;
+    let source_segment = source.log_segment();
+    assert!(source_segment.listed.ascending_commit_files.is_empty());
+    assert_eq!(source_segment.checkpoint_version, Some(2));
+    assert_eq!(source_segment.listed.max_published_version, Some(2));
+    assert_eq!(
+        source_segment
+            .listed
+            .latest_commit_file
+            .as_ref()
+            .unwrap()
+            .file_type,
+        LogPathFileType::StagedCommit
+    );
+
+    // WHEN: delete staged files and request a snapshot with published commit paths.
+    std::fs::remove_dir_all(tmp_dir.path().join("_delta_log/_staged_commits"))?;
+
+    let published = source.publish(&engine, &uc_committer(&update_table_client))?;
+
+    // THEN: read commit 2's in-commit timestamp from its published file, without a cached CRC.
+    assert!(published.crc_at_version().is_none());
+    assert_eq!(published.reader().get_timestamp(&engine)?, 1749830881799);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_publish_retries_after_partial_copy_failure() -> Result<(), TestError> {
+    // GIVEN: commits 1 and 2 need publishing, but commit 2's staged file is temporarily missing.
+    let TestSetup {
+        update_table_client,
+        engine,
+        snapshot,
+        _tmp_dir: tmp_dir,
+        ..
+    } = setup().await?;
+    let engine = Arc::new(engine);
+    let staged_latest = snapshot
+        .log_segment()
+        .listed
+        .latest_commit_file
+        .as_ref()
+        .unwrap()
+        .location
+        .location
+        .to_file_path()
+        .unwrap();
+    let saved_latest = tmp_dir.path().join("saved-latest.json");
+    std::fs::rename(&staged_latest, &saved_latest)?;
+
+    // WHEN: publishing copies commit 1 and then fails to read commit 2.
+    let error = snapshot
+        .publish(engine.as_ref(), &uc_committer(&update_table_client))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        delta_kernel::Error::Kernel(KernelError::FileNotFound(_))
+    ));
+
+    // THEN: commit 1's published file exists, but commit 2's does not.
+    let log_dir = tmp_dir.path().join("_delta_log");
+    assert!(log_dir.join("00000000000000000001.json").is_file());
+    assert!(!log_dir.join("00000000000000000002.json").exists());
+
+    // WHEN: restore staged commit 2 and retry from the original snapshot.
+    std::fs::rename(saved_latest, staged_latest)?;
+    let published = snapshot.publish(engine.as_ref(), &uc_committer(&update_table_client))?;
+
+    // THEN: accept commit 1's existing published file, publish commit 2, and read after cleanup.
+    std::fs::remove_dir_all(log_dir.join("_staged_commits"))?;
+    let scan = published.scan_builder().build()?;
+    let rows: usize = read_scan(&scan, engine as Arc<dyn Engine>)?
+        .iter()
+        .map(|batch| batch.num_rows())
+        .sum();
+    assert_eq!(rows, 200);
+    Ok(())
+}
+
+#[apply(test_all_txn_modes)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cannot_checkpoint_unpublished_snapshot(
+    helper: impl TransactionTestHelper,
+) -> Result<(), TestError> {
     let TestSetup {
         update_table_client,
         engine,
@@ -429,17 +645,21 @@ async fn test_cannot_checkpoint_unpublished_snapshot() -> Result<(), TestError> 
         ..
     } = setup().await?;
 
-    let snapshot = commit(&snapshot, &update_table_client, &engine)?;
+    let snapshot = commit(&helper, &snapshot, &update_table_client, &engine)?;
     let err = snapshot.checkpoint(&engine, None).unwrap_err();
     assert!(matches!(
         err,
-        delta_kernel::KernelError::UnpublishedVersion(1)
+        delta_kernel::Error::Kernel(delta_kernel::KernelError::UnpublishedVersion(1))
     ));
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_append_scan_back_and_incremental_read() -> Result<(), TestError> {
+async fn test_append_scan_back_and_incremental_read(
+    helper: impl TransactionTestHelper,
+) -> Result<(), TestError> {
+    let state = helper.new_state(None);
     let tmp = tempfile::tempdir()?;
     let table_uri = url::Url::from_directory_path(tmp.path()).map_err(|_| "invalid path")?;
 
@@ -461,10 +681,18 @@ async fn test_append_scan_back_and_incremental_read() -> Result<(), TestError> {
     };
 
     // v0 create: writes 000.json directly to storage, does not call the catalog.
-    create_table(table_uri.as_str(), schema, "delta-kernel-uc-test", true)
-        .with_table_properties(get_required_properties_for_disk(TABLE_ID))
-        .build(engine.as_ref(), Box::new(uc_committer(&client)))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        create_table(
+            table_uri.as_str(),
+            schema,
+            "delta-kernel-uc-test",
+            true, /* data_change */
+        )
+        .with_table_properties(get_required_properties_for_disk(TABLE_ID)),
+        engine.as_ref(),
+    )?;
+    helper
+        .commit(txn, engine.as_ref(), &uc_committer(&client), &state)?
         .unwrap_committed();
     client.create_table(TABLE_ID)?;
 
@@ -480,17 +708,18 @@ async fn test_append_scan_back_and_incremental_read() -> Result<(), TestError> {
     // v1 append: 3 rows.
     let id_col: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
     let val_col: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
-    insert_data_with(
+    let (result, _) = insert_data_with_in(
+        &helper,
         snap_v0,
         &engine,
         vec![id_col, val_col],
         Box::new(uc_committer(&client)),
         "WRITE",
-        true,
-        false,
+        true,  /* data_change */
+        false, /* is_blind_append */
     )
-    .await?
-    .unwrap_committed();
+    .await?;
+    result.unwrap_committed();
 
     let snap_v1 = build_snapshot(&client, &engine, &table_uri)?;
     assert_eq!(snap_v1.version(), 1);
@@ -517,17 +746,18 @@ async fn test_append_scan_back_and_incremental_read() -> Result<(), TestError> {
     // Append 2 rows. A scan at v2 should see 5 rows.
     let id_col: ArrayRef = Arc::new(Int32Array::from(vec![4, 5]));
     let val_col: ArrayRef = Arc::new(StringArray::from(vec!["d", "e"]));
-    insert_data_with(
+    let (result, _) = insert_data_with_in(
+        &helper,
         snap_v1,
         &engine,
         vec![id_col, val_col],
         Box::new(uc_committer(&client)),
         "WRITE",
-        true,
-        false,
+        true,  /* data_change */
+        false, /* is_blind_append */
     )
-    .await?
-    .unwrap_committed();
+    .await?;
+    result.unwrap_committed();
 
     let snap_v2 = build_snapshot(&client, &engine, &table_uri)?;
     assert_eq!(snap_v2.version(), 2);

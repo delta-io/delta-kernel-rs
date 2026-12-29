@@ -11,101 +11,163 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
-use crate::metrics::events::STORAGE_SPAN;
+use crate::metrics::{MetricId, StorageOp, emit_storage_span};
 use crate::utils::PhantomType;
 use crate::{FileMeta, KernelResultIterator};
 
-/// Counts items observed and emits a `"storage"` span on drop. The type parameter
-/// `T` selects whether bytes are counted: `Bytes` counts bytes, `FileMeta` does not.
-pub(crate) struct MetricsIterator<I, T> {
+/// Counts successfully read items until the consumer drops the iterator.
+pub(super) struct MetricsIterator<I, T: StorageItem> {
     inner: I,
-    name: &'static str,
+    operation_id: MetricId,
     start: Instant,
     num_files: u64,
     bytes_read: u64,
     _phantom: PhantomType<T>,
 }
 
-impl<I, T> MetricsIterator<I, T> {
-    pub(crate) fn new(inner: I, name: &'static str, start: Instant) -> Self {
+impl<I, T: StorageItem> MetricsIterator<I, T> {
+    pub(super) fn new(operation_id: MetricId, inner: I, start: Instant) -> Self {
         Self {
             inner,
-            name,
+            operation_id,
             start,
             num_files: 0,
             bytes_read: 0,
             _phantom: PhantomType::default(),
         }
     }
+}
 
-    fn record_file(&mut self) {
-        self.num_files += 1;
-    }
+impl<I, T: StorageItem> Iterator for MetricsIterator<I, T>
+where
+    I: KernelResultIterator<T>,
+{
+    type Item = I::Item;
 
-    fn record_bytes(&mut self, n: u64) {
-        self.num_files += 1;
-        self.bytes_read += n;
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.inner.next();
+        if let Some(Ok(ref value)) = item {
+            self.num_files += 1;
+            self.bytes_read += value.bytes_read();
+        }
+        item
     }
 }
 
-impl<I, T> Drop for MetricsIterator<I, T> {
+impl<I, T: StorageItem> Drop for MetricsIterator<I, T> {
     fn drop(&mut self) {
         emit_storage_span(
-            self.name,
+            self.operation_id,
             self.start.elapsed(),
-            self.num_files,
-            self.bytes_read,
+            T::operation(self.num_files, self.bytes_read),
         );
     }
 }
 
-/// Emit a one-shot `"storage"` span describing a completed operation. Use when the
-/// operation does not return an iterator (e.g. `copy_atomic`).
-pub(crate) fn emit_storage_span(
-    name: &'static str,
-    elapsed: std::time::Duration,
-    num_files: u64,
-    bytes_read: u64,
-) {
-    // Storage ops > 584 years (u64::MAX nanos) imply a bug, not a metric we care about.
-    let duration_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-    let _span = tracing::span!(
-        tracing::Level::INFO,
-        STORAGE_SPAN,
-        report = tracing::field::Empty,
-        name = name,
-        num_files = num_files,
-        bytes_read = bytes_read,
-        duration_ns = duration_ns,
-    );
+/// The item type determines which counters the storage iterator reports.
+pub(super) trait StorageItem {
+    fn bytes_read(&self) -> u64;
+    fn operation(num_files: u64, bytes_read: u64) -> StorageOp;
 }
 
-impl<I> Iterator for MetricsIterator<I, FileMeta>
-where
-    I: KernelResultIterator<FileMeta>,
-{
-    type Item = I::Item;
+impl StorageItem for FileMeta {
+    fn bytes_read(&self) -> u64 {
+        0
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
-        let item = self.inner.next();
-        if matches!(item, Some(Ok(_))) {
-            self.record_file();
-        }
-        item
+    fn operation(num_files: u64, _bytes_read: u64) -> StorageOp {
+        StorageOp::List { num_files }
     }
 }
 
-impl<I> Iterator for MetricsIterator<I, Bytes>
-where
-    I: KernelResultIterator<Bytes>,
-{
-    type Item = I::Item;
+impl StorageItem for Bytes {
+    fn bytes_read(&self) -> u64 {
+        self.len() as u64
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
-        let item = self.inner.next();
-        if let Some(Ok(ref bytes)) = item {
-            self.record_bytes(bytes.len() as u64);
+    fn operation(num_files: u64, bytes_read: u64) -> StorageOp {
+        StorageOp::Read {
+            num_files,
+            bytes_read,
         }
-        item
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rstest::rstest;
+
+    use super::*;
+    use crate::metrics::MetricEvent;
+    use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
+    use crate::{KernelError, KernelResult};
+
+    fn finish<I: Iterator>(mut iterator: I, exhaust: bool) {
+        assert!(iterator.next().is_some());
+        if exhaust {
+            while iterator.next().is_some() {}
+            assert!(iterator.next().is_none());
+        }
+    }
+
+    #[rstest]
+    fn storage_completion_retains_initial_operation_id(
+        #[values(false, true)] read: bool,
+        #[values(false, true)] exhaust: bool,
+        #[values(false, true)] other_thread: bool,
+    ) {
+        // GIVEN: list/read iterators whose middle item fails after one successful item.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let operation_id = MetricId::new();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let start = Instant::now();
+        let file = FileMeta {
+            location: url::Url::parse("memory:///file").unwrap(),
+            last_modified: 0,
+            size: 8,
+        };
+        let results = |value| [Ok(value), Err(KernelError::generic("read failed"))].into_iter();
+        let work = move || {
+            if read {
+                finish(
+                    MetricsIterator::<_, Bytes>::new(
+                        operation_id,
+                        results(Bytes::from_static(b"contents")),
+                        start,
+                    ),
+                    exhaust,
+                );
+            } else {
+                let values: std::array::IntoIter<KernelResult<FileMeta>, 2> =
+                    [Ok(file), Err(KernelError::generic("list failed"))].into_iter();
+                finish(
+                    MetricsIterator::<_, FileMeta>::new(operation_id, values, start),
+                    exhaust,
+                );
+            }
+        };
+        assert!(reporter.events().is_empty());
+
+        // WHEN: consumption and drop happen on the originating or another thread.
+        if other_thread {
+            std::thread::spawn(move || tracing::dispatcher::with_default(&dispatch, work))
+                .join()
+                .unwrap();
+        } else {
+            work();
+        }
+
+        // THEN: a failed item contributes no counts, and the completion preserves the initial ID.
+        let events = reporter.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].context().operation_id, operation_id);
+        match &events[0] {
+            MetricEvent::StorageReadCompleted(e) => assert_eq!((e.num_files, e.bytes_read), (1, 8)),
+            MetricEvent::StorageListCompleted(e) => assert_eq!(e.num_files, 1),
+            e => panic!("unexpected storage event: {e:?}"),
+        }
     }
 }

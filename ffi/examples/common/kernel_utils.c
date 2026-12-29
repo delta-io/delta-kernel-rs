@@ -339,6 +339,7 @@ void compile_snapshot_hint_abi(void)
     .metadata = metadata,
     .last_checkpoint = &last_checkpoint,
     .crc = &crc,
+    .checkpoint_type = { .tag = NoneFfiSelectedCheckpointType },
   };
   ExternResultHandleExclusiveSnapshotBuilder (*with_snapshot_hint)(
       HandleExclusiveSnapshotBuilder, const FfiSnapshotHint*) =
@@ -386,6 +387,19 @@ void print_load_type(SnapshotLoadType lt) {
   }
 }
 
+static void print_checkpoint_hint_outcome(CheckpointHintOutcome outcome) {
+  printf("  checkpoint_hint_outcome:");
+  switch (outcome) {
+  case CheckpointHintOutcomeNotEvaluated: printf(" NotEvaluated,\n"); break;
+  case CheckpointHintOutcomeUsedHint: printf(" UsedHint,\n"); break;
+  case CheckpointHintOutcomeUsedNewerCheckpoint: printf(" UsedNewerCheckpoint,\n"); break;
+  case CheckpointHintOutcomeUsedDifferentCheckpoint: printf(" UsedDifferentCheckpoint,\n"); break;
+  case CheckpointHintOutcomeRecovered: printf(" Recovered,\n"); break;
+  case CheckpointHintOutcomeRecoveryFailed: printf(" RecoveryFailed,\n"); break;
+  case CheckpointHintOutcomeUnknown: printf(" Unknown,\n"); break;
+  }
+}
+
 void print_log_segment_load_type(LogSegmentLoadType lt) {
   printf("  load_type:");
   switch (lt) {
@@ -400,16 +414,44 @@ void print_log_segment_load_type(LogSegmentLoadType lt) {
 #define PM_ID(s, f) print_metric_id(#f, (s).f)
 #define PM_U64(s, f)   printf("  " #f ": %" PRIu64 ",\n", (uint64_t)(s).f)
 #define PM_BOOL(s, f)  printf("  " #f ": %s,\n", (s).f ? "true" : "false")
-#define PM_SLICE(s, f) (s.f.len>0?printf("  " #f ": %.*s,\n", (int)(s).f.len, (s).f.ptr):printf("  " #f ": \"\",\n"))
+#define PM_SLICE(s, f) ((s).f.len>0?printf("  " #f ": %.*s,\n", (int)(s).f.len, (s).f.ptr):printf("  " #f ": \"\",\n"))
 
 // print out metrics as json(ish) objects
+static void print_bytes_written(const OptionalValueu64* size) {
+  if (size->tag == Someu64) {
+    printf("  bytes_written: %" PRIu64 ",\n", size->some);
+  } else {
+    printf("  bytes_written: null,\n");
+  }
+}
+
+static void print_optional_metric_string(const char* name,
+                                         const OptionalValueKernelStringSlice* value) {
+  if (value->tag == SomeKernelStringSlice) {
+    KernelStringSlice slice = value->some;
+    if (slice.len > 0) {
+      printf("  %s: %.*s,\n", name, (int)slice.len, slice.ptr);
+    } else {
+      printf("  %s: \"\",\n", name);
+    }
+  } else {
+    printf("  %s: null,\n", name);
+  }
+}
+
+static void print_metric_context(const MetricContext* ctx) {
+  PM_ID(*ctx, operation_id);
+  print_optional_metric_string("correlation_id", &ctx->correlation_id);
+  print_optional_metric_string("table_id", &ctx->table_id);
+  print_optional_metric_string("table_path", &ctx->table_path);
+}
+
 void print_metric(MetricEvent event) {
   switch (event.tag) {
   case MetricEventLogSegmentLoadSuccess:
     PM_START(LogSegmentLoadSuccess);
     LogSegmentLoadSuccess lsls = event.log_segment_load_success;
-    PM_ID(lsls, operation_id);
-    PM_SLICE(lsls, correlation_id);
+    print_metric_context(&lsls.ctx);
     print_table_type(lsls.table_type);
     print_log_segment_load_type(lsls.load_type);
     PM_U64(lsls, duration_ns);
@@ -424,18 +466,17 @@ void print_metric(MetricEvent event) {
   case MetricEventLogSegmentLoadFailure:
     PM_START(LogSegmentLoadFailure);
     LogSegmentLoadFailure lslf = event.log_segment_load_failure;
-    PM_ID(lslf, operation_id);
-    PM_SLICE(lslf, correlation_id);
+    print_metric_context(&lslf.ctx);
     print_table_type(lslf.table_type);
     print_log_segment_load_type(lslf.load_type);
+    PM_U64(lslf, duration_ns);
     PM_END;
     return;
 
   case MetricEventProtocolMetadataLoadSuccess:
     PM_START(ProtocolMetadataLoadSuccess);
     ProtocolMetadataLoadSuccess pmls = event.protocol_metadata_load_success;
-    PM_ID(pmls, operation_id);
-    PM_SLICE(pmls, correlation_id);
+    print_metric_context(&pmls.ctx);
     print_table_type(pmls.table_type);
     print_log_segment_load_type(pmls.load_type);
     PM_U64(pmls, duration_ns);
@@ -445,20 +486,20 @@ void print_metric(MetricEvent event) {
   case MetricEventProtocolMetadataLoadFailure:
     PM_START(ProtocolMetadataLoadFailure);
     ProtocolMetadataLoadFailure pmlf = event.protocol_metadata_load_failure;
-    PM_ID(pmlf, operation_id);
-    PM_SLICE(pmlf, correlation_id);
+    print_metric_context(&pmlf.ctx);
     print_table_type(pmlf.table_type);
     print_log_segment_load_type(pmlf.load_type);
+    PM_U64(pmlf, duration_ns);
     PM_END;
     return;
 
   case MetricEventSnapshotBuildSuccess:
     PM_START(SnapshotBuildSuccess);
     SnapshotBuildSuccess sbs = event.snapshot_build_success;
-    PM_ID(sbs, operation_id);
-    PM_SLICE(sbs, correlation_id);
+    print_metric_context(&sbs.ctx);
     print_table_type(sbs.table_type);
     print_load_type(sbs.load_type);
+    print_checkpoint_hint_outcome(sbs.checkpoint_hint_outcome);
     PM_U64(sbs, version);
     PM_U64(sbs, duration_ns);
     PM_END;
@@ -467,18 +508,18 @@ void print_metric(MetricEvent event) {
   case MetricEventSnapshotBuildFailure:
     PM_START(SnapshotBuildFailure);
     SnapshotBuildFailure slf = event.snapshot_build_failure;
-    PM_ID(slf, operation_id);
-    PM_SLICE(slf, correlation_id);
+    print_metric_context(&slf.ctx);
     print_table_type(slf.table_type);
     print_load_type(slf.load_type);
+    print_checkpoint_hint_outcome(slf.checkpoint_hint_outcome);
+    PM_U64(slf, duration_ns);
     PM_END;
     return;
 
   case MetricEventTransactionCommitSuccess:
     PM_START(TransactionCommitSuccess);
     TransactionCommitSuccess tcs = event.transaction_commit_success;
-    PM_ID(tcs, operation_id);
-    PM_SLICE(tcs, correlation_id);
+    print_metric_context(&tcs.ctx);
     print_table_type(tcs.table_type);
     PM_U64(tcs, commit_version);
     PM_U64(tcs, num_add_files);
@@ -498,8 +539,7 @@ void print_metric(MetricEvent event) {
   case MetricEventTransactionCommitFailure:
     PM_START(TransactionCommitFailure);
     TransactionCommitFailure tcf = event.transaction_commit_failure;
-    PM_ID(tcf, operation_id);
-    PM_SLICE(tcf, correlation_id);
+    print_metric_context(&tcf.ctx);
     print_table_type(tcf.table_type);
     printf("  reason:");
     switch (tcf.reason) {
@@ -513,6 +553,7 @@ void print_metric(MetricEvent event) {
   case MetricEventDomainMetadataLoadSuccess:
     PM_START(DomainMetadataLoadSuccess);
     DomainMetadataLoadSuccess dmls = event.domain_metadata_load_success;
+    print_metric_context(&dmls.ctx);
     PM_BOOL(dmls, from_cache);
     PM_U64(dmls, num_domains_returned);
     PM_U64(dmls, duration_ns);
@@ -521,12 +562,15 @@ void print_metric(MetricEvent event) {
 
   case MetricEventDomainMetadataLoadFailure:
     PM_START(DomainMetadataLoadFailure);
+    ReadFailure dmlf = event.domain_metadata_load_failure;
+    print_metric_context(&dmlf.ctx);
     PM_END;
     return;
 
   case MetricEventSetTransactionLoadSuccess:
     PM_START(SetTransactionLoadSuccess);
     SetTransactionLoadSuccess stls = event.set_transaction_load_success;
+    print_metric_context(&stls.ctx);
     PM_BOOL(stls, from_cache);
     PM_BOOL(stls, found);
     PM_U64(stls, duration_ns);
@@ -535,12 +579,14 @@ void print_metric(MetricEvent event) {
 
   case MetricEventSetTransactionLoadFailure:
     PM_START(SetTransactionLoadFailure);
+    print_metric_context(&event.set_transaction_load_failure.ctx);
     PM_END;
     return;
 
   case MetricEventCrcReadSuccess:
     PM_START(CrcReadSuccess);
     CrcReadSuccess crs = event.crc_read_success;
+    print_metric_context(&crs.ctx);
     PM_U64(crs, bytes_read);
     PM_U64(crs, duration_ns);
     PM_END;
@@ -548,12 +594,74 @@ void print_metric(MetricEvent event) {
 
   case MetricEventCrcReadFailure:
     PM_START(CrcReadFailure);
+    CrcReadFailure crf = event.crc_read_failure;
+    print_metric_context(&crf.ctx);
+    printf("  reason:");
+    switch (crf.reason) {
+    case CrcReadFailureReasonNotFound: printf(" NotFound,\n"); break;
+    case CrcReadFailureReasonEmpty: printf(" Empty,\n"); break;
+    case CrcReadFailureReasonParsing: printf(" Parsing,\n"); break;
+    case CrcReadFailureReasonError: printf(" Error,\n"); break;
+    case CrcReadFailureReasonCancelled: printf(" Cancelled,\n"); break;
+    }
+    PM_END;
+    return;
+
+  case MetricEventCheckpointWriteSuccess:
+    PM_START(CheckpointWriteSuccess);
+    CheckpointWriteSuccess cps = event.checkpoint_write_success;
+    print_metric_context(&cps.ctx);
+    PM_U64(cps, version);
+    printf("  outcome: %d,\n", cps.outcome.tag);
+    PM_U64(cps, mode);
+    PM_U64(cps, duration_ns);
+    PM_U64(cps.processing_stats, log_tail_input_duration_ns);
+    PM_U64(cps.processing_stats, checkpoint_input_duration_ns);
+    PM_U64(cps.processing_stats, reconciliation_duration_ns);
+    PM_U64(cps.processing_stats, stats_transform_duration_ns);
+    PM_U64(cps.processing_stats, output_preparation_duration_ns);
+    PM_U64(cps.processing_stats, num_actions_from_log_tail);
+    PM_U64(cps.processing_stats, num_actions_from_checkpoint);
+    PM_U64(cps.output_stats, parquet_write_duration_ns);
+    PM_U64(cps.output_stats, verification_duration_ns);
+    PM_U64(cps.output_stats, bytes_written);
+    PM_U64(cps.output_stats, num_sidecars_written);
+    if (cps.outcome.tag == CheckpointWriteOutcomeWritten) {
+      CheckpointWriteStats stats = cps.outcome.written.stats;
+      PM_U64(stats, size_in_bytes);
+      PM_U64(stats, num_add_files);
+      PM_U64(stats, num_remove_files);
+      PM_U64(stats, num_actions);
+      PM_U64(stats, num_sidecars);
+    }
+    PM_END;
+    return;
+
+  case MetricEventCheckpointWriteFailure:
+    PM_START(CheckpointWriteFailure);
+    CheckpointWriteFailure cpf = event.checkpoint_write_failure;
+    print_metric_context(&cpf.ctx);
+    PM_U64(cpf, version);
+    PM_U64(cpf, mode);
+    PM_U64(cpf, duration_ns);
+    PM_U64(cpf.processing_stats, log_tail_input_duration_ns);
+    PM_U64(cpf.processing_stats, checkpoint_input_duration_ns);
+    PM_U64(cpf.processing_stats, reconciliation_duration_ns);
+    PM_U64(cpf.processing_stats, stats_transform_duration_ns);
+    PM_U64(cpf.processing_stats, output_preparation_duration_ns);
+    PM_U64(cpf.processing_stats, num_actions_from_log_tail);
+    PM_U64(cpf.processing_stats, num_actions_from_checkpoint);
+    PM_U64(cpf.output_stats, parquet_write_duration_ns);
+    PM_U64(cpf.output_stats, verification_duration_ns);
+    PM_U64(cpf.output_stats, bytes_written);
+    PM_U64(cpf.output_stats, num_sidecars_written);
     PM_END;
     return;
 
   case MetricEventJsonReadCompleted:
     PM_START(MetricEventJsonReadCompleted);
     JsonReadCompleted jrc = event.json_read_completed;
+    print_metric_context(&jrc.ctx);
     PM_U64(jrc, num_files);
     PM_U64(jrc, bytes_read);
     PM_END;
@@ -562,23 +670,35 @@ void print_metric(MetricEvent event) {
   case MetricEventParquetReadCompleted:
     PM_START(MetricEventParquetReadCompleted);
     ParquetReadCompleted prc = event.parquet_read_completed;
+    print_metric_context(&prc.ctx);
     PM_U64(prc, num_files);
     PM_U64(prc, bytes_read);
+    PM_END;
+    return;
+
+  case MetricEventJsonWriteCompleted:
+    PM_START(MetricEventJsonWriteCompleted);
+    JsonWriteCompleted jwc = event.json_write_completed;
+    print_metric_context(&jwc.ctx);
+    PM_U64(jwc, duration_ns);
+    print_bytes_written(&jwc.bytes_written);
+    PM_END;
+    return;
+
+  case MetricEventParquetWriteCompleted:
+    PM_START(MetricEventParquetWriteCompleted);
+    ParquetWriteCompleted pwc = event.parquet_write_completed;
+    print_metric_context(&pwc.ctx);
+    PM_U64(pwc, duration_ns);
+    print_bytes_written(&pwc.bytes_written);
     PM_END;
     return;
 
   case MetricEventScanMetadataCompleted:
     PM_START(ScanMetadataCompleted);
     ScanMetadataCompleted smc = event.scan_metadata_completed;
-    PM_ID(smc, operation_id);
-    PM_SLICE(smc, correlation_id);
+    print_metric_context(&smc.ctx);
     print_table_type(smc.table_type);
-    printf("  scan_type:");
-    switch (smc.scan_type) {
-    case ScanTypeSequentialPhase: printf(" Sequential Phase,\n"); break;
-    case ScanTypeParallelPhase: printf(" Parallel Phase,\n"); break;
-    case ScanTypeFull: printf(" Full,\n"); break;
-    }
     PM_U64(smc, duration_ns);
     PM_U64(smc, num_add_files_seen);
     PM_U64(smc, num_add_files_seen_from_delta_files);
@@ -597,6 +717,7 @@ void print_metric(MetricEvent event) {
   case MetricEventStorageListCompleted:
     PM_START(MetricEventStorageListCompleted);
     StorageListCompleted slc = event.storage_list_completed;
+    print_metric_context(&slc.ctx);
     PM_U64(slc, duration_ns);
     PM_U64(slc, num_files);
     PM_END;
@@ -605,6 +726,7 @@ void print_metric(MetricEvent event) {
   case MetricEventStorageReadCompleted:
     PM_START(MetricEventStorageReadCompleted);
     StorageReadCompleted src = event.storage_read_completed;
+    print_metric_context(&src.ctx);
     PM_U64(src, duration_ns);
     PM_U64(src, num_files);
     PM_U64(src, bytes_read);
@@ -614,7 +736,52 @@ void print_metric(MetricEvent event) {
   case MetricEventStorageCopyCompleted:
     PM_START(MetricEventStorageCopyCompleted);
     StorageCopyCompleted scc = event.storage_copy_completed;
+    print_metric_context(&scc.ctx);
     PM_U64(scc, duration_ns);
+    PM_END;
+    return;
+
+  case MetricEventStorageHeadCompleted:
+    PM_START(MetricEventStorageHeadCompleted);
+    StorageHeadCompleted shc = event.storage_head_completed;
+    print_metric_context(&shc.ctx);
+    PM_U64(shc, duration_ns);
+    PM_BOOL(shc, success);
+    PM_END;
+    return;
+
+  case MetricEventStoragePutCompleted:
+    PM_START(MetricEventStoragePutCompleted);
+    StoragePutCompleted spc = event.storage_put_completed;
+    print_metric_context(&spc.ctx);
+    PM_U64(spc, duration_ns);
+    PM_BOOL(spc, success);
+    PM_U64(spc, payload_bytes);
+    PM_END;
+    return;
+
+  case MetricEventStorageDeleteCompleted:
+    PM_START(MetricEventStorageDeleteCompleted);
+    StorageDeleteCompleted sdc = event.storage_delete_completed;
+    print_metric_context(&sdc.ctx);
+    PM_U64(sdc, duration_ns);
+    PM_BOOL(sdc, success);
+    PM_END;
+    return;
+
+  case MetricEventLastCheckpointReadCompleted:
+    PM_START(LastCheckpointReadCompleted);
+    LastCheckpointReadCompleted hint = event.last_checkpoint_read_completed;
+    print_metric_context(&hint.ctx);
+    printf("  outcome:");
+    switch (hint.outcome) {
+    case LastCheckpointReadOutcomeSuccess: printf(" Success,\n"); break;
+    case LastCheckpointReadOutcomeNotFound: printf(" NotFound,\n"); break;
+    case LastCheckpointReadOutcomeInvalid: printf(" Invalid,\n"); break;
+    case LastCheckpointReadOutcomeError: printf(" Error,\n"); break;
+    case LastCheckpointReadOutcomeUnknown: printf(" Unknown,\n"); break;
+    }
+    PM_U64(hint, duration_ns);
     PM_END;
     return;
 

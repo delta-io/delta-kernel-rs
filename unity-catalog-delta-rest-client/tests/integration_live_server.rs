@@ -10,7 +10,7 @@
 #![cfg(feature = "integration-test")]
 
 use unity_catalog_delta_client_api::{CreateStagingTableRequest, Operation};
-use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient};
+use unity_catalog_delta_rest_client::{ClientConfig, LoadTableClient, UCDeltaTableClient};
 
 /// Reads the server URL + token from the environment, or `None` to skip the test.
 fn server_env() -> Option<(String, String)> {

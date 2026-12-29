@@ -11,7 +11,7 @@ use crate::{FileMeta, FileSize, KernelError, KernelResult, Version};
 ///
 /// Today, a `LogPath` is a file in the `_delta_log` directory of a Delta table; in the future,
 /// this will expand to support providing inline data in the log path itself.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogPath(ParsedLogPath);
 
 impl From<LogPath> for ParsedLogPath {
@@ -118,6 +118,14 @@ impl LogPath {
     /// '%', or does not remain the final path segment after URL resolution.
     pub fn staged_commit_url(table_root: Url, filename: &str) -> KernelResult<Url> {
         Self::log_file_url(table_root, STAGED_COMMITS_DIR, filename)
+    }
+
+    pub(crate) fn version(&self) -> Version {
+        self.0.version
+    }
+
+    pub(crate) fn file_meta(&self) -> &FileMeta {
+        &self.0.location
     }
 
     /// Resolve the bare `filename` in `subdir` (empty, or ending with '/') of the table's

@@ -288,7 +288,9 @@ fn expected_error_matches(expected: &ExpectedError, actual: &KernelError) -> boo
         ) => message == "Only non-negative snapshot versions are supported",
         (
             "DELTA_VERSIONS_NOT_CONTIGUOUS" | "DELTA_VERSIONS_NOT_CONTIGUOUS.GENERIC",
-            KernelError::LogTailVersionsNotContiguous { .. } | KernelError::MissingVersion(_),
+            KernelError::LogTailVersionsNotContiguous { .. }
+            | KernelError::CommitVersionGap { .. }
+            | KernelError::MissingVersion(_),
         ) => true,
         ("ColumnMappingUnsupportedException", KernelError::InvalidColumnMappingMode(_)) => true,
         ("COLUMN_ALREADY_EXISTS", KernelError::Schema(message)) => {
@@ -351,6 +353,18 @@ fn delta_error_matches(expected_code: &str, actual: &DeltaError) -> bool {
         (
             "DELTA_TABLE_NOT_FOUND" | "DELTA_MISSING_TRANSACTION_LOG",
             DeltaErrorCondition::DeltaPathDoesNotExist,
+        ) => true,
+        // TODO(#3421): Reconcile the workload's .GENERIC suffix with the unsuffixed catalog
+        // condition so this compatibility alias can be removed.
+        (
+            "DELTA_VERSIONS_NOT_CONTIGUOUS.GENERIC",
+            DeltaErrorCondition::DeltaVersionsNotContiguous,
+        ) => true,
+        // TODO(#3421): Reconcile Spark's duplicate-column condition with Kernel's persisted-schema
+        // condition so this compatibility alias can be removed.
+        (
+            "COLUMN_ALREADY_EXISTS",
+            DeltaErrorCondition::DeltaDuplicateColumnsFoundExistingSchema,
         ) => true,
         (code, _) => code == actual.name(),
     }
@@ -581,7 +595,9 @@ mod tests {
 
     #[test]
     fn protocol_error_categories_do_not_overlap() {
-        let invalid_version = KernelError::unsupported("Unsupported minimum reader version 4");
+        let invalid_version = KernelError::unsupported(
+            "Unsupported minimum reader version 4 (table minimum writer version 2)",
+        );
         assert!(expected_error_matches(
             &expected_error("DELTA_INVALID_PROTOCOL_VERSION"),
             &invalid_version
@@ -627,10 +643,18 @@ mod tests {
     }
 
     #[test]
-    fn versions_not_contiguous_accepts_missing_version() {
+    fn versions_not_contiguous_accepts_commit_coverage_errors() {
+        let expected = expected_error("DELTA_VERSIONS_NOT_CONTIGUOUS");
         assert!(expected_error_matches(
-            &expected_error("DELTA_VERSIONS_NOT_CONTIGUOUS"),
+            &expected,
             &KernelError::MissingVersion(2)
+        ));
+        assert!(expected_error_matches(
+            &expected,
+            &KernelError::CommitVersionGap {
+                expected: 2,
+                observed: 4
+            }
         ));
     }
 
@@ -652,6 +676,35 @@ mod tests {
             &KernelError::generic(
                 "Cannot determine types for: Identifier(nonExistentCol) and Value(1)"
             )
+        ));
+    }
+
+    #[test]
+    fn truncated_log_requires_its_own_condition() {
+        let error = DeltaError::for_test(
+            DeltaErrorCondition::DeltaTruncatedTransactionLog,
+            &[
+                "memory:///_delta_log/00000000000000000005.json",
+                "7",
+                "delta.logRetentionDuration",
+                "unknown",
+                "delta.checkpointRetentionDuration",
+                "unknown",
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(delta_error_matches(
+            "DELTA_TRUNCATED_TRANSACTION_LOG",
+            &error
+        ));
+        assert!(!delta_error_matches("DELTA_LOG_FILE_NOT_FOUND", &error));
+        assert!(!delta_error_matches("DELTA_PATH_DOES_NOT_EXIST", &error));
+
+        let missing_file = DeltaError::log_file_not_found(7, 4, "memory:///_delta_log/", None);
+        assert!(!delta_error_matches(
+            "DELTA_TRUNCATED_TRANSACTION_LOG",
+            &missing_file
         ));
     }
 

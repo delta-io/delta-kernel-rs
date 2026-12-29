@@ -1,7 +1,37 @@
-//! Error helpers for UC operations. Centralizes error message construction to keep validation
-//! logic concise.
+//! Error classification and diagnostics for UC operations.
 
-use delta_kernel::KernelError as DeltaError;
+use delta_kernel::{Error, KernelError as DeltaError};
+use unity_catalog_delta_client_api::Error as ClientError;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CatalogError {
+    #[error("UC commit-history read failed: {0}")]
+    Request(#[from] ClientError),
+    #[error(
+        "Catalog commit-history response identifies a different table: expected \
+         '{expected_table_id}' but found '{actual_table_id}'"
+    )]
+    TableIdMismatch {
+        expected_table_id: String,
+        actual_table_id: String,
+    },
+    #[error("Catalog table-load response omitted latest-table-version")]
+    MissingLatestVersion,
+}
+
+impl From<CatalogError> for Error {
+    fn from(error: CatalogError) -> Self {
+        match error {
+            CatalogError::Request(ClientError::UnsupportedOperation(message)) => {
+                DeltaError::unsupported(message).into()
+            }
+            error => DeltaError::CatalogError {
+                source: Box::new(error),
+            }
+            .into(),
+        }
+    }
+}
 
 pub(crate) fn missing_feature(feature: &str) -> DeltaError {
     DeltaError::generic(format!(

@@ -4,6 +4,7 @@ use delta_kernel::{KernelResult, Snapshot};
 
 use crate::error::ExternResult;
 use crate::handle::Handle;
+use crate::panic::catch_panic;
 use crate::transaction::ExclusiveUpdateTableTransactionBuilder;
 use crate::{
     ExternEngine, IntoExternResult, KernelStringSlice, OptionalValue, SharedExternEngine,
@@ -27,11 +28,13 @@ pub unsafe extern "C" fn update_table_txn_builder_with_transaction_id(
     version: i64,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
-    let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    let app_id_res: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&app_id) };
-    let result =
-        app_id_res.map(|app_id| Box::new(builder.with_transaction_id(app_id, version)).into());
+    let result = catch_panic(|| {
+        let builder = unsafe { *builder.into_inner() };
+        let app_id_res: KernelResult<String> =
+            unsafe { TryFromStringSlice::try_from_slice(&app_id) };
+        app_id_res.map(|app_id| Box::new(builder.with_transaction_id(app_id, version)).into())
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -49,11 +52,13 @@ pub unsafe extern "C" fn get_app_id_version(
     app_id: KernelStringSlice,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<OptionalValue<i64>> {
-    let snapshot = unsafe { snapshot.clone_as_arc() };
     let engine = unsafe { engine.as_ref() };
-    let app_id_res = unsafe { String::try_from_slice(&app_id) };
+    let result = catch_panic(|| {
+        let snapshot = unsafe { snapshot.clone_as_arc() };
+        let app_id_res = unsafe { String::try_from_slice(&app_id) };
 
-    let result = get_app_id_version_impl(snapshot, app_id_res, engine).map(OptionalValue::from);
+        get_app_id_version_impl(snapshot, app_id_res, engine).map(OptionalValue::from)
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 

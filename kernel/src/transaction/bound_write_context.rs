@@ -8,6 +8,7 @@ use url::Url;
 use super::WriteState;
 use crate::actions::deletion_vector::DeletionVectorPath;
 use crate::expressions::{ColumnName, ExpressionRef};
+use crate::file_uri::{ReferencedFilePath, new_referenced_file_path};
 use crate::partition::hive::build_partition_path;
 use crate::path_encoding::uri_encode_path;
 use crate::schema::SchemaRef;
@@ -27,11 +28,11 @@ use crate::{KernelError, KernelResult};
 ///   everything (transform, write, partition metadata).
 /// - **Arrow-based custom engines**: write parquet yourself, then call `build_add_file_metadata`
 ///   with the resulting `DataFileMetadata` and this `BoundWriteContext` to produce the Add action
-///   `EngineData` for [`Transaction::add_files`].
+///   `EngineData` for [`Transaction::stage_file_additions`].
 /// - **Fully custom (non-Arrow) engines**: use [`physical_partition_values`] to build the
 ///   `partitionValues` map in Add actions directly.
 ///
-/// [`Transaction::add_files`]: super::Transaction::add_files
+/// [`Transaction::stage_file_additions`]: super::Transaction::stage_file_additions
 /// [`physical_partition_values`]: BoundWriteContext::physical_partition_values
 /// [`BoundWriteContextBuilder::build`]: super::BoundWriteContextBuilder::build
 /// [`with_partition_values`]: super::BoundWriteContextBuilder::with_partition_values
@@ -57,15 +58,20 @@ impl BoundWriteContext {
         &self.write_state.table_root
     }
 
-    /// Returns the recommended directory URL for writing Parquet data files. Connectors
-    /// should write files as `<write_dir>/<uuid>.parquet`. Not strictly required (data files
-    /// can live anywhere under the table root), but produces the conventional layout.
+    /// Generates the recommended directory URL for a Parquet data file without creating it.
+    ///
+    /// Connectors can write `<uuid>.parquet` in the returned directory to follow the conventional
+    /// table layout. If column mapping is enabled or `delta.randomizeFilePrefixes` is true, each
+    /// call chooses a random alphanumeric prefix under the table root. `delta.randomPrefixLength`
+    /// sets its length. Partition values remain in `add.partitionValues`.
+    ///
+    /// With column mapping and random prefixes disabled, this returns the Hive-style partition
+    /// directory for partitioned tables and the table root for unpartitioned tables.
     ///
     /// # The returned URL is URI-encoded
     ///
-    /// For CM=none partitioned tables, the Hive-escaped partition prefix is double-encoded
-    /// in the URL (e.g. `%3A` appears as `%253A`). Concrete examples for a single STRING
-    /// partition column `p`:
+    /// A Hive-style partition directory is URI-encoded after Hive escaping, so `%3A` appears as
+    /// `%253A` in the URL. Examples for a single STRING partition column `p`:
     ///
     /// ```text
     /// partition value  |  encoded path prefix       |  URI-decoded (filesystem path)
@@ -94,28 +100,9 @@ impl BoundWriteContext {
     ///
     /// `DefaultEngine::write_parquet` handles both steps automatically via `object_store`
     /// and `build_add_file_metadata`.
-    ///
-    /// # Layout
-    ///
-    /// A random alphanumeric prefix is emitted whenever column mapping is on or the
-    /// `delta.randomizeFilePrefixes` table property is true. The prefix length is
-    /// controlled by `delta.randomPrefixLength`. When a random prefix is used on a
-    /// partitioned table, Hive-style path components are suppressed; the partition
-    /// values are still recorded in `add.partitionValues`.
-    ///
-    /// ```text
-    ///                            | randomize=false                     | randomize=true
-    /// ---------------------------|-------------------------------------|--------------------------------
-    /// CM=None,  unpartitioned    | <table_root>/<uuid>.parquet         | <table_root>/<prefix>/<uuid>.parquet
-    /// CM=None,  partitioned      | <table_root>/col=val/.../<uuid>.pq  | <table_root>/<prefix>/<uuid>.parquet
-    /// CM=Id/Name, any            | <table_root>/<prefix>/<uuid>.parquet| <table_root>/<prefix>/<uuid>.parquet
-    /// ```
-    ///
-    /// Each call generates a fresh prefix. The alphanumeric charset is RFC 3986
-    /// unreserved, so the prefix is URI-safe at any length.
     // TODO(#2436): revisit this API shape. Returning a `Url` forces callers to URI-decode
     // before filesystem writes and keep it encoded for `add.path`, which is unintuitive.
-    pub fn write_dir(&self) -> Url {
+    pub fn generate_write_dir(&self) -> Url {
         let mut url = self.write_state.table_root.clone();
         // A random prefix is used when column mapping is on (to avoid leaking physical
         // UUID column names into paths) or when `delta.randomizeFilePrefixes` is set (to
@@ -264,6 +251,38 @@ impl BoundWriteContext {
     pub fn new_deletion_vector_path(&self, random_prefix: String) -> DeletionVectorPath {
         DeletionVectorPath::new(self.write_state.table_root.clone(), random_prefix)
     }
+
+    /// Returns a new, unique location for a file that a `file` value will reference.
+    ///
+    /// The file is named with a new UUID, followed by `.<extension>` when `extension` is set, and
+    /// placed at the table's write location: `_files` under the table root, or the location set
+    /// by the internal `delta.fileType.writeLocation` table property. Write the bytes to
+    /// [`ReferencedFilePath::location`] and store [`ReferencedFilePath::uri`] in the value's
+    /// `uri`: relative to the table root under `_files`, absolute outside the table root.
+    ///
+    /// Write each file once to the returned location without overwriting an existing file. Once a
+    /// committed `uri` references it, do not modify or replace the file.
+    /// Kernel does not write or track the file; keeping it is up to the connector or the system
+    /// that owns the write location.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `delta.fileType.writeLocation` is invalid or unsupported: it must be a
+    /// table-root-relative path under `_files` (for example `_files/<prefix>`) or an absolute URI
+    /// outside the table root, and a writer must not write files at any other value. Also returns
+    /// an error if `extension` is empty or has a character other than an ASCII letter, digit, `-`,
+    /// `_` or `.`. This extension rule is kernel's: the protocol doesn't prescribe a format for
+    /// file names.
+    pub fn new_referenced_file_path(
+        &self,
+        extension: Option<&str>,
+    ) -> KernelResult<ReferencedFilePath> {
+        new_referenced_file_path(
+            &self.write_state.table_root,
+            self.write_state.file_type_write_location.as_deref(),
+            extension,
+        )
+    }
 }
 
 /// Generates a random alphanumeric prefix of the given length for data file directory paths.
@@ -312,6 +331,7 @@ mod tests {
             randomize_file_prefixes,
             random_prefix_length: NonZero::new(random_prefix_length)
                 .expect("test prefix length must be > 0"),
+            file_type_write_location: None,
         });
         BoundWriteContext {
             write_state,
@@ -324,7 +344,7 @@ mod tests {
 
     /// Tests the cross product of ColumnMappingMode x partitioned/unpartitioned.
     #[rstest]
-    fn test_write_dir_structure(
+    fn test_generate_write_dir_structure(
         #[values(
             ColumnMappingMode::None,
             ColumnMappingMode::Name,
@@ -345,7 +365,7 @@ mod tests {
             (vec![], HashMap::new())
         };
         let wc = make_write_context(cm_mode, cols, pvs, false, 2);
-        let path = wc.write_dir().path().to_string();
+        let path = wc.generate_write_dir().path().to_string();
 
         match cm_mode {
             ColumnMappingMode::None if !is_partitioned => {
@@ -384,11 +404,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_write_dir_cm_on_generates_different_prefixes_per_call() {
-        let wc = make_write_context(ColumnMappingMode::Name, vec![], HashMap::new(), false, 2);
-        let dirs: Vec<String> = (0..20).map(|_| wc.write_dir().path().to_string()).collect();
-        let unique: HashSet<_> = dirs.iter().collect();
+    #[rstest]
+    #[case::column_mapping(ColumnMappingMode::Name, false)]
+    #[case::randomize_file_prefixes(ColumnMappingMode::None, true)]
+    fn test_generate_write_dir_chooses_a_random_prefix_per_call(
+        #[case] cm_mode: ColumnMappingMode,
+        #[case] randomize: bool,
+    ) {
+        let wc = make_write_context(cm_mode, vec![], HashMap::new(), randomize, 2);
+        let unique: HashSet<_> = (0..20).map(|_| wc.generate_write_dir()).collect();
         assert!(
             unique.len() > 1,
             "20 calls should produce at least 2 distinct prefixes"
@@ -396,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn test_write_dir_cm_off_partitioned_null_value_uses_hive_default() {
+    fn test_generate_write_dir_cm_off_partitioned_null_value_uses_hive_default() {
         let wc = make_write_context(
             ColumnMappingMode::None,
             vec!["region".into()],
@@ -404,14 +428,14 @@ mod tests {
             false,
             2,
         );
-        let path = wc.write_dir().path().to_string();
+        let path = wc.generate_write_dir().path().to_string();
         assert!(
             path.contains("__HIVE_DEFAULT_PARTITION__"),
             "null partition value should use HIVE_DEFAULT_PARTITION, got: {path}"
         );
     }
 
-    /// CM=None + partitioned: `write_dir` applies URI encoding on top of Hive escaping, so
+    /// CM=None + partitioned: `generate_write_dir` applies URI encoding on top of Hive escaping, so
     /// a Hive `%XX` sequence in the suffix comes out as `%25XX` in the URL path. Guards
     /// against a refactor that drops the URI layer; such a regression would silently leave
     /// the previous Hive-only layout, which every other Delta writer misreads.
@@ -419,7 +443,7 @@ mod tests {
     #[case::colon("p", "2025-03-31T15:30:00Z", "/table/p=2025-03-31T15%253A30%253A00Z/")]
     #[case::slash("region", "US/East", "/table/region=US%252FEast/")]
     #[case::percent_literal("col", "100%", "/table/col=100%2525/")]
-    fn test_write_dir_cm_off_partitioned_double_encodes_hive_output(
+    fn test_generate_write_dir_cm_off_partitioned_double_encodes_hive_output(
         #[case] col: &str,
         #[case] value: &str,
         #[case] expected_path: &str,
@@ -431,18 +455,18 @@ mod tests {
             false,
             2,
         );
-        assert_eq!(wc.write_dir().path(), expected_path);
+        assert_eq!(wc.generate_write_dir().path(), expected_path);
     }
 
-    /// CM=Id/Name: `write_dir` emits the random prefix verbatim into the URL path. The
+    /// CM=Id/Name: `generate_write_dir` emits the random prefix verbatim into the URL path. The
     /// prefix charset is guarded by `test_random_alphanumeric_prefix_format`; this test
     /// just checks that the CM-on arm doesn't introduce a `%` or mangle the prefix.
     #[rstest]
     #[case::name_mode(ColumnMappingMode::Name)]
     #[case::id_mode(ColumnMappingMode::Id)]
-    fn test_write_dir_cm_on_prefix_is_uri_safe(#[case] cm_mode: ColumnMappingMode) {
+    fn test_generate_write_dir_cm_on_prefix_is_uri_safe(#[case] cm_mode: ColumnMappingMode) {
         let wc = make_write_context(cm_mode, vec!["p".into()], HashMap::new(), false, 2);
-        let path = wc.write_dir().path().to_string();
+        let path = wc.generate_write_dir().path().to_string();
         assert!(
             !path.contains('%'),
             "CM-on path must not contain '%': {path}"
@@ -476,10 +500,9 @@ mod tests {
     }
 
     /// When CM is off and `randomizeFilePrefixes=true`, the random prefix replaces the
-    /// Hive-style path on disk for partitioned tables. Combined with the existing CM-on
-    /// behavior, this covers the full matrix described in the `write_dir` doc comment.
+    /// Hive-style path on disk for partitioned tables.
     #[rstest]
-    fn test_write_dir_with_randomize_property(
+    fn test_generate_write_dir_with_randomize_property(
         #[values(
             ColumnMappingMode::None,
             ColumnMappingMode::Name,
@@ -498,7 +521,7 @@ mod tests {
             (vec![], HashMap::new())
         };
         let wc = make_write_context(cm_mode, cols, pvs, randomize, 2);
-        let path = wc.write_dir().path().to_string();
+        let path = wc.generate_write_dir().path().to_string();
 
         let should_prefix = cm_mode != ColumnMappingMode::None || randomize;
         if should_prefix {
@@ -532,13 +555,13 @@ mod tests {
     #[case::randomize_short(ColumnMappingMode::None, true, 1)]
     #[case::randomize_default(ColumnMappingMode::None, true, 2)]
     #[case::randomize_long(ColumnMappingMode::None, true, 16)]
-    fn test_write_dir_random_prefix_length_property(
+    fn test_generate_write_dir_random_prefix_length_property(
         #[case] cm_mode: ColumnMappingMode,
         #[case] randomize: bool,
         #[case] prefix_len: usize,
     ) {
         let wc = make_write_context(cm_mode, vec![], HashMap::new(), randomize, prefix_len);
-        let path = wc.write_dir().path().to_string();
+        let path = wc.generate_write_dir().path().to_string();
         let prefix = path
             .strip_prefix("/table/")
             .unwrap()
@@ -559,7 +582,7 @@ mod tests {
     /// prefix replaces the Hive-style path on disk. Partition values are still recorded in
     /// `add.partitionValues`; this test only checks the on-disk layout.
     #[test]
-    fn test_write_dir_cm_off_randomize_suppresses_hive() {
+    fn test_generate_write_dir_cm_off_randomize_suppresses_hive() {
         let wc = make_write_context(
             ColumnMappingMode::None,
             vec!["year".into(), "month".into()],
@@ -570,7 +593,7 @@ mod tests {
             true,
             2,
         );
-        let path = wc.write_dir().path().to_string();
+        let path = wc.generate_write_dir().path().to_string();
         assert!(
             !path.contains('='),
             "randomize=true should suppress Hive dirs, got: {path}"

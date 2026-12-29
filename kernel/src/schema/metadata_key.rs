@@ -129,8 +129,12 @@ impl Display for MetadataKey {
     }
 }
 
+/// The Spark existence-default annotation: the value that existing data files read for a column
+/// they do not contain. [`ColumnMetadataKey`] does not include it.
+pub(crate) const EXISTS_DEFAULT: &str = "EXISTS_DEFAULT";
+
 // Spark column-comment and existence-default keys supplement ColumnMetadataKey.
-const EXTRA_KNOWN_KEYS: &[&str] = &["comment", "EXISTS_DEFAULT"];
+const EXTRA_KNOWN_KEYS: &[&str] = &["comment", EXISTS_DEFAULT];
 
 fn known_key(key: &str) -> Option<&'static str> {
     EXTRA_KNOWN_KEYS

@@ -4,18 +4,20 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use tracing::{Level, debug, enabled, warn};
+use tracing::{Level, debug, enabled, trace};
 use url::Url;
 
 use crate::actions::NULL_COUNT;
 use crate::expressions::ColumnName;
 use crate::scan::field_classifiers::TransformFieldClassifier;
 use crate::scan::transform_spec::{FieldTransformSpec, TransformSpec};
-use crate::scan::{PartitionValuesOptions, PhysicalPredicate, StatsOptions, StructStats};
+use crate::scan::{
+    PartitionValuesOptions, PhysicalPredicate, StatsOptions, StructStats, column_lookup_error,
+};
 use crate::schema::{DataType, MetadataColumnSpec, SchemaRef, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{ColumnMappingMode, TableFeature, get_any_level_column_physical_name};
-use crate::{KernelError, KernelResult, PredicateRef, StructField};
+use crate::{Error, KernelError, KernelResult, PredicateRef, Result, StructField};
 
 /// Resolved physical statistics schemas for a scan.
 ///
@@ -26,7 +28,7 @@ use crate::{KernelError, KernelResult, PredicateRef, StructField};
 /// predicate. `output` excludes predicate-only fields. For example, when the consumer requests
 /// `name` stats and the predicate is `id > 400`, `read` contains `id` and `name`, while `output`
 /// contains only `name`.
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct ResolvedPhysicalStatsSchemas {
     /// Schema Kernel reads and parses before data skipping.
     read: SchemaRef,
@@ -121,16 +123,10 @@ pub(crate) struct StateInfo {
     /// Physical leaf paths eligible for data skipping.
     ///
     /// This combines the table's indexed columns with caller-requested columns and gates which
-    /// predicate references may use stats. It can be broader than
-    /// [`Self::requested_physical_stats_columns`], which preserves the caller's selection for
-    /// `stats_parsed` output.
+    /// predicate references may use stats. It can be broader than the caller's selection for
+    /// `stats_parsed` output. Empty when neither a physical predicate nor struct statistics
+    /// require it.
     pub(crate) eligible_physical_stats_columns: HashSet<ColumnName>,
-    /// Caller-requested physical stats columns used for data skipping and `stats_parsed` output.
-    /// `Columns` resolves names strictly; `All` resolves them best-effort.
-    pub(crate) requested_physical_stats_columns: Vec<ColumnName>,
-    /// Whether the table is catalog-managed, used to label scan metric events. Converted to a
-    /// [`TableType`](crate::metrics::TableType) at event construction.
-    pub(crate) is_catalog_managed: bool,
     /// When set, log replay does not build per-file transform expressions:
     /// `parse_partition_values` and `get_transform_expr` are skipped and every
     /// `ScanMetadata::scan_file_transforms` entry is left `None`. `transform_spec` is retained
@@ -253,7 +249,7 @@ fn build_data_skipping_schemas(
     // separately requested some other set of columns. Union predicate refs into the stats schema
     // so it serves both. Unresolvable refs (e.g. a predicate typo) are dropped here.
     let predicate_refs_physical =
-        resolve_physical_columns(table_configuration, predicate_column_names_logical);
+        table_configuration.resolve_physical_columns(predicate_column_names_logical, true);
 
     // A stats schema with only `numRecords` and `tightBounds` (the bookkeeping fields the stats
     // schema builder always emits) has nothing to prune by. Return `None` in that case so the
@@ -264,11 +260,15 @@ fn build_data_skipping_schemas(
     let build_stats_schema = |required: Option<&[ColumnName]>,
                               requested: Option<&[ColumnName]>|
      -> KernelResult<Option<SchemaRef>> {
+        // Collation bounds alone never yield a stats schema (see the `nullCount` check below).
+        let collation_stats =
+            table_configuration.physical_collation_stats(&stats.collation_stats, true);
         let builder = table_configuration
             .stats_schema_builder()
             .with_required_physical_columns(required)
             .with_requested_physical_columns(requested)
-            .with_variant_min_max(stats.variant_min_max);
+            .with_variant_min_max(stats.variant_min_max)
+            .with_collation_stats(&collation_stats);
         #[cfg(feature = "geo-type-in-dev")]
         let builder = builder.with_geometry_min_max(stats.geometry_min_max);
         let stats_schema = builder.build()?;
@@ -284,10 +284,10 @@ fn build_data_skipping_schemas(
         }
         // Requested columns bypass the indexed set and seed the stats schema; predicate refs join
         // the schema so kernel can still prune.
-        (StructStats::Columns { .. }, _) if requested_physical_stats_columns.is_some() => {
-            let mut filter = requested_physical_stats_columns
-                .unwrap_or_default()
-                .to_vec();
+        (StructStats::Columns { .. }, _)
+            if let Some(requested) = requested_physical_stats_columns =>
+        {
+            let mut filter = requested.to_vec();
             union_extra_into_filter(&mut filter, &predicate_refs_physical);
             build_stats_schema(requested_physical_stats_columns, Some(&filter))?
         }
@@ -302,44 +302,6 @@ fn build_data_skipping_schemas(
     Ok((stats_schema, predicate_partition_schema))
 }
 
-/// Resolves logical column names best-effort, warning and omitting names that cannot be resolved.
-/// Used for predicate references.
-fn resolve_physical_columns(
-    table_configuration: &TableConfiguration,
-    logical: &[ColumnName],
-) -> Vec<ColumnName> {
-    resolve_physical_columns_with_warnings(table_configuration, logical, true)
-}
-
-fn resolve_physical_columns_without_warnings(
-    table_configuration: &TableConfiguration,
-    logical: &[ColumnName],
-) -> Vec<ColumnName> {
-    // The output-schema resolver reports unresolved extra-indexed columns once.
-    resolve_physical_columns_with_warnings(table_configuration, logical, false)
-}
-
-fn resolve_physical_columns_with_warnings(
-    table_configuration: &TableConfiguration,
-    logical: &[ColumnName],
-    warn_on_error: bool,
-) -> Vec<ColumnName> {
-    let logical_schema = table_configuration.logical_schema();
-    let column_mapping_mode = table_configuration.column_mapping_mode();
-    logical
-        .iter()
-        .filter_map(|col| {
-            get_any_level_column_physical_name(&logical_schema, col, column_mapping_mode)
-                .inspect_err(|e| {
-                    if warn_on_error {
-                        warn!("Failed to resolve physical name for stats column {col}: {e}");
-                    }
-                })
-                .ok()
-        })
-        .collect()
-}
-
 /// Resolves every logical column name to its physical name.
 ///
 /// Returns an error if any name cannot be resolved. Used for the `requested` columns in
@@ -347,12 +309,15 @@ fn resolve_physical_columns_with_warnings(
 fn resolve_physical_columns_strict(
     table_configuration: &TableConfiguration,
     logical: &[ColumnName],
-) -> KernelResult<Vec<ColumnName>> {
+) -> Result<Vec<ColumnName>> {
     let logical_schema = table_configuration.logical_schema();
     let column_mapping_mode = table_configuration.column_mapping_mode();
     logical
         .iter()
-        .map(|col| get_any_level_column_physical_name(&logical_schema, col, column_mapping_mode))
+        .map(|col| {
+            get_any_level_column_physical_name(&logical_schema, col, column_mapping_mode)
+                .map_err(|error| column_lookup_error(error, &logical_schema, col, false))
+        })
         .collect()
 }
 
@@ -391,17 +356,33 @@ impl StateInfo {
         stats: &StatsOptions,
         partition_values: &PartitionValuesOptions,
         classifier: C,
-    ) -> KernelResult<Self> {
+    ) -> Result<Self> {
         stats.validate()?;
         let partition_columns = table_configuration.logical_partition_columns();
         let column_mapping_mode = table_configuration.column_mapping_mode();
-        let mut read_fields = Vec::with_capacity(logical_read_schema.num_fields());
-        let mut transform_spec = Vec::with_capacity(logical_read_schema.num_fields());
+        // Pointer identity proves this is the validated table schema, so its physical schema
+        // can be reused without converting fields again.
+        let reuse_physical_schema = classifier.classifies_no_fields()
+            && Arc::ptr_eq(
+                &logical_read_schema,
+                table_configuration.logical_schema_ref(),
+            )
+            && logical_read_schema.metadata_columns().next().is_none();
+        let mut read_fields = Vec::with_capacity(if reuse_physical_schema {
+            0
+        } else {
+            logical_read_schema.num_fields()
+        });
+        let mut transform_spec = Vec::with_capacity(if reuse_physical_schema {
+            partition_columns.len()
+        } else {
+            logical_read_schema.num_fields()
+        });
         let mut last_physical_field: Option<String> = None;
 
         let metadata_info = validate_metadata_columns(&logical_read_schema, table_configuration)?;
 
-        // Loop over all selected fields and build both the physical schema and transform spec
+        // Even when the physical schema is reused, partition columns still need transform specs.
         for (index, logical_field) in logical_read_schema.fields().enumerate() {
             if let Some(spec) =
                 classifier.classify_field(logical_field, index, &last_physical_field)
@@ -444,9 +425,9 @@ impl StateInfo {
                         };
                         let Some(row_id_col_name) = metadata_info.materialized_row_id_column_name
                         else {
-                            return Err(KernelError::internal_error(
+                            return Err(Error::Kernel(KernelError::internal_error(
                                 "Should always return a materialized_row_id_column_name if selecting row ids",
-                            ));
+                            )));
                         };
 
                         let row_id_col_name = row_id_col_name.to_string();
@@ -461,10 +442,10 @@ impl StateInfo {
                         let Some(row_commit_version_col_name) =
                             metadata_info.materialized_row_commit_version_column_name
                         else {
-                            return Err(KernelError::internal_error(
+                            return Err(Error::Kernel(KernelError::internal_error(
                                 "missing materialized Row Commit Version column name when row \
                                  tracking is enabled",
-                            ));
+                            )));
                         };
 
                         let row_commit_version_col_name = row_commit_version_col_name.to_string();
@@ -483,27 +464,36 @@ impl StateInfo {
                         // note that RowIndex and FilePath are handled in the parquet reader so we
                         // just add them as if they're normal physical
                         // columns
-                        let physical_field = logical_field.make_physical(column_mapping_mode)?;
-                        debug!("\n\n{logical_field:#?}\nAfter mapping: {physical_field:#?}\n\n");
-                        let physical_name = physical_field.name.clone();
+                        let physical_name = if reuse_physical_schema {
+                            logical_field.physical_name(column_mapping_mode).to_owned()
+                        } else {
+                            let field = logical_field.make_physical(column_mapping_mode)?;
+                            trace!("\n\n{logical_field:#?}\nAfter mapping: {field:#?}\n\n");
+                            let name = field.name.clone();
+                            read_fields.push(field);
+                            name
+                        };
 
                         if !logical_field.is_metadata_column()
                             && metadata_info.metadata_field_names.contains(&physical_name)
                         {
-                            return Err(KernelError::Schema(format!(
+                            return Err(Error::Kernel(KernelError::Schema(format!(
                                 "Metadata column names must not match physical columns, but logical column '{}' has physical name '{}'",
                                 logical_field.name(),
                                 physical_name,
-                            )));
+                            ))));
                         }
                         last_physical_field = Some(physical_name);
-                        read_fields.push(physical_field);
                     }
                 }
             }
         }
 
-        let physical_schema = Arc::new(StructType::try_new(read_fields)?);
+        let physical_schema = if reuse_physical_schema {
+            table_configuration.physical_data_schema_without_partition_columns()
+        } else {
+            Arc::new(StructType::try_new(read_fields)?)
+        };
 
         // Logical column names referenced by the predicate. Fed into the stats schema
         // build below and into the dropped-refs observability log.
@@ -522,7 +512,8 @@ impl StateInfo {
         // `Columns` is strict; `AllIndexed` treats extra-indexed names as best-effort hints.
         let requested_physical_stats_columns: Vec<ColumnName> = match &stats.struct_stats {
             StructStats::AllIndexed { extra_indexed } => {
-                resolve_physical_columns_without_warnings(table_configuration, extra_indexed)
+                // The output-schema resolver reports unresolved extra-indexed columns once.
+                table_configuration.resolve_physical_columns(extra_indexed, false)
             }
             StructStats::Columns { requested } => {
                 resolve_physical_columns_strict(table_configuration, requested)?
@@ -532,10 +523,16 @@ impl StateInfo {
         let requested_physical_stats_columns_ref = (!requested_physical_stats_columns.is_empty())
             .then_some(requested_physical_stats_columns.as_slice());
 
-        // Stats-eligible column set. Partition columns are excluded; they flow through
-        // `partitionValues_parsed` instead.
+        // Build stats eligibility only for predicates or requested struct statistics. Partition
+        // columns are excluded; they flow through `partitionValues_parsed` instead.
         let eligible_physical_stats_columns =
-            table_configuration.physical_stats_columns_set(requested_physical_stats_columns_ref);
+            if matches!(physical_predicate, PhysicalPredicate::Some(_, _))
+                || !matches!(stats.struct_stats, StructStats::None)
+            {
+                table_configuration.physical_stats_columns_set(requested_physical_stats_columns_ref)
+            } else {
+                HashSet::new()
+            };
         // Observability: predicate refs outside `eligible_physical_stats_columns` fold to NULL
         // by the gate. Surface the dropped set so an engine operator can see what got folded.
         // The filter walk is bounded by predicate width but still does a physical-name
@@ -637,8 +634,6 @@ impl StateInfo {
             physical_stats_schemas,
             physical_partition_schema,
             eligible_physical_stats_columns,
-            requested_physical_stats_columns,
-            is_catalog_managed: table_configuration.is_catalog_managed(),
             skip_row_transforms: false,
             dv_normalization_root: table_configuration.dv_normalization_root(),
         })
@@ -684,11 +679,11 @@ pub(crate) mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::KernelResult;
     use crate::actions::{MAX_VALUES, MIN_VALUES};
-    use crate::expressions::{Predicate as Pred, column_name, expr};
+    use crate::expressions::{Predicate as Pred, col, column_name, expr, lit};
     #[cfg(feature = "geo-type-in-dev")]
     use crate::scan::build_stats_output_schemas;
+    use crate::scan::field_classifiers::CdfTransformFieldClassifier;
     #[cfg(feature = "geo-type-in-dev")]
     use crate::schema::GeometryType;
     use crate::schema::{ColumnMetadataKey, MetadataValue, schema, schema_ref};
@@ -696,6 +691,88 @@ pub(crate) mod tests {
     use crate::unit_test_utils::{
         MockProtocolBuilder, MockTableConfigurationBuilder, assert_result_error_with_message,
     };
+
+    #[rstest]
+    fn default_scan_reuses_physical_schema(
+        #[values("none", "name", "id")] mapping: &str,
+        #[values(false, true)] partitioned: bool,
+    ) {
+        let schema = Arc::new(StructType::new_unchecked([
+            cm_field("part", 1, "physical_part", DataType::STRING),
+            cm_field(
+                "nested",
+                2,
+                "physical_nested",
+                StructType::new_unchecked([cm_field("value", 3, "physical_value", DataType::LONG)]),
+            ),
+        ]));
+        let features = if mapping == "none" {
+            vec![]
+        } else {
+            vec![TableFeature::ColumnMapping]
+        };
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(schema)
+            .with_protocol(MockProtocolBuilder::new().with_features(&features).build())
+            .with_properties(get_string_map(&[("delta.columnMapping.mode", mapping)]))
+            .with_partition_columns(partitioned.then_some("part"))
+            .build();
+        let logical = config.logical_schema();
+        let make_state = |read_schema| {
+            StateInfo::try_new(
+                read_schema,
+                logical.clone(),
+                &config,
+                None,
+                &StatsOptions::default(),
+                &PartitionValuesOptions::default(),
+                (),
+            )
+            .unwrap()
+        };
+        let cached = config.physical_data_schema_without_partition_columns();
+        let state = make_state(logical.clone());
+        assert!(Arc::ptr_eq(&state.physical_schema, &cached));
+
+        let independent = make_state(Arc::new(logical.as_ref().clone()));
+        assert!(!Arc::ptr_eq(&independent.physical_schema, &cached));
+        assert_eq!(state.physical_schema, independent.physical_schema);
+        assert_eq!(state.transform_spec, independent.transform_spec);
+
+        let projected = Arc::new(StructType::new_unchecked([logical
+            .field("nested")
+            .unwrap()
+            .clone()]));
+        let projected = make_state(projected);
+        assert!(!Arc::ptr_eq(&projected.physical_schema, &cached));
+        assert_eq!(projected.physical_schema.num_fields(), 1);
+        assert_eq!(
+            projected.physical_schema.fields().next(),
+            cached.fields().last()
+        );
+
+        let with_metadata = make_state(Arc::new(
+            logical
+                .add_metadata_column("file_path", MetadataColumnSpec::FilePath)
+                .unwrap(),
+        ));
+        assert!(!Arc::ptr_eq(&with_metadata.physical_schema, &cached));
+        assert!(with_metadata.physical_schema.field("file_path").is_some());
+
+        let classified = StateInfo::try_new(
+            logical.clone(),
+            logical,
+            &config,
+            None,
+            &StatsOptions::default(),
+            &PartitionValuesOptions::default(),
+            CdfTransformFieldClassifier,
+        )
+        .unwrap();
+        assert!(!Arc::ptr_eq(&classified.physical_schema, &cached));
+        assert_eq!(state.physical_schema, classified.physical_schema);
+        assert_eq!(state.transform_spec, classified.transform_spec);
+    }
 
     #[test]
     fn stats_schemas_can_both_be_absent() {
@@ -772,7 +849,7 @@ pub(crate) mod tests {
     pub(crate) fn get_simple_state_info(
         schema: SchemaRef,
         partition_columns: Vec<String>,
-    ) -> KernelResult<StateInfo> {
+    ) -> Result<StateInfo> {
         get_state_info(schema, partition_columns, None, &[], HashMap::new(), vec![])
     }
 
@@ -785,7 +862,7 @@ pub(crate) mod tests {
         features: &[TableFeature],
         metadata_configuration: HashMap<String, String>,
         metadata_cols: Vec<(&str, MetadataColumnSpec)>,
-    ) -> KernelResult<StateInfo> {
+    ) -> Result<StateInfo> {
         get_state_info_with_stats(
             schema,
             partition_columns,
@@ -805,7 +882,7 @@ pub(crate) mod tests {
         metadata_configuration: HashMap<String, String>,
         metadata_cols: Vec<(&str, MetadataColumnSpec)>,
         stats: StatsOptions,
-    ) -> KernelResult<StateInfo> {
+    ) -> Result<StateInfo> {
         get_state_info_with_options(
             schema,
             partition_columns,
@@ -828,7 +905,7 @@ pub(crate) mod tests {
         metadata_cols: Vec<(&str, MetadataColumnSpec)>,
         stats: StatsOptions,
         partition_values: PartitionValuesOptions,
-    ) -> KernelResult<StateInfo> {
+    ) -> Result<StateInfo> {
         let builder = MockTableConfigurationBuilder::new()
             .with_schema(schema.clone())
             .with_partition_columns(partition_columns)
@@ -1806,6 +1883,8 @@ pub(crate) mod tests {
 
     // === eligible_physical_stats_columns trims the predicate-derived stats schema ===
 
+    // Eligibility-set assertions supply a predicate to request construction of the set.
+
     /// Flat schema with `n` long columns named `c0..c{n-1}`.
     fn flat_long_schema(n: usize) -> SchemaRef {
         Arc::new(StructType::new_unchecked(
@@ -1878,7 +1957,7 @@ pub(crate) mod tests {
         let state_info = get_state_info(
             schema,
             vec![],
-            None, // no predicate; just check the cached set
+            Some(Arc::new(col!("c0").gt(lit(1i64)))),
             &[],
             num_indexed_cols_config(2),
             vec![],
@@ -1886,6 +1965,17 @@ pub(crate) mod tests {
         .unwrap();
         let cols = HashSet::from_iter([column_name!("c0"), column_name!("c1")]);
         assert_eq!(state_info.eligible_physical_stats_columns, cols);
+
+        let no_predicate = get_state_info(
+            flat_long_schema(5),
+            vec![],
+            None,
+            &[],
+            num_indexed_cols_config(2),
+            vec![],
+        )
+        .unwrap();
+        assert!(no_predicate.eligible_physical_stats_columns.is_empty());
     }
 
     /// Predicate on a past-cap column: stats schema goes to `None` (no skipping), but
@@ -1985,7 +2075,7 @@ pub(crate) mod tests {
         let state_info = get_state_info(
             schema,
             vec![],
-            None,
+            Some(Arc::new(col!("c0").gt(lit(1i64)))),
             &[],
             stats_columns_config(listed),
             vec![],
@@ -2066,7 +2156,7 @@ pub(crate) mod tests {
         let state_info = get_state_info(
             schema,
             vec![],
-            None,
+            Some(Arc::new(col!("a").gt(lit(1i64)))),
             &[],
             stats_columns_config(&["s"]),
             vec![],
@@ -2090,7 +2180,7 @@ pub(crate) mod tests {
         let state_info = get_state_info(
             schema,
             vec![],
-            None,
+            Some(Arc::new(col!("c0").gt(lit(1i64)))),
             &[],
             both_configs(listed, num_indexed),
             vec![],

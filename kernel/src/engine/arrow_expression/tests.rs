@@ -8,14 +8,16 @@ use super::*;
 use crate::KernelResult;
 use crate::arrow::array::{
     Array, ArrayRef, AsArray, BinaryViewArray, BooleanArray, GenericStringArray, Int32Array,
-    Int32Builder, ListArray, ListViewArray, MapArray, MapBuilder, MapFieldNames, StringArray,
-    StringBuilder, StringViewArray, StructArray, TimestampNanosecondArray, create_array,
+    Int32Builder, Int64Array, ListArray, ListViewArray, MapArray, MapBuilder, MapFieldNames,
+    StringArray, StringBuilder, StringViewArray, StructArray, TimestampNanosecondArray,
+    create_array,
 };
 use crate::arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use crate::arrow::compute::kernels::cmp::{gt_eq, lt};
 use crate::arrow::datatypes::{
     DataType, Field, Fields, Schema, TimeUnit, TimestampMicrosecondType,
 };
+use crate::arrow::error::ArrowError;
 use crate::engine::arrow_conversion::TryIntoKernel as _;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
 use crate::engine::arrow_expression::evaluate_expression::to_json;
@@ -32,8 +34,8 @@ use crate::kernel_predicates::{
 #[cfg(feature = "geo-type-in-dev")]
 use crate::schema::EdgeInterpolationAlgorithm;
 use crate::schema::{
-    ArrayType, DataType as KernelDataType, IntervalYearToMonthType, MapType, StructField,
-    StructType, schema, schema_ref,
+    ArrayType, DataType as KernelDataType, IntervalDayToSecondType, IntervalYearToMonthType,
+    MapType, StructField, StructType, schema, schema_ref,
 };
 use crate::unit_test_utils::assert_result_error_with_message;
 #[cfg(feature = "geo-type-in-dev")]
@@ -244,15 +246,22 @@ fn test_binary_predicate_with_view_types(
     assert_eq!(results, expected_not_distinct);
 }
 
-#[test]
-fn test_literal_type_array() {
+#[rstest]
+fn test_literal_type_array(
+    #[values(0, 1, 2)] num_rows: usize,
+    #[values((5, false), (2, true))] (needle, is_in): (i32, bool),
+) {
     let field = Arc::new(Field::new("item", DataType::Int32, true));
     let schema = Schema::new([field.clone()]);
-    let batch = RecordBatch::new_empty(Arc::new(schema));
+    let batch = RecordBatch::try_new(
+        Arc::new(schema),
+        vec![Arc::new(Int32Array::from(vec![0; num_rows]))],
+    )
+    .unwrap();
 
     let not_in_op = Pred::not(Pred::binary(
         BinaryPredicateOp::In,
-        lit(5),
+        lit(needle),
         Scalar::Array(
             ArrayData::try_new(
                 ArrayType::new(KernelDataType::INTEGER, false),
@@ -263,12 +272,12 @@ fn test_literal_type_array() {
     ));
 
     let result = evaluate_predicate(&not_in_op, &batch, false).unwrap();
-    let not_in_expected = BooleanArray::from(vec![true]);
+    let not_in_expected = BooleanArray::from(vec![!is_in; num_rows]);
     assert_eq!(result, not_in_expected);
 
     // Test inversion
     let result = evaluate_predicate(&not_in_op, &batch, true).unwrap();
-    let in_expected = BooleanArray::from(vec![false]);
+    let in_expected = BooleanArray::from(vec![is_in; num_rows]);
     assert_eq!(result, in_expected);
 }
 
@@ -315,17 +324,16 @@ fn test_literal_complex_type_array() {
         )
         .unwrap(),
     );
-    let struct_type = schema! {
+    let struct_type = schema_ref! {
         nullable "scalar": INTEGER,
         nullable "list": (array_type.clone()),
         nullable "null_list": (array_type.clone()),
         nullable "map": (map_type.clone()),
         nullable "null_map": (map_type.clone()),
     };
-    let struct_fields = struct_type.fields().cloned().collect::<Vec<_>>();
     let struct_value = Scalar::Struct(
         crate::expressions::StructData::try_new(
-            struct_fields.clone(),
+            Arc::clone(&struct_type),
             vec![
                 Scalar::Integer(42),
                 array_value,
@@ -1272,8 +1280,112 @@ fn test_evaluator_output_schema_honors_timestamp_cast(
     }
 }
 
+/// A NULL output struct expands to NULL columns without removing rows. For example,
+/// `CASE WHEN keep THEN named_struct('value', value, 'keep', keep) END` expands `(false, 8)`
+/// and `(NULL, 9)` to `(NULL, NULL)`. Extracting or identity-patching a nullable struct has
+/// the same contract. The sliced input also exercises nonzero array offsets.
+#[rstest]
+#[case::guarded_struct(Expr::struct_with_nullability_from(
+    [col!("value"), col!("keep")], col!("keep"),
+))]
+#[case::nullable_column(col!("payload"))]
+#[case::empty_nested_patch(Expr::struct_patch(
+    ExpressionStructPatchBuilder::new_nested(["payload"]),
+).unwrap())]
+fn public_evaluator_struct_root_nulls_reach_output_columns(#[case] expression: Expression) {
+    let value: ArrayRef = Arc::new(Int64Array::from(vec![
+        Some(99),
+        Some(7),
+        Some(8),
+        Some(9),
+        None,
+    ]));
+    let keep: ArrayRef = Arc::new(BooleanArray::from(vec![
+        Some(true),
+        Some(true),
+        Some(false),
+        None,
+        Some(true),
+    ]));
+    let payload = StructArray::new(
+        vec![
+            Field::new("value", DataType::Int64, true),
+            Field::new("keep", DataType::Boolean, true),
+        ]
+        .into(),
+        vec![value.clone(), keep.clone()],
+        Some(NullBuffer::from(vec![true, true, false, false, true])),
+    );
+    let batch = RecordBatch::try_from_iter([
+        ("value", value),
+        ("keep", keep),
+        ("payload", Arc::new(payload) as ArrayRef),
+    ])
+    .unwrap()
+    .slice(1, 4);
+    let input_schema = schema_ref! {
+        nullable "value": LONG,
+        nullable "keep": BOOLEAN,
+        nullable "payload": { nullable "value": LONG, nullable "keep": BOOLEAN },
+    };
+    let output_schema = schema! { nullable "value": LONG, nullable "keep": BOOLEAN };
+    let output = ArrowEvaluationHandler
+        .new_expression_evaluator(
+            input_schema,
+            Arc::new(expression),
+            output_schema.clone().into(),
+        )
+        .unwrap()
+        .evaluate(&ArrowEngineData::new(batch))
+        .try_into_record_batch()
+        .unwrap();
+
+    assert_eq!(output.num_rows(), 4);
+    assert_eq!(
+        output.schema().as_ref(),
+        &(&output_schema).try_into_arrow().unwrap()
+    );
+    assert_eq!(
+        output.column(0).as_ref(),
+        &Int64Array::from(vec![Some(7), None, None, None])
+    );
+    assert_eq!(
+        output.column(1).as_ref(),
+        &BooleanArray::from(vec![Some(true), None, None, Some(true)])
+    );
+}
+
+#[test]
+fn public_evaluator_root_nulls_reject_non_nullable_void_output() {
+    let batch = RecordBatch::try_from_iter([(
+        "input",
+        Arc::new(BooleanArray::from(vec![true])) as ArrayRef,
+    )])
+    .unwrap();
+    let evaluator = ArrowEvaluationHandler
+        .new_expression_evaluator(
+            schema_ref! { not_null "input": BOOLEAN },
+            Arc::new(Expr::struct_with_nullability_from(
+                [null_lit(KernelDataType::VOID)],
+                lit(false),
+            )),
+            KernelDataType::from(schema! { not_null "v": VOID }),
+        )
+        .unwrap();
+    let Err(error) = evaluator.evaluate(&ArrowEngineData::new(batch)) else {
+        panic!("expected non-nullable output to reject root nulls");
+    };
+    assert!(matches!(
+        error.without_backtrace(),
+        KernelError::Arrow(ArrowError::InvalidArgumentError(_))
+    ));
+}
+
+/// Expanding an empty struct preserves its input row count even when its guard is FALSE or
+/// NULL; there are no output fields on which to represent the struct's absence.
 #[rstest]
 #[case::empty(expr!(make_struct()))]
+#[case::guarded(expr!(guarded_struct(col("keep"))))]
 #[case::coalesced(expr!(coalesce(guarded_struct(col("keep")), make_struct())))]
 fn public_evaluator_empty_struct_output_preserves_row_count(
     #[case] expression: Expression,
@@ -1746,10 +1858,7 @@ fn test_create_many_nested_struct() {
     let row1 = vec![
         Scalar::Struct(
             crate::expressions::StructData::try_new(
-                vec![
-                    StructField::nullable("x", KernelDataType::INTEGER),
-                    StructField::nullable("y", KernelDataType::STRING),
-                ],
+                schema_ref! { nullable "x": INTEGER, nullable "y": STRING },
                 vec![10.into(), "hello".into()],
             )
             .unwrap(),
@@ -1809,11 +1918,24 @@ fn test_void_scalar_to_array() {
     Scalar::interval_year_month(30, IntervalYearToMonthType::IntervalMonth).unwrap(),
     DataType::Int32
 )]
-#[case::day_time(Scalar::IntervalDayTime(5), DataType::Int64)]
+#[case::day_time(Scalar::interval_day_time(5, IntervalDayToSecondType::IntervalDayToSecond).unwrap(), DataType::Int64)]
+#[case::day(Scalar::interval_day_time(86_400_000_000, IntervalDayToSecondType::IntervalDay).unwrap(), DataType::Int64)]
+#[case::hour(Scalar::interval_day_time(3_600_000_000, IntervalDayToSecondType::IntervalHour).unwrap(), DataType::Int64)]
+#[case::minute(Scalar::interval_day_time(60_000_000, IntervalDayToSecondType::IntervalMinute).unwrap(), DataType::Int64)]
 fn test_interval_scalar_to_array(#[case] scalar: Scalar, #[case] arrow_type: DataType) {
     let array = scalar.to_array(2).unwrap();
     assert_eq!(array.len(), 2);
     assert_eq!(*array.data_type(), arrow_type);
+    if let Scalar::IntervalDayTime(data) = &scalar {
+        assert_eq!(
+            array
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            data.micros()
+        );
+    }
 
     let nulls = Scalar::Null(scalar.data_type()).to_array(2).unwrap();
     assert_eq!(*nulls.data_type(), arrow_type);

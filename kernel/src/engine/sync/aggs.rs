@@ -7,14 +7,17 @@ use std::sync::Arc;
 use itertools::Itertools;
 
 use super::plan::encode_keys_as_rows;
-use crate::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, new_null_array};
+use crate::arrow::array::{
+    Array, ArrayRef, Int64Array, ListArray, RecordBatch, new_empty_array, new_null_array,
+};
+use crate::arrow::buffer::OffsetBuffer;
 use crate::arrow::compute::interleave;
-use crate::arrow::datatypes::DataType as ArrowDataType;
+use crate::arrow::datatypes::{DataType as ArrowDataType, Field};
 use crate::arrow::row::OwnedRow;
 use crate::engine::arrow_conversion::TryIntoArrow as _;
 use crate::engine::arrow_expression::evaluate_expression::{extract_column, extract_column_ref};
 use crate::expressions::ColumnName;
-use crate::plans::ir::nodes::{Agg, Aggregate, NonNullByOperands};
+use crate::plans::ir::nodes::{Agg, Aggregate, CollectListOperands, NonNullByOperands};
 use crate::schema::DataType;
 use crate::{KernelError, KernelResult};
 
@@ -38,8 +41,9 @@ trait BoundAggregate {
 }
 
 /// Evaluates an [`Aggregate`].
-/// Currently supports Min, Max, Sum, Count, CountStar, MinNonNullBy, and MaxNonNullBy. Comparison
-/// and arithmetic operands are LONG-only; Count accepts an arbitrary column or `COUNT(*)`.
+/// `MIN`, `MAX`, and `SUM` require LONG operands. `MIN_NON_NULL_BY` and `MAX_NON_NULL_BY`
+/// require LONG keys, but accept any value and sentinel type. `COUNT`, `FIRST_NON_NULL`, and
+/// `COLLECT_LIST` accept any operand type, including structs.
 pub(super) fn eval_aggregate(
     aggregate: &Aggregate,
     input: &[RecordBatch],
@@ -119,8 +123,145 @@ fn bind_aggregate(agg: &Agg, output_type: &DataType) -> KernelResult<Box<dyn Bou
         Agg::Sum(value) => LongAccumulatorAgg::try_new(value, output_type, LongAccumulator::Sum),
         Agg::Count(value) => CountAgg::try_new(Some(value), output_type),
         Agg::CountStar => CountAgg::try_new(None, output_type),
+        Agg::FirstNonNull(column) => Ok(Box::new(FirstNonNullAgg::try_new(column, output_type)?)),
         Agg::MinNonNullBy(ops) => NonNullByAgg::try_new(ops, output_type, Comparison::Min),
         Agg::MaxNonNullBy(ops) => NonNullByAgg::try_new(ops, output_type, Comparison::Max),
+        Agg::CollectList(ops) => CollectListAgg::try_new(ops, output_type),
+    }
+}
+
+struct FirstNonNullAgg {
+    column: ColumnName,
+    output_type: ArrowDataType,
+}
+
+impl FirstNonNullAgg {
+    fn try_new(column: &ColumnName, output_type: &DataType) -> KernelResult<Self> {
+        Ok(Self {
+            column: column.clone(),
+            output_type: output_type.try_into_arrow()?,
+        })
+    }
+}
+
+struct FirstNonNullState(Option<InputRow>);
+
+impl BoundAggregate for FirstNonNullAgg {
+    fn init_state(&self) -> Box<dyn Any> {
+        Box::new(FirstNonNullState(None))
+    }
+
+    fn prepare<'a>(&'a self, batch: &'a RecordBatch) -> KernelResult<Box<dyn AggUpdater + 'a>> {
+        Ok(Box::new(FirstNonNullUpdater(extract_column(
+            batch,
+            &self.column,
+        )?)))
+    }
+
+    fn finalize(&self, states: &[&dyn Any], input: &[RecordBatch]) -> KernelResult<ArrayRef> {
+        let mut arrays = extract_column_values(input, &self.column)?;
+        arrays.push(new_null_array(&self.output_type, 1));
+        let null_row = (input.len(), 0);
+        let rows: Vec<_> = states
+            .iter()
+            .map(|state| -> KernelResult<_> {
+                let state = downcast_state::<FirstNonNullState>(*state)?;
+                Ok(state.0.unwrap_or(null_row))
+            })
+            .try_collect()?;
+        interleave_column_values(&arrays, &rows)
+    }
+}
+
+struct FirstNonNullUpdater(ArrayRef);
+
+impl AggUpdater for FirstNonNullUpdater {
+    fn update(&self, state: &mut dyn Any, row: InputRow) -> KernelResult<()> {
+        let state = downcast_state_mut::<FirstNonNullState>(state)?;
+        if state.0.is_none() && self.0.is_valid(row.1) {
+            state.0 = Some(row);
+        }
+        Ok(())
+    }
+}
+
+/// Collects up to `limit` non-null `value` rows per group into one list, in input order.
+struct CollectListAgg {
+    value: ColumnName,
+    limit: usize,
+    element_field: Arc<Field>,
+}
+
+impl CollectListAgg {
+    fn try_new(
+        operands: &CollectListOperands,
+        output_type: &DataType,
+    ) -> KernelResult<Box<dyn BoundAggregate>> {
+        let ArrowDataType::List(element_field) = output_type.try_into_arrow()? else {
+            return Err(KernelError::unsupported(format!(
+                "SyncPlanExecutor COLLECT_LIST aggregate with non-ARRAY output type {output_type}"
+            )));
+        };
+        Ok(Box::new(Self {
+            value: operands.value.clone(),
+            limit: operands.limit as usize,
+            element_field,
+        }))
+    }
+}
+
+struct CollectListUpdater<'a> {
+    values: &'a ArrayRef,
+    limit: usize,
+}
+
+impl AggUpdater for CollectListUpdater<'_> {
+    fn update(&self, state: &mut dyn Any, row: InputRow) -> KernelResult<()> {
+        let rows = downcast_state_mut::<Vec<InputRow>>(state)?;
+        if rows.len() < self.limit && self.values.is_valid(row.1) {
+            rows.push(row);
+        }
+        Ok(())
+    }
+}
+
+impl BoundAggregate for CollectListAgg {
+    fn init_state(&self) -> Box<dyn Any> {
+        Box::new(Vec::<InputRow>::new())
+    }
+
+    fn prepare<'a>(&'a self, batch: &'a RecordBatch) -> KernelResult<Box<dyn AggUpdater + 'a>> {
+        Ok(Box::new(CollectListUpdater {
+            values: extract_column_ref(batch, &self.value)?,
+            limit: self.limit,
+        }))
+    }
+
+    fn finalize(&self, states: &[&dyn Any], input: &[RecordBatch]) -> KernelResult<ArrayRef> {
+        let mut rows = Vec::new();
+        let mut lengths = Vec::with_capacity(states.len());
+        for state in states {
+            let state = downcast_state::<Vec<InputRow>>(*state)?;
+            lengths.push(state.len());
+            rows.extend_from_slice(state);
+        }
+        // `OffsetBuffer::from_lengths` panics if the total overflows i32 offsets
+        if i32::try_from(rows.len()).is_err() {
+            return Err(KernelError::generic(
+                "SyncPlanExecutor COLLECT_LIST aggregate overflowed i32 list offsets",
+            ));
+        }
+        let values = if rows.is_empty() {
+            new_empty_array(self.element_field.data_type())
+        } else {
+            interleave_column_values(&extract_column_values(input, &self.value)?, &rows)?
+        };
+        Ok(Arc::new(ListArray::try_new(
+            Arc::clone(&self.element_field),
+            OffsetBuffer::from_lengths(lengths),
+            values,
+            None,
+        )?))
     }
 }
 
@@ -374,26 +515,327 @@ fn downcast_state_mut<T: 'static>(state: &mut dyn Any) -> KernelResult<&mut T> {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+    use test_utils::{assert_batches_sorted_eq, sort_lines};
+
     use super::*;
     use crate::arrow::array::{BooleanArray, StringArray, StructArray};
-    use crate::arrow::datatypes::Field;
-    use crate::arrow::util::pretty::pretty_format_batches;
+    use crate::arrow::buffer::NullBuffer;
+    use crate::arrow::datatypes::Fields;
     use crate::expressions::column_name;
-    use crate::schema::schema_ref;
+    use crate::schema::{ArrayType, schema_ref};
 
-    /// Asserts `batches` pretty-print equal to `expected`, sorting data rows so HashMap group order
-    /// does not matter. `expected` is the full pretty table (header, body, footer).
-    fn assert_batches_eq(batches: &[RecordBatch], expected: &str) {
-        let formatted = pretty_format_batches(batches).unwrap().to_string();
-        let sort_body = |s: &str| -> String {
-            let mut lines: Vec<_> = s.trim().lines().map(str::to_string).collect();
-            let len = lines.len();
-            if len > 3 {
-                lines[2..len - 1].sort_unstable();
-            }
-            lines.join("\n")
+    #[rstest]
+    #[case(vec![], None)]
+    #[case(vec![None, None], None)]
+    #[case(vec![None, Some("first"), Some("later")], Some("first"))]
+    fn first_non_null_scalar(
+        #[case] values: Vec<Option<&str>>,
+        #[case] expected: Option<&str>,
+    ) -> KernelResult<()> {
+        let input = RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(StringArray::from(values)) as ArrayRef,
+        )])?;
+        let aggregate = Aggregate::ungrouped(schema_ref! { nullable "value": STRING })
+            .first_non_null(column_name!("value"))
+            .build()?;
+        assert!(
+            aggregate
+                .schema
+                .field_at(&column_name!("value"))?
+                .is_nullable()
+        );
+        let output = eval_aggregate(&aggregate, &[input])?;
+        let values = output[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(values.iter().collect::<Vec<_>>(), [expected]);
+        Ok(())
+    }
+
+    // Test that first_non_null works on structs (and preserves nested child fields' nullability).
+    //
+    // Input:
+    //     - batch 1: [NULL struct] (child buffers contain "hidden" value)
+    //     - batch 2: [{path: NULL or "missing-size", size: NULL}, {path: "later", size: 10}]
+    // Expected Output:
+    //     - [{path: NULL or "missing-size", size: NULL}]
+    #[rstest]
+    fn first_non_null_on_struct_field(
+        #[values(false, true)] all_children_null: bool,
+    ) -> KernelResult<()> {
+        let fields: crate::arrow::datatypes::Fields = vec![
+            Arc::new(Field::new("path", ArrowDataType::Utf8, true)),
+            Arc::new(Field::new("size", ArrowDataType::Int64, true)),
+        ]
+        .into();
+        let make_batch =
+            |paths: Vec<Option<&str>>, sizes: Vec<Option<i64>>, validity: Vec<bool>| {
+                let sample = StructArray::new(
+                    fields.clone(),
+                    vec![
+                        Arc::new(StringArray::from(paths)),
+                        Arc::new(Int64Array::from(sizes)),
+                    ],
+                    Some(NullBuffer::from(validity)),
+                );
+                RecordBatch::try_from_iter([("sample", Arc::new(sample) as ArrayRef)])
+            };
+        let aggregate = Aggregate::ungrouped(schema_ref! {
+            nullable "sample": { nullable "path": STRING, nullable "size": LONG },
+        })
+        .first_non_null(column_name!("sample"))
+        .build()?;
+        let output = {
+            let inputs = vec![
+                make_batch(vec![Some("hidden")], vec![Some(100)], vec![false])?,
+                make_batch(
+                    vec![
+                        if all_children_null {
+                            None
+                        } else {
+                            Some("missing-size")
+                        },
+                        Some("later"),
+                    ],
+                    vec![None, Some(10)],
+                    vec![true, true],
+                )?,
+            ];
+            eval_aggregate(&aggregate, &inputs)?
         };
-        assert_eq!(sort_body(&formatted), sort_body(expected));
+        let expected = if all_children_null {
+            "\
++------------------+
+| sample           |
++------------------+
+| {path: , size: } |
++------------------+"
+        } else {
+            "\
++------------------------------+
+| sample                       |
++------------------------------+
+| {path: missing-size, size: } |
++------------------------------+"
+        };
+        assert_batches_eq(&output, expected);
+        Ok(())
+    }
+
+    // Test that first_non_null keeps separate group states across batches.
+    //
+    // Input:
+    //     - batch 1: [(a, NULL), (b, NULL)]
+    //     - batch 2: [(a, NULL), (b, "later")]
+    // Expected Output:
+    //     - [(a, NULL), (b, "later")]
+    #[test]
+    fn grouped_first_non_null_selects_across_batches() -> KernelResult<()> {
+        let batch = |groups: Vec<&str>, values: Vec<Option<&str>>| {
+            RecordBatch::try_from_iter([
+                ("group", Arc::new(StringArray::from(groups)) as ArrayRef),
+                ("value", Arc::new(StringArray::from(values)) as ArrayRef),
+            ])
+        };
+        let input = [
+            batch(vec!["a", "b"], vec![None, None])?,
+            batch(vec!["a", "b"], vec![None, Some("later")])?,
+        ];
+        let aggregate = Aggregate::group_by(
+            schema_ref! { not_null "group": STRING, nullable "value": STRING },
+            [column_name!("group")],
+        )
+        .first_non_null(column_name!("value"))
+        .build()?;
+
+        assert_batches_eq(
+            &eval_aggregate(&aggregate, &input)?,
+            "\
++-------+-------+
+| group | value |
++-------+-------+
+| a     |       |
+| b     | later |
++-------+-------+",
+        );
+        Ok(())
+    }
+
+    // Test that collect_list skips NULLs, keeps at most `limit` values per group across batches,
+    // and yields an empty list for a group without non-NULL values.
+    #[test]
+    fn collect_list_skips_nulls_and_caps_each_group() -> KernelResult<()> {
+        // GIVEN: three batches where group "a" has three non-NULL values, "b" only NULLs, and
+        // "c" one value, collected with limit 2
+        let batch = |groups: Vec<&str>, values: Vec<Option<i64>>| {
+            RecordBatch::try_from_iter([
+                ("group", Arc::new(StringArray::from(groups)) as ArrayRef),
+                ("value", Arc::new(Int64Array::from(values)) as ArrayRef),
+            ])
+        };
+        let input = [
+            batch(vec!["a", "b", "c"], vec![Some(1), None, Some(7)])?,
+            batch(vec!["a", "a", "b"], vec![None, Some(2), None])?,
+            batch(vec!["a"], vec![Some(3)])?,
+        ];
+        let aggregate = Aggregate::group_by(
+            schema_ref! { not_null "group": STRING, nullable "value": LONG },
+            [column_name!("group")],
+        )
+        .aggregate_as(Agg::collect_list(column_name!("value"), 2), "values")
+        .build()?;
+        assert_eq!(
+            aggregate.schema.field("values").unwrap().data_type(),
+            &DataType::from(ArrayType::new(DataType::LONG, false))
+        );
+        assert!(!aggregate.schema.field("values").unwrap().is_nullable());
+
+        // WHEN
+        let output = eval_aggregate(&aggregate, &input)?;
+
+        // THEN: no NULL lists or elements, and "a" keeps two distinct values out of three
+        let mut collected = HashMap::new();
+        for batch in &output {
+            let groups = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let lists = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .unwrap();
+            assert_eq!(lists.null_count(), 0);
+            for row in 0..batch.num_rows() {
+                let values = lists.value(row);
+                let values = values.as_any().downcast_ref::<Int64Array>().unwrap();
+                assert_eq!(values.null_count(), 0);
+                collected.insert(groups.value(row).to_owned(), values.values().to_vec());
+            }
+        }
+        let kept: std::collections::HashSet<i64> = collected["a"].iter().copied().collect();
+        assert_eq!(collected["a"].len(), 2);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.is_subset(&[1, 2, 3].into()));
+        assert_eq!(collected["b"], Vec::<i64>::new());
+        assert_eq!(collected["c"], vec![7]);
+        Ok(())
+    }
+
+    // Test that a zero limit yields a valid empty list for every group.
+    #[test]
+    fn collect_list_with_zero_limit_yields_empty_lists() -> KernelResult<()> {
+        let input = RecordBatch::try_from_iter([
+            (
+                "group",
+                Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
+            ),
+            ("value", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+        ])?;
+        let aggregate = Aggregate::group_by(
+            schema_ref! { not_null "group": STRING, nullable "value": LONG },
+            [column_name!("group")],
+        )
+        .aggregate_as(Agg::collect_list(column_name!("value"), 0), "values")
+        .build()?;
+        assert_batches_eq(
+            &eval_aggregate(&aggregate, &[input])?,
+            "\
++-------+--------+
+| group | values |
++-------+--------+
+| a     | []     |
+| b     | []     |
++-------+--------+",
+        );
+        Ok(())
+    }
+
+    // Test that collect_list skips NULL struct rows (even with non-null hidden child values) but
+    // keeps valid structs whose children are all NULL.
+    #[test]
+    fn collect_list_of_structs_skips_null_rows_keeps_null_children() -> KernelResult<()> {
+        // GIVEN: a NULL struct whose child buffers hold values, then a struct with only NULL
+        // children and a fully populated struct
+        let fields: Fields = vec![
+            Arc::new(Field::new("appId", ArrowDataType::Utf8, true)),
+            Arc::new(Field::new("version", ArrowDataType::Int64, true)),
+        ]
+        .into();
+        let make_batch =
+            |app_ids: Vec<Option<&str>>, versions: Vec<Option<i64>>, validity: Vec<bool>| {
+                let txn = StructArray::new(
+                    fields.clone(),
+                    vec![
+                        Arc::new(StringArray::from(app_ids)),
+                        Arc::new(Int64Array::from(versions)),
+                    ],
+                    Some(NullBuffer::from(validity)),
+                );
+                RecordBatch::try_from_iter([("txn", Arc::new(txn) as ArrayRef)])
+            };
+        let aggregate = Aggregate::ungrouped(schema_ref! {
+            nullable "txn": { nullable "appId": STRING, nullable "version": LONG },
+        })
+        .aggregate_as(Agg::collect_list(column_name!("txn"), 5), "txns")
+        .build()?;
+        let inputs = [
+            make_batch(vec![Some("hidden")], vec![Some(100)], vec![false])?,
+            make_batch(
+                vec![None, Some("later")],
+                vec![None, Some(10)],
+                vec![true, true],
+            )?,
+        ];
+
+        // WHEN
+        let output = eval_aggregate(&aggregate, &inputs)?;
+
+        // THEN
+        assert_batches_eq(
+            &output,
+            "\
++-----------------------------------------------------+
+| txns                                                |
++-----------------------------------------------------+
+| [{appId: , version: }, {appId: later, version: 10}] |
++-----------------------------------------------------+",
+        );
+        Ok(())
+    }
+
+    // Test that an ungrouped collect_list over empty input returns one empty list.
+    #[test]
+    fn collect_list_of_empty_input_yields_one_empty_list() -> KernelResult<()> {
+        let schema = schema_ref! {
+            nullable "txn": { nullable "appId": STRING, nullable "version": LONG },
+        };
+        let aggregate = Aggregate::ungrouped(schema.clone())
+            .aggregate_as(Agg::collect_list(column_name!("txn"), 5), "txns")
+            .build()?;
+        let empty = RecordBatch::new_empty(Arc::new(schema.as_ref().try_into_arrow()?));
+        let output = eval_aggregate(&aggregate, &[empty])?;
+        assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        let lists = output[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        assert_eq!(lists.value_length(0), 0);
+        assert!(lists.is_valid(0));
+        Ok(())
+    }
+
+    /// Checks a table-formatted expectation without depending on HashMap group order.
+    fn assert_batches_eq(batches: &[RecordBatch], expected: &str) {
+        let mut expected_lines: Vec<_> = expected.trim().lines().collect();
+        sort_lines!(expected_lines);
+        assert_batches_sorted_eq!(expected_lines, batches);
     }
 
     #[test]

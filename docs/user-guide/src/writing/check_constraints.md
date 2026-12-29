@@ -45,7 +45,7 @@ snapshot.update_table(..)     start the transaction
 txn.check_constraints()       discover the constraints and compile them in your evaluator
 txn.ack_check_constraints()   acknowledge that your connector enforces them
 txn.write_state()             fails on a constrained table without the acknowledgement
-  validate, write, add_files  for each batch
+  validate, write, stage      for each batch
 txn.commit(..)                fails on a constrained table without the acknowledgement
 ```
 
@@ -105,11 +105,11 @@ async fn append_with_check_constraints(
     snapshot: SnapshotRef,
     batches: impl IntoIterator<Item = KernelResult<RecordBatch>>,
     compile_check: impl Fn(&str) -> KernelResult<CompiledCheck>,
-) -> KernelResult<CommitResult> {
+) -> delta_kernel::Result<CommitResult> {
     // 1. Start the transaction.
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "my-app/1.0", /* data_change */ true)
-        .build(engine, Box::new(FileSystemCommitter::new()))?;
+        .build(engine)?;
 
     // 2. Discover the constraints and compile each one before writing anything.
     let mut checks = Vec::new();
@@ -133,16 +133,18 @@ async fn append_with_check_constraints(
             // `true_count` skips nulls, so a `NULL` result fails the check like `false` does.
             let passed = check(&batch)?;
             if passed.true_count() != batch.num_rows() {
-                return Err(KernelError::generic(format!("CHECK constraint {name} violated")));
+                return Err(
+                    KernelError::generic(format!("CHECK constraint {name} violated")).into(),
+                );
             }
         }
         let data = ArrowEngineData::new(batch);
         let file_metadata = engine.write_parquet(&data, &write_context).await?;
-        txn.add_files(file_metadata);
+        txn.stage_file_additions(file_metadata);
     }
 
     // 5. Commit every validated file.
-    txn.commit(engine)
+    txn.commit(engine, &FileSystemCommitter)
 }
 ```
 

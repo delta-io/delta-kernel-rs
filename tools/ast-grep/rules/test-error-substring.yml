@@ -1,0 +1,54 @@
+id: test-error-substring
+language: Rust
+severity: warning
+message: Use assert_result_error_with_message for test assertions on error substrings.
+note: >-
+  Apply to Result values. Flags multiline assertions or assertions immediately after a plain
+  is_err() assertion on the same result.
+files:
+  - '{acceptance,default-engine,delta-kernel-unity-catalog,ffi,kernel}/{src,tests}/**/*.rs'
+rule:
+  pattern:
+    context: fn check() { assert!($RESULT.unwrap_err().to_string().contains($EXPECTED)); }
+    selector: expression_statement
+    strictness: cst
+  inside:
+    kind: function_item
+    follows:
+      kind: attribute_item
+      regex: '^#\[(test|tokio::test|rstest(?:::rstest)?)(\]|\()'
+      stopBy:
+        not:
+          kind: attribute_item
+    stopBy: end
+  any:
+    - regex: '\n'
+    - follows:
+        matches: redundant-is-err
+utils:
+  redundant-is-err:
+    pattern:
+      context: fn check() { assert!($RESULT.is_err()); }
+      selector: expression_statement
+      strictness: cst
+    not:
+      follows:
+        kind: attribute_item
+        stopBy:
+          not:
+            any:
+              - kind: line_comment
+              - kind: block_comment
+constraints:
+  RESULT:
+    kind: identifier
+  EXPECTED:
+    any:
+      - kind: string_literal
+      - kind: raw_string_literal
+    not:
+      regex: '[\r\n]'
+fix:
+  template: ::test_utils::assert_result_error_with_message($RESULT, $EXPECTED);
+  expandStart:
+    matches: redundant-is-err

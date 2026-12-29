@@ -7,7 +7,7 @@ tables, you provide your own `Committer` that routes commits through your catalo
 
 > [!WARNING]
 > Kernel rejects `FileSystemCommitter` on a catalog-managed table at `txn.commit()`
-> time. You must provide a catalog committer before commit runs.
+> time. You must pass a catalog committer to `txn.commit()`.
 
 Before reading this page, make sure you understand [Catalog-managed tables](./overview.md).
 
@@ -32,9 +32,7 @@ pub trait Committer: Send {
 }
 ```
 
-The trait has three methods. Two (`commit()` and `publish()`) carry the real
-logic; the third (`is_catalog_committer()`) is a one-line method that returns a
-constant:
+To write and publish a commit through your catalog, implement the methods shown above.
 
 1. **`commit()`** atomically commits the given actions at the version specified in
    `CommitMetadata`. Returns `CommitResponse::Committed` on success or
@@ -58,7 +56,7 @@ Kernel constructs `CommitMetadata` and passes it to your `commit()` method. Key 
 ```rust,ignore
 impl CommitMetadata {
     pub fn published_commit_path(&self) -> KernelResult<Url>;
-    pub fn staged_commit_path(&self) -> KernelResult<Url>;  // unique UUID each call
+    pub fn generate_staged_commit_path(&self) -> KernelResult<Url>;
     pub fn version(&self) -> Version;
     pub fn commit_type(&self) -> CommitType;
     pub fn in_commit_timestamp(&self) -> i64;
@@ -72,10 +70,8 @@ the full list.
 
 - `published_commit_path()` returns the final delta log path (e.g.,
   `s3://bucket/table/_delta_log/00000000000000000001.json`).
-- `staged_commit_path()` returns a unique staged commit path (e.g.,
+- `generate_staged_commit_path()` generates a URL for the staged commit file (e.g.,
   `s3://bucket/table/_delta_log/_staged_commits/00000000000000000001.<uuid>.json`).
-  Kernel generates a fresh UUID on every call; do not substitute a catalog-supplied
-  UUID.
 - `commit_type()` returns a `CommitType` variant indicating whether this is a table
   creation or a write, and whether the table is catalog-managed.
 - `in_commit_timestamp()` returns the timestamp (milliseconds since the Unix epoch,
@@ -88,10 +84,9 @@ the full list.
   publishing.
 
 > [!WARNING]
-> Call `staged_commit_path()` exactly once per `commit()` invocation. Because each
-> call produces a different UUID, a second call yields a different path: only one
-> path gets written, and if you use the other to tell the catalog, the catalog
-> points at a missing file.
+> When staging a commit file, call `generate_staged_commit_path()` once per commit attempt.
+> Use the URL with Kernel's generated UUID for both the file write and catalog registration.
+> Substituting a different UUID during registration would point the catalog at a missing file.
 
 ## CommitResponse
 
@@ -123,7 +118,7 @@ fn commit(
 ) -> KernelResult<CommitResponse> {
     // Write actions to _staged_commits/<version>.<uuid>.json. `actions` is
     // already a Box<dyn KernelResultIterator<...>>, so pass it directly (do not re-box).
-    let staged_path = commit_metadata.staged_commit_path()?;
+    let staged_path = commit_metadata.generate_staged_commit_path()?;
     let written_size = engine
         .json_handler()
         .write_json_file(&staged_path, actions, false)?;
@@ -132,11 +127,9 @@ fn commit(
 
 ### Step 2: Ratify through the catalog
 
-Call your catalog's commit API to ratify the staged commit. The exact arguments
-vary by catalog; Unity Catalog's `CommitRequest`, for example, carries the table
-id, commit version, staged filename, in-commit timestamp, and the maximum
-published version. Your catalog's API may look different. Here is the general
-shape:
+Call your catalog's commit API to ratify the file you wrote. For example, the
+Unity Catalog committer includes the filename from the generated URL in its
+`UpdateTableRequest`. Pass the same location to your catalog's ratification API.
 
 ```rust,ignore
     // Tell the catalog about the staged commit.
@@ -234,7 +227,7 @@ impl Committer for MyCatalogCommitter {
         commit_metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse> {
         // 1. Stage: write actions to _staged_commits/
-        let staged_path = commit_metadata.staged_commit_path()?;
+        let staged_path = commit_metadata.generate_staged_commit_path()?;
         let written_size = engine
             .json_handler()
             .write_json_file(&staged_path, actions, false)?;

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 #[cfg(doc)]
 use super::Transaction;
 use crate::EngineData;
@@ -23,8 +25,6 @@ pub(crate) trait StagedDataChanges {
     fn has_removes(&self) -> bool;
     /// Whether any DV-update inputs are staged, including batches with no matched rows.
     fn has_dv_inputs(&self) -> bool;
-    /// Whether any DV updates may affect files and require validation.
-    fn has_dv_updates(&self) -> bool;
 }
 
 /// Transaction mode that stages [`EngineData`] and commits through the imperative engine APIs.
@@ -32,15 +32,23 @@ pub(crate) trait StagedDataChanges {
 /// This is the default mode of [`Transaction`].
 #[derive(Default)]
 pub struct Imperative {
-    pub(super) add_files_metadata: Vec<Box<dyn EngineData>>,
-    pub(super) remove_files_metadata: Vec<FilteredEngineData>,
+    pub(super) add_files_metadata: Vec<Arc<dyn EngineData>>,
+    pub(super) remove_files_metadata: Vec<Arc<FilteredEngineData>>,
     // Matched scan files with new DV descriptors and rewritten statistics appended.
-    pub(super) dv_matched_files: Vec<FilteredEngineData>,
+    pub(super) dv_matched_files: Vec<Arc<FilteredEngineData>>,
     // Number of selected files within dv_matched_files (after selection vector is applied)
     pub(super) num_dv_updates: usize,
 }
 
-/// Declarative execution mode which stages data-file changes as relation handles.
+/// Transaction mode that stages data-file changes as [relation handles](RelationRef).
+///
+/// The executor must implement
+/// [`PlanExecutor::execute_and_retain`](crate::plans::PlanExecutor::execute_and_retain) because
+/// commit preparation retains intermediate relations.
+///
+/// The connector's executor must keep both staged and internally created relations available for
+/// as long as the transaction is in use. The connector is also responsible for cleaning up these
+/// relations after the transaction is complete.
 #[cfg(feature = "declarative-plans")]
 #[derive(Debug, Default)]
 pub struct Declarative {
@@ -66,10 +74,6 @@ impl StagedDataChanges for Imperative {
     fn has_dv_inputs(&self) -> bool {
         !self.dv_matched_files.is_empty()
     }
-
-    fn has_dv_updates(&self) -> bool {
-        self.num_dv_updates > 0
-    }
 }
 
 #[cfg(feature = "declarative-plans")]
@@ -84,11 +88,6 @@ impl StagedDataChanges for Declarative {
 
     fn has_dv_inputs(&self) -> bool {
         !self.dv_updates.is_empty()
-    }
-
-    fn has_dv_updates(&self) -> bool {
-        // Relation match counts are unknown until execution.
-        self.has_dv_inputs()
     }
 }
 

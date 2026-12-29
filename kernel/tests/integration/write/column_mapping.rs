@@ -20,14 +20,16 @@ use delta_kernel::schema::{DataType, MetadataValue, StructField, schema, schema_
 use delta_kernel::table_features::{ColumnMappingMode, get_any_level_column_physical_name};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::{Engine, FileMeta, Snapshot};
+use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    add_commit, assert_partition_values, assert_schema_has_field,
+    TransactionTestHelper, add_commit, assert_partition_values, assert_schema_has_field,
     column_mapping_fixtures as fixtures, copy_directory, create_table_and_load_snapshot,
     engine_store_setup, nested_batches, nested_schema, read_actions_from_commit, read_add_infos,
-    read_scan, remove_all_and_get_remove_actions, resolve_field, test_table_setup,
-    write_batch_to_table,
+    read_scan, remove_all_and_get_remove_actions, resolve_field, test_all_txn_modes,
+    test_table_setup, write_batch_to_table,
 };
 use url::Url;
 
@@ -41,12 +43,13 @@ use crate::common::write_utils::{
 /// 4. Reads a parquet footer to verify physical names/IDs
 /// 5. Reads data back to verify correctness
 /// 6. Removes files and verifies remove.stats matches the original add.stats
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[case::cm_none(ColumnMappingMode::None)]
 #[case::cm_id(ColumnMappingMode::Id)]
 #[case::cm_name(ColumnMappingMode::Name)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_column_mapping_write(
+    helper: impl TransactionTestHelper,
     #[case] cm_mode: ColumnMappingMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
@@ -71,6 +74,7 @@ async fn test_column_mapping_write(
         ColumnMappingMode::Name => "name",
     };
     let mut latest_snapshot = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema.clone(),
         engine.as_ref(),
@@ -97,8 +101,14 @@ async fn test_column_mapping_write(
 
     // Step 2: Write two batches
     for data in nested_batches()? {
-        latest_snapshot =
-            write_batch_to_table(&latest_snapshot, engine.as_ref(), data, HashMap::new()).await?;
+        latest_snapshot = write_batch_to_table(
+            &helper,
+            &latest_snapshot,
+            engine.as_ref(),
+            data,
+            HashMap::new(),
+        )
+        .await?;
     }
 
     // Enable writeStatsAsStruct so the checkpoint contains native stats_parsed.
@@ -285,8 +295,12 @@ async fn test_column_mapping_write(
             "should have at least one add with stats"
         );
 
-        let remove_actions =
-            remove_all_and_get_remove_actions(&latest_snapshot, &table_url, engine.as_ref())?;
+        let remove_actions = remove_all_and_get_remove_actions(
+            &helper,
+            &latest_snapshot,
+            &table_url,
+            engine.as_ref(),
+        )?;
         assert!(
             !remove_actions.is_empty(),
             "Expected at least one remove action"
@@ -310,12 +324,13 @@ async fn test_column_mapping_write(
 }
 
 /// Verifies that partitioned writes use physical column names in add.partitionValues.
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[case::cm_none("./tests/data/partition_cm/none")]
 #[case::cm_id("./tests/data/partition_cm/id")]
 #[case::cm_name("./tests/data/partition_cm/name")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_column_mapping_partitioned_write(
+    helper: impl TransactionTestHelper,
     #[case] table_dir: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
@@ -363,7 +378,7 @@ async fn test_column_mapping_partitioned_write(
         vec![Arc::new(Int32Array::from(vec![1, 2]))],
     )?;
     let partition_values = HashMap::from([("category".to_string(), Scalar::String("A".into()))]);
-    write_batch_to_table(&snapshot, engine.as_ref(), batch, partition_values).await?;
+    write_batch_to_table(&helper, &snapshot, engine.as_ref(), batch, partition_values).await?;
 
     // Read commit log and verify add.partitionValues key uses physical name
     let add_actions = read_actions_from_commit(&table_url, 1, "add")?;
@@ -374,8 +389,12 @@ async fn test_column_mapping_partitioned_write(
 
     // Remove the written file and verify remove action preserves physical names
     let post_write_snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    let remove_actions =
-        remove_all_and_get_remove_actions(&post_write_snapshot, &table_url, engine.as_ref())?;
+    let remove_actions = remove_all_and_get_remove_actions(
+        &helper,
+        &post_write_snapshot,
+        &table_url,
+        engine.as_ref(),
+    )?;
     assert!(
         !remove_actions.is_empty(),
         "no remove action found in commit log"
@@ -389,11 +408,13 @@ async fn test_column_mapping_partitioned_write(
 
 // Two fields with same physical name at different physical paths is valid. Write
 // should succeed.
-#[rstest::rstest]
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_same_phy_name_different_path(
+    helper: impl TransactionTestHelper,
     #[values("name", "id")] cm_mode: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let state = helper.new_state(None);
     let (_tmp_dir, table_path, _) = test_table_setup()?;
     let table_url = Url::from_directory_path(&table_path).unwrap();
     let store: Arc<DynObjectStore> = Arc::new(LocalFileSystem::new());
@@ -406,10 +427,13 @@ async fn test_same_phy_name_different_path(
     );
 
     let logical_schema = Arc::new(fixtures::same_leaf_phy_name_under_different_parents());
-    let snapshot = create_table(table_url.as_str(), logical_schema.clone(), "Test/1.0", true)
-        .with_table_properties([("delta.columnMapping.mode", cm_mode)])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        create_table(table_url.as_str(), logical_schema.clone(), "Test/1.0", true)
+            .with_table_properties([("delta.columnMapping.mode", cm_mode)]),
+        engine.as_ref(),
+    )?;
+    let snapshot = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
 
     // Build a RecordBatch matching the logical schema.
@@ -434,7 +458,8 @@ async fn test_same_phy_name_different_path(
         vec![Arc::new(outer1_array), Arc::new(outer2_array)],
     )?;
 
-    let snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+    let snapshot =
+        write_batch_to_table(&helper, &snapshot, engine.as_ref(), batch, HashMap::new()).await?;
 
     // Scan back and verify the round-tripped rows.
     let scan = snapshot.scan_builder().build()?;
@@ -483,9 +508,11 @@ async fn test_duplicated_phy_path_rejected(
 /// A table left with residual `delta.columnMapping.*` annotations while mapping is off must still
 /// be readable and appendable: the annotations are inert and columns resolve by logical name.
 /// Kernel matches delta-spark, which ignores residual annotations in `NoMapping` mode.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_read_and_append_tolerates_stale_column_mapping_when_disabled()
--> Result<(), Box<dyn std::error::Error>> {
+async fn test_read_and_append_tolerates_stale_column_mapping_when_disabled(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp_dir = tempfile::tempdir()?;
     let table_url = Url::from_directory_path(tmp_dir.path()).unwrap();
     let store: Arc<DynObjectStore> = Arc::new(LocalFileSystem::new());
@@ -541,7 +568,7 @@ async fn test_read_and_append_tolerates_stale_column_mapping_when_disabled()
         ],
     )?;
     let post_write =
-        write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+        write_batch_to_table(&helper, &snapshot, engine.as_ref(), batch, HashMap::new()).await?;
 
     let scan = post_write.scan_builder().build()?;
     let batches = read_scan(&scan, engine.clone())?;

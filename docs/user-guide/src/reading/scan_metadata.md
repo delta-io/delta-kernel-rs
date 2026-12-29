@@ -8,10 +8,6 @@ may happen in parallel.
 
 Before reading this page, make sure you understand [Building a Scan](./building_a_scan.md).
 
-> [!NOTE]
-> `scan_metadata()` parallelizes data reads but not log replay. To parallelize log replay as
-> well, see [Distributed Log Replay](./parallel_scan_metadata.md).
-
 ## Example pattern
 
 The execution flow below illustrates how one might implement parallel data reads using
@@ -46,9 +42,9 @@ For example:
 ```rust,no_run
 # extern crate delta_kernel;
 # use delta_kernel::scan::state::ScanFile;
-# use delta_kernel::{KernelResult, Engine};
+# use delta_kernel::{Result, Engine};
 # fn perform_read(_chunk: &[ScanFile]) {}
-# fn example(scan: &delta_kernel::scan::Scan, engine: &dyn Engine) -> KernelResult<()> {
+# fn example(scan: &delta_kernel::scan::Scan, engine: &dyn Engine) -> Result<()> {
 fn collect_files(files: &mut Vec<ScanFile>, file: ScanFile) {
     files.push(file);
 }
@@ -94,9 +90,10 @@ pub struct ScanFile {
 }
 ```
 
-In a distributed engine, for example, you could serialize the `ScanFile` data along with
-the scan's `physical_schema()` and `logical_schema()`, then ship them to workers. Or in
-a multi-threaded engine, you can send them through in-memory channels.
+You can pass scan metadata between threads through in-memory channels. To send it to a remote
+worker, define a wire format for the file metadata, the physical and logical schemas, and any
+predicate and transform your worker uses. Kernel expressions and predicates do not implement
+Serde.
 
 ## Reading and transforming data
 
@@ -218,9 +215,7 @@ let physical_schema = scan.physical_schema();
 ### Logical schema
 
 `Scan::logical_schema()` returns the output schema of the scan — the schema your engine
-sees after all transforms have been applied. Pass this to `transform_to_logical` and
-serialize it alongside `physical_schema` and each `ScanFile` when distributing work to
-remote workers.
+sees after all transforms have been applied. Pass this to `transform_to_logical`.
 
 ```rust,ignore
 let logical_schema = scan.logical_schema();
@@ -241,11 +236,6 @@ if let Some(predicate) = scan.physical_predicate() {
 ```
 
 If the scan has no predicate, this returns `None`.
-
-> [!TIP]
-> When distributing work to remote workers, serialize the physical schema, logical schema,
-> physical predicate, and the `ScanFile` data together. Workers need all four to read files
-> correctly.
 
 ## Typed partition values
 
@@ -283,10 +273,13 @@ of parsing the string map per file. The raw string map is still present.
 
 By default, offset-less `TIMESTAMP` partition strings are interpreted in UTC. Use
 `PartitionValuesOptions::with_timestamp_timezone` with a recognized IANA timezone or a normalized
-`+HH:MM` or `-HH:MM` fixed offset to interpret offset-less partition values in another timezone. The
-configured timezone must match the timezone used when they were written. An explicit offset in a
-partition value takes precedence. When Kernel parses the partition string map, this setting affects
-both partition pruning and returned parsed partition values.
+`+HH:MM[:SS]` or `-HH:MM[:SS]` fixed offset (`Z` means UTC) to interpret offset-less partition
+values in another timezone. The exact uppercase IDs `EST`, `MST`, and `HST` use fixed offsets
+`-05:00`, `-07:00`, and `-10:00`; full IANA region names preserve historical clock transitions.
+A short ID embedded in a partition value follows its IANA region. The configured timezone must
+match the timezone used when the value was written. An offset or timezone in a partition value
+takes precedence. When Kernel parses the partition string map, this setting affects both partition
+pruning and returned parsed partition values.
 
 When a checkpoint stores compatible `partitionValues_parsed`, Kernel uses those values directly
 instead of reparsing the offset-less `TIMESTAMP` partition strings with the supplied timezone. The
@@ -294,11 +287,20 @@ instead of reparsing the offset-less `TIMESTAMP` partition strings with the supp
 represents an integer number of microseconds since the Unix epoch; for example, `0` represents
 `1970-01-01T00:00:00Z` (UTC).
 
+To see whether a batch's `partitionValues_parsed` came from the checkpoint or from the string map,
+call `ScanMetadata::partition_values_source`. It returns `None` when the batch has no
+`partitionValues_parsed` column. Checkpoint values are fixed instants; derived values of
+offset-less `TIMESTAMP` strings change with the timezone. The source also depends on the scan
+configuration, because a predicate-only scan emits only the partition fields the predicate
+references. If you cache parsed partition values across scans that use different timezones, reuse a
+cached checkpoint value only when the current batch also reports a checkpoint source for the same
+emitted fields.
+
 Kernel doesn't yet support timezone-aware row transforms for `TIMESTAMP` partitions.
 `PartitionValuesOptions::with_timestamp_timezone` omits per-file row transforms when the table has
 `TIMESTAMP` partitions. As a result, `Scan::execute` returns an error in this case.
-`Scan::parallel_scan_metadata` and `Scan::declarative_metadata_scan_plan` also return errors in this
-case. You can use `scan_metadata` and reconstruct logical rows in your connector.
+`Scan::declarative_metadata_scan_plan` also returns an error in this case. You can use
+`scan_metadata` and reconstruct logical rows in your connector.
 
 `TIMESTAMP_NTZ` remains timezone-independent. For daylight-saving transitions, ambiguous local times
 use the earlier instant, and nonexistent local times use the offset from before the transition.
@@ -320,7 +322,7 @@ use delta_kernel::CancellationTokenRef;
 
 // `token` is your connector's cancellation handle, implementing `CancellationToken`.
 // It is commonly a thin wrapper over your runtime's primitive (e.g.
-// `tokio_util::sync::CancellationToken`). See "Cancellation-aware reads" in
+// `tokio_util::sync::CancellationToken`). See "Support cancellation" in
 // Implementing the Engine Trait for how to build one.
 let token: CancellationTokenRef = my_request_token();
 
@@ -330,27 +332,25 @@ let scan = snapshot
     .build()?;
 
 for metadata in scan.scan_metadata(engine)? {
-    let metadata = metadata?; // may yield Err(KernelError::Cancelled) if cancellation stops replay
+    // Cancellation may stop replay with Error::Kernel(KernelError::Cancelled).
+    let metadata = metadata?;
     // ... process the batch ...
 }
 ```
 
 Cancellation is cooperative. Kernel passes the token to the Engine's
-[cancellation-aware operations](../connector/implementing_engine.md#cancellation-aware-reads),
+[cancellation-aware operations](../connector/implementing_engine.md#support-cancellation),
 which prevent new I/O after detecting cancellation. An Engine may also interrupt I/O already in
 flight.
 
 Cancellation can race with successful completion. Work already initiated may complete and its
 results may still be returned. If cancellation stops replay before completion, it surfaces as
-`KernelError::Cancelled` rather than a partial result that appears complete.
+`Error::Kernel(KernelError::Cancelled)` rather than a partial result that appears complete.
 
 Without a scan token, Kernel leaves I/O cancellation to your engine's handlers, and it does
 not check cancellation while consuming cached metadata passed to `scan_metadata_from`.
-[`parallel_scan_metadata()`](./parallel_scan_metadata.md) rejects a scan token; it doesn't provide
-end-to-end cancellation across its distributed phases.
 
 ## What's next
 
 - [Column Selection](./column_selection.md): projecting specific columns
-- [Distributed Log Replay](./parallel_scan_metadata.md): distributing log replay for large tables
 - [Filter Pushdown and File Skipping](./filter_pushdown.md): predicate-based optimization

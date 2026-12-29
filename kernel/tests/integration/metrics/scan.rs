@@ -7,6 +7,9 @@
 use std::sync::Arc;
 
 use delta_kernel::{Engine, Snapshot};
+use rstest::rstest;
+use test_utils::rstest_reuse::apply;
+use test_utils::{TransactionTestHelper, test_all_txn_modes};
 
 use super::{LogState, TestTableBuilder, measuring_engine};
 
@@ -22,12 +25,14 @@ use super::{LogState, TestTableBuilder, measuring_engine};
 /// Note: `scan.execute()` also does its own log replay (to collect Add/Remove
 /// actions for scan metadata), so `json_read_calls` is non-zero even after the
 /// reporter reset.
-#[test]
-fn scan_execute_contributes_parquet_data_file_reads() -> delta_kernel::Result<()> {
+#[apply(test_all_txn_modes)]
+fn scan_execute_contributes_parquet_data_file_reads(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(2))
         .with_data(1, 1)
-        .build()?;
+        .build_in(&helper)?;
 
     let (engine, reporter, _guard) = measuring_engine(table.store().clone());
     let snap = Snapshot::builder_for(table.table_root()).build(&engine)?;

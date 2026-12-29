@@ -14,13 +14,10 @@ use delta_kernel_workloads::models::{ReadOperation, Spec};
 use test_utils::CountingReporter;
 use tracing_subscriber::util::SubscriberInitExt;
 
-// Checked-in registry mapping each benchmark to its harness configs. Lives under the crate root
-// (not the gitignored, downloaded `workloads/` dir), so it is loaded relative to
-// CARGO_MANIFEST_DIR.
 const REGISTRY_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/bench-registry.json");
 
 // Loads all workloads and sets up a shared runtime, then registers each as a top-level benchmark.
-// For each workload, builds a runner that encapsulates the state (table info, engine, config, etc.)
+// For each workload, builds a runner that encapsulates the state (table info, engine, etc.)
 // and execution logic. After each Criterion timing pass, runs one IO-profiling iteration and
 // prints per-call storage and log-replay counts.
 fn workload_benchmarks(c: &mut Criterion) {
@@ -50,24 +47,18 @@ fn workload_benchmarks(c: &mut Criterion) {
                 let configs = registry
                     .read_configs(workload)
                     .expect("loaded workload must have a registry table key");
-                for operation in [ReadOperation::ReadMetadata] {
-                    for config in &configs {
-                        let name = configured_benchmark_name(
-                            &workload.table_info,
-                            case_name,
-                            &config.name,
-                        );
-                        let runner = create_read_runner(
-                            name,
-                            read_spec,
-                            operation,
-                            config.clone(),
-                            &workload.table_info,
-                            runtime.clone(),
-                        )
-                        .expect("Failed to create read runner");
-                        run_benchmark(c, runner.as_ref(), &reporter);
-                    }
+                for config in configs {
+                    let name =
+                        configured_benchmark_name(&workload.table_info, case_name, &config.name);
+                    let runner = create_read_runner(
+                        name,
+                        read_spec,
+                        ReadOperation::ReadMetadata,
+                        &workload.table_info,
+                        runtime.clone(),
+                    )
+                    .expect("Failed to create read runner");
+                    run_benchmark(c, runner.as_ref(), &reporter);
                 }
             }
             Spec::SnapshotConstruction(snapshot_construction_spec) => {

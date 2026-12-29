@@ -1,5 +1,4 @@
-//! Utilities for reading the `_last_checkpoint` file. Maybe this file should instead go under
-//! log_segment module since it should only really be used there? as hint for listing?
+//! Utilities for reading and constructing portable `_last_checkpoint` metadata.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,6 +13,8 @@ use crate::actions::CheckpointAction;
 use crate::actions::{
     CheckpointMetadata, DomainMetadata, Metadata, Protocol, SetTransaction, Sidecar,
 };
+use crate::metrics::events::LAST_CHECKPOINT_READ_SPAN;
+use crate::metrics::{LastCheckpointReadOutcome, SnapshotLoadMetricContext};
 use crate::path::{CheckpointInstance, ParsedLogPath};
 use crate::schema::SchemaRef;
 use crate::{FileMeta, KernelError, KernelResult, StorageHandler, Version};
@@ -30,6 +31,7 @@ const LAST_CHECKPOINT_FILE_NAME: &str = "_last_checkpoint";
 const LAST_CHECKPOINT_SIDECARS_THRESHOLD: usize = 30;
 const LAST_CHECKPOINT_NON_FILE_ACTIONS_THRESHOLD: usize = 30;
 
+/// Portable checkpoint metadata matching the fields of `_last_checkpoint`.
 // Note: Schema can not be derived because the checkpoint schema is only known at runtime.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(Default))]
@@ -51,6 +53,7 @@ pub(crate) struct LastCheckpointHint {
     /// The schema of the checkpoint file.
     pub(crate) checkpoint_schema: Option<SchemaRef>,
     /// The checksum of the last checkpoint JSON.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) checksum: Option<String>,
     /// Additional metadata about the last checkpoint.
     pub(crate) tags: Option<HashMap<String, String>>,
@@ -58,23 +61,19 @@ pub(crate) struct LastCheckpointHint {
     /// file the hint describes. Absent for V1 / classic checkpoints.
     pub(crate) v2_checkpoint: Option<LastCheckpointV2>,
 
-    /// The checkpoint format the writer tagged this hint with, which
-    /// determines how the hint is consumed:
+    /// The checkpoint format the writer recorded in `_last_checkpoint`.
     ///
-    /// - **absent** (`None`): a classic / multi-part / V2 checkpoint. Kernel knows this format, so
-    ///   the hint is valid and used as-is (see [`Self::applies_to`]).
-    /// - **`AdaptiveMetadataTree`**: an AMT checkpoint; the embedded
-    ///   [`amt_checkpoint`](Self::amt_checkpoint) carries the prefetched checkpoint state.
-    /// - **`Unknown`**: a `checkpointType` value kernel does not recognize (e.g. from a newer
-    ///   writer). The whole hint is dropped at read time (see [`Self::try_read`]) and the reader
-    ///   falls back to log replay.
+    /// - An absent `checkpointType` identifies a classic, multi-part, or V2 checkpoint.
+    ///   [`Self::applies_to`] checks whether the hint describes the selected checkpoint.
+    /// - `AdaptiveMetadataTree` identifies a manifest checkpoint. With `adaptive-metadata-in-dev`,
+    ///   `amtCheckpoint` carries the manifest commit version and optional prefetched state.
+    ///   Without that feature, [`Self::try_read`] drops the hint.
+    /// - An unrecognized value, for example from a newer writer, parses as
+    ///   [`CheckpointType::Unknown`]. [`Self::try_read`] drops the whole hint so the reader can
+    ///   discover the snapshot from the log.
     ///
-    /// Absent and `Unknown` are thus distinct: absence is a known (legacy) checkpoint, whereas an
-    /// unrecognized value invalidates the hint.
-    ///
-    /// Skipped on serialize when `None` so a classic hint's wire form is identical whether or not
-    /// the `adaptive-metadata-in-dev` feature is compiled in.
-    #[cfg(feature = "adaptive-metadata-in-dev")]
+    /// Writers omit this field when it is `None`, preserving the conventional hint's JSON format
+    /// with or without manifest support.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) checkpoint_type: Option<CheckpointType>,
 
@@ -95,7 +94,6 @@ pub(crate) struct LastCheckpointHint {
 /// An unrecognized wire value deserializes to [`CheckpointType::Unknown`]
 /// rather than failing the parse, signaling `LastCheckpointHint::try_read` to drop the hint so
 /// the reader falls back to log replay.
-#[cfg(feature = "adaptive-metadata-in-dev")]
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[internal_api]
 pub(crate) enum CheckpointType {
@@ -114,7 +112,6 @@ pub(crate) enum CheckpointType {
 // read-only fallback sentinel with no wire representation a writer should produce, and the derived
 // impl would emit the bogus string `"Unknown"`. Kernel never writes `Unknown` today, so this only
 // fires if a read-in hint is ever serialized back -- in which case failing closed is correct.
-#[cfg(feature = "adaptive-metadata-in-dev")]
 impl Serialize for CheckpointType {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> KernelResult<S::Ok, S::Error> {
         match self {
@@ -220,7 +217,7 @@ impl LastCheckpointHint {
         self.version
     }
 
-    /// Returns the checkpoint action count.
+    /// Returns the checkpoint action count, or -1 when unknown.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn size(&self) -> i64 {
@@ -309,7 +306,6 @@ impl LastCheckpointHint {
             checksum,
             tags,
             v2_checkpoint,
-            #[cfg(feature = "adaptive-metadata-in-dev")]
             checkpoint_type: None,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             amt_checkpoint: None,
@@ -367,7 +363,7 @@ impl LastCheckpointHint {
     /// Describes why this hint's `checkpointType`, `amtCheckpoint`, and `v2Checkpoint` fields
     /// cannot describe a single checkpoint, or `None` if they are consistent.
     #[cfg(feature = "adaptive-metadata-in-dev")]
-    fn amt_fields_problem(&self) -> Option<&'static str> {
+    fn unsupported_format_reason(&self) -> Option<&'static str> {
         match (
             self.checkpoint_type,
             &self.amt_checkpoint,
@@ -381,6 +377,13 @@ impl LastCheckpointHint {
             (_, Some(_), Some(_)) => Some("has both amtCheckpoint and v2Checkpoint"),
             _ => None,
         }
+    }
+
+    /// Without manifest support, a tagged hint cannot identify a conventional checkpoint.
+    #[cfg(not(feature = "adaptive-metadata-in-dev"))]
+    fn unsupported_format_reason(&self) -> Option<&'static str> {
+        self.checkpoint_type
+            .map(|_| "has an unsupported checkpointType")
     }
 
     /// Parses a hint from raw `_last_checkpoint` bytes, dropping oversized fields so the retained
@@ -430,56 +433,65 @@ impl LastCheckpointHint {
         Ok(log_root.join(LAST_CHECKPOINT_FILE_NAME)?)
     }
 
-    /// Try reading the `_last_checkpoint` file.
+    /// Reads and validates the `_last_checkpoint` hint.
     ///
-    /// Note that we typically want to ignore a missing/invalid `_last_checkpoint` file without
-    /// failing the read. Thus, the semantics of this function are to return `None` if the file is
-    /// not found or is invalid JSON. Unexpected/unrecoverable errors are returned as `Err` case and
-    /// are assumed to cause failure.
-    // TODO(#1047): weird that we propagate FileNotFound as part of the iterator instead of top-
-    // level result coming from storage.read_files
+    /// Returns `Ok(None)` for a [missing](KernelError::FileNotFound), empty or invalid hint. Other
+    /// errors, including [cancellation](KernelError::Cancelled), propagate.
+    ///
+    /// Emits one [`LastCheckpointReadCompleted`](crate::metrics::LastCheckpointReadCompleted)
+    /// event per call when metrics reporting is enabled. Empty or invalid hints report
+    /// [`LastCheckpointReadOutcome::Invalid`], while a file-not-found error reports
+    /// [`LastCheckpointReadOutcome::NotFound`].
     #[instrument(
-        name = "last_checkpoint.read",
+        name = LAST_CHECKPOINT_READ_SPAN,
         skip_all,
-        fields(enable_call_frame),
+        fields(
+            report,
+            outcome,
+            enable_call_frame,
+            operation_id = %metric_context.operation_id,
+            correlation_id = metric_context.correlation_id.as_deref().unwrap_or("")
+        ),
         err
     )]
     pub(crate) fn try_read(
         storage: &dyn StorageHandler,
         log_root: &Url,
+        metric_context: &SnapshotLoadMetricContext,
     ) -> KernelResult<Option<LastCheckpointHint>> {
         let file_path = Self::path(log_root)?;
-        match storage.read_files(vec![(file_path, None)])?.next() {
-            Some(Ok(data)) => {
+        match storage.read_small_file((file_path, None)) {
+            Ok(data) => {
                 let result = Self::from_bytes_with_oversized_fields_dropped(&data)
                     .inspect_err(|e| warn!("invalid _last_checkpoint JSON: {e}"))
                     .ok()
                     // Kernel cannot tell which checkpoint a hint describes if its `checkpointType`
                     // is unrecognized or its AMT fields are inconsistent. Such a hint is dropped so
                     // the reader falls back to log replay.
-                    .filter(|_hint| {
-                        #[cfg(feature = "adaptive-metadata-in-dev")]
-                        if let Some(problem) = _hint.amt_fields_problem() {
+                    .filter(|hint| {
+                        if let Some(problem) = hint.unsupported_format_reason() {
                             warn!(
-                                version = _hint.version,
+                                version = hint.version,
                                 "_last_checkpoint {problem}; dropping"
                             );
                             return false;
                         }
                         true
                     });
+                record_read_outcome(if result.is_some() {
+                    LastCheckpointReadOutcome::Success
+                } else {
+                    LastCheckpointReadOutcome::Invalid
+                });
                 info!(hint = result.as_ref().map(|h| h.summary()));
                 Ok(result)
             }
-            Some(Err(KernelError::FileNotFound(_))) => {
+            Err(KernelError::FileNotFound(_)) => {
+                record_read_outcome(LastCheckpointReadOutcome::NotFound);
                 info!("_last_checkpoint file not found");
                 Ok(None)
             }
-            Some(Err(err)) => Err(err),
-            None => {
-                warn!("empty _last_checkpoint file");
-                Ok(None)
-            }
+            Err(err) => Err(err),
         }
     }
 
@@ -556,22 +568,112 @@ impl LastCheckpointV2 {
     }
 }
 
+fn record_read_outcome(outcome: LastCheckpointReadOutcome) {
+    tracing::Span::current().record("outcome", outcome.as_ref());
+}
+
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "adaptive-metadata-in-dev")]
     use bytes::Bytes;
     use rstest::rstest;
 
     use super::*;
-    use crate::engine::CancellableEngine;
     use crate::engine::sync::SyncEngine;
-    use crate::engine::test_delegating::DelegatingEngine;
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    use crate::object_store::memory::InMemory;
+    use crate::engine::{CancellableEngine, DelegatingEngine};
+    use crate::metrics::MetricEvent;
     use crate::schema::schema;
     use crate::table_features::TableFeature;
-    use crate::unit_test_utils::create_log_path;
+    use crate::unit_test_utils::{
+        CapturingReporter, create_log_path, install_thread_local_metrics_reporter,
+    };
     use crate::{Engine, KernelResultIterator, Result};
+
+    fn assert_read_outcome(reporter: &CapturingReporter, expected: LastCheckpointReadOutcome) {
+        let reads: Vec<_> = reporter
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                MetricEvent::LastCheckpointReadCompleted(event) => Some(event.outcome),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reads, [expected]);
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReadBehavior {
+        Data(&'static [u8]),
+        TopLevelNotFound,
+        TopLevelError,
+        IteratorNotFound,
+        IteratorError,
+        EmptyIterator,
+    }
+
+    #[rstest]
+    #[case::valid(
+        ReadBehavior::Data(br#"{"version": 5, "size": 10}"#),
+        LastCheckpointReadOutcome::Success,
+        false
+    )]
+    #[case::empty_file(ReadBehavior::Data(b""), LastCheckpointReadOutcome::Invalid, false)]
+    #[case::malformed(
+        ReadBehavior::Data(b"invalid"),
+        LastCheckpointReadOutcome::Invalid,
+        false
+    )]
+    #[case::missing_fields(ReadBehavior::Data(b"{}"), LastCheckpointReadOutcome::Invalid, false)]
+    #[case::top_level_not_found(
+        ReadBehavior::TopLevelNotFound,
+        LastCheckpointReadOutcome::NotFound,
+        false
+    )]
+    #[case::top_level_error(ReadBehavior::TopLevelError, LastCheckpointReadOutcome::Error, true)]
+    #[case::iterator_not_found(
+        ReadBehavior::IteratorNotFound,
+        LastCheckpointReadOutcome::NotFound,
+        false
+    )]
+    #[case::iterator_error(ReadBehavior::IteratorError, LastCheckpointReadOutcome::Error, true)]
+    #[case::empty_iterator(ReadBehavior::EmptyIterator, LastCheckpointReadOutcome::Error, true)]
+    fn try_read_reports_one_outcome_and_preserves_result(
+        #[case] behavior: ReadBehavior,
+        #[case] expected: LastCheckpointReadOutcome,
+        #[case] returns_error: bool,
+    ) {
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let log_root = Url::parse("memory:///_delta_log/").unwrap();
+        let result = LastCheckpointHint::try_read(
+            &TestStorageHandler(Some(behavior)),
+            &log_root,
+            &SnapshotLoadMetricContext::for_test(),
+        );
+        assert_eq!(result.is_err(), returns_error);
+        if !returns_error {
+            assert_eq!(
+                result.unwrap().is_some(),
+                expected == LastCheckpointReadOutcome::Success
+            );
+        }
+        assert_read_outcome(&reporter, expected);
+    }
+
+    #[test]
+    fn invalid_log_root_reports_error_without_reading_storage() {
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let log_root = Url::parse("data:text/plain,not-a-directory").unwrap();
+        assert!(
+            LastCheckpointHint::try_read(
+                &TestStorageHandler(None),
+                &log_root,
+                &SnapshotLoadMetricContext::for_test()
+            )
+            .is_err()
+        );
+        assert_read_outcome(&reporter, LastCheckpointReadOutcome::Error);
+    }
 
     /// A real `_last_checkpoint` for a V2 checkpoint carries a `v2Checkpoint` object; we parse its
     /// `path` and file metadata. An empty `sidecarFiles` (a leaf checkpoint) parses to `Some([])`,
@@ -805,7 +907,7 @@ mod tests {
         #[case] retained: bool,
     ) {
         let log_root = Url::parse("memory:///_delta_log/").unwrap();
-        let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
+        let engine = SyncEngine::in_memory();
         let storage = engine.storage_handler();
         storage
             .put(
@@ -814,8 +916,23 @@ mod tests {
                 true,
             )
             .unwrap();
-        let hint = LastCheckpointHint::try_read(storage.as_ref(), &log_root).unwrap();
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let hint = LastCheckpointHint::try_read(
+            storage.as_ref(),
+            &log_root,
+            &SnapshotLoadMetricContext::for_test(),
+        )
+        .unwrap();
         assert_eq!(hint.is_some(), retained, "{json}");
+        assert_read_outcome(
+            &reporter,
+            if retained {
+                LastCheckpointReadOutcome::Success
+            } else {
+                LastCheckpointReadOutcome::Invalid
+            },
+        );
     }
 
     /// `AdaptiveMetadataTree` serializes to its wire string, but `Unknown` refuses to serialize --
@@ -1344,8 +1461,12 @@ mod tests {
 
         let (engine, snapshot, _tempdir) = load_test_table(table)?;
         let seg = snapshot.log_segment();
-        let hint = LastCheckpointHint::try_read(engine.storage_handler().as_ref(), &seg.log_root)?
-            .expect("table has a _last_checkpoint");
+        let hint = LastCheckpointHint::try_read(
+            engine.storage_handler().as_ref(),
+            &seg.log_root,
+            &SnapshotLoadMetricContext::for_test(),
+        )?
+        .expect("table has a _last_checkpoint");
         let v2 = hint.v2_checkpoint.as_ref().expect("V2 checkpoint hint");
 
         // Version, checkpoint file path, and sidecar paths are this table's exact identity.
@@ -1485,19 +1606,38 @@ mod tests {
         Ok(())
     }
 
-    /// A storage handler whose every method panics, so a test can prove an operation never touched
-    /// storage.
-    struct NoIoStorageHandler;
+    /// Only the configured read behavior is allowed; all other storage calls panic.
+    struct TestStorageHandler(Option<ReadBehavior>);
 
-    impl StorageHandler for NoIoStorageHandler {
-        fn list_from(&self, _path: &Url) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+    impl StorageHandler for TestStorageHandler {
+        fn list_from(
+            &self,
+            _path: &Url,
+            _end: Option<&Url>,
+        ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
             panic!("list_from should not be called");
         }
         fn read_files(
             &self,
             _files: Vec<crate::FileSlice>,
-        ) -> KernelResult<Box<dyn KernelResultIterator<bytes::Bytes>>> {
-            panic!("read_files should not be called");
+        ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
+            let Some(behavior) = self.0 else {
+                panic!("read_files should not be called");
+            };
+            match behavior {
+                ReadBehavior::Data(data) => {
+                    Ok(Box::new(std::iter::once(Ok(Bytes::from_static(data)))))
+                }
+                ReadBehavior::TopLevelNotFound => Err(KernelError::file_not_found("hint")),
+                ReadBehavior::TopLevelError => Err(KernelError::generic("read failed")),
+                ReadBehavior::IteratorNotFound => Ok(Box::new(std::iter::once(Err(
+                    KernelError::file_not_found("hint"),
+                )))),
+                ReadBehavior::IteratorError => Ok(Box::new(std::iter::once(Err(
+                    KernelError::generic("read failed"),
+                )))),
+                ReadBehavior::EmptyIterator => Ok(Box::new(std::iter::empty())),
+            }
         }
         fn put(&self, _path: &Url, _data: bytes::Bytes, _overwrite: bool) -> KernelResult<()> {
             panic!("put should not be called");
@@ -1519,14 +1659,21 @@ mod tests {
     // touched.
     #[test]
     fn try_read_propagates_cancellation() {
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let log_root = Url::parse("memory:///_delta_log/").unwrap();
         let engine = DelegatingEngine::new(Arc::new(SyncEngine::new()))
-            .with_storage_handler(Arc::new(NoIoStorageHandler));
+            .with_storage_handler(Arc::new(TestStorageHandler(None)));
         let engine = CancellableEngine::new(
             &engine,
             Arc::new(crate::unit_test_utils::TestCancellationToken::cancelled()),
         );
-        let result = LastCheckpointHint::try_read(engine.storage_handler().as_ref(), &log_root);
+        let result = LastCheckpointHint::try_read(
+            engine.storage_handler().as_ref(),
+            &log_root,
+            &SnapshotLoadMetricContext::for_test(),
+        );
         assert!(matches!(result, Err(KernelError::Cancelled)));
+        assert_read_outcome(&reporter, LastCheckpointReadOutcome::Error);
     }
 }

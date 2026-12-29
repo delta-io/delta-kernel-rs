@@ -1,0 +1,20 @@
+id: typed-test-column
+valid:
+  - 'batch.column_by_name("id").expect("missing row ID").as_any().downcast_ref::<Int64Array>().unwrap()'
+  - 'batch.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().expect("wrong ID type")'
+  - 'batch.column_by_name(next_name()).unwrap().as_any().downcast_ref::<Int64Array>().unwrap()'
+  - 'batch.column_by_name("id").unwrap() /* field ID */ .as_any().downcast_ref::<Int64Array>().unwrap()'
+  - 'test_utils::get_column!(batch, "id", Int64Array)'
+invalid:
+  - |
+    batch
+        .column_by_name("id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+  - 'nested.column_by_name(fields::ID).unwrap().as_any().downcast_ref::<StringArray>().unwrap()'
+  - 'batch.column_by_name(name).unwrap().as_any().downcast_ref::<arrow::array::Int64Array>().unwrap()'
+  - |
+    batch.column_by_name("row").unwrap().as_any().downcast_ref::<StructArray>().unwrap()
+        .column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap()

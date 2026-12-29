@@ -16,8 +16,8 @@
 //! let disk_props = get_required_properties_for_disk(&staging_info.table_id);
 //! let create_table_txn = kernel::create_table(path, schema, "MyApp/1.0", /* data_change */ true)
 //!     .with_table_properties(disk_props)
-//!     .build(engine, committer);
-//! create_table_txn.commit(engine)?;
+//!     .build(engine)?;
+//! create_table_txn.commit(engine, &committer)?;
 //!
 //! // Step 3: Finalize table in UC
 //! let snapshot = /* load post-commit snapshot at version 0 */;
@@ -192,44 +192,49 @@ fn to_wire_protocol(protocol: &Protocol) -> WireProtocol {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use delta_kernel::expressions::column_name;
-    use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::schema::{SchemaRef, schema_ref};
     use delta_kernel::snapshot::Snapshot;
     use delta_kernel::transaction::UpdateTableOperation;
     use delta_kernel::transaction::create_table::create_table;
     use delta_kernel::transaction::data_layout::DataLayout;
-    use delta_kernel_default_engine::DefaultEngineBuilder;
     use rstest::rstest;
-    use test_utils::TestCatalogCommitter;
+    use test_utils::rstest_reuse::apply;
+    use test_utils::{
+        TestCatalogCommitter, TransactionTestHelper, engine_store_setup, test_all_txn_modes,
+    };
 
     use super::*;
 
-    /// Create a table at version 0 (optionally clustered), then build the UC create request from
-    /// its post-commit snapshot. Shared setup for the version-0 request tests.
+    /// Builds a UC create request from a fresh load of the version 0 commit.
     fn create_v0_and_build_request(
-        engine: &dyn Engine,
-        table_path: &str,
+        helper: &impl TransactionTestHelper,
+        table_name: &str,
         schema: SchemaRef,
         disk_props: HashMap<String, String>,
         data_layout: DataLayout,
     ) -> CreateTableRequest {
-        create_table(table_path, schema, "Test/1.0", true)
-            .with_table_properties(disk_props)
-            .with_data_layout(data_layout)
-            .build(engine, Box::new(TestCatalogCommitter))
-            .unwrap()
-            .commit(engine)
+        let (store, engine, table_url) =
+            engine_store_setup(table_name, /* local_directory */ None);
+        let state = helper.new_state(Some(store));
+        let txn = helper
+            .build_txn(
+                create_table(&table_url, schema, "Test/1.0", true /* data_change */)
+                    .with_table_properties(disk_props)
+                    .with_data_layout(data_layout),
+                &engine,
+            )
+            .unwrap();
+        helper
+            .commit(txn, &engine, &TestCatalogCommitter, &state)
             .unwrap()
             .unwrap_committed();
-        let snapshot = Snapshot::builder_for(table_path)
+        let snapshot = Snapshot::builder_for(table_url)
             .with_max_catalog_version(0)
-            .build(engine)
+            .build(&engine)
             .unwrap();
         assert_eq!(snapshot.version(), 0);
-        build_uc_create_table_request(&snapshot, engine, "my_table").unwrap()
+        build_uc_create_table_request(&snapshot, &engine, "my_table").unwrap()
     }
 
     #[test]
@@ -246,25 +251,27 @@ mod tests {
         assert_eq!(props["io.unitycatalog.tableId"], "my-uc-table-123");
     }
 
+    #[apply(test_all_txn_modes)]
     #[tokio::test]
-    async fn test_build_uc_create_table_request() {
-        let storage = Arc::new(InMemory::new());
-        let engine = DefaultEngineBuilder::new(storage).build();
-        let table_path = "memory:///test_create_req/";
+    async fn test_build_uc_create_table_request(helper: impl TransactionTestHelper) {
+        // GIVEN: a catalog-managed table clustered by region.
         let schema = schema_ref! {
             nullable "id": INTEGER,
             nullable "region": STRING,
         };
 
         let disk_props = get_required_properties_for_disk("test-table-id-456");
+
+        // WHEN: build the registration request from version 0.
         let req = create_v0_and_build_request(
-            &engine,
-            table_path,
+            &helper,
+            "test_create_req",
             schema,
             disk_props,
             DataLayout::clustered(["region"]),
         );
 
+        // THEN: UC gets the committed protocol, properties, clustering metadata and timestamp.
         assert_eq!(req.protocol.min_reader_version, 3);
         assert_eq!(req.protocol.min_writer_version, 7);
         assert!(
@@ -314,17 +321,22 @@ mod tests {
         );
     }
 
+    #[apply(test_all_txn_modes)]
     #[tokio::test]
-    async fn test_build_uc_create_table_request_forwards_row_tracking() {
-        let storage = Arc::new(InMemory::new());
-        let engine = DefaultEngineBuilder::new(storage).build();
-        let table_path = "memory:///test_row_tracking/";
+    async fn test_build_uc_create_table_request_forwards_row_tracking(
+        helper: impl TransactionTestHelper,
+    ) {
         let schema = schema_ref! { nullable "id": INTEGER };
 
         let mut disk_props = get_required_properties_for_disk("test-table-id");
         disk_props.insert("delta.enableRowTracking".to_string(), "true".to_string());
-        let req =
-            create_v0_and_build_request(&engine, table_path, schema, disk_props, DataLayout::None);
+        let req = create_v0_and_build_request(
+            &helper,
+            "test_row_tracking",
+            schema,
+            disk_props,
+            DataLayout::None,
+        );
 
         let hwm = req.domain_metadata[ROW_TRACKING_DOMAIN_NAME]["rowIdHighWaterMark"].as_i64();
         assert_eq!(
@@ -334,11 +346,15 @@ mod tests {
         );
     }
 
+    #[apply(test_all_txn_modes)]
     #[tokio::test]
-    async fn test_build_uc_create_table_request_silently_drops_user_domain_metadata() {
-        let storage = Arc::new(InMemory::new());
-        let engine = DefaultEngineBuilder::new(storage).build();
-        let table_path = "memory:///test_user_domain/";
+    async fn test_build_uc_create_table_request_silently_drops_user_domain_metadata(
+        helper: impl TransactionTestHelper,
+    ) {
+        // GIVEN: a catalog-managed table with a user-defined domain in its first commit.
+        let (store, engine, table_url) =
+            engine_store_setup("test_user_domain", /* local_directory */ None);
+        let state = helper.new_state(Some(store));
         let schema = schema_ref! { nullable "id": INTEGER };
 
         let mut disk_props = get_required_properties_for_disk("test-table-id");
@@ -346,37 +362,51 @@ mod tests {
             "delta.feature.domainMetadata".to_string(),
             "supported".to_string(),
         );
-        create_table(table_path, schema, "Test/1.0", true)
-            .with_table_properties(disk_props)
-            .with_domain_metadata("myApp.retention", r#"{"days":30}"#)
-            .build(&engine, Box::new(TestCatalogCommitter))
-            .unwrap()
-            .commit(&engine)
+        let txn = helper
+            .build_txn(
+                create_table(&table_url, schema, "Test/1.0", true /* data_change */)
+                    .with_table_properties(disk_props)
+                    .with_domain_metadata("myApp.retention", r#"{"days":30}"#),
+                &engine,
+            )
+            .unwrap();
+        helper
+            .commit(txn, &engine, &TestCatalogCommitter, &state)
             .unwrap()
             .unwrap_committed();
 
-        let snapshot = Snapshot::builder_for(table_path)
+        let snapshot = Snapshot::builder_for(table_url)
             .with_max_catalog_version(0)
             .build(&engine)
             .unwrap();
+        assert_eq!(
+            snapshot
+                .reader()
+                .get_domain_metadata("myApp.retention", &engine)
+                .unwrap()
+                .as_deref(),
+            Some(r#"{"days":30}"#)
+        );
+
+        // WHEN: build the UC request from the reloaded snapshot.
         let req = build_uc_create_table_request(&snapshot, &engine, "test_user_domain").unwrap();
+
+        // THEN: registration omits the user-defined domain.
         assert!(
             !req.domain_metadata.contains_key("myApp.retention"),
             "user domain should be dropped, not forwarded"
         );
     }
 
-    // Clustering columns are forwarded verbatim from the committed `delta.clustering` domain. Under
-    // column mapping the committed paths are physical names, so the request must carry those, not
-    // the logical names.
-    #[rstest]
+    #[apply(test_all_txn_modes)]
     #[case::logical_names_without_column_mapping(false)]
     #[case::physical_names_under_column_mapping(true)]
     #[tokio::test]
-    async fn test_clustering_columns_forwarded(#[case] column_mapping: bool) {
-        let storage = Arc::new(InMemory::new());
-        let engine = DefaultEngineBuilder::new(storage).build();
-        let table_path = "memory:///test_clustering/";
+    async fn test_clustering_columns_forwarded(
+        helper: impl TransactionTestHelper,
+        #[case] column_mapping: bool,
+    ) {
+        // GIVEN: top-level and nested clustering keys with or without column mapping.
         let schema = schema_ref! {
             nullable "id": INTEGER,
             nullable "region": STRING,
@@ -390,9 +420,11 @@ mod tests {
         if column_mapping {
             disk_props.insert("delta.columnMapping.mode".to_string(), "name".to_string());
         }
+
+        // WHEN: build the request from the committed delta.clustering domain.
         let req = create_v0_and_build_request(
-            &engine,
-            table_path,
+            &helper,
+            "test_clustering",
             schema,
             disk_props,
             DataLayout::Clustered {
@@ -400,6 +432,7 @@ mod tests {
             },
         );
 
+        // THEN: column mapping replaces logical path segments with physical names.
         let cols = req.domain_metadata[CLUSTERING_DOMAIN_NAME]["clusteringColumns"].clone();
         let parsed: Vec<Vec<String>> = serde_json::from_value(cols).unwrap();
         if column_mapping {
@@ -411,42 +444,58 @@ mod tests {
         }
     }
 
+    #[apply(test_all_txn_modes)]
     #[tokio::test]
-    async fn test_build_uc_create_table_request_rejects_non_zero_version() {
-        let storage = Arc::new(InMemory::new());
-        let engine = DefaultEngineBuilder::new(storage).build();
-        let table_path = "memory:///test_create_req_version/";
+    async fn test_build_uc_create_table_request_rejects_non_zero_version(
+        helper: impl TransactionTestHelper,
+    ) {
+        // GIVEN: a catalog-managed table with a second commit.
+        let (store, engine, table_url) =
+            engine_store_setup("test_create_req_version", /* local_directory */ None);
+        let state = helper.new_state(Some(store));
         let schema = schema_ref! { nullable "id": INTEGER };
 
-        // Create a table (version 0) and append (version 1).
         let disk_props = get_required_properties_for_disk("test-table-id");
-        let _ = create_table(table_path, schema, "Test/1.0", true)
-            .with_table_properties(disk_props)
-            .build(&engine, Box::new(TestCatalogCommitter))
-            .unwrap()
-            .commit(&engine)
+        let txn = helper
+            .build_txn(
+                create_table(&table_url, schema, "Test/1.0", true /* data_change */)
+                    .with_table_properties(disk_props),
+                &engine,
+            )
             .unwrap();
-        let v0_snapshot = Snapshot::builder_for(table_path)
+        helper
+            .commit(txn, &engine, &TestCatalogCommitter, &state)
+            .unwrap()
+            .unwrap_committed();
+        let v0_snapshot = Snapshot::builder_for(&table_url)
             .with_max_catalog_version(0)
             .build(&engine)
             .unwrap();
-        let result = v0_snapshot
-            .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(&engine, Box::new(TestCatalogCommitter))
-            .unwrap()
-            .commit(&engine)
+        let txn = helper
+            .build_txn(
+                v0_snapshot.update_table(
+                    UpdateTableOperation::Write,
+                    "test-engine",
+                    true, /* data_change */
+                ),
+                &engine,
+            )
             .unwrap();
-        assert!(result.is_committed());
+        helper
+            .commit(txn, &engine, &TestCatalogCommitter, &state)
+            .unwrap()
+            .unwrap_committed();
 
-        // Load snapshot at version 1.
-        let snapshot = Snapshot::builder_for(table_path)
+        // WHEN: build a create request from version 1.
+        let snapshot = Snapshot::builder_for(table_url)
             .with_max_catalog_version(1)
             .build(&engine)
             .unwrap();
         assert_eq!(snapshot.version(), 1);
 
-        // Should fail because version != 0.
         let err = build_uc_create_table_request(&snapshot, &engine, "x").unwrap_err();
+
+        // THEN: the error identifies version 0 as the required snapshot.
         assert!(
             err.to_string().contains("version 0"),
             "expected version 0 error, got: {err}"

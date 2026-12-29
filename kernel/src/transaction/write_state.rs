@@ -18,7 +18,7 @@ use crate::table_properties::{
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME,
 };
 use crate::utils::require;
-use crate::{DataType, Expression, KernelError, KernelResult};
+use crate::{DataType, Expression, KernelError, KernelResult, Result};
 
 const WRITE_STATE_FORMAT_VERSION: u32 = 1;
 
@@ -61,14 +61,14 @@ pub struct WriteState {
     /// Logical partition column names in metadata-defined order.
     pub(super) logical_partition_columns: Vec<String>,
     pub(super) materialize_partition_columns: bool,
-    /// Resolved value of the `delta.randomizeFilePrefixes` table property. When true,
-    /// [`BoundWriteContext::write_dir`] emits a random alphanumeric prefix regardless of column
-    /// mapping mode.
+    /// When `delta.randomizeFilePrefixes` is true, [`BoundWriteContext::generate_write_dir`]
+    /// chooses a random prefix even with column mapping disabled.
     pub(super) randomize_file_prefixes: bool,
-    /// Resolved value of the `delta.randomPrefixLength` table property. Drives the length
-    /// of the random prefix in [`BoundWriteContext::write_dir`] for both the column mapping and
-    /// `randomizeFilePrefixes` paths.
+    /// Resolved value of `delta.randomPrefixLength` for all randomly prefixed directories.
     pub(super) random_prefix_length: NonZero<usize>,
+    /// Value of the `delta.fileType.writeLocation` table property, validated only when
+    /// [`BoundWriteContext::new_referenced_file_path`] uses it.
+    pub(super) file_type_write_location: Option<String>,
 }
 
 /// Names of materialized row-tracking id/commit-version columns supplied by a connector.
@@ -155,19 +155,25 @@ impl BoundWriteContextBuilder {
     ///   is not in the table properties.
     /// - The connector specifies a row-tracking metadata column that conflicts with another logical
     ///   field.
-    pub fn build(self) -> KernelResult<BoundWriteContext> {
+    ///
+    /// Duplicate partition keys, missing schema columns, unsupported partition types, and NOT NULL
+    /// violations return catalog-defined Delta errors. Other validation failures retain their
+    /// Kernel classification.
+    pub fn build(self) -> Result<BoundWriteContext> {
         let is_partitioned = !self.write_state.logical_partition_columns.is_empty();
         require!(
             is_partitioned || self.partition_values.is_none(),
             KernelError::invalid_partition_values(
                 "table is not partitioned; partition values are not allowed"
             )
+            .into()
         );
         require!(
             !is_partitioned || self.partition_values.is_some(),
             KernelError::invalid_partition_values(
                 "table is partitioned; partition values are required"
             )
+            .into()
         );
         let has_row_tracking_columns = self.logical_row_id_col_name.is_some()
             || self.logical_row_commit_version_col_name.is_some();
@@ -177,6 +183,7 @@ impl BoundWriteContextBuilder {
                 "Kernel does not allow writing materialized Row IDs or Row Commit Versions when \
                  Row Tracking is not enabled"
             )
+            .into()
         );
         require!(
             !has_row_tracking_columns || !self.write_state.iceberg_compat_v3_enabled,
@@ -184,6 +191,7 @@ impl BoundWriteContextBuilder {
                 "Kernel does not support writing materialized Row IDs or Row Commit Versions to \
                  IcebergCompatV3 tables"
             )
+            .into()
         );
         let logical_data_schema = self.build_logical_data_schema()?;
         let physical_data_schema = self.build_physical_data_schema()?;
@@ -402,6 +410,7 @@ impl WriteState {
             materialize_partition_columns: table_config.should_materialize_partition_columns(),
             randomize_file_prefixes: props.should_randomize_file_prefixes(),
             random_prefix_length: props.random_prefix_length(),
+            file_type_write_location: props.file_type_write_location.clone(),
         }
     }
 
@@ -451,13 +460,11 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::Engine;
-    use crate::committer::FileSystemCommitter;
     use crate::engine::sync::SyncEngine;
-    use crate::object_store::memory::InMemory;
     use crate::schema::{MetadataValue, schema_ref};
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
+    use crate::{Engine, Result};
 
     fn partitioned_write_state(
         column_mapping_mode: ColumnMappingMode,
@@ -485,8 +492,7 @@ mod tests {
             );
         }
 
-        let engine: Arc<dyn Engine> =
-            Arc::new(SyncEngine::new_with_store(Arc::new(InMemory::new())));
+        let engine: Arc<dyn Engine> = Arc::new(SyncEngine::in_memory());
         let txn = create_table(
             "memory:///table",
             schema_ref! {
@@ -498,7 +504,7 @@ mod tests {
         )
         .with_data_layout(DataLayout::partitioned(["year"]))
         .with_table_properties(properties)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+        .build(engine.as_ref())
         .unwrap();
 
         let mut write_state = txn.write_state().unwrap();
@@ -629,7 +635,7 @@ mod tests {
             &HashMap::from([(expected_partition_key.into(), Some("2024".into()))])
         );
 
-        let write_dir = decoded_context.write_dir().path().to_string();
+        let write_dir = decoded_context.generate_write_dir().path().to_string();
         if expect_random_prefix {
             let prefix = write_dir
                 .strip_prefix("/table/")
@@ -692,13 +698,23 @@ mod tests {
             )]))
             .contains("value of type")
         );
-        assert!(
-            error_for(HashMap::from([(
+        // WHEN: a physical partition value serializes to null.
+        let error = state
+            .write_context_builder()
+            .with_physical_partition_values(HashMap::from([(
                 physical_name.clone(),
                 Scalar::Null(DataType::INTEGER),
             )]))
-            .contains("is not nullable")
-        );
+            .build()
+            .unwrap_err();
+        // THEN: the NOT NULL diagnostic names the logical column in every mapping mode.
+        let crate::Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_NOT_NULL_CONSTRAINT_VIOLATED");
+        assert_eq!(error.parameters()[0].name(), "columnName");
+        assert_eq!(error.parameters()[0].value(), "year");
+        assert!(error.to_string().contains("NOT NULL constraint violated"));
         if column_mapping_mode != ColumnMappingMode::None {
             assert_ne!(physical_name, "year");
             assert!(
@@ -716,7 +732,7 @@ mod tests {
     fn physical_partition_names_differing_only_by_case_bind_separately(
         #[case] column_mapping_mode: ColumnMappingMode,
         #[case] mode_property: &str,
-    ) -> KernelResult<()> {
+    ) -> Result<()> {
         let physical_field = |logical_name: &str, physical_name: &str, id: i64| {
             StructField::not_null(logical_name, DataType::INTEGER).with_metadata([
                 ("delta.columnMapping.id", MetadataValue::Number(id)),
@@ -731,12 +747,11 @@ mod tests {
             physical_field("second", "part", 2),
             StructField::nullable("value", DataType::INTEGER),
         ])?);
-        let engine: Arc<dyn Engine> =
-            Arc::new(SyncEngine::new_with_store(Arc::new(InMemory::new())));
+        let engine: Arc<dyn Engine> = Arc::new(SyncEngine::in_memory());
         let txn = create_table("memory:///case_sensitive_partitions", schema, "test", true)
             .with_data_layout(DataLayout::partitioned(["first", "second"]))
             .with_table_properties([("delta.columnMapping.mode", mode_property)])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         let state = WriteState::decode(&txn.write_state()?.encode()?)?;
 
         let physical_context = state
@@ -789,7 +804,7 @@ mod tests {
             ColumnMappingMode::Id
         )]
         column_mapping_mode: ColumnMappingMode,
-    ) -> KernelResult<()> {
+    ) -> Result<()> {
         let mut write_state = partitioned_write_state(
             column_mapping_mode,
             false, /* materialize_partition_columns */

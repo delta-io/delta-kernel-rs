@@ -18,8 +18,7 @@ The `create_table` function returns a builder that you configure and then commit
 # use delta_kernel_default_engine::storage::store_from_url;
 # use delta_kernel::schema::{DataType, StructField, StructType};
 # use delta_kernel::transaction::create_table::create_table;
-# use delta_kernel::KernelResult;
-# fn example() -> KernelResult<()> {
+# fn example() -> delta_kernel::Result<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let engine = DefaultEngine::builder(store_from_url(&url)?).build();
 let schema = Arc::new(StructType::try_new([
@@ -29,8 +28,8 @@ let schema = Arc::new(StructType::try_new([
 ])?);
 
 create_table(url.as_str(), schema, "my-app/1.0", /* data_change */ true)
-    .build(&engine, Box::new(FileSystemCommitter::new()))?
-    .commit(&engine)?;
+    .build(&engine)?
+    .commit(&engine, &FileSystemCommitter)?;
 # Ok(())
 # }
 ```
@@ -140,8 +139,7 @@ You can set custom application properties on the table:
 # use delta_kernel_default_engine::storage::store_from_url;
 # use delta_kernel::schema::{DataType, StructField, StructType};
 # use delta_kernel::transaction::create_table::create_table;
-# use delta_kernel::KernelResult;
-# fn example() -> KernelResult<()> {
+# fn example() -> delta_kernel::Result<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let engine = DefaultEngine::builder(store_from_url(&url)?).build();
 # let schema = Arc::new(StructType::try_new([
@@ -152,15 +150,15 @@ create_table(url.as_str(), schema, "my-app/1.0", /* data_change */ true)
         ("myapp.version", "2.0"),
         ("myapp.owner", "data-team"),
     ])
-    .build(&engine, Box::new(FileSystemCommitter::new()))?
-    .commit(&engine)?;
+    .build(&engine)?
+    .commit(&engine, &FileSystemCommitter)?;
 # Ok(())
 # }
 ```
 
-Custom properties (those not starting with `delta.`) are always allowed. Delta properties
-(`delta.*`) are validated against an allow list. Kernel only permits properties for
-features it supports.
+Custom properties (those not starting with `delta.`) are always allowed. Kernel only permits
+Delta properties (`delta.*`) for features it supports. It matches their keys case-insensitively,
+stores them in their canonical spelling, and rejects invalid values when you call `build()`.
 
 ## Clustered tables
 
@@ -177,8 +175,7 @@ layout for queries that filter on the clustering columns:
 # use delta_kernel::schema::{DataType, StructField, StructType};
 # use delta_kernel::transaction::create_table::create_table;
 # use delta_kernel::transaction::data_layout::DataLayout;
-# use delta_kernel::KernelResult;
-# fn example() -> KernelResult<()> {
+# fn example() -> delta_kernel::Result<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let engine = DefaultEngine::builder(store_from_url(&url)?).build();
 let schema = Arc::new(StructType::try_new([
@@ -189,8 +186,8 @@ let schema = Arc::new(StructType::try_new([
 
 create_table(url.as_str(), schema, "my-app/1.0", /* data_change */ true)
     .with_data_layout(DataLayout::clustered(["region", "timestamp"]))
-    .build(&engine, Box::new(FileSystemCommitter::new()))?
-    .commit(&engine)?;
+    .build(&engine)?
+    .commit(&engine, &FileSystemCommitter)?;
 # Ok(())
 # }
 ```
@@ -233,8 +230,7 @@ entire directories when filtering on those columns.
 # use delta_kernel::schema::{DataType, StructField, StructType};
 # use delta_kernel::transaction::create_table::create_table;
 # use delta_kernel::transaction::data_layout::DataLayout;
-# use delta_kernel::KernelResult;
-# fn example() -> KernelResult<()> {
+# fn example() -> delta_kernel::Result<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let engine = DefaultEngine::builder(store_from_url(&url)?).build();
 let schema = Arc::new(StructType::try_new([
@@ -246,8 +242,8 @@ let schema = Arc::new(StructType::try_new([
 
 create_table(url.as_str(), schema, "my-app/1.0", /* data_change */ true)
     .with_data_layout(DataLayout::partitioned(["year", "month"]))
-    .build(&engine, Box::new(FileSystemCommitter::new()))?
-    .commit(&engine)?;
+    .build(&engine)?
+    .commit(&engine, &FileSystemCommitter)?;
 # Ok(())
 # }
 ```
@@ -281,8 +277,7 @@ features may additionally materialize them into the data files; see
 
 ## The Committer
 
-The `build()` method takes a `Box<dyn Committer>` that controls how the commit is
-persisted:
+The `commit()` method takes a `&dyn Committer` that controls how the commit is persisted:
 
 - **`FileSystemCommitter`**: For standalone filesystem-based tables. Writes commit files
   directly to `_delta_log/` using atomic put-if-absent. This is the default for most use
@@ -297,7 +292,7 @@ persisted:
 `commit()` returns a `CommitResult`:
 
 ```rust,ignore
-match txn.commit(&engine)? {
+match txn.commit(&engine, &FileSystemCommitter)? {
     CommitResult::Committed(committed) => {
         println!("Created table at version {}", committed.commit_version());
     }
@@ -338,8 +333,8 @@ indicates a transient error.
 
 **Table properties:**
 - Custom properties (not starting with `delta.`) are always allowed
-- `delta.*` properties are checked against an allow list
-- Feature signals (`delta.feature.*`) are checked against an allow list
+- `delta.*` properties must be supported by Kernel and have valid values
+- Feature signals (`delta.feature.*`) must name a feature Kernel supports for CREATE TABLE
 - Catalog-managed tables cannot set `delta.enableInCommitTimestamps=false`. Kernel
   auto-enables ICT for catalog-managed tables.
 

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use derive_more::From;
 use itertools::Itertools;
-use tracing::debug;
+use tracing::trace;
 
 use crate::arrow::array::cast::AsArray;
 use crate::arrow::array::types::{
@@ -225,7 +225,7 @@ impl EngineData for ArrowEngineData {
                 cur_parent = parent.parent();
             }
         }
-        debug!(
+        trace!(
             "Column map for selected columns {leaf_columns:?} has {} entries",
             column_map.len()
         );
@@ -292,6 +292,9 @@ impl EngineData for ArrowEngineData {
                 self.len()
             ))
         );
+        if !selection_vector.contains(&false) {
+            return Ok(self);
+        }
         selection_vector.resize(self.len(), true);
         let filtered = filter_record_batch(&self.data, &selection_vector.into())?;
         Ok(Box::new(Self::new(filtered)))
@@ -318,6 +321,35 @@ impl EngineData for ArrowEngineData {
         }
         true
     }
+
+    #[cfg(feature = "declarative-plans")]
+    fn is_null(&self, name: &ColumnName) -> KernelResult<Vec<bool>> {
+        let (first, rest) = name
+            .path()
+            .split_first()
+            .ok_or_else(|| KernelError::missing_column("Column path must not be empty"))?;
+        let column = self.data.column_by_name(first).ok_or_else(|| {
+            KernelError::missing_column(format!("Column {name}: field {first} not found"))
+        })?;
+        let (_, column) = rest.iter().try_fold(
+            (first, column),
+            |(parent, column), field| -> KernelResult<_> {
+                let nested = column.as_struct_opt().ok_or_else(|| {
+                    KernelError::unexpected_column_type(format!(
+                        "Column {name}: field {parent} is not a struct"
+                    ))
+                })?;
+                let column = nested.column_by_name(field).ok_or_else(|| {
+                    KernelError::missing_column(format!("Column {name}: field {field} not found"))
+                })?;
+                Ok((field, column))
+            },
+        )?;
+        Ok(match column.logical_nulls() {
+            Some(nulls) => nulls.iter().map(|valid| !valid).collect(),
+            None => vec![false; self.len()],
+        })
+    }
 }
 
 impl ArrowEngineData {
@@ -335,7 +367,7 @@ impl ArrowEngineData {
                     ColumnState::Parent => {
                         // Parent path - recurse if it's a struct
                         if let Some(struct_array) = column.as_struct_opt() {
-                            debug!(
+                            trace!(
                                 "Recurse into a struct array for {}",
                                 ColumnName::new(path.iter())
                             );
@@ -345,7 +377,7 @@ impl ArrowEngineData {
                     ColumnState::AwaitingGetter(data_type) => {
                         // Leaf column - extract and transition to HasGetter
                         let getter = if column.data_type() == &ArrowDataType::Null {
-                            debug!("Pushing a null array for {}", ColumnName::new(path.iter()));
+                            trace!("Pushing a null array for {}", ColumnName::new(path.iter()));
                             &() as &'a dyn GetData<'a>
                         } else {
                             Self::extract_leaf_column(path, data_type, column)?
@@ -360,7 +392,7 @@ impl ArrowEngineData {
                     }
                 }
             } else {
-                debug!("Skipping unmasked path {}", ColumnName::new(path.iter()));
+                trace!("Skipping unmasked path {}", ColumnName::new(path.iter()));
             }
             path.pop();
         }
@@ -419,14 +451,14 @@ impl ArrowEngineData {
         };
         let result: KernelResult<&'a dyn GetData<'a>, _> = match data_type {
             &DataType::BOOLEAN => {
-                debug!("Pushing boolean array for {}", ColumnName::new(path));
+                trace!("Pushing boolean array for {}", ColumnName::new(path));
                 col.as_boolean_opt()
                     .map(|a| a as _)
                     .or_else(|| Self::try_extract_with_ree(col))
                     .ok_or("bool")
             }
             &DataType::STRING => {
-                debug!("Pushing string array for {}", ColumnName::new(path));
+                trace!("Pushing string array for {}", ColumnName::new(path));
                 col.as_string_opt::<i32>()
                     .map(|a| a as _)
                     .or_else(|| col.as_string_opt::<i64>().map(|a| a as _))
@@ -435,7 +467,7 @@ impl ArrowEngineData {
                     .ok_or("string")
             }
             &DataType::BINARY => {
-                debug!("Pushing binary array for {}", ColumnName::new(path));
+                trace!("Pushing binary array for {}", ColumnName::new(path));
                 col.as_binary_opt::<i32>()
                     .map(|a| a as _)
                     .or_else(|| col.as_binary_opt::<i64>().map(|a| a as _))
@@ -444,63 +476,63 @@ impl ArrowEngineData {
                     .ok_or("binary")
             }
             &DataType::BYTE => {
-                debug!("Pushing int8 array for {}", ColumnName::new(path));
+                trace!("Pushing int8 array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<Int8Type>()
                     .map(|a| a as _)
                     .ok_or("byte")
             }
             &DataType::SHORT => {
-                debug!("Pushing int16 array for {}", ColumnName::new(path));
+                trace!("Pushing int16 array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<Int16Type>()
                     .map(|a| a as _)
                     .ok_or("short")
             }
             &DataType::INTEGER => {
-                debug!("Pushing int32 array for {}", ColumnName::new(path));
+                trace!("Pushing int32 array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<Int32Type>()
                     .map(|a| a as _)
                     .or_else(|| Self::try_extract_with_ree(col))
                     .ok_or("int")
             }
             &DataType::LONG => {
-                debug!("Pushing int64 array for {}", ColumnName::new(path));
+                trace!("Pushing int64 array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<Int64Type>()
                     .map(|a| a as _)
                     .or_else(|| Self::try_extract_with_ree(col))
                     .ok_or("long")
             }
             &DataType::FLOAT => {
-                debug!("Pushing float array for {}", ColumnName::new(path));
+                trace!("Pushing float array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<Float32Type>()
                     .map(|a| a as _)
                     .ok_or("float")
             }
             &DataType::DOUBLE => {
-                debug!("Pushing double array for {}", ColumnName::new(path));
+                trace!("Pushing double array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<Float64Type>()
                     .map(|a| a as _)
                     .ok_or("double")
             }
             &DataType::DATE => {
-                debug!("Pushing date array for {}", ColumnName::new(path));
+                trace!("Pushing date array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<Date32Type>()
                     .map(|a| a as _)
                     .ok_or("date")
             }
             &DataType::TIMESTAMP | &DataType::TIMESTAMP_NTZ => {
-                debug!("Pushing timestamp array for {}", ColumnName::new(path));
+                trace!("Pushing timestamp array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<TimestampMicrosecondType>()
                     .map(|a| a as _)
                     .ok_or("timestamp")
             }
             DataType::Primitive(PrimitiveType::Decimal(_)) => {
-                debug!("Pushing decimal array for {}", ColumnName::new(path));
+                trace!("Pushing decimal array for {}", ColumnName::new(path));
                 col.as_primitive_opt::<Decimal128Type>()
                     .map(|a| a as _)
                     .ok_or("decimal")
             }
             DataType::Array(array) if matches!(array.element_type(), DataType::Struct(_)) => {
-                debug!("Pushing struct list for {}", ColumnName::new(path));
+                trace!("Pushing struct list for {}", ColumnName::new(path));
                 // A nested visitor sees one row per element and cannot observe a skipped one, so
                 // reject nullable elements up front, where the column can still be named.
                 require!(
@@ -513,11 +545,11 @@ impl ArrowEngineData {
                 col_as_list_like(is_struct_type).ok_or("array<struct>")
             }
             DataType::Array(_) => {
-                debug!("Pushing list for {}", ColumnName::new(path));
+                trace!("Pushing list for {}", ColumnName::new(path));
                 col_as_list_like(is_string_type).ok_or("array<string>")
             }
             DataType::Map(_) => {
-                debug!("Pushing map for {}", ColumnName::new(path));
+                trace!("Pushing map for {}", ColumnName::new(path));
                 col_as_map().ok_or("map<string, string>")
             }
             data_type => {
@@ -546,6 +578,8 @@ mod tests {
 
     use super::{ArrowEngineData, extract_record_batch};
     use crate::actions::{LOG_PROTOCOL_SCHEMA, Metadata, Protocol, get_commit_schema};
+    #[cfg(feature = "declarative-plans")]
+    use crate::arrow::array::new_null_array;
     use crate::arrow::array::types::{Int32Type, Int64Type};
     use crate::arrow::array::{
         Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Int32Array, Int64Array,
@@ -1585,6 +1619,102 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[case::primitive(
+        Arc::new(Int32Array::from(vec![Some(1), None, Some(2), None])),
+        [false, true, false, true]
+    )]
+    #[case::null(new_null_array(&ArrowDataType::Null, 4), [true; 4])]
+    #[case::ree(
+        Arc::new(RunArray::<Int64Type>::try_new(
+            &Int64Array::from(vec![2, 4]),
+            &Int32Array::from(vec![Some(1), None]),
+        ).unwrap()),
+        [false, false, true, true]
+    )]
+    fn test_is_null_logical_nulls(
+        #[case] column: ArrayRef,
+        #[case] expected: [bool; 4],
+        #[values(0, 1, 4)] offset: usize,
+        #[values(false, true)] nested: bool,
+    ) -> KernelResult<()> {
+        let (column, path, expected) = if nested {
+            let parent = StructArray::try_new(
+                vec![ArrowField::new("leaf", column.data_type().clone(), true)].into(),
+                vec![column],
+                Some(vec![false, true, false, true].into()),
+            )?;
+            (
+                Arc::new(parent) as ArrayRef,
+                ColumnName::new(["value", "leaf"]),
+                expected,
+            )
+        } else {
+            (column, column_name!("value"), expected)
+        };
+        let schema = ArrowSchema::new(vec![ArrowField::new(
+            "value",
+            column.data_type().clone(),
+            true,
+        )]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![column])?;
+        let data = ArrowEngineData::new(batch.slice(offset, 4 - offset));
+        assert_eq!(data.is_null(&path)?, expected[offset..]);
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[case::struct_column(&["nested"], Ok([true, false, false, false]))]
+    #[case::inner_struct(&["nested", "inner"], Ok([false, true, false, false]))]
+    #[case::leaf(&["nested", "inner", "leaf"], Ok([false, false, true, false]))]
+    #[case::literal_dot(&["a.b"], Ok([false, false, true, false]))]
+    #[case::empty_path(&[], Err("path must not be empty"))]
+    #[case::missing(&["missing"], Err("field missing not found"))]
+    #[case::dot_is_not_separator(&["a", "b"], Err("field a not found"))]
+    #[case::missing_below_null_outer(&["nested", "missing"], Err("field missing not found"))]
+    #[case::missing_below_null_inner(
+        &["nested", "inner", "missing"], Err("field missing not found")
+    )]
+    #[case::non_struct_below_null(
+        &["nested", "inner", "leaf", "child"], Err("field leaf is not a struct")
+    )]
+    #[case::null_non_struct(&["a.b", "child"], Err("field a.b is not a struct"))]
+    fn test_is_null_nested(
+        #[case] path: &[&str],
+        #[case] expected: Result<[bool; 4], &str>,
+        #[values(0, 1, 4)] offset: usize,
+    ) -> KernelResult<()> {
+        let leaf: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), Some(2), None, Some(4)]));
+        let inner = StructArray::try_new(
+            vec![ArrowField::new("leaf", ArrowDataType::Int32, true)].into(),
+            vec![Arc::clone(&leaf)],
+            Some(vec![true, false, true, true].into()),
+        )?;
+        let nested = StructArray::try_new(
+            vec![ArrowField::new("inner", inner.data_type().clone(), true)].into(),
+            vec![Arc::new(inner)],
+            Some(vec![false, true, true, true].into()),
+        )?;
+        let columns: Vec<ArrayRef> = vec![Arc::new(nested), leaf];
+        let fields: Vec<_> = ["nested", "a.b"]
+            .into_iter()
+            .zip(&columns)
+            .map(|(name, column)| ArrowField::new(name, column.data_type().clone(), true))
+            .collect();
+        let data = ArrowEngineData::new(
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns)?
+                .slice(offset, 4 - offset),
+        );
+        let result = data.is_null(&ColumnName::new(path.iter().copied()));
+        match expected {
+            Ok(expected) => assert_eq!(result?, expected[offset..]),
+            Err(message) => assert_result_error_with_message(result, message),
+        }
+        Ok(())
+    }
+
     fn make_nested_batch() -> ArrowEngineData {
         let inner = ArrowField::new(
             "inner",
@@ -2038,6 +2168,22 @@ mod tests {
         let column = batch.column(0).as_string::<i32>();
         let values: Vec<_> = column.iter().flatten().collect();
         assert_eq!(values, ["b", "c"]);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::empty(vec![])]
+    #[case::shorter_all_true(vec![true])]
+    #[case::all_true(vec![true, true, true])]
+    fn test_apply_selection_vector_selecting_all_rows_returns_data_unfiltered(
+        #[case] selection_vector: Vec<bool>,
+    ) -> KernelResult<()> {
+        let data = string_array_to_engine_data(StringArray::from(vec!["a", "b", "c"]));
+        let column = extract_record_batch(data.as_ref())?.column(0).clone();
+        let filtered = data.apply_selection_vector(selection_vector)?;
+        let batch = extract_record_batch(filtered.as_ref())?;
+        assert_eq!(batch.num_rows(), 3);
+        assert!(Arc::ptr_eq(batch.column(0), &column));
         Ok(())
     }
 

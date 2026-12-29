@@ -5,10 +5,10 @@
 
 use std::sync::Arc;
 
-use tracing::{error, instrument};
+use tracing::{debug, error, instrument};
 
 use super::{IncrementalReplay, PreparedSnapshot, Snapshot};
-use crate::log_segment::{LogSegment, PmResolution};
+use crate::log_segment::{LogSegment, PmResolution, validate_end_version};
 use crate::log_segment_files::{CheckpointHandling, LogSegmentFiles};
 use crate::metrics::{
     SnapshotLoadMetricContext, emit_log_segment_load, emit_log_segment_load_failure,
@@ -16,14 +16,14 @@ use crate::metrics::{
 };
 use crate::path::ParsedLogPath;
 use crate::table_configuration::TableConfiguration;
-use crate::{Engine, KernelError, KernelResult, Version};
+use crate::{Engine, KernelError, Result, Version};
 
 /// The assembled outcome of the listing phase of an incremental update. Listing/assembly
 /// failures surface as `Err` from [`Snapshot::build_new_segment`], not a variant here.
 ///
 /// See [`Snapshot::try_new_from`] for the case taxonomy these outcomes map onto.
 enum NewSegment {
-    /// No new segment to build; the caller returns the existing snapshot unchanged.
+    /// No new segment to build. The caller reuses the snapshot with updated build flags.
     Unchanged,
     /// A checkpoint ahead of the existing snapshot requires a full rebuild from it.
     Rebuild(LogSegment),
@@ -57,48 +57,35 @@ impl Snapshot {
     /// catalog bound when a latest version request returns a catalog-managed snapshot, including
     /// cached reuse.
     ///
-    /// Position layout per case (`....` is the version axis; `====` marks the range read for
-    /// P+M replay; `listed` is the listing range; `read` is what's read for P+M):
+    /// Cases 1 and 2 compare versions before listing. For cases 3 through 8, listing starts
+    /// just after the existing checkpoint (at version 1 if there is none). When ignoring new
+    /// checkpoints, listing starts at `S1 + 1`. The diagram shows the checkpoint-adopting path.
+    /// `====` marks the protocol and metadata replay range when no usable CRC is available.
     ///
     /// ```text
-    ///             positions                       listed       read       outcome
-    /// Case A:     C1 ........ S1 (= T)            -            -          return existing
-    /// Case B:     C1 .. T .. S1                   -            -          error (T < S1)
-    /// Case C.1:   C1 .. S1 .. T                   empty        -          error (T unreachable)
-    /// Case C.2:   C1 .. S1                        empty        -          return existing
-    /// Case D.1:   C1 .. S1 .. C2 ===== S2         [C1+1, S2]   [C2, S2]   rebuild from C2
-    /// Case D.2:   C1 . C2 .. S1 ====== S2         [C1+1, S2]   (S1, S2]   advance base, -> F
-    /// Case E:     C1 .. S1 (= S2)                 [C1+1, S1]   -          return existing
-    /// Case F:     C1 .. S1 ====== S2              [C1+1, S2]   (S1, S2]   incremental update
+    /// Case  Positions                   Listed       Read       Outcome
+    /// 1     C1 ........ S1 (= T)        -            -          Reuse the requested version
+    /// 2     C1 .. T .. S1               -            -          Reject an older target
+    /// 3     C1 .. S1 .. T               empty        -          Fail to reach the target
+    /// 4     C1 .. S1                    empty        -          Reuse the latest snapshot
+    /// 5     C1 .. S1 .. C2 ===== S2     [C1+1, S2]   [C2, S2]   Rebuild from a newer checkpoint
+    /// 6     C1 . C2 .. S1 ====== S2     [C1+1, S2]   (S1, S2]   Adopt a checkpoint at or below S1
+    /// 7     C1 .. S1 (= S2)             [C1+1, S1]   -          Reuse the unchanged snapshot
+    /// 8     C1 .. S1 ====== S2          [C1+1, S2]   (S1, S2]   Append new commits
     /// ```
     ///
-    /// In the incremental cases (D.2, F), the existing snapshot's P+M at `S1` is the baseline, and
-    /// only commits in `(S1, S2]` are replayed for newer P+M on top of it. A base CRC newer than
-    /// `S1`, when present, serves as the baseline instead.
+    /// In case 1, reusing the requested version clears its latest claim if the catalog bound
+    /// is newer. An empty listing fails when a target was requested (case 3) and returns the
+    /// existing snapshot for a latest read (case 4).
     ///
-    /// - **A.** `T == S1`: return the existing snapshot unchanged.
-    /// - **B.** `T < S1`: error. The incremental path only moves forward.
-    /// - Otherwise (`T` unset or `T > S1`), list the log from `C1+1` (or from version 1 if there is
-    ///   no existing checkpoint), and one of the following applies:
-    ///   - **C.** Listing is empty:
-    ///     - **C.1.** `T` is set: error (target is newer than anything in the log).
-    ///     - **C.2.** `T` is unset: return the existing snapshot.
-    ///   - **D.** Listing contains a checkpoint:
-    ///     - **D.1.** `C2 > S1`: the new checkpoint at `C2` already captures the table state
-    ///       through version `C2`, including changes in `(S1, C2]`, so we can use it as the new
-    ///       base instead of replaying those commits. Build a fresh snapshot from `C2`.
-    ///     - **D.2.** `C2 <= S1`: the existing snapshot's P+M (at `S1`) already reflects everything
-    ///       `C2` would tell us, so we skip reading `C2` for P+M. Fall through to case F to replay
-    ///       only commits `> S1` for P+M; the combined segment uses `C2` as its checkpoint base,
-    ///       producing a better log segment with fewer deltas above the checkpoint (e.g. faster
-    ///       distributed log replay).
-    ///   - **E.** Listing contains commits but no new checkpoint, and `S2 == S1`: return the
-    ///     existing snapshot.
-    ///   - **F.** Listing contains new commits (no new checkpoint, or fall through from D.2): run
-    ///     lightweight P+M replay on commits `> S1` and merge them into the existing log segment.
+    /// In case 5, the new checkpoint covers the changes through `C2`. In case 6, the existing
+    /// snapshot already includes those changes. The combined segment adopts `C2` as its replay
+    /// base even if the snapshot version stays the same, reducing the number of commit files
+    /// future reads need. Without a new checkpoint, an unchanged version reuses the snapshot
+    /// (case 7), and a newer version extends its segment (case 8).
     ///
-    /// Cases A and B are marked in `try_new_from_impl`; cases C through F are marked in
-    /// `build_new_segment`.
+    /// Cases 6 and 8 replay new protocol and metadata from the existing snapshot at `S1`, or
+    /// from a newer base CRC when available.
     ///
     /// [`SnapshotBuilder::at_version`]: crate::snapshot::SnapshotBuilder::at_version
     /// [`SnapshotBuilder::with_max_catalog_version`]: crate::snapshot::SnapshotBuilder::with_max_catalog_version
@@ -110,11 +97,12 @@ impl Snapshot {
         log_tail: Vec<ParsedLogPath>,
         engine: &dyn Engine,
         target_version: impl Into<Option<Version>>,
+        max_catalog_version: Option<Version>,
         metric_context: SnapshotLoadMetricContext,
         incremental_replay: IncrementalReplay,
         checkpoint_handling: CheckpointHandling,
         built_as_latest: bool,
-    ) -> KernelResult<Arc<Self>> {
+    ) -> Result<Arc<Self>> {
         let requested_version = target_version.into();
         let mut current_segment = None;
         let result = Self::try_new_from_impl(
@@ -122,6 +110,7 @@ impl Snapshot {
             log_tail,
             engine,
             requested_version,
+            max_catalog_version,
             &metric_context,
             incremental_replay,
             checkpoint_handling,
@@ -148,27 +137,39 @@ impl Snapshot {
         log_tail: Vec<ParsedLogPath>,
         engine: &dyn Engine,
         requested_version: Option<Version>,
+        max_catalog_version: Option<Version>,
         metric_context: &SnapshotLoadMetricContext,
         incremental_replay: IncrementalReplay,
         checkpoint_handling: CheckpointHandling,
         built_as_latest: bool,
         current_segment: &mut Option<LogSegment>,
-    ) -> KernelResult<Arc<Self>> {
+    ) -> Result<Arc<Self>> {
         let existing_snapshot_version = existing_snapshot.version();
         if let Some(requested_version) = requested_version {
             tracing::Span::current().record("version", requested_version);
-            // Case A: re-requesting the same version.
+            // Case 1. Reuse the requested version.
             if requested_version == existing_snapshot_version {
-                // TODO(#3833): Reconcile cached freshness with the new request before reuse.
+                // TODO(#3833): Promote cached freshness for latest requests.
                 // TODO(#3845): Preserve publication evidence from the supplied tail before reuse.
-                return Ok(existing_snapshot.clone());
+                let built_as_latest = existing_snapshot.built_as_latest
+                    && max_catalog_version.is_none_or(|max| max <= existing_snapshot_version);
+                debug!(
+                    built_as_latest,
+                    "Reusing snapshot: requested version matches existing version"
+                );
+                return Ok(Self::reuse_with_build_metadata(
+                    &existing_snapshot,
+                    built_as_latest,
+                    existing_snapshot.skipped_new_checkpoints,
+                ));
             }
-            // Case B: incremental path only moves forward.
+            // Case 2. An incremental refresh can only move forward.
             if requested_version < existing_snapshot_version {
                 return Err(KernelError::Generic(format!(
                     "Requested snapshot version {requested_version} is older than snapshot \
                     hint version {existing_snapshot_version}"
-                )));
+                ))
+                .into());
             }
         } else {
             tracing::Span::current().record("version", existing_snapshot_version);
@@ -188,16 +189,30 @@ impl Snapshot {
             requested_version,
             checkpoint_handling,
         )
-        .inspect_err(|_| emit_log_segment_load_failure(metric_context))?
-        {
+        .inspect_err(|_| {
+            emit_log_segment_load_failure(metric_context, segment_load_start.elapsed())
+        })? {
             NewSegment::Unchanged => {
-                return Self::reuse_with_build_metadata(
+                // The builder reaches this branch without an effective target: neither an
+                // explicit version nor a catalog bound can contradict the latest claim.
+                let built_as_latest = existing_snapshot.built_as_latest || built_as_latest;
+                debug!(
+                    built_as_latest,
+                    "Reusing snapshot: no newer table state found"
+                );
+                return Ok(Self::reuse_with_build_metadata(
                     &existing_snapshot,
                     built_as_latest,
                     skipped_new_checkpoints,
-                );
+                ));
             }
             NewSegment::Rebuild(new_log_segment) => {
+                debug!(
+                    from_version = existing_snapshot_version,
+                    to_version = new_log_segment.end_version,
+                    checkpoint_version = ?new_log_segment.checkpoint_version,
+                    "Rebuilding snapshot: checkpoint is newer than existing snapshot"
+                );
                 emit_log_segment_load(
                     metric_context,
                     &new_log_segment,
@@ -238,6 +253,12 @@ impl Snapshot {
                 return Ok(Arc::new(snapshot));
             }
             NewSegment::Combined(combined_log_segment) => {
+                debug!(
+                    from_version = existing_snapshot_version,
+                    to_version = combined_log_segment.end_version,
+                    checkpoint_version = ?combined_log_segment.checkpoint_version,
+                    "Advancing snapshot using existing table state"
+                );
                 emit_log_segment_load(
                     metric_context,
                     &combined_log_segment,
@@ -255,11 +276,15 @@ impl Snapshot {
         // matching the fresh path.
         let pm_start = std::time::Instant::now();
         let base_crc = combined_log_segment
-            .pick_latest_base_crc(engine, existing_snapshot.base_crc())
-            .inspect_err(|_| emit_protocol_metadata_load_failure(metric_context))?;
+            .pick_latest_base_crc(engine, existing_snapshot.base_crc(), metric_context)
+            .inspect_err(|_| {
+                emit_protocol_metadata_load_failure(metric_context, pm_start.elapsed())
+            })?;
         let crc_at_version = combined_log_segment
             .try_build_crc_within_budget(engine, base_crc.as_ref(), incremental_replay)
-            .inspect_err(|_| emit_protocol_metadata_load_failure(metric_context))?;
+            .inspect_err(|_| {
+                emit_protocol_metadata_load_failure(metric_context, pm_start.elapsed())
+            })?;
 
         let existing_table_config = existing_snapshot.table_configuration();
         let resolution = match &crc_at_version {
@@ -283,13 +308,25 @@ impl Snapshot {
                 let newer_base = base_crc
                     .as_ref()
                     .filter(|c| c.version > existing_snapshot_version);
+                // TODO(#3421): Classify missing replay-file failures as Delta errors using the
+                // incremental replay context, preserving the original error sources.
                 combined_log_segment
-                    .segment_after_version(existing_snapshot_version)
+                    .segment_after_version(existing_snapshot_version)?
                     .read_protocol_metadata_opt(engine, newer_base)
-                    .inspect_err(|_| emit_protocol_metadata_load_failure(metric_context))?
+                    .inspect_err(|_| {
+                        emit_protocol_metadata_load_failure(metric_context, pm_start.elapsed())
+                    })?
             }
         };
         emit_protocol_metadata_load(metric_context, resolution.source, pm_start.elapsed());
+        debug!(
+            source = ?resolution.source,
+            base_crc_version = ?base_crc.as_ref().map(|crc| crc.version),
+            crc_at_target = crc_at_version.is_some(),
+            metadata_resolved = resolution.metadata.is_some(),
+            protocol_resolved = resolution.protocol.is_some(),
+            "Resolved incremental snapshot metadata"
+        );
 
         let table_configuration = TableConfiguration::try_new_from(
             existing_table_config,
@@ -307,7 +344,7 @@ impl Snapshot {
         let log_segment = current_segment
             .take()
             .ok_or_else(|| KernelError::internal_error("Missing prepared log segment"))?;
-        let snapshot = Self::new_with_validated_crc(
+        let mut snapshot = Self::new_with_validated_crc(
             log_segment,
             table_configuration,
             crc,
@@ -318,6 +355,8 @@ impl Snapshot {
             #[cfg(feature = "adaptive-metadata-in-dev")]
             resolution.last_manifest_commit,
         );
+        snapshot.retained_checkpoint_type = existing_snapshot
+            .checkpoint_type_for_parts(&snapshot.log_segment.listed.checkpoint_parts);
         Ok(Arc::new(snapshot))
     }
 
@@ -325,9 +364,7 @@ impl Snapshot {
     // Helpers
     // ============================================================================
 
-    /// List the log after the existing snapshot and assemble the new [`NewSegment`] for this
-    /// incremental update. Returns a non-failure [`NewSegment`] on the C/D.1/E/F cases; a
-    /// propagated `Err` is a genuine listing/assembly failure.
+    /// List the log and select the [`NewSegment`] for an incremental update (cases 3 through 8).
     fn build_new_segment(
         engine: &dyn Engine,
         existing_log_segment: &LogSegment,
@@ -335,7 +372,8 @@ impl Snapshot {
         log_tail: Vec<ParsedLogPath>,
         requested_version: Option<Version>,
         checkpoint_handling: CheckpointHandling,
-    ) -> KernelResult<NewSegment> {
+    ) -> Result<NewSegment> {
+        existing_log_segment.require_original_commits()?;
         let log_root = existing_log_segment.log_root.clone();
         let storage = engine.storage_handler();
 
@@ -372,144 +410,92 @@ impl Snapshot {
             && new_listed_files.checkpoint_parts().is_empty()
         {
             return match requested_version {
-                // Case C.1: caller requested a specific version (necessarily >
-                // existing_snapshot_version since cases A and B were handled above), but
-                // no such commit exists in the log.
-                Some(_) => Err(KernelError::MissingVersion(existing_snapshot_version + 1)),
-                // Case C.2: no new commits and no explicit target; latest is existing.
+                // Case 3. The empty listing cannot reach the requested version.
+                Some(_) => Err(KernelError::MissingVersion(existing_snapshot_version + 1).into()),
+                // Case 4. An empty listing leaves the existing snapshot at the latest version.
                 // TODO(#3845): Define publication refresh when cached versions are not listed.
                 None => Ok(NewSegment::Unchanged),
             };
         }
 
-        // TODO(#3851): Combine cached staged history before validating a new listing, including
-        // requests with a shortened or absent catalog tail.
-        // TODO(#3834): Validate the leading replay boundary without a covering checkpoint.
-        // create a log segment just from existing_checkpoint.version -> new_version
-        // OR could be from 1 -> new_version
-        // Save the latest_commit before moving new_listed_files
-        let new_latest_commit_file = new_listed_files.latest_commit_file().clone();
-        // Note: new_log_segment won't have last_checkpoint_metadata since we're listing without a
-        // hint. If the new segment has a checkpoint, we will return it as is. Otherwise, we
-        // will preserve last_checkpoint_metadata when merging the new log segment with the
-        // old one.
-        let mut new_log_segment =
-            LogSegment::try_new(new_listed_files, log_root.clone(), requested_version, None)?;
+        let new_checkpoint_version = new_listed_files
+            .checkpoint_parts
+            .first()
+            .map(|part| part.version);
+        if new_checkpoint_version.is_some_and(|version| version > existing_snapshot_version) {
+            // Case 5. Rebuild from the checkpoint ahead of the existing snapshot.
+            let segment = LogSegment::try_new_for_snapshot(
+                new_listed_files,
+                log_root,
+                requested_version,
+                None,
+            )?;
+            return Ok(NewSegment::Rebuild(segment));
+        }
 
-        let new_end_version = new_log_segment.end_version;
+        let new_end_version = validate_end_version(&new_listed_files, requested_version)?;
         if new_end_version < existing_snapshot_version {
             return Err(KernelError::invalid_log_segment(format!(
                 "Unexpected state: the newest version in the log {new_end_version} is \
                  older than the existing snapshot version {existing_snapshot_version}"
-            )));
+            ))
+            .into());
         }
-        if let Some(new_checkpoint_version) = new_log_segment.checkpoint_version
-            && new_checkpoint_version > existing_snapshot_version
-        {
-            // Case D.1: checkpoint ahead of existing snapshot. Commits between
-            // existing_snapshot_version+1 and new_checkpoint_version were filtered out
-            // of the listing, so a full rebuild is required. The existing snapshot's CRC
-            // is older than the new checkpoint and cannot apply, but a fresh on-disk CRC
-            // at or above the new checkpoint still advances per `incremental_replay`.
-            return Ok(NewSegment::Rebuild(new_log_segment));
-        }
-        // Not Case D.1. Fall through: Case E if the version did not advance and there is no
-        // checkpoint; otherwise Case F (including D.2: checkpoint at or below the existing
-        // snapshot).
-
-        // Case E: no new checkpoint, version did not advance; return existing.
-        if new_end_version == existing_snapshot_version
-            && new_log_segment.checkpoint_version.is_none()
-        {
-            // We must check checkpoint_version here: if a checkpoint at or below the existing
-            // snapshot version was discovered, we still need to fall through to advance the
-            // checkpoint base even though the version did not change.
+        // Case 7. The listing advances neither the snapshot version nor its checkpoint.
+        if new_end_version == existing_snapshot_version && new_checkpoint_version.is_none() {
+            // Case 6 still adopts a newly discovered checkpoint if the version stays the same.
             // TODO(#3845): Preserve observed publication evidence when the version is unchanged.
             return Ok(NewSegment::Unchanged);
         }
 
-        // Case F: lightweight P+M replay on new commits, merge with existing segment.
-        // (Also reached from Case D.2 when a checkpoint at or below the existing snapshot
-        // version was discovered.)
-        //
-        // The example below illustrates Case D.2 -> F.
-        #[rustfmt::skip]
-        // Example: existing segment = checkpoint@v0 + commit@v1, v2, v3
-        //          existing_snapshot_version = v3, listing_start = v1
-        //          target=v4, new checkpoint@v2 written since last build (Case D.2 -> F):
-        //
-        //    listing:          commit@v1, then checkpoint@v2 + commit@v3, v4
-        //                      (checkpoint flush drops v1)
-        //    new segment:      checkpoint@v2 + commit@v3, v4
-        //    after dedup:      drop commit@v3 (already in existing snapshot)
-        //                      -> ascending_commit_files = [commit@v4]
-        //    commit@v3 is not lost: the existing segment contributes it below
-        //    (existing commits above checkpoint@v2 = [commit@v3])
-        //    combined segment: checkpoint@v2 + commit@v3 (from existing) + commit@v4 (from new)
-        //    checkpoint@v2 is kept in checkpoint_parts to advance the listing base.
-        new_log_segment
-            .listed
-            .ascending_commit_files
-            .retain(|log_path| existing_snapshot_version < log_path.version);
-        // Deduplicate compaction files the same way: the new listing re-lists from
-        // checkpoint_version, so it includes compaction files already in the existing segment.
-        // Note: This removes all _new_ compaction files that start at or before
-        // `existing_snapshot_version`, which may drop useful compaction files that span
-        // across the old/new boundary (e.g. a new compaction(1, 3) when
-        // existing_snapshot_version=2). This is conservative but safe.
-        new_log_segment
-            .listed
-            .ascending_compaction_files
-            .retain(|log_path| existing_snapshot_version < log_path.version);
-
-        // The CRC file the combined segment carries on disk.
-        let crc_file = Self::resolve_crc_file(&new_log_segment, existing_log_segment);
-
-        // Combine existing and new log segments. When the new listing found a checkpoint at or
-        // below the existing snapshot version, trim existing commits and compaction files
-        // already covered by it; otherwise keep all existing files.
-        let new_checkpoint_version = new_log_segment.checkpoint_version;
+        // Cases 6 and 8. Keep the existing segment's commit entries after the checkpoint,
+        // then append commits above the snapshot version. Validate the merged sequence. For
+        // example, a refresh from v4 to v6 can omit v2 from the listing, but must find v5
+        // and v6.
         let mut ascending_commit_files = Self::files_after_checkpoint(
             &existing_log_segment.listed.ascending_commit_files,
             new_checkpoint_version,
         );
-        ascending_commit_files.extend(new_log_segment.listed.ascending_commit_files);
+        ascending_commit_files.extend(
+            new_listed_files
+                .ascending_commit_files
+                .into_iter()
+                .filter(|file| file.version > existing_snapshot_version),
+        );
         let mut ascending_compaction_files = Self::files_after_checkpoint(
             &existing_log_segment.listed.ascending_compaction_files,
             new_checkpoint_version,
         );
-        ascending_compaction_files.extend(new_log_segment.listed.ascending_compaction_files);
-
-        // When the new listing found a checkpoint at or below the existing snapshot version,
-        // advance the base so future listings start from new_checkpoint_version+1; otherwise
-        // preserve the existing base.
-        // Note: the incremental listing never uses a _last_checkpoint hint, so
-        // new_log_segment.last_checkpoint_metadata is always None when a new checkpoint
-        // is found here. The combined segment will read the new checkpoint's parquet footer at
-        // scan time. When no new checkpoint was found, preserve the existing hint if available.
+        ascending_compaction_files.extend(
+            new_listed_files
+                .ascending_compaction_files
+                .into_iter()
+                .filter(|file| file.version > existing_snapshot_version),
+        );
+        let crc_file = new_listed_files.latest_crc_file.or_else(|| {
+            existing_log_segment
+                .listed
+                .latest_crc_file
+                .as_ref()
+                .filter(|crc| new_checkpoint_version.is_none_or(|v| crc.version >= v))
+                .cloned()
+        });
         let (new_checkpoint_parts, new_checkpoint_hint) = if new_checkpoint_version.is_some() {
-            (
-                new_log_segment.listed.checkpoint_parts.clone(),
-                new_log_segment.last_checkpoint_metadata.clone(),
-            )
+            (new_listed_files.checkpoint_parts, None)
         } else {
             (
                 existing_log_segment.listed.checkpoint_parts.clone(),
                 existing_log_segment.last_checkpoint_metadata.clone(),
             )
         };
-        let combined_log_segment = LogSegment::try_new(
+        let combined_log_segment = LogSegment::try_new_for_snapshot(
             LogSegmentFiles {
                 ascending_commit_files,
                 ascending_compaction_files,
                 checkpoint_parts: new_checkpoint_parts,
                 latest_crc_file: crc_file,
-                // In Case F there are new commits (new_end_version > existing_snapshot_version
-                // with no new checkpoint), so the new listing's `latest_commit_file` is always
-                // `Some(commit @ new_end_version)` and matches the combined snapshot version.
-                latest_commit_file: new_latest_commit_file,
-                max_published_version: new_log_segment
-                    .listed
+                latest_commit_file: new_listed_files.latest_commit_file,
+                max_published_version: new_listed_files
                     .max_published_version
                     .max(existing_log_segment.listed.max_published_version),
             },
@@ -521,53 +507,37 @@ impl Snapshot {
         Ok(NewSegment::Combined(combined_log_segment))
     }
 
-    /// Reuse `existing`, promoting its `built_as_latest` flag to `true` if this build confirmed
-    /// latest (and updating the checkpoint-retention flag).
+    /// Reuses the snapshot when its build flags match, otherwise copies its retained state.
+    ///
+    /// The source is unchanged. Populated caches are preserved, and uninitialized cache cells
+    /// resolve independently.
     fn reuse_with_build_metadata(
         existing: &Arc<Snapshot>,
         built_as_latest: bool,
         skipped_new_checkpoints: bool,
-    ) -> KernelResult<Arc<Snapshot>> {
-        let built_as_latest = existing.built_as_latest || built_as_latest;
+    ) -> Arc<Snapshot> {
         if existing.built_as_latest == built_as_latest
             && existing.skipped_new_checkpoints == skipped_new_checkpoints
         {
-            return Ok(existing.clone());
+            return existing.clone();
         }
-        Ok(Arc::new(Snapshot::new_with_crc(
-            existing.log_segment.clone(),
-            existing.table_configuration.clone(),
-            existing.base_crc().cloned(),
+        Arc::new(Self {
+            span: existing.span.clone(),
+            log_segment: existing.log_segment.clone(),
+            table_configuration: existing.table_configuration.clone(),
+            crc: existing.crc.clone(),
             built_as_latest,
             skipped_new_checkpoints,
-        )?))
-    }
-
-    /// Determine the on-disk CRC file the combined segment should carry.
-    ///
-    /// Prefers the new segment's CRC; falls back to the existing segment's CRC if and only if
-    /// its version is >= the new segment's checkpoint version, so the fallback never violates the
-    /// [`LogSegmentFiles`] invariant `crc.version >= checkpoint.version` (enforced in
-    /// [`LogSegment::try_new`]).
-    fn resolve_crc_file(
-        new_log_segment: &LogSegment,
-        existing_log_segment: &LogSegment,
-    ) -> Option<ParsedLogPath> {
-        let crc_satisfies_new_ckpt = |crc: &ParsedLogPath| {
-            new_log_segment
-                .checkpoint_version
-                .is_none_or(|ckpt_v| crc.version >= ckpt_v)
-        };
-        let existing_crc_file = existing_log_segment
-            .listed
-            .latest_crc_file
-            .clone()
-            .filter(crc_satisfies_new_ckpt);
-        new_log_segment
-            .listed
-            .latest_crc_file
-            .clone()
-            .or(existing_crc_file)
+            retained_checkpoint_type: existing.retained_checkpoint_type,
+            #[cfg(feature = "declarative-plans")]
+            checkpoint_info: existing.checkpoint_info.clone(),
+            #[cfg(feature = "declarative-plans")]
+            checkpoint_info_init: Default::default(),
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            checkpoint_action: existing.checkpoint_action.clone(),
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            last_manifest_commit: existing.last_manifest_commit.clone(),
+        })
     }
 
     /// Filters `files` to only those with version above `checkpoint_version`, or clones all if
@@ -594,10 +564,11 @@ mod tests {
     use rstest::rstest;
     use serde_json::json;
     use test_utils::table_builder::TestTableBuilder;
-    use test_utils::{LoggingTest, delta_path_for_version};
+    use test_utils::{LoggingTest, add_commit, delta_path_for_version};
     use url::Url;
 
     use super::*;
+    use crate::actions::Protocol;
     use crate::arrow::array::StringArray;
     use crate::arrow::record_batch::RecordBatch;
     use crate::commit_range::CommitRange;
@@ -611,11 +582,51 @@ mod tests {
     use crate::object_store::memory::InMemory;
     use crate::parquet::arrow::ArrowWriter;
     use crate::path::LogPathFileType;
+    use crate::schema::schema;
     use crate::snapshot::{CheckpointWriteResult, commit};
     use crate::unit_test_utils::{
-        CapturingReporter, install_thread_local_metrics_reporter, string_array_to_engine_data,
+        Action, CapturingReporter, install_thread_local_metrics_reporter, serialize_actions,
+        string_array_to_engine_data,
     };
-    use crate::{Engine, Error, KernelResult, Result};
+    use crate::{DeltaErrorCondition, Engine, Error, KernelResult, Result};
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    fn checkpoint_cache_survives_build_metadata_changes(
+        #[values(false, true)] initialized: bool,
+    ) -> Result<()> {
+        // Given: a latest snapshot with either a completed or an empty checkpoint cache.
+        let (engine, snapshot, _tempdir) =
+            crate::unit_test_utils::load_test_table("v1-multi-part-struct-stats-only")?;
+        let before = if initialized {
+            snapshot.reader().get_checkpoint_info(engine.as_ref())?
+        } else {
+            None
+        };
+        assert_eq!(before.is_some(), initialized);
+        let no_executor =
+            crate::engine::DelegatingEngine::new(engine.clone()).without_plan_executor();
+
+        // When: a refresh changes only build policy, then its getter runs without an executor.
+        let refreshed = Snapshot::builder_from(snapshot.clone())
+            .skip_new_checkpoints()
+            .build(engine.as_ref())?;
+        let cached = refreshed.reader().get_checkpoint_info(&no_executor);
+
+        // Then: the copied view retains completed metadata while keeping empty caches independent.
+        assert!(!Arc::ptr_eq(&snapshot, &refreshed));
+        assert!(!snapshot.skipped_new_checkpoints());
+        assert!(refreshed.skipped_new_checkpoints());
+        if let Some(before) = before {
+            assert!(Arc::ptr_eq(&before, &cached?.unwrap()));
+        } else {
+            assert!(cached.is_err());
+            // When / Then: initializing the copy leaves the original unresolved.
+            refreshed.reader().get_checkpoint_info(engine.as_ref())?;
+            assert!(snapshot.cached_checkpoint_info().is_none());
+        }
+        Ok(())
+    }
 
     // ============================================================================
     // Helpers
@@ -756,6 +767,7 @@ mod tests {
             vec![],
             &engine,
             None,
+            None,
             SnapshotLoadMetricContext::for_test(),
             IncrementalReplay::Disabled,
             CheckpointHandling::Adopt,
@@ -774,22 +786,20 @@ mod tests {
         let url = Url::parse("memory:///").map_err(KernelError::from)?;
         let engine = SyncEngine::new_with_store(store.clone());
 
-        // Create commits 0-2
-        let base_commit = vec![
-            json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
-            json!({
-                "metaData": {
-                    "id": "test-id",
-                    "format": {"provider": "parquet", "options": {}},
-                    "schemaString": "{\"type\":\"struct\",\"fields\":[]}",
-                    "partitionColumns": [],
-                    "configuration": {},
-                    "createdTime": 1587968585495i64
-                }
-            }),
+        let base_commit = [
+            Action::Protocol(Protocol::try_new_legacy(1, 2)?),
+            crate::unit_test_utils::metadata_action("test-id", &schema! {}, 1587968585495),
         ];
+        add_commit(
+            url.as_str(),
+            store.as_ref(),
+            0,
+            serialize_actions(base_commit),
+        )
+        .await
+        .unwrap();
 
-        commit(url.as_str(), store.as_ref(), 0, base_commit.clone()).await;
+        // Use raw JSON to keep these actions timestamp-only; typed CommitInfo adds other fields.
         commit(
             url.as_str(),
             store.as_ref(),
@@ -809,7 +819,6 @@ mod tests {
             .at_version(1)
             .build(&engine)?;
 
-        // Verify base snapshot has latest_commit_file at version 1
         assert_eq!(
             base_snapshot
                 .log_segment
@@ -820,7 +829,6 @@ mod tests {
             Some(1)
         );
 
-        // Create log_tail with FileMeta for version 2
         let commit_2_url = url
             .join("_delta_log/")
             .map_err(KernelError::from)?
@@ -835,19 +843,18 @@ mod tests {
             .ok_or_else(|| KernelError::Generic("Failed to parse log path".to_string()))?;
         let log_tail = vec![parsed_path];
 
-        // Create new snapshot from base to version 2 using try_new_from directly
         let new_snapshot = Snapshot::try_new_from(
             base_snapshot.clone(),
             log_tail,
             &engine,
             Some(2),
+            None,
             SnapshotLoadMetricContext::for_test(),
             IncrementalReplay::Disabled,
             CheckpointHandling::Adopt,
             false, /* built_as_latest */
         )?;
 
-        // Latest commit should now be version 2
         assert_eq!(
             new_snapshot
                 .log_segment
@@ -901,6 +908,7 @@ mod tests {
             vec![],
             &engine,
             Some(1),
+            None,
             SnapshotLoadMetricContext::for_test(),
             IncrementalReplay::Disabled,
             CheckpointHandling::Adopt,
@@ -914,6 +922,7 @@ mod tests {
             vec![],
             &engine,
             Some(0),
+            None,
             SnapshotLoadMetricContext::for_test(),
             IncrementalReplay::Disabled,
             CheckpointHandling::Adopt,
@@ -921,14 +930,14 @@ mod tests {
         );
         assert!(matches!(
             older_version,
-            Err(KernelError::Generic(msg)) if msg.contains("older than snapshot hint version")
+            Err(Error::Kernel(KernelError::Generic(msg))) if msg.contains("older than snapshot hint version")
         ));
 
         Ok(())
     }
 
     // ============================================================================
-    // Tests: incremental builder paths (Cases A/B/C/D.1/D.2/E/F)
+    // Tests: incremental builder paths
     // ============================================================================
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1160,6 +1169,9 @@ mod tests {
         #[values(false, true)] skip_new_checkpoints: bool,
     ) -> Result<()> {
         // ===== GIVEN =====
+        // Install before building the snapshot so its span and the scans' child spans share a
+        // subscriber; otherwise a global subscriber set by a concurrent test owns the parent span.
+        let logging = LoggingTest::new();
         let ctx = setup_incremental_snapshot_test()?;
         setup_test_table_with_commits(ctx.url.as_str(), &ctx.store, 3).await?;
         let base = Snapshot::builder_for(ctx.url.as_str())
@@ -1175,7 +1187,6 @@ mod tests {
 
         // ===== WHEN =====
         // Build an incremental scan, which consumes exactly the caller-selected commit range.
-        let logging = LoggingTest::new();
         let _incremental_scan = snapshot
             .clone()
             .incremental_scan_builder(0)
@@ -1269,10 +1280,23 @@ mod tests {
             .build(ctx.engine.as_ref());
 
         // ===== THEN =====
-        let error = updated.expect_err("the missing commit must not be hidden by the checkpoint");
+        let Error::Delta(error) = updated.unwrap_err() else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(
+            error.condition(),
+            DeltaErrorCondition::DeltaVersionsNotContiguous
+        );
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .unwrap();
         assert!(matches!(
-            error,
-            Error::Kernel(KernelError::MissingVersion(3))
+            source.without_backtrace(),
+            KernelError::CommitVersionGap {
+                expected: 3,
+                observed: 4
+            }
         ));
 
         Ok(())
@@ -1687,8 +1711,8 @@ mod tests {
     // Tests: stale-CRC resolution on the incremental path
     // ============================================================================
 
-    // `resolve_crc_file` when the new listing discovers a checkpoint *at or below* the existing
-    // snapshot version must correctly decide which CRC file the combined segment carries on disk.
+    // When the listing discovers a checkpoint at or below the snapshot version, an existing
+    // on-disk CRC can carry forward only if it is at least as recent as that checkpoint.
     // Each case below sets up commits 0-3, writes an existing CRC, builds snapshot_v3, writes
     // a checkpoint, optionally writes a new CRC, then runs the incremental update and checks
     // the segment's `latest_crc_file`. (The checkpoint-*ahead* path is covered separately by
@@ -1837,12 +1861,8 @@ mod tests {
         Ok(())
     }
 
-    // Stronger regression for the `resolve_crc_file` invariant filter: set up a metadata change
-    // at the checkpoint version so that a stale inherited CRC would produce wrong
-    // Metadata, not just wrong bookkeeping. Without the filter, the incremental update
-    // would inherit the below-checkpoint CRC and return Metadata from commit 0; the fresh
-    // rebuild would return Metadata from commit 2. `compare_snapshots` catches that on
-    // `table_configuration`.
+    // The v1 CRC predates the metadata change at v2. Refreshing with the v2 checkpoint
+    // must preserve the new table property, just as a fresh build does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_incremental_snapshot_drops_stale_crc_preserves_correct_metadata() -> Result<()> {
         let ctx = setup_incremental_snapshot_test()?;
@@ -2123,16 +2143,11 @@ mod tests {
 
         // Test CRC handling during incremental snapshot update (v0 -> v1).
         // The new log listing starts at v1, so the new log segment doesn't find 0.crc.
-        // a) Only 0.crc exists: resolve_crc_file falls back to old segment's 0.crc.
-        // b) Both 0.crc and 1.crc exist: resolve_crc_file picks up 1.crc.
-        let crc = json!({
-            "table_size_bytes": 100,
-            "num_files": 1,
-            "num_metadata": 1,
-            "num_protocol": 1,
-            "metadata": metadata,
-            "protocol": protocol(1, 1),
-        });
+        // a) Only 0.crc exists: the combined segment retains the 0.crc.
+        // b) Both 0.crc and 1.crc exist: the combined segment uses 1.crc.
+        let mut crc = make_test_crc_json(100, 1);
+        crc["metadata"] = metadata["metaData"].clone();
+        crc["protocol"] = protocol(1, 1)["protocol"].clone();
 
         // put the old crc
         let path = delta_path_for_version(0, "crc");
@@ -2145,6 +2160,11 @@ mod tests {
         let base_snapshot = Snapshot::builder_for(table_root)
             .at_version(0)
             .build(&engine)?;
+
+        assert_eq!(
+            base_snapshot.crc_at_version().map(|crc| crc.version),
+            Some(0)
+        );
 
         // a) only 0.crc exists -- falls back to old segment's 0.crc
         let snapshot = Snapshot::builder_from(base_snapshot.clone())
@@ -2161,26 +2181,42 @@ mod tests {
             0
         );
 
-        // b) both 0.crc and 1.crc exist; resolve_crc_file picks up 1.crc
+        // b) both 0.crc and 1.crc exist; the combined segment picks up 1.crc
         let path = delta_path_for_version(1, "crc");
-        let crc = json!({
-            "table_size_bytes": 100,
-            "num_files": 1,
-            "num_metadata": 1,
-            "num_protocol": 1,
-            "metadata": metadata,
-            "protocol": protocol(1, 2),
-        });
+        crc["protocol"] = protocol(1, 2)["protocol"].clone();
         store
             .put(&path, crc.to_string().into())
             .await
             .map_err(KernelError::from)?;
-        let snapshot = Snapshot::builder_from(base_snapshot.clone())
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let snapshot = Snapshot::builder_from(base_snapshot)
             .at_version(1)
+            .with_correlation_id("incremental")
             .build(&engine)?;
         let expected = Snapshot::builder_for(table_root)
             .at_version(1)
+            .with_correlation_id("fresh")
             .build(&engine)?;
+        let events = reporter.events();
+        for request in ["incremental", "fresh"] {
+            let build = events
+                .iter()
+                .find_map(|event| match event {
+                    MetricEvent::SnapshotBuildSuccess(build)
+                        if build.ctx.correlation_id.as_deref() == Some(request) =>
+                    {
+                        Some(build)
+                    }
+                    _ => None,
+                })
+                .expect("snapshot build metric with caller correlation ID");
+            assert!(events.iter().any(|event| matches!(
+                event,
+                MetricEvent::CrcReadSuccess(crc)
+                    if crc.ctx.operation_id == build.ctx.operation_id && crc.ctx.correlation_id == build.ctx.correlation_id
+            )), "CRC read must have the build's IDs: {events:?}");
+        }
         assert_eq!(snapshot, expected);
         assert_eq!(
             snapshot
@@ -2200,87 +2236,10 @@ mod tests {
     // Tests: compaction-file handling on the incremental path
     // ============================================================================
 
-    // TODO(#2337): remove this test when log compaction is re-enabled.
-    #[tokio::test]
-    async fn test_compaction_files_ignored_on_read() -> Result<()> {
-        let store = Arc::new(InMemory::new());
-        let table_root = "memory:///";
-        let engine = SyncEngine::new_with_store(store.clone());
-
-        // Create commits 0-2 and write compaction files to storage
-        setup_test_table_with_commits(table_root, &store, 3).await?;
-        write_compaction_file(&store, 0, 1).await?;
-        write_compaction_file(&store, 0, 2).await?;
-
-        // Compaction files exist on disk but should be skipped during listing
-        let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
-        assert!(
-            snapshot
-                .log_segment
-                .listed
-                .ascending_compaction_files
-                .is_empty(),
-            "Compaction files should be ignored when log compaction is disabled"
-        );
-
-        Ok(())
-    }
-
-    // TODO(#2337): remove this test when log compaction is re-enabled.
-    #[tokio::test]
-    async fn test_incremental_snapshot_ignores_compaction_files() -> Result<()> {
-        let store = Arc::new(InMemory::new());
-        let table_root = "memory:///";
-        let engine = SyncEngine::new_with_store(store.clone());
-
-        // Create commits 0-2 with compaction files in storage
-        setup_test_table_with_commits(table_root, &store, 3).await?;
-        write_compaction_file(&store, 0, 1).await?;
-        write_compaction_file(&store, 0, 2).await?;
-
-        // Build base snapshot at v2
-        let snapshot_v2 = Snapshot::builder_for(table_root)
-            .at_version(2)
-            .build(&engine)?;
-        assert_eq!(snapshot_v2.version(), 2);
-        assert!(
-            snapshot_v2
-                .log_segment
-                .listed
-                .ascending_compaction_files
-                .is_empty()
-        );
-
-        // Add commit 3
-        commit(
-            table_root,
-            &store,
-            3,
-            vec![json!({"add": {"path": "file4.parquet", "partitionValues": {}, "size": 400, "modificationTime": 4000, "dataChange": true}})],
-        )
-        .await;
-
-        // Build v3 incrementally -- compaction files should still be skipped
-        let snapshot_v3 = Snapshot::builder_from(snapshot_v2)
-            .at_version(3)
-            .build(&engine)?;
-        assert_eq!(snapshot_v3.version(), 3);
-        assert!(
-            snapshot_v3
-                .log_segment
-                .listed
-                .ascending_compaction_files
-                .is_empty()
-        );
-
-        Ok(())
-    }
-
     /// The incremental snapshot path (`try_new_from_impl`) re-lists files from the checkpoint
     /// version onwards. We must ensure that it deduplicates compaction files, since producing
     /// duplicates violated the sort invariant in LogSegmentFilesBuilder::build().
     #[tokio::test]
-    #[ignore = "log compaction disabled (#2337)"]
     async fn test_incremental_snapshot_with_compaction_files() -> Result<()> {
         let store = Arc::new(InMemory::new());
         let table_root = "memory:///";
@@ -2336,7 +2295,6 @@ mod tests {
     /// added after building the base snapshot at v2 gets filtered out because its start version
     /// (1) <= existing_snapshot_version (2).
     #[tokio::test]
-    #[ignore = "log compaction disabled (#2337)"]
     async fn test_incremental_snapshot_with_new_compaction_files() -> Result<()> {
         let store = Arc::new(InMemory::new());
         let table_root = "memory:///";
@@ -2486,9 +2444,9 @@ mod tests {
 
         // The operation_id and correlation_id survive the emit->decode round-trip and one
         // operation_id joins both events.
-        assert_eq!(seg.correlation_id.as_deref(), Some(corr));
-        assert_ne!(seg.operation_id, MetricId::nil());
-        assert_eq!(seg.operation_id, pm.operation_id);
+        assert_eq!(seg.ctx.correlation_id.as_deref(), Some(corr));
+        assert_ne!(seg.ctx.operation_id, MetricId::nil());
+        assert_eq!(seg.ctx.operation_id, pm.ctx.operation_id);
 
         // The CRC-advance replay cost is folded into the P&M duration on the advanced case.
         if expected_source == ProtocolMetadataSource::CrcAdvancedByReplay {
@@ -2699,8 +2657,7 @@ mod tests {
         Ok(())
     }
 
-    // Case C.1: requesting a version beyond the log errors and emits a LogSegmentLoadFailure,
-    // matching the fresh path (which also fails a request for an unavailable version).
+    // An unreachable target emits LogSegmentLoadFailure for both fresh and incremental builds.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_incremental_unavailable_version_emits_log_segment_load_failure() -> Result<()> {
         let ctx = setup_incremental_snapshot_test()?;
@@ -2712,7 +2669,7 @@ mod tests {
         let reporter = Arc::new(CapturingReporter::default());
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
 
-        // Request a version beyond the log: the listing above v2 is empty (case C.1).
+        // The log ends at v2, so an update to v5 must report the missing v3.
         let result = Snapshot::builder_from(base)
             .at_version(5)
             .build(ctx.engine.as_ref());
@@ -2739,8 +2696,8 @@ mod tests {
         Ok(())
     }
 
-    // Case D.1 (checkpoint strictly ahead of the base) rebuilds via the fresh emitter, but the
-    // load was requested incrementally, so both events must still report Incremental.
+    // Case 5 rebuilds from a newer checkpoint. Both events must report the requested
+    // incremental load type.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_incremental_rebuild_reports_incremental_load_type() -> Result<()> {
         let ctx = setup_incremental_snapshot_test()?;
@@ -2750,8 +2707,7 @@ mod tests {
             .at_version(1)
             .build(ctx.engine.as_ref())?;
 
-        // Checkpoint at v3, strictly ahead of the base at v1: the incremental update takes the
-        // Case D.1 rebuild path.
+        // The checkpoint at v3 covers the base snapshot at v1.
         Snapshot::builder_for(ctx.url.as_str())
             .at_version(3)
             .build(ctx.engine.as_ref())?

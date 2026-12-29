@@ -4,11 +4,12 @@ use itertools::Itertools;
 
 use crate::action_reconciliation::ActionReconciliationIterator;
 use crate::actions::{ADD_NAME, REMOVE_NAME, SIDECAR_NAME};
+use crate::checkpoint::metrics::{CheckpointMetrics, CheckpointPhase};
 use crate::engine_data::filter_by_predicate;
 use crate::expressions::{
     Expression, ExpressionStructPatchBuilder, Predicate, Scalar, StructData, col, expr, null_lit,
 };
-use crate::schema::{DataType, SchemaRef, StructField, try_schema};
+use crate::schema::{DataType, SchemaRef, StructField, schema_ref, try_schema};
 use crate::{
     Engine, EngineData, EvaluationHandler, ExpressionEvaluator, FileMeta, KernelError,
     KernelResult, PredicateEvaluator,
@@ -30,13 +31,13 @@ const SIDECAR_SCHEMA_TAGS: &str = "tags";
 /// # Parameters
 /// - `engine`: Implementation of [`Engine`] apis.
 /// - `checkpoint_data_schema`: The checkpoint data schema.
-/// - `sidecar_metas`: Pairs of (sidecar filename, FileMeta) for each sidecar file.
+/// - `sidecar_metadata`: Pairs of (sidecar filename, FileMeta) for each sidecar file.
 pub(super) fn create_sidecar_action_batch(
     engine: &dyn Engine,
     checkpoint_data_schema: &SchemaRef,
-    sidecar_metas: &[(String, FileMeta)],
+    sidecar_metadata: &[(String, FileMeta)],
 ) -> KernelResult<Option<Box<dyn EngineData>>> {
-    if sidecar_metas.is_empty() {
+    if sidecar_metadata.is_empty() {
         return Ok(None);
     }
 
@@ -53,7 +54,7 @@ pub(super) fn create_sidecar_action_batch(
             sidecar_field.data_type()
         )));
     };
-    let sidecar_fields: Vec<StructField> = sidecar_struct.fields().cloned().collect();
+    let sidecar_schema = schema_ref! { ..(sidecar_struct.fields()) };
     // Per-row data template (follows checkpoint data schema, all fields null). Each sidecar row is
     // built by cloning this and populating only the `sidecar` field.
     let null_template: Vec<Scalar> = checkpoint_data_fields
@@ -62,14 +63,14 @@ pub(super) fn create_sidecar_action_batch(
         .collect();
 
     // Build one row per sidecar.
-    let rows: Vec<Vec<Scalar>> = sidecar_metas
+    let rows: Vec<Vec<Scalar>> = sidecar_metadata
         .iter()
         .map(|(filename, meta)| -> KernelResult<Vec<Scalar>> {
             let size_in_bytes = meta.size_as_i64()?;
 
-            // Sidecar struct values, ordered to match `sidecar_fields`.
-            let values: Vec<Scalar> = sidecar_fields
-                .iter()
+            // Sidecar struct values, ordered to match `sidecar_schema`.
+            let values: Vec<Scalar> = sidecar_schema
+                .fields()
                 .map(|field| match field.name().as_str() {
                     // Per the protocol, implementations are encouraged to store only
                     // the file's name for the `path` field.
@@ -89,7 +90,7 @@ pub(super) fn create_sidecar_action_batch(
 
             let mut row = null_template.clone();
             row[sidecar_col_idx] =
-                Scalar::Struct(StructData::try_new(sidecar_fields.clone(), values)?);
+                Scalar::Struct(StructData::try_new(Arc::clone(&sidecar_schema), values)?);
             Ok(row)
         })
         .try_collect()?;
@@ -141,6 +142,9 @@ impl NonNullRowsPicker {
 ///   - `[add: null, remove: null, protocol: <prot>, metadata: null, txn: null]`
 ///   - `[add: null, remove: null, protocol: null, metadata: <meta>, txn: null]`
 pub(super) struct SidecarSplitter {
+    /// Schema of the `add` and `remove` columns written to each sidecar file.
+    /// The root writer reuses it for the optional `sidecarFileSchema` tag.
+    sidecar_file_schema: SchemaRef,
     checkpoint_data_iter: ActionReconciliationIterator,
     /// Projects to add/remove columns and filters out rows where both are null.
     file_actions_picker: NonNullRowsPicker,
@@ -150,6 +154,7 @@ pub(super) struct SidecarSplitter {
     non_file_action_batches: Vec<Box<dyn EngineData>>,
     /// Set to `true` when the inner `checkpoint_data_iter` is exhausted.
     exhausted: bool,
+    metrics: CheckpointMetrics,
 }
 
 impl SidecarSplitter {
@@ -157,6 +162,7 @@ impl SidecarSplitter {
         checkpoint_data_iterator: ActionReconciliationIterator,
         eval_handler: &dyn EvaluationHandler,
         checkpoint_data_schema: SchemaRef,
+        metrics: CheckpointMetrics,
     ) -> KernelResult<Self> {
         // Derive sidecar output schema from the checkpoint data schema (add + remove only).
         let add_field = checkpoint_data_schema.field(ADD_NAME).ok_or_else(|| {
@@ -179,21 +185,21 @@ impl SidecarSplitter {
                 "Checkpoint data schema '{REMOVE_NAME}' field must be nullable"
             )));
         }
-        let sidecar_output_schema = Arc::new(try_schema! {
+        let sidecar_file_schema = Arc::new(try_schema! {
             (add_field),
             (remove_field),
         }?);
 
-        // Sidecar projector: select only add/remove columns.
+        // Keep only the `add` and `remove` columns for the sidecar file.
         let file_action_projector = eval_handler.new_expression_evaluator(
             checkpoint_data_schema.clone(),
             Arc::new(Expression::struct_from([col!(ADD_NAME), col!(REMOVE_NAME)])),
-            sidecar_output_schema.clone().into(),
+            sidecar_file_schema.clone().into(),
         )?;
 
         // Filters out rows where both add and remove are null.
         let file_actions_null_row_filter = eval_handler.new_predicate_evaluator(
-            sidecar_output_schema,
+            sidecar_file_schema.clone(),
             Arc::new(Predicate::or(
                 col!(ADD_NAME).is_not_null(),
                 col!(REMOVE_NAME).is_not_null(),
@@ -224,6 +230,7 @@ impl SidecarSplitter {
         };
 
         Ok(Self {
+            sidecar_file_schema,
             checkpoint_data_iter: checkpoint_data_iterator,
             file_actions_picker: NonNullRowsPicker {
                 transform: file_action_projector,
@@ -235,6 +242,7 @@ impl SidecarSplitter {
             },
             non_file_action_batches: Vec::new(),
             exhausted: false,
+            metrics,
         })
     }
 
@@ -245,11 +253,13 @@ impl SidecarSplitter {
         checkpoint_data_iterator: ActionReconciliationIterator,
         eval_handler: &dyn EvaluationHandler,
         checkpoint_data_schema: SchemaRef,
+        metrics: CheckpointMetrics,
     ) -> KernelResult<Arc<Mutex<Self>>> {
         Self::new(
             checkpoint_data_iterator,
             eval_handler,
             checkpoint_data_schema,
+            metrics,
         )
         .map(|s| Arc::new(Mutex::new(s)))
     }
@@ -258,9 +268,9 @@ impl SidecarSplitter {
         self.exhausted
     }
 
-    /// Consume the splitter and return the buffered non-file-action batches.
-    pub(super) fn into_non_file_batches(self) -> Vec<Box<dyn EngineData>> {
-        self.non_file_action_batches
+    /// Returns the schema used for file actions and the non-file batches buffered for the root.
+    pub(super) fn into_parts(self) -> (SchemaRef, Vec<Box<dyn EngineData>>) {
+        (self.sidecar_file_schema, self.non_file_action_batches)
     }
 
     /// Pull the next batch from the inner iterator, split it into file-action and non-file-action
@@ -272,10 +282,14 @@ impl SidecarSplitter {
                 self.exhausted = true;
                 None
             })?;
-            let batch = match result.and_then(|f| f.apply_selection_vector()) {
+            let batch = match result.and_then(|f| {
+                let _timer = self.metrics.start(CheckpointPhase::OutputPreparation);
+                f.apply_selection_vector()
+            }) {
                 Ok(b) => b,
                 Err(e) => return Some(Err(e)),
             };
+            let _timer = self.metrics.start(CheckpointPhase::OutputPreparation);
             let non_file_actions_batch = match self.non_file_actions_picker.pick(batch.as_ref()) {
                 Ok(b) => b,
                 Err(e) => return Some(Err(e)),

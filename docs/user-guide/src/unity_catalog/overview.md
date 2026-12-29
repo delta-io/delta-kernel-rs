@@ -41,6 +41,8 @@ contains no HTTP code or network dependencies. The key types are:
 
 - **`UpdateTableClient`** trait: commits a new version to a UC-managed table.
   Your implementation calls the UC commits API to ratify a staged commit.
+- **`LoadTableClient`** trait: loads table metadata, the latest ratified version, and the
+  inline commit tail used for winning-history discovery after a conflict.
 - **`LoadTableResponse`** / **`TableMetadata`** / **`Commit`**: the response
   models for `load_table`. A single response carries the table metadata, the
   inline commits that form the log tail, and the latest ratified version.
@@ -57,18 +59,16 @@ gRPC, or in-memory) without changing the code that depends on these traits.
 
 ### `unity-catalog-delta-rest-client`: HTTP implementation
 
-This crate provides the concrete REST-over-HTTP implementations:
+This crate provides the concrete REST-over-HTTP implementation:
 
-- **`UCClient`**: calls the UC Delta-Tables APIs. `load_table` returns a table's
+- **`UCDeltaTableClient`**: calls the UC Delta-Tables APIs. `load_table` returns a table's
   metadata plus its inline log tail in one call, `get_table_credentials` vends
   temporary cloud credentials scoped to the table's storage, and
   `create_staging_table` / `create_table` reserve and register a new
-  catalog-managed table.
-- **`UCUpdateTableRestClient`**: implements `UpdateTableClient` over HTTP. It
-  submits staged commits to the UC `update_table` endpoint, where Unity Catalog
-  ratifies them.
-- **`ClientConfig`** / **`ClientConfigBuilder`**: configuration for the HTTP
-  clients, including the workspace URL and authentication token.
+  catalog-managed table. It implements `LoadTableClient` for `load_table` and `UpdateTableClient`
+  to send ratification requests through `update_table`.
+- **`ClientConfig`** / **`ClientConfigBuilder`**: configuration for `UCDeltaTableClient`, including
+  the workspace URL and authentication token.
 
 ### `delta-kernel-unity-catalog`: the Kernel integration layer
 
@@ -82,12 +82,16 @@ This crate connects the UC client layer to Kernel's APIs. It depends on both
 - **`log_tail_from_commits()`**: converts the inline commits from a `load_table`
   response into a `Vec<LogPath>` log tail. Use it directly when you need to assemble
   the `SnapshotBuilder` yourself.
-- **`UCCommitter<C: UpdateTableClient>`**: implements Kernel's `Committer` trait
+- **`UCCommitter<C: UpdateTableClient + LoadTableClient>`**: implements Kernel's `Committer` trait
   for UC tables. Version 0 (table creation) writes `00000000000000000000.json`
   directly and skips `update_table`. For version >= 1, it writes a staged commit
   to `_delta_log/_staged_commits/`, then calls the UC `update_table` API to ratify
   it. The `publish()` method copies ratified staged commits to `_delta_log/` as
-  published commits.
+  published commits. After a conflict, `get_winning_commits()` combines the catalog's ratified
+  history with published commits from storage. Custom clients must implement both traits;
+  returning `Error::UnsupportedOperation` from `load_table` disables discovery without disabling
+  commits. See the [committer rustdoc][uc-committer] for the discovery contract.
+
 - **`get_required_properties_for_disk()`**: returns the table properties you
   must include when creating a UC-managed table (the `catalogManaged`,
   `vacuumProtocolCheck`, `v2Checkpoint`, and `deletionVectors` feature signals,
@@ -117,8 +121,8 @@ UC crates fill those roles:
 
 | Generic concept | UC implementation |
 |-----------------|-------------------|
-| Load table metadata + log tail | `UCClient::load_table()` |
-| Obtain storage credentials | `UCClient::get_table_credentials()` |
+| Load table metadata + log tail | `UCDeltaTableClient::load_table()` |
+| Obtain storage credentials | `UCDeltaTableClient::get_table_credentials()` |
 | Build Snapshot with catalog commits | `snapshot_builder_from_load_table()`, then `build()` |
 | Commit through catalog | `UCCommitter` implements `Committer`: stages a commit, submits it via `UpdateTableClient::update_table()` for UC to ratify, then publishes |
 | Publish staged commits | `UCCommitter::publish()` copies staged files to `_delta_log/` |
@@ -129,44 +133,44 @@ The following diagram shows how data flows through the three crates when your
 connector reads or writes a UC-managed table.
 
 ```text
- ┌───────────────────────────────────────────────────────────┐
- │  Your Connector                                           │
- │                                                           │
- │  1. UCClient::load_table("cat", "schema", "table")        │
- │  2. UCClient::get_table_credentials(.., ReadWrite)        │
- │  3. snapshot_builder_from_load_table(&resp)?.build(..)    │
- │  4. snapshot.update_table(                                │
- │       UpdateTableOperation::Write, engine_info, true)     │
- │       .build(&engine, Box::new(UCCommitter::new(...)))?   │
- │       .commit(&engine)?                                   │
- └──────┬─────────────────────────┬──────────────────────────┘
-        │                         │
-        ▼                         ▼
- ┌──────────────────┐  ┌─────────────────────────────────────┐
- │  unity-catalog-  │  │  delta-kernel-unity-catalog         │
- │  delta-rest-     │  │                                     │
- │  client          │  │  snapshot_builder_from_load_table() │
- │                  │  │    load_table resp -> builder       │
- │  UCClient        │  │                                     │
- │    load_table    │  │  UCCommitter                        │
- │    get_table_    │  │    implements Committer trait       │
- │      credentials │  │    stages a commit, submits via     │
- │  UCUpdateTable   │  │    update_table() for UC to ratify  │
- │    RestClient    │  │                                     │
- │  impl UpdateTable│  │                                     │
- │    Client        │  │                                     │
- └──────┬───────────┘  └──────────┬──────────────────────────┘
-        │                         │
-        ▼                         ▼
- ┌──────────────────┐  ┌─────────────────────────────────────┐
- │  unity-catalog-  │  │  delta_kernel                       │
- │  delta-client-   │  │                                     │
- │  api             │  │  Snapshot, Scan, Transaction        │
- │                  │  │  Committer trait                    │
- │  UpdateTable     │  │  LogPath, SnapshotBuilder           │
- │    Client (trait)│  │                                     │
- │  wire models     │  │  Knows nothing about UC.            │
- └──────────────────┘  └─────────────────────────────────────┘
++-----------------------------------------------------------------+
+| Your Connector                                                  |
+|                                                                 |
+| 1. UCDeltaTableClient::load_table("cat", "sch", "tbl")          |
+| 2. UCDeltaTableClient::get_table_credentials(.., ReadWrite)     |
+| 3. snapshot_builder_from_load_table(&resp)?.build(..)           |
+| 4. snapshot.update_table(                                       |
+|      UpdateTableOperation::Write, engine_info, true)            |
+|      .build(&engine)?                                           |
+|      .commit(&engine, &UCCommitter::new(...))?                  |
++-------+---------------------------+-----------------------------+
+        |                           |
+        v                           v
++--------------------+  +-----------------------------------------+
+| unity-catalog-     |  | delta-kernel-unity-catalog              |
+| delta-rest-        |  |                                         |
+| client             |  | snapshot_builder_from_load_table()      |
+|                    |  |   load_table resp -> builder            |
+| UCDeltaTable       |  |                                         |
+|   Client           |  |                                         |
+|   load_table       |  | UCCommitter                             |
+|   get_table_       |  |   implements Committer trait            |
+|     credentials    |  |   stages a commit, submits via          |
+|   update_table     |  |   update_table() for UC to ratify       |
+| impl UpdateTable   |  |                                         |
+|   Client           |  |                                         |
++-------+------------+  +-----------+-----------------------------+
+        |                           |
+        v                           v
++--------------------+  +-----------------------------------------+
+| unity-catalog-     |  | delta_kernel                            |
+| delta-client-      |  |                                         |
+| api                |  | Snapshot, Scan, Transaction             |
+|                    |  | Committer trait                         |
+| UpdateTable        |  | LogPath, SnapshotBuilder                |
+|   Client (trait)   |  |                                         |
+| wire models        |  | Knows nothing about UC.                 |
++--------------------+  +-----------------------------------------+
 ```
 
 The diagram shows the steady-state commit flow for an existing table. Version 0
@@ -294,3 +298,5 @@ extension points.
   generic catalog-managed concepts that the UC crates implement.
 - [Implementing a Catalog Committer](../catalog_managed/committer.md): how the
   `Committer` trait works under the hood.
+
+[uc-committer]: https://docs.rs/delta-kernel-unity-catalog/latest/delta_kernel_unity_catalog/struct.UCCommitter.html

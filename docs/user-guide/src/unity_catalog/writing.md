@@ -3,9 +3,9 @@
 <!-- Page type: How-to -->
 <!-- Crates: delta-kernel-unity-catalog, unity-catalog-delta-client-api, unity-catalog-delta-rest-client -->
 
-To write to a Unity Catalog-managed Delta table, you create a `UCCommitter`, pass it to
-`UpdateTableTransactionBuilder::build()`, and then publish the staged commit to make it visible in
-`_delta_log/`.
+To write to a Unity Catalog-managed Delta table, you create a `UCCommitter`, build a transaction,
+pass the committer to `Transaction::commit()`, and then publish the staged commit to make it
+visible in `_delta_log/`.
 
 Before reading this page, make sure you understand the generic
 [catalog-managed write lifecycle](../catalog_managed/writing.md) and the
@@ -16,29 +16,27 @@ Before reading this page, make sure you understand the generic
 > `unity-catalog-delta-rest-client` crates. All code examples use
 > `rust,ignore` because they require these external crates.
 
-## Set up clients and resolve the table
+## Set up the client and resolve the table
 
-Use `UCClient` to load the table and fetch read-write credentials, and build a
-`UCUpdateTableRestClient` for the commit path. Both clients share a
-`ClientConfig`.
+Use `UCDeltaTableClient` to load the table, fetch read-write credentials, and send ratification
+requests. Pass the same client to `UCCommitter`.
 
 ```rust,ignore
 use std::sync::Arc;
 use unity_catalog_delta_client_api::Operation;
-use unity_catalog_delta_rest_client::{ClientConfig, UCClient, UCUpdateTableRestClient};
+use unity_catalog_delta_rest_client::{ClientConfig, LoadTableClient, UCDeltaTableClient};
 
 let config = ClientConfig::build("my-workspace.cloud.databricks.com", token).with_additional_user_agent([("MyConnector", "1.0")]).build()?;
-let uc_client = UCClient::new(config.clone())?;
-let update_client = Arc::new(UCUpdateTableRestClient::new(config)?);
+let uc_table_client = Arc::new(UCDeltaTableClient::new(config)?);
 
 // Load the table: metadata + inline log tail
-let resp = uc_client
+let resp = uc_table_client
     .load_table("my_catalog", "my_schema", "my_table")
     .await?;
 let table_uri = url::Url::parse(&resp.metadata.location)?;
 
 // Fetch read-write credentials for the table's cloud storage
-let creds = uc_client
+let creds = uc_table_client
     .get_table_credentials("my_catalog", "my_schema", "my_table", Operation::ReadWrite)
     .await?;
 ```
@@ -61,7 +59,7 @@ let snapshot = snapshot_builder_from_load_table(&resp)?.build(&engine)?;
 The returned `Snapshot` reflects all ratified commits the catalog knows about,
 including those that haven't been published to `_delta_log/` yet.
 
-## Create a transaction with `UCCommitter`
+## Create a `UCCommitter` and a transaction
 
 `UCCommitter` implements Kernel's `Committer` trait. It stages the commit to
 `_staged_commits/`, then submits it to the UC `update_table` API for Unity
@@ -74,18 +72,18 @@ use delta_kernel_unity_catalog::UCCommitter;
 use unity_catalog_delta_client_api::TableIdentifier;
 
 let table_id = resp.metadata.table_uuid.clone();
-let committer = Box::new(UCCommitter::new(
-    update_client.clone(),
+let committer = UCCommitter::new(
+    uc_table_client.clone(),
     table_id.clone(),
     TableIdentifier::new("my_catalog", "my_schema", "my_table"),
-));
+);
 let mut txn = snapshot.clone()
     .update_table(
         UpdateTableOperation::Custom("INSERT".to_string()),
         "my-app/1.0",
         /* data_change */ true,
     )
-    .build(&engine, committer)?;
+    .build(&engine)?;
 ```
 
 `UCCommitter` requires a multi-threaded tokio runtime. The default Kernel
@@ -114,20 +112,20 @@ This example writes to an unpartitioned table. For a partitioned table, call
 let write_state = txn.write_state()?;
 let write_context = write_state.write_context_builder().build()?;
 // ... write Parquet files using write_context ...
-txn.add_files(file_metadata);
+txn.stage_file_additions(file_metadata);
 ```
 
 See [Appending Data](../writing/append.md) for the full details on writing
-Parquet files and registering file metadata.
+Parquet files and staging their metadata.
 
 ## Commit and handle the result
 
-Call `txn.commit()` to stage the commit and ratify it through UC.
+Call `txn.commit()` with the committer to stage the commit and ratify it through UC.
 
 ```rust,ignore
 use delta_kernel::transaction::CommitResult;
 
-match txn.commit(&engine)? {
+match txn.commit(&engine, &committer)? {
     CommitResult::Committed(committed) => {
         let version = committed.commit_version();
         let post_commit_snapshot = committed
@@ -179,18 +177,9 @@ normal delta file in `_delta_log/`. Without publishing, only catalog-aware
 readers can see the commit.
 
 ```rust,ignore
-use delta_kernel_unity_catalog::UCCommitter;
-use unity_catalog_delta_client_api::TableIdentifier;
-
-// Build a committer to drive publishing
-let committer: Box<dyn delta_kernel::committer::Committer> = Box::new(UCCommitter::new(
-    update_client.clone(),
-    table_id.clone(),
-    TableIdentifier::new("my_catalog", "my_schema", "my_table"),
-));
-
+// Reuse the committer from the commit step: `commit()` only borrowed it.
 let published_snapshot = post_commit_snapshot
-    .publish(&engine, committer.as_ref())?;
+    .publish(&engine, &committer)?;
 ```
 
 Publishing copies each staged commit from `_staged_commits/<version>.<uuid>.json`
@@ -234,7 +223,7 @@ let report = CommitReport {
 };
 
 // table_id comes from the load_table response (metadata.table_uuid).
-if let Err(e) = uc_client
+if let Err(e) = uc_table_client
     .report_metrics("my_catalog", "my_schema", "my_table", &table_id, report)
     .await
 {
@@ -260,20 +249,19 @@ use std::sync::Arc;
 use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
 use delta_kernel_unity_catalog::{snapshot_builder_from_load_table, UCCommitter};
 use unity_catalog_delta_client_api::{Operation, TableIdentifier};
-use unity_catalog_delta_rest_client::{ClientConfig, UCClient, UCUpdateTableRestClient};
+use unity_catalog_delta_rest_client::{ClientConfig, LoadTableClient, UCDeltaTableClient};
 
-// 1. Set up clients
+// 1. Set up the client
 let config = ClientConfig::build("my-workspace.cloud.databricks.com", token).with_additional_user_agent([("MyConnector", "1.0")]).build()?;
-let uc_client = UCClient::new(config.clone())?;
-let update_client = Arc::new(UCUpdateTableRestClient::new(config)?);
+let uc_table_client = Arc::new(UCDeltaTableClient::new(config)?);
 
 // 2. Load the table and fetch read-write credentials
-let resp = uc_client
+let resp = uc_table_client
     .load_table("my_catalog", "my_schema", "my_table")
     .await?;
 let table_uri = url::Url::parse(&resp.metadata.location)?;
 let table_id = resp.metadata.table_uuid.clone();
-let creds = uc_client
+let creds = uc_table_client
     .get_table_credentials("my_catalog", "my_schema", "my_table", Operation::ReadWrite)
     .await?;
 
@@ -286,33 +274,27 @@ let engine = build_engine_with_credentials(&table_uri, &creds)?;
 let snapshot = snapshot_builder_from_load_table(&resp)?.build(&engine)?;
 
 // 5. Create transaction with UCCommitter
-let committer = Box::new(UCCommitter::new(
-    update_client.clone(),
+let committer = UCCommitter::new(
+    uc_table_client.clone(),
     table_id.clone(),
     TableIdentifier::new("my_catalog", "my_schema", "my_table"),
-));
+);
 let mut txn = snapshot.clone()
     .update_table(
         UpdateTableOperation::Custom("INSERT".to_string()),
         "my-app/1.0",
         /* data_change */ true,
     )
-    .build(&engine, committer)?;
+    .build(&engine)?;
 
 // 6. Write data
 let write_state = txn.write_state()?;
 let write_context = write_state.write_context_builder().build()?;
 // ... write Parquet files using write_context ...
-txn.add_files(file_metadata);
+txn.stage_file_additions(file_metadata);
 
 // 7. Commit, publish, and checkpoint
-let committer_for_publish: Box<dyn delta_kernel::committer::Committer> = Box::new(UCCommitter::new(
-    update_client.clone(),
-    table_id.clone(),
-    TableIdentifier::new("my_catalog", "my_schema", "my_table"),
-));
-
-match txn.commit(&engine)? {
+match txn.commit(&engine, &committer)? {
     CommitResult::Committed(committed) => {
         let post_commit_snapshot = committed
             .post_commit_snapshot()
@@ -320,7 +302,7 @@ match txn.commit(&engine)? {
 
         // Publish staged commits to _delta_log/
         let published_snapshot = post_commit_snapshot
-            .publish(&engine, committer_for_publish.as_ref())?;
+            .publish(&engine, &committer)?;
 
         // Checkpoint the published snapshot
         published_snapshot.checkpoint(&engine, None)?;

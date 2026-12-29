@@ -11,15 +11,15 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use delta_kernel_derive::internal_api;
 use derive_more::Constructor;
 use itertools::Itertools;
-use tracing::debug;
+use tracing::trace;
 
 use self::apply_schema::apply_schema_to_struct;
 use self::file_type_validation::validate_file_values_for_read;
 use crate::arrow::array::cast::AsArray;
 use crate::arrow::array::{
     Array as ArrowArray, ArrayRef as ArrowArrayRef, GenericListArray, GenericListViewArray,
-    MapArray, OffsetSizeTrait, PrimitiveArray, RecordBatch, RecordBatchOptions, StringArray,
-    StructArray, make_array, new_null_array,
+    MapArray, OffsetSizeTrait, PrimitiveArray, RecordBatch, StringArray, StructArray, make_array,
+    new_empty_array, new_null_array,
 };
 use crate::arrow::buffer::NullBuffer;
 use crate::arrow::compute::{CastOptions, cast_with_options};
@@ -34,6 +34,7 @@ use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::ensure_data_types::DataTypeCompat;
 use crate::engine_data::FilteredEngineData;
 use crate::parquet::arrow::arrow_reader::ArrowReaderMetadata;
+use crate::parquet::arrow::arrow_writer::{ArrowWriter, ArrowWriterOptions};
 use crate::parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
 use crate::parquet::file::metadata::RowGroupMetaData;
 use crate::parquet::schema::types::SchemaDescriptor;
@@ -265,9 +266,9 @@ pub(crate) fn fixup_parquet_read(
 }
 
 /// Fails if a `file` value in `batch` is invalid for a writer to write: it breaks a rule reads
-/// apply (see [`fixup_parquet_read`]) or has a malformed `checksum`, so a writer never writes a
-/// data file that readers reject. Columns are matched to `kernel_schema` by name, and a `file`
-/// column missing from `batch` is an error.
+/// apply (see [`fixup_parquet_read`]), its `uri` breaks the URI resolution rules, or it has a
+/// malformed `checksum`, so a writer never writes a data file that readers reject. Columns are
+/// matched to `kernel_schema` by name, and a `file` column missing from `batch` is an error.
 #[internal_api]
 pub(crate) fn validate_file_values_for_write(
     batch: &RecordBatch,
@@ -465,6 +466,10 @@ fn _count_cols(dt: &ArrowDataType) -> usize {
     }
 }
 
+/// The unshredded variant type, cached so read planning can compare requested field types against
+/// it without allocating a fresh type for every requested field of every file.
+static UNSHREDDED_VARIANT: LazyLock<DataType> = LazyLock::new(DataType::unshredded_variant);
+
 /// Validate that a given field in a parquet file which is presumed to represent data of the
 /// `VARIANT` type is represented as `STRUCT<metadata: BINARY, value: BINARY>`. This is to make
 /// sure that the default engine does not try to read shredded Variants, which it currently does
@@ -521,7 +526,7 @@ fn get_indices(
         kernel_field_info,
     } in matched_parquet_fields
     {
-        debug!(
+        trace!(
             "Getting indices for field {} with offset {parquet_offset}, with index {parquet_index}",
             field.name()
         );
@@ -535,7 +540,7 @@ fn get_indices(
             // If the field is a variant, make sure the parquet schema matches the unshredded
             // variant representation. This is to ensure that shredded reads are not
             // performed.
-            if requested_type == &DataType::unshredded_variant() {
+            if requested_type == &*UNSHREDDED_VARIANT {
                 validate_parquet_variant(field)?;
             }
             match field.data_type() {
@@ -740,7 +745,7 @@ fn get_indices(
         } else {
             // We're NOT selecting this field, but we still need to track how many leaf columns we
             // skipped over
-            debug!("Skipping over un-selected field: {}", field.name());
+            trace!("Skipping over un-selected field: {}", field.name());
             // offset by number of inner fields. subtract one, because the enumerate still
             // counts this logical "parent" field
             parquet_offset += count_cols(field).saturating_sub(1);
@@ -757,14 +762,14 @@ fn get_indices(
             if !found_fields.contains(field.name()) {
                 match field.get_metadata_column_spec() {
                     Some(MetadataColumnSpec::RowIndex) => {
-                        debug!("Inserting a row index column: {}", field.name());
+                        trace!("Inserting a row index column: {}", field.name());
                         reorder_indices.push(ReorderIndex::row_index(
                             requested_position,
                             Arc::new(field.try_into_arrow()?),
                         ));
                     }
                     Some(MetadataColumnSpec::FilePath) => {
-                        debug!("Inserting a file path column: {}", field.name());
+                        trace!("Inserting a file path column: {}", field.name());
                         reorder_indices.push(ReorderIndex::file_path(
                             requested_position,
                             Arc::new(field.try_into_arrow()?),
@@ -776,7 +781,7 @@ fn get_indices(
                         )));
                     }
                     None if field.nullable => {
-                        debug!("Inserting missing and nullable field: {}", field.name());
+                        trace!("Inserting missing and nullable field: {}", field.name());
                         reorder_indices.push(ReorderIndex::missing(
                             requested_position,
                             Arc::new(field.try_into_arrow()?),
@@ -919,8 +924,8 @@ fn ordering_needs_transform(requested_ordering: &[ReorderIndex]) -> bool {
     // Check for all elements if we need a transform. This is true if any elements are not in order
     // (i.e. element[i].index < element[i+1].index), or any element needs a transform
     requested_ordering
-        .windows(2)
-        .any(|ri| (ri[0].index >= ri[1].index) || ri[1].needs_transform())
+        .array_windows()
+        .any(|[a, b]| a.index >= b.index || b.needs_transform())
 }
 
 /// Check if an ordering requires row index computation.
@@ -967,14 +972,14 @@ pub(crate) fn reorder_struct_array(
     mut row_indexes: Option<&mut FlattenedRangeIterator<i64>>,
     file_location: Option<&str>,
 ) -> KernelResult<StructArray> {
-    debug!("Reordering {input_data:?} with ordering: {requested_ordering:?}");
+    trace!("Reordering {input_data:?} with ordering: {requested_ordering:?}");
     if !ordering_needs_transform(requested_ordering) {
         // indices is already sorted, meaning we requested in the order that the columns were
         // stored in the parquet
         Ok(input_data)
     } else {
         // requested an order different from the parquet, reorder
-        debug!("Have requested reorder {requested_ordering:#?} on {input_data:?}");
+        trace!("Have requested reorder {requested_ordering:#?} on {input_data:?}");
         let num_rows = input_data.len();
         let num_cols = requested_ordering.len();
         let (input_fields, input_cols, null_buffer) = input_data.into_parts();
@@ -1246,9 +1251,31 @@ pub fn fix_nested_null_masks(batch: StructArray) -> StructArray {
     compute_nested_null_masks(batch, None)
 }
 
+/// Propagates parent null masks through a record batch's nested struct columns while preserving
+/// its schema and row count.
+#[cfg(all(feature = "declarative-plans", any(test, feature = "test-utils")))]
+pub(crate) fn fix_record_batch_nested_null_masks(batch: RecordBatch) -> KernelResult<RecordBatch> {
+    if !batch
+        .columns()
+        .iter()
+        .any(|column| matches!(column.data_type(), ArrowDataType::Struct(_)))
+    {
+        return Ok(batch);
+    }
+    let schema = batch.schema();
+    let row_count = batch.num_rows();
+    let columns = fix_nested_null_masks(batch.into()).columns().to_vec();
+    Ok(RecordBatch::try_new_with_options(
+        schema,
+        columns,
+        &crate::arrow::array::RecordBatchOptions::new().with_row_count(Some(row_count)),
+    )?)
+}
+
 /// Splits a StructArray into its parts, unions in the parent null mask, and uses the result to
 /// recursively update the children as well before putting everything back together.
 fn compute_nested_null_masks(sa: StructArray, parent_nulls: Option<&NullBuffer>) -> StructArray {
+    let len = sa.len();
     let (fields, columns, nulls) = sa.into_parts();
     let nulls = NullBuffer::union(parent_nulls, nulls.as_ref());
     let columns = columns
@@ -1286,7 +1313,7 @@ fn compute_nested_null_masks(sa: StructArray, parent_nulls: Option<&NullBuffer>)
     //
     // SAFETY: We are simply reassembling the input `StructArray` we previously broke apart, with
     // updated null buffers. See above for details about null buffer safety.
-    unsafe { StructArray::new_unchecked(fields, columns, nulls) }
+    unsafe { StructArray::new_unchecked_with_length(fields, columns, nulls, len) }
 }
 
 /// Parse a column of JSON strings into a typed `RecordBatch` matching `schema`. N input
@@ -1317,64 +1344,92 @@ pub(crate) fn parse_json_impl(
     json_strings: &dyn ArrowArray,
     schema: SchemaRef,
 ) -> KernelResult<RecordBatch> {
+    // A RecordBatch holds top-level columns and requires every row to have a present root.
+    parse_json_struct(json_strings, &schema, false).map(RecordBatch::from)
+}
+
+/// Parses JSON objects into a nullable struct column.
+///
+/// SQL NULL input and the JSON literal `null` produce a NULL struct. Bad values in
+/// failure-prone leaves (`Timestamp`, `TimestampNtz`, `Date`, `Decimal`) become NULL for
+/// that cell only; see [`parse_json`] for details.
+///
+/// See [`ParseJsonExpression`](crate::expressions::ParseJsonExpression) for NULL-input examples.
+///
+/// # Errors
+///
+/// Returns an error if the input is not a string array or the batch cannot be decoded.
+/// The caller decides how to recover from batch decode errors.
+#[internal_api]
+pub(crate) fn parse_json_to_struct(
+    json_strings: &dyn ArrowArray,
+    schema: SchemaRef,
+) -> KernelResult<StructArray> {
+    parse_json_struct(json_strings, &schema, true)
+}
+
+/// Decodes one struct per string, validating required children only under present parents.
+fn parse_json_struct(
+    json_strings: &dyn ArrowArray,
+    schema: &StructType,
+    nullable_root: bool,
+) -> KernelResult<StructArray> {
+    let target_fields = ArrowSchema::try_from_kernel(schema)?.fields;
+    // Decode failure-prone leaves as strings so a bad timestamp, date, or decimal can be
+    // safe-cast to NULL without losing other values in the batch.
+    let decode_fields = match StringifyFailureProneLeaves.transform_struct(schema) {
+        Cow::Borrowed(_) => target_fields.clone(),
+        Cow::Owned(relaxed) => ArrowSchema::try_from_kernel(&relaxed)?.fields,
+    };
+    let root = ArrowField::new_struct("parsed", decode_fields, nullable_root);
     let num_rows = json_strings.len();
-    match json_strings.data_type() {
+    let decoded = match json_strings.data_type() {
         ArrowDataType::Utf8 => {
-            parse_json_inner(json_strings.as_string::<i32>().iter(), num_rows, schema)
+            decode_with_arrow_json(json_strings.as_string::<i32>().iter(), num_rows, root)
         }
         ArrowDataType::LargeUtf8 => {
-            parse_json_inner(json_strings.as_string::<i64>().iter(), num_rows, schema)
+            decode_with_arrow_json(json_strings.as_string::<i64>().iter(), num_rows, root)
         }
         ArrowDataType::Utf8View => {
-            parse_json_inner(json_strings.as_string_view().iter(), num_rows, schema)
+            decode_with_arrow_json(json_strings.as_string_view().iter(), num_rows, root)
         }
         dt => Err(KernelError::generic(format!(
             "Expected string array for JSON parsing, got {dt}"
         ))),
-    }
+    }?;
+    let parsed = cast_array_to_type(
+        decoded,
+        &ArrowDataType::Struct(target_fields),
+        &CastOptions {
+            safe: true,
+            ..Default::default()
+        },
+    )?;
+    parsed
+        .as_struct_opt()
+        .cloned()
+        .ok_or_else(|| KernelError::internal_error("JSON decoder returned a non-struct array"))
 }
 
-fn parse_json_inner<'a>(
-    json_strings: impl Iterator<Item = Option<&'a str>>,
-    num_rows: usize,
-    schema: SchemaRef,
-) -> KernelResult<RecordBatch> {
-    // arrow-json's typed Timestamp/TimestampNtz/Date/Decimal decoders fail the entire batch
-    // on a single bad cell, so rewrite those leaves to `String` first and safe-cast back to
-    // the target type. `Cow::Borrowed` means nothing was rewritten; skip the cast pass.
-    match StringifyFailureProneLeaves.transform_struct(schema.as_ref()) {
-        Cow::Borrowed(_) => {
-            let arrow_target = Arc::new(ArrowSchema::try_from_kernel(schema.as_ref())?);
-            decode_with_arrow_json(json_strings, num_rows, arrow_target)
-        }
-        Cow::Owned(relaxed) => {
-            let arrow_target = Arc::new(ArrowSchema::try_from_kernel(schema.as_ref())?);
-            let arrow_relaxed = Arc::new(ArrowSchema::try_from_kernel(&relaxed)?);
-            let decoded = decode_with_arrow_json(json_strings, num_rows, arrow_relaxed)?;
-            safe_cast_back(decoded, &arrow_target)
-        }
-    }
-}
-
-/// Runs arrow-json's typed `Decoder` against the given schema and returns the resulting
-/// `RecordBatch`. Each input string must contain exactly one JSON object; missing inputs
-/// (`None`) decode as `{}` so the row stays present with all-NULL fields.
+/// Decodes a single root struct per input string. A missing input is a JSON null for a nullable
+/// root and an empty object when decoding the top-level columns of a record batch.
 fn decode_with_arrow_json<'a>(
     json_strings: impl Iterator<Item = Option<&'a str>>,
     num_rows: usize,
-    schema: ArrowSchemaRef,
-) -> KernelResult<RecordBatch> {
+    root: ArrowField,
+) -> KernelResult<ArrowArrayRef> {
     if num_rows == 0 {
-        return Ok(RecordBatch::new_empty(schema));
+        return Ok(new_empty_array(root.data_type()));
     }
 
-    let mut decoder = ReaderBuilder::new(schema)
+    let missing_input = if root.is_nullable() { "null" } else { "{}" };
+    let mut decoder = ReaderBuilder::new_with_field(root)
         .with_batch_size(num_rows)
         .with_coerce_primitive(true)
         .build_decoder()?;
 
     for (json, row_number) in json_strings.zip(1..) {
-        let line = json.unwrap_or("{}");
+        let line = json.unwrap_or(missing_input);
         let consumed = decoder.decode(line.as_bytes())?;
         // did we fail to decode the whole line, or was the line partial
         if consumed != line.len() || decoder.has_partial_record() {
@@ -1398,7 +1453,7 @@ fn decode_with_arrow_json<'a>(
                 num_rows
             )));
         }
-        return Ok(batch);
+        return Ok(batch.column(0).clone());
     }
     Err(KernelError::generic(
         "Malformed JSON: exited parse_json_impl without deserializing anything useful",
@@ -1434,26 +1489,6 @@ impl<'a> SchemaTransform<'a> for StringifyFailureProneLeaves {
     fn transform_variant(&mut self, stype: &'a StructType) -> Cow<'a, StructType> {
         Cow::Borrowed(stype)
     }
-}
-
-/// Safe-casts each column of `decoded` back to its target type. `safe: true` produces
-/// per-cell NULL on parse failure rather than failing the whole batch.
-fn safe_cast_back(decoded: RecordBatch, target: &ArrowSchemaRef) -> KernelResult<RecordBatch> {
-    let opts = CastOptions {
-        safe: true,
-        ..Default::default()
-    };
-    let (_, columns, row_count) = decoded.into_parts();
-    let columns = columns
-        .into_iter()
-        .zip(target.fields().iter())
-        .map(|(arr, field)| cast_array_to_type(arr, field.data_type(), &opts))
-        .collect::<KernelResult<Vec<_>>>()?;
-    Ok(RecordBatch::try_new_with_options(
-        target.clone(),
-        columns,
-        &RecordBatchOptions::new().with_row_count(Some(row_count)),
-    )?)
 }
 
 /// Casts each column to the type of the `target` field at the same position, so the columns can be
@@ -1648,6 +1683,22 @@ pub(crate) fn fixup_json_read(
 ) -> KernelResult<ArrowEngineData> {
     let data = reorder_struct_array(batch.into(), reorder_indices, None, Some(file_location))?;
     Ok(data.into())
+}
+
+/// Encodes batches as one complete Parquet file using the supplied writer options.
+#[internal_api]
+pub(crate) fn to_parquet_bytes(
+    schema: ArrowSchemaRef,
+    options: ArrowWriterOptions,
+    batches: impl KernelResultIterator<RecordBatch>,
+) -> KernelResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new_with_options(&mut bytes, schema, options)?;
+    for batch in batches {
+        writer.write(&batch?)?;
+    }
+    writer.close()?; // writer must be closed to write the footer
+    Ok(bytes)
 }
 
 /// Builds the [`ReorderIndex`] vec for post-processing JSON read batches.
@@ -1893,6 +1944,15 @@ mod tests {
         assert_eq!(batch.num_rows(), 1);
         let long_col = batch.column(0).as_string::<i32>();
         assert_eq!(long_col.value(0), long_string);
+    }
+
+    #[rstest]
+    fn test_parse_json_record_batch_rejects_null_row_with_required_field(
+        #[values(None, Some("null"))] missing: Option<&str>,
+    ) {
+        let input = StringArray::from(vec![missing, Some(r#"{"a":1}"#)]);
+        let schema = schema_ref! { not_null "a": LONG };
+        assert!(parse_json_impl(&input, schema).is_err());
     }
 
     #[test]
@@ -2370,6 +2430,41 @@ mod tests {
             get_requested_indices(&requested_schema, &unshredded_parquet_schema);
         let result_shredded = get_requested_indices(&requested_schema, &shredded_parquet_schema);
         assert!(result_unshredded.is_ok());
+        assert!(matches!(result_shredded,
+            Err(e) if e.to_string().contains("The default engine does not support shredded reads")));
+
+        // Variant alongside non-variant fields: the non-variant fields plan normally, and the
+        // variant field still validates against the unshredded representation.
+        let requested_schema = schema_ref! {
+            not_null "id": INTEGER,
+            nullable "name": STRING,
+            nullable "v": unshredded_variant(),
+        };
+        let unshredded_parquet_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", ArrowDataType::Int32, false),
+            ArrowField::new("name", ArrowDataType::Utf8, true),
+            unshredded_variant_parquet_schema(),
+        ]));
+        let shredded_parquet_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", ArrowDataType::Int32, false),
+            ArrowField::new("name", ArrowDataType::Utf8, true),
+            shredded_variant_parquet_schema(),
+        ]));
+        let (mask_indices, reorder_indices) =
+            get_requested_indices(&requested_schema, &unshredded_parquet_schema).unwrap();
+        assert_eq!(mask_indices, vec![0, 1, 2, 3]);
+        assert_eq!(
+            reorder_indices,
+            vec![
+                ReorderIndex::identity(0),
+                ReorderIndex::identity(1),
+                ReorderIndex::nested(
+                    2,
+                    vec![ReorderIndex::identity(0), ReorderIndex::identity(1)]
+                ),
+            ]
+        );
+        let result_shredded = get_requested_indices(&requested_schema, &shredded_parquet_schema);
         assert!(matches!(result_shredded,
             Err(e) if e.to_string().contains("The default engine does not support shredded reads")));
     }
@@ -4785,6 +4880,26 @@ mod tests {
             other => panic!("expected nested Struct, got {other:?}"),
         };
         assert_eq!(nested_children[0].name(), "tgt_z");
+    }
+
+    #[rstest]
+    fn test_nested_null_masks_preserve_empty_struct_length(
+        #[values(0, 3)] len: usize,
+        #[values(false, true)] parent_nulls: bool,
+    ) {
+        let empty = Arc::new(StructArray::new_empty_fields(len, None));
+        let field = ArrowField::new("empty", empty.data_type().clone(), true);
+        let nulls =
+            parent_nulls.then(|| NullBuffer::from((0..len).map(|i| i != 0).collect::<Vec<_>>()));
+        let outer =
+            StructArray::try_new_with_length(vec![field].into(), vec![empty], nulls, len).unwrap();
+        let expected_nulls = outer.nulls().cloned();
+        let result = fix_nested_null_masks(outer);
+        assert_eq!(result.len(), len);
+        let child = result.column(0).as_struct();
+        assert_eq!(child.len(), len);
+        assert_eq!(child.num_columns(), 0);
+        assert_eq!(child.nulls(), expected_nulls.as_ref());
     }
 
     /// Verify that `fix_nested_null_masks` handles a struct with a NullArray child column

@@ -23,7 +23,9 @@ use delta_kernel::arrow::datatypes::{
 use delta_kernel::column_trie::ColumnTrie;
 use delta_kernel::engine::arrow_utils::fix_nested_null_masks;
 use delta_kernel::expressions::ColumnName;
-use delta_kernel::schema::{DataType as KernelDataType, StructType};
+use delta_kernel::schema::{
+    DataType as KernelDataType, StructType, is_null_count_only_file_sub_field,
+};
 use delta_kernel::{KernelError, KernelResult};
 
 /// Maximum prefix length for string statistics (Delta protocol requirement).
@@ -77,6 +79,12 @@ fn truncate_max_string(s: &str) -> Option<Cow<'_, str>> {
     // Start at STRING_PREFIX_LENGTH chars
     let char_indices: Vec<(usize, char)> =
         s.char_indices().take(STRING_EXPANSION_LIMIT + 1).collect();
+
+    // A string can exceed 32 bytes and still fit in 32 chars. With fewer than 32 chars,
+    // the search below would be empty and we'd lose the exact max.
+    if char_indices.len() <= STRING_PREFIX_LENGTH {
+        return Some(Cow::Borrowed(s));
+    }
 
     // We can expand up to STRING_EXPANSION_LIMIT chars looking for a valid truncation point
     let max_chars = char_indices.len().min(STRING_EXPANSION_LIMIT);
@@ -403,8 +411,11 @@ fn compute_column_stats(
                 return Ok(ColumnStats::default());
             }
 
-            let null_count: Option<ArrayRef> =
-                Some(Arc::new(Int64Array::from(vec![column.null_count() as i64])));
+            // Logical nulls: a dictionary key can be valid but point at a null value, which
+            // `null_count` does not count.
+            let null_count: Option<ArrayRef> = Some(Arc::new(Int64Array::from(vec![
+                column.logical_null_count() as i64,
+            ])));
 
             let complex_type = matches!(
                 column.data_type(),
@@ -504,7 +515,7 @@ pub fn collect_stats(
     stats_columns: &[ColumnName],
     physical_schema: &StructType,
 ) -> KernelResult<StructArray> {
-    let null_count_only_columns = interval_column_names(physical_schema, stats_columns);
+    let null_count_only_columns = null_count_only_column_names(physical_schema, stats_columns);
     reduce_stats(
         &collect_stats_raw(batch, stats_columns, &null_count_only_columns)?,
         TruncateStats::Yes,
@@ -662,7 +673,7 @@ impl FileStatsAccumulator {
     /// only) from integer columns.
     pub fn new(stats_columns: &[ColumnName], physical_schema: &StructType) -> Self {
         Self {
-            null_count_only_columns: interval_column_names(physical_schema, stats_columns),
+            null_count_only_columns: null_count_only_column_names(physical_schema, stats_columns),
             stats_columns: stats_columns.to_vec(),
             batch_schema: None,
             state: AccumulatorState::Open(None),
@@ -905,15 +916,21 @@ fn is_interval_type(data_type: &KernelDataType) -> bool {
     primitive_type.is_interval()
 }
 
-fn interval_column_names(schema: &StructType, stats_columns: &[ColumnName]) -> Vec<ColumnName> {
+/// Returns the `stats_columns` that get only `nullCount`: intervals, and the `file` sub-fields
+/// without min/max statistics (`checksum` and `inline`).
+fn null_count_only_column_names(
+    schema: &StructType,
+    stats_columns: &[ColumnName],
+) -> Vec<ColumnName> {
     stats_columns
         .iter()
         .filter(|col| {
-            schema
-                .fields_of_path(col)
-                .ok()
-                .and_then(|fields| fields.last().map(|field| field.data_type()))
-                .is_some_and(is_interval_type)
+            schema.fields_of_path(col).is_ok_and(|path| {
+                is_null_count_only_file_sub_field(&path)
+                    || path
+                        .last()
+                        .is_some_and(|leaf| is_interval_type(leaf.data_type()))
+            })
         })
         .cloned()
         .collect()
@@ -922,8 +939,8 @@ fn interval_column_names(schema: &StructType, stats_columns: &[ColumnName]) -> V
 #[cfg(test)]
 mod tests {
     use delta_kernel::arrow::array::{
-        Array, AsArray, BinaryArray, Decimal128Array, Float64Array, Int32Array, Int64Array,
-        ListArray, MapArray, NullArray, RecordBatchOptions, StringArray,
+        Array, AsArray, BinaryArray, Decimal128Array, DictionaryArray, Float64Array, Int32Array,
+        Int64Array, ListArray, MapArray, NullArray, RecordBatchOptions, StringArray,
     };
     use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
     use delta_kernel::arrow::compute::concat_batches;
@@ -933,7 +950,7 @@ mod tests {
     use delta_kernel::engine::arrow_expression::evaluate_expression::to_json;
     use delta_kernel::expressions::column_name;
     use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    use delta_kernel::schema::schema;
+    use delta_kernel::schema::{StructField, schema};
     use test_utils::{assert_batches_sorted_eq, assert_result_error_with_message};
 
     use super::*;
@@ -955,12 +972,7 @@ mod tests {
         let stats = collect_stats(&batch, &[column_name!("id")]).unwrap();
 
         assert_eq!(stats.len(), 1);
-        let num_records = stats
-            .column_by_name(NUM_RECORDS)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let num_records = test_utils::get_column!(stats, NUM_RECORDS, Int64Array);
         assert_eq!(num_records.value(0), 3);
     }
 
@@ -983,30 +995,51 @@ mod tests {
         let stats = collect_stats(&batch, &[column_name!("id"), column_name!("value")]).unwrap();
 
         // Check nullCount struct
-        let null_count = stats
-            .column_by_name(NULL_COUNT)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let null_count = test_utils::get_column!(stats, NULL_COUNT, StructArray);
 
         // id has 0 nulls
-        let id_null_count = null_count
-            .column_by_name("id")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let id_null_count = test_utils::get_column!(null_count, "id", Int64Array);
         assert_eq!(id_null_count.value(0), 0);
 
         // value has 1 null
-        let value_null_count = null_count
-            .column_by_name("value")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let value_null_count = test_utils::get_column!(null_count, "value", Int64Array);
         assert_eq!(value_null_count.value(0), 1);
+    }
+
+    /// A dictionary key that is valid but points at a null value is a null, at top level and
+    /// in a struct, so `nullCount` counts it.
+    #[test]
+    fn test_collect_stats_null_counts_dictionary_null_values() {
+        // Rows: "a", a valid key for a null value, a null key.
+        let dict = || {
+            Arc::new(DictionaryArray::<Int32Type>::new(
+                Int32Array::from(vec![Some(0), Some(1), None]),
+                Arc::new(StringArray::from(vec![Some("a"), None])),
+            )) as ArrayRef
+        };
+        let dict_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let child = Field::new("uri", dict_type.clone(), true);
+        // The struct is null in the first row, so its `uri` is null there too.
+        let s = StructArray::new(
+            Fields::from(vec![child.clone()]),
+            vec![dict()],
+            Some(NullBuffer::from(vec![false, true, true])),
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("d", dict_type, true),
+            Field::new("s", s.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(schema, vec![dict(), Arc::new(s)]).unwrap();
+
+        let stats = collect_stats(&batch, &[column_name!("d"), column_name!("s.uri")]).unwrap();
+
+        assert_eq!(flat_stat::<Int64Type>(&stats, NULL_COUNT, "d"), 2);
+        let s_null_counts = child_struct(&stats, NULL_COUNT)
+            .column_by_name("s")
+            .unwrap()
+            .as_struct();
+        let uri = s_null_counts.column_by_name("uri").unwrap();
+        assert_eq!(uri.as_primitive::<Int64Type>().value(0), 3);
     }
 
     #[test]
@@ -1028,12 +1061,7 @@ mod tests {
         // Only collect stats for "id", not "value"
         let stats = collect_stats(&batch, &[column_name!("id")]).unwrap();
 
-        let null_count = stats
-            .column_by_name(NULL_COUNT)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let null_count = test_utils::get_column!(stats, NULL_COUNT, StructArray);
 
         // Only id should be present
         assert!(null_count.column_by_name("id").is_some());
@@ -1064,51 +1092,21 @@ mod tests {
         let stats = collect_stats(&batch, &[column_name!("number"), column_name!("name")]).unwrap();
 
         // Check minValues
-        let min_values = stats
-            .column_by_name(MIN_VALUES)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let min_values = test_utils::get_column!(stats, MIN_VALUES, StructArray);
 
-        let number_min = min_values
-            .column_by_name("number")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let number_min = test_utils::get_column!(min_values, "number", Int64Array);
         assert_eq!(number_min.value(0), 1);
 
-        let name_min = min_values
-            .column_by_name("name")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let name_min = test_utils::get_column!(min_values, "name", StringArray);
         assert_eq!(name_min.value(0), "apple");
 
         // Check maxValues
-        let max_values = stats
-            .column_by_name(MAX_VALUES)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let max_values = test_utils::get_column!(stats, MAX_VALUES, StructArray);
 
-        let number_max = max_values
-            .column_by_name("number")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let number_max = test_utils::get_column!(max_values, "number", Int64Array);
         assert_eq!(number_max.value(0), 9);
 
-        let name_max = max_values
-            .column_by_name("name")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let name_max = test_utils::get_column!(max_values, "name", StringArray);
         assert_eq!(name_max.value(0), "cherry");
     }
 
@@ -1133,48 +1131,23 @@ mod tests {
         let stats = collect_stats(&batch, &[column_name!("value")]).unwrap();
 
         // numRecords should be 3
-        let num_records = stats
-            .column_by_name(NUM_RECORDS)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let num_records = test_utils::get_column!(stats, NUM_RECORDS, Int64Array);
         assert_eq!(num_records.value(0), 3);
 
         // nullCount should be 3
-        let null_count = stats
-            .column_by_name(NULL_COUNT)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
-        let value_null_count = null_count
-            .column_by_name("value")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let null_count = test_utils::get_column!(stats, NULL_COUNT, StructArray);
+        let value_null_count = test_utils::get_column!(null_count, "value", Int64Array);
         assert_eq!(value_null_count.value(0), 3);
 
         // All-null columns are present in minValues/maxValues but with null values.
         // The field must exist so that StatsColumnVerifier can find it via visit_rows and
         // check nullCount == numRecords. The JSON serializer omits null fields, so
         // the on-disk format still matches Spark's ignoreNullFields behavior.
-        let min_values = stats
-            .column_by_name(MIN_VALUES)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let min_values = test_utils::get_column!(stats, MIN_VALUES, StructArray);
         let min_col = min_values.column_by_name("value").unwrap();
         assert!(min_col.is_null(0));
 
-        let max_values = stats
-            .column_by_name(MAX_VALUES)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let max_values = test_utils::get_column!(stats, MAX_VALUES, StructArray);
         let max_col = max_values.column_by_name("value").unwrap();
         assert!(max_col.is_null(0));
     }
@@ -1193,18 +1166,8 @@ mod tests {
 
         let stats = collect_stats(&batch, &[column_name!("v")]).unwrap();
 
-        let null_count = stats
-            .column_by_name("nullCount")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
-        let v_null_count = null_count
-            .column_by_name("v")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let null_count = test_utils::get_column!(stats, "nullCount", StructArray);
+        let v_null_count = test_utils::get_column!(null_count, "v", Int64Array);
         assert_eq!(v_null_count.value(0), length as i64);
 
         // Void columns do not participate in min/max stats. With void as the only stats
@@ -1240,38 +1203,15 @@ mod tests {
 
         let stats = collect_stats(&batch, &[column_name!("s.a"), column_name!("s.v")]).unwrap();
 
-        let s_null_count = stats
-            .column_by_name("nullCount")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap()
-            .column_by_name("s")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
-        let v_null_count = s_null_count
-            .column_by_name("v")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let null_count = test_utils::get_column!(stats, "nullCount", StructArray);
+        let s_null_count = test_utils::get_column!(null_count, "s", StructArray);
+        let v_null_count = test_utils::get_column!(s_null_count, "v", Int64Array);
         assert_eq!(v_null_count.value(0), 4);
 
         // `s.a` keeps its min/max; `s.v` does not appear under min/max because void has no
         // ordering.
-        let s_min = stats
-            .column_by_name("minValues")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap()
-            .column_by_name("s")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let min_values = test_utils::get_column!(stats, "minValues", StructArray);
+        let s_min = test_utils::get_column!(min_values, "s", StructArray);
         assert!(s_min.column_by_name("a").is_some());
         assert!(s_min.column_by_name("v").is_none());
     }
@@ -1311,37 +1251,17 @@ mod tests {
         let stats = collect_stats(&batch, &[column_name!("text")]).unwrap();
 
         // Check minValues - should be truncated to exactly 32 chars
-        let min_values = stats
-            .column_by_name(MIN_VALUES)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let min_values = test_utils::get_column!(stats, MIN_VALUES, StructArray);
 
-        let text_min = min_values
-            .column_by_name("text")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let text_min = test_utils::get_column!(min_values, "text", StringArray);
 
         assert_eq!(text_min.value(0).len(), 32);
         assert_eq!(text_min.value(0), "a".repeat(32));
 
         // Check maxValues - should be 32 chars + 0x7F tie-breaker (since 'a' < 0x7F)
-        let max_values = stats
-            .column_by_name(MAX_VALUES)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let max_values = test_utils::get_column!(stats, MAX_VALUES, StructArray);
 
-        let text_max = max_values
-            .column_by_name("text")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let text_max = test_utils::get_column!(max_values, "text", StringArray);
 
         let expected_max = format!("{}\x7F", "a".repeat(32));
         assert_eq!(text_max.value(0), expected_max);
@@ -1364,19 +1284,9 @@ mod tests {
         let stats = collect_stats(&batch, &[column_name!("text")]).unwrap();
 
         // Check maxValues - should use UTF8_MAX_CHAR since 'À' (the truncated char) >= 0x7F
-        let max_values = stats
-            .column_by_name(MAX_VALUES)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let max_values = test_utils::get_column!(stats, MAX_VALUES, StructArray);
 
-        let text_max = max_values
-            .column_by_name("text")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let text_max = test_utils::get_column!(max_values, "text", StringArray);
 
         // Should be 32 'a's + U+10FFFF (tie-breaker for non-ASCII truncated char)
         let expected_max = format!("{}\u{10FFFF}", "a".repeat(32));
@@ -1397,35 +1307,15 @@ mod tests {
 
         let stats = collect_stats(&batch, &[column_name!("text")]).unwrap();
 
-        let min_values = stats
-            .column_by_name(MIN_VALUES)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let min_values = test_utils::get_column!(stats, MIN_VALUES, StructArray);
 
-        let text_min = min_values
-            .column_by_name("text")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let text_min = test_utils::get_column!(min_values, "text", StringArray);
 
         assert_eq!(text_min.value(0), short_string);
 
-        let max_values = stats
-            .column_by_name(MAX_VALUES)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let max_values = test_utils::get_column!(stats, MAX_VALUES, StructArray);
 
-        let text_max = max_values
-            .column_by_name("text")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let text_max = test_utils::get_column!(max_values, "text", StringArray);
 
         assert_eq!(text_max.value(0), short_string);
     }
@@ -1462,6 +1352,26 @@ mod tests {
         // Exactly 32 chars - no truncation
         let s32 = "a".repeat(32);
         assert_eq!(truncate_max_string(&s32).as_deref(), Some(s32.as_str()));
+
+        // At most 32 chars but more than 32 bytes - no truncation
+        let short_multibyte = "é".repeat(20);
+        assert_eq!(
+            truncate_max_string(&short_multibyte).as_deref(),
+            Some(short_multibyte.as_str())
+        );
+        let s32_multibyte = format!("{}é", "a".repeat(31));
+        assert_eq!(
+            truncate_max_string(&s32_multibyte).as_deref(),
+            Some(s32_multibyte.as_str())
+        );
+
+        // Just over the limit, replace the 33rd character with the tie-breaker.
+        let s33_multibyte = "é".repeat(33);
+        let expected = format!("{}\u{10FFFF}", "é".repeat(32));
+        assert_eq!(
+            truncate_max_string(&s33_multibyte).as_deref(),
+            Some(expected.as_str())
+        );
 
         // Long ASCII string - truncated with 0x7F tie-breaker
         // The 33rd char ('a') is < 0x7F, so we use 0x7F
@@ -1539,96 +1449,36 @@ mod tests {
         .unwrap();
 
         // Check nullCount.nested.a = 0, nullCount.nested.b = 1
-        let null_count = stats
-            .column_by_name(NULL_COUNT)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let null_count = test_utils::get_column!(stats, NULL_COUNT, StructArray);
 
-        let nested_null = null_count
-            .column_by_name("nested")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let nested_null = test_utils::get_column!(null_count, "nested", StructArray);
 
-        let a_null = nested_null
-            .column_by_name("a")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let a_null = test_utils::get_column!(nested_null, "a", Int64Array);
         assert_eq!(a_null.value(0), 0);
 
-        let b_null = nested_null
-            .column_by_name("b")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let b_null = test_utils::get_column!(nested_null, "b", Int64Array);
         assert_eq!(b_null.value(0), 1);
 
         // Check minValues.nested.a = 5, minValues.nested.b = "apple"
-        let min_values = stats
-            .column_by_name(MIN_VALUES)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let min_values = test_utils::get_column!(stats, MIN_VALUES, StructArray);
 
-        let nested_min = min_values
-            .column_by_name("nested")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let nested_min = test_utils::get_column!(min_values, "nested", StructArray);
 
-        let a_min = nested_min
-            .column_by_name("a")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let a_min = test_utils::get_column!(nested_min, "a", Int64Array);
         assert_eq!(a_min.value(0), 5);
 
-        let b_min = nested_min
-            .column_by_name("b")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let b_min = test_utils::get_column!(nested_min, "b", StringArray);
         assert_eq!(b_min.value(0), "apple");
 
         // Check maxValues.nested.a = 20, maxValues.nested.b = "zebra"
-        let max_values = stats
-            .column_by_name(MAX_VALUES)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let max_values = test_utils::get_column!(stats, MAX_VALUES, StructArray);
 
-        let nested_max = max_values
-            .column_by_name("nested")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let nested_max = test_utils::get_column!(max_values, "nested", StructArray);
 
-        let a_max = nested_max
-            .column_by_name("a")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let a_max = test_utils::get_column!(nested_max, "a", Int64Array);
         assert_eq!(a_max.value(0), 20);
 
-        let b_max = nested_max
-            .column_by_name("b")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let b_max = test_utils::get_column!(nested_max, "b", StringArray);
         assert_eq!(b_max.value(0), "zebra");
     }
 
@@ -1666,48 +1516,23 @@ mod tests {
         // Request stats for both columns
         let stats = collect_stats(&batch, &[column_name!("id"), column_name!("list_col")]).unwrap();
 
-        let null_count = stats
-            .column_by_name(NULL_COUNT)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let null_count = test_utils::get_column!(stats, NULL_COUNT, StructArray);
 
         // id should have null count = 0
-        let id_nulls = null_count
-            .column_by_name("id")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let id_nulls = test_utils::get_column!(null_count, "id", Int64Array);
         assert_eq!(id_nulls.value(0), 0);
 
         // list_col should have null count = 1
-        let list_nulls = null_count
-            .column_by_name("list_col")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let list_nulls = test_utils::get_column!(null_count, "list_col", Int64Array);
         assert_eq!(list_nulls.value(0), 1);
 
         // minValues should have id but NOT list_col
-        let min_values = stats
-            .column_by_name(MIN_VALUES)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let min_values = test_utils::get_column!(stats, MIN_VALUES, StructArray);
         assert!(min_values.column_by_name("id").is_some());
         assert!(min_values.column_by_name("list_col").is_none());
 
         // maxValues should have id but NOT list_col
-        let max_values = stats
-            .column_by_name(MAX_VALUES)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
+        let max_values = test_utils::get_column!(stats, MAX_VALUES, StructArray);
         assert!(max_values.column_by_name("id").is_some());
         assert!(max_values.column_by_name("list_col").is_none());
     }
@@ -2013,12 +1838,7 @@ mod tests {
 
     /// Extracts a named child column from a StructArray, downcasting it to StructArray.
     fn child_struct<'a>(parent: &'a StructArray, name: &str) -> &'a StructArray {
-        parent
-            .column_by_name(name)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap()
+        test_utils::get_column!(parent, name, StructArray)
     }
 
     /// Reads a primitive leaf of a nested column: `stats[stat_name][struct_name][field_name]`.
@@ -2048,11 +1868,7 @@ mod tests {
 
     /// Reads a string leaf directly under `struct_array`, `None` if the bound is null.
     fn string_leaf<'a>(struct_array: &'a StructArray, field_name: &str) -> Option<&'a str> {
-        let leaf = struct_array
-            .column_by_name(field_name)
-            .unwrap()
-            .as_string_opt::<i32>()
-            .unwrap();
+        let leaf = test_utils::get_column!(struct_array, field_name, StringArray);
         leaf.is_valid(0).then(|| leaf.value(0))
     }
 
@@ -2420,13 +2236,12 @@ mod tests {
         Some("a".repeat(32)),
         Some(format!("{}\x7F", "b".repeat(32)))
     )]
-    // Over 32 bytes but under 32 chars: `truncate_max_string` gates on byte length but searches for
-    // the truncation point by char count, so the range is empty and no max is published.
-    #[case::no_max_bound_published(
+    // Over 32 bytes but under 32 chars: no truncation, so the max is the whole string.
+    #[case::multibyte_max_untruncated(
         "\u{6f22}".repeat(11),
         "a".to_string(),
         Some("a".to_string()),
-        None
+        Some("\u{6f22}".repeat(11))
     )]
     #[case::multibyte_min(
         "a".repeat(32),
@@ -2927,6 +2742,54 @@ mod tests {
             // The sibling column still gets bounds, so the exclusion is targeted.
             assert!(child_struct(&merged, section).column_by_name("n").is_some());
         }
+    }
+
+    /// The null-count-only columns are intervals and the `file` sub-fields `checksum` and
+    /// `inline`, at top level or nested in a struct, but no other `file` sub-field.
+    #[test]
+    fn test_null_count_only_column_names() {
+        let schema = StructType::try_new([
+            StructField::nullable("span", KernelDataType::INTERVAL_DAY_TIME),
+            StructField::nullable("f", KernelDataType::file_type()),
+            StructField::nullable(
+                "s",
+                StructType::try_new([StructField::nullable("f", KernelDataType::file_type())])
+                    .unwrap(),
+            ),
+            StructField::nullable(
+                "checksum",
+                StructType::try_new([StructField::nullable("checksum", KernelDataType::STRING)])
+                    .unwrap(),
+            ),
+        ])
+        .unwrap();
+        let columns: Vec<_> = [
+            "span",
+            "f.uri",
+            "f.offset",
+            "f.size",
+            "f.content_type",
+            "f.checksum",
+            "f.inline",
+            "s.f.size",
+            "s.f.checksum",
+            "s.f.inline",
+            "checksum.checksum",
+        ]
+        .into_iter()
+        .map(ColumnName::from_naive_str_split)
+        .collect();
+        let expected: Vec<_> = [
+            "span",
+            "f.checksum",
+            "f.inline",
+            "s.f.checksum",
+            "s.f.inline",
+        ]
+        .into_iter()
+        .map(ColumnName::from_naive_str_split)
+        .collect();
+        assert_eq!(null_count_only_column_names(&schema, &columns), expected);
     }
 
     #[test]

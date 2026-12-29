@@ -11,6 +11,7 @@ use std::sync::Arc;
 use delta_kernel::arrow::array::{Int32Array, MapArray, RecordBatch, StringArray, StructArray};
 use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
 use delta_kernel::committer::FileSystemCommitter;
+use delta_kernel::engine::DelegatingEngine;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::expressions::{Predicate as Pred, PredicateRef, Scalar, expr};
 use delta_kernel::incremental_scan::{
@@ -26,19 +27,18 @@ use delta_kernel::scan::state::ScanFile;
 use delta_kernel::schema::{StructType, schema_ref};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
-use delta_kernel::{
-    Engine, EvaluationHandler, JsonHandler, ParquetHandler, Snapshot, SnapshotRef, StorageHandler,
-};
+use delta_kernel::{Engine, Snapshot, SnapshotRef};
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::delta_kernel_default_engine::json::DefaultJsonHandler;
 use test_utils::delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
+use test_utils::log_compaction::write_compaction_from_commits;
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    TestAction, actions_to_string, actions_to_string_catalog_managed,
+    TestAction, TransactionTestHelper, actions_to_string, actions_to_string_catalog_managed,
     actions_to_string_partitioned, add_commit, add_staged_commit, assert_result_error_with_message,
-    compacted_log_path_for_versions, create_log_path, create_table_and_load_snapshot,
-    delta_path_for_version, get_column, into_record_batch, test_table_setup_mt,
-    write_batch_to_table,
+    create_log_path, create_table_and_load_snapshot, delta_path_for_version, get_column,
+    into_record_batch, test_all_txn_modes, test_table_setup_mt, write_batch_to_table,
 };
 use url::Url;
 
@@ -553,12 +553,7 @@ async fn compaction_file_in_range_is_ignored() -> Result<(), Box<dyn std::error:
     )
     .await?;
 
-    // Drop a compaction file covering 1-3 next to the commit JSONs. Body is irrelevant
-    // because the incremental scan never opens it.
-    let compaction_path: ObjectStorePath = compacted_log_path_for_versions(1, 3, "json");
-    storage
-        .put(&compaction_path, bytes::Bytes::new().into())
-        .await?;
+    write_compaction_from_commits(table_root, storage.as_ref(), 1, 3).await?;
 
     let target = Snapshot::builder_for(table_url)
         .at_version(3)
@@ -788,49 +783,24 @@ async fn mixed_intra_batch_selection_vector() -> Result<(), Box<dyn std::error::
 }
 
 // === Batch-splitting invariance ===
-//
-// Engine wrapper that overrides only the JSON handler so we can force `read_json_files`
-// to chunk a single commit file across many `ActionsBatch` yields. Used by the
-// `single_commit_split_across_batches_dedups_correctly` test to verify the kernel does
-// not carry per-batch dedup state. A naive consumer that assumes "one yield = one commit"
-// would mis-cancel a same-commit `add(P, dv=new) + remove(P, dv=old)` pair when the two
-// rows land in different batches. Our dedup is keyed on `(path, dv_unique_id)` against a
-// global `seen_file_keys`, so output must be identical regardless of how the JSON reader
-// chunks rows.
-struct CustomBatchSizeEngine {
-    inner: Arc<DefaultEngine<TokioBackgroundExecutor>>,
-    json: Arc<DefaultJsonHandler<TokioBackgroundExecutor>>,
-}
 
-impl CustomBatchSizeEngine {
-    fn new(storage: Arc<InMemory>, batch_size: usize) -> Self {
-        let task_executor = Arc::new(TokioBackgroundExecutor::new());
-        let json = Arc::new(
-            DefaultJsonHandler::new(storage.clone(), task_executor.clone())
-                .with_batch_size(NonZero::new(batch_size).expect("batch_size is non-zero")),
-        );
-        let inner = Arc::new(
-            DefaultEngineBuilder::new(storage)
-                .with_task_executor(task_executor)
-                .build(),
-        );
-        Self { inner, json }
-    }
-}
-
-impl Engine for CustomBatchSizeEngine {
-    fn evaluation_handler(&self) -> Arc<dyn EvaluationHandler> {
-        self.inner.evaluation_handler()
-    }
-    fn storage_handler(&self) -> Arc<dyn StorageHandler> {
-        self.inner.storage_handler()
-    }
-    fn json_handler(&self) -> Arc<dyn JsonHandler> {
-        self.json.clone()
-    }
-    fn parquet_handler(&self) -> Arc<dyn ParquetHandler> {
-        self.inner.parquet_handler()
-    }
+/// Overrides the JSON batch size so tests can split a single commit across multiple `ActionsBatch`
+/// yields and check that deduplication is independent of batch boundaries. The JSON handler shares
+/// storage and the task executor with the base engine.
+fn custom_batch_size_engine(storage: Arc<InMemory>, batch_size: usize) -> DelegatingEngine {
+    let task_executor = Arc::new(TokioBackgroundExecutor::new());
+    let batch_sized_json_handler = Arc::new(
+        DefaultJsonHandler::new(storage.clone(), task_executor.clone())
+            .with_batch_size(NonZero::new(batch_size).expect("batch_size is non-zero")),
+    );
+    let inner = Arc::new(
+        DefaultEngineBuilder::new(storage)
+            .with_task_executor(task_executor)
+            .build(),
+    );
+    DelegatingEngine::new(inner)
+        .with_json_handler(batch_sized_json_handler)
+        .without_plan_executor()
 }
 
 // Regression test for batch-splitting invariance. A single commit contains a mix that
@@ -885,7 +855,7 @@ async fn single_commit_split_across_batches_dedups_correctly(
     .join("\n");
     add_commit(table_root, storage.as_ref(), 1, v1_actions).await?;
 
-    let engine = CustomBatchSizeEngine::new(storage, batch_size);
+    let engine = custom_batch_size_engine(storage, batch_size);
     let target = Snapshot::builder_for(table_url)
         .at_version(1)
         .build(&engine)?;
@@ -1233,10 +1203,12 @@ enum Partitioning {
 }
 
 async fn partitioned_snapshot(
+    helper: &impl TransactionTestHelper,
     partitioning: Partitioning,
 ) -> Result<(Arc<DefaultEngine<TokioBackgroundExecutor>>, SnapshotRef), Box<dyn std::error::Error>>
 {
     let (storage, engine, table_url) = setup_test();
+    let state = helper.new_state(Some(storage.clone()));
     let schema = schema_ref! {
         nullable "p_ts": TIMESTAMP,
         nullable "p_int": INTEGER,
@@ -1255,14 +1227,18 @@ async fn partitioned_snapshot(
         partition_columns.push("p_int");
         partition_values.insert("p_int".into(), serde_json::json!("42"));
     }
-    create_table(table_url.as_str(), schema, "Test/1.0", true)
-        .with_data_layout(if partition_columns.is_empty() {
-            DataLayout::default()
-        } else {
-            DataLayout::partitioned(partition_columns)
-        })
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+    let txn = helper.build_txn(
+        create_table(table_url.as_str(), schema, "Test/1.0", true).with_data_layout(
+            if partition_columns.is_empty() {
+                DataLayout::default()
+            } else {
+                DataLayout::partitioned(partition_columns)
+            },
+        ),
+        engine.as_ref(),
+    )?;
+    helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_committed();
     add_commit(
         table_url.as_str(),
@@ -1286,10 +1262,12 @@ async fn partitioned_snapshot(
     Ok((engine, snapshot))
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn incremental_scan_rejects_requested_parsed_partition_values()
--> Result<(), Box<dyn std::error::Error>> {
-    let (engine, target) = partitioned_snapshot(Partitioning::Timestamp).await?;
+async fn incremental_scan_rejects_requested_parsed_partition_values(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (engine, target) = partitioned_snapshot(&helper, Partitioning::Timestamp).await?;
     let result = target
         .incremental_scan_builder(0 /* base_version */)
         .with_partition_values(PartitionValuesOptions::with_struct())
@@ -1301,12 +1279,13 @@ async fn incremental_scan_rejects_requested_parsed_partition_values()
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[tokio::test]
 async fn incremental_scan_preserves_raw_partition_values_without_parsed_partition(
+    helper: impl TransactionTestHelper,
     #[values(None, Some("America/Los_Angeles"))] timezone: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (engine, target) = partitioned_snapshot(Partitioning::Timestamp).await?;
+    let (engine, target) = partitioned_snapshot(&helper, Partitioning::Timestamp).await?;
     let mut partition_values = PartitionValuesOptions::default();
     if let Some(timezone) = timezone {
         partition_values = partition_values.with_timestamp_timezone(timezone);
@@ -1341,7 +1320,7 @@ async fn incremental_scan_preserves_raw_partition_values_without_parsed_partitio
 
 // Scan the offset-less timestamp "2024-01-15 12:30:45.123456" with different timezones and
 // predicates.
-#[rstest]
+#[apply(test_all_txn_modes)]
 // Under UTC, the offset-less value is interpreted as 2024-01-15T12:30:45.123456Z (UTC).
 // The file is expected not to be pruned.
 #[case::utc_before(
@@ -1434,11 +1413,12 @@ async fn incremental_scan_preserves_raw_partition_values_without_parsed_partitio
 )]
 #[tokio::test]
 async fn incremental_scan_partition_predicate_uses_timezone(
+    helper: impl TransactionTestHelper,
     #[case] predicate: Pred,
     #[case] timezone: Option<&str>,
     #[case] expected_file_num: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (engine, target) = partitioned_snapshot(Partitioning::Timestamp).await?;
+    let (engine, target) = partitioned_snapshot(&helper, Partitioning::Timestamp).await?;
     let mut partition_values = PartitionValuesOptions::default();
     if let Some(timezone) = timezone {
         partition_values = partition_values.with_timestamp_timezone(timezone);
@@ -1454,7 +1434,7 @@ async fn incremental_scan_partition_predicate_uses_timezone(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::timestamp_partition(
     Partitioning::Timestamp,
     Pred::from_expr(expr!(col("p_ts") > lit(Scalar::Timestamp(
@@ -1467,10 +1447,11 @@ async fn incremental_scan_partition_predicate_uses_timezone(
 )]
 #[tokio::test]
 async fn incremental_scan_reports_invalid_timezone_when_expression_used(
+    helper: impl TransactionTestHelper,
     #[case] partitioning: Partitioning,
     #[case] predicate: Pred,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (engine, target) = partitioned_snapshot(partitioning).await?;
+    let (engine, target) = partitioned_snapshot(&helper, partitioning).await?;
     let stream = target
         .incremental_scan_builder(0 /* base_version */)
         .with_predicate(Arc::new(predicate))
@@ -1485,7 +1466,7 @@ async fn incremental_scan_reports_invalid_timezone_when_expression_used(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::no_predicate(
     Partitioning::Timestamp,
     None /* predicate */,
@@ -1500,10 +1481,11 @@ async fn incremental_scan_reports_invalid_timezone_when_expression_used(
 )]
 #[tokio::test]
 async fn incremental_scan_ignores_invalid_timezone_without_partition_predicate(
+    helper: impl TransactionTestHelper,
     #[case] partitioning: Partitioning,
     #[case] predicate: Option<Pred>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (engine, target) = partitioned_snapshot(partitioning).await?;
+    let (engine, target) = partitioned_snapshot(&helper, partitioning).await?;
     let listing = target
         .incremental_scan_builder(0 /* base_version */)
         .with_predicate(predicate.map(Arc::new))
@@ -1517,7 +1499,7 @@ async fn incremental_scan_ignores_invalid_timezone_without_partition_predicate(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::less_than(
     Pred::from_expr(expr!(col("ts") < lit(Scalar::Timestamp(
         1_705_350_645_123_456 /* 2024-01-15T20:30:45.123456Z (UTC) */
@@ -1560,25 +1542,30 @@ async fn incremental_scan_ignores_invalid_timezone_without_partition_predicate(
 )]
 #[tokio::test]
 async fn incremental_scan_from_cached_snapshot_matches_full_scan_with_timezone(
+    helper: impl TransactionTestHelper,
     #[case] predicate: Pred,
     #[case] expected_paths: &[&str],
 ) -> Result<(), Box<dyn std::error::Error>> {
     // === Given a timestamp-partitioned table, a v1 base, and incremental changes in (v1, v3] ===
     let (storage, engine, table_url) = setup_test();
+    let state = helper.new_state(Some(storage.clone()));
     let schema = schema_ref! {
         nullable "ts": TIMESTAMP,
         nullable "value": INTEGER,
     };
-    create_table(
-        table_url.as_str(),
-        schema,
-        "Test/1.0",
-        true, /* data_change */
-    )
-    .with_data_layout(DataLayout::partitioned(["ts"]))
-    .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-    .commit(engine.as_ref())?
-    .unwrap_committed();
+    let txn = helper.build_txn(
+        create_table(
+            table_url.as_str(),
+            schema,
+            "Test/1.0",
+            true, /* data_change */
+        )
+        .with_data_layout(DataLayout::partitioned(["ts"])),
+        engine.as_ref(),
+    )?;
+    helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_committed();
 
     let before = "2024-01-15 11:30:45.123456";
     let equal = "2024-01-15 12:30:45.123456";
@@ -2078,10 +2065,8 @@ async fn unknown_column_predicate_fails_at_build() -> Result<(), Box<dyn std::er
         .with_predicate(predicate)
         .build(engine.as_ref());
 
-    // Fail-fast at build, surfacing the unresolved column. The concrete error is
-    // `KernelError::MissingColumn`, but a captured backtrace wraps it in `KernelError::Backtraced`,
-    // so match on the message rather than the variant.
-    assert_result_error_with_message(result, "unknown column: nonexistent");
+    // Missing predicate columns fail while building the scan.
+    assert_result_error_with_message(result, "Couldn't find column nonexistent");
 
     Ok(())
 }
@@ -2369,18 +2354,21 @@ fn full_scan_surviving_paths(
 // Reconciling a base full scan with the incremental delta reproduces a full scan at the target,
 // even though the base prunes via the checkpoint's `stats_parsed` while the incremental delta
 // prunes via `add.stats` JSON. Guards the stats-parsing divergence the two paths could exhibit.
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn predicate_pushdown_reconciled_with_base_matches_full_scan_across_checkpoint()
--> Result<(), Box<dyn std::error::Error>> {
+async fn predicate_pushdown_reconciled_with_base_matches_full_scan_across_checkpoint(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = Url::from_directory_path(&table_path).map_err(|_| "invalid table path")?;
     let schema = id_schema();
     let mut snapshot =
-        create_table_and_load_snapshot(&table_path, schema.clone(), engine.as_ref(), &[])?;
+        create_table_and_load_snapshot(&helper, &table_path, schema.clone(), engine.as_ref(), &[])?;
 
     // Files added before the checkpoint: id 5, 15, 25. The checkpoint captures their stats.
     for id in [5, 15, 25] {
         snapshot = write_batch_to_table(
+            &helper,
             &snapshot,
             engine.as_ref(),
             id_batch(&schema, id),
@@ -2395,6 +2383,7 @@ async fn predicate_pushdown_reconciled_with_base_matches_full_scan_across_checkp
     let mut snapshot = snapshot;
     for id in [35, 45] {
         snapshot = write_batch_to_table(
+            &helper,
             &snapshot,
             engine.as_ref(),
             id_batch(&schema, id),

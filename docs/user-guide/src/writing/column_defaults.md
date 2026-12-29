@@ -123,12 +123,12 @@ async fn append_with_defaults(
     snapshot: SnapshotRef,
     input_schema: ArrowSchemaRef,
     batches: impl IntoIterator<Item = KernelResult<RecordBatch>>,
-) -> KernelResult<CommitResult> {
+) -> delta_kernel::Result<CommitResult> {
     // 1. Start the transaction.
     let table_schema = snapshot.schema();
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "my-app/1.0", /* data_change */ true)
-        .build(engine, Box::new(FileSystemCommitter::new()))?;
+        .build(engine)?;
 
     // 2. Build one reusable mapping from input columns or parsed defaults.
     let defaults = txn.top_level_column_defaults()?;
@@ -156,7 +156,13 @@ async fn append_with_defaults(
     txn.ack_column_defaults();
     let write_state = txn.write_state()?;
     let write_context = write_state.write_context_builder().build()?;
-    let output_schema = Arc::new(write_context.logical_data_schema().as_ref().try_into_arrow()?);
+    let output_schema = Arc::new(
+        write_context
+            .logical_data_schema()
+            .as_ref()
+            .try_into_arrow()
+            .map_err(KernelError::from)?,
+    );
 
     // 4. Fill omitted columns and write each incoming batch without collecting them.
     for batch in batches {
@@ -171,14 +177,15 @@ async fn append_with_defaults(
                 ColumnSource::Default(scalar) => scalar.to_array(batch.num_rows()),
             })
             .collect::<KernelResult<Vec<_>>>()?;
-        let output_batch = RecordBatch::try_new(Arc::clone(&output_schema), columns)?;
+        let output_batch = RecordBatch::try_new(Arc::clone(&output_schema), columns)
+            .map_err(KernelError::from)?;
         let data = ArrowEngineData::new(output_batch);
         let file_metadata = engine.write_parquet(&data, &write_context).await?;
-        txn.add_files(file_metadata);
+        txn.stage_file_additions(file_metadata);
     }
 
     // 5. Commit every file written by this transaction.
-    txn.commit(engine)
+    txn.commit(engine, &FileSystemCommitter)
 }
 ```
 

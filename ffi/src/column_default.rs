@@ -18,6 +18,7 @@ use delta_kernel::transaction::Transaction;
 
 use crate::error::{ExternResult, IntoExternResult};
 use crate::handle::Handle;
+use crate::panic::catch_panic;
 use crate::transaction::ExclusiveUpdateTableTransaction;
 use crate::{KernelStringSlice, NullableCvoid, SharedExternEngine, kernel_string_slice};
 
@@ -75,8 +76,10 @@ pub unsafe extern "C" fn update_table_txn_visit_top_level_column_defaults(
     visitor: ColumnDefaultVisitor,
 ) -> ExternResult<usize> {
     let engine = unsafe { engine.as_ref() };
-    let txn = unsafe { txn.as_ref() };
-    let result = visit_top_level_column_defaults_impl(txn, engine_context, visitor);
+    let result = catch_panic(|| {
+        let txn = unsafe { txn.as_ref() };
+        visit_top_level_column_defaults_impl(txn, engine_context, visitor)
+    });
     unsafe { result.into_extern_result(&engine) }
 }
 
@@ -144,7 +147,7 @@ mod tests {
         let txn = unsafe { ok_or_panic(build_update_table_txn(table_root, engine.shallow_copy())) };
 
         let mut collected: Vec<VisitedDefault> = Vec::new();
-        let engine_context = NonNull::new((&mut collected as *mut Vec<VisitedDefault>).cast());
+        let engine_context = Some(NonNull::from_mut(&mut collected).cast());
         let count = unsafe {
             ok_or_panic(update_table_txn_visit_top_level_column_defaults(
                 txn.shallow_copy(),

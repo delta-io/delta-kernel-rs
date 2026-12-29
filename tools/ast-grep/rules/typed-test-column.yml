@@ -1,0 +1,27 @@
+id: typed-test-column
+language: Rust
+severity: warning
+message: Use get_column! for required typed Arrow columns in tests.
+note: Apply only to test code on an Arrow RecordBatch or StructArray with access to test_utils.
+files:
+  - '{acceptance,default-engine,delta-kernel-unity-catalog,ffi,kernel}/{src,tests}/**/*.rs'
+rule:
+  all:
+    - not:
+        has:
+          matches: plain-typed-column
+          stopBy: end
+    - matches: plain-typed-column
+utils:
+  plain-typed-column:
+    pattern:
+      context: $SRC.column_by_name($NAME).unwrap().as_any().downcast_ref::<$TYPE>().unwrap()
+      strictness: cst
+constraints:
+  NAME:
+    any:
+      - kind: string_literal
+      - kind: raw_string_literal
+      - kind: identifier
+      - kind: scoped_identifier
+fix: test_utils::get_column!($SRC, $NAME, $TYPE)

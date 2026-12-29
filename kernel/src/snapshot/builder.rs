@@ -1,15 +1,16 @@
 //! Builder for creating [`Snapshot`] instances.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
-use tracing::{info, instrument};
+use tracing::{debug, info, instrument};
 
 use crate::cancellation::CancellationTokenRef;
 use crate::engine::CancellableEngine;
 use crate::log_path::LogPath;
 use crate::log_segment::{LogSegment, validate_catalog_managed_log_tail};
-use crate::log_segment_files::CheckpointHandling;
+use crate::log_segment_files::{CheckpointHandling, DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE};
 use crate::metrics::events::SNAPSHOT_COMPLETED_SPAN;
 use crate::metrics::{MetricId, SnapshotLoadMetricContext, SnapshotLoadType};
 use crate::path::DELTA_LOG_DIR_WITH_SLASH;
@@ -50,6 +51,7 @@ pub struct SnapshotBuilder<Mode = FromTableRoot> {
     max_catalog_version: Option<Version>,
     incremental_replay: IncrementalReplay,
     checkpoint_handling: CheckpointHandling,
+    checkpoint_search_batch_size: NonZeroU64,
     snapshot_hint: Option<Box<SnapshotHint>>,
     /// Kernel-minted id correlating this build's metric events with its child events.
     operation_id: MetricId,
@@ -77,6 +79,10 @@ impl<Mode> std::fmt::Debug for SnapshotBuilder<Mode> {
             .field("max_catalog_version", &self.max_catalog_version)
             .field("incremental_replay", &self.incremental_replay)
             .field("checkpoint_handling", &self.checkpoint_handling)
+            .field(
+                "checkpoint_search_batch_size",
+                &self.checkpoint_search_batch_size,
+            )
             .field("snapshot_hint", &self.snapshot_hint)
             .field("operation_id", &self.operation_id)
             .field("correlation_id", &self.correlation_id)
@@ -147,12 +153,38 @@ impl SnapshotBuilder<FromTableRoot> {
             max_catalog_version: None,
             incremental_replay: IncrementalReplay::default(),
             checkpoint_handling: CheckpointHandling::Adopt,
+            checkpoint_search_batch_size: DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
             snapshot_hint: None,
             operation_id: MetricId::new(),
             correlation_id: None,
             cancellation_token: None,
             mode: PhantomType::default(),
         }
+    }
+
+    /// Sets the number of versions listed per window when searching backward for a checkpoint.
+    ///
+    /// Kernel searches backward in two cases: a target version is set, through
+    /// [`at_version`](Self::at_version) or
+    /// [`with_max_catalog_version`](Self::with_max_catalog_version), and the `_last_checkpoint`
+    /// hint is missing or newer than that target; or the checkpoint the hint names is missing
+    /// or incomplete and no newer complete checkpoint exists, in which case the search starts
+    /// below the hinted version. Each window lists every log file in its version range; if it
+    /// holds no complete checkpoint, the search continues with the preceding window until it
+    /// reaches version 0 or a gap the log tail cannot fill. When the log
+    /// has every commit after the newest complete checkpoint at or below the target (or from
+    /// version 0 if there is none), the window size changes only how many files and listings the
+    /// search needs, never which checkpoint is selected. When some of those commits are missing,
+    /// the window size can change which error the build returns, and on tables with adaptive
+    /// metadata whether the build succeeds.
+    ///
+    /// A smaller window lists fewer files on tables that checkpoint frequently, especially with
+    /// multi-part checkpoints. A larger window needs fewer listings on tables that checkpoint
+    /// rarely. The default is 1000 versions. Has no effect on builds with a snapshot hint,
+    /// which do not list the log.
+    pub fn with_checkpoint_search_batch_size(mut self, batch_size: NonZeroU64) -> Self {
+        self.checkpoint_search_batch_size = batch_size;
+        self
     }
 
     /// Supply complete snapshot state that Kernel can validate and construct without engine I/O.
@@ -173,6 +205,8 @@ impl SnapshotBuilder<FromTableRoot> {
     /// Catalog-version, table-root URI, protocol, and metadata failures retain their Kernel error
     /// variants, so a local table root that does not exist is
     /// [`KernelError::InvalidTableLocation`].
+    /// Hints that omit original commits on adaptive metadata tables return
+    /// [`KernelError::Unsupported`].
     #[allow(dead_code)]
     #[internal_api]
     pub(crate) fn with_snapshot_hint(mut self, hint: impl Into<Box<SnapshotHint>>) -> Self {
@@ -191,6 +225,7 @@ impl SnapshotBuilder<FromSnapshot> {
             max_catalog_version: None,
             incremental_replay: IncrementalReplay::default(),
             checkpoint_handling: CheckpointHandling::Adopt,
+            checkpoint_search_batch_size: DEFAULT_CHECKPOINT_SEARCH_BATCH_SIZE,
             snapshot_hint: None,
             operation_id: MetricId::new(),
             correlation_id: None,
@@ -225,7 +260,8 @@ impl<Mode> SnapshotBuilder<Mode> {
     /// Without a snapshot hint, omitting this uses the supplied
     /// [`max_catalog_version`](Self::with_max_catalog_version), or discovers the latest version
     /// using the filesystem and any supplied [`log tail`](Self::with_log_tail) if no bound is set.
-    /// With a hint, omitting this uses the hint version and its supplied freshness.
+    /// With a hint, omitting this uses the hint version and its supplied freshness, subject to
+    /// the catalog-bound rule in [`Snapshot::is_built_as_latest`].
     ///
     /// An explicit target does not require a catalog bound solely because that version is
     /// catalog-managed. An explicit target must not exceed a supplied catalog bound.
@@ -327,6 +363,10 @@ impl<Mode> SnapshotBuilder<Mode> {
     /// returning a reference to an existing snapshot if the request to build a new snapshot
     /// matches the version of an existing snapshot.
     ///
+    /// A fresh snapshot needs a complete checkpoint or contiguous commits from version zero.
+    /// If the hinted checkpoint is missing, the builder searches earlier history.
+    /// An incremental refresh can reuse the history already held by its input snapshot.
+    ///
     /// Reports metrics: [`MetricEvent::SnapshotBuildSuccess`] or
     /// [`MetricEvent::SnapshotBuildFailure`]. Events include `load_type`; hinted builds use
     /// `snapshot_hint` and emit no child log-load events because they perform no engine I/O.
@@ -349,6 +389,9 @@ impl<Mode> SnapshotBuilder<Mode> {
     /// log files returns a Kernel error, such as [`KernelError::EmptyLog`], instead: an existing
     /// table whose earlier history was removed also has no log files up to that version.
     ///
+    /// Malformed or unsupported retention values in the snapshot's metadata return
+    /// [`KernelError::ParseIntervalError`].
+    ///
     /// [`DeltaPathDoesNotExist`]: crate::DeltaErrorCondition::DeltaPathDoesNotExist
     /// [`MetricEvent::SnapshotBuildSuccess`]: crate::metrics::MetricEvent::SnapshotBuildSuccess
     /// [`MetricEvent::SnapshotBuildFailure`]: crate::metrics::MetricEvent::SnapshotBuildFailure
@@ -357,7 +400,7 @@ impl<Mode> SnapshotBuilder<Mode> {
     #[instrument(
         name = SNAPSHOT_COMPLETED_SPAN,
         skip_all,
-        fields(path = %self.table_path(), report, enable_call_frame, version = tracing::field::Empty, operation_id = %self.operation_id, is_catalog_managed = self.max_catalog_version.is_some(), correlation_id = self.correlation_id.as_deref().unwrap_or(""), load_type = self.load_type().as_ref()),
+        fields(path = %self.table_path(), report, enable_call_frame, checkpoint_hint_outcome = tracing::field::Empty, version = tracing::field::Empty, operation_id = %self.operation_id, is_catalog_managed = self.max_catalog_version.is_some(), correlation_id = self.correlation_id.as_deref().unwrap_or(""), load_type = self.load_type().as_ref()),
         err
     )]
     pub fn build(self, engine: &dyn Engine) -> Result<SnapshotRef> {
@@ -385,6 +428,7 @@ impl<Mode> SnapshotBuilder<Mode> {
             max_catalog_version,
             incremental_replay,
             checkpoint_handling,
+            checkpoint_search_batch_size,
             snapshot_hint,
             operation_id,
             correlation_id,
@@ -393,6 +437,7 @@ impl<Mode> SnapshotBuilder<Mode> {
         } = self;
 
         let metric_context = SnapshotLoadMetricContext {
+            build_span: tracing::Span::current(),
             operation_id,
             is_catalog_managed: max_catalog_version.is_some(),
             correlation_id,
@@ -400,6 +445,11 @@ impl<Mode> SnapshotBuilder<Mode> {
         };
 
         let snapshot = if let Some(snapshot_hint) = snapshot_hint {
+            debug!(
+                ?version,
+                ?table_root,
+                "Attempting hint restore without storage reads"
+            );
             snapshot_hint.build(
                 table_root,
                 version,
@@ -418,9 +468,8 @@ impl<Mode> SnapshotBuilder<Mode> {
             // Pre-build validations for catalog-managed tables
             Self::validate_catalog_managed_build_inputs(version, max_catalog_version, &log_tail)?;
 
-            // Use time-travel version if set, otherwise fall back to max_catalog_version. Passing
-            // this as the version to LogSegment::for_snapshot does NOT skip the _last_checkpoint
-            // hint -- the hint is still used when its version <= effective_version.
+            // Time travel takes precedence over the catalog bound. Checkpoint discovery can use
+            // a hint at or below this version.
             let effective_version = version.or(max_catalog_version);
 
             // A snapshot is latest when no explicit time-travel version is requested, or when the
@@ -428,6 +477,12 @@ impl<Mode> SnapshotBuilder<Mode> {
             let built_as_latest = version.is_none() || version == max_catalog_version;
 
             if let Some(table_root) = table_root {
+                debug!(
+                    ?effective_version,
+                    ?incremental_replay,
+                    ?table_root,
+                    "Loading snapshot from storage"
+                );
                 let table_url = try_parse_uri(&table_root)
                     .map_err(|error| classify_table_root_error(&table_root, error))?;
                 let log_segment = LogSegment::for_snapshot(
@@ -437,6 +492,7 @@ impl<Mode> SnapshotBuilder<Mode> {
                         .map_err(KernelError::from)?,
                     log_tail,
                     effective_version,
+                    checkpoint_search_batch_size,
                     metric_context.clone(),
                 )
                 .map_err(|error| {
@@ -458,11 +514,19 @@ impl<Mode> SnapshotBuilder<Mode> {
                     )
                     .into());
                 };
+                debug!(
+                    from_version = existing_snapshot.version(),
+                    ?effective_version,
+                    ?incremental_replay,
+                    ?checkpoint_handling,
+                    "Updating existing snapshot"
+                );
                 Snapshot::try_new_from(
                     existing_snapshot,
                     log_tail,
                     engine,
                     effective_version,
+                    max_catalog_version,
                     metric_context,
                     incremental_replay,
                     checkpoint_handling,
@@ -488,8 +552,37 @@ impl<Mode> SnapshotBuilder<Mode> {
         version: Option<Version>,
         max_catalog_version: Option<Version>,
         log_tail: &[crate::path::ParsedLogPath],
-    ) -> KernelResult<()> {
-        validate_catalog_managed_log_tail(version, max_catalog_version, log_tail)
+    ) -> Result<()> {
+        // TODO(#3421): Move this Delta error classification into validate_catalog_managed_log_tail
+        // when CommitRangeBuilder::build and its callers migrate to `Result`.
+        validate_catalog_managed_log_tail(None, version, max_catalog_version, log_tail).map_err(
+            |error| match error.without_backtrace() {
+                KernelError::LogTailVersionsNotContiguous {
+                    first_version,
+                    second_version,
+                } if first_version
+                    .checked_add(1)
+                    .is_some_and(|next| next < *second_version)
+                    && log_tail
+                        .windows(2)
+                        .all(|pair| pair[0].version < pair[1].version) =>
+                {
+                    match (log_tail.first(), log_tail.last()) {
+                        (Some(first), Some(last)) => {
+                            Error::Delta(DeltaError::versions_not_contiguous(
+                                log_tail.iter().map(|file| file.version),
+                                first.version,
+                                last.version,
+                                version.or(max_catalog_version).unwrap_or(last.version),
+                                Some(Box::new(error)),
+                            ))
+                        }
+                        _ => Error::Kernel(error),
+                    }
+                }
+                _ => Error::Kernel(error),
+            },
+        )
     }
 
     /// Require a catalog bound when a latest version request resolves to a catalog-managed
@@ -560,7 +653,7 @@ impl<Mode> SnapshotBuilder<Mode> {
 fn classify_table_root_error(table_root: &str, error: KernelError) -> Error {
     match error {
         KernelError::InvalidTableLocation(_) if is_absent_local_path(table_root) => {
-            DeltaError::path_does_not_exist(table_root, error).into()
+            DeltaError::path_does_not_exist(table_root, Some(Box::new(error))).into()
         }
         error => error.into(),
     }
@@ -575,13 +668,14 @@ fn classify_table_root_error(table_root: &str, error: KernelError) -> Error {
 fn classify_log_segment_error(
     table_root: &str,
     target_version: Option<Version>,
-    error: KernelError,
+    error: Error,
 ) -> Error {
     match error {
-        KernelError::EmptyLog if target_version.is_none() => {
-            DeltaError::path_does_not_exist(table_root, error).into()
+        Error::Kernel(KernelError::EmptyLog) if target_version.is_none() => {
+            DeltaError::path_does_not_exist(table_root, Some(Box::new(KernelError::EmptyLog)))
+                .into()
         }
-        error => error.into(),
+        error => error,
     }
 }
 
@@ -598,14 +692,15 @@ pub(super) mod tests {
     use url::Url;
 
     use super::*;
-    use crate::DeltaErrorCondition;
     use crate::engine::sync::SyncEngine;
     use crate::metrics::{LogSegmentLoadType, MetricEvent};
     use crate::object_store::memory::InMemory;
     use crate::object_store::path::Path;
     use crate::object_store::{DynObjectStore, ObjectStoreExt as _};
+    use crate::schema::{ArrayType, DataType, MapType, StructField, StructType};
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
     use crate::utils::FoldWithOption as _;
+    use crate::{DeltaErrorCondition, Result};
 
     pub(in crate::snapshot) fn setup_test() -> (Arc<SyncEngine>, Arc<DynObjectStore>, String) {
         let table_root = String::from("memory:///");
@@ -618,7 +713,7 @@ pub(super) mod tests {
     pub(in crate::snapshot) fn scan_paths(
         snapshot: SnapshotRef,
         engine: &dyn Engine,
-    ) -> KernelResult<Vec<String>> {
+    ) -> Result<Vec<String>> {
         let scan = snapshot.scan_builder().build()?;
         let mut paths = Vec::new();
         for batch in scan.scan_metadata(engine)? {
@@ -670,6 +765,64 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[rstest::rstest]
+    #[case::formerly_rejected(42, "struct")]
+    #[case::struct_boundary(331, "struct")]
+    #[case::array_boundary(996, "array")]
+    #[case::map_boundary(996, "map")]
+    #[test_log::test(tokio::test)]
+    async fn snapshot_deep_schema_survives_updates_and_hint_reconstruction(
+        #[case] depth: usize,
+        #[case] container: &str,
+    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+        let (engine, store, table_root) = setup_test();
+        let data_type = (0..depth).fold(DataType::INTEGER, |nested, level| match container {
+            "struct" => {
+                StructType::try_new([StructField::nullable(format!("level_{level}"), nested)])
+                    .unwrap()
+                    .into()
+            }
+            "array" => ArrayType::new(nested, true).into(),
+            "map" => MapType::new(DataType::STRING, nested, true).into(),
+            _ => panic!("unknown schema container"),
+        });
+        let schema = StructType::try_new([StructField::nullable("nested", data_type)])?;
+        let mut metadata = json!({"metaData": {
+            "id": "nested-schema",
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": serde_json::to_string(&schema)?,
+            "partitionColumns": [],
+            "configuration": {}
+        }});
+        let protocol = json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}});
+        add_commit(
+            &table_root,
+            store.as_ref(),
+            0,
+            format!("{protocol}\n{metadata}"),
+        )
+        .await?;
+        let initial = Snapshot::builder_for(&table_root).build(engine.as_ref())?;
+        assert_eq!(initial.schema().as_ref(), &schema);
+        let scan = initial.clone().scan_builder().build()?;
+        assert_eq!(scan.logical_schema().as_ref(), &schema);
+
+        metadata["metaData"]["name"] = json!("updated-metadata");
+        add_commit(&table_root, store.as_ref(), 1, metadata.to_string()).await?;
+        let updated = Snapshot::builder_from(initial).build(engine.as_ref())?;
+        assert_eq!(updated.version(), 1);
+        assert_eq!(
+            updated.table_configuration.metadata().name(),
+            Some("updated-metadata")
+        );
+        assert_eq!(updated.schema().as_ref(), &schema);
+        let rebuilt = Snapshot::builder_for(&table_root)
+            .with_snapshot_hint(updated.to_snapshot_hint()?)
+            .build(engine.as_ref())?;
+        assert_eq!(rebuilt.schema().as_ref(), &schema);
+        Ok(())
+    }
+
     #[test_log::test(tokio::test)]
     async fn test_snapshot_with_unsupported_type() -> KernelResult<()> {
         let (engine, store, table_root) = setup_test();
@@ -711,16 +864,22 @@ pub(super) mod tests {
         let path = Path::from("_delta_log/00000000000000000000.json");
         store.put(&path, commit0_data.into()).await?;
 
-        // Try to build a snapshot and expect a clear error message
-        let result = SnapshotBuilder::new_for(table_root.clone()).build(engine);
-        assert!(result.is_err());
-
-        let err = result.unwrap_err();
-        let err_msg = err.to_string();
-        assert!(
-            err_msg.contains("Unsupported Delta table type: 'interval year to second'"),
-            "Expected clear error message about unsupported type, got: {err_msg}"
+        let Error::Delta(error) = SnapshotBuilder::new_for(table_root)
+            .build(engine)
+            .unwrap_err()
+        else {
+            panic!("expected Delta error");
+        };
+        assert_eq!(
+            error.condition(),
+            DeltaErrorCondition::DeltaParsingUnsupportedDataType
         );
+        assert_eq!(error.parameters()[0].value(), "interval year to second");
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .unwrap();
+        assert!(matches!(source.without_backtrace(), KernelError::Schema(_)));
 
         Ok(())
     }
@@ -1109,6 +1268,22 @@ pub(super) mod tests {
         // The build event and its snapshot-load child events must all carry the id, since they
         // ride the same SnapshotLoadMetricContext.
         let events = reporter.events();
+        let build = events
+            .iter()
+            .find_map(|e| match e {
+                MetricEvent::SnapshotBuildSuccess(s) => Some(s),
+                _ => None,
+            })
+            .unwrap();
+        let hint = events
+            .iter()
+            .find_map(|e| match e {
+                MetricEvent::LastCheckpointReadCompleted(h) => Some(h),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(hint.ctx.operation_id, build.ctx.operation_id);
+        assert_eq!(hint.ctx.correlation_id.as_deref(), correlation_id);
         let id_of = |pick: fn(&MetricEvent) -> Option<&Option<Arc<str>>>| {
             events
                 .iter()
@@ -1118,15 +1293,15 @@ pub(super) mod tests {
                 .map(str::to_string)
         };
         let build_id = id_of(|e| match e {
-            MetricEvent::SnapshotBuildSuccess(s) => Some(&s.correlation_id),
+            MetricEvent::SnapshotBuildSuccess(s) => Some(&s.ctx.correlation_id),
             _ => None,
         });
         let segment_id = id_of(|e| match e {
-            MetricEvent::LogSegmentLoadSuccess(s) => Some(&s.correlation_id),
+            MetricEvent::LogSegmentLoadSuccess(s) => Some(&s.ctx.correlation_id),
             _ => None,
         });
         let metadata_id = id_of(|e| match e {
-            MetricEvent::ProtocolMetadataLoadSuccess(s) => Some(&s.correlation_id),
+            MetricEvent::ProtocolMetadataLoadSuccess(s) => Some(&s.ctx.correlation_id),
             _ => None,
         });
         let expected = correlation_id.map(str::to_string);
@@ -2351,6 +2526,8 @@ pub(super) mod tests {
         #[case::gap(vec![1, 3], vec![1, 3], 3)]
         #[case::duplicates(vec![1], vec![1, 1], 1)]
         #[case::unsorted(vec![1, 2], vec![2, 1], 2)]
+        #[case::gap_then_duplicate(vec![1, 3], vec![1, 3, 3], 3)]
+        #[case::gap_then_reversed(vec![1, 2, 3], vec![1, 3, 2], 3)]
         #[case::overflow(vec![], vec![Version::MAX, 0], 0)]
         #[test_log::test(tokio::test)]
         async fn test_non_contiguous_log_tail_errors(
@@ -2376,12 +2553,27 @@ pub(super) mod tests {
                 .with_max_catalog_version(mcv)
                 .build(engine.as_ref());
 
-            assert!(matches!(
-                result,
-                Err(Error::Kernel(
-                    KernelError::LogTailVersionsNotContiguous { .. }
-                ))
-            ));
+            let error = result.unwrap_err();
+            if log_tail_versions.windows(2).all(|pair| pair[0] < pair[1]) {
+                let Error::Delta(error) = error else {
+                    panic!("expected Delta error")
+                };
+                assert_eq!(
+                    error.condition(),
+                    DeltaErrorCondition::DeltaVersionsNotContiguous
+                );
+                assert_eq!(error.parameters()[0].value(), "1,3");
+                assert!(matches!(
+                    std::error::Error::source(&error)
+                        .and_then(|source| source.downcast_ref::<KernelError>()),
+                    Some(KernelError::LogTailVersionsNotContiguous { .. })
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    Error::Kernel(KernelError::LogTailVersionsNotContiguous { .. })
+                ));
+            }
 
             Ok(())
         }

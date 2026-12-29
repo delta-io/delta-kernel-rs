@@ -17,26 +17,13 @@ use serde::Deserialize;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadConfig {
     pub name: String,
-    pub parallel_scan: ParallelScan,
 }
 
 /// The built-in default read configs (a single serial config).
 pub fn default_read_configs() -> Vec<ReadConfig> {
     vec![ReadConfig {
         name: "serial".into(),
-        parallel_scan: ParallelScan::Disabled,
     }]
-}
-
-/// Scan parallelism configuration.
-///
-/// In registry JSON, disabled scans use the string `"disabled"`. Enabled scans use an object that
-/// specifies the thread count: `{ "enabled": { "numThreads": <n> } }`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub enum ParallelScan {
-    Disabled,
-    Enabled { num_threads: usize },
 }
 
 // === Registry ===
@@ -47,14 +34,13 @@ pub type RegistryResult<T> = Result<T, Box<dyn std::error::Error>>;
 /// Read harness configs keyed by table directory name and workload spec filename.
 ///
 /// For example, this entry runs `readMetadataLatest` against the table in the
-/// `10kAdds0CommitsSinceChkpt1V2Chkpt` directory once serially and once with two scan threads:
+/// `10kAdds0CommitsSinceChkpt1V2Chkpt` directory using the serial config:
 ///
 /// ```json
 /// {
 ///   "10kAdds0CommitsSinceChkpt1V2Chkpt": {
 ///     "readMetadataLatest": [
-///       { "name": "serial", "parallelScan": "disabled" },
-///       { "name": "parallel2", "parallelScan": { "enabled": { "numThreads": 2 } } }
+///       { "name": "serial" }
 ///     ]
 ///   }
 /// }
@@ -85,12 +71,7 @@ impl BenchRegistry {
     ///
     /// Returns an error when the workload's table directory has no valid registry key.
     pub fn read_configs(&self, workload: &Workload) -> RegistryResult<Vec<ReadConfig>> {
-        let table = workload.table_info.registry_table_key().ok_or_else(|| {
-            format!(
-                "could not derive a registry table key for workload '{}'",
-                workload.case_name
-            )
-        })?;
+        let table = registry_table_key(workload)?;
         Ok(self
             .lookup(table, &workload.case_name)
             .map_or_else(default_read_configs, ToOwned::to_owned))
@@ -117,12 +98,7 @@ impl BenchRegistry {
         }
 
         for workload in workloads {
-            let table = workload.table_info.registry_table_key().ok_or_else(|| {
-                format!(
-                    "could not derive a registry table key for workload '{}'",
-                    workload.case_name
-                )
-            })?;
+            let table = registry_table_key(workload)?;
             if self.lookup(table, &workload.case_name).is_some()
                 && let Spec::SnapshotConstruction(_) = &workload.spec
             {
@@ -157,11 +133,22 @@ impl BenchRegistry {
     }
 }
 
+fn registry_table_key(workload: &Workload) -> RegistryResult<&str> {
+    workload.table_info.registry_table_key().ok_or_else(|| {
+        format!(
+            "could not derive a registry table key for workload '{}'",
+            workload.case_name
+        )
+        .into()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use delta_kernel_workloads::models::{Spec, TableInfo, Workload};
+    use test_utils::assert_result_error_with_message;
 
     use super::*;
 
@@ -194,11 +181,21 @@ mod tests {
     const FULL_REGISTRY: &str = r#"{
         "v2": {
             "readMetadataLatest": [
-                { "name": "serial",    "parallelScan": "disabled" },
-                { "name": "parallel2", "parallelScan": { "enabled": { "numThreads": 2 } } }
+                { "name": "first" },
+                { "name": "second" }
             ]
         }
     }"#;
+
+    #[test]
+    fn checked_in_registry_registers_serial_scan() {
+        let registry = registry_from_str(include_str!("../bench-registry.json"));
+        let configs = registry
+            .lookup("10kAdds0CommitsSinceChkpt1V2Chkpt", "readMetadataLatest")
+            .unwrap();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].name, "serial");
+    }
 
     #[test]
     fn parses_full_registry() {
@@ -214,12 +211,7 @@ mod tests {
             .read_configs(&read_workload("v2", "readMetadataLatest"))
             .unwrap();
         let names: Vec<_> = configs.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, vec!["serial", "parallel2"]);
-        assert_eq!(configs[0].parallel_scan, ParallelScan::Disabled);
-        assert_eq!(
-            configs[1].parallel_scan,
-            ParallelScan::Enabled { num_threads: 2 }
-        );
+        assert_eq!(names, vec!["first", "second"]);
     }
 
     #[test]
@@ -241,8 +233,10 @@ mod tests {
         let mut workload = read_workload("v2", "readMetadataLatest");
         workload.table_info.table_info_dir.clear();
 
-        let error = registry.read_configs(&workload).unwrap_err().to_string();
-        assert!(error.contains("could not derive a registry table key"));
+        assert_result_error_with_message(
+            registry.read_configs(&workload),
+            "could not derive a registry table key",
+        );
     }
 
     #[test]
@@ -259,42 +253,30 @@ mod tests {
         let mut workload = read_workload("v2", "readMetadataLatest");
         workload.spec = serde_json::from_str(r#"{"type":"snapshotConstruction"}"#).unwrap();
 
-        let error = registry.validate(&[workload]).unwrap_err().to_string();
-        assert!(
-            error.contains("provides read configs for a snapshotConstruction workload"),
-            "got: {error}"
+        assert_result_error_with_message(
+            registry.validate(&[workload]),
+            "provides read configs for a snapshotConstruction workload",
         );
     }
 
     #[test]
     fn duplicate_config_names_error_at_validation() {
-        let json = r#"{
-            "t": { "readMetadataLatest": [
-                { "name": "dup", "parallelScan": "disabled" },
-                { "name": "dup", "parallelScan": "disabled" }
-            ] }
-        }"#;
+        let json = r#"{"t":{"readMetadataLatest":[{"name":"dup"},{"name":"dup"}]}}"#;
         let registry: BenchRegistry = serde_json::from_str(json).unwrap();
-        let err = registry.validate(&[]).unwrap_err().to_string();
-        assert!(err.contains("duplicate config names"), "got: {err}");
+        assert_result_error_with_message(registry.validate(&[]), "duplicate config names");
     }
 
     #[test]
     fn empty_config_list_errors_at_validation() {
-        // An explicit `[]` would expand to zero benchmarks, silently dropping the benchmark, so it
-        // is rejected at load rather than accepted like a missing key (which falls back to
-        // default).
-        let json = r#"{ "t": { "readMetadataLatest": [] } }"#;
+        let json = r#"{"t":{"readMetadataLatest":[]}}"#;
         let registry: BenchRegistry = serde_json::from_str(json).unwrap();
-        let err = registry.validate(&[]).unwrap_err().to_string();
-        assert!(err.contains("empty config list"), "got: {err}");
+        assert_result_error_with_message(registry.validate(&[]), "empty config list");
     }
 
     #[test]
-    fn malformed_entry_errors_at_load() {
-        // `parallelScn` is a typo, so the entry is not a valid read config.
+    fn unknown_config_field_errors_at_load() {
         let json = r#"{
-            "t": { "c": [ { "name": "x", "parallelScn": "disabled" } ] }
+            "t": { "c": [ { "name": "x", "unknownField": true } ] }
         }"#;
         assert!(serde_json::from_str::<BenchRegistry>(json).is_err());
     }
