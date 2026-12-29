@@ -185,6 +185,118 @@ jobs:
         if: startsWith(github.head_ref, 'release/') || startsWith(github.ref_name, 'release/')
         run: ./release.sh verify-changelog
 
+  omnigent-infra-changes:
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.filter.outputs.omnigent }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 2
+          sparse-checkout: .github/workflows
+          persist-credentials: false
+      - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3.0.2
+        id: filter
+        with:
+          token: ''
+          base: >-
+            ${{ github.event.merge_group.base_sha ||
+            (github.event_name == 'push' && github.ref) || '' }}
+          filters: |
+            omnigent:
+              - '.github/omnigent/**'
+              - '.github/workflows/ai-review.yml'
+              - '.github/workflows/ai-verdict.yml'
+              - '.github/workflows/build.yml'
+
+  omnigent-verdict-approve-smoke:
+    needs: omnigent-infra-changes
+    if: needs.omnigent-infra-changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          sparse-checkout: .github/omnigent
+          persist-credentials: false
+      - name: Test verdict on system Python with a sparse checkout
+        run: python3 -m unittest discover -s .github/omnigent/tests -p test_verdict_smoke.py
+
+  omnigent-verdict-verify-smoke:
+    needs: omnigent-infra-changes
+    if: needs.omnigent-infra-changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.0.0
+        with:
+          node-version: "22"
+      - name: Install AI reviewer CLIs
+        working-directory: .github/omnigent
+        run: npm ci
+      - name: Check the verifier CLI and package-free Python runtime
+        run: |
+          .github/omnigent/node_modules/.bin/claude --version
+          python3 -m unittest discover -s .github/omnigent/tests -p test_verdict_smoke.py
+
+  omnigent-review-install-smoke:
+    needs: omnigent-infra-changes
+    if: needs.omnigent-infra-changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      UV_INDEX_URL: https://pypi.org/simple
+      PIP_INDEX_URL: https://pypi.org/simple
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        with:
+          version: "0.13.9"
+          enable-cache: false
+      - name: Install Omnigent
+        run: |
+          uv venv .omnigent-venv --python 3.12
+          uv pip install \
+            --python .omnigent-venv/bin/python \
+            --require-hashes \
+            -r .github/omnigent/requirements-build.txt
+          uv pip install \
+            --python .omnigent-venv/bin/python \
+            --require-hashes \
+            --no-build-isolation \
+            -r .github/omnigent/requirements.txt
+      - name: Check reviewer runtime imports
+        env:
+          PYTHONPATH: ${{ github.workspace }}/.github/omnigent
+        run: |
+          .omnigent-venv/bin/python - <<'PY'
+          import omnigent.cli
+          import prepare_reviewer
+          import review_scope
+          import finding_publication
+          import review_metrics
+          import review_events
+
+          assert review_events.roles()
+          PY
+
   ai-review-config:
     runs-on: ubuntu-latest
     steps:
