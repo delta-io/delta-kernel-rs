@@ -13,7 +13,7 @@ use crate::{KernelError, KernelResult};
 
 pub(super) struct StructVisitor<'a, T: TryFromStructRows> {
     pub(super) map_row_error: fn(KernelError) -> KernelError,
-    pub(super) nulls: &'a mut dyn FnMut(&ColumnName) -> KernelResult<Vec<bool>>,
+    pub(super) nulls: &'a dyn Fn(&ColumnName) -> KernelResult<Vec<bool>>,
     pub(super) state: &'a mut T::State,
 }
 
@@ -51,7 +51,7 @@ enum FieldReader<'a> {
 }
 
 fn read_fields<'a>(
-    read_nulls: &mut dyn FnMut(&ColumnName) -> KernelResult<Vec<bool>>,
+    read_nulls: &dyn Fn(&ColumnName) -> KernelResult<Vec<bool>>,
     schema: &'a StructType,
     path: &mut ColumnName,
     getters: &mut impl Iterator<Item = &'a dyn GetData<'a>>,
