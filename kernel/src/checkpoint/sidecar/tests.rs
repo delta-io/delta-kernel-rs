@@ -252,6 +252,7 @@ fn read_tags(action: &StructArray, row: usize) -> HashMap<String, Option<String>
 #[case::file_overflow(false, i64::MAX as u64, 1, 123, true, Some("sidecar action count"))]
 #[case::hint_size(false, i64::MAX as u64 - 2, 2, 123, true, Some("_last_checkpoint action count"))]
 #[case::size_sum_overflow(true, 3, 2, u64::MAX, true, Some("sidecar sizes sum overflowed"))]
+#[case::root_bytes(false, 3, 2, i64::MAX as u64, true, Some("checkpoint size overflowed"))]
 #[case::tag_overflow(false, 3, 2, i64::MAX as u64 + 1, true, Some("sidecarSizeInBytes exceeds"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_totals_include_inherited_sidecars(
@@ -323,11 +324,19 @@ async fn checkpoint_totals_include_inherited_sidecars(
     // When: the writer combines inherited and newly written references.
     let result = writer.write_checkpoint_root(&engine, schema, parts, Some(reused), &metrics);
     if let Some(message) = expected_error {
-        // Then: incompatible schemas and overflowing counts or sizes fail before publication.
+        // Then: only the final byte total depends on the size of the written root.
         assert_result_error_with_message(result, message);
         let root = Path::from_url_path(writer.checkpoint_path()?.path()).unwrap();
+        if inherited_bytes == i64::MAX as u64 {
+            assert!(store.head(&root).await?.size > 0);
+        } else {
+            assert!(matches!(
+                store.head(&root).await,
+                Err(crate::object_store::Error::NotFound { .. })
+            ));
+        }
         assert!(matches!(
-            store.head(&root).await,
+            store.head(&Path::from("_delta_log/_last_checkpoint")).await,
             Err(crate::object_store::Error::NotFound { .. })
         ));
         return Ok(());
