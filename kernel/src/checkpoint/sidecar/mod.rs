@@ -142,6 +142,9 @@ impl NonNullRowsPicker {
 ///   - `[add: null, remove: null, protocol: <prot>, metadata: null, txn: null]`
 ///   - `[add: null, remove: null, protocol: null, metadata: <meta>, txn: null]`
 pub(super) struct SidecarSplitter {
+    /// Schema of the `add` and `remove` columns written to each sidecar file.
+    /// The root writer reuses it for the optional `sidecarFileSchema` tag.
+    sidecar_file_schema: SchemaRef,
     checkpoint_data_iter: ActionReconciliationIterator,
     /// Projects to add/remove columns and filters out rows where both are null.
     file_actions_picker: NonNullRowsPicker,
@@ -182,21 +185,21 @@ impl SidecarSplitter {
                 "Checkpoint data schema '{REMOVE_NAME}' field must be nullable"
             )));
         }
-        let sidecar_output_schema = Arc::new(try_schema! {
+        let sidecar_file_schema = Arc::new(try_schema! {
             (add_field),
             (remove_field),
         }?);
 
-        // Sidecar projector: select only add/remove columns.
+        // Keep only the `add` and `remove` columns for the sidecar file.
         let file_action_projector = eval_handler.new_expression_evaluator(
             checkpoint_data_schema.clone(),
             Arc::new(Expression::struct_from([col!(ADD_NAME), col!(REMOVE_NAME)])),
-            sidecar_output_schema.clone().into(),
+            sidecar_file_schema.clone().into(),
         )?;
 
         // Filters out rows where both add and remove are null.
         let file_actions_null_row_filter = eval_handler.new_predicate_evaluator(
-            sidecar_output_schema,
+            sidecar_file_schema.clone(),
             Arc::new(Predicate::or(
                 col!(ADD_NAME).is_not_null(),
                 col!(REMOVE_NAME).is_not_null(),
@@ -227,6 +230,7 @@ impl SidecarSplitter {
         };
 
         Ok(Self {
+            sidecar_file_schema,
             checkpoint_data_iter: checkpoint_data_iterator,
             file_actions_picker: NonNullRowsPicker {
                 transform: file_action_projector,
@@ -264,9 +268,9 @@ impl SidecarSplitter {
         self.exhausted
     }
 
-    /// Consume the splitter and return the buffered non-file-action batches.
-    pub(super) fn into_non_file_batches(self) -> Vec<Box<dyn EngineData>> {
-        self.non_file_action_batches
+    /// Returns the schema used for file actions and the non-file batches buffered for the root.
+    pub(super) fn into_parts(self) -> (SchemaRef, Vec<Box<dyn EngineData>>) {
+        (self.sidecar_file_schema, self.non_file_action_batches)
     }
 
     /// Pull the next batch from the inner iterator, split it into file-action and non-file-action

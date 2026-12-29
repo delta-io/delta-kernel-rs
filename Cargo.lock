@@ -3032,6 +3032,7 @@ dependencies = [
  "delta_kernel",
  "delta_kernel_default_engine",
  "dhat",
+ "peak_alloc",
  "rayon",
  "serde_json",
  "tempfile",

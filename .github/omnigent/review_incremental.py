@@ -3,8 +3,8 @@
 The workflow supplies PR metadata, bot review history and the complete PR change patch. This
 module finds the newest completed, trusted review's base/head marker and checks the GitHub
 comparison from that head to the current head. Small, linear updates use that comparison;
-missing evidence, changed bases, rewritten history and broad or contract-changing edits use the
-complete patch. Callers can also force a full review after a redesign.
+missing evidence, changed merge bases, rewritten history and broad or contract-changing edits use
+the complete patch. Callers can also force a full review after a redesign.
 
 Selection returns a patch and scope instructions without replacing the complete publication
 patch. The publisher stamps the main Conversation comment with the workflow revisions
@@ -30,6 +30,7 @@ from review_history import (
     _review_nodes,
 )
 from review_publish import BOT_MARKER, REVISION_MARKER
+from review_scope import merge_base_problem, review_merge_base
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -136,7 +137,7 @@ _MAX_INCREMENTAL_LINES = 500
 FULL_REASONS = {
     "explicit_full": "explicit full review requested",
     "no_baseline": "no complete trusted review baseline",
-    "base_changed": "the target base changed",
+    "merge_base_changed": "the review merge base changed",
     "unverified_ancestry": "the reviewed head is not a verified ancestor",
     "nonlinear_history": "the update has merge commits or incomplete commit ancestry",
     "incomplete_files": "the comparison file list is unavailable or may be truncated",
@@ -193,8 +194,17 @@ def select_review_diff(
     if entry is None:
         return full("no_baseline")
     previous_base, previous_head, previous_meta, previous_body = entry
+    fetch = compare or _compare
     if previous_base != base:
-        return full("base_changed")
+        def comparison_json(tip, revision):
+            return fetch(repository, tip, revision, False)
+
+        problem = merge_base_problem(
+            review_merge_base(previous_base, previous_head, comparison_json),
+            review_merge_base(base, head, comparison_json),
+        )
+        if problem:
+            return full(problem)
     if previous_head == head:
         if metadata_hash and previous_meta.get("metadata_hash") == metadata_hash:
             return ReviewSelection(
@@ -210,7 +220,6 @@ def select_review_diff(
             "description for material inaccuracies. Do not rediscover unchanged code issues.",
             previous_head,
         )
-    fetch = compare or _compare
     try:
         comparison = fetch(repository, previous_head, head, False)
         if (
@@ -247,7 +256,7 @@ def select_review_diff(
     return ReviewSelection(
         "incremental", "eligible_update", diff,
         (
-            f"Incremental review ({previous_head}..{head}); the PR base remains {base}. "
+            f"Incremental review ({previous_head}..{head}); current review base {base}. "
             "Focus new findings on this update and regressions in its affected callers and dependencies. "
             "Verify prior fixes using current source and review history. Unchanged code is available "
             "through the read-only source tools. Expand source inspection when a changed contract "

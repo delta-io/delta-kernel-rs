@@ -34,57 +34,28 @@ struct CheckpointParts {
     iter_state: Arc<ActionReconciliationIteratorState>,
 }
 
-/// Test helper: generates sidecar parquet files using the [`SidecarSplitter`] +
-/// [`SingleSidecarDataIterator`] pipeline. Writes real parquet files to storage via
-/// `engine.parquet_handler().write_parquet_file()` with names `sidecar_1.parquet`,
-/// `sidecar_2.parquet`, etc. Does NOT write the main checkpoint or `_last_checkpoint`.
+/// Writes sidecars and returns the batches buffered for the checkpoint root.
 fn generate_checkpoint_parts(
     writer: &CheckpointWriter,
     engine: &dyn Engine,
     file_actions_per_sidecar_hint: usize,
 ) -> KernelResult<CheckpointParts> {
-    let (data_iter, output_schema) =
-        writer.checkpoint_data_with_schema(engine, Default::default())?;
-    let iter_state = data_iter.state();
-
-    let splitter = SidecarSplitter::new_mut_shared(
+    let (data_iter, schema) = writer.sidecar_checkpoint_data(engine, Default::default())?;
+    let parts = writer.write_sidecars(
+        engine,
+        file_actions_per_sidecar_hint,
         data_iter,
-        engine.evaluation_handler().as_ref(),
-        output_schema,
-        Default::default(),
+        schema,
+        &Default::default(),
     )?;
-
-    let sidecars_base = writer.snapshot.log_segment().log_root.join("_sidecars/")?;
-    let mut sidecar_files = Vec::new();
-    let mut sidecar_index = 1usize;
-    loop {
-        let mut single_sidecar_iter =
-            SingleSidecarDataIterator::new(splitter.clone(), file_actions_per_sidecar_hint)?
-                .peekable();
-        if single_sidecar_iter.peek().is_some() {
-            let sidecar_url = sidecars_base.join(&format!("sidecar_{sidecar_index}.parquet"))?;
-            engine
-                .parquet_handler()
-                .write_parquet_file(sidecar_url.clone(), Box::new(single_sidecar_iter))?;
-            sidecar_files.push(sidecar_url);
-            sidecar_index += 1;
-        }
-
-        if splitter.lock().expect("splitter lock").is_exhausted() {
-            break;
-        }
-    }
-
-    let non_file_batches = Arc::into_inner(splitter)
-        .expect("splitter Arc should have no other references")
-        .into_inner()
-        .expect("splitter Mutex should not be poisoned")
-        .into_non_file_batches();
-
     Ok(CheckpointParts {
-        sidecar_files,
-        non_file_batches,
-        iter_state,
+        sidecar_files: parts
+            .sidecar_metadata
+            .into_iter()
+            .map(|(_, meta)| meta.location)
+            .collect(),
+        non_file_batches: parts.non_file_action_batches,
+        iter_state: parts.iter_state,
     })
 }
 
@@ -92,7 +63,6 @@ struct ExpectedNonFileContent<'a> {
     reader_version: i32,
     writer_version: i32,
     table_name: &'a str,
-    checkpoint_version: i64,
 }
 
 /// Reads sidecar parquet files from storage and returns all record batches.
@@ -178,16 +148,17 @@ fn struct_field_string<'a>(s: &'a StructArray, field: &str, row: usize) -> &'a s
 }
 
 /// Inspects non-file-action batches and verifies:
-/// - Counts of protocol, metadata, and checkpointMetadata rows
+/// - Counts of protocol and table metadata rows
 /// - Protocol has the expected minReaderVersion/minWriterVersion
 /// - Metadata has the expected table name
-/// - CheckpointMetadata has the expected version
-/// - add/remove columns are null in every row
+/// - add, remove and checkpointMetadata columns are null in every row
+///
+/// The root writer adds checkpointMetadata after writing the sidecars, so we check its
+/// contents in the completed checkpoint.
 fn verify_non_file_batches(batches: &[Box<dyn EngineData>], expected: &ExpectedNonFileContent<'_>) {
     assert!(!batches.is_empty(), "non-file batches should not be empty");
     let mut protocol_count = 0usize;
     let mut metadata_count = 0usize;
-    let mut checkpoint_metadata_count = 0usize;
     for batch in batches {
         let arrow = batch
             .as_ref()
@@ -230,19 +201,12 @@ fn verify_non_file_batches(batches: &[Box<dyn EngineData>], expected: &ExpectedN
                 );
             }
 
-            if let Some(col) = rb.column_by_name("checkpointMetadata")
-                && col.is_valid(row)
-            {
-                has_non_file_action = true;
-                checkpoint_metadata_count += 1;
-                let cs = col.as_struct();
-                let version = struct_field_value::<Int64Type>(cs, "version", row);
-                assert_eq!(
-                    version, expected.checkpoint_version,
-                    "checkpointMetadata version mismatch"
+            if let Some(col) = rb.column_by_name("checkpointMetadata") {
+                assert!(
+                    col.is_null(row),
+                    "unexpected checkpointMetadata in splitter output"
                 );
             }
-
             if let Some(add_col) = rb.column_by_name("add") {
                 assert!(
                     !add_col.is_valid(row),
@@ -264,10 +228,6 @@ fn verify_non_file_batches(batches: &[Box<dyn EngineData>], expected: &ExpectedN
     }
     assert_eq!(protocol_count, 1, "expected exactly 1 protocol action");
     assert_eq!(metadata_count, 1, "expected exactly 1 metadata action");
-    assert_eq!(
-        checkpoint_metadata_count, 1,
-        "expected exactly 1 checkpointMetadata action"
-    );
 }
 
 /// V2 table with 3 adds + 1 remove, single sidecar.
@@ -315,14 +275,13 @@ async fn test_generate_sidecars_single_sidecar() -> Result<()> {
             reader_version: 3,
             writer_version: 7,
             table_name: "test-table",
-            checkpoint_version: 2,
         },
     );
 
     assert!(result.iter_state.is_exhausted());
 
-    // 1 protocol + 1 metadata + 2 adds (file1 removed) + 1 remove + 1 checkpointMetadata = 6
-    assert_eq!(result.iter_state.actions_count(), 6);
+    // 1 protocol + 1 metadata + 2 adds (file1 removed) + 1 remove = 5
+    assert_eq!(result.iter_state.actions_count(), 5);
 
     let batches = read_sidecar_batches(&store, &result.sidecar_files).await;
     let (adds, removes) = collect_file_action_paths(&batches);
@@ -386,8 +345,7 @@ async fn test_generate_sidecars_multiple_chunks() -> Result<()> {
     // hint=3: with DefaultEngine, each commit is one batch. Reconciliation replays
     // in reverse: commit 3 (1 add), commit 2 (2 adds + 1 remove = 3 file rows),
     // commit 1 (2 adds + 1 remove = 3 file rows, file0a add reconciled out of commit 0),
-    // commit 0 (1 add [file0a,file0b reconciled away] + protocol + metadata),
-    // checkpointMetadata (1 row).
+    // commit 0 (1 add [file0a,file0b reconciled away] + protocol + metadata).
     //
     // Sidecar 1: commit 3 (1) + commit 2 (3) = 4 file action rows (hint exceeded)
     // Sidecar 2: commit 1 (3) = 3 file action rows (hint reached)
@@ -397,14 +355,13 @@ async fn test_generate_sidecars_multiple_chunks() -> Result<()> {
     assert!(result.iter_state.is_exhausted());
 
     let total_non_file_rows: usize = result.non_file_batches.iter().map(|b| b.len()).sum();
-    assert_eq!(total_non_file_rows, 3); // 1 protocol + 1 metadata + 1 checkpointMetadata
+    assert_eq!(total_non_file_rows, 2); // 1 protocol + 1 metadata
     verify_non_file_batches(
         &result.non_file_batches,
         &ExpectedNonFileContent {
             reader_version: 3,
             writer_version: 7,
             table_name: "test-table",
-            checkpoint_version: 3,
         },
     );
 
@@ -553,7 +510,7 @@ async fn test_generate_sidecars_stats_and_partition_values() -> Result<()> {
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
 
-    let (data_iter, schema) = writer.checkpoint_data_with_schema(&engine, Default::default())?;
+    let (data_iter, schema) = writer.sidecar_checkpoint_data(&engine, Default::default())?;
     let mut all_batches = Vec::new();
     for batch_result in data_iter {
         let batch = batch_result?;
@@ -646,34 +603,15 @@ async fn test_splitter_no_file_actions() -> Result<()> {
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
 
-    let (data_iter, output_schema) =
-        writer.checkpoint_data_with_schema(&engine, Default::default())?;
-
-    let splitter = SidecarSplitter::new_mut_shared(
-        data_iter,
-        engine.evaluation_handler().as_ref(),
-        output_schema,
-        Default::default(),
-    )?;
-
-    let iter = SingleSidecarDataIterator::new(splitter.clone(), usize::MAX)?;
-    let total_file_rows: usize = iter.map(|batch| batch.unwrap().len()).sum();
-    assert_eq!(total_file_rows, 0, "should have no file-action rows");
-
-    assert!(splitter.lock().expect("splitter lock").is_exhausted());
-
-    let non_file_batches = Arc::into_inner(splitter)
-        .expect("splitter Arc should have no other references")
-        .into_inner()
-        .expect("splitter Mutex should not be poisoned")
-        .into_non_file_batches();
+    let result = generate_checkpoint_parts(&writer, &engine, usize::MAX)?;
+    assert!(result.sidecar_files.is_empty());
+    assert!(result.iter_state.is_exhausted());
     verify_non_file_batches(
-        &non_file_batches,
+        &result.non_file_batches,
         &ExpectedNonFileContent {
             reader_version: 3,
             writer_version: 7,
             table_name: "test-table",
-            checkpoint_version: 0,
         },
     );
 
