@@ -163,13 +163,19 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          perm="$(gh api "repos/${REPO}/collaborators/${AUTH_SUBJECT}/permission" \
-            --jq '.permission' 2>/dev/null || echo none)"
+          if perm="$(gh api "repos/${REPO}/collaborators/${AUTH_SUBJECT}/permission" \
+            --jq '.permission' 2>/dev/null)"; then
+            lookup_ok=true
+          else
+            perm=none
+            lookup_ok=false
+          fi
           case "$perm" in
             admin|maintain|write) has_write=true ;;
             *) has_write=false ;;
           esac
           echo "has_write=$has_write" >> "$GITHUB_OUTPUT"
+          echo "lookup_ok=$lookup_ok" >> "$GITHUB_OUTPUT"
 
       - name: Check trigger subject is authorized
         id: access
@@ -220,6 +226,34 @@ jobs:
           set -euo pipefail
           gh api --method POST "repos/$REPO/issues/comments/$COMMENT_ID/reactions" \
             -f content=eyes --silent
+
+      - name: Notify skipped unauthorized PR
+        id: skip_notice
+        continue-on-error: true
+        if: >-
+          github.event_name == 'pull_request_target' &&
+          steps.trigger.outputs.skip != 'true' &&
+          steps.permission.outputs.lookup_ok == 'true' &&
+          steps.access.outputs.allowed != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.trigger.outputs.pr_number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          marker='<!-- ai-review-skipped-auth -->'
+          existing="$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.user.type == "Bot") | .body')"
+          if grep -qF -- "$marker" <<< "$existing"; then
+            exit 0
+          fi
+          body="$(printf '%s\n%s %s' \
+            "$marker" \
+            'Automated AI review was skipped because the PR author is not authorized to trigger automated reviews.' \
+            'A maintainer can run it by commenting `/review`.')"
+          jq -n --arg body "$body" '{body: $body}' | \
+            gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" \
+              --input - --silent
 
   review:
     name: "[non blocking] AI PR Review"
