@@ -942,7 +942,7 @@ fn sidecar_hint_handles_null_metadata_maps() -> KernelResult<()> {
 
     // WHEN: The writer collects the root's non-file actions.
     let metadata = CheckpointMetadata::new(0, None);
-    let actions = super::hint::non_file_actions(&[batch], &metadata)?.unwrap();
+    let actions = LastCheckpointHint::collect_non_file_actions(&[batch], &metadata)?.unwrap();
 
     // THEN: The hint uses the same map defaults and null handling as metadata replay.
     row["metaData"]["format"]["options"] = json!({});

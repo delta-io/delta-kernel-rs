@@ -140,7 +140,6 @@ use crate::{
 };
 
 pub(crate) mod collation_stats;
-mod hint;
 mod info;
 pub(crate) mod metrics;
 #[cfg(feature = "declarative-plans")]
@@ -787,8 +786,10 @@ impl CheckpointWriter {
             sidecar_sizes_sum,
             sidecar_schema_tag(&sidecar_file_schema)?,
         )?;
-        let non_file_actions =
-            hint::non_file_actions(&non_file_action_batches, &checkpoint_metadata)?;
+        let non_file_actions = LastCheckpointHint::collect_non_file_actions(
+            &non_file_action_batches,
+            &checkpoint_metadata,
+        )?;
         let metadata =
             Self::create_checkpoint_metadata_batch(engine, &output_schema, checkpoint_metadata)?;
         non_file_action_batches.push(metadata.filtered_data.apply_selection_vector()?);
@@ -798,7 +799,7 @@ impl CheckpointWriter {
         // <size>, modificationTime: <time>, tags: null }`, with all other action columns
         // left null.
         let sidecar_batch = create_sidecar_action_batch(engine, &output_schema, &sidecar_metadata)?;
-        let sidecar_files = hint::sidecar_files(sidecar_batch.as_deref())?;
+        let sidecar_files = LastCheckpointHint::collect_sidecars(sidecar_batch.as_deref())?;
 
         // Write main checkpoint file: non-file actions + sidecar references
         let root = self.classic_checkpoint_path()?;
@@ -823,8 +824,12 @@ impl CheckpointWriter {
             sidecar_metadata.len() as u64,
             metadata.actions_count,
         )?;
-        info.last_checkpoint_stats.hint =
-            Some(hint::build(&info, root, sidecar_files, non_file_actions)?);
+        info.last_checkpoint_stats.hint = Some(LastCheckpointHint::from_v2_checkpoint(
+            &info,
+            root,
+            sidecar_files,
+            non_file_actions,
+        )?);
         Ok(info)
     }
 

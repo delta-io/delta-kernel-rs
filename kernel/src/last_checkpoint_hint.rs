@@ -1,7 +1,7 @@
 //! Utilities for reading and constructing portable `_last_checkpoint` metadata.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use delta_kernel_derive::internal_api;
 use serde::{Deserialize, Serialize};
@@ -10,14 +10,21 @@ use url::Url;
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::CheckpointAction;
-use crate::actions::{
-    CheckpointMetadata, DomainMetadata, Metadata, Protocol, SetTransaction, Sidecar,
+use crate::actions::visitors::{
+    DomainMetadataVisitor, SetTransactionVisitor, SidecarVisitor, visit_metadata_at,
+    visit_protocol_at,
 };
+use crate::actions::{
+    CheckpointMetadata, DOMAIN_METADATA_FIELD, DomainMetadata, METADATA_FIELD, Metadata,
+    PROTOCOL_FIELD, Protocol, SET_TRANSACTION_FIELD, SetTransaction, Sidecar,
+};
+use crate::checkpoint::WrittenCheckpointInfo;
+use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::metrics::events::LAST_CHECKPOINT_READ_SPAN;
 use crate::metrics::{LastCheckpointReadOutcome, SnapshotLoadMetricContext};
 use crate::path::{CheckpointInstance, LogPathFileType, ParsedLogPath};
-use crate::schema::SchemaRef;
-use crate::{FileMeta, KernelError, KernelResult, StorageHandler, Version};
+use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, ToSchema, schema};
+use crate::{EngineData, FileMeta, KernelError, KernelResult, StorageHandler, Version};
 
 /// Name of the _last_checkpoint file that provides metadata about the last checkpoint
 /// created for the table. This file is used as a hint for the engine to quickly locate
@@ -28,8 +35,8 @@ const LAST_CHECKPOINT_FILE_NAME: &str = "_last_checkpoint";
 /// Delta-Spark defaults for `lastCheckpoint.{sidecars,nonFileActions}.threshold` (both 30), which
 /// drop the whole field by count when it exceeds the cap:
 /// <https://github.com/delta-io/delta/blob/83002ef0bfdae90914edbcb0cae23dae5a9b9af5/spark/src/main/scala/org/apache/spark/sql/delta/sources/DeltaSQLConf.scala#L1431-L1461>
-pub(crate) const LAST_CHECKPOINT_SIDECARS_THRESHOLD: usize = 30;
-pub(crate) const LAST_CHECKPOINT_NON_FILE_ACTIONS_THRESHOLD: usize = 30;
+const LAST_CHECKPOINT_SIDECARS_THRESHOLD: usize = 30;
+const LAST_CHECKPOINT_NON_FILE_ACTIONS_THRESHOLD: usize = 30;
 
 /// Portable checkpoint metadata matching the fields of `_last_checkpoint`.
 // Note: Schema can not be derived because the checkpoint schema is only known at runtime.
@@ -271,6 +278,75 @@ impl LastCheckpointHint {
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn v2_checkpoint(&self) -> Option<&LastCheckpointV2> {
         self.v2_checkpoint.as_ref()
+    }
+
+    pub(crate) fn from_v2_checkpoint(
+        info: &WrittenCheckpointInfo,
+        root: ParsedLogPath<Url>,
+        sidecar_files: Option<Vec<Sidecar>>,
+        non_file_actions: Option<Vec<HintAction>>,
+    ) -> KernelResult<Self> {
+        let stats = &info.last_checkpoint_stats;
+        let v2 = LastCheckpointV2::from_parts(
+            root.filename,
+            Some(info.file_meta.size_as_i64()?),
+            Some(info.file_meta.last_modified),
+            sidecar_files,
+            non_file_actions,
+        );
+        Self::from_parts(
+            root.version,
+            stats.num_actions,
+            None, /* parts */
+            Some(stats.size_in_bytes),
+            Some(stats.num_of_add_files),
+            None, /* checkpoint_schema */
+            None, /* checksum */
+            None, /* tags */
+            Some(v2),
+        )
+    }
+
+    pub(crate) fn collect_sidecars(
+        batch: Option<&dyn EngineData>,
+    ) -> KernelResult<Option<Vec<Sidecar>>> {
+        let Some(batch) = batch else {
+            return Ok(Some(Vec::new()));
+        };
+        if batch.len() > LAST_CHECKPOINT_SIDECARS_THRESHOLD {
+            return Ok(None);
+        }
+        let mut visitor = SidecarVisitor::default();
+        visitor.visit_rows_of(batch)?;
+        if visitor.sidecars.len() != batch.len() {
+            return Err(KernelError::internal_error(
+                "missing sidecar path in checkpoint root",
+            ));
+        }
+        Ok(Some(visitor.sidecars))
+    }
+
+    pub(crate) fn collect_non_file_actions(
+        batches: &[Box<dyn EngineData>],
+        checkpoint_metadata: &CheckpointMetadata,
+    ) -> KernelResult<Option<Vec<HintAction>>> {
+        // Count the final checkpointMetadata row before materializing any of the buffered batches.
+        let count = batches
+            .iter()
+            .fold(1usize, |n, batch| n.saturating_add(batch.len()));
+        if count > LAST_CHECKPOINT_NON_FILE_ACTIONS_THRESHOLD {
+            return Ok(None);
+        }
+        let mut visitor = NonFileActionVisitor {
+            actions: Vec::with_capacity(count),
+        };
+        for batch in batches {
+            visitor.visit_rows_of(batch.as_ref())?;
+        }
+        visitor
+            .actions
+            .push(HintAction::CheckpointMetadata(checkpoint_metadata.clone()));
+        Ok(Some(visitor.actions))
     }
 
     /// Reconstructs a checkpoint hint from its serialized fields, dropping oversized sidecar and
@@ -579,6 +655,57 @@ impl LastCheckpointV2 {
             sidecar_files,
             non_file_actions,
         }
+    }
+}
+
+/// Visit the reconciled rows in root order. The log visitors handle null metadata maps and
+/// preserve optional fields without converting the whole sparse checkpoint schema to JSON.
+struct NonFileActionVisitor {
+    actions: Vec<HintAction>,
+}
+
+impl RowVisitor for NonFileActionVisitor {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        static LEAVES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+            schema! {
+                (&PROTOCOL_FIELD),
+                (&METADATA_FIELD),
+                (&SET_TRANSACTION_FIELD),
+                (&DOMAIN_METADATA_FIELD),
+            }
+            .leaves(None)
+        });
+        LEAVES.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        if getters.len() != self.selected_column_names_and_types().0.len() {
+            return Err(KernelError::internal_error(
+                "wrong number of non-file action getters",
+            ));
+        }
+        let (protocol, rest) = getters.split_at(Protocol::leaf_columns().as_ref().0.len());
+        let (metadata, rest) = rest.split_at(Metadata::leaf_columns().as_ref().0.len());
+        let (txn, domain) = rest.split_at(SetTransaction::leaf_columns().as_ref().0.len());
+        for row in 0..row_count {
+            let action = if let Some(p) = visit_protocol_at(row, protocol)? {
+                HintAction::Protocol(p)
+            } else if let Some(m) = visit_metadata_at(row, metadata)? {
+                HintAction::Metadata(m)
+            } else if let Some(app_id) = txn[0].get_opt(row, "txn.appId")? {
+                HintAction::Txn(SetTransactionVisitor::visit_txn(row, app_id, txn)?)
+            } else if let Some(name) = domain[0].get_opt(row, "domainMetadata.domain")? {
+                HintAction::DomainMetadata(DomainMetadataVisitor::visit_domain_metadata(
+                    row, name, domain,
+                )?)
+            } else {
+                return Err(KernelError::internal_error(
+                    "unrecognized non-file checkpoint action",
+                ));
+            };
+            self.actions.push(action);
+        }
+        Ok(())
     }
 }
 
