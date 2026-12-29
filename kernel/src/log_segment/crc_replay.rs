@@ -110,8 +110,8 @@ impl LogSegment {
 
     /// Pick the latest CRC to use as an advance base: this segment's on-disk CRC or
     /// `in_memory_base`, whichever is newer, falling back to `in_memory_base` on a failed on-disk
-    /// read, except cancellation. Drops a base below the checkpoint; returns None when no candidate
-    /// remains.
+    /// read, except cancellation. Drops a base below the checkpoint or, without a checkpoint,
+    /// too old to advance from the listed commits. Returns None when no candidate remains.
     pub(crate) fn pick_latest_base_crc(
         &self,
         engine: &dyn Engine,
@@ -127,14 +127,19 @@ impl LogSegment {
             .map(|file| read_crc_file_or_none(engine, file, context))
             .transpose()?
             .flatten();
-        Ok(disk_crc.or_else(|| in_memory_base.cloned()).filter(|crc| {
-            self.checkpoint_version
-                .is_none_or(|ckpt| crc.version >= ckpt)
-        }))
+        let min_version = self.checkpoint_version.or_else(|| {
+            self.listed
+                .ascending_commit_files
+                .first()
+                .map(|commit| commit.version.saturating_sub(1))
+        });
+        Ok(disk_crc
+            .or_else(|| in_memory_base.cloned())
+            .filter(|crc| min_version.is_none_or(|min| crc.version >= min)))
     }
 
-    /// Read this segment's latest on-disk CRC (`latest_crc_file`), at whatever version it sits.
-    /// Returns None when there is no CRC file or a non-cancellation read failure. The CRC may be
+    /// Read this segment's latest usable on-disk CRC (`latest_crc_file`).
+    /// Returns None when there is no usable CRC or a non-cancellation read failure. The CRC may be
     /// stale (older than `end_version`).
     pub(crate) fn read_latest_crc(
         &self,
