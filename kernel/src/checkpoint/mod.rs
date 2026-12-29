@@ -792,7 +792,7 @@ impl CheckpointWriter {
         let (inherited_adds, inherited_removes) = if let Some(inherited) = inherited {
             if inherited.sidecar_file_schema != sidecar_file_schema {
                 return Err(KernelError::checkpoint_write(
-                    "inherited sidecar schema differs from the checkpoint output schema",
+                    "inherited sidecar schema differs from the target sidecar file schema",
                 ));
             }
             references.extend(inherited.references);
@@ -829,9 +829,9 @@ impl CheckpointWriter {
             Self::create_checkpoint_metadata_batch(engine, &output_schema, checkpoint_metadata)?;
         non_file_action_batches.push(metadata.filtered_data.apply_selection_vector()?);
 
-        // Reconciliation counted the new file actions and the buffered non-file actions.
-        // Include the inherited file actions as well as one root row per sidecar. Check the
-        // counts before publishing the root. Its byte size is only known after the write.
+        // These partial stats include all sidecar bytes and root rows, but only the new file
+        // actions. Count inherited actions before publishing the root. We can add the root's
+        // byte size only after writing it.
         let reconciled =
             LastCheckpointHintStats::from_reconciliation_state_with_checkpoint_metadata(
                 take_reconciliation_state(iter_state)?,
@@ -874,8 +874,14 @@ impl CheckpointWriter {
         let file_meta = verify_written_file(engine, &checkpoint_path, main_size, metrics)?;
         let size_in_bytes = reconciled
             .size_in_bytes
-            .checked_add(file_meta.size_as_i64()?)
-            .ok_or_else(|| KernelError::checkpoint_write("checkpoint size overflowed i64"))?;
+            .checked_add_unsigned(file_meta.size)
+            .ok_or_else(|| {
+                KernelError::checkpoint_write(format!(
+                    "checkpoint size overflowed i64 after writing the root: \
+                     sidecars={sidecar_sizes_sum} + root={}",
+                    file_meta.size
+                ))
+            })?;
         Ok(WrittenCheckpointInfo {
             file_meta,
             last_checkpoint_stats: LastCheckpointHintStats {
@@ -1057,7 +1063,9 @@ fn write_single_sidecar(
 
 /// References and aggregate file counts from a base checkpoint whose sidecars can all be reused.
 struct InheritedSidecars {
-    /// The caller supplies the base checkpoint's parsed `sidecarFileSchema` tag.
+    /// The schema used to write the inherited files, parsed from the base checkpoint's
+    /// `sidecarFileSchema` tag. If the tag is missing, decline reuse. Substituting the target
+    /// schema would bypass the compatibility check.
     sidecar_file_schema: SchemaRef,
     references: Vec<SidecarReference>,
     num_adds: u64,

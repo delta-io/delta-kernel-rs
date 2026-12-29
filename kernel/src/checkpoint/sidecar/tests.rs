@@ -26,7 +26,7 @@ use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
 use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use crate::schema::{DataType, StructType, schema, schema_ref};
-use crate::unit_test_utils::{Action, assert_result_error_with_message};
+use crate::unit_test_utils::Action;
 use crate::{Engine, EngineData, FileMeta, KernelError, KernelResult, Result, Snapshot};
 
 struct CheckpointParts {
@@ -254,7 +254,14 @@ const MAX_I64: u64 = i64::MAX as u64;
 #[case::add_overflow(true, u64::MAX, 2, 123, true, Some(("Add count overflowed", false)))]
 #[case::remove_overflow(true, 3, u64::MAX, 123, true, Some(("Remove count overflowed", false)))]
 #[case::file_overflow(false, MAX_I64, 1, 123, true, Some(("sidecar action count", false)))]
-#[case::hint_size(false, MAX_I64 - 2, 2, 123, true, Some(("_last_checkpoint action count", false)))]
+#[case::hint_action_count_overflow(
+    false,
+    MAX_I64 - 2,
+    2,
+    123,
+    true,
+    Some(("_last_checkpoint action count", false))
+)]
 #[case::sum_overflow(true, 3, 2, u64::MAX, true, Some(("sidecar sizes sum overflowed", false)))]
 #[case::root_bytes(false, 3, 2, MAX_I64, true, Some(("checkpoint size overflowed", true)))]
 #[case::tag_overflow(false, 3, 2, MAX_I64 + 1, true, Some(("sidecarSizeInBytes exceeds", false)))]
@@ -329,7 +336,11 @@ async fn checkpoint_totals_include_inherited_sidecars(
     let result = writer.write_checkpoint_root(&engine, schema, parts, Some(inherited), &metrics);
     if let Some((message, root_written)) = expected_error {
         // Then: only the final byte total depends on the size of the written root.
-        assert_result_error_with_message(result, message);
+        let error = result.expect_err("expected checkpoint write to fail");
+        let KernelError::CheckpointWrite(detail) = error.without_backtrace() else {
+            panic!("expected CheckpointWrite, got {error}");
+        };
+        assert!(detail.contains(message), "{error}");
         let root = Path::from_url_path(writer.checkpoint_path()?.path()).unwrap();
         if root_written {
             assert!(store.head(&root).await.is_ok());

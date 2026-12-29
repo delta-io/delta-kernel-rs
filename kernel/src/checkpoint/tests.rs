@@ -577,7 +577,10 @@ fn sidecar_schema_tag_length_limit(
 
 #[test]
 fn checkpoint_totals_require_exclusive_ownership_of_reconciliation_state() {
-    let state = Arc::new(ActionReconciliationIteratorState::new_exhausted(5, 2));
+    let state = Arc::new(ActionReconciliationIteratorState::new_exhausted(
+        5, /* actions_count */
+        2, /* add_actions_count */
+    ));
     crate::unit_test_utils::assert_result_error_with_message(
         super::take_reconciliation_state(state.clone()),
         "Arc has other references",
