@@ -14,7 +14,7 @@ use super::schema_changes::{SchemaChange, diff_schemas};
 use super::{CommitOrdering, CommitRange, add_version_context};
 use crate::actions::{
     ADD_NAME, COMMIT_INFO_NAME, METADATA_FIELD, METADATA_NAME, Metadata, PROTOCOL_FIELD,
-    PROTOCOL_NAME, Protocol, REMOVE_NAME,
+    PROTOCOL_NAME, Protocol, REMOVE_NAME, file_actions_only_in_tree,
 };
 use crate::expressions::{Expression, Predicate, Scalar, col, column_name, lit, null_lit};
 use crate::plans::ir::nodes::{Agg, ScanFile};
@@ -327,15 +327,12 @@ impl CommitRange {
         let has_adaptive_metadata = table_config
             .protocol()
             .has_table_feature(&TableFeature::AdaptiveMetadataPreview);
-        // On a table with adaptive metadata, a manifest commit whose content root is at its own
-        // version records its file changes only in the metadata tree. TODO(#2866): count them
-        // from the tree. On any other table, `commitInfo` is free-form, so the commit file's
-        // actions are the record of its file changes.
+        // TODO(#2866): count file changes recorded in the metadata tree.
         let content_root_version = commit_info
             .last_manifest_commit
             .and_then(|manifest_commit| manifest_commit.content_root_version);
-        let files_in_commit = !has_adaptive_metadata
-            || content_root_version.is_none_or(|root| Version::try_from(root) != Ok(version));
+        let files_in_commit =
+            !file_actions_only_in_tree(has_adaptive_metadata, content_root_version, version);
         // On a table with adaptive metadata, the commit records whether it changes data, and
         // that takes precedence over its files.
         let has_data_change = if has_adaptive_metadata {
