@@ -156,7 +156,8 @@ fn sidecar_remove_count(metadata: &CheckpointMetadata, selected_adds: Option<i64
 }
 
 impl CheckpointInfo {
-    /// Shares the same summary as [`crate::SnapshotReader::get_checkpoint_summary`].
+    /// Returns the aggregate statistics for the selected checkpoint. On a snapshot, this
+    /// shares the summary returned by [`crate::SnapshotReader::get_checkpoint_summary`].
     pub fn summary(&self) -> &CheckpointSummary {
         &self.summary
     }

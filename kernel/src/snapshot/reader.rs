@@ -103,7 +103,10 @@ impl<'a> SnapshotReader<'a> {
     /// The snapshot caches the summary and resolved references. [`Self::get_checkpoint_info`]
     /// shares that work and can additionally read the first sidecar's footer. Neither getter
     /// proves that the writer can reuse the base. The writer validates the root independently.
-    /// Both getters share the same cancellation behavior and exclude adaptive-metadata tables.
+    /// Both getters exclude adaptive-metadata tables and share the cancellation behavior
+    /// described on [`Self::get_checkpoint_info`]. Concurrent callers can block while the cache
+    /// initializes. This wait cannot be cancelled. To avoid deadlock, engine callbacks during
+    /// initialization must avoid requesting checkpoint metadata on the same snapshot.
     ///
     /// # Errors
     ///

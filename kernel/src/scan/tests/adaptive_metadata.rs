@@ -204,20 +204,22 @@ fn declarative_scan_without_checkpoint_action_does_not_require_checkpoint_info_s
             .is_none()
     );
     let scan = snapshot.clone().scan_builder().build().unwrap();
-    assert_result_error_with_message(
-        snapshot.reader().get_checkpoint_info(&engine),
-        "Checkpoint info does not support adaptive metadata",
-    );
+    let assert_getters_unsupported = || {
+        let message = "Checkpoint info does not support adaptive metadata";
+        assert_result_error_with_message(snapshot.reader().get_checkpoint_info(&engine), message);
+        assert_result_error_with_message(
+            snapshot.reader().get_checkpoint_summary(&engine),
+            message,
+        );
+    };
+    assert_getters_unsupported();
 
     // When: declarative scan planning resolves checkpoint state internally.
     let plan = scan.declarative_metadata_scan_plan(&engine).unwrap();
 
-    // Then: planning succeeds while the complete-metadata getter remains unsupported.
+    // Then: planning succeeds while both checkpoint getters remain unsupported.
     assert!(plan.is_some());
-    assert_result_error_with_message(
-        snapshot.reader().get_checkpoint_info(&engine),
-        "Checkpoint info does not support adaptive metadata",
-    );
+    assert_getters_unsupported();
 }
 
 #[test]
