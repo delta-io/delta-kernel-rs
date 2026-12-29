@@ -41,6 +41,23 @@ verification, before hint publication. Recording `duration_ns` preserves that bo
 reporting span closes after the final API result is known. Calls that return before data completion
 use span-close timing.
 
+## Incremental checksum writes
+
+`ChecksumWriteSuccess` carries two boolean flags for successfully written CRCs.
+`incremental_with_retention` is true when the CRC was derived from a base CRC and
+`delta.setTransactionRetentionDuration` is configured at the base or written version.
+`incremental_with_retention_and_base_set_transactions` is true for the same writes
+whose base has a complete transaction set, including an empty set. Both flags are false for
+`AlreadyExists` and full reconstruction. Reporters can count true flags to calculate the fraction.
+These flags are available in Rust metric events; the C FFI payload omits them.
+
+Kernel retains the base's transaction-field presence and retention setting when precomputing CRCs
+during snapshot loading or commit, so these writes contribute even when their resolution mode is
+`Cached`.
+Snapshot copies and Rust snapshot-hint round trips preserve that information. A connector-supplied
+CRC with no derivation information does not establish an incremental write. The flags describe
+configured retention and field presence, regardless of whether any entries have expired.
+
 ## Declarative checkpoint completion
 
 `DeclarativeCheckpointWriteReport` reports every `write_declarative_checkpoint` attempt through

@@ -4,7 +4,8 @@
 
 use std::sync::Arc;
 
-use crate::crc::Crc;
+use crate::crc::{Crc, SetTransactionState};
+use crate::table_properties::SET_TRANSACTION_RETENTION_DURATION;
 use crate::utils::require;
 use crate::{KernelError, KernelResult, Version};
 
@@ -19,6 +20,8 @@ use crate::{KernelError, KernelResult, Version};
 pub(super) struct SnapshotCrc {
     crc: Option<Arc<Crc>>,
     snapshot_version: Version,
+    // Retain base properties until write_checksum reports a precomputed CRC's write.
+    pub(super) incremental_base: Option<IncrementalCrcBase>,
 }
 
 impl SnapshotCrc {
@@ -48,6 +51,7 @@ impl SnapshotCrc {
         Ok(Self {
             crc,
             snapshot_version,
+            incremental_base: None,
         })
     }
 
@@ -63,6 +67,28 @@ impl SnapshotCrc {
     /// (e.g. checksum writes).
     pub(super) fn base(&self) -> Option<&Arc<Crc>> {
         self.crc.as_ref()
+    }
+}
+
+/// Base CRC properties used to report incremental checksum writes.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct IncrementalCrcBase {
+    pub(super) has_set_transactions: bool,
+    pub(super) has_retention: bool,
+}
+
+impl From<&Crc> for IncrementalCrcBase {
+    fn from(base: &Crc) -> Self {
+        Self {
+            has_set_transactions: matches!(
+                &base.set_transaction_state,
+                SetTransactionState::Complete(_)
+            ),
+            has_retention: base
+                .metadata
+                .configuration()
+                .contains_key(SET_TRANSACTION_RETENTION_DURATION),
+        }
     }
 }
 

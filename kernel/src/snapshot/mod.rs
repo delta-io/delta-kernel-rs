@@ -61,8 +61,8 @@ use crate::metrics::events::{
 use crate::metrics::{CheckpointMetrics, CheckpointSource};
 use crate::metrics::{
     CheckpointWriteMode, CheckpointWriteOutcome, ChecksumWriteOutcome, ChecksumWriteResolutionMode,
-    MetricId, PublishOutcome, PublishPhaseOutcome, SnapshotLoadMetricContext,
-    emit_protocol_metadata_load, emit_protocol_metadata_load_failure,
+    MetricId, ProtocolMetadataSource, PublishOutcome, PublishPhaseOutcome,
+    SnapshotLoadMetricContext, emit_protocol_metadata_load, emit_protocol_metadata_load_failure,
 };
 use crate::path::ParsedLogPath;
 #[cfg(feature = "declarative-plans")]
@@ -106,7 +106,7 @@ pub use builder::{IncrementalReplay, IncrementalSnapshotBuilder, SnapshotBuilder
 #[internal_api]
 pub(crate) use hint::{PublicationWatermark, SnapshotHint, SnapshotHintFreshness};
 pub use reader::SnapshotReader;
-use snapshot_crc::SnapshotCrc;
+use snapshot_crc::{IncrementalCrcBase, SnapshotCrc};
 
 pub use crate::error::SnapshotHintError;
 pub use crate::log_segment::LogSegmentStats;
@@ -693,8 +693,14 @@ impl Snapshot {
             log_segment.end_version,
         )?;
 
+        let incremental_base = crc_at_version
+            .as_ref()
+            .filter(|(_, source)| *source == ProtocolMetadataSource::CrcAdvancedByReplay)
+            .and(base_crc.as_ref())
+            .map(|base| IncrementalCrcBase::from(base.as_ref()));
         let crc = crc_at_version.map(|(crc, _)| crc).or(base_crc);
-        let crc = Self::validate_configuration_and_crc(log_segment, &table_configuration, crc)?;
+        let mut crc = Self::validate_configuration_and_crc(log_segment, &table_configuration, crc)?;
+        crc.incremental_base = incremental_base;
         Ok(PreparedSnapshot {
             table_configuration,
             crc,
@@ -768,11 +774,14 @@ impl Snapshot {
             _ => self.base_crc().cloned(),
         };
 
-        let new_crc = Self::validate_configuration_and_crc(
+        let mut new_crc = Self::validate_configuration_and_crc(
             &new_log_segment,
             &new_table_configuration,
             new_crc,
         )?;
+        new_crc.incremental_base = self
+            .crc_at_version()
+            .map(|base| IncrementalCrcBase::from(base.as_ref()));
         debug!(
             parent: &self.span,
             from_version = read_version,
@@ -1830,7 +1839,9 @@ impl Snapshot {
     ///   read from the commit file.
     /// - I/O errors from the engine's storage handler if the write fails.
     #[instrument(parent = &self.span, name = CHECKSUM_WRITE_SPAN, skip_all, err,
-        fields(report, operation_id = %MetricId::new(), outcome, resolution_mode, bytes_written))]
+        fields(report, operation_id = %MetricId::new(), outcome, resolution_mode, bytes_written,
+            incremental_with_retention,
+            incremental_with_retention_and_base_set_transactions))]
     pub fn write_checksum(
         self: &SnapshotRef,
         engine: &dyn Engine,
@@ -1854,7 +1865,8 @@ impl Snapshot {
 
         self.table_configuration().ensure_read_write_supported()?;
 
-        let crc = self.resolve_crc_for_write(engine, &tracing::Span::current())?;
+        let (crc, incremental_base) =
+            self.resolve_crc_for_write(engine, &tracing::Span::current())?;
 
         let crc_path = ParsedLogPath::new_crc(self.table_root(), self.version())?;
 
@@ -1869,7 +1881,21 @@ impl Snapshot {
                     self.built_as_latest,
                     self.skipped_new_checkpoints,
                 )?);
-                tracing::Span::current().record("bytes_written", bytes_written);
+                let span = tracing::Span::current();
+                span.record("bytes_written", bytes_written);
+                let with_retention = incremental_base.is_some_and(|base| {
+                    base.has_retention
+                        || self
+                            .table_properties()
+                            .set_transaction_retention_duration
+                            .is_some()
+                });
+                span.record("incremental_with_retention", with_retention);
+                span.record(
+                    "incremental_with_retention_and_base_set_transactions",
+                    with_retention
+                        && incremental_base.is_some_and(|base| base.has_set_transactions),
+                );
                 Ok((ChecksumWriteResult::Written, new_snapshot))
             }
             Err(KernelError::FileAlreadyExists(_)) => {
@@ -1900,13 +1926,14 @@ impl Snapshot {
     /// stats), or when an adaptiveMetadata log with no checkpoint starts above version 0, so its
     /// file stats live in a content tree.
     ///
+    /// The second result retains base properties for incremental-write metrics.
     /// The `root` span field records the selected root. `write_span` records its resolution mode.
     #[instrument(parent = &self.span, name = "snap.resolve_crc_for_write", skip_all, err, fields(root))]
     fn resolve_crc_for_write(
         &self,
         engine: &dyn Engine,
         write_span: &tracing::Span,
-    ) -> KernelResult<Arc<Crc>> {
+    ) -> KernelResult<(Arc<Crc>, Option<IncrementalCrcBase>)> {
         let span = tracing::Span::current();
         let record_root = |root: &str, mode: ChecksumWriteResolutionMode| {
             span.record("root", root);
@@ -1920,7 +1947,7 @@ impl Snapshot {
         // Case 1: an in-memory CRC at this version is ready to write as-is.
         if let Some(crc) = self.crc_at_version() {
             record_root("in_memory", ChecksumWriteResolutionMode::Cached);
-            return Ok(crc.clone());
+            return Ok((crc.clone(), self.crc.incremental_base));
         }
 
         let end = self.version();
@@ -1935,7 +1962,7 @@ impl Snapshot {
         if let Some(base) = self.base_crc() {
             record_root("stale_crc", ChecksumWriteResolutionMode::Incremental);
             let crc = log_segment.build_crc_from_base(engine, base)?;
-            return Ok(Arc::new(crc));
+            return Ok((Arc::new(crc), Some(IncrementalCrcBase::from(base.as_ref()))));
         }
 
         // Case 3: no CRC, but a checkpoint to root at.
@@ -1957,10 +1984,10 @@ impl Snapshot {
                         self.read_ict_and_last_manifest_commit(engine)?;
                     crc.in_commit_timestamp_opt = Some(in_commit_timestamp);
                     crc.last_manifest_commit_opt = last_manifest_commit;
-                    return Ok(Arc::new(crc));
+                    return Ok((Arc::new(crc), None));
                 }
                 crc.in_commit_timestamp_opt = self.get_in_commit_timestamp(engine)?;
-                return Ok(Arc::new(crc));
+                return Ok((Arc::new(crc), None));
             }
             // Replay the tail commits first: a non-incremental tail dooms file stats no matter
             // what the checkpoint holds, so skip the larger checkpoint read in that case.
@@ -1980,7 +2007,7 @@ impl Snapshot {
                 .build_crc_from_checkpoint(engine)?
                 .ok_or_else(|| unresolved_crc("checkpoint is missing protocol or metadata"))?;
             // The tail delta carries v_end's ICT, which `apply` sets on the result.
-            return Ok(Arc::new(base.apply(delta, end)));
+            return Ok((Arc::new(base.apply(delta, end)), None));
         }
 
         // An adaptiveMetadata log may be cleaned up below its content root, so a log with no
@@ -2012,7 +2039,7 @@ impl Snapshot {
         let crc = log_segment
             .build_crc_from_version_zero(engine)?
             .ok_or_else(|| unresolved_crc("commit history is missing protocol or metadata"))?;
-        Ok(Arc::new(crc))
+        Ok((Arc::new(crc), None))
     }
 
     /// Performs a complete checkpoint of this snapshot using the provided engine.
@@ -2198,6 +2225,7 @@ impl Snapshot {
             self.built_as_latest,
             false, /* skipped_new_checkpoints */
         )?;
+        new_snapshot.crc.incremental_base = self.crc.incremental_base;
         new_snapshot.retained_checkpoint_type = Some(checkpoint_type);
         let new_snapshot = Arc::new(new_snapshot);
         span.record(
@@ -2317,13 +2345,15 @@ impl Snapshot {
                 else {
                     return Ok(None);
                 };
-                Ok(Some(Arc::new(Snapshot::new_with_crc(
+                let mut snapshot = Snapshot::new_with_crc(
                     log_segment,
                     self.table_configuration().clone(),
                     self.base_crc().cloned(),
                     self.built_as_latest,
                     self.skipped_new_checkpoints,
-                )?)))
+                )?;
+                snapshot.crc.incremental_base = self.crc.incremental_base;
+                Ok(Some(Arc::new(snapshot)))
             },
         );
         span.record("num_metadata_lookups", num_metadata_lookups);
