@@ -821,6 +821,53 @@ fn typed_array_rejects_null_nonempty_pointer() {
 }
 
 #[test]
+fn protocol_backing_preserves_unknown_feature_names() {
+    // GIVEN: a kernel protocol imported from FFI arrays that mix recognized and unrecognized names
+    let reader = [slice("deletionVectors"), slice("futureReaderFeature")];
+    let writer = [
+        slice("deletionVectors"),
+        slice("futureReaderFeature"),
+        slice("icebergWriterCompatV3"),
+        slice("icebergWriterCompatV1"),
+    ];
+    let input = FfiProtocol {
+        min_reader_version: 3,
+        min_writer_version: 7,
+        reader_features: OptionalValue::Some(FfiStringArray {
+            ptr: reader.as_ptr(),
+            len: reader.len(),
+        }),
+        writer_features: OptionalValue::Some(FfiStringArray {
+            ptr: writer.as_ptr(),
+            len: writer.len(),
+        }),
+    };
+    let protocol = unsafe { input.try_to_kernel() }.unwrap();
+
+    // WHEN: the protocol is exported back through `ProtocolBacking`
+    let backing = ProtocolBacking::new(&protocol);
+    let exported = backing.as_ffi();
+
+    // THEN: every name is reported as written, and the export converts back to an equal protocol
+    let features = |value: &OptionalValue<FfiStringArray>| match value {
+        OptionalValue::Some(array) => unsafe { array.try_to_strings() }.unwrap(),
+        OptionalValue::None => panic!("expected a feature list"),
+    };
+    assert_eq!(
+        features(&exported.reader_features),
+        ["deletionVectors", "futureReaderFeature"]
+    );
+    let expected_writer = [
+        "deletionVectors",
+        "futureReaderFeature",
+        "icebergWriterCompatV3",
+        "icebergWriterCompatV1",
+    ];
+    assert_eq!(features(&exported.writer_features), expected_writer);
+    assert_eq!(unsafe { exported.try_to_kernel() }.unwrap(), protocol);
+}
+
+#[test]
 fn typed_components_reject_invalid_strings() {
     assert!(unsafe { invalid_utf8().try_to_string() }.is_err());
 

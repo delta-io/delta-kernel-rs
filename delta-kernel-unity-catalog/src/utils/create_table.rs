@@ -501,4 +501,28 @@ mod tests {
             "expected version 0 error, got: {err}"
         );
     }
+
+    #[test]
+    fn test_to_wire_protocol_preserves_unrecognized_feature_names() {
+        // GIVEN: a protocol whose writer features include names kernel does not recognize
+        let writer = [
+            "icebergWriterCompatV3",
+            "appendOnly",
+            "icebergWriterCompatV1",
+        ];
+        let protocol = Protocol::try_new(
+            3, /* min_reader_version */
+            7, /* min_writer_version */
+            Some(Vec::<&str>::new()),
+            Some(writer),
+        )
+        .unwrap();
+
+        // WHEN: the protocol is converted to the UC wire type
+        let wire = to_wire_protocol(&protocol);
+
+        // THEN: every feature keeps the name written in the protocol
+        assert!(wire.reader_features.is_empty());
+        assert_eq!(wire.writer_features, writer);
+    }
 }
