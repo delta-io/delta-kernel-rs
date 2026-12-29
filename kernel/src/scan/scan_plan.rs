@@ -212,7 +212,7 @@ mod tests {
     use crate::actions::LOG_ADD_SCHEMA;
     use crate::arrow::array::{Array as _, AsArray as _, StringArray, StructArray};
     use crate::checkpoint::collation_stats::source_collation_stats;
-    use crate::checkpoint::{CheckpointKind, CheckpointSummary, SelectedCheckpointType};
+    use crate::checkpoint::{CheckpointKind, SelectedCheckpointType};
     use crate::crc::Crc;
     use crate::engine::arrow_utils::parse_json_impl;
     use crate::engine::sync::SyncEngine;
@@ -327,20 +327,15 @@ mod tests {
             size_in_bytes: Some(0),
             ..Default::default()
         };
-        let summary = CheckpointSummary::try_new(
+        CheckpointInfo::try_new(
             SelectedCheckpointType::V2,
-            &sidecars,
-            0,
-            &last_checkpoint,
-            None,
-        )
-        .unwrap();
-        CheckpointInfo {
-            summary: Arc::new(summary),
-            leaf_checkpoint_schema: parquet_read_schema(parsed_stats.as_ref(), None).unwrap(),
+            parquet_read_schema(parsed_stats.as_ref(), None).unwrap(),
             sidecars,
-            last_checkpoint: Arc::new(last_checkpoint),
-        }
+            0, /* size_in_bytes */
+            Arc::new(last_checkpoint),
+            /* num_remove_files */ None,
+        )
+        .unwrap()
     }
 
     fn tags(plan: &Plan) -> Vec<String> {

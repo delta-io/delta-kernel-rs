@@ -12,9 +12,7 @@ use crate::actions::{
     CHECKPOINT_METADATA_NAME, CHECKPOINT_NUM_ADD_FILES_TAG, CheckpointMetadata,
     SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NAME, SIDECAR_NUM_ACTIONS_TAG, Sidecar,
 };
-use crate::checkpoint::{
-    CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointInfo, CheckpointSummary, SelectedCheckpointType,
-};
+use crate::checkpoint::{CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointInfo, SelectedCheckpointType};
 use crate::engine_data::{evaluate_predicate, filter_by_predicate};
 use crate::expressions::struct_rows::collect_batches_with_nulls;
 use crate::expressions::{ColumnName, Predicate, TryFromStructRows, col};
@@ -170,19 +168,15 @@ impl CheckpointInfo {
             .as_deref()
             .filter(|_| !files.is_empty())
             .and_then(|m| sidecar_remove_count(m, last_checkpoint.num_of_add_files));
-        let summary = Arc::new(CheckpointSummary::try_new(
+        Self::try_new(
             checkpoint_type,
-            &files,
-            size_in_bytes,
-            &last_checkpoint,
-            num_remove_files,
-        )?);
-        Ok(Arc::new(Self {
-            summary,
             leaf_checkpoint_schema,
-            sidecars: files,
+            files,
+            size_in_bytes,
             last_checkpoint,
-        }))
+            num_remove_files,
+        )
+        .map(Arc::new)
     }
 }
 
@@ -970,7 +964,10 @@ mod tests {
                 non_file_actions: include_metadata.then(|| {
                     vec![HintAction::CheckpointMetadata(CheckpointMetadata {
                         version: root.version_as_i64().unwrap(),
-                        tags: None,
+                        tags: Some(std::collections::HashMap::from([
+                            (CHECKPOINT_NUM_ADD_FILES_TAG.into(), "7".into()),
+                            (SIDECAR_NUM_ACTIONS_TAG.into(), "10".into()),
+                        ])),
                     })]
                 }),
                 ..Default::default()
@@ -991,6 +988,11 @@ mod tests {
 
         // Then: the checkpoint is a leaf without draining its root. A Parquet root's footer is
         // read for the leaf schema because the hint carries no checkpoint schema.
+        let summary = checkpoint_info.summary();
+        assert_eq!(summary.num_sidecars(), 0);
+        assert_eq!(summary.num_add_files(), include_metadata.then_some(7));
+        assert_eq!(summary.num_remove_files(), None);
+        assert_eq!(summary.average_file_actions_per_sidecar(), None);
         assert_eq!(checkpoint_info.kind(), CheckpointKind::Inline);
         assert_eq!(
             checkpoint_info.checkpoint_type(),
@@ -1190,6 +1192,7 @@ mod tests {
 
     #[rstest]
     #[case::complete(None, Some("7"), Some("10"), Some(7), Some(3))]
+    #[case::hint_matches_tag(Some(7), Some("7"), Some("10"), Some(7), Some(3))]
     #[case::hint_wins(Some(7), Some("8"), Some("10"), Some(7), None)]
     #[case::negative_hint_uses_tag(Some(-1), Some("7"), Some("10"), Some(7), Some(3))]
     #[case::negative_counts(Some(-1), Some("-2"), Some("10"), None, None)]
@@ -1235,7 +1238,8 @@ mod tests {
             .unwrap();
         let derived = resolved.last_checkpoint();
 
-        // Then: a valid hint wins; otherwise the tag is used, and serialized checksums are dropped.
+        // Then: a valid hint supplies the Add count. Only matching tags with a valid total
+        // yield a Remove count and average. The derived hint drops the original checksum.
         let summary = resolved.summary();
         assert_eq!(summary.num_add_files(), expected.map(|n| n as u64));
         assert_eq!(summary.num_remove_files(), removes);

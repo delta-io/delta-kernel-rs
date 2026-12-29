@@ -366,7 +366,7 @@ mod tests {
 
     use super::{LoggingMetricsReporter, MetricsReporter as _, ReportGeneratorLayer};
     use crate::FileMeta;
-    use crate::checkpoint::{CheckpointInfo, CheckpointSummary, SelectedCheckpointType};
+    use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
     use crate::expressions::column_name;
     use crate::last_checkpoint_hint::LastCheckpointHint;
     use crate::metrics::events::{
@@ -525,20 +525,17 @@ mod tests {
             num_of_add_files: counts.map(|(adds, _)| adds),
             ..Default::default()
         };
-        let summary = CheckpointSummary::try_new(
-            SelectedCheckpointType::V2,
-            &sidecars,
-            30,
-            &last_checkpoint,
-            counts.map(|(_, removes)| removes),
+        Arc::new(
+            CheckpointInfo::try_new(
+                SelectedCheckpointType::V2,
+                leaf_checkpoint_schema,
+                sidecars.into(),
+                30, /* size_in_bytes */
+                Arc::new(last_checkpoint),
+                counts.map(|(_, removes)| removes),
+            )
+            .unwrap(),
         )
-        .unwrap();
-        Arc::new(CheckpointInfo {
-            summary: Arc::new(summary),
-            leaf_checkpoint_schema,
-            sidecars: sidecars.into(),
-            last_checkpoint: Arc::new(last_checkpoint),
-        })
     }
 
     #[rstest::rstest]

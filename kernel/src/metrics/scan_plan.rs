@@ -16,7 +16,7 @@ use tracing::span::Attributes;
 use tracing::warn;
 
 use super::{MetricContext, MetricId};
-use crate::checkpoint::{CheckpointInfo, CheckpointSummary, SelectedCheckpointType};
+use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
 use crate::expressions::ColumnName;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::scan::{PartitionValuesOptions, StatsOptions, StructStats};
@@ -340,7 +340,7 @@ pub(super) fn checkpoint_info_from_json(value: &str) -> serde_json::Result<Check
         SchemaRef,
         Vec<(url::Url, i64, u64)>,
         u64,
-        Box<LastCheckpointHint>,
+        Arc<LastCheckpointHint>,
         Option<u64>,
     );
     let mut deserializer = serde_json::Deserializer::from_str(value);
@@ -356,24 +356,19 @@ pub(super) fn checkpoint_info_from_json(value: &str) -> serde_json::Result<Check
             size,
         })
         .collect();
-    let summary = CheckpointSummary::try_new(
+    CheckpointInfo::try_new(
         if v2 {
             SelectedCheckpointType::V2
         } else {
             SelectedCheckpointType::V1
         },
-        &sidecars,
-        size_in_bytes,
-        &last_checkpoint,
-        num_remove_files,
-    )
-    .map_err(<serde_json::Error as serde::de::Error>::custom)?;
-    Ok(CheckpointInfo {
-        summary: Arc::new(summary),
         leaf_checkpoint_schema,
         sidecars,
-        last_checkpoint: last_checkpoint.into(),
-    })
+        size_in_bytes,
+        last_checkpoint,
+        num_remove_files,
+    )
+    .map_err(<serde_json::Error as serde::de::Error>::custom)
 }
 
 impl fmt::Display for ScanPlanReport {
@@ -431,15 +426,23 @@ impl fmt::Display for ScanPlanReport {
     }
 }
 
-#[test]
-fn checkpoint_info_rejects_overflowing_sidecar_sizes() {
-    let sidecar = ("memory:///sidecar.parquet", 0, u64::MAX);
-    let value = serde_json::json!([
-        true, crate::schema::schema_ref! {}, [sidecar, sidecar], 0, {"version": 0, "size": 2}, null
-    ]);
-    let error = checkpoint_info_from_json(&value.to_string()).unwrap_err();
-    assert!(
-        error.to_string().contains("Sidecar sizes overflow"),
-        "{error}"
-    );
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::checkpoint_info_from_json;
+    use crate::schema::schema_ref;
+
+    #[test]
+    fn checkpoint_info_rejects_overflowing_sidecar_sizes() {
+        let sidecar = ("memory:///sidecar.parquet", 0, u64::MAX);
+        let value = json!([
+            true, schema_ref! {}, [sidecar, sidecar], 0, {"version": 0, "size": 2}, null
+        ]);
+        let error = checkpoint_info_from_json(&value.to_string()).unwrap_err();
+        assert!(
+            error.to_string().contains("Sidecar sizes overflow"),
+            "{error}"
+        );
+    }
 }

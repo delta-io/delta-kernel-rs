@@ -72,7 +72,9 @@ impl CheckpointSummary {
         self.num_add_files
     }
 
-    /// Returns physical Removes, including expired tombstones, when manifest counts agree.
+    /// Returns the number of Remove actions stored in sidecars, including any retained
+    /// tombstones that have since expired. Returns `None` for inline checkpoints, missing or
+    /// invalid count tags, or when the Add tag disagrees with [`Self::num_add_files`].
     pub fn num_remove_files(&self) -> Option<u64> {
         self.num_remove_files
     }
@@ -104,7 +106,7 @@ impl CheckpointSummary {
         self.size_in_bytes
     }
 
-    pub(crate) fn try_new(
+    fn try_new(
         checkpoint_type: SelectedCheckpointType,
         sidecars: &[FileMeta],
         size_in_bytes: u64,
@@ -140,7 +142,7 @@ impl CheckpointInfo {
         &self.summary
     }
 
-    /// Returns the total bytes in the checkpoint parts and all referenced sidecars.
+    /// See [`CheckpointSummary::size_in_bytes`].
     pub fn size_in_bytes(&self) -> u64 {
         self.summary.size_in_bytes()
     }
@@ -170,6 +172,29 @@ impl CheckpointInfo {
         } else {
             self.sidecars.len()
         }
+    }
+
+    pub(crate) fn try_new(
+        checkpoint_type: SelectedCheckpointType,
+        leaf_checkpoint_schema: SchemaRef,
+        sidecars: Arc<[FileMeta]>,
+        size_in_bytes: u64,
+        last_checkpoint: Arc<LastCheckpointHint>,
+        num_remove_files: Option<u64>,
+    ) -> KernelResult<Self> {
+        let summary = CheckpointSummary::try_new(
+            checkpoint_type,
+            &sidecars,
+            size_in_bytes,
+            &last_checkpoint,
+            num_remove_files,
+        )?;
+        Ok(Self {
+            summary: Arc::new(summary),
+            leaf_checkpoint_schema,
+            sidecars,
+            last_checkpoint,
+        })
     }
 
     /// Returns the bounded portable hint produced by complete resolution.
