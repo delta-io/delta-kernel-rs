@@ -1,4 +1,4 @@
-//! Checkpoint metadata resolved through the engine's declarative executor.
+//! Checkpoint metadata resolved through a plan executor or JSON and Parquet file handlers.
 
 use delta_kernel::KernelResult;
 use delta_kernel::checkpoint::{CheckpointInfo, CheckpointKind};

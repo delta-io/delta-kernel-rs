@@ -1,4 +1,4 @@
-//! FFI checkpoint types and metadata resolved through the engine's declarative executor.
+//! FFI types and accessors for the checkpoint selected by a snapshot.
 
 mod info;
 mod metrics;
