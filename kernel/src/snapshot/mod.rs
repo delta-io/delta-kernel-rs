@@ -33,7 +33,7 @@ use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA
 #[cfg(feature = "declarative-plans")]
 use crate::checkpoint::CheckpointInfo;
 use crate::checkpoint::{
-    CheckpointSpec, CheckpointSummary, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
+    CheckpointSpec, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT, LastCheckpointHint,
     SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
 };
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
@@ -813,18 +813,17 @@ impl Snapshot {
         self.log_segment.stats()
     }
 
-    /// Returns statistics for the selected file-based checkpoint without performing I/O.
+    /// Borrows the selected checkpoint's scheduling hint without performing I/O.
     ///
-    /// Returns `None` if there is no such checkpoint. A missing or stale `_last_checkpoint`
-    /// leaves individual statistics unknown. In particular, a missing sidecar list does not
-    /// imply that a checkpoint is inline.
-    pub fn checkpoint_summary(&self) -> Option<CheckpointSummary> {
+    /// Returns `None` if there is no matching hint. Individual statistics can be missing
+    /// when the writer omitted a field. A classic checkpoint can be replaced at the same
+    /// path, so the hint cannot establish whether its sidecars are safe to reuse.
+    pub fn last_checkpoint_hint(&self) -> Option<&LastCheckpointHint> {
         let segment = self.log_segment();
-        CheckpointSummary::from_parts(
-            &segment.listed.checkpoint_parts,
-            segment.last_checkpoint_metadata.as_ref(),
-            self.known_checkpoint_type(),
-        )
+        segment
+            .last_checkpoint_metadata
+            .as_ref()
+            .filter(|hint| hint.matches_for_scheduling(&segment.listed.checkpoint_parts))
     }
 
     /// Returns the selected checkpoint's type when it is known without I/O: from completed

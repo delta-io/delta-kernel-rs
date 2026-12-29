@@ -209,6 +209,7 @@ fn derived_last_checkpoint(
             non_file_actions: hint
                 .and_then(|h| h.v2_checkpoint.as_ref())
                 .and_then(|v2| v2.non_file_actions.clone()),
+            ..Default::default()
         })
     } else {
         None

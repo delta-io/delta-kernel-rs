@@ -124,7 +124,8 @@ use crate::actions::{
 };
 use crate::engine_data::FilteredEngineData;
 use crate::expressions::Scalar;
-use crate::last_checkpoint_hint::{LastCheckpointHint, LastCheckpointV2};
+pub use crate::last_checkpoint_hint::LastCheckpointHint;
+use crate::last_checkpoint_hint::LastCheckpointV2;
 use crate::log_replay::HasSelectionVector;
 use crate::path::{self, ParsedLogPath};
 use crate::schema::{SchemaRef, StructField, StructType, lazy_schema_ref};
@@ -145,13 +146,11 @@ mod plan;
 mod sidecar;
 #[cfg(all(test, feature = "declarative-plans"))]
 mod spec_tests;
-mod summary;
 mod types;
 
 pub use info::{CheckpointInfo, CheckpointKind};
 use metrics::{CheckpointMetrics, CheckpointPhase};
 use sidecar::{SidecarSplitter, SingleSidecarDataIterator, create_sidecar_action_batch};
-pub use summary::CheckpointSummary;
 pub use types::SelectedCheckpointType;
 #[cfg(test)]
 pub(crate) mod tests;
