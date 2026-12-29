@@ -51,6 +51,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
 import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 class UnifiedKernelTest {
@@ -653,6 +654,176 @@ class UnifiedKernelTest {
     }
 
     @Test
+    void seededCommitsKeepVersionOrderAcrossBatchesAndOutliveTheirInputs() throws IOException {
+        int bulkAdds = 2500;
+        String tableUrl = createThreeVersionTable("seeded", bulkAdds);
+        List<Long> versions = new ArrayList<>();
+        Map<Long, List<String>> addsByVersion = new LinkedHashMap<>();
+        Map<Long, List<String>> removesByVersion = new LinkedHashMap<>();
+        Map<Long, Integer> batchesByVersion = new LinkedHashMap<>();
+        try (Engine engine = Engine.defaultEngine(Map.of())) {
+            CloseableIterator<CommitActions> commits;
+            try (Snapshot seed = SnapshotBuilder.forTable(engine, tableUrl).atVersion(0).build();
+                 CommitRangeBuilder builder = CommitRangeBuilder.forTable(engine, tableUrl, 0);
+                 CommitRange range = builder.withEndVersion(2).build()) {
+                commits = range.commits(seed, Set.of(
+                    CommitRange.DeltaAction.ADD, CommitRange.DeltaAction.REMOVE));
+                // The iterator holds its own references; the seed stays caller-owned.
+                assertFalse(seed.isClosed());
+                assertEquals(0L, seed.version());
+            }
+            try (commits) {
+                while (commits.hasNext()) {
+                    try (CommitActions commit = commits.next();
+                         var batches = commit.actions()) {
+                        long version = commit.version();
+                        versions.add(version);
+                        List<String> adds = new ArrayList<>();
+                        List<String> removes = new ArrayList<>();
+                        int batchCount = 0;
+                        while (batches.hasNext()) {
+                            var data = batches.next().data();
+                            batchCount++;
+                            assertEquals(Set.of("add", "remove"), data.getSchema().getFields()
+                                .stream().map(Field::getName).collect(Collectors.toSet()));
+                            StructVector add = (StructVector) data.getVector("add");
+                            StructVector remove = (StructVector) data.getVector("remove");
+                            FieldVector addPath = add.getChild("path");
+                            FieldVector removePath = remove.getChild("path");
+                            for (int row = 0; row < data.getRowCount(); row++) {
+                                if (!add.isNull(row)) adds.add(addPath.getObject(row).toString());
+                                if (!remove.isNull(row)) {
+                                    removes.add(removePath.getObject(row).toString());
+                                }
+                            }
+                        }
+                        addsByVersion.put(version, adds);
+                        removesByVersion.put(version, removes);
+                        batchesByVersion.put(version, batchCount);
+                    }
+                }
+            }
+        }
+
+        assertEquals(List.of(0L, 1L, 2L), versions);
+        List<String> bulk = new ArrayList<>();
+        for (int i = 0; i < bulkAdds; i++) bulk.add(String.format("v1-%05d.parquet", i));
+        assertEquals(Map.of(
+            0L, List.of("v0.parquet"),
+            1L, bulk,
+            2L, List.of("v2.parquet")), addsByVersion);
+        assertEquals(Map.of(
+            0L, List.of(),
+            1L, List.of("v0.parquet"),
+            2L, List.of()), removesByVersion);
+        assertTrue(batchesByVersion.get(1L) > 1,
+            "the bulk commit must span several batches: " + batchesByVersion);
+    }
+
+    @Test
+    void seededCommitsRejectMismatchedSeedsAndLeaveInputsUsable() throws IOException {
+        String tableUrl = createThreeVersionTable("seeded", 1);
+        String otherTableUrl = createThreeVersionTable("other", 1);
+        Set<CommitRange.DeltaAction> adds = Set.of(CommitRange.DeltaAction.ADD);
+        try (Engine engine = Engine.defaultEngine(Map.of());
+             Snapshot wrongVersion =
+                 SnapshotBuilder.forTable(engine, tableUrl).atVersion(1).build();
+             Snapshot wrongTable =
+                 SnapshotBuilder.forTable(engine, otherTableUrl).atVersion(0).build();
+             CommitRangeBuilder builder = CommitRangeBuilder.forTable(engine, tableUrl, 0);
+             CommitRange range = builder.withEndVersion(2).build()) {
+            for (Snapshot seed : List.of(wrongVersion, wrongTable)) {
+                RustKernelException error = assertThrows(
+                    RustKernelException.class, () -> range.commits(seed, adds));
+                assertEquals(KernelError.CommitRangeError, error.kind());
+                assertFalse(seed.isClosed());
+            }
+            assertThrows(IllegalArgumentException.class,
+                () -> range.commits(wrongVersion, Set.of()));
+
+            Snapshot closed = SnapshotBuilder.forTable(engine, tableUrl).atVersion(0).build();
+            closed.close();
+            assertThrows(IllegalStateException.class, () -> range.commits(closed, adds));
+            assertThrows(NullPointerException.class, () -> range.commits(null, adds));
+
+            List<Long> versions = new ArrayList<>();
+            try (CloseableIterator<CommitActions> commits = range.commits(adds)) {
+                while (commits.hasNext()) {
+                    try (CommitActions commit = commits.next()) {
+                        versions.add(commit.version());
+                    }
+                }
+            }
+            assertEquals(List.of(0L, 1L, 2L), versions,
+                "failed seeded calls must leave the unseeded API usable");
+        }
+    }
+
+    @Test
+    void seededCommitsRequireValidatedRanges() throws IOException {
+        String tableUrl = createThreeVersionTable("seeded", 1);
+        try (Engine engine = Engine.defaultEngine(Map.of());
+             Snapshot seed = SnapshotBuilder.forTable(engine, tableUrl).atVersion(0).build();
+             CommitRangeBuilder builder = CommitRangeBuilder.forTable(engine, tableUrl, 0);
+             CommitRange range = builder.withEndVersion(2)
+                 .withCommitRangeValidation(false).build()) {
+            RustKernelException error = assertThrows(RustKernelException.class,
+                () -> range.commits(seed, Set.of(CommitRange.DeltaAction.ADD)));
+            assertEquals(KernelError.CommitRangeError, error.kind());
+        }
+    }
+
+    @Test
+    void seededCommitsFromLaterStartValidateProtocolChangesInRange() throws IOException {
+        String tableUrl = createThreeVersionTable("seeded", 1);
+        Set<CommitRange.DeltaAction> adds = Set.of(CommitRange.DeltaAction.ADD);
+        try (Engine engine = Engine.defaultEngine(Map.of());
+             Snapshot seed = SnapshotBuilder.forTable(engine, tableUrl).atVersion(1).build()) {
+            Files.writeString(tempDir.resolve("seeded/_delta_log/00000000000000000003.json"),
+                "{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,"
+                    + "\"readerFeatures\":[\"notARealFeature\"],"
+                    + "\"writerFeatures\":[\"notARealFeature\"]}}\n",
+                StandardCharsets.UTF_8);
+            try (CommitRangeBuilder builder = CommitRangeBuilder.forTable(engine, tableUrl, 1);
+                 CommitRange range = builder.withEndVersion(3).build();
+                 CloseableIterator<CommitActions> commits = range.commits(seed, adds)) {
+                List<Long> versions = new ArrayList<>();
+                RustKernelException error = assertThrows(RustKernelException.class, () -> {
+                    while (commits.hasNext()) {
+                        try (CommitActions commit = commits.next()) {
+                            versions.add(commit.version());
+                        }
+                    }
+                });
+                assertEquals(List.of(1L, 2L), versions);
+                assertEquals(KernelError.UnsupportedError, error.kind(), error.getMessage());
+            }
+        }
+    }
+
+    @Test
+    void seededCommitsAcceptExternalizedSeed() throws IOException {
+        String tableUrl = createThreeVersionTable("seeded", 1);
+        try (Engine engine = Engine.defaultEngine(Map.of());
+             Snapshot seed = SnapshotBuilder.forTable(engine, tableUrl).atVersion(0).build();
+             CommitRangeBuilder builder = CommitRangeBuilder.forTable(engine, tableUrl, 0);
+             CommitRange range = builder.withEndVersion(2).build()) {
+            assertTrue(seed.externalize());
+            try (CloseableIterator<CommitActions> commits =
+                    range.commits(seed, Set.of(CommitRange.DeltaAction.ADD))) {
+                seed.close();
+                List<Long> versions = new ArrayList<>();
+                while (commits.hasNext()) {
+                    try (CommitActions commit = commits.next()) {
+                        versions.add(commit.version());
+                    }
+                }
+                assertEquals(List.of(0L, 1L, 2L), versions);
+            }
+        }
+    }
+
+    @Test
     void invalidRangeVersionFailsBeforeEngineMaterialization() {
         try (Engine engine = Engine.defaultEngine(Map.of())) {
             assertThrows(IllegalArgumentException.class,
@@ -744,6 +915,10 @@ class UnifiedKernelTest {
 
     private String createTwoVersionTable() throws IOException {
         return SnapshotTestUtils.createTwoVersionTable(tempDir);
+    }
+
+    private String createThreeVersionTable(String name, int bulkAdds) throws IOException {
+        return SnapshotTestUtils.createThreeVersionTable(tempDir.resolve(name), bulkAdds);
     }
 
     private record ScanFile(long size, long modificationTime) {}

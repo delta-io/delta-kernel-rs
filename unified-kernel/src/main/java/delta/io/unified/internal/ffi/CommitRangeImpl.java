@@ -4,6 +4,7 @@ import delta.io.unified.CommitActions;
 import delta.io.unified.CommitFileStatus;
 import delta.io.unified.CommitRange;
 import delta.io.unified.CloseableIterator;
+import delta.io.unified.Snapshot;
 import jnr.ffi.Pointer;
 import java.util.Objects;
 import java.util.Set;
@@ -32,14 +33,42 @@ public final class CommitRangeImpl implements CommitRange {
     public CloseableIterator<CommitActions> commits(int[] actionCodes) {
         Pointer pointer = handle.borrow(range -> engine.withHandle(engineHandle ->
                 CommitRangeFFI.commits(range, engine, engineHandle, actionCodes)));
-        OwnedHandle<Pointer> owner = OwnedHandle.acquire(
-                pointer, FfiRuntime.lib()::free_commit_actions_iter, "kernel commit-actions iterator");
+        return wrapCommits(pointer);
+    }
+
+    private CloseableIterator<CommitActions> wrapCommits(Pointer pointer) {
+        OwnedHandle<Pointer> owner = OwnedHandle.acquire(pointer,
+                FfiRuntime.lib()::free_commit_actions_iter, "kernel commit-actions iterator");
         return ResourceCleanup.wrapOwned(owner, () -> new CommitActionsIteratorImpl(owner, engine));
     }
 
     @Override
     public CloseableIterator<CommitActions> commits(Set<CommitRange.DeltaAction> actions) {
-        return commits(actions.stream().mapToInt(CommitRange.DeltaAction::code).toArray());
+        return commits(actionCodes(actions));
+    }
+
+    @Override
+    public CloseableIterator<CommitActions> commits(
+            Snapshot startingSnapshot, Set<CommitRange.DeltaAction> actions) {
+        Objects.requireNonNull(startingSnapshot, "startingSnapshot");
+        if (!(startingSnapshot instanceof SnapshotImpl seed)) {
+            throw new IllegalArgumentException("commits requires a Unified Kernel snapshot; got: "
+                    + startingSnapshot.getClass().getName());
+        }
+        int[] actionCodes = actionCodes(actions);
+        if (actionCodes.length == 0) {
+            throw new IllegalArgumentException(
+                    "commit_range_commits_with_snapshot requires a non-empty action set");
+        }
+        // kernel-rs clones the seed's Arc, so the seed is borrowed only for this downcall.
+        Pointer pointer = seed.withHandle(engine, snapshot -> handle.borrow(range ->
+                engine.withHandle(engineHandle -> CommitRangeFFI.commitsWithSnapshot(
+                        range, engine, engineHandle, snapshot, actionCodes))));
+        return wrapCommits(pointer);
+    }
+
+    private static int[] actionCodes(Set<CommitRange.DeltaAction> actions) {
+        return actions.stream().mapToInt(CommitRange.DeltaAction::code).toArray();
     }
 
     @Override
