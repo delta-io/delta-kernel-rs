@@ -33,7 +33,7 @@ use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA
 #[cfg(feature = "declarative-plans")]
 use crate::checkpoint::CheckpointInfo;
 use crate::checkpoint::{
-    CheckpointSpec, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
+    CheckpointSpec, CheckpointSummary, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
     SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
 };
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
@@ -811,6 +811,20 @@ impl Snapshot {
     /// covered by compaction commits.
     pub fn log_segment_stats(&self) -> KernelResult<LogSegmentStats> {
         self.log_segment.stats()
+    }
+
+    /// Returns statistics for the selected file-based checkpoint without performing I/O.
+    ///
+    /// Returns `None` if there is no such checkpoint. A missing or stale `_last_checkpoint`
+    /// leaves individual statistics unknown. In particular, a missing sidecar list does not
+    /// imply that a checkpoint is inline.
+    pub fn checkpoint_summary(&self) -> Option<CheckpointSummary> {
+        let segment = self.log_segment();
+        CheckpointSummary::from_parts(
+            &segment.listed.checkpoint_parts,
+            segment.last_checkpoint_metadata.as_ref(),
+            self.known_checkpoint_type(),
+        )
     }
 
     /// Returns the selected checkpoint's type when it is known without I/O: from completed

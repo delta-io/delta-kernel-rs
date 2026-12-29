@@ -145,11 +145,13 @@ mod plan;
 mod sidecar;
 #[cfg(all(test, feature = "declarative-plans"))]
 mod spec_tests;
+mod summary;
 mod types;
 
 pub use info::{CheckpointInfo, CheckpointKind};
 use metrics::{CheckpointMetrics, CheckpointPhase};
 use sidecar::{SidecarSplitter, SingleSidecarDataIterator, create_sidecar_action_batch};
+pub use summary::CheckpointSummary;
 pub use types::SelectedCheckpointType;
 #[cfg(test)]
 pub(crate) mod tests;
