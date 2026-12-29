@@ -43,6 +43,14 @@ use crate::table_features::TableFeature;
 use crate::transaction::actions::{build_dv_add_projection, build_remove_projection};
 use crate::{Engine, KernelError, KernelResult, Result, version_as_i64};
 
+/// Results of pre-commit validation used to prepare file actions and domain updates.
+#[derive(Debug)]
+struct ValidatedFileActions {
+    dv_updates: Option<RelationRef>,
+    num_dv_updates: u64,
+    max_fresh_row_id: Option<i64>,
+}
+
 impl<S> Transaction<S, Declarative> {
     /// Consume the transaction and commit it to the table.
     ///
@@ -91,7 +99,8 @@ impl<S> Transaction<S, Declarative> {
         self.validate_operation_compatibility()?;
         self.validate_commit()?;
         let dv_updates = self.prepare_dv_updates(executor)?;
-        let num_dv_updates = self.validate_file_actions(engine, executor, dv_updates.as_ref())?;
+        let validated = self.validate_file_actions(engine, executor, dv_updates)?;
+        let num_dv_updates = validated.num_dv_updates;
         self.validate_removal_dependent_guards(num_dv_updates > 0)?;
 
         // === Action generation ===
@@ -99,7 +108,7 @@ impl<S> Transaction<S, Declarative> {
         let CommitBatches {
             actions,
             domain_metadata_changes: dm_changes,
-        } = self.assemble_commit_batches(engine, executor, &nonfile, dv_updates.as_ref())?;
+        } = self.assemble_commit_batches(engine, executor, &nonfile, &validated)?;
         let NonfileCommitActions {
             commit_version,
             kernel_commit_info,
@@ -174,8 +183,11 @@ impl<S> Transaction<S, Declarative> {
     ///
     /// Kernel checks each assignment against the high-water mark and committing version.
     /// Kernel also rejects overlaps between nonempty fresh ranges in the transaction. This
-    /// check collects two LONG values per nonempty fresh file in Kernel. The connector must
-    /// verify the identity and original metadata of recommitted files.
+    /// check collects the path and two LONG values per nonempty fresh file in Kernel.
+    ///
+    /// The connector must verify the identity and original metadata of recommitted files.
+    /// Kernel does not compare these Adds with the active files in the snapshot. If a connector
+    /// supplies an older commit version for a new path, Kernel can accept duplicate row IDs.
     ///
     /// # Stats
     ///
@@ -354,15 +366,14 @@ impl<S> Transaction<S, Declarative> {
         Ok(Some(executor.execute_and_retain("dv_updates", plan)?))
     }
 
-    /// Performs validation against this transaction's staged file actions by executing a
-    /// declarative plan (containing the needed set of validations). See `precommit` module for
-    /// plan-based check logic.
+    /// Runs the shared pre-commit checks, then checks connector-assigned fresh ranges for
+    /// overlaps and retains their highest row ID for action preparation.
     fn validate_file_actions(
         &self,
         engine: &dyn Engine,
         executor: &dyn PlanExecutor,
-        dv_updates: Option<&RelationRef>,
-    ) -> KernelResult<u64> {
+        dv_updates: Option<RelationRef>,
+    ) -> KernelResult<ValidatedFileActions> {
         // TODO(#4632): Add a pre-commit check that compares the number of staged DV requests with
         // the number of matched updates and rejects missing scan files.
         let checks = self.file_action_checks(engine)?;
@@ -371,12 +382,25 @@ impl<S> Transaction<S, Declarative> {
             &self.staged_data_changes.remove_files,
             &checks,
             self.stats_schema()?.as_ref(),
-            dv_updates,
+            dv_updates.as_ref(),
         )?;
         let result: precommit::CheckResults = executor.execute_plan_into(plan)?;
         let num_dv_updates = result.num_dv_updates();
         precommit::validate_result(result, &checks)?;
-        num_dv_updates
+        let max_fresh_row_id = if self.staged_data_changes.connector_assigned_row_tracking {
+            precommit::validate_fresh_ranges(
+                executor,
+                &self.staged_data_changes.add_files,
+                version_as_i64(self.get_commit_version())?,
+            )?
+        } else {
+            None
+        };
+        Ok(ValidatedFileActions {
+            dv_updates,
+            num_dv_updates: num_dv_updates?,
+            max_fresh_row_id,
+        })
     }
 
     /// Selects which pre-commit check should be run (based on the effective table configuration

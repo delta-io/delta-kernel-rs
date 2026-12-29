@@ -16,13 +16,14 @@ use crate::engine::arrow_conversion::TryIntoKernel;
 use crate::engine::arrow_data::EngineDataArrowExt;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::SyncPlanExecutor;
+use crate::expressions::Predicate;
 use crate::object_store::local::LocalFileSystem;
 use crate::plans::{Operation, PlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
 use crate::scan::log_replay::scan_row_schema_with_parsed_columns;
 use crate::scan::{ScanMetadata, StatsOptions};
-use crate::schema::{ColumnName, SchemaRef, StructField, StructType, schema_ref};
+use crate::schema::{ColumnName, SchemaRef, StructField, StructType, ToSchema as _, schema_ref};
 use crate::table_configuration::TableConfiguration;
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
@@ -140,7 +141,7 @@ fn assembles_create_actions_with_commit_info_first(
         &engine,
         &executor,
         &txn.prepare_nonfile_actions(&engine)?,
-        None,
+        &txn.validate_file_actions(&engine, &executor, None)?,
     )?;
     // THEN: CommitInfo comes first, adds preserve their stats, and row ID ranges are contiguous.
     assert_eq!(batches.actions.len(), 2);
@@ -245,7 +246,7 @@ fn assembles_append_without_row_tracking_fields() -> Result<()> {
         engine.as_ref(),
         &executor,
         &txn.prepare_nonfile_actions(engine.as_ref())?,
-        None,
+        &txn.validate_file_actions(engine.as_ref(), &executor, None)?,
     )?;
     assert!(batches.domain_metadata_changes.is_empty());
     assert_batches_sorted_eq!(
@@ -330,7 +331,7 @@ fn assembles_only_one_relation_for_a_commit_with_no_other_actions() -> Result<()
         engine.as_ref(),
         &executor,
         &txn.prepare_nonfile_actions(engine.as_ref())?,
-        None,
+        &txn.validate_file_actions(engine.as_ref(), &executor, None)?,
     )?;
 
     assert_eq!(batches.actions.len(), 1);
@@ -430,7 +431,7 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
         &engine,
         &executor,
         &txn.prepare_nonfile_actions(&engine)?,
-        None,
+        &txn.validate_file_actions(&engine, &executor, None)?,
     )?;
     // THEN: Domain tombstones and removes preserve their metadata and adds use fresh row IDs.
     assert_eq!(batches.actions.len(), 2);
@@ -759,7 +760,8 @@ fn only_matching_paths_produce_dv_updates(
         assert_eq!(paths, expected_paths);
     }
     assert_eq!(
-        txn.validate_file_actions(engine.as_ref(), &executor, Some(&dv_updates))?,
+        txn.validate_file_actions(engine.as_ref(), &executor, Some(dv_updates))?
+            .num_dv_updates,
         expected_paths.len() as u64
     );
     Ok(())
@@ -1309,6 +1311,12 @@ fn create_tracked_files(
                 3,       /* records */
             ),
             old,
+            tracked_add(
+                "empty",
+                Some(13), /* base */
+                Some(0),  /* version */
+                0,        /* records */
+            ),
         ],
     )?)?;
     let snapshot = create
@@ -1329,7 +1337,13 @@ fn create_tracked_files(
 #[case::reused_ids("other", Some(12), Some(1), 3, Some("fresh baseRowId above"))]
 #[case::same_base("other", Some(25), Some(1), 1, Some("overlapping fresh row ID ranges"))]
 #[case::shared_endpoint("other", Some(18), Some(1), 3, Some("overlapping fresh row ID ranges"))]
-#[case::nested_range("other", Some(22), Some(1), 1, Some("overlapping fresh row ID ranges"))]
+#[case::nested_range(
+    "other",
+    Some(22),
+    Some(1),
+    1,
+    Some("overlapping fresh row ID ranges [20..=24] for 'new' and [22..=22] for 'other'")
+)]
 fn staged_row_tracking_on_active_and_fresh_paths(
     #[case] path: &str,
     #[case] base: Option<i64>,
@@ -1408,10 +1422,11 @@ fn staged_row_tracking_on_active_and_fresh_paths(
         Some(26)
     );
     let files = active_files(snapshot, &engine)?;
-    assert_eq!(files.len(), 5);
+    assert_eq!(files.len(), 6);
     for (path, base, version) in [
         ("first", 13, 1),
         ("earlier", 0, 0),
+        ("empty", 13, 0),
         ("old", 10, 0),
         ("last", 25, 1),
         ("new", 20, 1),
@@ -1510,7 +1525,8 @@ fn staging_rejects_row_tracking_when_unsupported_or_suspended(
 
 #[rstest]
 #[case::recommit(false, 0, 0, 3, None, Ok(12))]
-#[case::empty(false, 100, 1, 0, None, Ok(12))]
+#[case::empty_fresh(false, 100, 1, 0, None, Ok(12))]
+#[case::empty_recommit(false, 13, 0, 0, None, Ok(12))]
 #[case::last_id(false, i64::MAX, 1, 1, None, Ok(i64::MAX))]
 #[case::blind_append(true, 13, 1, 1, None, Ok(13))]
 #[case::blind_recommit(true, 0, 0, 3, None, Err("blind append"))]
@@ -1546,11 +1562,18 @@ fn connector_assignments_respect_the_row_id_high_water_mark(
     if let Some(mark) = provided {
         txn = txn.with_row_tracking_high_water_mark(mark)?;
     }
-    let path = if version == 0 { "earlier" } else { "fresh" };
+    let path = match (version, records) {
+        (0, 0) => "empty",
+        (0, _) => "earlier",
+        _ => "fresh",
+    };
+    // A distinct tag proves the scan sees this Add even when its row IDs are unchanged.
+    let mut add = tracked_add(path, Some(base), Some(version), records);
+    add["tags"] = json!({"source": "update"});
     txn.stage_file_additions_ref(stage_rows(
         &executor,
         tracked_add_schema(txn.stats_schema()?),
-        [tracked_add(path, Some(base), Some(version), records)],
+        [add],
     )?)?;
 
     // WHEN: Commit the supplied assignment without allocating any IDs in Kernel.
@@ -1575,6 +1598,12 @@ fn connector_assignments_respect_the_row_id_high_water_mark(
             .get_row_tracking_high_water_mark(&engine)?,
         Some(expected_mark)
     );
+    let files = active_files(snapshot, &engine)?;
+    let file = files.iter().find(|file| file["path"] == path).unwrap();
+    let values = &file["fileConstantValues"];
+    assert_eq!(values["tags"], json!({"source": "update"}));
+    assert_eq!(values["baseRowId"], base);
+    assert_eq!(values["defaultRowCommitVersion"], version);
     if provided.is_none() && (version == 0 || records == 0) {
         let domains = test_utils::read_actions_from_commit(&url, 1, DOMAIN_METADATA_NAME).unwrap();
         assert!(
@@ -1591,7 +1620,7 @@ fn connector_assignments_respect_the_row_id_high_water_mark(
 #[case::first_id_overflows(i64::MAX - 2, 1, Some("overflow LONG"))]
 #[case::last_id_overflows(i64::MAX - 3, 1, Some("overflow LONG"))]
 #[case::count_overflows(10, i64::MAX, Some("overflowed"))]
-fn kernel_assignment_after_connector_assignment(
+fn kernel_assignment_after_connector_ids_reaches_long_max_and_rejects_overflow(
     #[case] base: i64,
     #[case] records: i64,
     #[case] error: Option<&str>,

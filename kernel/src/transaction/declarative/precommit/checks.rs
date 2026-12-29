@@ -994,7 +994,7 @@ fn is_dv_update_add() -> Predicate {
     Predicate::and(col!("add").is_not_null(), col!("replacedDv").is_not_null())
 }
 
-fn file_context(path: Option<&str>) -> String {
+pub(super) fn file_context(path: Option<&str>) -> String {
     path.map(|p| format!("for '{p}'"))
         .unwrap_or_else(|| "with missing path".to_owned())
 }

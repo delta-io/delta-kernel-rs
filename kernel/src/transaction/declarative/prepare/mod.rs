@@ -5,20 +5,21 @@ mod tests;
 
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
+use super::ValidatedFileActions;
 use crate::actions::{
     ADD_NAME, ADD_SCHEMA, COMMIT_INFO_NAME, DOMAIN_METADATA_NAME, DomainMetadata, METADATA_NAME,
     NUM_RECORDS, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME, TIGHT_BOUNDS, get_commit_schema,
 };
 use crate::expressions::{
-    Expression, ExpressionStructPatchBuilder, Predicate, Scalar, UnaryExpressionOp, col,
-    column_name, lit, null_lit,
+    Expression, ExpressionStructPatchBuilder, Scalar, UnaryExpressionOp, col, column_name, lit,
+    null_lit,
 };
 use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt, RelationRef};
 use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
 use crate::scan::log_replay::{
     BASE_ROW_ID_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME, STATS_NAME, STATS_PARSED_NAME,
 };
-use crate::schema::{DataType, StructField, ToSchema as _};
+use crate::schema::{DataType, StructField};
 use crate::transaction::actions::build_remove_action_projection;
 use crate::transaction::{Declarative, NonfileCommitActions, Transaction};
 use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
@@ -36,7 +37,7 @@ impl<S> Transaction<S, Declarative> {
         engine: &dyn Engine,
         executor: &dyn PlanExecutor,
         nonfile: &NonfileCommitActions,
-        dv_updates: Option<&RelationRef>,
+        validated: &ValidatedFileActions,
     ) -> KernelResult<CommitBatches> {
         if self.is_adaptive_metadata_enabled() {
             return Err(KernelError::unsupported(
@@ -49,8 +50,12 @@ impl<S> Transaction<S, Declarative> {
             ));
         }
 
-        let (row_tracking_plan, watermark) =
-            self.prepare_row_tracking(engine, executor, nonfile.commit_version)?;
+        let (row_tracking_plan, watermark) = self.prepare_row_tracking(
+            engine,
+            executor,
+            nonfile.commit_version,
+            validated.max_fresh_row_id,
+        )?;
 
         // Convert all staged changes into action relations
         let mut action_plans = Vec::new();
@@ -90,7 +95,7 @@ impl<S> Transaction<S, Declarative> {
             action_plans.push(remove_plan);
         }
 
-        if let Some(dv_updates) = dv_updates {
+        if let Some(dv_updates) = &validated.dv_updates {
             action_plans.push(prepare_adds_removes_from_dv_updates(dv_updates)?);
         }
 
@@ -108,12 +113,15 @@ impl<S> Transaction<S, Declarative> {
         })
     }
 
-    /// Prepares Kernel assignment and the row tracking domain update, if needed.
+    /// Chooses whether to omit row tracking, preserve connector assignments, or assign IDs in
+    /// Kernel. Returns the domain update using the validated maximum fresh ID for connector
+    /// assignments or the total record count for Kernel assignments.
     fn prepare_row_tracking(
         &self,
         engine: &dyn Engine,
         executor: &dyn PlanExecutor,
         commit_version: Version,
+        max_fresh_row_id: Option<i64>,
     ) -> KernelResult<(RowTrackingPlan, Option<RowTrackingDomainMetadata>)> {
         if !self
             .effective_table_config
@@ -130,6 +138,13 @@ impl<S> Transaction<S, Declarative> {
         if staged.add_files.is_empty() {
             return Ok((RowTrackingPlan::Untracked, initial_domain()));
         }
+        if staged.connector_assigned_row_tracking {
+            let domain = max_fresh_row_id
+                .map(RowTrackingDomainMetadata::new)
+                .or_else(initial_domain);
+            return Ok((RowTrackingPlan::Connector, domain));
+        }
+
         let commit_version = version_as_i64(commit_version)?;
         let adds = PlanBuilder::union_all(
             staged
@@ -138,14 +153,7 @@ impl<S> Transaction<S, Declarative> {
                 .cloned()
                 .map(PlanBuilder::relation_source),
         )?;
-        if staged.connector_assigned_row_tracking {
-            let watermark = validate_fresh_ranges(executor, adds, commit_version)?;
-            let domain = watermark
-                .map(RowTrackingDomainMetadata::new)
-                .or_else(initial_domain);
-            return Ok((RowTrackingPlan::Connector, domain));
-        }
-
+        // TODO(#4727): Move the record-count aggregation into the pre-commit plan.
         let plan = adds
             .aggregate_ungrouped(|agg| agg.count_star().sum(column_name!("stats", NUM_RECORDS)))?
             .build()?;
@@ -156,6 +164,7 @@ impl<S> Transaction<S, Declarative> {
         let num_records = num_records.ok_or_else(|| {
             KernelError::internal_error("Missing row tracking record total for Kernel assignment")
         })?;
+        // TODO(#4727): Read the row tracking domain through a declarative plan.
         let previous = self
             .read_row_tracking_high_water_mark(engine)?
             .unwrap_or(ROW_TRACKING_INITIAL_HIGH_WATER_MARK);
@@ -168,41 +177,6 @@ impl<S> Transaction<S, Declarative> {
             .ok_or_else(row_id_overflow)?;
         Ok((assignment, Some(RowTrackingDomainMetadata::new(watermark))))
     }
-}
-
-/// Returns the highest fresh ID, rejecting overlaps across all staged Add relations.
-fn validate_fresh_ranges(
-    executor: &dyn PlanExecutor,
-    adds: PlanBuilder,
-    commit_version: i64,
-) -> KernelResult<Option<i64>> {
-    // Pre-commit checks ensure each range fits in LONG. Subtract first so a single row
-    // starting at LONG_MAX remains representable.
-    let num_records = col!("stats", NUM_RECORDS);
-    let last_id = col!(BASE_ROW_ID_NAME) + (num_records.clone() - lit(1i64));
-    let plan = adds
-        .filter(Predicate::and(
-            col!(DEFAULT_ROW_COMMIT_VERSION_NAME).eq(lit(commit_version)),
-            num_records.gt(lit(0i64)),
-        ))?
-        .project(
-            Expression::struct_from([col!(BASE_ROW_ID_NAME), last_id]),
-            FreshRowRange::schema_ref().clone(),
-        )?
-        .build()?;
-
-    // The plan has no ordered window operator. Only the inclusive endpoints cross into Kernel.
-    let mut ranges: Vec<FreshRowRange> = executor.execute_plan_into(plan)?;
-    ranges.sort_unstable_by_key(|range| range.base_row_id);
-    for [left, right] in ranges.array_windows() {
-        if right.base_row_id <= left.last_id {
-            return Err(KernelError::invalid_transaction_state(format!(
-                "Connector assigned overlapping fresh row ID ranges [{}..={}] and [{}..={}]",
-                left.base_row_id, left.last_id, right.base_row_id, right.last_id,
-            )));
-        }
-    }
-    Ok(ranges.last().map(|range| range.last_id))
 }
 
 // Converts scalar actions (with the given field name) into a Values plan
@@ -250,12 +224,6 @@ fn project_to_actions(
 struct AddRecordCount {
     count: i64,
     num_records: Option<i64>,
-}
-
-#[derive(ToSchema, TryFromStructData)]
-struct FreshRowRange {
-    base_row_id: i64,
-    last_id: i64,
 }
 
 enum RowTrackingPlan {

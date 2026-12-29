@@ -24,6 +24,7 @@
 //! results. For validation checks a null struct means success and a present struct means failure,
 //! even when all its fields are null. [`validate_result`]
 //! examines the summary in selected-check order and returns the first failing check's error.
+//! After these checks pass, [`validate_fresh_ranges`] checks for overlaps across connector Adds.
 //! Invalid DV descriptors in failure payloads can fail decoding before check order is applied.
 
 mod checks;
@@ -47,11 +48,12 @@ use delta_kernel_derive::{ToSchema, TryFromStructData};
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::{ADD_SCHEMA, NUM_RECORDS, REMOVE_SCHEMA};
 use crate::expressions::{
-    ColumnName, Expression, ExpressionStructPatchBuilder, StructData, col, null_lit,
+    ColumnName, Expression, ExpressionStructPatchBuilder, Predicate, StructData, col, lit, null_lit,
 };
 use crate::plans::ir::nodes::{Agg, Aggregate, AggregateBuilder};
-use crate::plans::{Plan, PlanBuilder, RelationRef};
+use crate::plans::{Plan, PlanBuilder, PlanExecutor, PlanExecutorExt as _, RelationRef};
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
+use crate::scan::log_replay::{BASE_ROW_ID_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME};
 use crate::schema::compare::SchemaComparison;
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
 use crate::struct_patch::{StructPatchBuilder, project_struct_preserving_nulls};
@@ -88,6 +90,54 @@ impl CheckResults {
         u64::try_from(self.num_dv_updates.unwrap_or_default())
             .map_err(|_| KernelError::internal_error("Negative DV update count"))
     }
+}
+
+#[derive(ToSchema, TryFromStructData)]
+struct FreshRowRange {
+    path: Option<String>,
+    base_row_id: i64,
+    last_id: i64,
+}
+
+/// Returns the highest fresh ID, rejecting overlaps across all staged Add relations.
+pub(super) fn validate_fresh_ranges(
+    executor: &dyn PlanExecutor,
+    adds: &[RelationRef],
+    commit_version: i64,
+) -> KernelResult<Option<i64>> {
+    // Pre-commit checks ensure each range fits in LONG. Subtract first so a single row
+    // starting at LONG_MAX remains representable.
+    let num_records = col!("stats", NUM_RECORDS);
+    let last_id = col!(BASE_ROW_ID_NAME) + (num_records.clone() - lit(1i64));
+    let plan = PlanBuilder::union_all(adds.iter().cloned().map(PlanBuilder::relation_source))?
+        .filter(Predicate::and(
+            col!(DEFAULT_ROW_COMMIT_VERSION_NAME).eq(lit(commit_version)),
+            num_records.gt(lit(0i64)),
+        ))?
+        .project(
+            Expression::struct_from([col!("path"), col!(BASE_ROW_ID_NAME), last_id]),
+            FreshRowRange::schema_ref().clone(),
+        )?
+        .build()?;
+
+    // The plan API has no ordered window operator. Sort the inclusive ranges in Kernel
+    // after the shared plan has validated each individual Add.
+    let mut ranges: Vec<FreshRowRange> = executor.execute_plan_into(plan)?;
+    ranges.sort_unstable_by_key(|range| range.base_row_id);
+    for [left, right] in ranges.array_windows() {
+        if right.base_row_id <= left.last_id {
+            return Err(KernelError::invalid_transaction_state(format!(
+                "Connector assigned overlapping fresh row ID ranges [{}..={}] {} and [{}..={}] {}",
+                left.base_row_id,
+                left.last_id,
+                checks::file_context(left.path.as_deref()),
+                right.base_row_id,
+                right.last_id,
+                checks::file_context(right.path.as_deref()),
+            )));
+        }
+    }
+    Ok(ranges.last().map(|range| range.last_id))
 }
 
 /// Defines a pre-commit rule over staged rows or aggregates of the shared input.

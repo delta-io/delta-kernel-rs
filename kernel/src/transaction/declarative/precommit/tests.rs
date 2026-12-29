@@ -8,7 +8,7 @@ use crate::arrow::compute::concat_batches;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{MapData, Scalar, col, column_name, lit};
-use crate::plans::{Operation, PlanExecutor, PlanExecutorExt as _, PlanResult};
+use crate::plans::{Operation, PlanExecutor, PlanResult};
 use crate::scan::scan_row_schema;
 use crate::schema::compare::schemas_identical;
 use crate::schema::{MapType, SchemaStructPatchBuilder, schema_ref};
