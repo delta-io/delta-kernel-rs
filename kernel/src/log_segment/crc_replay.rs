@@ -175,10 +175,9 @@ impl LogSegment {
     /// metadata could not be recovered from it.
     ///
     /// File stats sum the checkpoint's AddFile actions (a reconciled checkpoint holds only live
-    /// files). Domain metadata and set transactions are
-    /// [`Complete`](DomainMetadataState::Complete) since a checkpoint is authoritative.
-    /// `in_commit_timestamp_opt` is left `None`: a checkpoint carries no `commitInfo`, so the
-    /// caller sets the ICT on the returned CRC afterward.
+    /// files). Domain metadata and set transactions are complete since a checkpoint is
+    /// authoritative. `in_commit_timestamp_opt` is left `None`: a checkpoint carries no
+    /// `commitInfo`, so the caller sets the ICT on the returned CRC afterward.
     pub(crate) fn build_crc_from_checkpoint(
         &self,
         engine: &dyn Engine,
@@ -186,9 +185,8 @@ impl LogSegment {
         let Some(version) = self.checkpoint_version else {
             return Ok(None);
         };
-        // The checkpoint covers the full table, so `into_complete_crc` produces a Complete CRC.
-        // Invalid Add sizes mark replay unsafe and degrade its file stats to `Indeterminate`.
         let mut acc = CrcReplayAccumulator::new(Some(FileSizeHistogram::create_default()));
+        let mut visitor = CheckpointCrcVisitor { acc: &mut acc };
         // Read only the checkpoint parquet plus any V2 sidecars via `create_checkpoint_stream`.
         let batches = self
             .create_checkpoint_stream(
@@ -198,9 +196,7 @@ impl LogSegment {
             )?
             .actions;
         for batch in batches {
-            let batch = batch?;
-            let mut visitor = CheckpointCrcVisitor { acc: &mut acc };
-            visitor.visit_rows_of(batch.actions())?;
+            visitor.visit_rows_of(batch?.actions())?;
         }
         acc.process_commit_file_end();
         Ok(acc.into_crc_delta().into_complete_crc(version))
@@ -344,6 +340,8 @@ struct CrcReplayAccumulator {
 
     /// Operation from the first commitInfo, used to classify file actions at the commit boundary.
     current_commit_operation: Option<String>,
+    /// Why one of the current commit's file actions has invalid statistics, if one does.
+    current_commit_invalid_file_stats: Option<&'static str>,
     current_commit_saw_commit_info: bool,
 }
 
@@ -370,6 +368,7 @@ impl CrcReplayAccumulator {
             current_file_url: None,
             current_commit_saw_file_action: false,
             current_commit_operation: None,
+            current_commit_invalid_file_stats: None,
             current_commit_saw_commit_info: false,
         }
     }
@@ -426,6 +425,8 @@ impl CrcReplayAccumulator {
                 if policy == FileStatsPolicy::Unsupported {
                     self.delta.unsupported_operation = self.current_commit_operation.take();
                 }
+                self.delta.invalid_file_stats =
+                    self.current_commit_invalid_file_stats.map(str::to_owned);
             }
         }
         for stats in [
@@ -441,6 +442,7 @@ impl CrcReplayAccumulator {
         }
         self.current_commit_saw_file_action = false;
         self.current_commit_operation = None;
+        self.current_commit_invalid_file_stats = None;
     }
 
     // ===== Row-level updates (also the seams used by `on_*` unit tests) =====
@@ -486,6 +488,7 @@ impl CrcReplayAccumulator {
         if size < 0 {
             warn!("CRC reverse-replay: add action has negative size {size}");
             self.current_commit_adds = None;
+            self.current_commit_invalid_file_stats = Some("an add action has a negative size");
             return Ok(());
         }
         let Some(fs) = self.current_commit_adds.as_mut() else {
@@ -512,6 +515,8 @@ impl CrcReplayAccumulator {
             Some(s) if s < 0 => {
                 warn!("CRC reverse-replay: remove action at {path} has negative size {s}");
                 self.current_commit_removes = None;
+                self.current_commit_invalid_file_stats =
+                    Some("a remove action has a negative size");
             }
             Some(s) => {
                 let Some(fs) = self.current_commit_removes.as_mut() else {
@@ -561,7 +566,11 @@ impl CrcReplayAccumulator {
     ) -> KernelResult<()> {
         // `add.size` (required) marks an Add row.
         if let Some(size) = shared[SHARED_COL_ADD_SIZE].get_opt(i, "add.size")? {
-            self.on_add(size)?;
+            if self.current_file_url.is_some() {
+                self.on_add(size)?;
+            } else {
+                self.on_checkpoint_add(size)?;
+            }
         }
         if let Some(domain) = shared[SHARED_COL_DM_DOMAIN].get_opt(i, "domainMetadata.domain")? {
             let configuration: String =
@@ -761,6 +770,28 @@ impl RowVisitor for CommitCrcVisitor<'_> {
 // Checkpoint base construction
 // ============================================================================
 
+impl CrcReplayAccumulator {
+    // Checkpoint adds are live, so no commit policy can exclude an invalid value or offset
+    // an overflow. Check the byte total before inserting a size into a signed histogram bin.
+    fn on_checkpoint_add(&mut self, size: i64) -> KernelResult<()> {
+        let Some(stats) = &self.current_commit_adds else {
+            return Ok(());
+        };
+        if size < 0 {
+            self.current_commit_invalid_file_stats =
+                Some("a live file has a missing or negative size");
+            self.current_commit_adds = None;
+            return Ok(());
+        }
+        if stats.gross_add_bytes > (i64::MAX - size) as u64 {
+            return Err(KernelError::ChecksumWriteUnsupported(
+                "Cannot resolve a CRC to write: the table's file statistics overflow".to_owned(),
+            ));
+        }
+        self.on_add(size)
+    }
+}
+
 /// Action schema for reading a checkpoint into a base [`Crc`], projecting only the leaves the
 /// accumulator needs. `add.size` is the only Add leaf read, and it is required, so its presence
 /// marks an Add row (a checkpoint Add missing `size` errors at read time). A checkpoint has no
@@ -772,8 +803,6 @@ static CHECKPOINT_CRC_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     (&SET_TRANSACTION_FIELD),
     (&DOMAIN_METADATA_FIELD),
 };
-
-// A checkpoint has no source-specific columns, so its projection is the shared columns.
 
 /// Pulls leaf values from a checkpoint batch into the shared [`CrcReplayAccumulator`].
 struct CheckpointCrcVisitor<'a> {
@@ -1036,6 +1065,10 @@ mod tests {
         assert!(acc.current_commit_saw_file_action);
         acc.process_commit_file_end();
         assert!(!acc.delta.is_incremental_safe);
+        assert_eq!(
+            acc.delta.invalid_file_stats.as_deref(),
+            Some("an add action has a negative size")
+        );
     }
 
     // ===== remove =====
@@ -1059,6 +1092,8 @@ mod tests {
         assert!(acc.current_commit_saw_file_action);
         acc.process_commit_file_end();
         assert!(!acc.delta.is_incremental_safe);
+        // `remove.size` is optional, so a missing one is not invalid.
+        assert_eq!(acc.delta.invalid_file_stats, None);
     }
 
     #[test]
@@ -1068,6 +1103,10 @@ mod tests {
         assert!(acc.current_commit_saw_file_action);
         acc.process_commit_file_end();
         assert!(!acc.delta.is_incremental_safe);
+        assert_eq!(
+            acc.delta.invalid_file_stats.as_deref(),
+            Some("a remove action has a negative size")
+        );
     }
 
     // ===== domainMetadata =====

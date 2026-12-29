@@ -179,6 +179,7 @@ fn crc_write_resolution_or_validation_error_retains_mode_and_duration(
         let mut crc = snapshot.crc_at_version().unwrap().as_ref().clone();
         crc.file_stats_state = FileStatsState::Indeterminate {
             unsupported_operation: None,
+            invalid_file_stats: None,
         };
         let version = snapshot.version();
         Arc::get_mut(&mut snapshot).unwrap().crc =

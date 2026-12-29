@@ -24,7 +24,12 @@ pub(crate) fn try_write_crc_file(engine: &dyn Engine, path: &Url, crc: &Crc) -> 
         crc.file_stats_state.is_complete(),
         KernelError::ChecksumWriteUnsupported(match &crc.file_stats_state {
             FileStatsState::Indeterminate {
+                invalid_file_stats: Some(reason),
+                ..
+            } => format!("Cannot write CRC file: {reason}; the table may be corrupted"),
+            FileStatsState::Indeterminate {
                 unsupported_operation: Some(operation),
+                ..
             } =>
                 format!("Cannot write CRC file incrementally: unsupported operation {operation:?}"),
             _ => "Cannot write CRC file with Indeterminate file stats".to_string(),
@@ -242,6 +247,23 @@ mod tests {
         assert!(matches!(result, Err(KernelError::FileAlreadyExists(_))));
     }
 
+    #[test]
+    fn test_write_rejects_invalid_file_stats_naming_the_reason() {
+        let (engine, crc_path) = writer_test_env(0);
+        let mut crc = test_crc(/* ict_supported */ true, /* ict_enabled */ true);
+        crc.file_stats_state = FileStatsState::Indeterminate {
+            unsupported_operation: None,
+            invalid_file_stats: Some("a live file has a negative size".to_owned()),
+        };
+        let result = try_write_crc_file(&engine, crc_path.location.as_url(), &crc);
+        assert!(matches!(
+            result,
+            Err(KernelError::ChecksumWriteUnsupported(message))
+                if message == "Cannot write CRC file: a live file has a negative size; the \
+                               table may be corrupted"
+        ));
+    }
+
     #[rstest]
     fn test_write_rejects_indeterminate_file_stats_with_checksum_write_unsupported(
         #[values(None, Some("UNKNOWN"))] unsupported_operation: Option<&str>,
@@ -250,6 +272,7 @@ mod tests {
         let mut crc = test_crc(/* ict_supported */ true, /* ict_enabled */ true);
         crc.file_stats_state = FileStatsState::Indeterminate {
             unsupported_operation: unsupported_operation.map(str::to_owned),
+            invalid_file_stats: None,
         };
         let result = try_write_crc_file(&engine, crc_path.location.as_url(), &crc);
         let expected = match unsupported_operation {

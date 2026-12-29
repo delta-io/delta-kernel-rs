@@ -1338,6 +1338,7 @@ impl FfiFileStatsState {
             )?)),
             FfiFileStatsStateKind::Indeterminate => Ok(FileStatsState::Indeterminate {
                 unsupported_operation: None,
+                invalid_file_stats: None,
             }),
         }
     }
