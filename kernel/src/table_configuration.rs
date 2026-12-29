@@ -1492,9 +1492,13 @@ impl TableConfiguration {
 
     /// Returns true when the table requires every AddFile to carry a non-null
     /// `stats.numRecords`.
+    ///
+    /// The `clustering` writer feature requires per-file statistics whenever it is supported, even
+    /// when the table has no clustering columns.
     pub(crate) fn requires_stats_num_records(&self) -> bool {
         self.is_feature_enabled(&TableFeature::IcebergCompatV2)
             || self.is_feature_enabled(&TableFeature::IcebergCompatV3)
+            || self.is_feature_supported(&TableFeature::ClusteredTable)
     }
 
     pub(crate) fn validate_feature_support_for_remove(&self) -> KernelResult<()> {

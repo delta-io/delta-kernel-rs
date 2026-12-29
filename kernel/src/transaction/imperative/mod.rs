@@ -394,8 +394,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     ///
     /// Currently checks two protocol requirements:
     /// - `stats.numRecords` must be present when [`requires_stats_num_records`] returns true.
-    /// - Per-file min/max/nullCount must be present for clustering columns when the
-    ///   `ClusteredTable` feature is enabled.
+    /// - Per-file min/max/nullCount must be present for clustering columns, if the table has any.
     ///
     /// Other stat columns (e.g. the conventional "first 32 columns") are not validated here
     /// because they are not protocol-required.
@@ -700,8 +699,12 @@ mod tests {
     use crate::table_features::ColumnMappingMode;
     use crate::table_properties::APPEND_ONLY;
     use crate::transaction::create_table::create_table;
+    use crate::transaction::data_layout::DataLayout;
     use crate::transaction::operation::UpdateTableOperation;
-    use crate::unit_test_utils::{copy_test_table, create_valid_add_file_batch, test_schema_flat};
+    use crate::unit_test_utils::{
+        assert_result_error_with_message, copy_test_table, create_valid_add_file_batch,
+        test_schema_flat,
+    };
     use crate::{
         EvaluationHandler, ExpressionEvaluator, KernelError, PredicateEvaluator, Result, Snapshot,
     };
@@ -1201,6 +1204,8 @@ mod tests {
         Present,
         /// All-null column: nullCount == numRecords, null min/max
         AllNull,
+        /// Same as `Present`, but with a null numRecords
+        NullNumRecords,
     }
 
     /// Creates test add file metadata with configurable stats for the "value" column.
@@ -1236,7 +1241,9 @@ mod tests {
             .map(|(path, stat)| {
                 let stats_scalar = match stat {
                     TestFileStats::None => Scalar::Null(stats_type.clone()),
-                    TestFileStats::Present | TestFileStats::AllNull => {
+                    TestFileStats::Present
+                    | TestFileStats::AllNull
+                    | TestFileStats::NullNumRecords => {
                         let value_struct = |v: Option<i64>| {
                             let scalar = v.map_or(Scalar::Null(DataType::LONG), |n| n.into());
                             Scalar::Struct(
@@ -1244,7 +1251,7 @@ mod tests {
                             )
                         };
                         let (null_count, min, max) = match stat {
-                            TestFileStats::Present => (
+                            TestFileStats::Present | TestFileStats::NullNumRecords => (
                                 value_struct(Some(0)),
                                 value_struct(Some(1)),
                                 value_struct(Some(100)),
@@ -1255,10 +1262,14 @@ mod tests {
                                 value_struct(None),
                             ),
                         };
+                        let num_records = match stat {
+                            TestFileStats::NullNumRecords => Scalar::Null(DataType::LONG),
+                            _ => 100i64.into(),
+                        };
                         Scalar::Struct(
                             StructData::try_new(
                                 stats_schema.clone(),
-                                vec![100i64.into(), null_count, min, max],
+                                vec![num_records, null_count, min, max],
                             )
                             .unwrap(),
                         )
@@ -1343,6 +1354,37 @@ mod tests {
             result.is_ok(),
             "Stats validation should pass when stats are present, got: {result:?}"
         );
+    }
+
+    /// The `clustering` writer feature requires `numRecords` with and without clustering columns.
+    #[rstest]
+    #[case::no_stats(TestFileStats::None, false)]
+    #[case::null_num_records(TestFileStats::NullNumRecords, false)]
+    #[case::present(TestFileStats::Present, true)]
+    fn test_clustering_feature_requires_num_records(
+        #[case] stats: TestFileStats,
+        #[case] is_valid: bool,
+        #[values(&[], &["value"])] clustering_columns: &[&str],
+    ) -> Result<()> {
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let txn = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "value": LONG },
+            "test-engine",
+            true,
+        )
+        .with_data_layout(DataLayout::clustered(clustering_columns))
+        .build(&SyncEngine::new())?;
+
+        let add_files = create_test_add_files(vec!["file1.parquet"], vec![stats]);
+        let result = txn.validate_add_files_stats(&[add_files]);
+
+        if is_valid {
+            result?;
+        } else {
+            assert_result_error_with_message(result, "'stats.numRecords' is required");
+        }
+        Ok(())
     }
 
     #[test]

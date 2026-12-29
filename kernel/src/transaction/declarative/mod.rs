@@ -361,7 +361,6 @@ impl<S> Transaction<S, Declarative> {
         let require_row_tracking_metadata = self
             .effective_table_config
             .should_assign_fresh_row_tracking_metadata();
-        // TODO(#4391): Require file-level statistics for clustered tables even without keys.
         let include_adds = self.effective_table_config.requires_stats_num_records()
             || require_row_tracking_metadata;
         let include_dvs = !self.staged_data_changes.dv_updates.is_empty();
@@ -1049,6 +1048,28 @@ mod tests {
 
     // This test only validates which checks are selected. The check logic is validated in
     // precommit/tests.rs.
+    #[test]
+    fn selects_num_records_check_for_clustering_feature_without_columns() -> Result<()> {
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let columns: [&str; 0] = [];
+        let txn = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        )
+        .with_data_layout(DataLayout::clustered(columns))
+        .with_execution_mode::<Declarative>()
+        .build(&SyncEngine::new())?;
+        let checks = txn.file_action_checks()?;
+        let names: Vec<_> = checks.iter().map(|check| check.name()).collect();
+        assert!(names.contains(&"numRecords"));
+        assert!(!names.contains(&"clusteringStats"));
+        Ok(())
+    }
+
+    // This test only validates which checks are selected. The check logic is validated in
+    // precommit/tests.rs.
     #[rstest]
     #[case::no_clustering(&[])]
     #[case::one_column(&["id"])]
@@ -1083,7 +1104,7 @@ mod tests {
         if columns.is_empty() {
             expected.push("noClusteringProvider");
         } else {
-            expected.push("clusteringStats");
+            expected.extend(["numRecords", "clusteringStats"]);
         }
         let checks = txn.file_action_checks()?;
         assert_eq!(
