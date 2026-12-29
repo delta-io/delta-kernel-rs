@@ -13,13 +13,12 @@ use crate::expressions::{
     Expression, ExpressionStructPatchBuilder, Predicate, Scalar, UnaryExpressionOp, col,
     column_name, lit, null_lit,
 };
-use crate::plans::ir::nodes::Agg;
 use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt, RelationRef};
 use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
 use crate::scan::log_replay::{
     BASE_ROW_ID_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME, STATS_NAME, STATS_PARSED_NAME,
 };
-use crate::schema::{DataType, StructField, schema_ref};
+use crate::schema::{DataType, StructField, ToSchema as _};
 use crate::transaction::actions::build_remove_action_projection;
 use crate::transaction::{Declarative, NonfileCommitActions, Transaction};
 use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
@@ -123,81 +122,87 @@ impl<S> Transaction<S, Declarative> {
             return Ok((RowTrackingPlan::Untracked, None));
         }
 
-        let (info, watermark) =
-            self.compute_high_watermark(engine, executor, version_as_i64(commit_version)?)?;
-        let domain = match watermark {
-            Some(mark) => Some(RowTrackingDomainMetadata::new(mark)),
-            None if self.is_create_table() => Some(RowTrackingDomainMetadata::initial()),
-            None => None,
+        let staged = &self.staged_data_changes;
+        let initial_domain = || {
+            self.is_create_table()
+                .then(RowTrackingDomainMetadata::initial)
         };
-        Ok((info, domain))
-    }
-
-    /// Counts physical rows for Kernel assignment or takes the maximum fresh row ID supplied
-    /// by the connector. Only Kernel assignment needs a starting ID for the prefix sum.
-    fn compute_high_watermark(
-        &self,
-        engine: &dyn Engine,
-        executor: &dyn PlanExecutor,
-        commit_version: i64,
-    ) -> KernelResult<(RowTrackingPlan, Option<i64>)> {
-        let staged_adds = &self.staged_data_changes.add_files;
-        if staged_adds.is_empty() {
-            return Ok((RowTrackingPlan::Untracked, None));
+        if staged.add_files.is_empty() {
+            return Ok((RowTrackingPlan::Untracked, initial_domain()));
         }
-        let inputs = staged_adds
-            .iter()
-            .cloned()
-            .map(PlanBuilder::relation_source);
-        let adds = PlanBuilder::union_all(inputs)?;
-        let aggregate = |input: PlanBuilder, op: Agg| -> KernelResult<Option<i64>> {
-            let plan = input
-                .aggregate_ungrouped(|agg| agg.count_star().aggregate_as(op, "value"))?
-                .build()?;
-            let RowTrackingAggregate { count, value } = executor.execute_plan_into(plan)?;
-            if count == 0 {
-                return Ok(None);
-            }
-            value
-                .map(Some)
-                .ok_or_else(|| KernelError::internal_error("Missing row tracking aggregate"))
+        let commit_version = version_as_i64(commit_version)?;
+        let adds = PlanBuilder::union_all(
+            staged
+                .add_files
+                .iter()
+                .cloned()
+                .map(PlanBuilder::relation_source),
+        )?;
+        if staged.connector_assigned_row_tracking {
+            let watermark = validate_fresh_ranges(executor, adds, commit_version)?;
+            let domain = watermark
+                .map(RowTrackingDomainMetadata::new)
+                .or_else(initial_domain);
+            return Ok((RowTrackingPlan::Connector, domain));
+        }
+
+        let plan = adds
+            .aggregate_ungrouped(|agg| agg.count_star().sum(column_name!("stats", NUM_RECORDS)))?
+            .build()?;
+        let AddRecordCount { count, num_records } = executor.execute_plan_into(plan)?;
+        if count == 0 {
+            return Ok((RowTrackingPlan::Untracked, initial_domain()));
+        }
+        let num_records = num_records.ok_or_else(|| {
+            KernelError::internal_error("Missing row tracking record total for Kernel assignment")
+        })?;
+        let previous = self
+            .read_row_tracking_high_water_mark(engine)?
+            .unwrap_or(ROW_TRACKING_INITIAL_HIGH_WATER_MARK);
+        let assignment = RowTrackingPlan::Kernel {
+            first_row_id: previous.checked_add(1).ok_or_else(row_id_overflow)?,
+            commit_version,
         };
+        let watermark = previous
+            .checked_add(num_records)
+            .ok_or_else(row_id_overflow)?;
+        Ok((assignment, Some(RowTrackingDomainMetadata::new(watermark))))
+    }
+}
 
-        let assign_row_ids = !self.has_staged_row_tracking_values();
-        if assign_row_ids {
-            let Some(num_records) = aggregate(adds, Agg::sum(column_name!("stats", NUM_RECORDS)))?
-            else {
-                return Ok((RowTrackingPlan::Untracked, None));
-            };
-            let previous = self
-                .read_row_tracking_high_water_mark(engine)?
-                .unwrap_or(ROW_TRACKING_INITIAL_HIGH_WATER_MARK);
-            let info = RowTrackingPlan::Kernel {
-                first_row_id: previous.checked_add(1).ok_or_else(row_id_overflow)?,
-                commit_version,
-            };
-            let watermark = previous
-                .checked_add(num_records)
-                .ok_or_else(row_id_overflow)?;
-            Ok((info, Some(watermark)))
-        } else {
-            // Only nonempty fresh ranges advance the mark. Subtract before adding so that a
-            // single row with baseRowId = LONG_MAX is representable.
-            let num_records = col!("stats", NUM_RECORDS);
-            let last_id = col!(BASE_ROW_ID_NAME) + (num_records.clone() - lit(1i64));
-            let ranges = adds
-                .filter(Predicate::and(
-                    col!(DEFAULT_ROW_COMMIT_VERSION_NAME).eq(lit(commit_version)),
-                    num_records.gt(lit(0i64)),
-                ))?
-                .project(
-                    Expression::struct_from([last_id]),
-                    schema_ref! { nullable "lastId": LONG },
-                )?;
-            let watermark = aggregate(ranges, Agg::max(column_name!("lastId")))?;
-            Ok((RowTrackingPlan::Connector, watermark))
+/// Returns the highest fresh ID, rejecting overlaps across all staged Add relations.
+fn validate_fresh_ranges(
+    executor: &dyn PlanExecutor,
+    adds: PlanBuilder,
+    commit_version: i64,
+) -> KernelResult<Option<i64>> {
+    // Pre-commit checks ensure each range fits in LONG. Subtract first so a single row
+    // starting at LONG_MAX remains representable.
+    let num_records = col!("stats", NUM_RECORDS);
+    let last_id = col!(BASE_ROW_ID_NAME) + (num_records.clone() - lit(1i64));
+    let plan = adds
+        .filter(Predicate::and(
+            col!(DEFAULT_ROW_COMMIT_VERSION_NAME).eq(lit(commit_version)),
+            num_records.gt(lit(0i64)),
+        ))?
+        .project(
+            Expression::struct_from([col!(BASE_ROW_ID_NAME), last_id]),
+            FreshRowRange::schema_ref().clone(),
+        )?
+        .build()?;
+
+    // The plan has no ordered window operator. Only the inclusive endpoints cross into Kernel.
+    let mut ranges: Vec<FreshRowRange> = executor.execute_plan_into(plan)?;
+    ranges.sort_unstable_by_key(|range| range.base_row_id);
+    for [left, right] in ranges.array_windows() {
+        if right.base_row_id <= left.last_id {
+            return Err(KernelError::invalid_transaction_state(format!(
+                "Connector assigned overlapping fresh row ID ranges [{}..={}] and [{}..={}]",
+                left.base_row_id, left.last_id, right.base_row_id, right.last_id,
+            )));
         }
     }
+    Ok(ranges.last().map(|range| range.last_id))
 }
 
 // Converts scalar actions (with the given field name) into a Values plan
@@ -242,9 +247,15 @@ fn project_to_actions(
 }
 
 #[derive(ToSchema, TryFromStructData)]
-struct RowTrackingAggregate {
+struct AddRecordCount {
     count: i64,
-    value: Option<i64>,
+    num_records: Option<i64>,
+}
+
+#[derive(ToSchema, TryFromStructData)]
+struct FreshRowRange {
+    base_row_id: i64,
+    last_id: i64,
 }
 
 enum RowTrackingPlan {

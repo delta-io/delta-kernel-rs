@@ -173,8 +173,9 @@ impl<S> Transaction<S, Declarative> {
     /// rows.
     ///
     /// Kernel checks each assignment against the high-water mark and committing version.
-    /// The connector must verify the original file metadata and identity and ensure that row ID
-    /// ranges do not overlap across files. Kernel does not compare ranges between Adds.
+    /// Kernel also rejects overlaps between nonempty fresh ranges in the transaction. This
+    /// check collects two LONG values per nonempty fresh file in Kernel. The connector must
+    /// verify the identity and original metadata of recommitted files.
     ///
     /// # Stats
     ///
@@ -219,6 +220,9 @@ impl<S> Transaction<S, Declarative> {
                  defaultRowCommitVersion)",
             ));
         }
+        if adds.is_empty() {
+            self.staged_data_changes.connector_assigned_row_tracking = has_assigned_row_tracking;
+        }
         adds.push(add_metadata);
         Ok(())
     }
@@ -231,25 +235,22 @@ impl<S> Transaction<S, Declarative> {
                 "Staged adds must include both baseRowId and defaultRowCommitVersion or neither",
             ));
         }
-        if has_base
-            && !self
-                .effective_table_config
-                .should_assign_fresh_row_tracking_metadata()
-        {
-            return Err(KernelError::schema(
-                "Cannot stage baseRowId and defaultRowCommitVersion when row tracking is \
-                 unsupported or suspended",
-            ));
+        if has_base {
+            let config = &self.effective_table_config;
+            if !config.is_feature_supported(&TableFeature::RowTracking) {
+                return Err(KernelError::invalid_transaction_state(
+                    "Cannot stage baseRowId and defaultRowCommitVersion because the table \
+                     protocol does not support row tracking",
+                ));
+            }
+            if config.is_row_tracking_suspended() {
+                return Err(KernelError::invalid_transaction_state(
+                    "Cannot stage baseRowId and defaultRowCommitVersion while \
+                     delta.rowTrackingSuspended is true",
+                ));
+            }
         }
         Ok(has_base)
-    }
-
-    // Staging requires identical schemas and both tracking fields together.
-    fn has_staged_row_tracking_values(&self) -> bool {
-        self.staged_data_changes
-            .add_files
-            .first()
-            .is_some_and(|adds| adds.schema().contains(BASE_ROW_ID_NAME))
     }
 
     /// Submits actions and returns the committer's response with its elapsed time.
@@ -429,7 +430,7 @@ impl<S> Transaction<S, Declarative> {
                 include_dvs,
             }));
         }
-        if self.has_staged_row_tracking_values() {
+        if self.staged_data_changes.connector_assigned_row_tracking {
             let watermark = self
                 .read_row_tracking_high_water_mark(engine)?
                 .unwrap_or(ROW_TRACKING_INITIAL_HIGH_WATER_MARK)
@@ -886,7 +887,8 @@ mod tests {
             "all staged adds must have the same stats schema and optional columns",
         );
 
-        // THEN: The first relation remains staged and reordering its fields is allowed.
+        // THEN: Rejection preserves the first relation and its assignment mode.
+        assert!(!txn.staged_data_changes.connector_assigned_row_tracking);
         let staged = &txn.staged_data_changes.add_files;
         assert_eq!(staged.len(), 1);
         assert_eq!(staged[0].id(), "first");

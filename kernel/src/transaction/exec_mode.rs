@@ -53,6 +53,8 @@ pub struct Imperative {
 #[derive(Debug, Default)]
 pub struct Declarative {
     pub(super) add_files: Vec<RelationRef>,
+    // The first successfully staged Add fixes the schema for all subsequent Adds.
+    pub(super) connector_assigned_row_tracking: bool,
     pub(super) remove_files: Vec<RelationRef>,
     // Each pair holds the new DV descriptors and the existing scan files to match against.
     pub(super) dv_updates: Vec<(RelationRef, RelationRef)>,

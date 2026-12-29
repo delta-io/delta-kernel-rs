@@ -22,7 +22,7 @@ use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_wate
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
 use crate::scan::log_replay::scan_row_schema_with_parsed_columns;
 use crate::scan::{ScanMetadata, StatsOptions};
-use crate::schema::{ColumnName, SchemaRef, StructField, StructType, ToSchema as _};
+use crate::schema::{ColumnName, SchemaRef, StructField, StructType, schema_ref};
 use crate::table_configuration::TableConfiguration;
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
@@ -1327,6 +1327,9 @@ fn create_tracked_files(
 #[case::crosses_mark("old", Some(10), Some(0), 4, Some("implies a recommit"))]
 #[case::stale_version("other", Some(13), Some(0), 3, Some("implies a recommit"))]
 #[case::reused_ids("other", Some(12), Some(1), 3, Some("fresh baseRowId above"))]
+#[case::same_base("other", Some(25), Some(1), 1, Some("overlapping fresh row ID ranges"))]
+#[case::shared_endpoint("other", Some(18), Some(1), 3, Some("overlapping fresh row ID ranges"))]
+#[case::nested_range("other", Some(22), Some(1), 1, Some("overlapping fresh row ID ranges"))]
 fn staged_row_tracking_on_active_and_fresh_paths(
     #[case] path: &str,
     #[case] base: Option<i64>,
@@ -1346,7 +1349,8 @@ fn staged_row_tracking_on_active_and_fresh_paths(
         Some(12)
     );
 
-    // WHEN: Stage a candidate and two new ranges in separate relations out of row ID order.
+    // WHEN: Stage the candidate and fresh ranges out of order. A gap before IDs 20-26
+    // can hide an overlap from a check that compares the total row count to the ID span.
     let mut txn = snapshot
         .update_table(
             UpdateTableOperation::Write,
@@ -1361,6 +1365,12 @@ fn staged_row_tracking_on_active_and_fresh_paths(
         schema.clone(),
         [
             tracked_add(path, base, version, records),
+            tracked_add(
+                "first",
+                Some(13), /* base */
+                Some(1),  /* version */
+                1,        /* records */
+            ),
             tracked_add(
                 "last",
                 Some(25), /* base */
@@ -1381,7 +1391,7 @@ fn staged_row_tracking_on_active_and_fresh_paths(
     )?)?;
     let result = txn.commit_declarative(&engine, &FileSystemCommitter);
 
-    // THEN: A mismatch prevents publication. Only the two new files advance the high-water mark.
+    // THEN: Invalid assignments prevent publication. Valid ranges advance the mark to 26.
     if let Some(message) = error {
         assert_result_error_with_message(result, message);
         assert_eq!(
@@ -1398,8 +1408,9 @@ fn staged_row_tracking_on_active_and_fresh_paths(
         Some(26)
     );
     let files = active_files(snapshot, &engine)?;
-    assert_eq!(files.len(), 4);
+    assert_eq!(files.len(), 5);
     for (path, base, version) in [
+        ("first", 13, 1),
         ("earlier", 0, 0),
         ("old", 10, 0),
         ("last", 25, 1),
@@ -1487,23 +1498,34 @@ fn staging_rejects_row_tracking_when_unsupported_or_suspended(
     let result = txn.stage_file_additions_ref(adds);
 
     // THEN: Staging rejects the schema before retaining the relation or inspecting values.
-    assert_result_error_with_message(result, "unsupported or suspended");
+    let cause = if suspended {
+        "delta.rowTrackingSuspended is true"
+    } else {
+        "protocol does not support row tracking"
+    };
+    assert_result_error_with_message(result, cause);
     assert!(txn.staged_data_changes.add_files.is_empty());
     Ok(())
 }
 
 #[rstest]
-#[case::recommit(false, 0, 0, 3, 12)]
-#[case::empty(false, 100, 1, 0, 12)]
-#[case::last_id(false, i64::MAX, 1, 1, i64::MAX)]
-#[case::blind_append(true, 13, 1, 1, 13)]
-#[case::blind_recommit(true, 0, 0, 3, 12)]
-fn supplied_row_tracking_advances_only_for_new_rows(
+#[case::recommit(false, 0, 0, 3, None, Ok(12))]
+#[case::empty(false, 100, 1, 0, None, Ok(12))]
+#[case::last_id(false, i64::MAX, 1, 1, None, Ok(i64::MAX))]
+#[case::blind_append(true, 13, 1, 1, None, Ok(13))]
+#[case::blind_recommit(true, 0, 0, 3, None, Err("blind append"))]
+#[case::below_fresh_range(false, 20, 1, 5, Some(23), Err("calculated value 24"))]
+#[case::at_fresh_end(false, 20, 1, 5, Some(24), Ok(24))]
+#[case::reserve_above_fresh(false, 20, 1, 5, Some(40), Ok(40))]
+#[case::below_snapshot(false, 0, 0, 3, Some(11), Err("calculated value 12"))]
+#[case::reserve_on_recommit(false, 0, 0, 3, Some(15), Ok(15))]
+fn connector_assignments_respect_the_row_id_high_water_mark(
     #[case] blind: bool,
     #[case] base: i64,
     #[case] version: i64,
     #[case] records: i64,
-    #[case] expected_mark: i64,
+    #[case] provided: Option<i64>,
+    #[case] expected: std::result::Result<i64, &str>,
 ) -> Result<()> {
     // GIVEN: The earlier file uses IDs 0 through 2 and a second file uses IDs 10 through 12.
     let dir = tempfile::tempdir().map_err(KernelError::from)?;
@@ -1521,6 +1543,9 @@ fn supplied_row_tracking_advances_only_for_new_rows(
         builder = builder.with_blind_append();
     }
     let mut txn = builder.build(&engine)?;
+    if let Some(mark) = provided {
+        txn = txn.with_row_tracking_high_water_mark(mark)?;
+    }
     let path = if version == 0 { "earlier" } else { "fresh" };
     txn.stage_file_additions_ref(stage_rows(
         &executor,
@@ -1531,26 +1556,32 @@ fn supplied_row_tracking_advances_only_for_new_rows(
     // WHEN: Commit the supplied assignment without allocating any IDs in Kernel.
     let result = txn.commit_declarative(&engine, &FileSystemCommitter);
 
-    // THEN: Blind appends require fresh versions. Only nonempty fresh ranges advance the mark.
-    if blind && version == 0 {
-        assert_result_error_with_message(result, "blind append");
-    } else {
-        let snapshot = result?.unwrap_post_commit_snapshot();
-        assert_eq!(
-            snapshot
-                .reader()
-                .get_row_tracking_high_water_mark(&engine)?,
-            Some(expected_mark)
-        );
-        if version == 0 || records == 0 {
-            let domains =
-                test_utils::read_actions_from_commit(&url, 1, DOMAIN_METADATA_NAME).unwrap();
-            assert!(
-                domains
-                    .iter()
-                    .all(|domain| domain["domain"] != ROW_TRACKING_DOMAIN_NAME)
+    // THEN: An explicit mark must cover the previous mark and every fresh ID.
+    let expected_mark = match expected {
+        Ok(mark) => mark,
+        Err(message) => {
+            assert_result_error_with_message(result, message);
+            assert_eq!(
+                crate::Snapshot::builder_for(url).build(&engine)?.version(),
+                0
             );
+            return Ok(());
         }
+    };
+    let snapshot = result?.unwrap_post_commit_snapshot();
+    assert_eq!(
+        snapshot
+            .reader()
+            .get_row_tracking_high_water_mark(&engine)?,
+        Some(expected_mark)
+    );
+    if provided.is_none() && (version == 0 || records == 0) {
+        let domains = test_utils::read_actions_from_commit(&url, 1, DOMAIN_METADATA_NAME).unwrap();
+        assert!(
+            domains
+                .iter()
+                .all(|domain| domain["domain"] != ROW_TRACKING_DOMAIN_NAME)
+        );
     }
     Ok(())
 }
