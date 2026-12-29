@@ -160,11 +160,12 @@ There are a few key concepts that will help in understanding kernel:
 
 Some design principles which should be considered:
 
-- async should live only in the `Engine` implementation. The core kernel does not use async at
-  all. We do not wish to impose the need for an entire async runtime on an engine or connector. The
-  `DefaultEngine` _does_ use async quite heavily. It doesn't depend on a particular runtime however,
-  and implementations could provide an "executor" based on tokio, smol, async-std, or whatever might
-  be needed. Currently only a `tokio` based executor is provided.
+- Kernel does not choose an async runtime. Engine implementations can use their own runtime. The
+  `DefaultEngine` is async and requires `tokio`.
+  [Connector-driven workflows](docs/user-guide/src/connector/driving_workflows.md) are internally
+  async, but can be driven by both sync and async connectors. Either way, kernel suspends a
+  workflow whenever it needs to perform I/O, and surfaces a request for the connector to execute
+  and send back. Kernel never awaits connector-provided futures.
 - Prefer builder style APIs over object oriented ones.
 - "Simple" set of default-features enabled to provide the basic functionality with the least
   necessary amount of dependencies possible. Putting more complex optimizations or APIs behind

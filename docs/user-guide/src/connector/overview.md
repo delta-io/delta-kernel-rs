@@ -136,6 +136,9 @@ You need a custom `Engine` when:
 To use different cloud storage (S3, Azure, GCS), you do not need a custom engine.
 `DefaultEngine` supports all `object_store` backends without modification.
 
+For declarative filesystem commits, you can serve plan requests directly. See
+[Driving connector workflows](./driving_workflows.md).
+
 ## Getting started
 
 Building a connector typically involves these steps:

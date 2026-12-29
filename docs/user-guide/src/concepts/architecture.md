@@ -27,12 +27,12 @@ Before diving in, here are the key terms used throughout this guide:
   required handlers (`StorageHandler`, `ParquetHandler`, `JsonHandler`,
   `EvaluationHandler`) and one optional handler (`MetricsReporter`).
   A `DefaultEngine` is provided. Connectors can implement their own for better performance
-  with their native data formats and I/O.
+  with their native data formats and I/O. For declarative filesystem commits, Kernel also exposes
+  [workflows that your connector drives](../connector/driving_workflows.md).
 
 ## Layered design
 
-Delta Kernel is organized into layers. Each layer has a clear responsibility and a well-defined
-interface to the layer above and below it.
+This diagram shows the layers of an Engine-based operation.
 
 ```text
  ┌────────────────────────────────────────────┐

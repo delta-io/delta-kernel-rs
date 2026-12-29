@@ -48,6 +48,7 @@
 
 - [Overview](./connector/overview.md)
 - [Implementing the Engine Trait](./connector/implementing_engine.md)
+- [Driving connector workflows](./connector/driving_workflows.md)
 - [The EngineData Trait](./connector/engine_data.md)
 
 # Catalog-Managed Tables

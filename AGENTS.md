@@ -4,8 +4,9 @@
 
 Delta-kernel-rs is a Rust library for building Delta Lake connectors. It encapsulates the
 Delta protocol so connectors can read and write Delta tables without understanding protocol
-internals. Kernel never does I/O directly: it defines _what_ to do via its APIs
-(`Snapshot`, `Scan`, `Transaction`) and delegates _how_ to the `Engine` trait.
+internals. Kernel never does I/O directly. See the
+[execution boundaries](AGENTS/architecture.md#boundaries-that-matter-in-implementation-work)
+for how Kernel delegates work to connectors.
 
 ## Read Before You Start
 
