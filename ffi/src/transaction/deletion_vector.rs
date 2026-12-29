@@ -221,9 +221,14 @@ fn dv_descriptor_map_insert_impl(
 // Apply DV updates to a transaction
 // =============================================================================
 
-/// Stage deletion-vector update actions on the transaction. For every entry in `dv_map`
-/// the kernel emits a Remove + Add action pair on commit (the Add carries the new DV
-/// descriptor; row-level statistics from the original Add are preserved).
+/// Stage deletion-vector update actions on an imperative transaction.
+///
+/// Returns `UnsupportedError` for a declarative transaction and `InvalidTransactionStateError`
+/// for a transaction invalidated by `update_table_txn_add_files`. The caller retains ownership
+/// of `txn` in both cases.
+///
+/// For every entry in `dv_map`, Kernel emits a Remove + Add action pair on commit. The Add
+/// carries the new DV descriptor and preserves the original Add's row-level statistics.
 /// During staging, every descriptor path must match a selected scan row with an accurate
 /// `numRecords` statistic. Commit validates required AddFile fields, including a non-empty
 /// path, non-negative size, and exact physical partition keys.
@@ -253,7 +258,7 @@ pub unsafe extern "C" fn update_table_txn_update_deletion_vectors(
     let result = catch_panic(|| {
         let dv_map = unsafe { dv_map.into_inner() };
         let scan_iter = unsafe { scan_iter.into_inner() };
-        let txn_ref = unsafe { txn.as_mut() };
+        let txn_ref = unsafe { txn.as_mut() }.imperative_mut()?;
         update_table_txn_update_deletion_vectors_impl(txn_ref, *dv_map, &scan_iter).map(|_| true)
     });
     unsafe { result.into_extern_result(&engine_ref) }

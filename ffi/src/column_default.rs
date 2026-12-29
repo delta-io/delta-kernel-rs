@@ -14,12 +14,11 @@
 //! ```
 
 use delta_kernel::KernelResult;
-use delta_kernel::transaction::Transaction;
 
 use crate::error::{ExternResult, IntoExternResult};
 use crate::handle::Handle;
 use crate::panic::catch_panic;
-use crate::transaction::ExclusiveUpdateTableTransaction;
+use crate::transaction::{ExclusiveUpdateTableTransaction, FfiUpdateTransaction};
 use crate::{KernelStringSlice, NullableCvoid, SharedExternEngine, kernel_string_slice};
 
 /// Acknowledges that the connector materializes this table's column defaults before writing data
@@ -84,7 +83,7 @@ pub unsafe extern "C" fn update_table_txn_visit_top_level_column_defaults(
 }
 
 fn visit_top_level_column_defaults_impl(
-    txn: &Transaction,
+    txn: &FfiUpdateTransaction,
     engine_context: NullableCvoid,
     visitor: ColumnDefaultVisitor,
 ) -> KernelResult<usize> {

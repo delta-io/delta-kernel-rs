@@ -121,7 +121,8 @@ authoritative list and signatures, consult the generated
 | `get_engine_builder` / `builder_with_option` / `builder_build` | Create an engine with custom storage options |
 | `builder_with_multithreaded_executor` | Configure the builder to use a multi-threaded tokio executor |
 | `builder_with_io_concurrency` | Configure read-path I/O concurrency (buffer size and batch size) for the JSON and Parquet handlers |
-| `get_plan_executor` | Create a callback-backed plan executor (`declarative-plans`) |
+| `get_plan_executor` | Create a callback-backed plan executor without retention (`declarative-plans`) |
+| `get_plan_executor_with_retention` | Register execution and retention callbacks for declarative commits (`declarative-plans`) |
 | `get_plan_based_engine` | Consume an executor handle to create an engine with plan-backed I/O (`declarative-plans`) |
 | `free_plan_executor` | Release an executor handle that was not consumed by an engine (`declarative-plans`) |
 | `free_engine` | Release the engine handle |
@@ -238,16 +239,23 @@ feature is enabled; the rest are always available.
 | `new_update_table_txn_builder_with_custom_operation` | Create a builder from a snapshot, connector-defined operation, required connector name/version, and `data_change` |
 | `update_table_txn_builder_with_operation_parameters` | Replace the operation parameters recorded in `commitInfo` |
 | `update_table_txn_builder_with_operation_metrics` / `update_table_txn_with_operation_metrics` | Set metrics before writing or replace them with write-time results |
-| `update_table_txn_builder_with_commit_info` / `update_table_txn_with_commit_info` | Set connector commit information before writing or before commit |
+| `update_table_txn_builder_with_commit_info` | Set connector commit information before build (imperative only) |
+| `update_table_txn_with_commit_info` | Replace connector commit information after build (imperative only) |
+| `update_table_txn_with_root_manifest_file` | Stage a root manifest (imperative only, `adaptive-metadata-in-dev`) |
 | `update_table_txn_builder_with_transaction_id` | Add an `(app_id, version)` pair for idempotent writes (see [Idempotent Writes](../writing/idempotent_writes.md)) |
 | `update_table_txn_builder_with_blind_append` | Assert blind-append semantics before `build()` |
 | `update_table_txn_builder_add_column` / `update_table_txn_builder_add_column_at` / `update_table_txn_builder_set_nullable` | Configure schema evolution before `build()` |
 | `update_table_txn_builder_with_domain_metadata` / `update_table_txn_builder_with_domain_metadata_removed` | Add or remove user domain metadata |
-| `update_table_txn_builder_build` / `update_table_txn_builder_build_with_committer` | Consume the builder and produce a transaction |
+| `update_table_txn_builder_build` / `update_table_txn_builder_build_with_committer` | Consume the builder and produce an imperative transaction |
+| `update_table_txn_builder_build_declarative` | Consume the builder and produce a declarative transaction with the filesystem committer. Requires a plan executor with retention (`declarative-plans`) |
 | `free_update_table_txn_builder` | Release a builder without building it |
 | `update_table_txn_with_domain_metadata` / `update_table_txn_with_domain_metadata_removed` | Add or remove late-bound domain metadata on a built transaction |
-| `update_table_txn_add_files` | Append file-level write metadata to the transaction |
-| `update_table_txn_remove_files` | Stage the files selected by a scan-metadata batch for removal |
+| `update_table_txn_with_transaction_id` | Add an `(app_id, version)` pair after build |
+| `update_table_txn_with_row_tracking_high_water_mark` | Set the row-tracking high-water mark after build |
+| `update_table_txn_add_files` | Stage write metadata as engine data (imperative only). Calling this on a declarative transaction invalidates it |
+| `update_table_txn_stage_file_additions_ref` | Stage a retained relation by ID with typed file statistics (declarative only, `declarative-plans`) |
+| `update_table_txn_remove_files` | Stage files selected by a scan-metadata batch for removal (imperative only) |
+| `update_table_txn_update_deletion_vectors` | Stage deletion-vector updates (imperative only) |
 | `update_table_txn_commit` | Commit the transaction and return a committed-transaction handle |
 | `free_update_table_txn` | Release the transaction handle without committing |
 | `committed_transaction_version` / `committed_transaction_post_commit_snapshot` | Inspect a committed transaction without consuming it. The returned snapshot is independently owned |

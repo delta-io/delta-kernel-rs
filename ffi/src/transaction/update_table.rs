@@ -2,17 +2,153 @@
 
 use delta_kernel::Result;
 use delta_kernel::engine_data::FilteredEngineData;
+use delta_kernel::schema::ColumnDefault;
+use delta_kernel::transaction::WriteState;
+#[cfg(feature = "declarative-plans")]
+use delta_kernel::{KernelError, plans::RelationRef, schema::schema_ref, transaction::Declarative};
 
 use super::committed::commit_result_to_committed_handle;
 use super::*;
 use crate::delta_types::{FfiStringArray, FfiStringMap};
 use crate::panic::catch_panic;
+#[cfg(feature = "declarative-plans")]
+use crate::plans::executor::FfiPlanExecutor;
 
-/// A handle for an update-table transaction (`Transaction<UpdateTable>`).
-///
-/// Returned by an update-table builder's build function. Supports all transaction
-/// operations including existing-table-only operations like blind append and file removal.
-#[handle_descriptor(target=FfiTransaction, mutable=true, sized=true)]
+/// An update transaction in the execution mode selected by its builder.
+#[derive(derive_more::From)]
+pub enum FfiUpdateTransaction {
+    /// Stages batches of engine data.
+    Imperative(FfiTransaction),
+    /// Stages retained relations.
+    #[cfg(feature = "declarative-plans")]
+    Declarative(FfiTransaction<UpdateTable, Declarative>),
+    /// Commit is blocked after a void staging call received incompatible input.
+    #[cfg(feature = "declarative-plans")]
+    #[from(skip)]
+    RejectedInput,
+}
+
+// Type-check shared operations against both concrete transaction types.
+macro_rules! dispatch_update {
+    ($value:expr, |$txn:ident| $body:expr, rejected => $rejected:expr $(,)?) => {
+        match $value {
+            FfiUpdateTransaction::Imperative($txn) => $body,
+            #[cfg(feature = "declarative-plans")]
+            FfiUpdateTransaction::Declarative($txn) => $body,
+            #[cfg(feature = "declarative-plans")]
+            FfiUpdateTransaction::RejectedInput => $rejected,
+        }
+    };
+    ($value:expr, try_map($update:expr)) => {
+        dispatch_update!($value, |txn| txn.try_map($update).map(FfiUpdateTransaction::from))
+    };
+    ($value:expr, |$txn:ident| $body:expr $(,)?) => {
+        dispatch_update!(
+            $value, |$txn| $body, rejected => Err(FfiUpdateTransaction::rejected_input())
+        )
+    };
+}
+
+impl FfiUpdateTransaction {
+    pub(crate) fn write_state(&self) -> Result<Arc<WriteState>> {
+        dispatch_update!(
+            self, |txn| txn.write_state(), rejected => Err(Self::rejected_input().into())
+        )
+    }
+
+    pub(crate) fn top_level_column_defaults(
+        &self,
+    ) -> KernelResult<HashMap<String, ColumnDefault<'_>>> {
+        dispatch_update!(self, |txn| txn.top_level_column_defaults())
+    }
+
+    pub(crate) fn ack_column_defaults(&mut self) {
+        dispatch_update!(self, |txn| txn.ack_column_defaults(), rejected => ())
+    }
+
+    #[cfg(test)]
+    pub(super) fn add_files_schema(&self) -> &'static SchemaRef {
+        dispatch_update!(
+            self,
+            |txn| txn.add_files_schema(),
+            rejected => panic!("invalid test transaction"),
+        )
+    }
+
+    pub(crate) fn imperative_mut(&mut self) -> KernelResult<&mut FfiTransaction> {
+        match self {
+            Self::Imperative(txn) => Ok(txn),
+            #[cfg(feature = "declarative-plans")]
+            Self::Declarative(_) => Err(Self::wrong_input()),
+            #[cfg(feature = "declarative-plans")]
+            Self::RejectedInput => Err(Self::rejected_input()),
+        }
+    }
+
+    fn stage_file_additions(&mut self, data: Box<dyn EngineData>) {
+        match self {
+            Self::Imperative(txn) => txn.stage_file_additions(data),
+            #[cfg(feature = "declarative-plans")]
+            _ => *self = Self::RejectedInput,
+        }
+    }
+
+    fn into_imperative(self) -> KernelResult<FfiTransaction> {
+        match self {
+            Self::Imperative(txn) => Ok(txn),
+            #[cfg(feature = "declarative-plans")]
+            Self::Declarative(_) => Err(Self::wrong_input()),
+            #[cfg(feature = "declarative-plans")]
+            Self::RejectedInput => Err(Self::rejected_input()),
+        }
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn wrong_input() -> KernelError {
+        KernelError::unsupported("This operation requires an imperative transaction")
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn rejected_input() -> KernelError {
+        KernelError::invalid_transaction_state(
+            "Transaction invalidated because update_table_txn_add_files received engine data \
+             for a declarative transaction",
+        )
+    }
+
+    fn with_operation_metrics(
+        self,
+        metrics: HashMap<String, Option<String>>,
+    ) -> KernelResult<Self> {
+        dispatch_update!(self, |txn| Ok(txn.with_operation_metrics(metrics).into()))
+    }
+
+    fn with_domain_metadata(self, domain: String, configuration: String) -> KernelResult<Self> {
+        dispatch_update!(self, |txn| {
+            Ok(txn.with_domain_metadata(domain, configuration).into())
+        })
+    }
+
+    fn into_handle(self) -> Handle<ExclusiveUpdateTableTransaction> {
+        Box::new(self).into()
+    }
+
+    fn commit(self, engine: &dyn Engine) -> Result<Handle<ExclusiveCommittedTransaction>> {
+        match self {
+            Self::Imperative(txn) => commit_result_to_committed_handle(txn.commit(engine)),
+            #[cfg(feature = "declarative-plans")]
+            Self::Declarative(txn) => commit_result_to_committed_handle(
+                txn.transaction
+                    .commit_declarative(engine, txn.committer.as_ref()),
+            ),
+            #[cfg(feature = "declarative-plans")]
+            Self::RejectedInput => Err(Self::rejected_input().into()),
+        }
+    }
+}
+
+/// An owned handle to an [`FfiUpdateTransaction`].
+#[handle_descriptor(target=FfiUpdateTransaction, mutable=true, sized=true)]
 pub struct ExclusiveUpdateTableTransaction;
 
 /// A handle for configuring a transaction against an existing table.
@@ -122,6 +258,48 @@ pub unsafe extern "C" fn update_table_txn_builder_build(
     unsafe { result.into_extern_result(&extern_engine) }
 }
 
+/// Builds a declarative update-table transaction with the default filesystem committer.
+///
+/// Use [`get_plan_executor_with_retention`](crate::plans::get_plan_executor_with_retention)
+/// and [`get_plan_based_engine`](crate::plans::get_plan_based_engine). Commit requires the
+/// executor to retain intermediate queries, including the `commitInfo` row.
+///
+/// # Errors
+///
+/// Returns an error for an invalid operation or intent, a missing plan executor, or an FFI
+/// executor without a retention callback. Other executors report retention failures at commit.
+///
+/// # Safety
+///
+/// Both handles must be valid. This call borrows `engine` and unconditionally consumes `builder`,
+/// including on error.
+#[cfg(feature = "declarative-plans")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn update_table_txn_builder_build_declarative(
+    builder: Handle<ExclusiveUpdateTableTransactionBuilder>,
+    engine: Handle<SharedExternEngine>,
+) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
+    let engine = unsafe { engine.as_ref() };
+    let result = catch_panic(|| -> Result<_> {
+        let builder = unsafe { builder.into_inner() };
+        let engine = engine.engine();
+        let executor = engine.require_plan_executor()?;
+        if let Some(ffi) = executor
+            .as_ref()
+            .any_ref()
+            .downcast_ref::<FfiPlanExecutor>()
+        {
+            ffi.require_retention()?;
+        }
+        let txn = builder
+            .with_execution_mode::<Declarative>()
+            .build(engine.as_ref())?;
+        let txn = FfiTransaction::new(txn, Box::new(FileSystemCommitter::new()));
+        Ok(FfiUpdateTransaction::Declarative(txn).into_handle())
+    });
+    unsafe { result.into_extern_result(&engine) }
+}
+
 /// Builds an update-table transaction with a custom committer.
 ///
 /// Returns an error if the operation name or configured intent is invalid.
@@ -152,8 +330,8 @@ fn update_table_txn_builder_build_with_committer_impl(
     committer: Box<dyn Committer>,
 ) -> Result<Handle<ExclusiveUpdateTableTransaction>> {
     let engine = extern_engine.engine();
-    let transaction = builder.build(engine.as_ref());
-    Ok(Box::new(FfiTransaction::new(transaction?, committer)).into())
+    let txn = FfiTransaction::new(builder.build(engine.as_ref())?, committer);
+    Ok(FfiUpdateTransaction::Imperative(txn).into_handle())
 }
 
 /// Frees an update-table builder without building it.
@@ -467,9 +645,9 @@ pub unsafe extern "C" fn update_table_txn_with_transaction_id(
     let engine = unsafe { engine.as_ref() };
     let result = catch_panic(|| {
         let txn = unsafe { *txn.into_inner() };
-        let app_id: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&app_id) };
-        app_id
-            .map(|app_id| Box::new(txn.map(|txn| txn.with_transaction_id(app_id, version))).into())
+        let app_id: String = unsafe { TryFromStringSlice::try_from_slice(&app_id) }?;
+        dispatch_update!(txn, try_map(|t| Ok(t.with_transaction_id(app_id, version))))
+            .map(FfiUpdateTransaction::into_handle)
     });
     unsafe { result.into_extern_result(&engine) }
 }
@@ -492,13 +670,15 @@ pub unsafe extern "C" fn update_table_txn_with_operation_metrics(
     let engine = unsafe { engine.as_ref() };
     let result = catch_panic(|| {
         let txn = unsafe { *txn.into_inner() };
-        unsafe { apply_nullable_string_map(txn, metrics, FfiTransaction::with_operation_metrics) }
-            .map(|txn| Box::new(txn).into())
+        unsafe {
+            apply_nullable_string_map(txn, metrics, FfiUpdateTransaction::with_operation_metrics)
+        }?
+        .map(FfiUpdateTransaction::into_handle)
     });
     unsafe { result.into_extern_result(&engine) }
 }
 
-/// Replaces the connector-defined `commitInfo` row after writing and before commit.
+/// Replaces the connector-defined `commitInfo` row on an imperative transaction before commit.
 ///
 /// Kernel-owned fields and dedicated parameter or metric maps take precedence over same-named
 /// fields in this row.
@@ -518,8 +698,9 @@ pub unsafe extern "C" fn update_table_txn_with_commit_info(
     let result = catch_panic(|| {
         let txn = unsafe { *txn.into_inner() };
         let commit_info = unsafe { commit_info.into_inner() };
+        let txn = txn.into_imperative()?;
         unsafe { apply_commit_info(txn, commit_info, schema, FfiTransaction::with_commit_info) }
-            .map(|txn| Box::new(txn).into())
+            .map(|txn| FfiUpdateTransaction::Imperative(txn).into_handle())
     });
     unsafe { result.into_extern_result(&engine) }
 }
@@ -592,10 +773,10 @@ pub unsafe extern "C" fn update_table_txn_with_domain_metadata(
                 txn,
                 domain,
                 configuration,
-                FfiTransaction::with_domain_metadata,
+                FfiUpdateTransaction::with_domain_metadata,
             )
-        }
-        .map(|txn| Box::new(txn).into())
+        }?
+        .map(FfiUpdateTransaction::into_handle)
     });
     unsafe { result.into_extern_result(&engine) }
 }
@@ -615,9 +796,9 @@ pub unsafe extern "C" fn update_table_txn_with_domain_metadata_removed(
     let engine = unsafe { engine.as_ref() };
     let result = catch_panic(|| {
         let txn = unsafe { *txn.into_inner() };
-        let domain: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&domain) };
-        domain
-            .map(|domain| Box::new(txn.map(|txn| txn.with_domain_metadata_removed(domain))).into())
+        let domain: String = unsafe { TryFromStringSlice::try_from_slice(&domain) }?;
+        dispatch_update!(txn, try_map(|t| Ok(t.with_domain_metadata_removed(domain))))
+            .map(FfiUpdateTransaction::into_handle)
     });
     unsafe { result.into_extern_result(&engine) }
 }
@@ -645,10 +826,9 @@ pub unsafe extern "C" fn update_table_txn_builder_with_domain_metadata_removed(
 
 /// Set an explicit row-tracking high-water mark for this transaction.
 ///
-/// Use this when row IDs must also be coordinated with another system. Kernel still assigns
-/// row-tracking fields to files passed to [`update_table_txn_add_files`] and rejects
-/// `high_water_mark` if it is less than the value calculated from those files. The generic
-/// [`update_table_txn_with_domain_metadata`] API cannot modify `delta.rowTracking` or other
+/// Use this when coordinating row IDs with another system. In both modes, Kernel assigns
+/// row-tracking fields to added files and rejects a mark below the value it calculates.
+/// [`update_table_txn_with_domain_metadata`] cannot modify `delta.rowTracking` or other
 /// system-controlled domains.
 ///
 /// Returns the updated transaction handle, or an error if the transaction already has an explicit
@@ -666,21 +846,17 @@ pub unsafe extern "C" fn update_table_txn_with_row_tracking_high_water_mark(
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
     let engine = unsafe { engine.as_ref() };
     let result = catch_panic(|| {
-        let txn = unsafe { txn.into_inner() };
-        with_row_tracking_high_water_mark_impl(*txn, high_water_mark)
+        let txn = unsafe { *txn.into_inner() };
+        dispatch_update!(
+            txn,
+            try_map(|t| t.with_row_tracking_high_water_mark(high_water_mark))
+        )
+        .map(FfiUpdateTransaction::into_handle)
     });
     unsafe { result.into_extern_result(&engine) }
 }
 
-fn with_row_tracking_high_water_mark_impl(
-    txn: FfiTransaction,
-    high_water_mark: i64,
-) -> KernelResult<Handle<ExclusiveUpdateTableTransaction>> {
-    let txn = txn.try_map(|txn| txn.with_row_tracking_high_water_mark(high_water_mark))?;
-    Ok(Box::new(txn).into())
-}
-
-/// Stages `file` to be committed as this transaction's root manifest.
+/// Stages `file` as the root manifest for an imperative transaction.
 ///
 /// # Safety
 ///
@@ -696,7 +872,7 @@ pub unsafe extern "C" fn update_table_txn_with_root_manifest_file(
     let engine = unsafe { engine.as_ref() };
     let result = catch_panic(|| {
         let txn = unsafe { txn.into_inner() };
-        with_root_manifest_file_impl(*txn, file)
+        with_root_manifest_file_impl(txn.into_imperative()?, file)
     });
     unsafe { result.into_extern_result(&engine) }
 }
@@ -718,7 +894,7 @@ fn with_root_manifest_file_impl(
         size,
     };
     let txn = txn.try_map(|txn| txn.with_root_manifest_file(delta_file))?;
-    Ok(Box::new(txn).into())
+    Ok(FfiUpdateTransaction::Imperative(txn).into_handle())
 }
 
 /// Returns the expected file-statistics schema, including the requested collation bounds.
@@ -744,13 +920,75 @@ pub unsafe extern "C" fn update_table_txn_stats_schema_with_collations(
         let txn = unsafe { txn.as_ref() }
             .ok_or_else(|| delta_kernel::KernelError::generic("transaction must not be null"))?;
         let collations = unsafe { collations.try_to_strings() }?;
-        let schema = unsafe { txn.as_ref() }.stats_schema_with_collations(&collations)?;
+        let txn = unsafe { txn.as_ref() };
+        let schema = dispatch_update!(txn, |t| t.stats_schema_with_collations(&collations))?;
         Ok(schema.into())
     });
     unsafe { result.into_extern_result(&engine) }
 }
 
-/// Stages metadata for files already written. A successful commit adds them to the table.
+/// Stages a write-metadata relation via [`Transaction::stage_file_additions_ref`].
+///
+/// The first four columns are `path STRING`, `partitionValues MAP<STRING, nullable STRING>`,
+/// `size LONG`, and `modificationTime LONG`. All four must be non-null and in that order.
+/// The final column is nullable `stats STRUCT`. Get its type from
+/// [`update_table_txn_stats_schema_with_collations`] using the same `collations`. This FFI
+/// does not support the optional `tags` and `clusteringProvider` columns.
+///
+/// Keep the relation available through commit.
+/// Use a nonempty ID distinct from the decimal IDs generated for retained query results.
+///
+/// Returns `UnsupportedError` for an imperative transaction and `InvalidTransactionStateError`
+/// for a transaction invalidated by [`update_table_txn_add_files`].
+///
+/// # Safety
+///
+/// Consumes a valid `txn` even on error. Commit or free the replacement handle on success.
+/// The engine, relation ID, collation array and its strings must remain valid for this call.
+#[cfg(feature = "declarative-plans")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn update_table_txn_stage_file_additions_ref(
+    txn: Handle<ExclusiveUpdateTableTransaction>,
+    relation_id: KernelStringSlice,
+    collations: FfiStringArray,
+    engine: Handle<SharedExternEngine>,
+) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
+    let engine = unsafe { engine.as_ref() };
+    let result = catch_panic(|| -> KernelResult<_> {
+        let mut txn = unsafe { txn.into_inner() };
+        let inner = match txn.as_mut() {
+            FfiUpdateTransaction::Declarative(inner) => inner,
+            FfiUpdateTransaction::Imperative(_) => {
+                return Err(KernelError::unsupported(
+                    "Retained relations require declarative mode",
+                ));
+            }
+            FfiUpdateTransaction::RejectedInput => {
+                return Err(FfiUpdateTransaction::rejected_input());
+            }
+        };
+        let id: String = unsafe { TryFromStringSlice::try_from_slice(&relation_id) }?;
+        if id.is_empty() {
+            return Err(KernelError::generic(
+                "File additions require a non-empty relation id",
+            ));
+        }
+        let collations = unsafe { collations.try_to_strings() }?;
+        let schema = schema_ref! {
+            ..(inner.add_files_schema().fields().filter(|field| field.name() != "stats")),
+            nullable "stats": (inner.stats_schema_with_collations(&collations)?),
+        };
+        inner.stage_file_additions_ref(RelationRef::new(id, schema))?;
+        Ok(txn.into())
+    });
+    unsafe { result.into_extern_result(&engine) }
+}
+
+/// Stages engine data on an imperative transaction.
+///
+/// On a declarative transaction, this void call discards all staged state and invalidates the
+/// transaction. Subsequent fallible operations return `InvalidTransactionStateError`. Free the
+/// invalidated handle with [`free_update_table_txn`] and rebuild the transaction.
 ///
 /// # Safety
 ///
@@ -765,7 +1003,7 @@ pub unsafe extern "C" fn update_table_txn_add_files(
     txn.stage_file_additions(write_metadata);
 }
 
-/// Stages the selected files for removal from the table. The data files remain in storage.
+/// Stages selected files for removal on an imperative transaction. The files remain in storage.
 ///
 /// `data` must use the scan-row schema and be derived from scan metadata. The removal selection
 /// must select only rows active in the original scan selection vector.
@@ -798,7 +1036,7 @@ pub unsafe extern "C" fn update_table_txn_remove_files(
             raw.iter().map(|&value| value != 0).collect()
         };
         let filtered = FilteredEngineData::try_new(data, selection_vector)?;
-        txn.stage_file_removals(filtered);
+        txn.imperative_mut()?.stage_file_removals(filtered);
         Ok(true)
     });
     unsafe { result.into_extern_result(&engine) }
@@ -839,7 +1077,7 @@ pub unsafe extern "C" fn update_table_txn_commit(
     let result = catch_panic(|| {
         let txn = unsafe { txn.into_inner() };
         let engine = extern_engine.engine();
-        commit_result_to_committed_handle(txn.commit(engine.as_ref()))
+        txn.commit(engine.as_ref())
     });
     unsafe { result.into_extern_result(&extern_engine) }
 }

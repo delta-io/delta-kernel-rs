@@ -31,8 +31,8 @@ use delta_kernel::schema::SchemaRef;
 use delta_kernel::transaction::create_table::CreateTableTransactionBuilder;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{
-    CommitResult, CommittedTransaction, CreateTable, Transaction, UpdateTable,
-    UpdateTableOperation, UpdateTableTransactionBuilder,
+    CommitResult, CommittedTransaction, CreateTable, ExecutionMode, Imperative, Transaction,
+    UpdateTable, UpdateTableOperation, UpdateTableTransactionBuilder,
 };
 use delta_kernel::{Engine, EngineData};
 use delta_kernel_ffi_macros::handle_descriptor;
@@ -63,11 +63,11 @@ use crate::{
     SharedSnapshot, TryFromStringSlice,
 };
 
-unsafe fn apply_nullable_string_map<T>(
+unsafe fn apply_nullable_string_map<T, R>(
     value: T,
     input: &FfiNullableStringMap,
-    apply: impl FnOnce(T, HashMap<String, Option<String>>) -> T,
-) -> KernelResult<T> {
+    apply: impl FnOnce(T, HashMap<String, Option<String>>) -> R,
+) -> KernelResult<R> {
     Ok(apply(value, unsafe { input.try_to_hash_map() }?))
 }
 
@@ -81,12 +81,12 @@ unsafe fn apply_commit_info<T>(
     Ok(apply(value, commit_info, Arc::new(schema)))
 }
 
-unsafe fn apply_domain_metadata<T>(
+unsafe fn apply_domain_metadata<T, R>(
     value: T,
     domain: KernelStringSlice,
     configuration: KernelStringSlice,
-    apply: impl FnOnce(T, String, String) -> T,
-) -> KernelResult<T> {
+    apply: impl FnOnce(T, String, String) -> R,
+) -> KernelResult<R> {
     let domain = unsafe { TryFromStringSlice::try_from_slice(&domain) }?;
     let configuration = unsafe { TryFromStringSlice::try_from_slice(&configuration) }?;
     Ok(apply(value, domain, configuration))
@@ -116,45 +116,47 @@ pub struct MutableCommitter;
 /// The C API binds the committer at build time and commits without one, so transaction handles
 /// carry both.
 #[derive(Deref, DerefMut)]
-pub struct FfiTransaction<STATE = UpdateTable> {
+pub struct FfiTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     #[deref]
     #[deref_mut]
-    transaction: Transaction<STATE>,
+    transaction: Transaction<STATE, MODE>,
     committer: Box<dyn Committer>,
 }
 
 /// The create-table counterpart of [`FfiTransaction`].
 pub type FfiCreateTableTransaction = FfiTransaction<CreateTable>;
 
-impl<STATE: 'static> FfiTransaction<STATE> {
-    fn new(transaction: Transaction<STATE>, committer: Box<dyn Committer>) -> Self {
+impl<STATE: 'static, MODE: ExecutionMode> FfiTransaction<STATE, MODE> {
+    fn new(transaction: Transaction<STATE, MODE>, committer: Box<dyn Committer>) -> Self {
         Self {
             transaction,
             committer,
         }
     }
 
-    fn map(self, map: impl FnOnce(Transaction<STATE>) -> Transaction<STATE>) -> Self {
+    fn map(self, map: impl FnOnce(Transaction<STATE, MODE>) -> Transaction<STATE, MODE>) -> Self {
         Self::new(map(self.transaction), self.committer)
     }
 
     fn try_map(
         self,
-        map: impl FnOnce(Transaction<STATE>) -> KernelResult<Transaction<STATE>>,
+        map: impl FnOnce(Transaction<STATE, MODE>) -> KernelResult<Transaction<STATE, MODE>>,
     ) -> KernelResult<Self> {
         Ok(Self::new(map(self.transaction)?, self.committer))
+    }
+
+    fn with_domain_metadata(self, domain: String, configuration: String) -> Self {
+        self.map(|txn| txn.with_domain_metadata(domain, configuration))
     }
 
     fn with_operation_metrics(self, metrics: HashMap<String, Option<String>>) -> Self {
         self.map(|txn| txn.with_operation_metrics(metrics))
     }
+}
 
+impl<STATE: 'static> FfiTransaction<STATE> {
     fn with_commit_info(self, commit_info: Box<dyn EngineData>, schema: SchemaRef) -> Self {
         self.map(|txn| txn.with_commit_info(commit_info, schema))
-    }
-
-    fn with_domain_metadata(self, domain: String, configuration: String) -> Self {
-        self.map(|txn| txn.with_domain_metadata(domain, configuration))
     }
 
     fn commit(self, engine: &dyn Engine) -> delta_kernel::Result<CommitResult<STATE>> {
@@ -178,6 +180,8 @@ mod tests {
     use delta_kernel::arrow::record_batch::RecordBatch;
     use delta_kernel::engine::arrow_conversion::TryIntoArrow;
     use delta_kernel::engine::arrow_data::ArrowEngineData;
+    #[cfg(feature = "declarative-plans")]
+    use delta_kernel::engine::sync::SyncEngine;
     use delta_kernel::engine_data::FilteredEngineData;
     use delta_kernel::expressions::ColumnName;
     use delta_kernel::metrics::MetricEvent;
@@ -191,6 +195,10 @@ mod tests {
     use delta_kernel::table_features::TableFeature;
     use delta_kernel::transaction::create_table::create_table;
     use delta_kernel::{KernelError, KernelResult, Snapshot};
+    #[cfg(feature = "declarative-plans")]
+    use delta_kernel::{
+        PlanExecutor, engine::arrow_data::EngineDataArrowExt, engine::sync::plan::SyncPlanExecutor,
+    };
     use delta_kernel_ffi::delta_types::{
         FfiColumnNameArray, FfiNullableStringMap, FfiNullableStringMapEntry, FfiStringArray,
         FfiStringMap, FfiStringMapEntry,
@@ -201,7 +209,8 @@ mod tests {
         TEST_ERROR_ALLOCATORS, allocate_bytes, allocate_str, assert_extern_result_delta_error,
         assert_extern_result_error_contains, assert_extern_result_error_with_message,
         build_snapshot, build_update_table_txn, engine_handle_for_store, error_only_engine_handle,
-        ok_or_panic, recover_bytes, recover_error, recover_string,
+        install_thread_local_metrics_reporter, ok_or_panic, recover_bytes, recover_error,
+        recover_string,
     };
     use delta_kernel_ffi::tests::get_default_engine;
     use itertools::Itertools;
@@ -210,10 +219,7 @@ mod tests {
     use tempfile::tempdir;
     use test_utils::delta_kernel_default_engine::DefaultEngine;
     use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
-    use test_utils::{
-        CapturingReporter, install_thread_local_metrics_reporter, set_json_value,
-        setup_test_tables, test_read,
-    };
+    use test_utils::{CapturingReporter, set_json_value, setup_test_tables, test_read};
     use write_context::{
         FfiRowTrackingMetadataColumns, SharedWriteContext,
         create_table_txn_get_partitioned_write_context,
@@ -232,6 +238,16 @@ mod tests {
     use crate::schema_visitor::visit_field_geometry;
     use crate::schema_visitor::{
         visit_field_integer, visit_field_long, visit_field_string, visit_field_struct,
+    };
+    #[cfg(feature = "declarative-plans")]
+    use crate::{
+        KernelBytesSlice, engine_to_handle,
+        error::EngineExecResult,
+        plans::{
+            FfiPlanExecutorCapabilities, get_plan_based_engine, get_plan_executor,
+            get_plan_executor_with_retention, result::CPlanResult,
+        },
+        scan::{free_scan, scan, scan_metadata_iter_init},
     };
     use crate::{
         KernelStringSlice, NullableCvoid, OptionalValue, Url, free_engine, free_schema,
@@ -386,13 +402,13 @@ mod tests {
         unsafe { KernelStringSlice::new_unsafe(value) }
     }
 
-    unsafe fn build_update_transaction(
+    fn update_transaction_builder(
         path: &str,
         engine: &Handle<SharedExternEngine>,
         data_change: bool,
         engine_info: &str,
         operation: KernelUpdateTableOperation,
-    ) -> Handle<ExclusiveUpdateTableTransaction> {
+    ) -> Handle<ExclusiveUpdateTableTransactionBuilder> {
         let snapshot = unsafe { build_snapshot(ffi_str(path), engine.shallow_copy()) };
         let builder = ok_or_panic(unsafe {
             new_update_table_txn_builder(
@@ -404,12 +420,494 @@ mod tests {
             )
         });
         unsafe { free_snapshot(snapshot) };
+        builder
+    }
+
+    unsafe fn build_update_transaction(
+        path: &str,
+        engine: &Handle<SharedExternEngine>,
+        data_change: bool,
+        engine_info: &str,
+        operation: KernelUpdateTableOperation,
+    ) -> Handle<ExclusiveUpdateTableTransaction> {
+        let builder = update_transaction_builder(path, engine, data_change, engine_info, operation);
         unsafe {
             ok_or_panic(update_table_txn_builder_build(
                 builder,
                 engine.shallow_copy(),
             ))
         }
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn declarative_update(
+        path: &str,
+        engine: &Handle<SharedExternEngine>,
+        data_change: bool,
+    ) -> Handle<ExclusiveUpdateTableTransaction> {
+        let builder = update_transaction_builder(
+            path,
+            engine,
+            data_change,
+            "test",
+            KernelUpdateTableOperation::Write,
+        );
+        unsafe {
+            ok_or_panic(update_table_txn_builder_build_declarative(
+                builder,
+                engine.shallow_copy(),
+            ))
+        }
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[case::without_row_tracking(None, None)]
+    #[case::explicit_mark(Some(7), None)]
+    #[case::below_assigned_row_ids(Some(5), Some("cannot be less than the calculated value 6"))]
+    #[tokio::test]
+    async fn declarative_update_commits_staged_file_relation(
+        #[case] high_water_mark: Option<i64>,
+        #[case] expected_error: Option<&str>,
+    ) -> KernelResult<()> {
+        // GIVEN: two files with seven rows. With row tracking, they receive IDs 0 through 6.
+        let (url, store) =
+            create_domain_metadata_table("relation_append", high_water_mark.is_some()).await?;
+        let executor = Arc::new(SyncPlanExecutor::new(Some(store.clone())));
+        let handle: Arc<dyn PlanExecutor> = executor.clone();
+        let engine = unsafe {
+            get_plan_based_engine(handle.into(), OptionalValue::None, &TEST_ERROR_ALLOCATORS)
+        };
+        let txn = declarative_update(url.as_str(), &engine, /* data_change */ true);
+        let stats = ok_or_panic(unsafe {
+            update_table_txn_stats_schema_with_collations(
+                &txn,
+                FfiStringArray::empty(),
+                engine.shallow_copy(),
+            )
+        });
+        let stats = unsafe { stats.into_inner() };
+        let schema = schema_ref! {
+            not_null "path": STRING,
+            not_null "partitionValues": { STRING => nullable STRING },
+            not_null "size": LONG,
+            not_null "modificationTime": LONG,
+            nullable "stats": (stats),
+        };
+        let files = [
+            ("first.parquet", 123, 1000, Some(3)),
+            ("second.parquet", 456, 2000, Some(4)),
+        ];
+        let batch = test_utils::create_add_files_metadata(&schema, files.to_vec())?
+            .try_into_record_batch()?;
+        let relation = executor.create_ref("files", schema, batch)?;
+
+        // WHEN: the connector stages the relation, optionally sets a mark and commits.
+        let result = unsafe {
+            let mut txn = ok_or_panic(update_table_txn_stage_file_additions_ref(
+                txn,
+                ffi_str(relation.id()),
+                FfiStringArray::empty(),
+                engine.shallow_copy(),
+            ));
+            if let Some(mark) = high_water_mark {
+                txn = ok_or_panic(update_table_txn_with_row_tracking_high_water_mark(
+                    txn,
+                    mark,
+                    engine.shallow_copy(),
+                ));
+            }
+            update_table_txn_commit(txn, engine.shallow_copy())
+        };
+        unsafe { free_engine(engine) };
+
+        // THEN: a mark below the assigned IDs fails. Otherwise the log preserves the explicit mark.
+        if let Some(reason) = expected_error {
+            assert_extern_result_error_contains(result, FFIKernelError::GenericError, reason);
+            return Ok(());
+        }
+        assert_eq!(unsafe { version_and_free(ok_or_panic(result)) }, 1);
+        if let Some(mark) = high_water_mark {
+            let action = read_domain_metadata_action(&*store, &url, 1).await;
+            assert_eq!(action["domainMetadata"]["domain"], "delta.rowTracking");
+            let config: serde_json::Value =
+                serde_json::from_str(action["domainMetadata"]["configuration"].as_str().unwrap())?;
+            assert_eq!(config["rowIdHighWaterMark"], mark);
+        }
+
+        // The commitInfo action precedes both additions with their original statistics.
+        let rows = read_commit_actions(&*store, &url, 1).await;
+        assert!(rows[0].get("commitInfo").is_some());
+        let mut adds = rows.iter().filter_map(|row| row.get("add")).collect_vec();
+        adds.sort_by_key(|add| add["path"].as_str().unwrap());
+        assert_eq!(adds.len(), files.len());
+        for (add, (file, size, _, records)) in adds.iter().zip(files) {
+            assert_eq!(add["path"], file);
+            assert_eq!(add["size"], size);
+            assert_eq!(add["dataChange"], true);
+            let stats: serde_json::Value = serde_json::from_str(add["stats"].as_str().unwrap())?;
+            assert_eq!(stats["numRecords"], records.unwrap());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[tokio::test]
+    async fn declarative_update_commits_shared_metadata() -> KernelResult<()> {
+        // GIVEN: an in-memory table with domain metadata enabled.
+        let (url, store) =
+            create_domain_metadata_table("shared_metadata", /* row_tracking */ false).await?;
+        let engine = engine_to_handle(
+            Arc::new(SyncEngine::new_with_store(store.clone())),
+            TEST_ERROR_ALLOCATORS,
+        );
+        let domain = "testDomain";
+        let metrics = [FfiNullableStringMapEntry {
+            key: ffi_str("files"),
+            value: OptionalValue::Some(ffi_str("0")),
+        }];
+
+        // WHEN: the connector sets metadata after build.
+        let txn = declarative_update(url.as_str(), &engine, /* data_change */ false);
+        unsafe {
+            let txn = ok_or_panic(update_table_txn_with_transaction_id(
+                txn,
+                ffi_str("app"),
+                7,
+                engine.shallow_copy(),
+            ));
+            let txn = ok_or_panic(update_table_txn_with_domain_metadata(
+                txn,
+                ffi_str(domain),
+                ffi_str("{}"),
+                engine.shallow_copy(),
+            ));
+            let txn = ok_or_panic(update_table_txn_with_operation_metrics(
+                txn,
+                &FfiNullableStringMap::new_unsafe(&metrics),
+                engine.shallow_copy(),
+            ));
+            assert!(matches!(txn.as_ref(), FfiUpdateTransaction::Declarative(_)));
+            let committed = ok_or_panic(update_table_txn_commit(txn, engine.shallow_copy()));
+            assert_eq!(version_and_free(committed), 1);
+        }
+
+        // THEN: the first commit records all three actions.
+        let id = read_transaction_action(&*store, &url, 1).await;
+        assert_eq!(id["txn"]["appId"], "app");
+        assert_eq!(id["txn"]["version"], 7);
+        let info = read_commit_info_action(&*store, &url, 1).await;
+        assert_eq!(info["commitInfo"]["operationMetrics"]["files"], "0");
+        let added = read_domain_metadata_action(&*store, &url, 1).await;
+        assert_eq!(added["domainMetadata"]["domain"], domain);
+        assert_eq!(added["domainMetadata"]["removed"], false);
+
+        // WHEN: the next transaction removes the domain.
+        let txn = declarative_update(url.as_str(), &engine, /* data_change */ false);
+        unsafe {
+            let txn = ok_or_panic(update_table_txn_with_domain_metadata_removed(
+                txn,
+                ffi_str(domain),
+                engine.shallow_copy(),
+            ));
+            let committed = ok_or_panic(update_table_txn_commit(txn, engine.shallow_copy()));
+            assert_eq!(version_and_free(committed), 2);
+            free_engine(engine);
+        }
+
+        // THEN: the tombstone retains the original configuration.
+        let removed = read_domain_metadata_action(&*store, &url, 2).await;
+        assert_eq!(removed["domainMetadata"]["domain"], domain);
+        assert_eq!(removed["domainMetadata"]["configuration"], "{}");
+        assert_eq!(removed["domainMetadata"]["removed"], true);
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[tokio::test]
+    async fn declarative_build_requires_retention() -> KernelResult<()> {
+        extern "C" fn execute(
+            _: NullableCvoid,
+            _: KernelBytesSlice,
+            _: *mut EngineExecResult<CPlanResult>,
+        ) {
+        }
+        extern "C" fn retain(
+            _: NullableCvoid,
+            _: u64,
+            _: KernelBytesSlice,
+            _: *mut EngineExecResult<CPlanResult>,
+        ) {
+        }
+
+        // GIVEN: builders sharing a snapshot held by the caller.
+        let (url, _store, engine) =
+            setup_domain_metadata_table("retention", /* row_tracking */ false).await?;
+        unsafe {
+            let snapshot = build_snapshot(ffi_str(url.as_str()), engine.shallow_copy());
+            let shared = snapshot.clone_as_arc();
+            let owners = Arc::strong_count(&shared);
+            let build = |target: &Handle<SharedExternEngine>| {
+                let builder = ok_or_panic(new_update_table_txn_builder(
+                    snapshot.shallow_copy(),
+                    KernelUpdateTableOperation::Write,
+                    ffi_str("test"),
+                    /* data_change */ false,
+                    engine.shallow_copy(),
+                ));
+                update_table_txn_builder_build_declarative(builder, target.shallow_copy())
+            };
+
+            // WHEN: the engine lacks a plan executor or its FFI executor lacks retention.
+            let caps = FfiPlanExecutorCapabilities::Full;
+            let plain = get_plan_based_engine(
+                get_plan_executor(None, execute, caps),
+                OptionalValue::None,
+                &TEST_ERROR_ALLOCATORS,
+            );
+            // THEN: both errors consume the builder and release its snapshot reference.
+            for (target, reason) in [
+                (&engine, "does not provide a PlanExecutor"),
+                (&plain, "does not support retaining relations"),
+            ] {
+                assert_extern_result_error_contains(
+                    build(target),
+                    FFIKernelError::UnsupportedError,
+                    reason,
+                );
+                assert_eq!(Arc::strong_count(&shared), owners);
+            }
+            free_engine(plain);
+
+            // A registered callback is sufficient to build without executing a query.
+            let retaining = get_plan_based_engine(
+                get_plan_executor_with_retention(None, execute, retain, caps),
+                OptionalValue::None,
+                &TEST_ERROR_ALLOCATORS,
+            );
+            free_update_table_txn(ok_or_panic(build(&retaining)));
+            free_engine(retaining);
+            free_snapshot(snapshot);
+            free_engine(engine);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    enum ImperativeInput {
+        CommitInfo,
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        RootManifest,
+        RemoveFiles,
+        DeletionVectors,
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[case::commit_info(ImperativeInput::CommitInfo)]
+    #[case::remove_files(ImperativeInput::RemoveFiles)]
+    #[case::deletion_vectors(ImperativeInput::DeletionVectors)]
+    #[cfg_attr(
+        feature = "adaptive-metadata-in-dev",
+        case::root_manifest(ImperativeInput::RootManifest)
+    )]
+    #[tokio::test]
+    async fn declarative_update_rejects_imperative_inputs(
+        #[case] input: ImperativeInput,
+    ) -> KernelResult<()> {
+        fn assert_rejected<T>(result: ExternResult<T>) {
+            assert_extern_result_error_contains(
+                result,
+                FFIKernelError::UnsupportedError,
+                "requires an imperative transaction",
+            );
+        }
+
+        // GIVEN: a valid declarative transaction.
+        let (url, store) =
+            create_domain_metadata_table("imperative_inputs", /* row_tracking */ false).await?;
+        let engine = engine_to_handle(
+            Arc::new(SyncEngine::new_with_store(store)),
+            TEST_ERROR_ALLOCATORS,
+        );
+        let txn = declarative_update(url.as_str(), &engine, /* data_change */ true);
+
+        // WHEN: an imperative-only entry point receives the handle.
+        // THEN: the call reports the mode error and borrowed transactions remain caller-owned.
+        unsafe {
+            match input {
+                ImperativeInput::CommitInfo => {
+                    let fields = vec![StructField::nullable("connectorField", DataType::STRING)];
+                    let schema = EngineSchema {
+                        schema: &fields as *const Vec<StructField> as *mut c_void,
+                        visitor: visit_test_schema,
+                    };
+                    assert_rejected(update_table_txn_with_commit_info(
+                        txn,
+                        commit_info_engine_data("test"),
+                        &schema,
+                        engine.shallow_copy(),
+                    ));
+                }
+                #[cfg(feature = "adaptive-metadata-in-dev")]
+                ImperativeInput::RootManifest => {
+                    let file = root_manifest_file_meta("memory:///manifest.json");
+                    assert_rejected(update_table_txn_with_root_manifest_file(
+                        txn,
+                        &file,
+                        engine.shallow_copy(),
+                    ));
+                }
+                ImperativeInput::RemoveFiles => {
+                    let schema: ArrowSchema = delta_kernel::scan::scan_row_schema()
+                        .as_ref()
+                        .try_into_arrow()?;
+                    let data: Box<dyn EngineData> = Box::new(ArrowEngineData::new(
+                        RecordBatch::new_empty(Arc::new(schema)),
+                    ));
+                    assert_rejected(update_table_txn_remove_files(
+                        txn.shallow_copy(),
+                        data.into(),
+                        std::ptr::null(),
+                        0,
+                        engine.shallow_copy(),
+                    ));
+                    free_update_table_txn(txn);
+                }
+                ImperativeInput::DeletionVectors => {
+                    let snapshot = build_snapshot(ffi_str(url.as_str()), engine.shallow_copy());
+                    let scan = ok_or_panic(scan(
+                        snapshot.shallow_copy(),
+                        engine.shallow_copy(),
+                        None,
+                        None,
+                    ));
+                    let iter = ok_or_panic(scan_metadata_iter_init(
+                        engine.shallow_copy(),
+                        scan.shallow_copy(),
+                    ));
+                    assert_rejected(update_table_txn_update_deletion_vectors(
+                        txn.shallow_copy(),
+                        dv_descriptor_map_new(),
+                        iter,
+                        engine.shallow_copy(),
+                    ));
+                    free_update_table_txn(txn);
+                    free_scan(scan);
+                    free_snapshot(snapshot);
+                }
+            }
+            free_engine(engine);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[tokio::test]
+    async fn declarative_update_rejects_empty_relation_id_at_staging() -> KernelResult<()> {
+        // GIVEN: a declarative transaction ready to stage file additions.
+        let (url, store) =
+            create_domain_metadata_table("empty_relation_id", /* row_tracking */ false).await?;
+        let engine = engine_to_handle(
+            Arc::new(SyncEngine::new_with_store(store)),
+            TEST_ERROR_ALLOCATORS,
+        );
+        let txn = declarative_update(url.as_str(), &engine, /* data_change */ true);
+
+        // WHEN: the connector passes an empty relation ID.
+        let result = unsafe {
+            update_table_txn_stage_file_additions_ref(
+                txn,
+                ffi_str(""),
+                FfiStringArray::empty(),
+                engine.shallow_copy(),
+            )
+        };
+
+        // THEN: staging consumes the transaction and reports the invalid ID immediately.
+        assert_extern_result_error_contains(
+            result,
+            FFIKernelError::GenericError,
+            "non-empty relation id",
+        );
+        unsafe { free_engine(engine) };
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[tokio::test]
+    async fn update_handle_rejects_inputs_for_the_other_mode() -> KernelResult<()> {
+        // GIVEN: a single engine supporting both modes.
+        let (url, store) =
+            create_domain_metadata_table("update_modes", /* row_tracking */ false).await?;
+        let engine = engine_to_handle(
+            Arc::new(SyncEngine::new_with_store(store)),
+            TEST_ERROR_ALLOCATORS,
+        );
+        unsafe {
+            let stage_relation = |txn| {
+                update_table_txn_stage_file_additions_ref(
+                    txn,
+                    ffi_str("files"),
+                    FfiStringArray::empty(),
+                    engine.shallow_copy(),
+                )
+            };
+
+            // WHEN: an imperative transaction receives a relation ID.
+            let txn = ok_or_panic(build_update_table_txn(
+                ffi_str(url.as_str()),
+                engine.shallow_copy(),
+            ));
+            // THEN: staging fails immediately.
+            assert_extern_result_error_contains(
+                stage_relation(txn),
+                FFIKernelError::UnsupportedError,
+                "require declarative mode",
+            );
+
+            // WHEN: a declarative transaction receives a relation followed by engine data.
+            let invalidated = || {
+                let txn = declarative_update(url.as_str(), &engine, /* data_change */ true);
+                let txn = ok_or_panic(stage_relation(txn));
+                update_table_txn_add_files(txn.shallow_copy(), commit_info_engine_data("invalid"));
+                crate::column_default::update_table_txn_ack_column_defaults(txn.shallow_copy());
+                txn
+            };
+            let txn = invalidated();
+
+            // THEN: later calls still identify the operation that invalidated the transaction.
+            let reason = "update_table_txn_add_files received engine data";
+            assert_extern_result_error_contains(
+                write_context::update_table_txn_write_state(
+                    txn.shallow_copy(),
+                    engine.shallow_copy(),
+                ),
+                FFIKernelError::InvalidTransactionStateError,
+                reason,
+            );
+            assert_extern_result_error_contains(
+                update_table_txn_commit(txn, engine.shallow_copy()),
+                FFIKernelError::InvalidTransactionStateError,
+                reason,
+            );
+            for result in [
+                stage_relation(invalidated()),
+                update_table_txn_with_operation_metrics(
+                    invalidated(),
+                    &FfiNullableStringMap::empty(),
+                    engine.shallow_copy(),
+                ),
+            ] {
+                assert_extern_result_error_contains(
+                    result,
+                    FFIKernelError::InvalidTransactionStateError,
+                    reason,
+                );
+            }
+            free_engine(engine);
+        }
+        Ok(())
     }
 
     fn create_file_metadata(
@@ -1270,24 +1768,30 @@ mod tests {
         Ok(())
     }
 
-    /// Read the commit log at `version` and return the `domainMetadata` action JSON.
-    async fn read_domain_metadata_action(
+    async fn read_commit_actions(
         store: &DynObjectStore,
         table_url: &Url,
         version: u64,
-    ) -> serde_json::Value {
+    ) -> Vec<serde_json::Value> {
         let path = format!("_delta_log/{version:020}.json");
         let commit_url = table_url.join(&path).unwrap();
         let data = store
             .get(&Path::from_url_path(commit_url.path()).unwrap())
             .await
             .unwrap();
-        let actions: Vec<serde_json::Value> =
-            Deserializer::from_slice(&data.bytes().await.unwrap())
-                .into_iter::<serde_json::Value>()
-                .try_collect()
-                .unwrap();
-        actions
+        Deserializer::from_slice(&data.bytes().await.unwrap())
+            .into_iter::<serde_json::Value>()
+            .try_collect()
+            .unwrap()
+    }
+
+    async fn read_domain_metadata_action(
+        store: &DynObjectStore,
+        table_url: &Url,
+        version: u64,
+    ) -> serde_json::Value {
+        read_commit_actions(store, table_url, version)
+            .await
             .into_iter()
             .find(|a| a.get("domainMetadata").is_some())
             .expect("commit should contain a domainMetadata action")
@@ -1330,10 +1834,10 @@ mod tests {
     }
 
     /// Create a table with the requested domain-metadata features.
-    async fn setup_domain_metadata_table(
+    async fn create_domain_metadata_table(
         name: &str,
         row_tracking: bool,
-    ) -> KernelResult<(Url, Arc<DynObjectStore>, Handle<SharedExternEngine>)> {
+    ) -> KernelResult<(Url, Arc<DynObjectStore>)> {
         let schema = schema_ref! { nullable "id": INTEGER };
         let (store, _test_engine, table_location) = test_utils::engine_store_setup(name, None);
         let writer_features = if row_tracking {
@@ -1351,6 +1855,14 @@ mod tests {
             writer_features,
         )
         .await?;
+        Ok((table_url, store))
+    }
+
+    async fn setup_domain_metadata_table(
+        name: &str,
+        row_tracking: bool,
+    ) -> KernelResult<(Url, Arc<DynObjectStore>, Handle<SharedExternEngine>)> {
+        let (table_url, store) = create_domain_metadata_table(name, row_tracking).await?;
         let engine = engine_handle_for_store(Arc::clone(&store));
         Ok((table_url, store, engine))
     }
@@ -5356,8 +5868,24 @@ mod tests {
         #[test]
         fn write_context_is_blocked_until_the_defaults_are_acknowledged() {
             let (engine, txn) = transaction_on(FIXTURE_WITH_DEFAULTS);
+            check_default_acknowledgement(engine, txn);
+        }
 
-            // Visiting the defaults must not implicitly acknowledge them.
+        #[cfg(feature = "declarative-plans")]
+        #[test]
+        fn declarative_update_requires_column_default_acknowledgement() {
+            let root = delta_kernel::try_parse_uri(FIXTURE_WITH_DEFAULTS).unwrap();
+            let engine = engine_to_handle(Arc::new(SyncEngine::new()), TEST_ERROR_ALLOCATORS);
+            let txn = declarative_update(root.as_str(), &engine, /* data_change */ true);
+            check_default_acknowledgement(engine, txn);
+        }
+
+        fn check_default_acknowledgement(
+            engine: Handle<SharedExternEngine>,
+            txn: Handle<ExclusiveUpdateTableTransaction>,
+        ) {
+            // GIVEN: three column defaults.
+            // WHEN: the connector only visits the defaults.
             let visited = ok_or_panic(unsafe {
                 update_table_txn_visit_top_level_column_defaults(
                     txn.shallow_copy(),
@@ -5368,6 +5896,7 @@ mod tests {
             });
             assert_eq!(visited, 3);
 
+            // THEN: the write context remains blocked.
             assert_extern_result_error_with_message(
                 unsafe {
                     update_table_txn_get_unpartitioned_write_context(
@@ -5382,7 +5911,17 @@ mod tests {
                 ),
             );
 
+            // WHEN: the connector acknowledges the defaults.
             unsafe { update_table_txn_ack_column_defaults(txn.shallow_copy()) };
+
+            // THEN: both write APIs succeed.
+            let state = ok_or_panic(unsafe {
+                write_context::update_table_txn_write_state(
+                    txn.shallow_copy(),
+                    engine.shallow_copy(),
+                )
+            });
+            unsafe { write_context::free_write_state(state) };
             let write_context = ok_or_panic(unsafe {
                 update_table_txn_get_unpartitioned_write_context(
                     txn.shallow_copy(),
