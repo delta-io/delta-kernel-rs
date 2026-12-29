@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import delta.io.unified.engine.Engine;
 import delta.io.unified.exceptions.APIException;
+import delta.io.unified.exceptions.CommitVersionGapException;
 import delta.io.unified.exceptions.DeltaException;
 import delta.io.unified.exceptions.KernelError;
 import delta.io.unified.exceptions.RustKernelException;
@@ -184,17 +185,16 @@ class UnifiedKernelTest {
     }
 
     @Test
-    void createTableAtExistingPathPreservesTypedKernelError() throws IOException {
+    void createTableAtExistingPathPreservesCatalogCondition() throws IOException {
         String tableUrl = createTwoVersionTable();
         StructType schema = new StructType(List.of(
                 new StructField("value", DataType.Primitive.LONG, true, Map.of())));
         try (Engine engine = Engine.defaultEngine(Map.of());
                 CreateTableTransactionBuilder builder = CreateTableTransactionBuilder.create(
                         engine, tableUrl, schema, "unified-kernel-test", false)) {
-            RustKernelException error = assertThrows(RustKernelException.class, builder::build);
-            assertEquals(KernelError.TableAlreadyExistsAtPath, error.kind());
-            assertEquals(54, error.etype());
-            assertEquals("Table already exists at path: " + tableUrl, error.getMessage());
+            DeltaException error = assertThrows(DeltaException.class, builder::build);
+            assertEquals("DELTA_TABLE_ALREADY_EXISTS", error.condition());
+            assertEquals("Table " + tableUrl + " already exists.", error.getMessage());
             assertThrows(APIException.class, builder::build);
         }
     }
@@ -582,8 +582,8 @@ class UnifiedKernelTest {
         List<CommitFileStatus> files = new ArrayList<>();
         try (Engine engine = Engine.defaultEngine(Map.of());
              CommitRangeBuilder builder = CommitRangeBuilder.forTable(engine, tableUrl, 0);
-             CommitRange range = builder.withEndVersion(1).build();
-             CloseableIterator<CommitFileStatus> iterator = range.commitFiles()) {
+             CloseableIterator<CommitFileStatus> iterator = builder.withEndVersion(1)
+                 .withCommitRangeValidation(false).intoCommitFiles()) {
             while (iterator.hasNext()) {
                 files.add(iterator.next());
             }
@@ -605,6 +605,32 @@ class UnifiedKernelTest {
                     commit1.toUri().toString(),
                     Files.getLastModifiedTime(commit1).toMillis(),
                     Files.size(commit1)))), files);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"00000000000000000004", "18446744073709551615"})
+    void missingCommitVersionsCrossTheNativeBoundary(String successor) throws IOException {
+        String url = createTwoVersionTable();
+        Path log = tempDir.resolve("table/_delta_log");
+        Files.move(log.resolve("00000000000000000001.json"), log.resolve(successor + ".json"));
+        long observed = Long.parseUnsignedLong(successor);
+        try (Engine engine = Engine.defaultEngine(Map.of());
+             CommitRangeBuilder validated = CommitRangeBuilder.forTable(engine, url, 0);
+             CommitRangeBuilder streaming = CommitRangeBuilder.forTable(engine, url, 0);
+             CloseableIterator<CommitFileStatus> files = streaming.withEndVersion(2)
+                 .withCommitRangeValidation(false).intoCommitFiles()) {
+            CommitVersionGapException built =
+                assertThrows(CommitVersionGapException.class, validated::build);
+            assertEquals(1, built.getExpectedVersion());
+            assertEquals(observed, built.getObservedVersion());
+
+            assertEquals(0, files.next().version());
+            CommitVersionGapException gap = assertThrows(CommitVersionGapException.class, files::hasNext);
+            assertEquals(1, gap.getExpectedVersion());
+            assertEquals(observed, gap.getObservedVersion());
+            assertEquals(KernelError.CommitVersionGap, gap.kind());
+            assertFalse(files.hasNext());
+        }
     }
 
     @Test

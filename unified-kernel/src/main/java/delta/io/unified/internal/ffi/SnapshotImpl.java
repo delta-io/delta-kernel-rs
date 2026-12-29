@@ -736,7 +736,6 @@ public final class SnapshotImpl implements Snapshot, HandleAccess {
             physicalPtr, physicalLen,
             typeTag, precision, scale
         ) -> guard.run(() -> {
-            // The tags are u8 on the wire; widen unsigned so 255 (non-primitive) survives.
             columns.add(new ClusteringColumn(
                 KernelColumnPath.parse(FfiStrings.readUtf8(physicalPtr, physicalLen)),
                 KernelColumnPath.parse(FfiStrings.readUtf8(logicalPtr, logicalLen)),

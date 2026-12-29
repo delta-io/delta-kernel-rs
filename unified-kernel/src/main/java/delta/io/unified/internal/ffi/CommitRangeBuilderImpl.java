@@ -1,5 +1,7 @@
 package delta.io.unified.internal.ffi;
 
+import delta.io.unified.CloseableIterator;
+import delta.io.unified.CommitFileStatus;
 import delta.io.unified.CommitRange;
 import delta.io.unified.CommitRangeBuilder;
 import delta.io.unified.FileMeta;
@@ -64,6 +66,16 @@ public final class CommitRangeBuilderImpl implements CommitRangeBuilder {
                 raw -> KernelErrors.unwrapEngineHandleResult(
                         "commit_range_builder_with_log_tail", engine, raw));
         return this;
+    }
+
+    @Override
+    public CloseableIterator<CommitFileStatus> intoCommitFiles() {
+        Pointer pointer = KernelErrors.unwrapEngineHandleResult(
+            "commit_range_builder_into_commit_files", engine,
+            handle.consume(CommitRangeFFI::intoCommitFilesRaw));
+        OwnedHandle<Pointer> owner = OwnedHandle.acquire(pointer,
+            FfiRuntime.lib()::free_commit_files_iter, "kernel commit-files iterator");
+        return ResourceCleanup.wrapOwned(owner, () -> new CommitFileStatusIteratorImpl(owner, engine));
     }
 
     @Override

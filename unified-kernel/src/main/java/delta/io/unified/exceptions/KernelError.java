@@ -68,6 +68,9 @@ public enum KernelError {
     UnsupportedFileUriError(57),
     UnsupportedReferencedFilePathError(58),
     OriginalCommitsUnavailable(59),
+    StatsValidationError(60),
+    CatalogError(61),
+    CommitVersionGap(62),
     UNRECOGNIZED(-1);
 
     private final int discriminant;

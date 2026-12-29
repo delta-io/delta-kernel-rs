@@ -2,6 +2,7 @@ package delta.io.unified;
 
 import delta.io.unified.engine.Engine;
 import delta.io.unified.exceptions.APIException;
+import delta.io.unified.exceptions.DeltaException;
 import delta.io.unified.exceptions.RustKernelException;
 import delta.io.unified.expressions.Expression.Column;
 import delta.io.unified.schema.DataType;
@@ -72,14 +73,23 @@ class CreateTableLayoutTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void kernelRejectsEmptyLayoutAtBuild(boolean clustering) throws IOException {
+    void kernelValidatesEmptyLayoutAtBuild(boolean clustering) throws IOException {
         String url = tableUrl();
         try (Engine engine = Engine.defaultEngine(Map.of());
                 CreateTableTransactionBuilder builder = builder(engine, url)) {
             builder.withClusteringColumns(List.of(new Column(List.of("id"))));
             setColumns(builder, List.of(), clustering);
-            RustKernelException error = assertThrows(RustKernelException.class, builder::build);
-            assertTrue(error.getMessage().contains("requires at least one column"));
+            if (clustering) {
+                try (CreateTableTransaction transaction = builder.build()) {
+                    transaction.commit();
+                }
+                try (Snapshot snapshot = Snapshot.load(engine, url)) {
+                    assertLayout(snapshot, List.of(), true);
+                }
+            } else {
+                RustKernelException error = assertThrows(RustKernelException.class, builder::build);
+                assertTrue(error.getMessage().contains("requires at least one column"));
+            }
             assertThrows(APIException.class, builder::build);
         }
     }
@@ -92,7 +102,7 @@ class CreateTableLayoutTest {
         try (Engine engine = Engine.defaultEngine(Map.of());
                 CreateTableTransactionBuilder builder = builder(engine, url)) {
             setColumns(builder, List.of("missing"), clustering);
-            assertThrows(RustKernelException.class, builder::build);
+            assertMissingColumn(builder, clustering);
             assertThrows(APIException.class, () -> builder.withPartitionColumns(List.of("id")));
             assertThrows(APIException.class, builder::build);
         }
@@ -171,7 +181,7 @@ class CreateTableLayoutTest {
         try (Engine engine = Engine.defaultEngine(Map.of());
                 CreateTableTransactionBuilder builder = builder(engine, url)) {
             setColumns(builder, List.of(""), clustering);
-            assertThrows(RustKernelException.class, builder::build);
+            assertMissingColumn(builder, clustering);
             assertThrows(APIException.class, builder::build);
         }
     }
@@ -216,6 +226,15 @@ class CreateTableLayoutTest {
             ? builder.withClusteringColumns(columns.stream()
                 .map(name -> new Column(List.of(name))).toList())
             : builder.withPartitionColumns(columns);
+    }
+
+    private static void assertMissingColumn(CreateTableTransactionBuilder builder, boolean clustering) {
+        if (clustering) {
+            assertThrows(RustKernelException.class, builder::build);
+        } else {
+            DeltaException error = assertThrows(DeltaException.class, builder::build);
+            assertEquals("DELTA_PARTITION_COLUMN_NOT_FOUND", error.condition());
+        }
     }
 
     private static void assertLayout(Snapshot snapshot, List<String> columns, boolean clustering) {
