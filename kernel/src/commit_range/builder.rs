@@ -132,9 +132,8 @@ impl CommitRangeBuilder {
     /// the snapshot's log segment. Neither path reads commit JSON.
     ///
     /// With commit range validation enabled, returns:
-    /// - [`KernelError::MissingVersion`] if the listed commits are non-contiguous, or if a
-    ///   snapshot-derived range requires a commit beyond the snapshot's log segment and the
-    ///   supplied catalog tail.
+    /// - [`KernelError::CommitVersionGap`] if two listed commits have a gap between them.
+    /// - [`KernelError::MissingVersion`] if the listed commits end before the requested end.
     /// - [`KernelError::StartVersionNotFound`] if the requested start is unavailable but later
     ///   versions exist. The error carries the earliest still-available version.
     /// - [`KernelError::EmptyLog`] if no commit is available in the requested range.
@@ -213,8 +212,9 @@ impl CommitRangeBuilder {
     /// with commit range validation disabled. Unlike [`Self::build`], this does not collect a range
     /// or pin the latest observed version before returning. Use [`Self::with_end_version`] for
     /// a fixed upper bound. Listing errors and proven gaps are reported as the iterator
-    /// advances; it ends after the first error. Unlike a validated build, listing exhaustion does
-    /// not prove a missing start or end version, and empty or reversed ranges are accepted.
+    /// advances; a [`KernelError::CommitVersionGap`] carries both the expected and observed
+    /// versions. Iteration ends after the first error. Unlike a validated build, listing exhaustion
+    /// does not prove a missing start or end version, and empty or reversed ranges are accepted.
     /// Explicitly disabling validation makes this difference a caller choice. Dropping the
     /// iterator early drops the underlying listing.
     ///
@@ -484,7 +484,10 @@ fn check_commit_files(
                     earliest: version,
                 }
             } else {
-                KernelError::MissingVersion(missing)
+                KernelError::CommitVersionGap {
+                    expected: missing,
+                    observed: version,
+                }
             });
         }
         expected = version.checked_add(1);
@@ -980,7 +983,10 @@ mod tests {
         if fail_on_data_loss {
             assert!(matches!(
                 files.next().unwrap().unwrap_err().without_backtrace(),
-                KernelError::MissingVersion(7)
+                KernelError::CommitVersionGap {
+                    expected: 7,
+                    observed: 8
+                }
             ));
         }
         assert!(files.next().is_none());
@@ -1234,9 +1240,7 @@ mod tests {
     #[rstest::rstest]
     #[case::range_ends_at_tail(None)]
     #[case::range_ends_before_tail(Some(2))]
-    fn test_build_snapshot_based_reports_catalog_tail_gap_as_missing_version(
-        #[case] end_version: Option<Version>,
-    ) {
+    fn test_build_snapshot_based_classifies_catalog_tail_gap(#[case] end_version: Option<Version>) {
         let table_root = dv_small_table_root();
         let engine = SyncEngine::new();
         let snapshot = Snapshot::builder_for(table_root.as_str())
@@ -1248,7 +1252,16 @@ mod tests {
             .build(&engine)
             .unwrap_err();
 
-        assert!(matches!(err, KernelError::MissingVersion(2)));
+        match end_version {
+            None => assert!(matches!(
+                err,
+                KernelError::CommitVersionGap {
+                    expected: 2,
+                    observed: 3
+                }
+            )),
+            Some(_) => assert!(matches!(err, KernelError::MissingVersion(2))),
+        }
     }
 
     #[rstest::rstest]

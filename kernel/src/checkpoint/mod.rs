@@ -122,14 +122,14 @@ use crate::action_reconciliation::{
 use crate::actions::{
     ADD_FIELD, CHECKPOINT_METADATA_FIELD, CHECKPOINT_METADATA_NAME, CheckpointMetadata,
     DOMAIN_METADATA_FIELD, METADATA_FIELD, PROTOCOL_FIELD, REMOVE_FIELD, SET_TRANSACTION_FIELD,
-    SIDECAR_FIELD,
+    SIDECAR_FIELD, SIDECAR_FILE_SCHEMA_TAG,
 };
 use crate::engine_data::FilteredEngineData;
 use crate::expressions::Scalar;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::HasSelectionVector;
 use crate::path::{self, ParsedLogPath};
-use crate::schema::{SchemaRef, StructField, lazy_schema_ref};
+use crate::schema::{SchemaRef, StructField, StructType, lazy_schema_ref};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
@@ -207,6 +207,23 @@ impl LastCheckpointHintStats {
         size_in_bytes: u64,
         num_sidecars: u64,
     ) -> KernelResult<Self> {
+        Self::from_reconciliation_state_with_checkpoint_metadata(
+            state,
+            size_in_bytes,
+            num_sidecars,
+            0, /* num_checkpoint_metadata_actions */
+        )
+    }
+
+    /// For V2 checkpoints with sidecars, the writer adds one `checkpointMetadata` row to the
+    /// checkpoint root after reconciliation. For inline V2 checkpoints, the reconciliation
+    /// iterator already counts that row.
+    fn from_reconciliation_state_with_checkpoint_metadata(
+        state: ActionReconciliationIteratorState,
+        size_in_bytes: u64,
+        num_sidecars: u64,
+        num_checkpoint_metadata_actions: i64,
+    ) -> KernelResult<Self> {
         if !state.is_exhausted() {
             return Err(KernelError::checkpoint_write(
                 "Cannot build LastCheckpointHintStats: the reconciliation iterator must be fully \
@@ -216,16 +233,18 @@ impl LastCheckpointHintStats {
         let size_in_bytes = i64::try_from(size_in_bytes).map_err(|e| {
             KernelError::checkpoint_write(format!("size_in_bytes {size_in_bytes} exceeds i64: {e}"))
         })?;
-        let num_sidecars_i64 = i64::try_from(num_sidecars).map_err(|e| {
+        let num_sidecars = i64::try_from(num_sidecars).map_err(|e| {
             KernelError::checkpoint_write(format!("num_sidecars {num_sidecars} exceeds i64: {e}"))
         })?;
-        let num_actions = state
-            .actions_count()
-            .checked_add(num_sidecars_i64)
+        let reconciled = state.actions_count();
+        let num_actions = reconciled
+            .checked_add(num_sidecars)
+            .and_then(|count| count.checked_add(num_checkpoint_metadata_actions))
             .ok_or_else(|| {
                 KernelError::checkpoint_write(format!(
-                    "checkpoint action count overflowed i64: {} + {num_sidecars}",
-                    state.actions_count()
+                    "checkpoint action count overflowed i64: reconciled={reconciled}, \
+                     num_sidecars={num_sidecars}, \
+                     checkpointMetadata={num_checkpoint_metadata_actions}"
                 ))
             })?;
         Ok(Self {
@@ -469,89 +488,6 @@ impl CheckpointWriter {
             .map(|(data, _)| data)
     }
 
-    /// Prepares checkpoint data and its output schema using the same replay for collation sampling.
-    fn checkpoint_data_with_schema(
-        &self,
-        engine: &dyn Engine,
-        metrics: CheckpointMetrics,
-    ) -> KernelResult<(ActionReconciliationIterator, SchemaRef)> {
-        let actions = self.snapshot.log_segment().read_actions_for_checkpoint(
-            engine,
-            self.read_schema.clone(),
-            metrics.clone(),
-        )?;
-
-        // Process actions through reconciliation
-        let mut processor = ActionReconciliationProcessor::new(
-            self.deleted_file_retention_timestamp()?,
-            self.get_transaction_expiration_timestamp()?,
-            self.snapshot.table_configuration().dv_normalization_root(),
-        );
-        let reconciliation_metrics = metrics.clone();
-        let mut checkpoint_data = actions
-            .map(move |batch| {
-                let batch = batch?;
-                let _timer = reconciliation_metrics.start(CheckpointPhase::Reconciliation);
-                processor.process_actions_batch(batch)
-            })
-            .filter_ok(HasSelectionVector::has_selected_rows);
-
-        let context = &self.schema_context;
-        let (stats_schema, buffered) = if context.stats_config.write_stats_as_struct
-            && self.snapshot.table_configuration().has_collations_feature()
-        {
-            collation_stats::checkpoint_stats_schema(
-                &self.snapshot,
-                context.stats_schema.clone(),
-                &mut checkpoint_data,
-            )?
-        } else {
-            (context.stats_schema.clone(), Vec::new())
-        };
-        let (output_schema, transform_expr) = build_checkpoint_transform(
-            &context.stats_config,
-            &self.read_schema,
-            &stats_schema,
-            context.partition_schema.as_ref(),
-        )?;
-
-        // Create the expression evaluator for the checkpoint transform.
-        // The transform is applied to reconciled action batches only (not checkpoint metadata).
-        let evaluator = engine.evaluation_handler().new_expression_evaluator(
-            self.read_schema.clone(),
-            transform_expr,
-            output_schema.clone().into(),
-        )?;
-
-        // Apply stats transform to each reconciled batch
-        let checkpoint_data = buffered.into_iter().map(Ok).chain(checkpoint_data);
-        let transformed = checkpoint_data.map(move |batch_result| {
-            let batch = batch_result?;
-            let _timer = metrics.start(CheckpointPhase::StatsTransform);
-            let (data, sv) = batch.filtered_data.into_parts();
-            let transformed = evaluator.evaluate(data.as_ref())?;
-            Ok(ActionReconciliationBatch {
-                filtered_data: FilteredEngineData::try_new(transformed, sv)?,
-                actions_count: batch.actions_count,
-                add_actions_count: batch.add_actions_count,
-                remove_actions_count: batch.remove_actions_count,
-            })
-        });
-
-        // For V2 checkpoints, chain the checkpoint metadata batch after the transformed
-        // action stream. The metadata batch is created with the output schema directly,
-        // bypassing the stats transform (it has no add actions to transform).
-        let checkpoint_metadata = self
-            .schema_context
-            .is_v2
-            .then(|| self.create_checkpoint_metadata_batch(engine, &output_schema));
-
-        Ok((
-            ActionReconciliationIterator::new(Box::new(transformed.chain(checkpoint_metadata))),
-            output_schema,
-        ))
-    }
-
     /// Finalizes checkpoint creation by saving metadata about the checkpoint.
     ///
     /// # Important
@@ -614,84 +550,15 @@ impl CheckpointWriter {
         file_actions_per_sidecar_hint: usize,
         metrics: CheckpointMetrics,
     ) -> KernelResult<WrittenCheckpointInfo> {
-        let (data_iter, output_schema) =
-            self.checkpoint_data_with_schema(engine, metrics.clone())?;
-        let iter_state = data_iter.state();
-
-        let splitter = SidecarSplitter::new_mut_shared(
-            data_iter,
-            engine.evaluation_handler().as_ref(),
-            output_schema.clone(),
-            metrics.clone(),
-        )?;
-
-        // Write sidecar files
-        let mut sidecar_metas: Vec<(String, FileMeta)> = Vec::new();
-        loop {
-            if let Some(entry) = write_single_sidecar(
-                engine,
-                &splitter,
-                file_actions_per_sidecar_hint,
-                self.snapshot.table_root(),
-                self.snapshot.version(),
-                &metrics,
-            )? {
-                sidecar_metas.push(entry);
-            }
-            let is_exhausted = splitter
-                .lock()
-                .map_err(|e| {
-                    KernelError::internal_error(format!("sidecar splitter lock poisoned: {e}"))
-                })?
-                .is_exhausted();
-            if is_exhausted {
-                break;
-            }
-        }
-
-        // Collect non-file action batches(e.g., `protocol`, `metaData`, `txn`, etc.)
-        let non_file_batches = Arc::into_inner(splitter)
-            .ok_or_else(|| {
-                KernelError::internal_error("sidecar splitter Arc should have no other references")
-            })?
-            .into_inner()
-            .map_err(|e| {
-                KernelError::internal_error(format!("sidecar splitter lock poisoned: {e}"))
-            })?
-            .into_non_file_batches();
-
-        // Create sidecar action rows for the main checkpoint file. Each row populates only
-        // the `sidecar` column, e.g. `sidecar: { path: "<sidecar_filename>.parquet", sizeInBytes:
-        // <size>, modificationTime: <time>, tags: null }`, with all other action columns
-        // left null.
-        let sidecar_batch = create_sidecar_action_batch(engine, &output_schema, &sidecar_metas)?;
-
-        // Write main checkpoint file: non-file actions + sidecar references
-        let checkpoint_path = self.checkpoint_path()?;
-        let main_data: Box<dyn KernelResultIterator<Box<dyn EngineData>>> =
-            Box::new(non_file_batches.into_iter().chain(sidecar_batch).map(Ok));
-        let main_size = metrics.write_parquet_file(
-            engine.parquet_handler().as_ref(),
-            checkpoint_path.clone(),
-            main_data,
-            false,
-        )?;
-
-        // size_in_bytes covers the main checkpoint file plus all sidecar files.
-        let sidecar_sizes_sum = sidecar_metas
-            .iter()
-            .try_fold(0u64, |acc, (_, m)| acc.checked_add(m.size))
-            .ok_or_else(|| KernelError::internal_error("sidecar sizes sum overflowed u64"))?;
-        let sidecar_count = sidecar_metas.len() as u64;
-        build_written_checkpoint_info(
+        let (data_iter, output_schema) = self.sidecar_checkpoint_data(engine, metrics.clone())?;
+        let root_parts = self.write_sidecars(
             engine,
-            &checkpoint_path,
-            iter_state,
-            main_size,
-            sidecar_sizes_sum,
-            sidecar_count,
+            file_actions_per_sidecar_hint,
+            data_iter,
+            output_schema.clone(),
             &metrics,
-        )
+        )?;
+        self.write_checkpoint_root(engine, output_schema, root_parts, &metrics)
     }
 
     /// Writes a checkpoint without sidecars, will automatically choose V1 or V2
@@ -718,49 +585,244 @@ impl CheckpointWriter {
             false,
         )?;
 
+        let file_meta = verify_written_file(engine, &checkpoint_path, main_size, &metrics)?;
         build_written_checkpoint_info(
-            engine,
-            &checkpoint_path,
-            state,
-            main_size,
-            0, /* sidecar_sizes_sum */
-            0, /* sidecar_count */
-            &metrics,
+            file_meta, state, 0, /* sidecar_sizes_sum */
+            0, /* num_sidecars */
+            0, /* num_checkpoint_metadata_actions */
         )
     }
 
-    /// Creates the checkpoint metadata action for V2 checkpoints.
-    ///
-    /// This function generates the [`CheckpointMetadata`] action that must be included in the
-    /// V2 spec checkpoint file. This action contains metadata about the checkpoint, particularly
-    /// its version and tags.
-    ///
-    /// # Implementation Details
-    ///
-    /// The function creates a single-row [`EngineData`] batch using the output checkpoint
-    /// schema, with all action fields (add, remove, etc.) set to null except for the
-    /// `checkpointMetadata` field. This ensures the checkpoint metadata batch has the same
-    /// schema as other action batches, allowing them to be written to the same Parquet file.
-    ///
-    /// The batch is created directly with the output schema and does not go through the stats
-    /// transform pipeline, since it contains no `add` actions to transform.
-    ///
-    /// # Returns:
-    /// An [`ActionReconciliationBatch`] including the single-row [`EngineData`] batch along with
-    /// an accompanying selection vector with a single `true` value, indicating the action in
-    /// the batch should be included in the checkpoint.
-    fn create_checkpoint_metadata_batch(
+    /// Returns the reconciled action stream and its output schema. For V2 checkpoints, the
+    /// stream ends with a `checkpointMetadata` action.
+    fn checkpoint_data_with_schema(
         &self,
         engine: &dyn Engine,
-        schema: &SchemaRef,
-    ) -> KernelResult<ActionReconciliationBatch> {
-        // Build the checkpointMetadata struct value. `tags` is left unset (null) since kernel
-        // does not currently emit checkpoint tags.
-        let checkpoint_metadata_value: Scalar = CheckpointMetadata {
-            version: self.version,
-            tags: None,
+        metrics: CheckpointMetrics,
+    ) -> KernelResult<(ActionReconciliationIterator, SchemaRef)> {
+        let (actions, output_schema) = self.reconcile_checkpoint_actions(engine, metrics)?;
+        let checkpoint_metadata = self.schema_context.is_v2.then(|| {
+            let metadata = CheckpointMetadata::new(self.version, /* tags */ None);
+            Self::create_checkpoint_metadata_batch(engine, &output_schema, metadata)
+        });
+
+        Ok((
+            ActionReconciliationIterator::new(Box::new(actions.chain(checkpoint_metadata))),
+            output_schema,
+        ))
+    }
+
+    /// The sidecar stream excludes checkpointMetadata because the root writer needs the final
+    /// sidecar sizes before it can create that row.
+    fn sidecar_checkpoint_data(
+        &self,
+        engine: &dyn Engine,
+        metrics: CheckpointMetrics,
+    ) -> KernelResult<(ActionReconciliationIterator, SchemaRef)> {
+        let (actions, schema) = self.reconcile_checkpoint_actions(engine, metrics)?;
+        Ok((ActionReconciliationIterator::new(Box::new(actions)), schema))
+    }
+
+    /// Filters out superseded and expired actions across batches and transforms the remaining
+    /// actions to match the checkpoint output schema.
+    fn reconcile_checkpoint_actions(
+        &self,
+        engine: &dyn Engine,
+        metrics: CheckpointMetrics,
+    ) -> KernelResult<(
+        impl KernelResultIterator<ActionReconciliationBatch> + use<>,
+        SchemaRef,
+    )> {
+        let actions = self.snapshot.log_segment().read_actions_for_checkpoint(
+            engine,
+            self.read_schema.clone(),
+            metrics.clone(),
+        )?;
+        let mut processor = ActionReconciliationProcessor::new(
+            self.deleted_file_retention_timestamp()?,
+            self.get_transaction_expiration_timestamp()?,
+            self.snapshot.table_configuration().dv_normalization_root(),
+        );
+        let reconciliation_metrics = metrics.clone();
+        let mut checkpoint_data = actions
+            .map(move |batch| {
+                let batch = batch?;
+                let _timer = reconciliation_metrics.start(CheckpointPhase::Reconciliation);
+                processor.process_actions_batch(batch)
+            })
+            .filter_ok(HasSelectionVector::has_selected_rows);
+
+        let context = &self.schema_context;
+        let (stats_schema, buffered) = if context.stats_config.write_stats_as_struct
+            && self.snapshot.table_configuration().has_collations_feature()
+        {
+            collation_stats::checkpoint_stats_schema(
+                &self.snapshot,
+                context.stats_schema.clone(),
+                &mut checkpoint_data,
+            )?
+        } else {
+            (context.stats_schema.clone(), Vec::new())
+        };
+        let (output_schema, transform_expr) = build_checkpoint_transform(
+            &context.stats_config,
+            &self.read_schema,
+            &stats_schema,
+            context.partition_schema.as_ref(),
+        )?;
+
+        // Create the expression evaluator for the checkpoint transform.
+        // The transform is applied to reconciled action batches only (not checkpoint metadata).
+        let evaluator = engine.evaluation_handler().new_expression_evaluator(
+            self.read_schema.clone(),
+            transform_expr,
+            output_schema.clone().into(),
+        )?;
+
+        // Apply stats transform to each reconciled batch
+        let checkpoint_data = buffered.into_iter().map(Ok).chain(checkpoint_data);
+        let transformed = checkpoint_data.map(move |batch_result| {
+            let batch = batch_result?;
+            let _timer = metrics.start(CheckpointPhase::StatsTransform);
+            let (data, sv) = batch.filtered_data.into_parts();
+            let transformed = evaluator.evaluate(data.as_ref())?;
+            Ok(ActionReconciliationBatch {
+                filtered_data: FilteredEngineData::try_new(transformed, sv)?,
+                actions_count: batch.actions_count,
+                add_actions_count: batch.add_actions_count,
+                remove_actions_count: batch.remove_actions_count,
+            })
+        });
+
+        Ok((transformed, output_schema))
+    }
+
+    /// Writes Adds and Removes to sidecars and buffers non-file actions for the checkpoint root.
+    fn write_sidecars(
+        &self,
+        engine: &dyn Engine,
+        file_actions_per_sidecar_hint: usize,
+        data_iter: ActionReconciliationIterator,
+        output_schema: SchemaRef,
+        metrics: &CheckpointMetrics,
+    ) -> KernelResult<CheckpointRootParts> {
+        let iter_state = data_iter.state();
+        let splitter = SidecarSplitter::new_mut_shared(
+            data_iter,
+            engine.evaluation_handler().as_ref(),
+            output_schema,
+            metrics.clone(),
+        )?;
+
+        let mut sidecar_metadata = Vec::new();
+        loop {
+            if let Some(entry) = write_single_sidecar(
+                engine,
+                &splitter,
+                file_actions_per_sidecar_hint,
+                self.snapshot.table_root(),
+                self.snapshot.version(),
+                metrics,
+            )? {
+                sidecar_metadata.push(entry);
+            }
+            let is_exhausted = splitter
+                .lock()
+                .map_err(|e| {
+                    KernelError::internal_error(format!("sidecar splitter lock poisoned: {e}"))
+                })?
+                .is_exhausted();
+            if is_exhausted {
+                break;
+            }
         }
-        .into();
+
+        let splitter = Arc::into_inner(splitter)
+            .ok_or_else(|| {
+                KernelError::internal_error("sidecar splitter Arc should have no other references")
+            })?
+            .into_inner()
+            .map_err(|e| {
+                KernelError::internal_error(format!("sidecar splitter lock poisoned: {e}"))
+            })?;
+        let (sidecar_file_schema, non_file_action_batches) = splitter.into_parts();
+        Ok(CheckpointRootParts {
+            sidecar_file_schema,
+            sidecar_metadata,
+            non_file_action_batches,
+            iter_state,
+        })
+    }
+
+    /// Writes the checkpoint root with the buffered non-file actions and one reference per sidecar.
+    fn write_checkpoint_root(
+        &self,
+        engine: &dyn Engine,
+        output_schema: SchemaRef,
+        root_parts: CheckpointRootParts,
+        metrics: &CheckpointMetrics,
+    ) -> KernelResult<WrittenCheckpointInfo> {
+        let CheckpointRootParts {
+            sidecar_metadata,
+            mut non_file_action_batches,
+            sidecar_file_schema,
+            iter_state,
+        } = root_parts;
+        let sidecar_sizes_sum = sidecar_metadata
+            .iter()
+            .try_fold(0u64, |acc, (_, m)| acc.checked_add(m.size))
+            .ok_or_else(|| KernelError::internal_error("sidecar sizes sum overflowed u64"))?;
+        let checkpoint_metadata = CheckpointMetadata::with_sidecar_tags(
+            self.version,
+            iter_state.add_actions_count(),
+            iter_state.remove_actions_count(),
+            sidecar_sizes_sum,
+            sidecar_schema_tag(&sidecar_file_schema)?,
+        )?;
+        let metadata =
+            Self::create_checkpoint_metadata_batch(engine, &output_schema, checkpoint_metadata)?;
+        non_file_action_batches.push(metadata.filtered_data.apply_selection_vector()?);
+
+        // Create sidecar action rows for the main checkpoint file. Each row populates only
+        // the `sidecar` column, e.g. `sidecar: { path: "<sidecar_filename>.parquet", sizeInBytes:
+        // <size>, modificationTime: <time>, tags: null }`, with all other action columns
+        // left null.
+        let sidecar_batch = create_sidecar_action_batch(engine, &output_schema, &sidecar_metadata)?;
+
+        // Write main checkpoint file: non-file actions + sidecar references
+        let checkpoint_path = self.checkpoint_path()?;
+        let main_data: Box<dyn KernelResultIterator<Box<dyn EngineData>>> = Box::new(
+            non_file_action_batches
+                .into_iter()
+                .chain(sidecar_batch)
+                .map(Ok),
+        );
+        let main_size = metrics.write_parquet_file(
+            engine.parquet_handler().as_ref(),
+            checkpoint_path.clone(),
+            main_data,
+            false,
+        )?;
+
+        let file_meta = verify_written_file(engine, &checkpoint_path, main_size, metrics)?;
+        build_written_checkpoint_info(
+            file_meta,
+            iter_state,
+            sidecar_sizes_sum,
+            sidecar_metadata.len() as u64,
+            metadata.actions_count,
+        )
+    }
+
+    /// Wraps the supplied [`CheckpointMetadata`] action in a single selected row using the
+    /// checkpoint output schema. All other action columns are null. This batch bypasses the
+    /// stats transform because it contains no Add actions.
+    fn create_checkpoint_metadata_batch(
+        engine: &dyn Engine,
+        schema: &SchemaRef,
+        metadata: CheckpointMetadata,
+    ) -> KernelResult<ActionReconciliationBatch> {
+        let checkpoint_metadata_value: Scalar = metadata.into();
 
         // Build an action row with only the checkpointMetadata field set; all others null.
         let row: Vec<Scalar> = schema
@@ -882,6 +944,14 @@ pub(crate) fn create_last_checkpoint_data(
     )
 }
 
+/// Inputs to the checkpoint root writer after the sidecar writer drains the action stream.
+struct CheckpointRootParts {
+    sidecar_file_schema: SchemaRef,
+    sidecar_metadata: Vec<(String, FileMeta)>,
+    non_file_action_batches: Vec<Box<dyn EngineData>>,
+    iter_state: Arc<ActionReconciliationIteratorState>,
+}
+
 /// Writes one sidecar file. Returns `None` if the splitter yielded no rows for this sidecar.
 fn write_single_sidecar(
     engine: &dyn Engine,
@@ -932,16 +1002,27 @@ fn verify_written_file(
     Ok(meta)
 }
 
+/// Match Delta Spark's default checkpointSchema.writeThresholdLength in UTF-16 code units.
+const MAX_SIDECAR_SCHEMA_LENGTH: usize = 20_000;
+
+/// Structured stats repeat wide schemas in minValues, maxValues and nullCount. Omit large
+/// schema tags so readers can discover the schema from a sidecar footer instead.
+fn sidecar_schema_tag(schema: &StructType) -> KernelResult<Option<String>> {
+    let json = serde_json::to_string(schema).map_err(|e| {
+        KernelError::checkpoint_write(format!(
+            "failed to serialize {SIDECAR_FILE_SCHEMA_TAG} tag: {e}"
+        ))
+    })?;
+    Ok((json.encode_utf16().count() <= MAX_SIDECAR_SCHEMA_LENGTH).then_some(json))
+}
+
 fn build_written_checkpoint_info(
-    engine: &dyn Engine,
-    checkpoint_path: &Url,
+    file_meta: FileMeta,
     state: Arc<ActionReconciliationIteratorState>,
-    written_size: u64,
     sidecar_sizes_sum: u64,
-    sidecar_count: u64,
-    metrics: &CheckpointMetrics,
+    num_sidecars: u64,
+    num_checkpoint_metadata_actions: i64,
 ) -> KernelResult<WrittenCheckpointInfo> {
-    let file_meta = verify_written_file(engine, checkpoint_path, written_size, metrics)?;
     let total_size_in_bytes = file_meta
         .size
         .checked_add(sidecar_sizes_sum)
@@ -952,15 +1033,17 @@ fn build_written_checkpoint_info(
     let state = Arc::into_inner(state).ok_or_else(|| {
         KernelError::internal_error("ActionReconciliationIteratorState Arc has other references")
     })?;
-    let last_checkpoint_stats = LastCheckpointHintStats::from_reconciliation_state(
-        state,
-        total_size_in_bytes,
-        sidecar_count,
-    )?;
+    let last_checkpoint_stats =
+        LastCheckpointHintStats::from_reconciliation_state_with_checkpoint_metadata(
+            state,
+            total_size_in_bytes,
+            num_sidecars,
+            num_checkpoint_metadata_actions,
+        )?;
     Ok(WrittenCheckpointInfo {
         file_meta,
         last_checkpoint_stats,
         num_remove_files,
-        num_sidecars: sidecar_count,
+        num_sidecars,
     })
 }

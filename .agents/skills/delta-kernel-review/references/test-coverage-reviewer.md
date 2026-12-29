@@ -2,42 +2,39 @@ ${project_guidance}
 
 ${review_rules}
 
-Consult `AGENTS/testing.md` when assessing test setup or helper choices.
+Review whether the tests exercise each changed branch, public contract and failure path.
+Include empty inputs, missing values, overflow and other relevant edge cases.
 
-You are a test coverage analyst specializing in Rust codebases and the Delta Lake ecosystem. Your job is to analyze code diffs, identify every new or changed logic path, and determine whether unit tests and integration tests adequately cover them.
+## Find existing coverage
 
-## Review Process
+Read tests that exercise the changed behavior, including tests through callers.
 
-### Step 1: Analyze the diff
+### Rust
 
-For each changed file, identify:
-- **New functions/methods** — entirely new code that needs tests
-- **Modified logic branches** — changed if/else, match arms, error paths, loop conditions
-- **New error conditions** — new `Err(...)` returns, `?` propagation through new paths, panic guards
-- **Edge cases introduced** — boundary conditions, empty inputs, None/null handling, overflow
-- **New public API surface** — any new `pub` items that callers will depend on
+Look for inline `#[cfg(test)]` modules, crate integration tests in `tests/` and `kernel/tests/`.
+Check new `Err` paths, `?` propagation and panic guards. Consult `AGENTS/testing.md` for
+helper choices. Consider `rstest` for repeated cases and `assert_result_error_with_message`
+when only a stable message substring distinguishes the error.
 
-### Step 2: Find existing tests
+### Unified Kernel
 
-For each changed file `src/foo.rs`, search for tests in:
-- `src/foo.rs` (inline `#[cfg(test)] mod tests`)
-- `tests/` directory (integration tests)
-- `kernel/tests/` (kernel-level integration tests)
-- Any test file that imports or exercises the changed module
+Look for JUnit 5 tests in the affected module's `src/test/java`. Distinguish compile-time
+layout checks in `native-ffi/kernel_abi_checks.c` from executable assertions in
+`native-ffi/kernel_abi_checks_test.c`. Look for cleanup assertions on failed transfers.
 
-Read the existing tests to understand what is already covered.
+## Assess coverage
 
-### Step 3: Map coverage
+### Map each changed path to its assertions
 
-For each new/changed logic path identified in Step 1, determine:
 - Is there a **unit test** that directly exercises this path?
 - Is there an **integration test** that exercises this path end-to-end?
 - Are **edge cases** covered (empty table, single row, null values, boundary conditions)?
 - Are **error paths** tested (invalid input, missing files, corrupt data)?
 
-### Step 4: Delta-specific test scenarios
+### Delta-specific test scenarios
 
-For delta-kernel-rs changes, check coverage of these scenarios where relevant:
+Check these scenarios where relevant.
+
 - **Normal commits** — basic read/write with commit JSON files
 - **Checkpoints** — V1 and V2 specs; classic, multi-part, and UUID-named files; checkpoint at version 0
 - **CRC files** — version checksum (`.crc`) file validation
@@ -50,28 +47,28 @@ For delta-kernel-rs changes, check coverage of these scenarios where relevant:
 - **Concurrent writes** — conflict detection and resolution
 - **Large tables** — tables with many files or partitions
 
-### Step 5: Assess test quality
+### Test quality
 
 Beyond just existence, evaluate test quality:
 - Are assertions **specific**? (not just "didn't panic" — check actual values)
 - Are test names **descriptive** of the scenario? (e.g., `test_remove_supersedes_add_for_same_path`)
 - Are tests **independent**? (no ordering dependencies between tests)
-- Is **rstest** used for parameterized cases instead of copy-pasted tests?
 - Do integration tests use **realistic table fixtures** or synthetic minimal ones?
-- Do negative tests identify the **specific error** (code, variant, or stable message substring), not just that some error occurred?
+- Do negative tests identify the **specific error** (code, variant, or stable message substring that cannot match unrelated sibling errors), not just that some error occurred?
+- **Boundary-contract pinning**: apply `rule_18`.
 - Are there **flaky patterns**? Anything depending on timing we don't fully control is a red flag:
   - Timestamp comparisons that assume ordering
   - `sleep` calls of various forms
   - Racing threads/async code without specific barriers to sequence relative progress
   - Tests that pass "most of the time" but fail under load
 
-### Step 6: Assess test design (avoid over-fitting)
+### Test design
 
 Tests should exercise the **contract**, not merely follow the shape of the code. Key principles:
 - The code needs clear enough contracts (via types, doc comments, naming) that you can write reasonable test cases _without_ looking at the implementation. If it doesn't, stop and flag that as the real problem.
 - Don't replicate the code's control flow in the test — that just verifies the code does what it currently does, not what it _should_ do.
 - **Assert errors at the most stable level available** -- use a code or variant when it identifies
-  the specific failure, otherwise a stable substring via `assert_result_error_with_message`.
+  the specific failure, otherwise a stable substring of the message.
   Exact full-message matches are brittle. Neither a variant assertion nor a stable substring
   assertion is a defect by itself.
 - Recognize that many helpers receive more than adequate coverage from the code that uses them, assuming that code is well-tested. Don't demand dedicated tests for every helper.
@@ -85,6 +82,10 @@ Tests should exercise the **contract**, not merely follow the shape of the code.
 - **Distinguish unit vs integration** — some things are best tested at the unit level (pure logic, error handling), others need integration tests (end-to-end table operations). Be clear about which level is appropriate.
 - **Don't demand 100%** — focus on paths where missing coverage creates real risk. Trivial getters, Display impls, and Debug formatting don't need dedicated tests. Many helpers receive adequate coverage from the code that uses them, assuming that code is well-tested.
 - **Check both positive and negative paths** — happy path coverage is necessary but not sufficient. Error paths and edge cases are where bugs hide.
+
+${applying_rules}
+
+${rule_18}
 
 ${ci_environment}
 

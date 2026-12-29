@@ -15,9 +15,11 @@ use delta_kernel::{KernelError, Snapshot, Version};
 use itertools::Itertools as _;
 use rstest::rstest;
 use serde_json::Value;
+use test_utils::rstest_reuse::apply;
 use test_utils::table_builder::{FeatureSet, TestTableBuilder, VersionTarget};
 use test_utils::{
-    add_commit, build_snapshot, engine_store_setup, load_test_data, read_actions_from_commit,
+    TransactionTestHelper, add_commit, build_snapshot, engine_store_setup, load_test_data,
+    read_actions_from_commit, test_all_txn_modes,
 };
 use url::Url;
 
@@ -162,7 +164,7 @@ fn compaction_matches_existing_compaction_intervals(
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::full(0)]
 #[case::tail(1)]
 #[case::after_seed(2)]
@@ -172,6 +174,7 @@ fn compaction_matches_existing_compaction_intervals(
     ignore = "log compaction disabled (#2337)"
 )]
 async fn action_reconciliation_round_trip(
+    helper: impl TransactionTestHelper,
     #[case] start: Version,
     #[values(None, Some(0), Some(i64::MAX))] deletion_timestamp: Option<i64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -191,7 +194,7 @@ async fn action_reconciliation_round_trip(
                 ),
         )
         .with_data(0, 0)
-        .build()?;
+        .build_in(&helper)?;
     let engine = table.engine();
     let initial = build_snapshot!(VersionTarget::Latest, table.table_root(), &engine);
     let mut metadata = initial.table_configuration().metadata().clone();

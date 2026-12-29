@@ -32,6 +32,28 @@ pub(crate) fn schemas_identical(left: &StructType, right: &StructType) -> bool {
 }
 
 impl StructType {
+    /// Returns whether every field in this schema has a matching field in `other`.
+    ///
+    /// Structs are compared recursively by exact name, ignoring field order and allowing extra
+    /// fields in `other`. Nullability and metadata must match at every level. Non-struct types
+    /// must be equal, including any array element or map key and value types.
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn is_subset_of(&self, other: &Self) -> bool {
+        self.fields().all(|field| {
+            let Some(provided) = other.field(field.name()) else {
+                return false;
+            };
+            match (field.data_type(), provided.data_type()) {
+                (DataType::Struct(expected), DataType::Struct(input)) => {
+                    field.is_nullable() == provided.is_nullable()
+                        && field.metadata() == provided.metadata()
+                        && expected.is_subset_of(input)
+                }
+                _ => field == provided,
+            }
+        })
+    }
+
     /// Compares ordered schema fields recursively, ignoring field metadata.
     pub(crate) fn equals_ignoring_metadata(&self, other: &StructType) -> bool {
         structs_equal_ignoring_metadata(self, other)

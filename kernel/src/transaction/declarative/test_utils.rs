@@ -11,6 +11,7 @@ use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{Expression, MapData, Scalar, col, lit};
 use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef};
 use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, TAGS_NAME};
+use crate::scan::scan_row_schema;
 use crate::schema::{DataType, MapType, SchemaRef, StructField, lazy_schema_ref, schema_ref};
 
 /// Table-specific statistics schema used by the staged-action fixtures.
@@ -108,7 +109,7 @@ impl StagedAction {
                     })),
                 }
             }
-            Self::Remove { .. } => schema_ref! { nullable "path": STRING, nullable "size": LONG },
+            Self::Remove { .. } => scan_row_schema(),
         }
     }
 }

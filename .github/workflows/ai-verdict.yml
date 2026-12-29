@@ -383,9 +383,10 @@ jobs:
             # The verifier failed before it could explain itself.
             body="$(jq -n --arg url "$RUN_URL" '[
               "<!-- ai-verdict-withheld -->",
-              "## [Experimental] AI Verdict: Not Approved ❌",
               "",
-              "Verification could not complete before a verdict was reached.",
+              "## ❌ AI approval withheld",
+              "",
+              "Verification could not complete. Check the workflow run and retry `/verdict`.",
               "",
               "This run did not grant approval. It does not revoke an earlier App approval. " +
                 "Check the latest discussion before merging.",

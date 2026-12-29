@@ -17,10 +17,12 @@ use rstest::rstest;
 use tempfile::{TempDir, tempdir};
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
+use test_utils::rstest_reuse::apply;
 use test_utils::{
-    assert_result_error_with_message, begin_transaction, begin_transaction_with,
-    create_add_files_metadata, create_table, create_table_and_load_snapshot, engine_store_setup,
-    into_record_batch, load_and_begin_transaction_with, read_actions_from_commit, test_table_setup,
+    TransactionTestHelper, add_file_metadata, assert_result_error_with_message, begin_transaction,
+    begin_transaction_with, create_table, create_table_and_load_snapshot, engine_store_setup,
+    into_record_batch, load_and_begin_transaction_with, read_actions_from_commit,
+    test_all_txn_modes, test_table_setup,
 };
 use url::Url;
 
@@ -52,13 +54,16 @@ async fn create_cdf_table(
 }
 
 // Helper function to write data to a table
-async fn write_data_to_table(
+async fn write_data_to_table<M: TransactionTestHelper>(
+    helper: &M,
     table_url: &Url,
     engine: &Arc<DefaultEngine<TokioBackgroundExecutor>>,
     schema: SchemaRef,
     values: Vec<i32>,
 ) -> Result<Version, Box<dyn std::error::Error>> {
+    let state = helper.new_state(None);
     let mut txn = load_and_begin_transaction_with(
+        helper,
         table_url.clone(),
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -67,9 +72,9 @@ async fn write_data_to_table(
         |builder| builder,
     )?;
 
-    add_files_to_transaction(&mut txn, engine, schema, values).await?;
+    add_files_to_transaction(helper, &state, &mut txn, engine, schema, values).await?;
 
-    let result = txn.commit(engine.as_ref(), &FileSystemCommitter)?;
+    let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
     match result {
         CommitResult::Committed(committed) => Ok(committed.commit_version()),
         _ => panic!("Transaction should be committed"),
@@ -77,8 +82,10 @@ async fn write_data_to_table(
 }
 
 // Helper function to add files to an existing transaction
-async fn add_files_to_transaction(
-    txn: &mut delta_kernel::transaction::Transaction,
+async fn add_files_to_transaction<M: TransactionTestHelper>(
+    helper: &M,
+    state: &M::State,
+    txn: &mut delta_kernel::transaction::Transaction<delta_kernel::transaction::UpdateTable, M>,
     engine: &Arc<DefaultEngine<TokioBackgroundExecutor>>,
     schema: SchemaRef,
     values: Vec<i32>,
@@ -92,12 +99,15 @@ async fn add_files_to_transaction(
     let add_files_metadata = engine
         .write_parquet(&ArrowEngineData::new(data), &write_context)
         .await?;
-    txn.stage_file_additions(add_files_metadata);
+    helper.stage_file_additions(txn, add_files_metadata, state)?;
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_cdf_write_all_adds_succeeds() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_cdf_write_all_adds_succeeds(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     // This test verifies that add-only transactions work with CDF enabled
     let _ = tracing_subscriber::fmt::try_init();
 
@@ -107,14 +117,18 @@ async fn test_cdf_write_all_adds_succeeds() -> Result<(), Box<dyn std::error::Er
         create_cdf_table("test_cdf_all_adds", schema.clone()).await?;
 
     // Add files - this should succeed
-    let version = write_data_to_table(&table_url, &engine, schema, vec![1, 2, 3]).await?;
+    let version = write_data_to_table(&helper, &table_url, &engine, schema, vec![1, 2, 3]).await?;
     assert_eq!(version, 1);
 
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_cdf_write_all_removes_succeeds() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_cdf_write_all_removes_succeeds(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let state = helper.new_state(None);
     // This test verifies that remove-only transactions work with CDF enabled
     let _ = tracing_subscriber::fmt::try_init();
 
@@ -124,11 +138,12 @@ async fn test_cdf_write_all_removes_succeeds() -> Result<(), Box<dyn std::error:
         create_cdf_table("test_cdf_all_removes", schema.clone()).await?;
 
     // First, add some data
-    write_data_to_table(&table_url, &engine, schema, vec![1, 2, 3]).await?;
+    write_data_to_table(&helper, &table_url, &engine, schema, vec![1, 2, 3]).await?;
 
     // Now remove the files
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let mut txn = begin_transaction_with(
+        &helper,
         snapshot.clone(),
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -140,10 +155,14 @@ async fn test_cdf_write_all_removes_succeeds() -> Result<(), Box<dyn std::error:
     let scan = snapshot.scan_builder().build()?;
     let scan_metadata = scan.scan_metadata(engine.as_ref())?.next().unwrap()?;
     let (data, selection_vector) = scan_metadata.scan_files.into_parts();
-    txn.stage_file_removals(FilteredEngineData::try_new(data, selection_vector)?);
+    helper.stage_file_removals(
+        &mut txn,
+        FilteredEngineData::try_new(data, selection_vector)?,
+        &state,
+    )?;
 
     // This should succeed - remove-only transactions are allowed with CDF
-    let result = txn.commit(engine.as_ref(), &FileSystemCommitter)?;
+    let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
     match result {
         CommitResult::Committed(committed) => {
             assert_eq!(committed.commit_version(), 2);
@@ -154,8 +173,12 @@ async fn test_cdf_write_all_removes_succeeds() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_cdf_write_mixed_no_data_change_succeeds() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_cdf_write_mixed_no_data_change_succeeds(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let state = helper.new_state(None);
     // This test verifies that mixed add+remove transactions work when dataChange=false.
     // It's allowed because the transaction does not contain any logical data changes.
     // This can happen when a table is being optimized/compacted.
@@ -167,11 +190,12 @@ async fn test_cdf_write_mixed_no_data_change_succeeds() -> Result<(), Box<dyn st
         create_cdf_table("test_cdf_mixed_no_data_change", schema.clone()).await?;
 
     // First, add some data
-    write_data_to_table(&table_url, &engine, schema.clone(), vec![1, 2, 3]).await?;
+    write_data_to_table(&helper, &table_url, &engine, schema.clone(), vec![1, 2, 3]).await?;
 
     // Now create a transaction with both add AND remove files, but dataChange=false
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let mut txn = begin_transaction_with(
+        &helper,
         snapshot.clone(),
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -181,16 +205,20 @@ async fn test_cdf_write_mixed_no_data_change_succeeds() -> Result<(), Box<dyn st
     )?; // dataChange=false is key here
 
     // Add new files
-    add_files_to_transaction(&mut txn, &engine, schema, vec![4, 5, 6]).await?;
+    add_files_to_transaction(&helper, &state, &mut txn, &engine, schema, vec![4, 5, 6]).await?;
 
     // Also remove existing files
     let scan = snapshot.scan_builder().build()?;
     let scan_metadata = scan.scan_metadata(engine.as_ref())?.next().unwrap()?;
     let (data, selection_vector) = scan_metadata.scan_files.into_parts();
-    txn.stage_file_removals(FilteredEngineData::try_new(data, selection_vector)?);
+    helper.stage_file_removals(
+        &mut txn,
+        FilteredEngineData::try_new(data, selection_vector)?,
+        &state,
+    )?;
 
     // This should succeed - mixed operations are allowed when dataChange=false
-    let result = txn.commit(engine.as_ref(), &FileSystemCommitter)?;
+    let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
     match result {
         CommitResult::Committed(committed) => {
             assert_eq!(committed.commit_version(), 2);
@@ -201,8 +229,12 @@ async fn test_cdf_write_mixed_no_data_change_succeeds() -> Result<(), Box<dyn st
     Ok(())
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test]
-async fn test_cdf_write_mixed_with_data_change_fails() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_cdf_write_mixed_with_data_change_fails(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let state = helper.new_state(None);
     // This test verifies that mixed add+remove transactions fail with helpful error when
     // dataChange=true
     let _ = tracing_subscriber::fmt::try_init();
@@ -213,11 +245,12 @@ async fn test_cdf_write_mixed_with_data_change_fails() -> Result<(), Box<dyn std
         create_cdf_table("test_cdf_mixed_with_data_change", schema.clone()).await?;
 
     // First, add some data
-    write_data_to_table(&table_url, &engine, schema.clone(), vec![1, 2, 3]).await?;
+    write_data_to_table(&helper, &table_url, &engine, schema.clone(), vec![1, 2, 3]).await?;
 
     // Now create a transaction with both add AND remove files with dataChange=true
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let mut txn = begin_transaction_with(
+        &helper,
         snapshot.clone(),
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -227,16 +260,20 @@ async fn test_cdf_write_mixed_with_data_change_fails() -> Result<(), Box<dyn std
     )?; // dataChange=true - this should fail
 
     // Add new files
-    add_files_to_transaction(&mut txn, &engine, schema, vec![4, 5, 6]).await?;
+    add_files_to_transaction(&helper, &state, &mut txn, &engine, schema, vec![4, 5, 6]).await?;
 
     // Also remove existing files
     let scan = snapshot.scan_builder().build()?;
     let scan_metadata = scan.scan_metadata(engine.as_ref())?.next().unwrap()?;
     let (data, selection_vector) = scan_metadata.scan_files.into_parts();
-    txn.stage_file_removals(FilteredEngineData::try_new(data, selection_vector)?);
+    helper.stage_file_removals(
+        &mut txn,
+        FilteredEngineData::try_new(data, selection_vector)?,
+        &state,
+    )?;
 
     assert_result_error_with_message(
-        txn.commit(engine.as_ref(), &FileSystemCommitter),
+        helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state),
         "Cannot add and remove data in the same transaction when Change Data Feed is enabled (delta.enableChangeDataFeed = true). \
          This would require writing CDC files for DML operations, which is not yet supported. \
          Consider using separate transactions: one to add files, another to remove files or update deletion vectors.",
@@ -245,9 +282,10 @@ async fn test_cdf_write_mixed_with_data_change_fails() -> Result<(), Box<dyn std
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[tokio::test]
 async fn test_file_rewrite_validates_explicit_data_change(
+    helper: impl TransactionTestHelper,
     #[values(false, true)] data_change: bool,
     #[values(false, true)] cdf_enabled: bool,
     #[values(
@@ -258,8 +296,10 @@ async fn test_file_rewrite_validates_explicit_data_change(
     schema_change_operation: Option<UpdateTableOperation>,
     #[values(false, true)] use_dv: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         get_simple_int_schema(),
         engine.as_ref(),
@@ -271,9 +311,9 @@ async fn test_file_rewrite_validates_explicit_data_change(
             ),
         ],
     )?;
-    let mut setup_txn = begin_transaction(snapshot, engine.as_ref())?;
-    let existing_file = create_add_files_metadata(
-        setup_txn.add_files_schema(),
+    let mut setup_txn = begin_transaction(&helper, snapshot, engine.as_ref())?;
+    let existing_file = add_file_metadata(
+        &setup_txn,
         vec![(
             "existing.parquet",
             100,   /* size */
@@ -281,15 +321,16 @@ async fn test_file_rewrite_validates_explicit_data_change(
             Some(3),
         )],
     )?;
-    setup_txn.stage_file_additions(existing_file);
-    let before = setup_txn
-        .commit(engine.as_ref(), &FileSystemCommitter)?
+    helper.stage_file_additions(&mut setup_txn, existing_file, &state)?;
+    let before = helper
+        .commit(setup_txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
 
     let schema_change = schema_change_operation.is_some();
     let operation = schema_change_operation.unwrap_or(UpdateTableOperation::Write);
     let is_alter = operation == UpdateTableOperation::AlterTable;
     let result = begin_transaction_with(
+        &helper,
         before.clone(),
         engine.as_ref(),
         operation,
@@ -310,8 +351,8 @@ async fn test_file_rewrite_validates_explicit_data_change(
         return Ok(());
     }
     let mut txn = result?;
-    let new_file = create_add_files_metadata(
-        txn.add_files_schema(),
+    let new_file = add_file_metadata(
+        &txn,
         vec![(
             "new.parquet",
             100,   /* size */
@@ -319,7 +360,7 @@ async fn test_file_rewrite_validates_explicit_data_change(
             Some(if use_dv { 1 } else { 3 }),
         )],
     )?;
-    txn.stage_file_additions(new_file);
+    helper.stage_file_additions(&mut txn, new_file, &state)?;
     let old_files = get_scan_files(before.clone(), engine.as_ref())?;
     if use_dv {
         let descriptor = DeletionVectorDescriptor::try_new(
@@ -329,17 +370,19 @@ async fn test_file_rewrite_validates_explicit_data_change(
             1,       /* size_in_bytes */
             1,       /* cardinality */
         )?;
-        txn.stage_deletion_vector_updates(
+        helper.update_deletion_vectors(
+            &mut txn,
             HashMap::from([("existing.parquet".to_string(), descriptor)]),
             old_files.into_iter().map(Ok),
+            &state,
         )?;
     } else {
         for files in old_files {
-            txn.stage_file_removals(files);
+            helper.stage_file_removals(&mut txn, files, &state)?;
         }
     }
 
-    let commit_result = txn.commit(engine.as_ref(), &FileSystemCommitter);
+    let commit_result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state);
     let expected_error = match (is_alter, cdf_enabled && data_change) {
         (true, _) => Some("ALTER TABLE cannot include data-file actions"),
         (false, true) => Some("Cannot add and remove data in the same transaction"),

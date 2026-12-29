@@ -168,12 +168,17 @@ pub enum MetricEvent {
     CheckpointWriteFailure(CheckpointWriteFailure),
     ChecksumWriteSuccess(ChecksumWriteSuccess),
     ChecksumWriteFailure(ChecksumWriteFailure),
+    JsonWriteCompleted(JsonWriteCompleted),
+    ParquetWriteCompleted(ParquetWriteCompleted),
     JsonReadCompleted(JsonReadCompleted),
     ParquetReadCompleted(ParquetReadCompleted),
     ScanMetadataCompleted(ScanMetadataCompleted),
     ScanPlanGenerationCompleted(ScanPlanReport),
     StorageListCompleted(StorageListCompleted),
     StorageReadCompleted(StorageReadCompleted),
+    StorageHeadCompleted(StorageHeadCompleted),
+    StoragePutCompleted(StoragePutCompleted),
+    StorageDeleteCompleted(StorageDeleteCompleted),
     StorageCopyCompleted(StorageCopyCompleted),
     /// A declarative checkpoint attempt completed, including partial state on failure.
     DeclarativeCheckpointWriteCompleted(DeclarativeCheckpointWriteReport),
@@ -201,6 +206,8 @@ impl MetricEvent {
             Self::CheckpointWriteFailure(event) => &event.ctx,
             Self::ChecksumWriteSuccess(event) => &event.ctx,
             Self::ChecksumWriteFailure(event) => &event.ctx,
+            Self::JsonWriteCompleted(event) => &event.ctx,
+            Self::ParquetWriteCompleted(event) => &event.ctx,
             Self::JsonReadCompleted(event) => &event.ctx,
             Self::ParquetReadCompleted(event) => &event.ctx,
             Self::ScanMetadataCompleted(event) => &event.ctx,
@@ -208,6 +215,9 @@ impl MetricEvent {
             Self::DeclarativeCheckpointWriteCompleted(event) => &event.ctx,
             Self::StorageListCompleted(event) => &event.ctx,
             Self::StorageReadCompleted(event) => &event.ctx,
+            Self::StorageHeadCompleted(event) => &event.ctx,
+            Self::StoragePutCompleted(event) => &event.ctx,
+            Self::StorageDeleteCompleted(event) => &event.ctx,
             Self::StorageCopyCompleted(event) => &event.ctx,
             Self::PublishCompleted(event) => &event.ctx,
             Self::DomainMetadataLoadFailure { ctx } | Self::SetTransactionLoadFailure { ctx } => {
@@ -242,8 +252,13 @@ impl MetricEvent {
             | Self::ScanMetadataCompleted(_)
             | Self::ScanPlanGenerationCompleted(_)
             | Self::DeclarativeCheckpointWriteCompleted(_)
+            | Self::JsonWriteCompleted(_)
+            | Self::ParquetWriteCompleted(_)
             | Self::StorageListCompleted(_)
             | Self::StorageReadCompleted(_)
+            | Self::StorageHeadCompleted(_)
+            | Self::StoragePutCompleted(_)
+            | Self::StorageDeleteCompleted(_)
             | Self::StorageCopyCompleted(_) => {}
 
             // These failure events carry no duration.
@@ -277,10 +292,15 @@ impl MetricEvent {
                 Err(DeclarativeCheckpointWriteReport::SPAN_NAME)
             }
             Self::ScanMetadataCompleted(_) => Err(ScanMetadataCompleted::SPAN_NAME),
+            Self::JsonWriteCompleted(_) => Err(JsonWriteCompleted::SPAN_NAME),
+            Self::ParquetWriteCompleted(_) => Err(ParquetWriteCompleted::SPAN_NAME),
             Self::JsonReadCompleted(_) => Err(JsonReadCompleted::SPAN_NAME),
             Self::ParquetReadCompleted(_) => Err(ParquetReadCompleted::SPAN_NAME),
             Self::StorageListCompleted(_)
             | Self::StorageReadCompleted(_)
+            | Self::StorageHeadCompleted(_)
+            | Self::StoragePutCompleted(_)
+            | Self::StorageDeleteCompleted(_)
             | Self::StorageCopyCompleted(_) => Err(STORAGE_SPAN),
 
             // Failure events do not record numeric fields.
@@ -317,10 +337,15 @@ impl MetricEvent {
                 Err(DeclarativeCheckpointWriteReport::SPAN_NAME)
             }
             Self::ScanMetadataCompleted(_) => Err(ScanMetadataCompleted::SPAN_NAME),
+            Self::JsonWriteCompleted(_) => Err(JsonWriteCompleted::SPAN_NAME),
+            Self::ParquetWriteCompleted(_) => Err(ParquetWriteCompleted::SPAN_NAME),
             Self::JsonReadCompleted(_) => Err(JsonReadCompleted::SPAN_NAME),
             Self::ParquetReadCompleted(_) => Err(ParquetReadCompleted::SPAN_NAME),
             Self::StorageListCompleted(_)
             | Self::StorageReadCompleted(_)
+            | Self::StorageHeadCompleted(_)
+            | Self::StoragePutCompleted(_)
+            | Self::StorageDeleteCompleted(_)
             | Self::StorageCopyCompleted(_) => Err(STORAGE_SPAN),
 
             // Failure events do not record bool fields.
@@ -469,8 +494,13 @@ impl MetricEvent {
             | Self::ScanMetadataCompleted(_)
             | Self::ScanPlanGenerationCompleted(_)
             | Self::DeclarativeCheckpointWriteCompleted(_)
+            | Self::JsonWriteCompleted(_)
+            | Self::ParquetWriteCompleted(_)
             | Self::StorageListCompleted(_)
             | Self::StorageReadCompleted(_)
+            | Self::StorageHeadCompleted(_)
+            | Self::StoragePutCompleted(_)
+            | Self::StorageDeleteCompleted(_)
             | Self::StorageCopyCompleted(_)) => e,
         }
     }
@@ -504,6 +534,8 @@ impl fmt::Display for MetricEvent {
             Self::CheckpointWriteFailure(e) => e.fmt(f),
             Self::ChecksumWriteSuccess(e) => e.fmt(f),
             Self::ChecksumWriteFailure(e) => e.fmt(f),
+            Self::JsonWriteCompleted(e) => e.fmt(f),
+            Self::ParquetWriteCompleted(e) => e.fmt(f),
             Self::JsonReadCompleted(e) => e.fmt(f),
             Self::ParquetReadCompleted(e) => e.fmt(f),
             Self::ScanMetadataCompleted(e) => e.fmt(f),
@@ -511,6 +543,9 @@ impl fmt::Display for MetricEvent {
             Self::DeclarativeCheckpointWriteCompleted(e) => e.fmt(f),
             Self::StorageListCompleted(e) => e.fmt(f),
             Self::StorageReadCompleted(e) => e.fmt(f),
+            Self::StorageHeadCompleted(e) => e.fmt(f),
+            Self::StoragePutCompleted(e) => e.fmt(f),
+            Self::StorageDeleteCompleted(e) => e.fmt(f),
             Self::StorageCopyCompleted(e) => e.fmt(f),
             Self::PublishCompleted(e) => e.fmt(f),
         }
@@ -2249,6 +2284,124 @@ impl fmt::Display for ParquetReadCompleted {
     }
 }
 
+/// One JSON handler write, including serialization and storage access.
+#[derive(Debug, Clone)]
+pub struct JsonWriteCompleted {
+    pub ctx: MetricContext,
+    /// Elapsed time until the handler returned, including errors.
+    pub duration: Duration,
+    /// File size on success, including `Some(0)` for an empty file. `None` means the handler
+    /// returned `Err`.
+    pub bytes_written: Option<u64>,
+}
+
+impl JsonWriteCompleted {
+    pub(super) const SPAN_NAME: &'static str = "json_write_completed";
+
+    pub(super) fn from_attrs(attrs: &Attributes<'_>) -> Self {
+        let mut write = FileWriteAttrs::default();
+        attrs.record(&mut write);
+        Self {
+            ctx: MetricContext::from_attrs(attrs),
+            duration: Duration::from_nanos(write.duration_ns),
+            bytes_written: write.bytes_written,
+        }
+    }
+}
+
+impl fmt::Display for JsonWriteCompleted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "JsonWriteCompleted(duration={:?}, bytes_written={:?})",
+            self.duration, self.bytes_written
+        )
+    }
+}
+
+/// One Parquet handler write, including serialization and storage access.
+#[derive(Debug, Clone)]
+pub struct ParquetWriteCompleted {
+    pub ctx: MetricContext,
+    /// Elapsed time until the handler returned, including errors.
+    pub duration: Duration,
+    /// File size on success, including `Some(0)` for an empty file. `None` means the handler
+    /// returned `Err`.
+    pub bytes_written: Option<u64>,
+}
+
+impl ParquetWriteCompleted {
+    pub(super) const SPAN_NAME: &'static str = "parquet_write_completed";
+
+    pub(super) fn from_attrs(attrs: &Attributes<'_>) -> Self {
+        let mut write = FileWriteAttrs::default();
+        attrs.record(&mut write);
+        Self {
+            ctx: MetricContext::from_attrs(attrs),
+            duration: Duration::from_nanos(write.duration_ns),
+            bytes_written: write.bytes_written,
+        }
+    }
+}
+
+impl fmt::Display for ParquetWriteCompleted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ParquetWriteCompleted(duration={:?}, bytes_written={:?})",
+            self.duration, self.bytes_written
+        )
+    }
+}
+
+pub(super) fn emit_json_write_completed(
+    operation_id: MetricId,
+    elapsed: Duration,
+    bytes_written: Option<u64>,
+) {
+    let _span = tracing::span!(
+        tracing::Level::INFO,
+        JsonWriteCompleted::SPAN_NAME,
+        report = tracing::field::Empty,
+        operation_id = %operation_id,
+        duration_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+        bytes_written,
+    );
+}
+
+pub(super) fn emit_parquet_write_completed(
+    operation_id: MetricId,
+    elapsed: Duration,
+    bytes_written: Option<u64>,
+) {
+    let _span = tracing::span!(
+        tracing::Level::INFO,
+        ParquetWriteCompleted::SPAN_NAME,
+        report = tracing::field::Empty,
+        operation_id = %operation_id,
+        duration_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+        bytes_written,
+    );
+}
+
+#[derive(Default)]
+struct FileWriteAttrs {
+    duration_ns: u64,
+    bytes_written: Option<u64>,
+}
+
+impl Visit for FileWriteAttrs {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        match field.name() {
+            "duration_ns" => self.duration_ns = value,
+            "bytes_written" => self.bytes_written = Some(value),
+            _ => {}
+        }
+    }
+
+    fn record_debug(&mut self, _: &Field, _: &dyn fmt::Debug) {}
+}
+
 /// Shared attribute decoder for `JsonReadCompleted` and `ParquetReadCompleted`.
 #[derive(Default)]
 struct FileReadAttrs {
@@ -2582,37 +2735,122 @@ impl Visit for ScanMetadataCompletedAttrs {
 }
 
 // ====================================================================
-// Storage events (List / Read / Copy)
+// Storage events
 // ====================================================================
 //
-// All three storage events share the `STORAGE_SPAN` span name and distinguish themselves via
+// All storage events share the `STORAGE_SPAN` span name and distinguish themselves via
 // a `name=` field carrying one of `<event>::NAME`. The shared [`storage_metric_from_attrs`]
 // helper inspects the `name` value and constructs the matching variant.
 
 pub(crate) const STORAGE_SPAN: &str = "storage";
 
+/// Each operation determines its storage span name and the fields it can report.
+pub(super) enum StorageOp {
+    List { num_files: u64 },
+    Read { num_files: u64, bytes_read: u64 },
+    Copy,
+    Head { success: bool },
+    Put { success: bool, payload_bytes: u64 },
+    Delete { success: bool },
+}
+
+pub(super) fn emit_storage_span(operation_id: MetricId, elapsed: Duration, op: StorageOp) {
+    let (name, num_files, bytes_read, success, payload_bytes) = match op {
+        StorageOp::List { num_files } => (
+            StorageListCompleted::NAME,
+            Some(num_files),
+            Some(0),
+            None,
+            None,
+        ),
+        StorageOp::Read {
+            num_files,
+            bytes_read,
+        } => (
+            StorageReadCompleted::NAME,
+            Some(num_files),
+            Some(bytes_read),
+            None,
+            None,
+        ),
+        StorageOp::Copy => (StorageCopyCompleted::NAME, Some(0), Some(0), None, None),
+        StorageOp::Head { success } => {
+            (StorageHeadCompleted::NAME, None, None, Some(success), None)
+        }
+        StorageOp::Put {
+            success,
+            payload_bytes,
+        } => (
+            StoragePutCompleted::NAME,
+            None,
+            None,
+            Some(success),
+            Some(payload_bytes),
+        ),
+        StorageOp::Delete { success } => (
+            StorageDeleteCompleted::NAME,
+            None,
+            None,
+            Some(success),
+            None,
+        ),
+    };
+    let duration_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+    let _span = tracing::span!(
+        tracing::Level::INFO,
+        STORAGE_SPAN,
+        operation_id = %operation_id,
+        report = tracing::field::Empty,
+        name,
+        num_files,
+        bytes_read,
+        success,
+        payload_bytes,
+        duration_ns,
+    );
+}
+
 /// Build the appropriate storage `MetricEvent` from the span attributes. Returns `None` if the
-/// `name` field is missing or unknown.
+/// operation is unknown or a required outcome or payload size is missing.
 pub(crate) fn storage_metric_from_attrs(attrs: &Attributes<'_>) -> Option<MetricEvent> {
     let mut v = StorageAttrs::default();
     attrs.record(&mut v);
     let duration = Duration::from_nanos(v.duration_ns);
+    let ctx = MetricContext::from_attrs(attrs);
     match v.kind {
         StorageKind::List => Some(MetricEvent::StorageListCompleted(StorageListCompleted {
-            ctx: MetricContext::from_attrs(attrs),
+            ctx,
             duration,
             num_files: v.num_files,
         })),
         StorageKind::Read => Some(MetricEvent::StorageReadCompleted(StorageReadCompleted {
-            ctx: MetricContext::from_attrs(attrs),
+            ctx,
             duration,
             num_files: v.num_files,
             bytes_read: v.bytes_read,
         })),
         StorageKind::Copy => Some(MetricEvent::StorageCopyCompleted(StorageCopyCompleted {
-            ctx: MetricContext::from_attrs(attrs),
+            ctx,
             duration,
         })),
+        StorageKind::Head => Some(MetricEvent::StorageHeadCompleted(StorageHeadCompleted {
+            ctx,
+            duration,
+            success: v.success?,
+        })),
+        StorageKind::Put => Some(MetricEvent::StoragePutCompleted(StoragePutCompleted {
+            ctx,
+            duration,
+            success: v.success?,
+            payload_bytes: v.payload_bytes?,
+        })),
+        StorageKind::Delete => Some(MetricEvent::StorageDeleteCompleted(
+            StorageDeleteCompleted {
+                ctx,
+                duration,
+                success: v.success?,
+            },
+        )),
         StorageKind::Unknown => None,
     }
 }
@@ -2624,10 +2862,15 @@ enum StorageKind {
     List,
     Read,
     Copy,
+    Head,
+    Put,
+    Delete,
 }
 
 #[derive(Default)]
 struct StorageAttrs {
+    success: Option<bool>,
+    payload_bytes: Option<u64>,
     kind: StorageKind,
     num_files: u64,
     bytes_read: u64,
@@ -2635,11 +2878,20 @@ struct StorageAttrs {
 }
 
 impl Visit for StorageAttrs {
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        if field.name() == "success" {
+            self.success = Some(value);
+        }
+    }
+
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "name" {
             self.kind = match value {
                 StorageListCompleted::NAME => StorageKind::List,
                 StorageReadCompleted::NAME => StorageKind::Read,
+                StorageHeadCompleted::NAME => StorageKind::Head,
+                StoragePutCompleted::NAME => StorageKind::Put,
+                StorageDeleteCompleted::NAME => StorageKind::Delete,
                 StorageCopyCompleted::NAME => StorageKind::Copy,
                 _ => {
                     warn!("Storage span with unknown name: {value}");
@@ -2653,6 +2905,7 @@ impl Visit for StorageAttrs {
         match field.name() {
             "num_files" => self.num_files = value,
             "bytes_read" => self.bytes_read = value,
+            "payload_bytes" => self.payload_bytes = Some(value),
             "duration_ns" => self.duration_ns = value,
             _ => {}
         }
@@ -2729,7 +2982,8 @@ impl fmt::Display for StorageReadCompleted {
 // StorageCopyCompleted
 // ============================
 
-/// A storage copy or rename operation completed.
+/// A storage copy or rename returned. This event records duration even on failure.
+/// Only head, put, and delete events distinguish success from failure.
 #[derive(Debug, Clone)]
 pub struct StorageCopyCompleted {
     pub ctx: MetricContext,
@@ -2748,6 +3002,88 @@ impl fmt::Display for StorageCopyCompleted {
             duration,
         } = self;
         write!(f, "StorageCopyCompleted(duration={duration:?})")
+    }
+}
+
+/// A storage metadata lookup completed. `success` records whether the handler returned `Ok`.
+#[derive(Debug, Clone)]
+pub struct StorageHeadCompleted {
+    pub ctx: MetricContext,
+    pub duration: Duration,
+    pub success: bool,
+}
+
+impl StorageHeadCompleted {
+    pub(crate) const NAME: &'static str = "head_completed";
+}
+
+impl fmt::Display for StorageHeadCompleted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            ctx: MetricContext { .. },
+            duration,
+            success,
+        } = self;
+        write!(
+            f,
+            "StorageHeadCompleted(duration={duration:?}, success={success})"
+        )
+    }
+}
+
+/// A storage put completed. `success` records whether the handler returned `Ok`.
+#[derive(Debug, Clone)]
+pub struct StoragePutCompleted {
+    pub ctx: MetricContext,
+    pub duration: Duration,
+    pub success: bool,
+    /// Bytes submitted to the handler, including on failure.
+    pub payload_bytes: u64,
+}
+
+impl StoragePutCompleted {
+    pub(crate) const NAME: &'static str = "put_completed";
+}
+
+impl fmt::Display for StoragePutCompleted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            ctx: MetricContext { .. },
+            duration,
+            success,
+            payload_bytes,
+        } = self;
+        write!(
+            f,
+            "StoragePutCompleted(duration={duration:?}, success={success}, \
+             payload_bytes={payload_bytes})"
+        )
+    }
+}
+
+/// A storage delete completed. `success` records whether the handler returned `Ok`.
+#[derive(Debug, Clone)]
+pub struct StorageDeleteCompleted {
+    pub ctx: MetricContext,
+    pub duration: Duration,
+    pub success: bool,
+}
+
+impl StorageDeleteCompleted {
+    pub(crate) const NAME: &'static str = "delete_completed";
+}
+
+impl fmt::Display for StorageDeleteCompleted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            ctx: MetricContext { .. },
+            duration,
+            success,
+        } = self;
+        write!(
+            f,
+            "StorageDeleteCompleted(duration={duration:?}, success={success})"
+        )
     }
 }
 
@@ -2989,6 +3325,45 @@ mod tests {
             event.record_str("failure_reason", "error"),
             Err(LastCheckpointReadCompleted::SPAN_NAME)
         );
+    }
+
+    #[test]
+    fn file_write_events_keep_the_handler_duration_and_size() {
+        // GIVEN: a completed write to an empty file.
+        let ctx = MetricContext::new(MetricId::new());
+        let duration = Duration::from_nanos(17);
+        for (mut event, span, name) in [
+            (
+                MetricEvent::JsonWriteCompleted(JsonWriteCompleted {
+                    ctx: ctx.clone(),
+                    duration,
+                    bytes_written: Some(0),
+                }),
+                JsonWriteCompleted::SPAN_NAME,
+                "JsonWriteCompleted",
+            ),
+            (
+                MetricEvent::ParquetWriteCompleted(ParquetWriteCompleted {
+                    ctx: ctx.clone(),
+                    duration,
+                    bytes_written: Some(0),
+                }),
+                ParquetWriteCompleted::SPAN_NAME,
+                "ParquetWriteCompleted",
+            ),
+        ] {
+            // WHEN: the reporter closes the span after the handler returned.
+            event.set_duration_if_applicable(Duration::from_secs(1));
+
+            // THEN: the completed event rejects updates and keeps the measured values.
+            assert_eq!(event.record_u64("bytes_written", 42), Err(span));
+            assert_eq!(event.record_bool("success", false), Err(span));
+            assert_eq!(event.context(), &ctx);
+            assert_eq!(
+                event.to_string(),
+                format!("{name}(duration=17ns, bytes_written=Some(0))")
+            );
+        }
     }
 
     #[rstest]

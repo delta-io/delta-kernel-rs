@@ -5,6 +5,11 @@ behavior, ownership, nullability, and error semantics. Use the commit in
 [rust-kernel-revision](rust-kernel-revision) as the default ABI baseline.
 Follow the existing Java implementation structure.
 
+For changes to the Rust pin, ABI signatures or generated enums, consult
+`native-ffi/AGENTS.md` and `src/main/java/delta/io/unified/internal/ffi/bindings/AGENTS.md`.
+Use `PUBLIC_ENUMS` in `native-ffi/codegen/kernel_codegen.py` to identify affected public mirrors
+outside the bindings package, including `delta.io.unified.exceptions.KernelError`.
+
 ## Follow existing code
 
 Before choosing an implementation, inspect the closest existing implementation and its tests.
@@ -28,6 +33,9 @@ behavior; preserve file layout, imports, and naming in code you are extending.
 
 ## Kernel handles
 
+See [`OwnedHandle`](src/main/java/delta/io/unified/internal/ffi/OwnedHandle.java) for the
+ownership contract on failure and close during a borrow.
+
 - Wrap every owned kernel pointer in `OwnedHandle` immediately after a successful downcall. The
   wrapper must carry the exact destructor for that kernel handle type.
 - Keep raw pointers local to bindings, callbacks, and the lexical body of a borrow. Never store an
@@ -46,10 +54,10 @@ behavior; preserve file layout, imports, and naming in code you are extending.
   operation being invoked.
 - Arrange ownership before a consuming downcall so there is no interval in which neither Java nor
   kernel-rs owns the input.
-- A Java exception must never unwind through a native frame. Run callback bodies through
-  `UpcallGuard`/`UpcallTrap`, return the ABI error representation, and rethrow the original failure
-  after the downcall returns.
-- Treat callback pointers and slices as borrowed. Copy data that must outlive the callback.
+- Never unwind Java exceptions through native frames. Use the callback's ABI failure signal.
+  Use `UpcallGuard`/`UpcallTrap` for deferred rethrows. Contain log and metric consumer failures.
+- Copy borrowed data that outlives a callback. Release resources the ABI transfers to Java.
+  For example, `OpaqueEvalContext` receives a temporary pointer but owns the Arrow handles.
 - Keep engine-scoped callbacks alive for the lifetime of the engine handle. Consume thread-local
   callback errors immediately on the downcall thread.
 

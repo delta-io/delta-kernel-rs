@@ -179,7 +179,7 @@ mod tests {
     #[rstest]
     #[case::through_last_published(&[0, 1, 2], 1, None)]
     #[case::version_zero(&[0], 0, None)]
-    #[case::gap(&[0, 2], 0, Some("Table version 1 is missing"))]
+    #[case::gap(&[0, 2], 0, Some("Expected commit version 1, but the next available commit is 2."))]
     #[case::missing_start(&[0, 2], 1, Some("Start version 1 is not available"))]
     #[case::checkpoint_only(&[], 0, Some("No table version found"))]
     #[case::past_last_published(&[0], 1, Some("No table version found"))]

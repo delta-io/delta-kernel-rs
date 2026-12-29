@@ -19,13 +19,13 @@ use delta_kernel::schema::schema_ref;
 use delta_kernel::table_features::ColumnMappingMode;
 use rstest::rstest;
 use serde_json::json;
-use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
+use test_utils::rstest_reuse::apply;
 use test_utils::table_builder::{
-    FeatureSet, LogState, TableConfig, no_checkpoint_stats, unpartitioned, version_latest,
+    FeatureSet, LogState, TableConfig, TestTableBuilder, no_checkpoint_stats, unpartitioned,
 };
 use test_utils::{
-    LoggingTest, add_commit, create_table_and_load_snapshot, get_column, test_context,
-    test_table_setup_mt,
+    LoggingTest, TransactionTestHelper, add_commit, create_table_and_load_snapshot, get_column,
+    test_all_txn_modes, test_table_setup_mt,
 };
 use url::Url;
 
@@ -137,8 +137,9 @@ fn assert_stats_struct_matches_json(
 
 /// Builds a table with `delta.checkpoint.writeStatsAsStruct=true` and a nested schema,
 /// then verifies the parsed-stats struct column matches the JSON `stats` string.
-#[rstest]
+#[apply(test_all_txn_modes)]
 fn scan_metadata_with_stats_columns_kernel_written(
+    helper: impl TransactionTestHelper,
     #[values(
         ColumnMappingMode::None,
         ColumnMappingMode::Id,
@@ -151,13 +152,17 @@ fn scan_metadata_with_stats_columns_kernel_written(
         ColumnMappingMode::Id => "id",
         ColumnMappingMode::Name => "name",
     };
-    let (engine, snapshot, _table) = test_context!(
-        LogState::with_latest_version(1).with_checkpoint_at([1]),
-        FeatureSet::empty().column_mapping(cm_str),
-        unpartitioned(),
-        TableConfig::new().write_stats_as_struct(true),
-        version_latest(),
-    );
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(1).with_checkpoint_at([1]))
+        .with_features(FeatureSet::empty().column_mapping(cm_str))
+        .with_data_layout(unpartitioned())
+        .with_table_config(TableConfig::new().write_stats_as_struct(true))
+        .build_in(&helper)
+        .unwrap();
+    let engine = table.engine();
+    let snapshot = Snapshot::builder_for(table.table_root())
+        .build(&engine)
+        .unwrap();
 
     let scan = snapshot
         .scan_builder()
@@ -241,14 +246,17 @@ fn scan_metadata_with_stats_columns_kernel_written(
     assert_eq!(total_num_records, 10, "Should have exactly 10 numRecords");
 }
 
+#[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_preserves_missing_empty_and_populated_stats_shapes()
--> Result<(), Box<dyn std::error::Error>> {
+async fn checkpoint_preserves_missing_empty_and_populated_stats_shapes(
+    helper: impl TransactionTestHelper,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = Url::from_directory_path(&table_path)
         .map_err(|_| "table path should be a valid directory URL")?;
     let schema = schema_ref! { nullable "id": LONG };
-    let snapshot = create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[])?;
+    let snapshot =
+        create_table_and_load_snapshot(&helper, &table_path, schema, engine.as_ref(), &[])?;
     let snapshot = set_table_properties(
         &table_path,
         &table_url,
@@ -343,11 +351,12 @@ async fn checkpoint_preserves_missing_empty_and_populated_stats_shapes()
     Ok(())
 }
 
-#[rstest]
+#[apply(test_all_txn_modes)]
 #[case::missing_from_typed_schema("1", false)]
 #[case::present_with_null_file("2", true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_stats_diagnostic_for_predicate_free_listing(
+    helper: impl TransactionTestHelper,
     #[case] indexed_columns: &str,
     #[case] has_typed_bound: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -356,6 +365,7 @@ async fn checkpoint_stats_diagnostic_for_predicate_free_listing(
     let (_tmp, table_path, engine) = test_table_setup_mt()?;
     let table_url = Url::from_directory_path(&table_path).unwrap();
     let snapshot = create_table_and_load_snapshot(
+        &helper,
         &table_path,
         schema_ref! { nullable "id": LONG, nullable "requested_key": LONG },
         engine.as_ref(),
@@ -506,16 +516,22 @@ fn checkpoint_stats_diagnostic_identifies_sidecar_footer_and_pushed_predicate()
     Ok(())
 }
 
-#[test]
-fn checkpoint_stats_diagnostic_reports_json_fallback_when_stats_columns_are_absent() {
+#[apply(test_all_txn_modes)]
+fn checkpoint_stats_diagnostic_reports_json_fallback_when_stats_columns_are_absent(
+    helper: impl TransactionTestHelper,
+) {
     // GIVEN: a classic Parquet checkpoint that contains neither JSON nor typed stats.
-    let (engine, snapshot, _table) = test_context!(
-        LogState::with_latest_version(1).with_checkpoint_at([1]),
-        FeatureSet::empty(),
-        unpartitioned(),
-        no_checkpoint_stats(),
-        version_latest(),
-    );
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(1).with_checkpoint_at([1]))
+        .with_features(FeatureSet::empty())
+        .with_data_layout(unpartitioned())
+        .with_table_config(no_checkpoint_stats())
+        .build_in(&helper)
+        .unwrap();
+    let engine = table.engine();
+    let snapshot = Snapshot::builder_for(table.table_root())
+        .build(&engine)
+        .unwrap();
     let scan = snapshot
         .scan_builder()
         .with_stats(StatsOptions::all_struct())
@@ -552,15 +568,19 @@ fn checkpoint_stats_event(logs: &str) -> &str {
     event
 }
 
-#[test]
-fn json_stats_truncate_timestamps_to_milliseconds() {
-    let (engine, snapshot, _table) = test_context!(
-        LogState::with_latest_version(1).with_checkpoint_at([1]),
-        FeatureSet::empty(),
-        unpartitioned(),
-        TableConfig::new().write_stats_as_struct(true),
-        version_latest(),
-    );
+#[apply(test_all_txn_modes)]
+fn json_stats_truncate_timestamps_to_milliseconds(helper: impl TransactionTestHelper) {
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(1).with_checkpoint_at([1]))
+        .with_features(FeatureSet::empty())
+        .with_data_layout(unpartitioned())
+        .with_table_config(TableConfig::new().write_stats_as_struct(true))
+        .build_in(&helper)
+        .unwrap();
+    let engine = table.engine();
+    let snapshot = Snapshot::builder_for(table.table_root())
+        .build(&engine)
+        .unwrap();
 
     let scan = snapshot
         .scan_builder()

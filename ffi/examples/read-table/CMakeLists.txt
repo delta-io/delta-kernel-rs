@@ -43,6 +43,8 @@ set(TestRunner "../../../tests/read-table-testing/run_test.sh")
 set(DatPath "../../../../acceptance/workloads")
 set(ExpectedPath "../../../tests/read-table-testing/expected-data")
 set(KernelTestPath "../../../../kernel/tests/data")
+set(IntervalYearMonthNarrowedPath
+  "../../../../ffi/tests/read-table-testing/interval-year-month-narrowed/")
 add_test(NAME read_and_print_all_prim COMMAND ${TestRunner} ${DatPath}/types_all_primitive_types/delta/ ${ExpectedPath}/all-prim-types.expected)
 add_test(NAME read_and_print_all_prim_cols COMMAND ${TestRunner} ${DatPath}/types_all_primitive_types/delta/ ${ExpectedPath}/all-prim-types-cols.expected -cdecimal_col,double_col)
 # The primitive-types fixture has no byte or short columns.
@@ -63,6 +65,15 @@ add_test(NAME read_arrow_metadata_basic COMMAND ${TestRunner} ${DatPath}/reads_o
 # prints per field.
 add_test(NAME read_column_mapping_metadata COMMAND ${TestRunner} ${DatPath}/column_mapping_rename_column/delta/ ${ExpectedPath}/column-mapping-arrow-metadata.expected -a)
 add_test(NAME read_projected_column_mapping COMMAND ${TestRunner} ${DatPath}/column_mapping_rename_column/delta/ ${ExpectedPath}/column-mapping-projected.expected -cnew_name)
+add_test(NAME read_interval_year_month_schema COMMAND ${TestRunner}
+  ../../../../acceptance/workloads/interval_types_intv_001_interval_ym_basic/delta/
+  ${ExpectedPath}/interval-year-month-schema-data.expected "-cid,period -s")
+# This fixture has YEAR, MONTH, and YEAR TO MONTH fields. Column selection exercises the inbound
+# schema visitor; -s also prints the snapshot and scan schemas through the outbound visitor.
+add_test(NAME read_interval_year_month_all_qualifiers_schema_and_scan COMMAND ${TestRunner}
+  "${IntervalYearMonthNarrowedPath}"
+  ${ExpectedPath}/interval-year-month-narrowed-schema.expected
+  "-cid,year_period,month_period,year_to_month_period -s" schema-only)
 add_test(NAME snapshot_visit_metadata COMMAND ${TestRunner} ${KernelTestPath}/partition_cm/none/ ${ExpectedPath}/snapshot-metadata.expected -m)
 add_test(NAME commit_range_commit_files_basic_partitioned
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/read-table-testing/run_commit_range_commit_files_test.sh"

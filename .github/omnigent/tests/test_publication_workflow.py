@@ -36,13 +36,13 @@ def _install_fake_github(root: Path) -> Path:
         "        result = next(r for r in rows if str(r['id']) == path.rsplit('/', 1)[1])\n"
         "    else:\n"
         "        result = rows if '/issues/' in path else []\n"
-        "elif '/pulls/' in path:\n"
-        "    print('HTTP 422', file=sys.stderr)\n"
-        "    sys.exit(1)\n"
         "else:\n"
         "    source = sys.argv[sys.argv.index('--input') + 1]\n"
         "    payload = (json.load(sys.stdin) if source == '-' else\n"
         "               json.loads(pathlib.Path(source).read_text()))\n"
+        "    if '/pulls/' in path and payload.get('subject_type') != 'file':\n"
+        "        print('HTTP 422', file=sys.stderr)\n"
+        "        sys.exit(1)\n"
         "    if method == 'PATCH':\n"
         "        result = next(r for r in rows if str(r['id']) == path.rsplit('/', 1)[1])\n"
         "        result.update(payload)\n"
@@ -147,12 +147,12 @@ class PublicationWorkflowTest(unittest.TestCase):
             summary = json.loads(state.read_text())[-1]["output"]["summary"]
             self.assertIn(note, summary)
 
-            # WHEN: GitHub rejects the inline comment and the publisher retries in Conversation.
+            # WHEN: GitHub rejects the inline comment and the publisher retries on the file.
             result = run_step("Publish review findings and summary")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             record = json.loads((root / "publication_record.json").read_text())
             self.assertTrue(record["complete"], record["errors"])
-            self.assertEqual(record["findings"][0]["placement"], "conversation")
+            self.assertEqual(record["findings"][0]["placement"], "file")
 
             # THEN: The Check is unchanged and both views identify the rejected inline location.
             result = run_step(check)
