@@ -335,7 +335,7 @@ fn try_finalize_checkpoint(
 }
 
 /// Helper to verify the contents of the `_last_checkpoint` file
-async fn assert_last_checkpoint_contents(
+pub(super) async fn assert_last_checkpoint_contents(
     store: &Arc<InMemory>,
     expected_version: u64,
     expected_size: u64,
@@ -573,6 +573,20 @@ fn sidecar_schema_tag_length_limit(
     // THEN: The exact limit is inclusive.
     assert_eq!(tag.is_some(), expect_schema);
     Ok(())
+}
+
+#[test]
+fn checkpoint_totals_require_exclusive_ownership_of_reconciliation_state() {
+    let state = Arc::new(ActionReconciliationIteratorState::new_exhausted(
+        5, /* actions_count */
+        2, /* add_actions_count */
+    ));
+    crate::unit_test_utils::assert_result_error_with_message(
+        super::take_reconciliation_state(state.clone()),
+        "Arc has other references",
+    );
+    let owned = super::take_reconciliation_state(state).unwrap();
+    assert_eq!(owned.actions_count(), 5);
 }
 
 #[test]
