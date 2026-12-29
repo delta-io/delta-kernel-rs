@@ -81,11 +81,10 @@ pub enum LogHistoryError {
         /// `NearestTimestamp::Earliest(100)`.
         nearest_timestamp: NearestTimestamp,
     },
-    /// Commit files exist in the log but the table cannot be reconstructed: commit version 0
-    /// is missing and no complete checkpoint is present to anchor the surviving commits.
+    /// Commit files exist, but none can be used to reconstruct the table.
     #[error(
-        "No recreatable commits found at {log_root}: commits exist but version 0 is missing \
-         and no complete checkpoint is present"
+        "No recreatable commits found at {log_root}: commits exist but none of them can be used \
+         to rebuild the table"
     )]
     NoRecreatableCommit {
         /// The log root URL that was scanned.
