@@ -515,32 +515,35 @@ mod tests {
     #[case::explicit_mark(Some(7), None)]
     #[case::below_assigned_row_ids(Some(5), Some("cannot be less than the calculated value 6"))]
     #[tokio::test]
-    async fn declarative_update_commits_staged_file_relation(
+    async fn declarative_update_commits_staged_file_relations(
         #[case] high_water_mark: Option<i64>,
         #[case] expected_error: Option<&str>,
+        #[values(1, 2)] files_per_relation: usize,
     ) -> KernelResult<()> {
         // GIVEN: two files with seven rows. With row tracking, they receive IDs 0 through 6.
         let feature = high_water_mark.map(|_| "rowTracking");
         let (url, store) = create_domain_metadata_table("relation_append", feature).await?;
         let (engine, executor) = plan_engine(store.clone());
-        let txn = declarative_update(url.as_str(), &engine);
+        let mut txn = declarative_update(url.as_str(), &engine);
         let schema = add_relation_schema();
         let files = [
             ("first.parquet", 123, 1000, Some(3)),
             ("second.parquet", 456, 2000, Some(4)),
         ];
-        let batch = test_utils::create_add_files_metadata(&schema, files.to_vec())?
-            .try_into_record_batch()?;
-        let relation = executor.create_ref("files", schema, batch)?;
 
-        // WHEN: the connector stages the relation, optionally sets a mark and commits.
-        let result = unsafe {
-            let mut txn = ok_or_panic(stage_adds(
+        // WHEN: stage both files in one or two relations, optionally set a mark and commit.
+        for chunk in files.chunks(files_per_relation) {
+            let batch = test_utils::create_add_files_metadata(&schema, chunk.to_vec())?
+                .try_into_record_batch()?;
+            let relation = executor.create_ref("files", schema.clone(), batch)?;
+            txn = ok_or_panic(stage_adds(
                 txn,
                 ffi_str(relation.id()),
                 relation.schema(),
                 &engine,
             ));
+        }
+        let result = unsafe {
             if let Some(mark) = high_water_mark {
                 txn = ok_or_panic(
                     declarative_update_table_txn_with_row_tracking_high_water_mark(
@@ -593,6 +596,47 @@ mod tests {
             row_ids.sort_unstable();
             assert_eq!(row_ids, (0..7).collect_vec());
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[tokio::test]
+    async fn declarative_update_commit_conflict_preserves_winning_actions() -> KernelResult<()> {
+        // GIVEN: two transactions stage different files against the version 0 snapshot.
+        let (url, store) = create_domain_metadata_table("declarative_conflict", None).await?;
+        let (engine, executor) = plan_engine(store.clone());
+        let stage = |path: &str| -> KernelResult<_> {
+            let schema = add_relation_schema();
+            let batch =
+                test_utils::create_add_files_metadata(&schema, vec![(path, 1, 1, Some(1))])?
+                    .try_into_record_batch()?;
+            let relation = executor.create_ref(path, schema, batch)?;
+            Ok(ok_or_panic(stage_adds(
+                declarative_update(url.as_str(), &engine),
+                ffi_str(relation.id()),
+                relation.schema(),
+                &engine,
+            )))
+        };
+        let winner = stage("winner.parquet")?;
+        let loser = stage("loser.parquet")?;
+
+        // WHEN: the first transaction publishes version 1 and the second tries the same version.
+        let commit =
+            |txn| unsafe { declarative_update_table_txn_commit(txn, engine.shallow_copy()) };
+        assert_eq!(unsafe { version_and_free(ok_or_panic(commit(winner))) }, 1);
+        let published = read_commit_actions(&*store, &url, 1).await;
+        let conflict = commit(loser);
+        unsafe { free_engine(engine) };
+
+        // THEN: the FFI reports the conflicting version and leaves the winning commit intact.
+        assert_extern_result_error_contains(
+            conflict,
+            FFIKernelError::GenericError,
+            "commit conflict at version 1",
+        );
+        assert_eq!(commit_action(&published, "add")["path"], "winner.parquet");
+        assert_eq!(read_commit_actions(&*store, &url, 1).await, published);
         Ok(())
     }
 
@@ -791,7 +835,7 @@ mod tests {
         }
         extern "C" fn retain(
             _: NullableCvoid,
-            _: u64,
+            _: KernelStringSlice,
             _: KernelBytesSlice,
             _: *mut EngineExecResult<CPlanResult>,
         ) {
@@ -862,7 +906,7 @@ mod tests {
         let txn = build();
         let base = add_relation_schema();
 
-        // WHEN: the connector omits the ID or schema, or supplies malformed tags.
+        // WHEN: the connector supplies an invalid ID, a missing schema or malformed tags.
         // THEN: each staging call rejects the input before commit.
         let empty_id = KernelStringSlice {
             ptr: std::ptr::null(),
@@ -872,6 +916,11 @@ mod tests {
             stage_adds(txn, empty_id, &base, &engine),
             FFIKernelError::MissingDataError,
             "file additions relation ID",
+        );
+        assert_extern_result_error_contains(
+            stage_adds(build(), ffi_str("__kernel_files"), &base, &engine),
+            FFIKernelError::GenericError,
+            "reserved for Kernel",
         );
         assert_extern_result_error_contains(
             unsafe {
@@ -892,12 +941,12 @@ mod tests {
             "Unexpected staged schema",
         );
 
-        // Valid schemas must still match across additions in one transaction.
+        // Numeric connector IDs are valid. Staged schemas must still match across additions.
         let tagged = schema_ref! {
             ..(base.fields().cloned()),
             nullable "tags": { STRING => nullable STRING },
         };
-        let txn = ok_or_panic(stage_adds(build(), ffi_str("first"), &tagged, &engine));
+        let txn = ok_or_panic(stage_adds(build(), ffi_str("1"), &tagged, &engine));
         assert_extern_result_error_contains(
             stage_adds(txn, ffi_str("second"), &base, &engine),
             FFIKernelError::SchemaError,

@@ -5,7 +5,7 @@ use delta_kernel::{KernelError, Result};
 use super::committed::commit_result_to_committed_handle;
 use super::*;
 use crate::panic::catch_panic;
-use crate::plans::executor::FfiPlanExecutor;
+use crate::plans::executor::{FfiPlanExecutor, RETAINED_ID_PREFIX};
 
 /// An owned declarative update. Use only with `declarative_update_table_txn_*` and
 /// [`free_declarative_update_table_txn`].
@@ -28,6 +28,10 @@ pub struct ExclusiveDeclarativeUpdateTableTransaction;
 /// with [`get_plan_based_engine`](crate::plans::get_plan_based_engine). A missing executor
 /// or a direct FFI executor without retention returns `UnsupportedError` at build. Other
 /// executors can report unsupported retention at commit.
+///
+/// Both callbacks must support general relational query plans. Building the transaction
+/// does not check this capability. Even with `IoOnly`, commit sends validation queries to
+/// the execution callback and action assembly queries to the retention callback.
 ///
 /// # Safety
 ///
@@ -127,7 +131,7 @@ pub unsafe extern "C" fn declarative_update_table_txn_with_row_tracking_high_wat
 /// are independently optional. Use null for files without a value. Only set a provider
 /// for files clustered by this operation on a table with the clustering writer feature.
 ///
-/// Use a non-empty ID distinct from the decimal IDs generated for retained queries.
+/// Use a non-empty ID. The `__kernel_` prefix is reserved for Kernel-retained queries.
 /// Kernel validates the schema at staging and rows at commit.
 ///
 /// # Safety
@@ -149,6 +153,11 @@ pub unsafe extern "C" fn declarative_update_table_txn_stage_file_additions_ref(
         let id = unsafe { relation_id.try_to_string() }?;
         if id.is_empty() {
             return Err(KernelError::missing_data("file additions relation ID"));
+        }
+        if id.starts_with(RETAINED_ID_PREFIX) {
+            return Err(KernelError::generic(format!(
+                "Relation IDs starting with '{RETAINED_ID_PREFIX}' are reserved for Kernel"
+            )));
         }
         let schema = unsafe { schema.as_ref() }
             .ok_or_else(|| KernelError::missing_data("file additions schema"))?;

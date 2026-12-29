@@ -261,8 +261,13 @@ functions for the returned handle type, including its release function. The
 
 **Declarative updates (`declarative-plans`)**
 
-Set transaction IDs and domain metadata on the builder. Use a plan executor with
-retention and keep each relation ID bound to the same data until the transaction ends.
+For declarative commits, both callbacks you register with
+`get_plan_executor_with_retention` must support general relational queries.
+
+Set transaction IDs and domain metadata on the builder. Use non-empty relation IDs
+without the reserved `__kernel_` prefix. Keep each ID bound to the same data until
+the transaction ends.
+
 Setters, staging and commit consume the handle even on error. Continue with the
 replacement handle returned by a successful setter or staging call.
 

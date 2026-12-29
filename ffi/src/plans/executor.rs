@@ -13,7 +13,12 @@ use prost::Message as _;
 use crate::error::EngineExecResult;
 use crate::plans::iter::{FfiBytesIter, FfiEngineDataIter, FfiFileMetaIter};
 use crate::plans::result::{CParquetFooter, CPlanResult};
-use crate::{KernelBytesSlice, NullableCvoid, kernel_bytes_slice};
+use crate::{
+    KernelBytesSlice, KernelStringSlice, NullableCvoid, kernel_bytes_slice, kernel_string_slice,
+};
+
+pub(crate) const RETAINED_ID_PREFIX: &str = "__kernel_";
+static NEXT_RELATION_ID: AtomicU64 = AtomicU64::new(0);
 
 /// A shared (`Arc`-like) handle to an [`PlanExecutor`].
 #[handle_descriptor(target=dyn PlanExecutor, mutable=false)]
@@ -29,11 +34,12 @@ pub type CExecuteOpFn = extern "C" fn(
     out: *mut EngineExecResult<CPlanResult>,
 );
 
-/// Executes a query and retains its result under the decimal representation of `id`.
+/// Executes a query and retains its result under the opaque UTF-8 identifier `id`.
 ///
 /// Decode `plan_proto` as a `delta.kernel.operation.Operation` with `query_plan` set.
-/// As with [`CExecuteOpFn`], borrow the bytes and `out` only for this call and write the
-/// result before returning. On success, write `EngineExecResult::Success(CPlanResult::Unit)`.
+/// Borrow `id`, `plan_proto` and `out` only for this call. Copy the ID before returning and
+/// use it verbatim to resolve later relation references.
+/// On success, write `EngineExecResult::Success(CPlanResult::Unit)`.
 /// Kernel releases any other success result and reports a type mismatch.
 ///
 /// IDs are unique across executors in the process. To track which results belong to a commit,
@@ -42,7 +48,7 @@ pub type CExecuteOpFn = extern "C" fn(
 /// including on error. Kernel sends no release notification.
 pub type CRetainPlanFn = extern "C" fn(
     context: NullableCvoid,
-    id: u64,
+    id: KernelStringSlice,
     plan_proto: KernelBytesSlice,
     out: *mut EngineExecResult<CPlanResult>,
 );
@@ -91,16 +97,23 @@ impl PlanExecutor for FfiPlanExecutor {
         self.capabilities
     }
 
-    fn execute_and_retain(&self, _name: &str, plan: Plan) -> KernelResult<RelationRef> {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    fn execute_and_retain(&self, name: &str, plan: Plan) -> KernelResult<RelationRef> {
         let retain = self.require_retention()?;
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let relation = RelationRef::new(id.to_string(), plan.schema.clone());
+        let counter = NEXT_RELATION_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| KernelError::internal_error("relation id space exhausted"))?;
+        let id = format!("{RETAINED_ID_PREFIX}{name}-{counter}");
+        let schema = plan.schema.clone();
         let bytes = Operation::QueryPlan(plan).to_proto_bytes();
         let mut out = EngineExecResult::Uninit;
-        retain(self.context, id, kernel_bytes_slice!(bytes), &mut out);
+        retain(
+            self.context,
+            kernel_string_slice!(id),
+            kernel_bytes_slice!(bytes),
+            &mut out,
+        );
         out.into_plan_result("execute_and_retain")?.into_unit()?;
-        Ok(relation)
+        Ok(RelationRef::new(id, schema))
     }
 
     fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
@@ -382,7 +395,7 @@ mod tests {
 
     extern "C" fn noop_retain(
         _context: NullableCvoid,
-        _id: u64,
+        _id: KernelStringSlice,
         _plan: KernelBytesSlice,
         _out: *mut EngineExecResult<CPlanResult>,
     ) {
@@ -390,7 +403,7 @@ mod tests {
 
     extern "C" fn fail_retain(
         context: NullableCvoid,
-        _id: u64,
+        _id: KernelStringSlice,
         plan: KernelBytesSlice,
         out: *mut EngineExecResult<CPlanResult>,
     ) {
@@ -437,22 +450,23 @@ mod tests {
     }
 
     #[test]
-    fn retention_assigns_distinct_ids_across_queries_and_executors() -> KernelResult<()> {
+    fn retention_assigns_named_ids_across_queries_and_executors() -> KernelResult<()> {
         extern "C" fn retain(
             context: NullableCvoid,
-            id: u64,
+            id: KernelStringSlice,
             plan: KernelBytesSlice,
             out: *mut EngineExecResult<CPlanResult>,
         ) {
             // SAFETY: the test owns the cell and the executor borrows the bytes for this call.
-            let cell = unsafe { context.unwrap().cast::<Mutex<(u64, Vec<u8>)>>().as_ref() };
+            let cell = unsafe { context.unwrap().cast::<Mutex<(String, Vec<u8>)>>().as_ref() };
+            let id = unsafe { id.try_to_string() }.unwrap();
             let bytes = unsafe { std::slice::from_raw_parts(plan.ptr, plan.len) };
             *cell.lock().unwrap() = (id, bytes.to_vec());
             unsafe { out.write(EngineExecResult::Success(CPlanResult::Unit)) };
         }
 
         // GIVEN: a callback that captures the relation ID and query bytes.
-        let cell = Mutex::new((0_u64, Vec::<u8>::new()));
+        let cell = Mutex::new((String::new(), Vec::<u8>::new()));
         let context = Some(NonNull::from_ref(&cell).cast());
         let make_executor = || unsafe {
             crate::plans::get_plan_executor_with_retention(
@@ -468,16 +482,23 @@ mod tests {
         let plan = empty_query()?;
         let expected = Operation::QueryPlan(plan.clone()).to_proto_bytes();
 
-        // WHEN: the first executor retains twice and another uses the same store.
-        let mut ids = Vec::new();
-        for executor in [&first, &first, &second] {
-            let relation = executor.execute_and_retain("commit", plan.clone())?;
+        // WHEN: two executors retain queries with repeated and distinct names.
+        let mut previous = None;
+        for (executor, name) in [
+            (&first, "commitInfo"),
+            (&first, "commit_actions"),
+            (&second, "commitInfo"),
+        ] {
+            let relation = executor.execute_and_retain(name, plan.clone())?;
 
-            // THEN: each reference identifies a distinct result with the requested schema.
+            // THEN: the callback and reference share a named ID with a process-wide counter.
             let (id, bytes) = &*cell.lock().unwrap();
-            assert!(!ids.contains(id));
-            ids.push(*id);
-            assert_eq!(relation.id(), id.to_string());
+            let (prefix, counter) = id.rsplit_once('-').expect("expected name-counter");
+            assert_eq!(prefix, format!("__kernel_{name}"));
+            let counter = counter.parse::<u64>().unwrap();
+            assert!(previous.is_none_or(|last| counter > last));
+            previous = Some(counter);
+            assert_eq!(relation.id(), id);
             assert_eq!(relation.schema(), &plan.schema);
             assert_eq!(bytes, &expected);
         }
@@ -494,7 +515,7 @@ mod tests {
 
         extern "C" fn retain(
             state: NullableCvoid,
-            _: u64,
+            _: KernelStringSlice,
             _: KernelBytesSlice,
             out: *mut EngineExecResult<CPlanResult>,
         ) {
