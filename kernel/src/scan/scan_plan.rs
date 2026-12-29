@@ -327,7 +327,7 @@ mod tests {
             size_in_bytes: Some(0),
             ..Default::default()
         };
-        CheckpointInfo::try_new(
+        CheckpointInfo::try_from_report(
             SelectedCheckpointType::V2,
             parquet_read_schema(parsed_stats.as_ref(), None).unwrap(),
             sidecars,

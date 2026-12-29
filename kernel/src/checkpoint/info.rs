@@ -5,6 +5,7 @@ use std::sync::Arc;
 use delta_kernel_derive::internal_api;
 
 use super::SelectedCheckpointType;
+use crate::actions::{CHECKPOINT_NUM_ADD_FILES_TAG, CheckpointMetadata, SIDECAR_NUM_ACTIONS_TAG};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::schema::SchemaRef;
 use crate::{FileMeta, KernelError, KernelResult, Version};
@@ -74,7 +75,8 @@ impl CheckpointSummary {
 
     /// Returns the number of Remove actions stored in sidecars, including any retained
     /// tombstones that have since expired. Returns `None` for inline checkpoints, missing or
-    /// invalid count tags, or when the Add tag disagrees with [`Self::num_add_files`].
+    /// invalid count tags, or when the tagged Add count exceeds the sidecar action total
+    /// or disagrees with [`Self::num_add_files`].
     pub fn num_remove_files(&self) -> Option<u64> {
         self.num_remove_files
     }
@@ -106,13 +108,16 @@ impl CheckpointSummary {
         self.size_in_bytes
     }
 
-    fn try_new(
+    pub(crate) fn try_new(
         checkpoint_type: SelectedCheckpointType,
         sidecars: &[FileMeta],
         size_in_bytes: u64,
         last_checkpoint: &LastCheckpointHint,
-        num_remove_files: Option<u64>,
+        metadata: Option<&CheckpointMetadata>,
     ) -> KernelResult<Self> {
+        let num_remove_files = metadata
+            .filter(|_| !sidecars.is_empty())
+            .and_then(|m| sidecar_remove_count(m, last_checkpoint.num_of_add_files));
         let mut sidecar_size_in_bytes = 0_u64;
         let mut oldest = None;
         for file in sidecars {
@@ -134,6 +139,18 @@ impl CheckpointSummary {
             oldest_sidecar_modification_time: oldest,
         })
     }
+}
+
+// The hint's total includes non-file actions. Only subtract matching Add counts from the
+// sidecar total, which includes retained Remove tombstones.
+fn sidecar_remove_count(metadata: &CheckpointMetadata, selected_adds: Option<i64>) -> Option<u64> {
+    let tags = metadata.tags.as_ref()?;
+    let total = tags.get(SIDECAR_NUM_ACTIONS_TAG)?.parse::<i64>().ok()?;
+    let adds = tags
+        .get(CHECKPOINT_NUM_ADD_FILES_TAG)?
+        .parse::<i64>()
+        .ok()?;
+    (Some(adds) == selected_adds && (0..=total).contains(&adds)).then(|| (total - adds) as u64)
 }
 
 impl CheckpointInfo {
@@ -174,7 +191,9 @@ impl CheckpointInfo {
         }
     }
 
-    pub(crate) fn try_new(
+    /// Restores the Remove count already derived when Kernel emitted the scan plan report.
+    /// The report carries the count because the portable hint can omit the original tags.
+    pub(crate) fn try_from_report(
         checkpoint_type: SelectedCheckpointType,
         leaf_checkpoint_schema: SchemaRef,
         sidecars: Arc<[FileMeta]>,
@@ -182,13 +201,16 @@ impl CheckpointInfo {
         last_checkpoint: Arc<LastCheckpointHint>,
         num_remove_files: Option<u64>,
     ) -> KernelResult<Self> {
-        let summary = CheckpointSummary::try_new(
+        let mut summary = CheckpointSummary::try_new(
             checkpoint_type,
             &sidecars,
             size_in_bytes,
             &last_checkpoint,
-            num_remove_files,
+            /* metadata */ None,
         )?;
+        if !sidecars.is_empty() && summary.num_add_files.is_some() {
+            summary.num_remove_files = num_remove_files;
+        }
         Ok(Self {
             summary: Arc::new(summary),
             leaf_checkpoint_schema,

@@ -357,7 +357,7 @@ pub(super) fn checkpoint_info_from_json(value: &str) -> serde_json::Result<Check
             size,
         })
         .collect();
-    CheckpointInfo::try_new(
+    CheckpointInfo::try_from_report(
         if v2 {
             SelectedCheckpointType::V2
         } else {
@@ -439,7 +439,12 @@ mod tests {
     fn checkpoint_info_rejects_overflowing_sidecar_sizes() {
         let sidecar = ("memory:///sidecar.parquet", 0, u64::MAX);
         let value = json!([
-            true, schema_ref! {}, [sidecar, sidecar], 0, {"version": 0, "size": 2}, null
+            true /* v2 */,
+            schema_ref! {},
+            [sidecar, sidecar],
+            0 /* size_in_bytes */,
+            {"version": 0, "size": 2},
+            null /* num_remove_files */
         ]);
         assert_result_error_with_message(
             checkpoint_info_from_json(&value.to_string()),

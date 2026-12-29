@@ -526,7 +526,7 @@ mod tests {
             ..Default::default()
         };
         Arc::new(
-            CheckpointInfo::try_new(
+            CheckpointInfo::try_from_report(
                 SelectedCheckpointType::V2,
                 leaf_checkpoint_schema,
                 sidecars.into(),

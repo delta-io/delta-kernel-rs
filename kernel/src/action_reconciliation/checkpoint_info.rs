@@ -10,9 +10,11 @@ use std::time::Instant;
 
 use crate::actions::{
     CHECKPOINT_METADATA_NAME, CHECKPOINT_NUM_ADD_FILES_TAG, CheckpointMetadata,
-    SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NAME, SIDECAR_NUM_ACTIONS_TAG, Sidecar,
+    SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NAME, Sidecar,
 };
-use crate::checkpoint::{CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointInfo, SelectedCheckpointType};
+use crate::checkpoint::{
+    CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointInfo, CheckpointSummary, SelectedCheckpointType,
+};
 use crate::engine_data::{evaluate_predicate, filter_by_predicate};
 use crate::expressions::struct_rows::collect_batches_with_nulls;
 use crate::expressions::{ColumnName, Predicate, TryFromStructRows, col};
@@ -164,32 +166,20 @@ impl CheckpointInfo {
             root_schema.as_ref(),
             size_in_bytes,
         )?);
-        let num_remove_files = metadata
-            .as_deref()
-            .filter(|_| !files.is_empty())
-            .and_then(|m| sidecar_remove_count(m, last_checkpoint.num_of_add_files));
-        Self::try_new(
+        let summary = CheckpointSummary::try_new(
             checkpoint_type,
-            leaf_checkpoint_schema,
-            files,
+            &files,
             size_in_bytes,
+            &last_checkpoint,
+            metadata.as_deref(),
+        )?;
+        Ok(Arc::new(Self {
+            summary: Arc::new(summary),
+            leaf_checkpoint_schema,
+            sidecars: files,
             last_checkpoint,
-            num_remove_files,
-        )
-        .map(Arc::new)
+        }))
     }
-}
-
-// The hint's total includes non-file actions. Only subtract matching Add counts from the
-// sidecar total, which includes retained Remove tombstones.
-fn sidecar_remove_count(metadata: &CheckpointMetadata, selected_adds: Option<i64>) -> Option<u64> {
-    let tags = metadata.tags.as_ref()?;
-    let total = tags.get(SIDECAR_NUM_ACTIONS_TAG)?.parse::<i64>().ok()?;
-    let adds = tags
-        .get(CHECKPOINT_NUM_ADD_FILES_TAG)?
-        .parse::<i64>()
-        .ok()?;
-    (Some(adds) == selected_adds && (0..=total).contains(&adds)).then(|| (total - adds) as u64)
 }
 
 /// Derive a portable hint from complete sidecars, retaining the existing hint's `non_file_actions`.
@@ -413,7 +403,8 @@ mod tests {
     use super::*;
     use crate::actions::{
         ADD_NAME, CHECKPOINT_METADATA_NAME, CHECKPOINT_NUM_ADD_FILES_TAG, CheckpointMetadata,
-        MAX_VALUES, MIN_VALUES, NUM_RECORDS, SIDECAR_FILE_SCHEMA_TAG, STATS_PARSED, Sidecar,
+        MAX_VALUES, MIN_VALUES, NUM_RECORDS, SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NUM_ACTIONS_TAG,
+        STATS_PARSED, Sidecar,
     };
     use crate::checkpoint::CheckpointKind;
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
@@ -987,7 +978,8 @@ mod tests {
         assert_eq!(metrics.metadata_query_calls, 0);
 
         // Then: the checkpoint is a leaf without draining its root. A Parquet root's footer is
-        // read for the leaf schema because the hint carries no checkpoint schema.
+        // read for the leaf schema because the hint carries no checkpoint schema. Even with
+        // consistent tags, an inline checkpoint has an Add count only, with no sidecar average.
         let summary = checkpoint_info.summary();
         assert_eq!(summary.num_sidecars(), 0);
         assert_eq!(summary.num_add_files(), include_metadata.then_some(7));
@@ -1238,8 +1230,9 @@ mod tests {
             .unwrap();
         let derived = resolved.last_checkpoint();
 
-        // Then: a valid hint supplies the Add count. Only matching tags with a valid total
-        // yield a Remove count and average. The derived hint drops the original checksum.
+        // Then: a valid hint supplies the Add count, otherwise the tag does. Only a matching Add
+        // tag with a total at least as large yields a Remove count and average. The derived hint
+        // drops the original checksum.
         let summary = resolved.summary();
         assert_eq!(summary.num_add_files(), expected.map(|n| n as u64));
         assert_eq!(summary.num_remove_files(), removes);
