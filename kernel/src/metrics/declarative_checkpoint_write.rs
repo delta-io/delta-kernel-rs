@@ -182,6 +182,16 @@ impl DeclarativeCheckpointWriteReport {
     }
 }
 
+#[cfg(feature = "declarative-plans")]
+impl CheckpointPlanningMetrics {
+    pub(crate) fn record_replay(&mut self, replay: super::MetadataPlanningReport) {
+        self.total_json_bytes = replay.total_json_bytes;
+        self.total_parquet_bytes = replay.total_parquet_bytes;
+        self.commit_start_version = replay.commit_start_version;
+        self.commit_end_version = replay.commit_end_version;
+    }
+}
+
 #[cfg(any(feature = "declarative-plans", test))]
 pub(crate) fn emit_declarative_checkpoint_write_completed(
     report: &DeclarativeCheckpointWriteReport,
