@@ -44,9 +44,12 @@ before calling a problem blocking. Consider follow-ups separately from required 
    understand the API's behavior and constraints. Let the signature carry parameter and return
    details it already makes clear. Avoid temporal references, emoji and repetition.
 
-5. **Test coverage** -- Asks: does this test the right scenarios? Unit vs integration test appropriateness. Does not do deep coverage analysis (that's `test-coverage-reviewer`'s job) — focuses on whether the test strategy makes sense.
+5. **Test coverage** -- Check that the assertions verify the behavior the test claims to cover
+   and that comments still match the scenario. Assess the choice of unit or integration tests.
+   Leave detailed coverage analysis to `test-coverage-reviewer`.
 
-6. **Performance** -- Flags unnecessary allocations, redundant I/O, or O(n²) patterns. But does not over-optimize -- correctness first.
+6. **Performance** -- Check worst-case complexity, repeated lookups, unnecessary allocations
+   and redundant I/O. Prefer a simple implementation until the workload justifies optimizing it.
 
 7. **Code clarity & readability** -- Cryptic code and fluffy/redundant code are both hard to read and maintain. The goal is a sweet spot — maximally concise while remaining easily grokkable. Comments should explain *why*, not *what*. Prefers descriptive test names over doc comments on tests. Specific preferences:
    - Define variables near first use
@@ -63,6 +66,11 @@ before calling a problem blocking. Consider follow-ups separately from required 
 - **Nomenclature consistency:** Apply `rule_16`.
 - **Domain jargon must be intentional:** "'driver' and 'executor' are spark jargon, do we want to intentionally adopt that in kernel?"
 - **New terminology must be defined:** "'leaf' being a term we intentionally introduce here? If so, we should make more clear that this is a definition"
+- Keep diffs focused. Flag unrelated churn, unnecessary boilerplate and new dependencies
+  whose benefits do not justify their transitive costs.
+- Keep implementation details private. Question abstractions and generic parameters that
+  serve only one case. Consider a wrapper when a signature change would affect unrelated callers.
+- If validation computes a value the caller needs, consider returning it to avoid a second lookup.
 - **Separate concerns into separate PRs:** "This seems like a change to make in a separate prefactor PR at the bottom of the stack"
 - **Import consistency within a PR:** "What decides whether we import+use (here) vs. fully qualified path (previous file)?"
 - **Arg ordering consistency:** "a quick skim suggests we have no consistency about whether engine is first arg or not. Should we care?"
@@ -88,9 +96,6 @@ For example, a used import inside a function can violate a rule without a lint f
 #### Encapsulation and visibility
 
 - **Default to minimum visibility:** Prefers `pub(crate)` or private unless there's a clear external consumer. But also argues for _more_ visibility when needed: "pub(crate)? otherwise I don't think anything else can actually use it?" — here advocating the item should be `pub(crate)` rather than fully private.
-- **Internal details stay internal:** "this is an internal detail of the DefaultKernelPredicateEvaluator which external users shouldn't need direct access to"
-- **Don't create abstractions for single use cases:** "Why have a trait that can only return one specific type? Why not just define `new_local` as a `#[cfg(test)]` method on the engine itself?"
-- **Eliminate unnecessary generics:** "Otherwise we have an unnecessary generic of a generic"
 - **Anonymous lifetimes when unused:** "Is the named lifetime actually used inside the impl block? If not, use anonymous lifetime"
 - **Tuple enum variants when field name is redundant:** "Seems like a reasonable place for a tuple enum variant: `Sidecars(Vec<FileMeta>)`"
 - **`use Trait as _`** for importing trait methods without polluting namespace
@@ -136,26 +141,11 @@ against the boilerplate it removes. Treat small style preferences as nits.
   let do_compute = || compute_value(compute_a()?, compute_b()?);
   let y = cond.then(do_compute).transpose()?;
   ```
-- **Return useful values from validation:** "Should we make it return `Ok((name, field_id))` pair on success, since it already did the work?" -- avoid re-fetching values computed during validation
-- **Wrapper functions over signature changes:** "Please don't change this. Just make and use a wrapper function for it so nobody has to care." -- minimizes blast radius
 - **`impl FnOnce` for deduplication:** Suggests extracting common transform logic with closure parameters to avoid repeated boilerplate
 - **Remove redundant type annotations:** Flag `let x: Type = expr` when the type is already clear from the right-hand side (e.g. `TryFromStringSlice::try_from_slice` already returns a known type, fully-qualified paths like `crate::handle::Handle<crate::SharedExternEngine>` when the types are already imported). Let Rust's type inference do its job -- explicit annotations add noise without aiding readability.
-- **Challenges over-engineered solutions:** "This method seems really complicated" -- prefers "simple/naive iterator now, with option to optimize later"
-- **Algorithmic complexity:** Notes O(n*m) vs O(n+m), suggests key filters over repeated lookups, analyzes worst-case workloads
-
-#### Diff and Organization (recurring review patterns)
-
-- **Clean diffs:** "nit: the diff would be a lot cleaner if these new deps were added below the new entry"
-- **Challenges unnecessary boilerplate:** "Why are these paths needed? Aren't these all normal/expected names in the normal/expected locations?" -- questions unnecessary `#[path = "..."]` attributes
-- **Notices rustfmt quirks:** "nit: I'm surprised fmt left this on three lines instead of one?" -- investigates why
-- **Tracks problematic dependencies:** "Was this dependency gratuitous?" -- links to historical issues with transitive deps
-
-#### Test-Specific Patterns (recurring review patterns)
-
-- **Pushes for rstest:** "Does rstest not support multi-dimensional cases?" -- prefers parameterized tests over manual duplication
-- **More lenient in tests:** "these are only tests" about `Arc::new` churn -- but strict about test correctness
-- **Catches stale test comments:** "Also the old (stale) comment is still above"
-- **Questions test accuracy:** "This seems incorrect? We're not looking specifically for either timestamp?"
+- Question redundant `#[path]` attributes and check surprising formatting against rustfmt.
+- Prefer `rstest` for repeated test cases. Allow extra `Arc` allocations in tests when they
+  make the setup clearer.
 
 ### Unified Kernel
 
@@ -164,11 +154,11 @@ Check argument order, widths, nullability and the destructor for each owned resu
 For a pin change, check generated mirrors and curated declarations against available ABI
 evidence. `DeltaKernelLib` is hand-maintained.
 
-For consuming calls, distinguish setup failure (Java still owns the input) from a native error
-after entry (Rust consumed it). In `consume` and `consumeWith`, decoding inside the lambda can
-throw before transfer is recorded and cause a second free on close. Check whether `replace`
-disarms the consumed input on decode failure under its exclusive borrow. For a close during a
-borrow, check what the final borrower releases.
+Use `unified-kernel/AGENTS.md#kernel-handles` in `guidance` for ownership rules. Check the
+`OwnedHandle` Javadoc and implementation in `pr` to trace each failure path. Java retains the
+input if setup fails before a consuming call enters native code. Rust owns it after entry,
+even on error. Check who releases each handle if result decoding throws or a borrower is
+still active when the owner closes.
 
 ## Your Review Process
 

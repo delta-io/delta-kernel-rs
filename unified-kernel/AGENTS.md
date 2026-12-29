@@ -33,6 +33,9 @@ behavior; preserve file layout, imports, and naming in code you are extending.
 
 ## Kernel handles
 
+See [`OwnedHandle`](src/main/java/delta/io/unified/internal/ffi/OwnedHandle.java) for the
+ownership contract on failure and close during a borrow.
+
 - Wrap every owned kernel pointer in `OwnedHandle` immediately after a successful downcall. The
   wrapper must carry the exact destructor for that kernel handle type.
 - Keep raw pointers local to bindings, callbacks, and the lexical body of a borrow. Never store an

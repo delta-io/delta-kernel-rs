@@ -202,11 +202,10 @@ class PrepareReviewerTest(unittest.TestCase):
         self.assertIn("CONTESTED", checker)
 
     def test_reviewers_separate_rust_and_unified_kernel_checks(self) -> None:
-        destination = self.root / "prepared"
-        self.prepare_reviewer.prepare_bundle(destination)
+        # GIVEN: Each reviewer has checks specific to Rust and Unified Kernel.
         checks = {
-            "maintainer-claude-reviewer": ("`clippy::panic`", "`consumeWith`"),
-            "maintainer-codex-reviewer": ("`clippy::panic`", "`consumeWith`"),
+            "maintainer-claude-reviewer": ("`clippy::panic`", "`OwnedHandle`"),
+            "maintainer-codex-reviewer": ("`clippy::panic`", "`OwnedHandle`"),
             "architecture-reviewer": ("`ffi/AGENTS.md`", "JNR pointers"),
             "delta-protocol-reviewer": ("field ID", "`partitionValues`"),
             "docs-reviewer": ("rustdoc", "Javadoc"),
@@ -214,19 +213,36 @@ class PrepareReviewerTest(unittest.TestCase):
             "test-coverage-reviewer": ("`rstest`", "JUnit 5"),
             CHECKER_ROLE: ("feature gates", "Arrow handles"),
         }
-        for role, (rust_check, java_check) in checks.items():
+
+        # WHEN: Expand shared guidance and numbered rules into the delivered prompts.
+        destination = self.root / "prepared"
+        self.prepare_reviewer.prepare_bundle(destination)
+
+        # THEN: The checks stay in adjacent sections, including any level-four subsections.
+        for role, (rust_check, unified_check) in checks.items():
             with self.subTest(role=role):
                 prompt = (destination / "agents" / role / "REVIEW.md").read_text()
                 self.assertEqual(prompt.count("unified-kernel/rust-kernel-revision"), 1)
-                _, rust = prompt.split("\n### Rust\n")
-                rust, unified = rust.split("\n### Unified Kernel\n")
-                self.assertNotIn("\n## ", rust)
-                unified = unified.split("\n## ", 1)[0]
+                # The captured headings alternate with the text of each section.
+                sections = re.split(r"(?m)^### (Rust|Unified Kernel)$", prompt)
+                self.assertEqual(sections[1::2], ["Rust", "Unified Kernel"])
+                shared, rust, unified = sections[::2]
+                boundary = r"(?m)^#{1,3} "
+                self.assertNotRegex(rust, boundary)
+                unified = re.split(boundary, unified, maxsplit=1)[0]
                 self.assertIn(rust_check, rust)
-                self.assertNotIn(java_check, rust)
-                self.assertIn(java_check, unified)
+                self.assertNotIn(unified_check, rust)
+                self.assertIn(unified_check, unified)
                 self.assertNotIn(rust_check, unified)
-                self.assertEqual("`consumeWith`" in prompt, role.startswith("maintainer-"))
+
+                # Only the owning roles receive these checks.
+                maintainer = role.startswith("maintainer-")
+                self.assertEqual("`OwnedHandle`" in prompt, maintainer)
+                self.assertEqual("`KernelErrors`" in prompt, role == "error-validity-reviewer")
+                self.assertEqual("`partitionValues`" in prompt, role == "delta-protocol-reviewer")
+                if maintainer:
+                    self.assertIn("worst-case complexity", shared)
+                    self.assertIn("transitive costs", shared)
 
     def test_reviewer_authoring_guidance_stays_out_of_runtime_instructions(self):
         # GIVEN: The two trusted guides live outside the runtime bundle.
