@@ -95,6 +95,45 @@ where
     I: IntoIterator<Item = ParsedLogPath>,
     I::IntoIter: Send,
 {
+    table_changes_action_iter_with_options(
+        engine,
+        start_table_configuration,
+        commit_files,
+        table_schema,
+        physical_predicate,
+        range,
+        mode.into(),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReplayOptions {
+    pub(super) mode: CdfMode,
+    pub(super) validate_table_id: bool,
+}
+
+impl From<CdfMode> for ReplayOptions {
+    fn from(mode: CdfMode) -> Self {
+        Self {
+            mode,
+            validate_table_id: false,
+        }
+    }
+}
+
+pub(super) fn table_changes_action_iter_with_options<I>(
+    engine: Arc<dyn Engine>,
+    start_table_configuration: &TableConfiguration,
+    commit_files: I,
+    table_schema: SchemaRef,
+    physical_predicate: Option<(PredicateRef, SchemaRef)>,
+    range: RangeInclusive<Version>,
+    options: ReplayOptions,
+) -> Result<impl ResultIterator<TableChangesScanMetadata> + use<I>>
+where
+    I: IntoIterator<Item = ParsedLogPath>,
+    I::IntoIter: Send,
+{
     // Skip against the raw `{ add, remove, ... }` action batch: table_changes must resolve
     // deletion vector pairs before filtering, so unlike the scan path it operates on raw
     // batches with stats parsed from `add.stats` JSON.
@@ -121,7 +160,7 @@ where
                 commit_file,
                 &table_schema,
                 range.clone(),
-                mode,
+                options,
             )
             .map_err(|error| match error {
                 Error::Delta(error) => {
@@ -206,8 +245,12 @@ impl LogReplayScanner {
         commit_file: ParsedLogPath,
         table_schema: &SchemaRef,
         range: RangeInclusive<Version>,
-        mode: CdfMode,
+        options: impl Into<ReplayOptions>,
     ) -> Result<Self> {
+        let ReplayOptions {
+            mode,
+            validate_table_id,
+        } = options.into();
         let visitor_schema = PreparePhaseVisitor::schema();
 
         // Note: We do not perform data skipping yet because we need to visit all add and
@@ -247,6 +290,8 @@ impl LogReplayScanner {
                 remove_dvs: &mut remove_dvs,
                 has_cdc_action: &mut has_cdc_action,
                 mode,
+                table_identity: validate_table_id
+                    .then(|| (table_configuration.metadata().id(), commit_file.version)),
             };
             visitor.visit_rows_of(actions.as_ref())?;
 
@@ -440,6 +485,7 @@ struct PreparePhaseVisitor<'a> {
     add_paths: &'a mut HashSet<String>,
     remove_dvs: &'a mut HashMap<String, DvInfo>,
     mode: CdfMode,
+    table_identity: Option<(&'a str, crate::Version)>,
 }
 impl PreparePhaseVisitor<'_> {
     fn schema() -> SchemaRef {
@@ -476,6 +522,7 @@ impl RowVisitor for PreparePhaseVisitor<'_> {
                 (LONG, column_name!("remove.deletionVector.cardinality")),
                 (STRING, column_name!("cdc.path")),
                 (LONG, column_name!("commitInfo.inCommitTimestamp")),
+                (STRING, column_name!("metaData.id")),
             ];
             let (types, names) = types_and_names.into_iter().unzip();
             (names, types).into()
@@ -485,13 +532,23 @@ impl RowVisitor for PreparePhaseVisitor<'_> {
 
     fn visit<'b>(&mut self, row_count: usize, getters: &[&'b dyn GetData<'b>]) -> KernelResult<()> {
         require!(
-            getters.len() == 11,
+            getters.len() == 12,
             KernelError::InternalError(format!(
                 "Wrong number of PreparePhaseVisitor getters: {}",
                 getters.len()
             ))
         );
         for i in 0..row_count {
+            if let Some((expected_id, version)) = self.table_identity {
+                require!(
+                    getters[11]
+                        .get_str(i, "metaData.id")?
+                        .is_none_or(|id| id == expected_id),
+                    KernelError::generic(format!(
+                        "CDF metadata changed the selected table ID at version {version}"
+                    ))
+                );
+            }
             if let Some(path) = getters[0].get_str(i, "add.path")? {
                 // If no data was changed, we must ignore that action
                 if !*self.has_cdc_action && getters[1].get(i, "add.dataChange")? {

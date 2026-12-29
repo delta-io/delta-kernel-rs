@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 
+use crate::cancellation::{CancellationTokenRef, check_cancelled};
 use crate::table_changes::scan_file::{TableChangesFileAction, TableChangesScanFile};
 use crate::{KernelError, KernelResult};
 
@@ -51,9 +52,11 @@ struct Side {
 /// a deterministic listing, since the intermediate path map has no defined iteration order.
 pub(super) fn collapse_net_changes(
     actions: Vec<TableChangesFileAction>,
+    cancellation_token: Option<&CancellationTokenRef>,
 ) -> KernelResult<Vec<TableChangesFileAction>> {
     let mut by_path: HashMap<String, Vec<Side>> = HashMap::new();
     for action in actions {
+        check_cancelled(cancellation_token)?;
         if let Some(add) = action.add {
             by_path.entry(add.path.clone()).or_default().push(Side {
                 is_add: true,
@@ -70,6 +73,7 @@ pub(super) fn collapse_net_changes(
 
     let mut out: Vec<(String, TableChangesFileAction)> = Vec::with_capacity(by_path.len());
     for (path, sides) in by_path {
+        check_cancelled(cancellation_token)?;
         let key = |s: &&Side| (s.file.commit_version, s.is_add);
         let (Some(earliest), Some(latest)) =
             (sides.iter().min_by_key(key), sides.iter().max_by_key(key))
@@ -109,12 +113,23 @@ pub(super) fn collapse_net_changes(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     use rstest::rstest;
 
+    use crate::KernelError;
     use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
+    use crate::cancellation::CancellationTokenRef;
     use crate::table_changes::net_changes::collapse_net_changes;
     use crate::table_changes::scan_file::{TableChangesFileAction, TableChangesScanFile};
+    use crate::unit_test_utils::TestCancellationToken;
+
+    #[test]
+    fn net_changes_rejects_cancelled_reduction() {
+        let token: CancellationTokenRef = Arc::new(TestCancellationToken::cancelled());
+        let result = collapse_net_changes(vec![insert("file.parquet", 1, None)], Some(&token));
+        assert!(matches!(result, Err(KernelError::Cancelled)));
+    }
 
     /// Builds a deletion-vector descriptor identified by `id`. Two descriptors with different ids
     /// compare unequal, which is how the collapse tells a real net update from a same-DV carry-over
@@ -230,7 +245,7 @@ mod tests {
             insert("reinsert.parquet", 3, None),
         ];
 
-        let out = collapse_net_changes(actions).unwrap();
+        let out = collapse_net_changes(actions, None).unwrap();
 
         // Only the three net-effect paths survive; the two no-net-change paths are dropped. Sorted
         // by path, each path yields a single grouped action.
@@ -295,7 +310,7 @@ mod tests {
         #[case] actions: Vec<TableChangesFileAction>,
         #[case] expected: Vec<(String, SideSummary, SideSummary)>,
     ) {
-        let out = collapse_net_changes(actions).unwrap();
+        let out = collapse_net_changes(actions, None).unwrap();
         assert_eq!(out.iter().map(summarize).collect::<Vec<_>>(), expected);
     }
 
@@ -328,7 +343,7 @@ mod tests {
             },
         ];
 
-        let out = collapse_net_changes(actions).unwrap();
+        let out = collapse_net_changes(actions, None).unwrap();
 
         assert_eq!(out.len(), 1, "expected one grouped net update: {out:?}");
         let remove = out[0].remove.as_ref().expect("remove side");
