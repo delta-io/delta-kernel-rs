@@ -201,11 +201,21 @@ impl<'a> MapItem<'a> {
     /// Iterates over non-null entries in storage order.
     #[cfg(feature = "declarative-plans")]
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&'a str, &'a str)> + use<'a> {
+        self.entries_with_nulls()
+            .filter_map(|(key, value)| value.map(|value| (key, value)))
+    }
+
+    /// Iterates over borrowed entries in storage order, including null values.
+    pub(crate) fn entries_with_nulls(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&'a str, Option<&'a str>)> + use<'a> {
         let (keys, values) = (self.keys, self.values);
-        self.offsets
-            .clone()
-            .filter(move |&index| values.is_valid(index))
-            .map(move |index| (keys.value(index), values.value(index)))
+        self.offsets.clone().map(move |index| {
+            (
+                keys.value(index),
+                values.is_valid(index).then(|| values.value(index)),
+            )
+        })
     }
 
     pub fn materialize(&self) -> HashMap<String, String> {

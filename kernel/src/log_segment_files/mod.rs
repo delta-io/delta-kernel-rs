@@ -23,7 +23,8 @@ use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::metrics::{CheckpointHintOutcome, SnapshotLoadMetricContext};
 use crate::path::LogPathFileType::*;
 use crate::path::{CheckpointInstance, LogPathFileType, ParsedLogPath};
-use crate::{KernelError, KernelResult, KernelResultIterator, StorageHandler, Version};
+use crate::table_changes::ReplayReservation;
+use crate::{FileMeta, KernelError, KernelResult, KernelResultIterator, StorageHandler, Version};
 
 #[cfg(test)]
 mod tests;
@@ -74,10 +75,7 @@ pub(crate) fn list_delta_log_from_storage(
     start_version: Version,
     end_version: Version,
 ) -> KernelResult<impl KernelResultIterator<ParsedLogPath> + use<>> {
-    let start_from = log_root.join(&format!("{start_version:020}"))?;
-    let end_at = delta_log_listing_end(log_root, end_version)?;
-    let files = storage
-        .list_from(&start_from, Some(&end_at))?
+    let files = list_delta_log_file_metadata(storage, log_root, start_version, end_version)?
         .map_ok(ParsedLogPath::new)
         // NOTE: this filters out .crc files etc which start with "." - some engines
         // produce `.something.parquet.crc` corresponding to `something.parquet`. Kernel
@@ -87,6 +85,17 @@ pub(crate) fn list_delta_log_from_storage(
         // "." comes before the string "0".
         .filter_map_ok(|path_opt| path_opt.filter(|p| p.should_list()));
     Ok(files)
+}
+
+fn list_delta_log_file_metadata(
+    storage: &dyn StorageHandler,
+    log_root: &Url,
+    start_version: Version,
+    end_version: Version,
+) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+    let start_from = log_root.join(&format!("{start_version:020}"))?;
+    let end_at = delta_log_listing_end(log_root, end_version)?;
+    storage.list_from(&start_from, Some(&end_at))
 }
 
 /// Exclusive listing URL just past the version-named files for `[start_version, end_version]`.
@@ -663,6 +672,50 @@ impl LogSegmentFiles {
             ascending_commit_files: listed_commits,
             latest_commit_file,
             max_published_version,
+            ..Default::default()
+        })
+    }
+
+    /// Lists published commits, reserving memory before materializing each retained path.
+    pub(crate) fn list_published_commits_with_admission(
+        storage: &dyn StorageHandler,
+        log_root: &Url,
+        start: Version,
+        end_version: Option<Version>,
+        reservation: &mut ReplayReservation,
+    ) -> KernelResult<Self> {
+        if !reservation.is_enabled() {
+            return Self::list_commits(storage, log_root, vec![], Some(start), end_version);
+        }
+        let end = end_version.unwrap_or(Version::MAX);
+        let mut listed_commits = Vec::new();
+        for meta in list_delta_log_file_metadata(storage, log_root, start, end)? {
+            let meta = meta?;
+            let Some((version, bytes)) =
+                ParsedLogPath::<FileMeta>::published_commit_details(&meta.location)
+            else {
+                continue;
+            };
+            if !(start..=end).contains(&version) {
+                continue;
+            }
+            reservation.ensure_push_capacity(&mut listed_commits)?;
+            reservation.grow(bytes)?;
+            let file = ParsedLogPath::new(meta).ok_or_else(|| {
+                KernelError::internal_error("Failed to materialize a parsed published commit path")
+            })?;
+            should_process_log_file(&file); // warns if 0 bytes
+            listed_commits.push(file);
+        }
+
+        if let Some(last) = listed_commits.last() {
+            reservation.grow(last.estimated_heap_size_bytes())?;
+        }
+        let latest_commit_file = listed_commits.last().cloned();
+        Ok(LogSegmentFiles {
+            max_published_version: latest_commit_file.as_ref().map(|file| file.version),
+            ascending_commit_files: listed_commits,
+            latest_commit_file,
             ..Default::default()
         })
     }
