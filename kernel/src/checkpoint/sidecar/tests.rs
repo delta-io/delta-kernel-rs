@@ -17,7 +17,7 @@ use crate::checkpoint::tests::{
     create_metadata_with_stats_config_and_partitions, create_remove_action,
     create_v2_checkpoint_protocol_action, new_in_memory_store, write_commit_to_store,
 };
-use crate::checkpoint::{CheckpointWriter, ReusedSidecars};
+use crate::checkpoint::{CheckpointWriter, InheritedSidecars};
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::arrow_expression::ArrowEvaluationHandler;
 use crate::engine::sync::SyncEngine;
@@ -243,17 +243,21 @@ fn read_tags(action: &StructArray, row: usize) -> HashMap<String, Option<String>
         .collect()
 }
 
+const MAX_I64: u64 = i64::MAX as u64;
+
+// Cases specify whether to write a new sidecar, the inherited Add count, Remove count and
+// byte size, whether the schemas match, and the expected error and root publication state.
 #[rstest]
 #[case::only_inherited(false, 3, 2, 123, true, None)]
 #[case::mixed(true, 3, 2, 123, true, None)]
-#[case::schema_mismatch(false, 3, 2, 123, false, Some("inherited sidecar schema differs"))]
-#[case::add_overflow(true, u64::MAX, 2, 123, true, Some("Add count overflowed"))]
-#[case::remove_overflow(true, 3, u64::MAX, 123, true, Some("Remove count overflowed"))]
-#[case::file_overflow(false, i64::MAX as u64, 1, 123, true, Some("sidecar action count"))]
-#[case::hint_size(false, i64::MAX as u64 - 2, 2, 123, true, Some("_last_checkpoint action count"))]
-#[case::size_sum_overflow(true, 3, 2, u64::MAX, true, Some("sidecar sizes sum overflowed"))]
-#[case::root_bytes(false, 3, 2, i64::MAX as u64, true, Some("checkpoint size overflowed"))]
-#[case::tag_overflow(false, 3, 2, i64::MAX as u64 + 1, true, Some("sidecarSizeInBytes exceeds"))]
+#[case::schema_mismatch(false, 3, 2, 123, false, Some(("inherited sidecar schema differs", false)))]
+#[case::add_overflow(true, u64::MAX, 2, 123, true, Some(("Add count overflowed", false)))]
+#[case::remove_overflow(true, 3, u64::MAX, 123, true, Some(("Remove count overflowed", false)))]
+#[case::file_overflow(false, MAX_I64, 1, 123, true, Some(("sidecar action count", false)))]
+#[case::hint_size(false, MAX_I64 - 2, 2, 123, true, Some(("_last_checkpoint action count", false)))]
+#[case::sum_overflow(true, 3, 2, u64::MAX, true, Some(("sidecar sizes sum overflowed", false)))]
+#[case::root_bytes(false, 3, 2, MAX_I64, true, Some(("checkpoint size overflowed", true)))]
+#[case::tag_overflow(false, 3, 2, MAX_I64 + 1, true, Some(("sidecarSizeInBytes exceeds", false)))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_totals_include_inherited_sidecars(
     #[case] write_new: bool,
@@ -261,7 +265,7 @@ async fn checkpoint_totals_include_inherited_sidecars(
     #[case] inherited_removes: u64,
     #[case] inherited_bytes: u64,
     #[case] matching_schema: bool,
-    #[case] expected_error: Option<&str>,
+    #[case] expected_error: Option<(&str, bool)>,
 ) -> Result<()> {
     // Given: an inherited reference with no file in the store. Opening it or looking up
     // its size would fail.
@@ -289,7 +293,7 @@ async fn checkpoint_totals_include_inherited_sidecars(
     let (data, schema) = writer.sidecar_checkpoint_data(&engine, metrics.clone())?;
     let parts = writer.write_sidecars(
         &engine,
-        usize::MAX, /* file_actions_per_sidecar_hint */
+        usize::MAX, /* file_actions_per_sidecar_hint: one sidecar */
         data,
         schema.clone(),
         &metrics,
@@ -302,7 +306,7 @@ async fn checkpoint_totals_include_inherited_sidecars(
     let mut expected_paths = vec![path.to_owned()];
     expected_paths.extend(parts.sidecar_metadata.iter().map(|r| r.path.clone()));
     expected_paths.sort();
-    let reused = ReusedSidecars {
+    let inherited = InheritedSidecars {
         sidecar_file_schema: if matching_schema {
             parts.sidecar_file_schema.clone()
         } else {
@@ -322,12 +326,12 @@ async fn checkpoint_totals_include_inherited_sidecars(
     };
 
     // When: the writer combines inherited and newly written references.
-    let result = writer.write_checkpoint_root(&engine, schema, parts, Some(reused), &metrics);
-    if let Some(message) = expected_error {
+    let result = writer.write_checkpoint_root(&engine, schema, parts, Some(inherited), &metrics);
+    if let Some((message, root_written)) = expected_error {
         // Then: only the final byte total depends on the size of the written root.
         assert_result_error_with_message(result, message);
         let root = Path::from_url_path(writer.checkpoint_path()?.path()).unwrap();
-        if inherited_bytes == i64::MAX as u64 {
+        if root_written {
             assert!(store.head(&root).await.is_ok());
         } else {
             assert!(matches!(
@@ -377,6 +381,12 @@ async fn checkpoint_totals_include_inherited_sidecars(
                     456
                 );
                 assert_eq!(read_tags(references, row), tags);
+            } else if references.is_valid(row) {
+                assert_eq!(
+                    struct_field_value::<Int64Type>(references, "sizeInBytes", row),
+                    new_bytes as i64
+                );
+                assert!(references.column_by_name("tags").unwrap().is_null(row));
             }
             if metadata.is_valid(row) {
                 metadata_rows += 1;

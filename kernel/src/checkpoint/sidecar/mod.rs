@@ -39,7 +39,7 @@ pub(super) struct SidecarReference {
 /// # Parameters
 /// - `engine`: Implementation of [`Engine`] apis.
 /// - `checkpoint_data_schema`: The checkpoint data schema.
-/// - `sidecars`: References to reused and newly written sidecars.
+/// - `sidecars`: References to inherited and newly written sidecars.
 pub(super) fn create_sidecar_action_batch(
     engine: &dyn Engine,
     checkpoint_data_schema: &SchemaRef,

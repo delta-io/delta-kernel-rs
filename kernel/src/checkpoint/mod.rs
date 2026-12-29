@@ -564,7 +564,9 @@ impl CheckpointWriter {
             engine,
             output_schema,
             root_parts,
-            /* reused */ None,
+            // TODO(#4731): For incremental checkpoints, pass the base checkpoint's sidecars
+            // here once we've verified that all of them can be reused.
+            None,
             &metrics,
         )
     }
@@ -775,7 +777,7 @@ impl CheckpointWriter {
         engine: &dyn Engine,
         output_schema: SchemaRef,
         root_parts: CheckpointRootParts,
-        reused: Option<ReusedSidecars>,
+        inherited: Option<InheritedSidecars>,
         metrics: &CheckpointMetrics,
     ) -> KernelResult<WrittenCheckpointInfo> {
         let CheckpointRootParts {
@@ -787,14 +789,14 @@ impl CheckpointWriter {
         let mut references = sidecar_metadata;
         // Every reference in the root shares one sidecarFileSchema, even if the writer
         // produced no new sidecars. Check the base schema without opening the files.
-        let (inherited_adds, inherited_removes) = if let Some(reused) = reused {
-            if reused.sidecar_file_schema != sidecar_file_schema {
+        let (inherited_adds, inherited_removes) = if let Some(inherited) = inherited {
+            if inherited.sidecar_file_schema != sidecar_file_schema {
                 return Err(KernelError::checkpoint_write(
                     "inherited sidecar schema differs from the checkpoint output schema",
                 ));
             }
-            references.extend(reused.references);
-            (reused.num_adds, reused.num_removes)
+            references.extend(inherited.references);
+            (inherited.num_adds, inherited.num_removes)
         } else {
             (0, 0)
         };
@@ -804,7 +806,11 @@ impl CheckpointWriter {
             .try_fold(0u64, |acc, reference| {
                 acc.checked_add(reference.file_meta.size)
             })
-            .ok_or_else(|| KernelError::checkpoint_write("sidecar sizes sum overflowed u64"))?;
+            .ok_or_else(|| {
+                KernelError::checkpoint_write(format!(
+                    "sidecar sizes sum overflowed u64 across {num_sidecars} references"
+                ))
+            })?;
         let num_adds =
             checked_sum_action_counts("Add", iter_state.add_actions_count(), inherited_adds)?;
         let num_removes = checked_sum_action_counts(
@@ -1050,7 +1056,7 @@ fn write_single_sidecar(
 }
 
 /// References and aggregate file counts from a base checkpoint whose sidecars can all be reused.
-struct ReusedSidecars {
+struct InheritedSidecars {
     /// The caller supplies the base checkpoint's parsed `sidecarFileSchema` tag.
     sidecar_file_schema: SchemaRef,
     references: Vec<SidecarReference>,
