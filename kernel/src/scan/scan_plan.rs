@@ -39,7 +39,8 @@ use crate::utils::FoldWithOption as _;
 
 mod metadata_replay_base;
 
-pub(super) use metadata_replay_base::MetadataReplayBase;
+pub(super) use metadata_replay_base::ResolvedMetadataReplayBase;
+pub(crate) use metadata_replay_base::select_metadata_replay_base;
 // === Internal column names ===
 
 #[cfg(test)]
@@ -92,7 +93,7 @@ impl Scan {
     )]
     pub(super) fn build_metadata_scan_plan_with(
         &self,
-        base: MetadataReplayBase,
+        base: ResolvedMetadataReplayBase,
         planner: &mut MetadataPlanner<'_>,
     ) -> KernelResult<Option<Plan>> {
         let state = &self.state_info;
@@ -102,8 +103,8 @@ impl Scan {
 
         let base_version = base.version();
         let checkpoint = match base {
-            MetadataReplayBase::Crc { version, files } => planner.crc_adds(version, files),
-            MetadataReplayBase::Checkpoint { info, .. } => {
+            ResolvedMetadataReplayBase::Crc { version, files } => planner.crc_adds(version, files),
+            ResolvedMetadataReplayBase::Checkpoint { info, .. } => {
                 planner.checkpoint_info = info;
                 planner.checkpoint_actions()
             }
@@ -122,7 +123,7 @@ impl Scan {
         shape: impl Into<Option<&'a CheckpointInfo>>,
         planner: &MetadataPlanner<'_>,
     ) -> KernelResult<Option<Plan>> {
-        let base = MetadataReplayBase::Checkpoint {
+        let base = ResolvedMetadataReplayBase::Checkpoint {
             version: self.snapshot.log_segment().checkpoint_version,
             info: shape.into().cloned().map(Arc::new),
         };
