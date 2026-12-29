@@ -655,7 +655,7 @@ def verdict_body(head, failed=None, reason="", bullets=()):
         for name, success in checks.items():
             if name == failed:
                 stopped = True
-                result = "❌ 1 failing check"
+                result = f"❌ Failed ({name})"
                 note = (reason[:1].upper() + reason[1:]).replace("|", "\\|")
                 rows.append(f"| {name} | ❌ | {note} |")
             elif stopped:
@@ -663,7 +663,7 @@ def verdict_body(head, failed=None, reason="", bullets=()):
             else:
                 rows.append(f"| {name} | ✅ | {success} |")
         parts.append(
-            f"<details open>\n<summary><b>{section}</b> · {result}</summary>\n\n"
+            f"<details>\n<summary><b>{section}</b> · {result}</summary>\n\n"
             "| Check | Result | Notes |\n| --- | --- | --- |\n"
             + "\n".join(rows) + "\n\n</details>"
         )

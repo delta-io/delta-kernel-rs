@@ -218,8 +218,9 @@ pinned to that SHA, and re-reads the live PR head (self-dismissing the approval 
 if the head moved or cannot be confirmed). Concurrent approvals for one PR are serialized.
 
 The App approval and the explanation for a withheld verdict both show **Eligibility** (PR state
-and stack) and **Review** (AI review, threads and feedback). Verification stops at the first
-failure. The failed row explains what to do next, and later rows show **Not run**. When approval
+and stack) and **Review** (AI review, threads and feedback). Both tables start collapsed.
+Verification stops at the first failure. The section heading names the failed check.
+Expand it to see what to do next and which checks did not run. When approval
 is withheld, the Actions summary includes this explanation with links to open threads or
 unverified feedback. Explicit requests also post it in Conversation. Later runs ignore these
 notices from trusted bots.
@@ -876,7 +877,7 @@ hidden bot identifiers are omitted from this example.
 
 Fix the blocking findings, then run `/review`.
 
-<details open><summary>Key findings</summary>
+<details><summary>Key findings</summary>
 
 | Finding | Action | Notes |
 | --- | --- | --- |
@@ -895,7 +896,8 @@ Fix the blocking findings, then run `/review`.
 · [Workflow run](<workflow run URL>)</sub>
 ```
 
-The open table links Blocker and Should Fix findings and Questions, including reused threads.
+Key findings and Overall assessment start collapsed. The table links Blocker and Should Fix
+findings and Questions, including reused threads.
 Questions ask for an answer. Nits have their own comments and count in the headline. The table
 is omitted when it has no rows. A posting failure replaces counts with `Finding counts unavailable.`
 and an explanation. A review with no Blocker or Should Fix findings directs readers to the

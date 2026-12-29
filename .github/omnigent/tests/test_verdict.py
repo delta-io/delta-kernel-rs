@@ -223,6 +223,8 @@ class FinalReviewTest(unittest.TestCase):
         body = write.call_args.args[2]["body"]
         self.assertIn("✅ AI approval granted", body)
         self.assertIn("Reviewed commit `aaaaaaaa`", body)
+        self.assertEqual(body.count("<details>"), 2)
+        self.assertNotIn("<details open", body)
         self.assertEqual(body.count("| ✅ |"), 5)
         self.assertNotIn("Not run", body)
         self.assertNotIn(gate.WITHHOLD_MARKER, body)
@@ -776,7 +778,9 @@ class FinalReviewTest(unittest.TestCase):
 
                 # THEN: A quiet automatic run explains the same decision as an explicit verdict.
                 self.assertEqual(summary.read_text(), body + "\n")
-                self.assertEqual(body.count("<details open>"), 2)
+                self.assertEqual(body.count("<details>"), 2)
+                self.assertNotIn("<details open", body)
+                self.assertIn(f"❌ Failed ({check})</summary>", body)
                 self.assertEqual(body.count("| ✅ |"), passed)
                 self.assertEqual(body.count("| ❌ |"), 1)
                 self.assertIn(f"| {check} | ❌ |", body)

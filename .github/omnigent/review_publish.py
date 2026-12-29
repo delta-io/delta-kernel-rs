@@ -246,7 +246,7 @@ def format_review_summary(
         )
     if rows:
         parts.append(
-            "<details open><summary>Key findings</summary>\n\n"
+            "<details><summary>Key findings</summary>\n\n"
             "| Finding | Action | Notes |\n| --- | --- | --- |\n"
             + "\n".join(rows)
             + "\n\n</details>"

@@ -163,7 +163,7 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertTrue(all(item["url"] for item in record["findings"]))
         main = github.issues[0]["body"]
         order = ["## AI Review - ❌ Changes required for AI approval", "🛑 0 Blockers · 🔧 1 Should Fix · 💡 4 Nits",
-                 "<details open><summary>Key findings", "<summary>Overall assessment", "<sub>Reviewed", "Full AI review"]
+                 "<details><summary>Key findings", "<details><summary>Overall assessment", "<sub>Reviewed", "Full AI review"]
         offsets = [main.index(part) for part in order]
         self.assertEqual(offsets, sorted(offsets))
         self.assertNotIn("\n---\n", main)
