@@ -1016,12 +1016,8 @@ mod tests {
 
         // The batch carries every action row read; only the row whose `add.path` is the high file
         // is selected. Inspect the column rather than assuming row order.
-        let add_paths = batch
-            .column_by_name("add")
-            .and_then(|c| c.as_any().downcast_ref::<StructArray>())
-            .and_then(|s| s.column_by_name("path"))
-            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-            .expect("add.path column");
+        let add = test_utils::get_column!(batch, "add", StructArray);
+        let add_paths = test_utils::get_column!(add, "path", StringArray);
         let selected: Vec<&str> = (0..batch.num_rows())
             .filter(|&i| sv[i] && !add_paths.is_null(i))
             .map(|i| add_paths.value(i))

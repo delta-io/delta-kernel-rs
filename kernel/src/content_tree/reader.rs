@@ -1397,9 +1397,10 @@ mod tests {
     use crate::actions::{
         Add, LOG_ADD_SCHEMA, MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS, TIGHT_BOUNDS,
     };
-    use crate::arrow::array::{Array as _, AsArray as _, RecordBatch};
+    use crate::arrow::array::{
+        Array as _, AsArray as _, Int64Array, MapArray, RecordBatch, StringArray, StructArray,
+    };
     use crate::arrow::compute::concat_batches;
-    use crate::arrow::datatypes::Int64Type;
     use crate::content_tree::dv_conversion::extract_deletion_vector_content;
     use crate::content_tree::stats::{MAX_DATA_FIELD_ID, field_with_id};
     use crate::content_tree::test_utils::{
@@ -1782,15 +1783,11 @@ mod tests {
             .map(|batch| batch.unwrap().try_into_record_batch().unwrap())
             .collect();
         let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
-        let column = |name: &str| batch.column_by_name(name).unwrap().clone();
-        let files: Vec<_> = column(LEAF_FILE_PATH_COLUMN)
-            .as_string::<i32>()
-            .iter()
-            .map(|file| file.unwrap().to_owned())
-            .collect();
+        let paths = test_utils::get_column!(batch, LEAF_FILE_PATH_COLUMN, StringArray);
+        let files: Vec<_> = paths.iter().map(|file| file.unwrap().to_owned()).collect();
         assert_eq!(files, vec![location.to_string(); 2]);
-        let rows = column(LEAF_ROW_INDEX_COLUMN);
-        assert_eq!(rows.as_primitive::<Int64Type>().values(), &[0, 1]);
+        let rows = test_utils::get_column!(batch, LEAF_ROW_INDEX_COLUMN, Int64Array);
+        assert_eq!(rows.values(), &[0, 1]);
     }
 
     // === Content-tree read ===
@@ -2205,13 +2202,8 @@ mod tests {
 
     /// The `add.tags` of each row of `batch`.
     fn add_tags(batch: &RecordBatch) -> Vec<Option<HashMap<String, Option<String>>>> {
-        let tags = batch
-            .column_by_name(ADD_NAME)
-            .unwrap()
-            .as_struct()
-            .column_by_name(TAGS_NAME)
-            .unwrap()
-            .as_map();
+        let add = test_utils::get_column!(batch, ADD_NAME, StructArray);
+        let tags = test_utils::get_column!(add, TAGS_NAME, MapArray);
         (0..tags.len())
             .map(|row| {
                 tags.is_valid(row).then(|| {
@@ -3972,8 +3964,7 @@ mod tests {
             let batch = filtered_to_batch(batch?).try_into_record_batch()?;
             let add = batch.column_by_name(ADD_NAME).unwrap().as_struct();
             let paths = add.column_by_name(PATH_NAME).unwrap().as_string::<i32>();
-            let base_row_ids = add.column_by_name(BASE_ROW_ID_NAME).unwrap();
-            let base_row_ids = base_row_ids.as_primitive::<Int64Type>();
+            let base_row_ids = test_utils::get_column!(add, BASE_ROW_ID_NAME, Int64Array);
             for row in 0..batch.num_rows() {
                 adds.push((paths.value(row).to_string(), base_row_ids.value(row)));
             }

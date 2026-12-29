@@ -276,43 +276,23 @@ mod tests {
 
     /// Helper: pull a non-null string value from a named column in a StructArray.
     fn get_str<'a>(s: &'a StructArray, col: &str) -> &'a str {
-        s.column_by_name(col)
-            .unwrap_or_else(|| panic!("field '{col}' not found"))
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap_or_else(|| panic!("field '{col}' is not a StringArray"))
-            .value(0)
+        test_utils::get_column!(s, col, StringArray).value(0)
     }
 
     /// Helper: pull a non-null i64 value from a named column in a StructArray.
     fn get_i64(s: &StructArray, col: &str) -> i64 {
-        s.column_by_name(col)
-            .unwrap_or_else(|| panic!("field '{col}' not found"))
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap_or_else(|| panic!("field '{col}' is not an Int64Array"))
-            .value(0)
+        test_utils::get_column!(s, col, Int64Array).value(0)
     }
 
     /// Helper: pull the map value at row 0 from a named MapArray column in a StructArray.
     /// Returns the key-value pairs as a StructArray.
     fn get_map(s: &StructArray, col: &str) -> StructArray {
-        s.column_by_name(col)
-            .unwrap_or_else(|| panic!("field '{col}' not found"))
-            .as_any()
-            .downcast_ref::<MapArray>()
-            .unwrap_or_else(|| panic!("field '{col}' is not a MapArray"))
-            .value(0)
+        test_utils::get_column!(s, col, MapArray).value(0)
     }
 
     /// Helper: pull a non-null boolean value from a named column in a StructArray.
     fn get_bool(s: &StructArray, col: &str) -> bool {
-        s.column_by_name(col)
-            .unwrap_or_else(|| panic!("field '{col}' not found"))
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap_or_else(|| panic!("field '{col}' is not an Int64Array"))
-            .value(0)
+        test_utils::get_column!(s, col, BooleanArray).value(0)
     }
 
     /// Create a transaction with the given engine_commit_info, using the shared test table.
