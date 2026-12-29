@@ -5,7 +5,7 @@ use delta_kernel::engine_data::FilteredEngineData;
 use delta_kernel::schema::ColumnDefault;
 use delta_kernel::transaction::WriteState;
 #[cfg(feature = "declarative-plans")]
-use delta_kernel::{KernelError, plans::RelationRef, schema::schema_ref, transaction::Declarative};
+use delta_kernel::{KernelError, plans::RelationRef, transaction::Declarative};
 
 use super::committed::commit_result_to_committed_handle;
 use super::*;
@@ -931,26 +931,36 @@ pub unsafe extern "C" fn update_table_txn_stats_schema_with_collations(
 ///
 /// The first four columns are `path STRING`, `partitionValues MAP<STRING, nullable STRING>`,
 /// `size LONG`, and `modificationTime LONG`. All four must be non-null and in that order.
-/// The final column is nullable `stats STRUCT`. Get its type from
-/// [`update_table_txn_stats_schema_with_collations`] using the same `collations`. This FFI
-/// does not support the optional `tags` and `clusteringProvider` columns.
+/// Next comes nullable `stats STRUCT`, which must include the table's statistics fields.
+/// Use [`update_table_txn_stats_schema_with_collations`] to obtain the statistics type.
 ///
-/// Keep the relation available through commit.
-/// Use a nonempty ID distinct from the decimal IDs generated for retained query results.
+/// Optionally append nullable `tags MAP<STRING, nullable STRING>` and/or nullable
+/// `clusteringProvider STRING`, in that order. Use null for files without a value. Only set
+/// a provider for files clustered by this operation on a table with the clustering writer feature.
 ///
-/// Returns `UnsupportedError` for an imperative transaction and `InvalidTransactionStateError`
-/// for a transaction invalidated by [`update_table_txn_add_files`].
+/// Supply the actual schema of the retained relation. All add relations in one transaction
+/// must have identical schemas. Kernel checks the schema at staging and validates rows at commit.
+/// Keep the relation available through commit. Use a nonempty ID distinct from the decimal IDs
+/// generated for retained query results.
+///
+/// # Errors
+///
+/// Returns `MissingDataError` for a null schema, `UnsupportedError` for an
+/// imperative transaction and `InvalidTransactionStateError` for a transaction invalidated by
+/// [`update_table_txn_add_files`]. Invalid relation schemas fail at staging.
 ///
 /// # Safety
 ///
 /// Consumes a valid `txn` even on error. Commit or free the replacement handle on success.
-/// The engine, relation ID, collation array and its strings must remain valid for this call.
+/// Borrows a valid `engine` and `relation_id`. A non-null `schema` must point to a valid
+/// descriptor for this call. Its visitor and context must remain valid for the call. The
+/// visitor must not retain the visitor state or unwind across the C boundary.
 #[cfg(feature = "declarative-plans")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn update_table_txn_stage_file_additions_ref(
     txn: Handle<ExclusiveUpdateTableTransaction>,
     relation_id: KernelStringSlice,
-    collations: FfiStringArray,
+    schema: *const EngineSchema,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
     let engine = unsafe { engine.as_ref() };
@@ -973,11 +983,9 @@ pub unsafe extern "C" fn update_table_txn_stage_file_additions_ref(
                 "File additions require a non-empty relation id",
             ));
         }
-        let collations = unsafe { collations.try_to_strings() }?;
-        let schema = schema_ref! {
-            ..(inner.add_files_schema().fields().filter(|field| field.name() != "stats")),
-            nullable "stats": (inner.stats_schema_with_collations(&collations)?),
-        };
+        let schema = unsafe { schema.as_ref() }
+            .ok_or_else(|| KernelError::missing_data("file additions schema"))?;
+        let schema = Arc::new(decode_engine_schema(schema)?);
         inner.stage_file_additions_ref(RelationRef::new(id, schema))?;
         Ok(txn.into())
     });

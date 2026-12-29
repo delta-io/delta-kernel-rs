@@ -237,7 +237,8 @@ mod tests {
     #[cfg(feature = "geo-type-in-dev")]
     use crate::schema_visitor::visit_field_geometry;
     use crate::schema_visitor::{
-        visit_field_integer, visit_field_long, visit_field_string, visit_field_struct,
+        visit_field_boolean, visit_field_integer, visit_field_long, visit_field_map,
+        visit_field_string, visit_field_struct,
     };
     #[cfg(feature = "declarative-plans")]
     use crate::{
@@ -461,6 +462,50 @@ mod tests {
     }
 
     #[cfg(feature = "declarative-plans")]
+    fn add_relation_schema(
+        txn: &Handle<ExclusiveUpdateTableTransaction>,
+        engine: &Handle<SharedExternEngine>,
+    ) -> SchemaRef {
+        let stats = ok_or_panic(unsafe {
+            update_table_txn_stats_schema_with_collations(
+                txn,
+                FfiStringArray::empty(),
+                engine.shallow_copy(),
+            )
+        });
+        let stats = unsafe { stats.into_inner() };
+        schema_ref! {
+            not_null "path": STRING,
+            not_null "partitionValues": { STRING => nullable STRING },
+            not_null "size": LONG,
+            not_null "modificationTime": LONG,
+            nullable "stats": (stats),
+        }
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn stage_adds(
+        txn: Handle<ExclusiveUpdateTableTransaction>,
+        relation_id: &str,
+        schema: &StructType,
+        engine: &Handle<SharedExternEngine>,
+    ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
+        let fields = schema.fields().cloned().collect_vec();
+        let schema = EngineSchema {
+            schema: std::ptr::from_ref(&fields).cast_mut().cast(),
+            visitor: visit_test_schema,
+        };
+        unsafe {
+            update_table_txn_stage_file_additions_ref(
+                txn,
+                ffi_str(relation_id),
+                &schema,
+                engine.shallow_copy(),
+            )
+        }
+    }
+
+    #[cfg(feature = "declarative-plans")]
     #[rstest]
     #[case::without_row_tracking(None, None)]
     #[case::explicit_mark(Some(7), None)]
@@ -479,21 +524,7 @@ mod tests {
             get_plan_based_engine(handle.into(), OptionalValue::None, &TEST_ERROR_ALLOCATORS)
         };
         let txn = declarative_update(url.as_str(), &engine, /* data_change */ true);
-        let stats = ok_or_panic(unsafe {
-            update_table_txn_stats_schema_with_collations(
-                &txn,
-                FfiStringArray::empty(),
-                engine.shallow_copy(),
-            )
-        });
-        let stats = unsafe { stats.into_inner() };
-        let schema = schema_ref! {
-            not_null "path": STRING,
-            not_null "partitionValues": { STRING => nullable STRING },
-            not_null "size": LONG,
-            not_null "modificationTime": LONG,
-            nullable "stats": (stats),
-        };
+        let schema = add_relation_schema(&txn, &engine);
         let files = [
             ("first.parquet", 123, 1000, Some(3)),
             ("second.parquet", 456, 2000, Some(4)),
@@ -504,12 +535,7 @@ mod tests {
 
         // WHEN: the connector stages the relation, optionally sets a mark and commits.
         let result = unsafe {
-            let mut txn = ok_or_panic(update_table_txn_stage_file_additions_ref(
-                txn,
-                ffi_str(relation.id()),
-                FfiStringArray::empty(),
-                engine.shallow_copy(),
-            ));
+            let mut txn = ok_or_panic(stage_adds(txn, relation.id(), relation.schema(), &engine));
             if let Some(mark) = high_water_mark {
                 txn = ok_or_panic(update_table_txn_with_row_tracking_high_water_mark(
                     txn,
@@ -547,6 +573,108 @@ mod tests {
             assert_eq!(add["dataChange"], true);
             let stats: serde_json::Value = serde_json::from_str(add["stats"].as_str().unwrap())?;
             assert_eq!(stats["numRecords"], records.unwrap());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[case::tags(true, false, false)]
+    #[case::provider(false, true, true)]
+    #[case::both(true, true, true)]
+    #[case::provider_without_feature(false, true, false)]
+    #[tokio::test]
+    async fn declarative_update_optional_add_columns(
+        #[case] tags: bool,
+        #[case] provider: bool,
+        #[case] clustered: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: a retained relation with optional values on just the first file.
+        let (store, _, location) = test_utils::engine_store_setup("optional_adds", None);
+        let mut features = vec!["domainMetadata"];
+        if clustered {
+            features.push("clustering");
+        }
+        let url = test_utils::create_table(
+            store.clone(),
+            location,
+            schema_ref! { nullable "id": INTEGER },
+            &[],
+            /* use_37_protocol */ true,
+            vec![],
+            features,
+        )
+        .await?;
+        let executor = Arc::new(SyncPlanExecutor::new(Some(store.clone())));
+        let handle: Arc<dyn PlanExecutor> = executor.clone();
+        let engine = unsafe {
+            get_plan_based_engine(handle.into(), OptionalValue::None, &TEST_ERROR_ALLOCATORS)
+        };
+        let builder = update_transaction_builder(
+            url.as_str(),
+            &engine,
+            /* data_change */ false,
+            "test",
+            KernelUpdateTableOperation::Optimize,
+        );
+        let txn = ok_or_panic(unsafe {
+            update_table_txn_builder_build_declarative(builder, engine.shallow_copy())
+        });
+        let base = add_relation_schema(&txn, &engine);
+        let optional = schema_ref! {
+            nullable "tags": { STRING => nullable STRING },
+            nullable "clusteringProvider": STRING,
+        };
+        let schema = schema_ref! {
+            ..(base.fields().cloned()),
+            ..(optional.fields()
+                .filter(|field| if field.name() == "tags" { tags } else { provider })
+                .cloned()),
+        };
+        let mut first = json!({
+            "path": "first.parquet", "size": 1, "modificationTime": 2, "partitionValues": {},
+            "stats": {
+                "numRecords": 1, "nullCount": {"id": 0},
+                "minValues": {"id": 1}, "maxValues": {"id": 1},
+            },
+        });
+        let mut second = first.clone();
+        second["path"] = json!("second.parquet");
+        if tags {
+            first["tags"] = json!({"source": "test"});
+        }
+        if provider {
+            first["clusteringProvider"] = json!("custom");
+        }
+        let arrow: ArrowSchema = schema.as_ref().try_into_arrow()?;
+        let mut decoder = ReaderBuilder::new(Arc::new(arrow)).build_decoder()?;
+        decoder.serialize(&[&first, &second])?;
+        let relation = executor.create_ref("files", schema, decoder.flush()?.unwrap())?;
+
+        // WHEN: the connector supplies the actual schema to the staging export.
+        let txn = ok_or_panic(stage_adds(txn, relation.id(), relation.schema(), &engine));
+        let result = unsafe { update_table_txn_commit(txn, engine.shallow_copy()) };
+        unsafe { free_engine(engine) };
+
+        // THEN: commit enforces the writer feature and preserves each file's optional values.
+        if provider && !clustered {
+            assert_extern_result_error_contains(
+                result,
+                FFIKernelError::InvalidTransactionStateError,
+                "sets clusteringProvider",
+            );
+            return Ok(());
+        }
+        assert_eq!(unsafe { version_and_free(ok_or_panic(result)) }, 1);
+        let rows = read_commit_actions(&*store, &url, 1).await;
+        for expected in [first, second] {
+            let add = rows
+                .iter()
+                .filter_map(|row| row.get("add"))
+                .find(|add| add["path"] == expected["path"])
+                .unwrap();
+            assert_eq!(add["tags"], expected["tags"]);
+            assert_eq!(add["clusteringProvider"], expected["clusteringProvider"]);
         }
         Ok(())
     }
@@ -804,31 +932,54 @@ mod tests {
 
     #[cfg(feature = "declarative-plans")]
     #[tokio::test]
-    async fn declarative_update_rejects_empty_relation_id_at_staging() -> KernelResult<()> {
-        // GIVEN: a declarative transaction ready to stage file additions.
+    async fn declarative_update_rejects_invalid_relations_at_staging() -> KernelResult<()> {
+        // GIVEN: the connector can describe its input without executing the relation.
         let (url, store) =
-            create_domain_metadata_table("empty_relation_id", /* row_tracking */ false).await?;
+            create_domain_metadata_table("invalid_relation", /* row_tracking */ false).await?;
         let engine = engine_to_handle(
             Arc::new(SyncEngine::new_with_store(store)),
             TEST_ERROR_ALLOCATORS,
         );
-        let txn = declarative_update(url.as_str(), &engine, /* data_change */ true);
+        let build = || declarative_update(url.as_str(), &engine, /* data_change */ true);
+        let txn = build();
+        let base = add_relation_schema(&txn, &engine);
 
-        // WHEN: the connector passes an empty relation ID.
-        let result = unsafe {
-            update_table_txn_stage_file_additions_ref(
-                txn,
-                ffi_str(""),
-                FfiStringArray::empty(),
-                engine.shallow_copy(),
-            )
-        };
-
-        // THEN: staging consumes the transaction and reports the invalid ID immediately.
+        // WHEN: the ID or schema is missing, or the schema has the wrong type for tags.
+        // THEN: staging reports the specific input error and consumes the handle.
         assert_extern_result_error_contains(
-            result,
+            stage_adds(txn, "", &base, &engine),
             FFIKernelError::GenericError,
             "non-empty relation id",
+        );
+        assert_extern_result_error_contains(
+            unsafe {
+                update_table_txn_stage_file_additions_ref(
+                    build(),
+                    ffi_str("files"),
+                    std::ptr::null(),
+                    engine.shallow_copy(),
+                )
+            },
+            FFIKernelError::MissingDataError,
+            "file additions schema",
+        );
+        let invalid = schema_ref! { ..(base.fields().cloned()), nullable "tags": STRING };
+        assert_extern_result_error_contains(
+            stage_adds(build(), "files", &invalid, &engine),
+            FFIKernelError::SchemaError,
+            "Unexpected staged schema",
+        );
+
+        // Both schemas are valid individually, but a transaction must use one schema.
+        let tagged = schema_ref! {
+            ..(base.fields().cloned()),
+            nullable "tags": { STRING => nullable STRING },
+        };
+        let txn = ok_or_panic(stage_adds(build(), "first", &tagged, &engine));
+        assert_extern_result_error_contains(
+            stage_adds(txn, "second", &base, &engine),
+            FFIKernelError::SchemaError,
+            "all staged adds must have the same",
         );
         unsafe { free_engine(engine) };
         Ok(())
@@ -845,20 +996,13 @@ mod tests {
             TEST_ERROR_ALLOCATORS,
         );
         unsafe {
-            let stage_relation = |txn| {
-                update_table_txn_stage_file_additions_ref(
-                    txn,
-                    ffi_str("files"),
-                    FfiStringArray::empty(),
-                    engine.shallow_copy(),
-                )
-            };
-
             // WHEN: an imperative transaction receives a relation ID.
             let txn = ok_or_panic(build_update_table_txn(
                 ffi_str(url.as_str()),
                 engine.shallow_copy(),
             ));
+            let schema = add_relation_schema(&txn, &engine);
+            let stage_relation = |txn| stage_adds(txn, "files", &schema, &engine);
             // THEN: staging fails immediately.
             assert_extern_result_error_contains(
                 stage_relation(txn),
@@ -2562,55 +2706,73 @@ mod tests {
         Ok(())
     }
 
-    /// Schema visitor callback for tests: encodes the schema stored in the `schema` pointer
-    /// (which points to a `Vec<StructField>`) into the kernel's `KernelSchemaVisitorState`.
-    /// Only supports primitive fields (no nested structs/arrays/maps) -- sufficient for tests.
+    /// The caller lends a `Vec<StructField>` for the duration of the visit.
     extern "C" fn visit_test_schema(
         schema_ptr: *mut c_void,
         state: &mut KernelSchemaVisitorState,
     ) -> usize {
-        let fields = unsafe { &*(schema_ptr as *const Vec<StructField>) };
-        let field_ids: Vec<usize> = fields
+        fn visit(
+            state: &mut KernelSchemaVisitorState,
+            name: &str,
+            ty: &DataType,
+            nullable: bool,
+        ) -> usize {
+            let metadata = std::ptr::null();
+            let allocators = &TEST_ERROR_ALLOCATORS;
+            let name = ffi_str(name);
+            unsafe {
+                ok_or_panic(match ty {
+                    DataType::Struct(fields) => {
+                        let ids = fields
+                            .fields()
+                            .map(|field| {
+                                visit(state, field.name(), field.data_type(), field.nullable)
+                            })
+                            .collect_vec();
+                        visit_field_struct(
+                            state,
+                            name,
+                            ids.as_ptr(),
+                            ids.len(),
+                            nullable,
+                            metadata,
+                            allocators,
+                        )
+                    }
+                    DataType::Map(map) => {
+                        let key = visit(state, "key", &map.key_type, /* nullable */ false);
+                        let value = visit(state, "value", &map.value_type, map.value_contains_null);
+                        visit_field_map(state, name, key, value, nullable, metadata, allocators)
+                    }
+                    &DataType::INTEGER => {
+                        visit_field_integer(state, name, nullable, metadata, allocators)
+                    }
+                    &DataType::STRING => {
+                        visit_field_string(state, name, nullable, metadata, allocators)
+                    }
+                    &DataType::LONG => {
+                        visit_field_long(state, name, nullable, metadata, allocators)
+                    }
+                    &DataType::BOOLEAN => {
+                        visit_field_boolean(state, name, nullable, metadata, allocators)
+                    }
+                    _ => panic!("Unsupported test field type: {ty:?}"),
+                })
+            }
+        }
+
+        let fields = unsafe { &*schema_ptr.cast::<Vec<StructField>>() };
+        let ids = fields
             .iter()
-            .map(|field| {
-                let name = field.name.as_str();
-                let nullable = field.nullable;
-                unsafe {
-                    ok_or_panic(match field.data_type {
-                        DataType::INTEGER => visit_field_integer(
-                            state,
-                            kernel_string_slice!(name),
-                            nullable,
-                            std::ptr::null(),
-                            &TEST_ERROR_ALLOCATORS,
-                        ),
-                        DataType::STRING => visit_field_string(
-                            state,
-                            kernel_string_slice!(name),
-                            nullable,
-                            std::ptr::null(),
-                            &TEST_ERROR_ALLOCATORS,
-                        ),
-                        DataType::LONG => visit_field_long(
-                            state,
-                            kernel_string_slice!(name),
-                            nullable,
-                            std::ptr::null(),
-                            &TEST_ERROR_ALLOCATORS,
-                        ),
-                        _ => panic!("Unsupported test field type: {:?}", field.data_type),
-                    })
-                }
-            })
-            .collect();
-        let root = "schema";
+            .map(|field| visit(state, field.name(), field.data_type(), field.nullable))
+            .collect_vec();
         unsafe {
             ok_or_panic(visit_field_struct(
                 state,
-                kernel_string_slice!(root),
-                field_ids.as_ptr(),
-                field_ids.len(),
-                false,
+                ffi_str("schema"),
+                ids.as_ptr(),
+                ids.len(),
+                /* nullable */ false,
                 std::ptr::null(),
                 &TEST_ERROR_ALLOCATORS,
             ))

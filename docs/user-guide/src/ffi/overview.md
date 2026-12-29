@@ -253,7 +253,7 @@ feature is enabled; the rest are always available.
 | `update_table_txn_with_transaction_id` | Add an `(app_id, version)` pair after build |
 | `update_table_txn_with_row_tracking_high_water_mark` | Set the row-tracking high-water mark after build |
 | `update_table_txn_add_files` | Stage write metadata as engine data (imperative only). Calling this on a declarative transaction invalidates it |
-| `update_table_txn_stage_file_additions_ref` | Stage a retained relation by ID with typed file statistics (declarative only, `declarative-plans`) |
+| `update_table_txn_stage_file_additions_ref` | Stage a retained relation by ID and full schema, including typed statistics and optional `tags` and `clusteringProvider` (declarative only, `declarative-plans`) |
 | `update_table_txn_remove_files` | Stage files selected by a scan-metadata batch for removal (imperative only) |
 | `update_table_txn_update_deletion_vectors` | Stage deletion-vector updates (imperative only) |
 | `update_table_txn_commit` | Commit the transaction and return a committed-transaction handle |
