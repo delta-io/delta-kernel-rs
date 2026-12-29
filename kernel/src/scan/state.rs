@@ -68,8 +68,8 @@ impl DvInfo {
         self.deletion_vector
             .as_ref()
             .map(|dv_descriptor| {
-                let storage = engine.storage_handler();
-                dv_descriptor.read(storage, table_root)
+                dv_descriptor.checked_absolute_path(engine, table_root)?;
+                dv_descriptor.read(engine.storage_handler(), table_root)
             })
             .transpose()
     }
@@ -92,8 +92,8 @@ impl DvInfo {
         self.deletion_vector
             .as_ref()
             .map(|dv| {
-                let storage = engine.storage_handler();
-                dv.row_indexes(storage, table_root)
+                dv.checked_absolute_path(engine, table_root)?;
+                dv.row_indexes(engine.storage_handler(), table_root)
             })
             .transpose()
     }

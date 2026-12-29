@@ -18,7 +18,7 @@ use crate::metrics::{MetricId, PrecountedMetricsIterator};
 use crate::schema::SchemaRef;
 use crate::{
     CancellationTokenRef, EngineData, FileDataReadResultIterator, FileMeta, FileSize,
-    FilteredEngineData, JsonHandler, KernelResult, KernelResultIterator, PredicateRef,
+    FilteredEngineData, JsonHandler, KernelResult, KernelResultIterator, LogFile, PredicateRef,
 };
 
 /// Decorator over an engine-provided `Arc<dyn JsonHandler>` that emits a
@@ -115,6 +115,28 @@ impl JsonHandler for MeteredJsonHandler {
             cancellation_token,
         );
         Self::meter(operation_id, files, result)
+    }
+
+    /// Meters the read with each file of unknown size counted as zero bytes.
+    fn read_json_log_files(
+        &self,
+        files: &[LogFile],
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        let operation_id = MetricId::new();
+        let result = self
+            .inner
+            .read_json_log_files(files, physical_schema, predicate);
+        let metered: Vec<FileMeta> = files
+            .iter()
+            .map(|file| FileMeta {
+                location: file.location().clone(),
+                last_modified: file.last_modified().unwrap_or(0),
+                size: file.size().unwrap_or(0),
+            })
+            .collect();
+        Self::meter(operation_id, &metered, result)
     }
 
     fn write_json_file(

@@ -19,7 +19,7 @@ use crate::schema::{MetadataColumnSpec, SchemaRef};
 use crate::utils::FoldWithOption as _;
 use crate::{
     Engine, EngineData, Error, FileMeta, KernelError, KernelResult, KernelResultIterator,
-    PredicateRef, Result, ResultIterator,
+    PredicateRef, ReferenceKind, Result, ResultIterator,
 };
 
 /// The result of building a [`TableChanges`] scan over a table. This can be used to get the change
@@ -291,6 +291,11 @@ fn read_scan_file(
     let location = table_root
         .join(&scan_file.path)
         .map_err(KernelError::from)?;
+    engine.storage_handler().check_reference(
+        ReferenceKind::DataFile,
+        &scan_file.path,
+        &location,
+    )?;
     let file = FileMeta {
         last_modified: 0,
         size: match scan_file.size {
