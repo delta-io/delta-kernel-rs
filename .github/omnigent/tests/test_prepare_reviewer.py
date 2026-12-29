@@ -201,30 +201,32 @@ class PrepareReviewerTest(unittest.TestCase):
         self.assertIn('path="pr_diff.txt"', checker)
         self.assertIn("CONTESTED", checker)
 
-    def test_unified_kernel_checks_reach_their_reviewers(self) -> None:
+    def test_reviewers_separate_rust_and_unified_kernel_checks(self) -> None:
         destination = self.root / "prepared"
         self.prepare_reviewer.prepare_bundle(destination)
-        prompts = {
-            path.parent.name: " ".join(path.read_text(encoding="utf-8").split())
-            for path in destination.glob("agents/*/REVIEW.md")
+        checks = {
+            "maintainer-claude-reviewer": ("`clippy::panic`", "`consumeWith`"),
+            "maintainer-codex-reviewer": ("`clippy::panic`", "`consumeWith`"),
+            "architecture-reviewer": ("`ffi/AGENTS.md`", "JNR pointers"),
+            "delta-protocol-reviewer": ("field ID", "`partitionValues`"),
+            "docs-reviewer": ("rustdoc", "Javadoc"),
+            "error-validity-reviewer": ("`KernelResult<T>`", "`KernelErrors`"),
+            "test-coverage-reviewer": ("`rstest`", "JUnit 5"),
+            CHECKER_ROLE: ("feature gates", "Arrow handles"),
         }
-        # The pin is common to all roles. Each role also needs its own investigation.
-        maintainers = {"maintainer-claude-reviewer", "maintainer-codex-reviewer"}
-        self.assertEqual(
-            {role for role, text in prompts.items() if "`consumeWith`" in text}, maintainers
-        )
-        for text in prompts.values():
-            self.assertEqual(text.count("unified-kernel/rust-kernel-revision"), 1)
-        for role, check in {
-            "architecture-reviewer": "JNR pointers",
-            "delta-protocol-reviewer": "Java lookups in `partitionValues`",
-            "docs-reviewer": "Javadoc",
-            "error-validity-reviewer": "`KernelErrors`",
-            "test-coverage-reviewer": "native-ffi/kernel_abi_checks_test.c",
-            CHECKER_ROLE: "transferred Arrow handles",
-        }.items():
+        for role, (rust_check, java_check) in checks.items():
             with self.subTest(role=role):
-                self.assertIn(check, prompts[role])
+                prompt = (destination / "agents" / role / "REVIEW.md").read_text()
+                self.assertEqual(prompt.count("unified-kernel/rust-kernel-revision"), 1)
+                _, rust = prompt.split("\n### Rust\n")
+                rust, unified = rust.split("\n### Unified Kernel\n")
+                self.assertNotIn("\n## ", rust)
+                unified = unified.split("\n## ", 1)[0]
+                self.assertIn(rust_check, rust)
+                self.assertNotIn(java_check, rust)
+                self.assertIn(java_check, unified)
+                self.assertNotIn(rust_check, unified)
+                self.assertEqual("`consumeWith`" in prompt, role.startswith("maintainer-"))
 
     def test_reviewer_authoring_guidance_stays_out_of_runtime_instructions(self):
         # GIVEN: The two trusted guides live outside the runtime bundle.

@@ -12,7 +12,14 @@ only within its scope. More specific directory rules govern their own subtree.
   defect. It must cite the rule and identify the change that broke it, including a deletion.
   It is non-blocking, even where these instructions list a higher severity for it. Omit what a
   configured linter already enforces for that code.
-- For `unified-kernel/` code, consult `unified-kernel/AGENTS.md` in `guidance` as relevant.
-  The native ABI defaults to `unified-kernel/rust-kernel-revision` in `pr`. Rust at PR head
-  can differ. Identify missing evidence if a conclusion depends on an unavailable pinned
-  definition.
+
+## Choosing the checks for a change
+
+Stay within the assigned review scope. Apply shared checks once. Use the Rust checks for
+Rust crates, including `ffi/`, and the Unified Kernel checks for `unified-kernel/`, including
+its C helpers. For mixed changes, follow the operation through both components. Apply each
+language's conventions only to that language.
+
+For Unified Kernel code, consult `unified-kernel/AGENTS.md` in `guidance`. The build defaults to
+`unified-kernel/rust-kernel-revision` in `pr`. Rust at the PR head can describe a different
+ABI. If the pinned definition is unavailable, identify what you cannot verify.
