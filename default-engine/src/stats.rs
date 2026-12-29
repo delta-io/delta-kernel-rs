@@ -28,7 +28,7 @@ use delta_kernel::schema::{
 };
 use delta_kernel::{KernelError, KernelResult};
 
-/// Maximum prefix length for string statistics (Delta protocol requirement).
+/// Target prefix length for string statistics.
 const STRING_PREFIX_LENGTH: usize = 32;
 
 /// Maximum expansion when searching for a valid max truncation point.
@@ -69,35 +69,19 @@ fn truncate_min_string(s: &str) -> &str {
 /// This ensures correct data skipping behavior: any string starting with the truncated prefix
 /// will compare <= the truncated max + tie-breaker.
 ///
-/// Returns `Cow::Borrowed` if no truncation needed (avoiding allocation), `Cow::Owned` when
-/// truncation is performed, or `None` if the string is too long to truncate safely.
-fn truncate_max_string(s: &str) -> Option<Cow<'_, str>> {
+/// Returns the original value if no truncation is needed or no safe truncation point is found
+/// within [`STRING_EXPANSION_LIMIT`]. The latter preserves a valid upper bound, but can produce
+/// large statistics. Otherwise, returns an allocated truncated upper bound.
+fn truncate_max_string(s: &str) -> Cow<'_, str> {
     if s.len() <= STRING_PREFIX_LENGTH {
-        return Some(Cow::Borrowed(s));
+        return Cow::Borrowed(s);
     }
 
-    // Start at STRING_PREFIX_LENGTH chars
-    let char_indices: Vec<(usize, char)> =
-        s.char_indices().take(STRING_EXPANSION_LIMIT + 1).collect();
-
-    // A string can exceed 32 bytes and still fit in 32 chars. With fewer than 32 chars,
-    // the search below would be empty and we'd lose the exact max.
-    if char_indices.len() <= STRING_PREFIX_LENGTH {
-        return Some(Cow::Borrowed(s));
-    }
-
-    // We can expand up to STRING_EXPANSION_LIMIT chars looking for a valid truncation point
-    let max_chars = char_indices.len().min(STRING_EXPANSION_LIMIT);
-
-    // Start from STRING_PREFIX_LENGTH and look for a valid truncation point
-    for len in STRING_PREFIX_LENGTH..=max_chars {
-        if len >= char_indices.len() {
-            // Reached end of string - return original
-            return Some(Cow::Borrowed(s));
-        }
-
-        let (_, next_char) = char_indices[len];
-
+    for (truncation_byte_idx, next_char) in s
+        .char_indices()
+        .skip(STRING_PREFIX_LENGTH)
+        .take(STRING_EXPANSION_LIMIT - STRING_PREFIX_LENGTH + 1)
+    {
         // If the character being truncated is U+10FFFF (max Unicode code point), we cannot
         // use this position. The tie-breaker must be >= the truncated char, but nothing is
         // greater than U+10FFFF. Include it in the prefix and check the next character.
@@ -106,7 +90,6 @@ fn truncate_max_string(s: &str) -> Option<Cow<'_, str>> {
             continue;
         }
 
-        let truncation_byte_idx = char_indices[len].0;
         let truncated = &s[..truncation_byte_idx];
 
         // Choose tie-breaker based on the character being truncated
@@ -116,11 +99,11 @@ fn truncate_max_string(s: &str) -> Option<Cow<'_, str>> {
             UTF8_MAX_CHAR
         };
 
-        return Some(Cow::Owned(format!("{truncated}{tie_breaker}")));
+        return Cow::Owned(format!("{truncated}{tie_breaker}"));
     }
 
-    // Could not find a valid truncation point within expansion limit
-    None
+    // Either the string ended within the prefix or no safe truncation point was found.
+    Cow::Borrowed(s)
 }
 
 // ============================================================================
@@ -491,9 +474,9 @@ impl StatsAccumulator {
 /// - `maxValues`: nested struct with max values per column (null when all values are null)
 /// - `tightBounds`: always true for new file writes
 ///
-/// String min/max values are truncated to a 32-character prefix with appropriate tie-breaker
-/// characters for max values. See the `stats_schema` module documentation for the full stats
-/// value rules.
+/// String bounds normally use a 32-character prefix with a tie-breaker for the max. A max with
+/// no safe truncation point within the search limit retains the full value, which can make the
+/// resulting statistics large. See the `stats_schema` module documentation for the value rules.
 ///
 /// # Parameters
 ///
@@ -752,16 +735,9 @@ impl FileStatsAccumulator {
 ///
 /// Keep string bounds raw during merges and truncate them only in `finish()`.
 ///
-/// For example, let `m = "\u{10FFFF}".repeat(65)`. The max-string truncator returns a null upper
-/// bound for `m` because it's too long. Consider three batches:
-///
-/// 1. `[m]` retains `m` as its maximum.
-/// 2. Merging `["apple"]` still has maximum `m`, but truncating it would produce a null bound.
-/// 3. Merging `["banana"]` would then ignore that null and select `"banana"` as the maximum.
-///
-/// Since `m > "banana"`, this would underestimate the file's maximum and could incorrectly skip
-/// matching rows. Retaining `m` until `finish()` instead leaves the final maximum absent, which
-/// safely prevents data skipping from relying on an invalid upper bound.
+/// For example, if `p` is 32 `a`s, truncating `p + "b"` produces `p + "\x7F"`, which sorts
+/// after the raw value `p + "c"`. Truncating that bound again after merging produces a looser
+/// bound than reducing the raw values and truncating once.
 fn merge_raw_stats(left: &StructArray, right: &StructArray) -> KernelResult<StructArray> {
     // Equal batch schemas can hide different nested field names in the underlying arrays.
     if left.data_type() != right.data_type() {
@@ -797,7 +773,7 @@ fn reduce_stats(stats: &StructArray, truncate_stats: TruncateStats) -> KernelRes
     let reduce_minmax = |col: &ArrayRef, agg| -> KernelResult<ArrayRef> {
         let bound = match compute_leaf_agg(col, agg)? {
             Some(bound) if truncate_stats == TruncateStats::Yes => {
-                truncate_stats_bound(&bound, agg)?
+                Some(truncate_stats_bound(bound, agg)?)
             }
             bound => bound,
         };
@@ -882,31 +858,29 @@ fn reduce_bool_and_leaf(array: &ArrayRef) -> KernelResult<ArrayRef> {
 }
 
 /// Truncate a single-row min/max bound per Delta's string rules, passing non-string bounds through.
-///
-/// `None` when a max string has no representable truncated upper bound: no upper bound may be
-/// published in that case.
-fn truncate_stats_bound(bound: &ArrayRef, agg: Agg) -> KernelResult<Option<ArrayRef>> {
+fn truncate_stats_bound(bound: ArrayRef, agg: Agg) -> KernelResult<ArrayRef> {
     let s = match bound.data_type() {
         DataType::Utf8 => bound.as_string_opt::<i32>().and_then(|a| a.iter().next()),
         DataType::LargeUtf8 => bound.as_string_opt::<i64>().and_then(|a| a.iter().next()),
         DataType::Utf8View => bound.as_string_view_opt().and_then(|a| a.iter().next()),
-        _ => return Ok(Some(bound.clone())),
+        _ => return Ok(bound),
     };
     let s = s
         .flatten()
         .ok_or_else(|| KernelError::generic("expected a single non-null string stats bound"))?;
-    let Some(truncated) = (match agg {
-        Agg::Min => Some(Cow::Borrowed(truncate_min_string(s))),
+    let truncated = match agg {
+        Agg::Min => Cow::Borrowed(truncate_min_string(s)),
         Agg::Max => truncate_max_string(s),
-    }) else {
-        return Ok(None);
     };
+    if matches!(&truncated, Cow::Borrowed(value) if value.len() == s.len()) {
+        return Ok(bound);
+    }
     let v = Some(&*truncated);
-    Ok(Some(match bound.data_type() {
+    Ok(match bound.data_type() {
         DataType::LargeUtf8 => Arc::new(LargeStringArray::from(vec![v])) as ArrayRef,
         DataType::Utf8View => Arc::new(StringViewArray::from(vec![v])) as ArrayRef,
         _ => Arc::new(StringArray::from(vec![v])) as ArrayRef,
-    }))
+    })
 }
 
 fn is_interval_type(data_type: &KernelDataType) -> bool {
@@ -1344,76 +1318,57 @@ mod tests {
         assert_eq!(truncate_min_string(&s32_multibyte), s32_multibyte);
     }
 
-    #[test]
-    fn test_truncate_max_string() {
-        // Short string - no truncation, returns Cow::Borrowed
-        assert_eq!(truncate_max_string("hello").as_deref(), Some("hello"));
-
-        // Exactly 32 chars - no truncation
-        let s32 = "a".repeat(32);
-        assert_eq!(truncate_max_string(&s32).as_deref(), Some(s32.as_str()));
-
-        // At most 32 chars but more than 32 bytes - no truncation
-        let short_multibyte = "é".repeat(20);
-        assert_eq!(
-            truncate_max_string(&short_multibyte).as_deref(),
-            Some(short_multibyte.as_str())
-        );
-        let s32_multibyte = format!("{}é", "a".repeat(31));
-        assert_eq!(
-            truncate_max_string(&s32_multibyte).as_deref(),
-            Some(s32_multibyte.as_str())
-        );
-
-        // Just over the limit, replace the 33rd character with the tie-breaker.
-        let s33_multibyte = "é".repeat(33);
-        let expected = format!("{}\u{10FFFF}", "é".repeat(32));
-        assert_eq!(
-            truncate_max_string(&s33_multibyte).as_deref(),
-            Some(expected.as_str())
-        );
-
-        // Long ASCII string - truncated with 0x7F tie-breaker
-        // The 33rd char ('a') is < 0x7F, so we use 0x7F
-        let s50 = "a".repeat(50);
-        let expected = format!("{}\x7F", "a".repeat(32));
-        assert_eq!(
-            truncate_max_string(&s50).as_deref(),
-            Some(expected.as_str())
-        );
-
-        // Non-ASCII at truncation point - uses UTF8_MAX_CHAR
-        // 32 'a's then 'À' (which is >= 0x7F), so we use UTF8_MAX
-        let non_ascii = format!("{}À{}", "a".repeat(32), "b".repeat(20));
-        let expected = format!("{}\u{10FFFF}", "a".repeat(32));
-        assert_eq!(
-            truncate_max_string(&non_ascii).as_deref(),
-            Some(expected.as_str())
-        );
-
-        // U+10FFFF at truncation point - must skip past it
-        // 32 'a's then U+10FFFF then 'b' - we can't truncate at U+10FFFF (no tie-breaker > it)
-        // so we include U+10FFFF in prefix and use 'b' to determine tie-breaker
-        let with_max_char = format!("{}\u{10FFFF}b{}", "a".repeat(32), "c".repeat(10));
-        let expected = format!("{}\u{10FFFF}\x7F", "a".repeat(32)); // 'b' < 0x7F
-        assert_eq!(
-            truncate_max_string(&with_max_char).as_deref(),
-            Some(expected.as_str())
-        );
-
-        // Retain the final searchable position at the expansion limit.
-        let prefix = "a".repeat(STRING_PREFIX_LENGTH);
-        let max_chars = UTF8_MAX_CHAR.to_string().repeat(STRING_PREFIX_LENGTH);
-        let valid_at_limit = format!("{prefix}{max_chars}beyond");
-        let expected = format!("{prefix}{max_chars}{ASCII_MAX_CHAR}");
-        assert_eq!(
-            truncate_max_string(&valid_at_limit).as_deref(),
-            Some(expected.as_str())
-        );
-
-        // No bound exists when every searchable position is U+10FFFF.
-        let no_valid_bound = format!("{prefix}{max_chars}{UTF8_MAX_CHAR}");
-        assert_eq!(truncate_max_string(&no_valid_bound), None);
+    #[rstest::rstest]
+    #[case::empty(String::new(), String::new(), true)]
+    #[case::short("hello".to_string(), "hello".to_string(), true)]
+    #[case::exactly_32("a".repeat(32), "a".repeat(32), true)]
+    #[case::short_multibyte("é".repeat(20), "é".repeat(20), true)]
+    #[case::exactly_32_multibyte(
+        format!("{}é", "a".repeat(31)),
+        format!("{}é", "a".repeat(31)),
+        true
+    )]
+    #[case::just_over_32_multibyte(
+        "é".repeat(33),
+        format!("{}\u{10FFFF}", "é".repeat(32)),
+        false
+    )]
+    #[case::ascii("a".repeat(50), format!("{}\x7F", "a".repeat(32)), false)]
+    #[case::non_ascii_at_limit(
+        format!("{}À{}", "a".repeat(32), "b".repeat(20)),
+        format!("{}\u{10FFFF}", "a".repeat(32)),
+        false
+    )]
+    #[case::skip_max_codepoint(
+        format!("{}\u{10FFFF}b{}", "a".repeat(32), "c".repeat(10)),
+        format!("{}\u{10FFFF}\x7F", "a".repeat(32)),
+        false
+    )]
+    #[case::valid_at_expansion_limit(
+        format!("{}{}beyond", "a".repeat(32), "\u{10FFFF}".repeat(32)),
+        format!("{}{}\x7F", "a".repeat(32), "\u{10FFFF}".repeat(32)),
+        false
+    )]
+    #[case::maximum_at_expansion_limit(
+        format!("{}{}", "a".repeat(32), "\u{10FFFF}".repeat(33)),
+        format!("{}{}", "a".repeat(32), "\u{10FFFF}".repeat(33)),
+        true
+    )]
+    #[case::all_max_beyond_expansion_limit("\u{10FFFF}".repeat(200), "\u{10FFFF}".repeat(200), true)]
+    #[case::fallback_with_long_suffix(
+        format!("{}{}suffix", "a".repeat(32), "\u{10FFFF}".repeat(40)),
+        format!("{}{}suffix", "a".repeat(32), "\u{10FFFF}".repeat(40)),
+        true
+    )]
+    fn test_truncate_max_string(
+        #[case] value: String,
+        #[case] expected: String,
+        #[case] borrowed: bool,
+    ) {
+        let bound = truncate_max_string(&value);
+        assert_eq!(bound.as_ref(), expected);
+        assert!(bound.as_ref() >= value.as_str());
+        assert_eq!(matches!(bound, Cow::Borrowed(_)), borrowed);
     }
 
     #[test]
@@ -2375,11 +2330,12 @@ mod tests {
 
     // Every Arrow string type takes its own arm in `compute_leaf_agg`.
     #[rstest::rstest]
-    #[case::ascii("z".repeat(40))]
-    #[case::unicode("\u{6f22}".repeat(40))]
-    #[case::unrepresentable_max("\u{10FFFF}".repeat(65))]
+    #[case::ascii("z".repeat(40), format!("{}\x7F", "z".repeat(32)))]
+    #[case::unicode("\u{6f22}".repeat(40), format!("{}\u{10FFFF}", "\u{6f22}".repeat(32)))]
+    #[case::all_max("\u{10FFFF}".repeat(200), "\u{10FFFF}".repeat(200))]
     fn test_file_stats_accumulator_string_types_match_single_shot(
         #[case] long_max: String,
+        #[case] expected_max: String,
         #[values(DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View)] string_type: DataType,
         #[values(1, 2, 32)] repetitions: usize,
     ) {
@@ -2419,10 +2375,15 @@ mod tests {
         let whole = mk([rg1, rg2].concat().repeat(repetitions));
         let single = collect_stats(&whole, &[column_name!("t")]).unwrap();
 
+        let merged_json = to_json(&merged).unwrap();
+        let merged_json = merged_json.as_string::<i32>().value(0);
         assert_eq!(
-            to_json(&merged).unwrap().as_string::<i32>().value(0),
-            to_json(&single).unwrap().as_string::<i32>().value(0),
+            merged_json,
+            to_json(&single).unwrap().as_string::<i32>().value(0)
         );
+        let stats: serde_json::Value = serde_json::from_str(merged_json).unwrap();
+        assert_eq!(stats[MAX_VALUES]["t"].as_str(), Some(expected_max.as_str()));
+        assert!(expected_max.as_str() >= long_max.as_str());
     }
 
     #[rstest::rstest]

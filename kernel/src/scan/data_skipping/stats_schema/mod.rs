@@ -67,12 +67,10 @@ use crate::transforms::{SchemaTransform, transform_output_type};
 ///   max_y)` corner points, respectively, of the column's axis-aligned 2D bounding rectangle for
 ///   the file, expressed in the column's CRS. These coordinate bounds do not define scalar ordering
 ///   for Geometry values.
-/// - String min/max values must be truncated to a prefix no longer than 32 characters. For min
-///   values, simple prefix truncation is valid (the truncated value is always <= the original). For
-///   max values, a tie-breaker character must be appended after truncation to ensure the result is
-///   greater than or equal to all actual values: ASCII DEL (0x7F) when the truncated character is
-///   ASCII, or U+10FFFF otherwise. If a valid truncation point cannot be found within 64
-///   characters, the max value is omitted (returning `None`).
+/// - String bounds must compare below or equal to the minimum and above or equal to the maximum.
+///   The default engine normally keeps a 32-character prefix; for a truncated maximum it adds a
+///   tie-breaker, searching up to 64 characters if needed. If no safe truncation point is found, it
+///   keeps the full maximum, which can make statistics large.
 /// - Binary min/max values are not collected (Binary is not eligible for data skipping).
 /// - Boolean values are not eligible for min/max statistics but do have `nullCount`.
 ///
