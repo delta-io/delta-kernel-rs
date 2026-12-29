@@ -15,7 +15,7 @@ use crate::actions::{
 };
 use crate::metrics::events::LAST_CHECKPOINT_READ_SPAN;
 use crate::metrics::{LastCheckpointReadOutcome, SnapshotLoadMetricContext};
-use crate::path::{CheckpointInstance, ParsedLogPath};
+use crate::path::{CheckpointInstance, LogPathFileType, ParsedLogPath};
 use crate::schema::SchemaRef;
 use crate::{FileMeta, KernelError, KernelResult, StorageHandler, Version};
 
@@ -323,6 +323,20 @@ impl LastCheckpointHint {
         self.amt_checkpoint
             .as_ref()
             .map(|amt| amt.manifest_commit_version)
+    }
+
+    /// Classic checkpoints can be replaced at the same path. Replay cannot trust their
+    /// embedded actions, so avoid keeping a second copy of table metadata on the snapshot.
+    pub(crate) fn for_snapshot(mut self, parts: &[ParsedLogPath]) -> Self {
+        if let [root] = parts
+            && root.file_type == LogPathFileType::ClassicCheckpoint
+            && let Some(v2) = &mut self.v2_checkpoint
+            && v2.path == root.filename
+        {
+            v2.sidecar_files = None;
+            v2.non_file_actions = None;
+        }
+        self
     }
 
     /// Whether this hint describes the checkpoint a log segment selected, given that segment's
