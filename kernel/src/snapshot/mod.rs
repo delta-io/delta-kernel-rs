@@ -2145,7 +2145,7 @@ impl Snapshot {
             _ => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
         };
 
-        let info = match write_result {
+        let mut info = match write_result {
             Ok(info) => info,
             Err(KernelError::FileAlreadyExists(_)) => {
                 // NOTE: Per write_parquet_file's documentation, it should silently overwrite
@@ -2186,9 +2186,10 @@ impl Snapshot {
                 SelectedCheckpointType::V2
             }
         };
+        let hint = info.last_checkpoint_stats.take_hint(self.version())?;
         let new_log_segment = self
             .log_segment
-            .try_new_with_checkpoint(checkpoint_log_path)?;
+            .try_new_with_checkpoint(checkpoint_log_path, Some(hint))?;
         // Carry only an at-version CRC forward: the checkpoint drops the commits below it, so a
         // stale base could no longer be advanced over them.
         let mut new_snapshot = Snapshot::new_with_crc(
@@ -2717,9 +2718,12 @@ mod tests {
         let engine = engine_with_published_commits();
         let segment = source
             .log_segment()
-            .try_new_with_checkpoint(create_log_path(
-                "memory:///publication/_delta_log/00000000000000000002.checkpoint.parquet",
-            ))
+            .try_new_with_checkpoint(
+                create_log_path(
+                    "memory:///publication/_delta_log/00000000000000000002.checkpoint.parquet",
+                ),
+                None,
+            )
             .unwrap();
         let source = Arc::new(
             Snapshot::new_with_crc(

@@ -185,6 +185,25 @@ pub struct LastCheckpointHintStats {
 }
 
 impl LastCheckpointHintStats {
+    /// Move the V2 hint into the new snapshot. Inline writers publish only the totals
+    /// through the JSON handler, so reconstruct those same fields from the write.
+    pub(crate) fn take_hint(&mut self, version: Version) -> KernelResult<LastCheckpointHint> {
+        if let Some(hint) = self.hint.take() {
+            return Ok(hint);
+        }
+        LastCheckpointHint::from_parts(
+            version,
+            self.num_actions,
+            None, /* parts */
+            Some(self.size_in_bytes),
+            Some(self.num_of_add_files),
+            None, /* checkpoint_schema */
+            None, /* checksum */
+            None, /* tags */
+            None, /* v2_checkpoint */
+        )
+    }
+
     /// Constructs a `LastCheckpointHintStats` from the fully-exhausted reconciliation state.
     ///
     /// # Parameters
