@@ -315,8 +315,9 @@ fn json_field<T: Serialize + ?Sized>(value: &T) -> Option<String> {
         .ok()
 }
 
-// Kernel emits and decodes this private tuple in the same process through tracing. It is
-// never persisted. The hint supplies the Add count, so only the Remove count needs a new field.
+// Kernel emits and decodes this tuple in the same process through tracing. Keeping it
+// private avoids a public serialization format for CheckpointInfo. The hint supplies the
+// Add count and the last element stores the Remove count.
 #[cfg(any(feature = "declarative-plans", test))]
 pub(super) fn checkpoint_info_json(info: &CheckpointInfo) -> Option<String> {
     let sidecars: Vec<_> = info
@@ -432,6 +433,7 @@ mod tests {
 
     use super::checkpoint_info_from_json;
     use crate::schema::schema_ref;
+    use crate::unit_test_utils::assert_result_error_with_message;
 
     #[test]
     fn checkpoint_info_rejects_overflowing_sidecar_sizes() {
@@ -439,10 +441,9 @@ mod tests {
         let value = json!([
             true, schema_ref! {}, [sidecar, sidecar], 0, {"version": 0, "size": 2}, null
         ]);
-        let error = checkpoint_info_from_json(&value.to_string()).unwrap_err();
-        assert!(
-            error.to_string().contains("Sidecar sizes overflow"),
-            "{error}"
+        assert_result_error_with_message(
+            checkpoint_info_from_json(&value.to_string()),
+            "Sidecar sizes overflow",
         );
     }
 }

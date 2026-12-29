@@ -594,7 +594,7 @@ mod tests {
                         info: resolved.then(|| {
                             checkpoint_info(
                                 schema_ref! { nullable "private_schema_field": STRING },
-                                None,
+                                /* counts */ None,
                             )
                         }),
                     }),
@@ -753,7 +753,10 @@ mod tests {
             num_plan_nodes: 3,
             checkpoint: with_checkpoint.then(|| CheckpointMetrics {
                 version: 0,
-                info: Some(checkpoint_info(leaf_schema, Some((7, 3)))),
+                info: Some(checkpoint_info(
+                    leaf_schema,
+                    Some((7 /* adds */, 3 /* removes */)),
+                )),
                 source: Some(CheckpointSource::Resolved),
                 root_footer_calls: 2,
                 sidecar_footer_calls: 3,
