@@ -587,6 +587,7 @@ mod tests {
             TableData {
                 max_ratified_version: latest_version.unwrap_or(0),
                 catalog_commits: commits,
+                ..Default::default()
             },
         );
         let mut response = client
@@ -860,6 +861,7 @@ mod tests {
                     .into_iter()
                     .filter(|commit| commit.version > published_through as i64)
                     .collect(),
+                ..Default::default()
             },
         );
         // Versions newer than the catalog read are outside the pinned history.

@@ -71,6 +71,7 @@ async fn setup() -> Result<TestSetup, TestError> {
                     1749830881779,
                 ),
             ],
+            ..Default::default()
         },
     );
 
@@ -248,6 +249,7 @@ async fn test_snapshot_from_catalog_response_with_published_commits(
         TableData {
             max_ratified_version: 2,
             catalog_commits,
+            ..Default::default()
         },
     );
 
