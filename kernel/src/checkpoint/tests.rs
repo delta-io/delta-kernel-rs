@@ -1151,10 +1151,19 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
     );
 
     let reloaded_snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
-    assert_eq!(
-        reloaded_snapshot.last_checkpoint_hint(),
-        Some(last_checkpoint_hint)
-    );
+    // Hint equality excludes cached statistics, so compare those separately.
+    let sidecar_stats = |snapshot: &Snapshot| {
+        let last_checkpoint_hint = snapshot.last_checkpoint_hint().unwrap();
+        (
+            last_checkpoint_hint.num_sidecars(),
+            last_checkpoint_hint.num_remove_files(),
+            last_checkpoint_hint.average_file_actions_per_sidecar(),
+            last_checkpoint_hint.sidecar_size_in_bytes(),
+            last_checkpoint_hint.oldest_sidecar_modification_time(),
+        )
+    };
+    let expected = sidecar_stats(&checkpointed_snapshot);
+    assert_eq!(sidecar_stats(&reloaded_snapshot), expected);
     for snapshot in [&checkpointed_snapshot, &reloaded_snapshot] {
         let segment = snapshot.log_segment();
         assert_eq!(segment.checkpoint_hint(), Some(last_checkpoint_hint));
@@ -1173,6 +1182,7 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
     let snapshot_after_commit =
         Snapshot::builder_from(checkpointed_snapshot.clone()).build(&engine)?;
     assert_eq!(snapshot_after_commit.version(), next_version);
+    assert_eq!(sidecar_stats(&snapshot_after_commit), expected);
     assert_eq!(
         snapshot_after_commit.last_checkpoint_hint(),
         Some(last_checkpoint_hint)
