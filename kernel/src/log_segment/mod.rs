@@ -879,8 +879,11 @@ impl LogSegment {
     ///
     /// If the existing `latest_crc_file` is older than the new checkpoint version, it is
     /// cleared to preserve the `LogSegmentFiles` invariant that `latest_crc_file.version >=
-    /// checkpoint version`. Only a newer hint is retained so subsequent writes cannot
-    /// move `_last_checkpoint` backwards.
+    /// checkpoint version`.
+    ///
+    /// The segment retains a newer hint it has already observed so subsequent writes skip
+    /// updating `_last_checkpoint` with an older version. A writer can still overwrite a
+    /// newer hint it has never seen.
     pub(crate) fn try_new_with_checkpoint(&self, checkpoint: ParsedLogPath) -> KernelResult<Self> {
         require!(
             matches!(

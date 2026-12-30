@@ -137,8 +137,12 @@ impl<'a> SnapshotReader<'a> {
     /// `LastCheckpointReadCompleted` event used during snapshot discovery.
     ///
     /// Returns `None` for a missing, invalid, or mismatched hint, including when another
-    /// writer has advanced it. Storage and cancellation errors propagate. The statistics
-    /// are estimates for scheduling and cannot establish whether reuse is safe.
+    /// writer has advanced it. Storage and cancellation errors propagate.
+    ///
+    /// Two writers can use the same classic filename at the same version with different
+    /// sidecar layouts. A matching hint can therefore report a different `size` or
+    /// `sizeInBytes` from the checkpoint on disk. Use these estimates for scheduling only.
+    /// They cannot establish whether sidecar reuse is safe.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn get_last_checkpoint_hint(
