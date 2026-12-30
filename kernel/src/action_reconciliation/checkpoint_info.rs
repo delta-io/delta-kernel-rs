@@ -1107,7 +1107,7 @@ mod tests {
         let derived = resolved.last_checkpoint();
 
         // Then: a valid hint wins; otherwise the tag is used, and serialized checksums are dropped.
-        assert_eq!(derived.num_of_add_files(), expected);
+        assert_eq!(derived.raw_num_add_files(), expected);
         assert_eq!(derived.checksum(), None);
         assert_eq!(
             derived.v2_checkpoint().unwrap().non_file_actions(),
@@ -1631,7 +1631,7 @@ mod tests {
 
         // Then: valid tags supply counts and schema; malformed tags fall back to the footer.
         assert_eq!(
-            info.last_checkpoint().num_of_add_files(),
+            info.last_checkpoint().raw_num_add_files(),
             (!malformed_tags).then_some(123)
         );
         assert_eq!(info.last_checkpoint().size(), -1);

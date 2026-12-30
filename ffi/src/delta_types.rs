@@ -552,7 +552,7 @@ impl<'a> CheckpointBacking<'a> {
             size: self.source.size(),
             parts: self.source.parts().map(|parts| parts as u64).into(),
             size_in_bytes: self.source.size_in_bytes().into(),
-            num_of_add_files: self.source.num_of_add_files().into(),
+            num_of_add_files: self.source.raw_num_add_files().into(),
             checkpoint_schema: self
                 .schema
                 .as_deref()
