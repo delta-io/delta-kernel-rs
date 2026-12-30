@@ -21,6 +21,11 @@ mutability and `Itertools` imports. Test the rules with
 `ast-grep test -c tools/ast-grep/review-config.yml --skip-snapshot-tests` and check collection
 fix snapshots with `ast-grep test -c tools/ast-grep/review-config.yml -f '^collect-'`.
 
+Use rust-analyzer code actions directly in the editor for guards, matches and bindings. For
+multiline tuples, struct literals and calls, try **Extract into variable** on a subexpression.
+Check evaluation order, drop scopes, name captures and exhaustiveness. Verify imports and types
+with Cargo and confirm line savings after rustfmt before suggesting a shorter form.
+
 ## Review Style
 
 Be direct, precise and collegial. Explain the reason for subtle feedback. Clarify assumptions
