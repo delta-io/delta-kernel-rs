@@ -816,7 +816,8 @@ impl Snapshot {
 
     /// Borrows the selected checkpoint's scheduling hint without performing I/O.
     ///
-    /// Returns `None` if no hint matches or its root size conflicts with the listed file.
+    /// Returns `None` if no hint matches or `v2Checkpoint.sizeInBytes` conflicts with the
+    /// listed file. The top-level size includes sidecars and is never used as a root size.
     /// Individual statistics can be missing when a writer omits a field or Kernel drops
     /// an oversized list. A classic root can be replaced, so this hint cannot prove reuse
     /// is safe.
@@ -4417,6 +4418,24 @@ mod tests {
         let mut new_log_segment = baseline.log_segment().clone();
         mutate(&mut new_log_segment.listed, &new_log_segment.log_root);
         Snapshot::new(new_log_segment, baseline.table_configuration().clone()).unwrap()
+    }
+
+    #[test]
+    fn scheduling_does_not_compare_v1_totals_with_root_size() {
+        let table = TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(1).with_checkpoint_at([1]))
+            .build()
+            .unwrap();
+        let engine = SyncEngine::new_with_store(table.store().clone());
+        let snapshot = Snapshot::builder_for(table.table_root())
+            .build(&engine)
+            .unwrap();
+        let conflicting = snapshot_with_extra_files(&snapshot, |files, _| {
+            files.checkpoint_parts[0].location.size += 1;
+        });
+        let last_checkpoint_hint = conflicting.last_checkpoint_hint().unwrap();
+        assert!(last_checkpoint_hint.v2_checkpoint.is_none());
+        assert!(last_checkpoint_hint.size_in_bytes.is_some());
     }
 
     #[test]

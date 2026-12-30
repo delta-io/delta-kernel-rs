@@ -1959,8 +1959,14 @@ mod tests {
         v2_checkpoint.size_in_bytes = Some(0);
         v2_checkpoint.modification_time = Some(0);
         v2_checkpoint.sidecar_files = None;
-        *metadata_mut(&mut last_checkpoint_hint) =
-            CheckpointMetadata::with_sidecar_tags(5, 5, 35, 12588, None /* schema_json */).unwrap();
+        *metadata_mut(&mut last_checkpoint_hint) = CheckpointMetadata::with_sidecar_tags(
+            5,     /* version */
+            5,     /* num_adds */
+            35,    /* num_removes */
+            12588, /* size_in_bytes */
+            None,  /* schema_json */
+        )
+        .unwrap();
         last_checkpoint_hint
     }
 
@@ -1994,16 +2000,25 @@ mod tests {
 
     #[rstest]
     fn inline_removes_are_unknown(#[values(false, true)] empty_list: bool) {
+        // GIVEN: All file actions are inline, so the sidecar tags report zero actions.
         let mut last_checkpoint_hint = classic_sidecar_hint();
         last_checkpoint_hint.size = 4; // Three non-file actions and one inline Remove.
         last_checkpoint_hint.num_of_add_files = Some(0);
-        *metadata_mut(&mut last_checkpoint_hint) =
-            CheckpointMetadata::with_sidecar_tags(5, 0, 0, 0, None /* schema_json */).unwrap();
+        *metadata_mut(&mut last_checkpoint_hint) = CheckpointMetadata::with_sidecar_tags(
+            5,    /* version */
+            0,    /* num_adds */
+            0,    /* num_removes */
+            0,    /* size_in_bytes */
+            None, /* schema_json */
+        )
+        .unwrap();
+        // WHEN: The writer omits the references or supplies an empty list.
         last_checkpoint_hint
             .v2_checkpoint
             .as_mut()
             .unwrap()
             .sidecar_files = empty_list.then(Vec::new);
+        // THEN: Neither case establishes how many inline Removes exist.
         assert_eq!(last_checkpoint_hint.num_remove_files(), None);
         assert_eq!(
             last_checkpoint_hint.average_file_actions_per_sidecar(),
@@ -2011,45 +2026,87 @@ mod tests {
         );
     }
 
-    #[test]
-    fn inconsistent_counts_and_stale_tags_are_ignored() {
+    #[rstest]
+    #[case::conflicting_add_counts(Some(6), "5")]
+    #[case::more_adds_than_actions(None, "41")]
+    fn inconsistent_counts_are_ignored(#[case] top_level: Option<i64>, #[case] tagged: &str) {
         let mut last_checkpoint_hint = classic_sidecar_hint();
-        last_checkpoint_hint.num_of_add_files = Some(6);
-        assert_eq!(last_checkpoint_hint.num_remove_files(), None);
-        last_checkpoint_hint.num_of_add_files = None;
+        last_checkpoint_hint.num_of_add_files = top_level;
         metadata_mut(&mut last_checkpoint_hint)
             .tags
             .as_mut()
             .unwrap()
-            .insert(CHECKPOINT_NUM_ADD_FILES_TAG.into(), "41".into());
+            .insert(CHECKPOINT_NUM_ADD_FILES_TAG.into(), tagged.into());
         assert_eq!(last_checkpoint_hint.num_remove_files(), None);
+    }
+
+    #[test]
+    fn stale_tags_are_ignored() {
+        let mut last_checkpoint_hint = classic_sidecar_hint();
+        last_checkpoint_hint.num_of_add_files = None;
         metadata_mut(&mut last_checkpoint_hint).version -= 1;
         assert_eq!(last_checkpoint_hint.num_add_files(), None);
         assert_eq!(last_checkpoint_hint.num_sidecars(), None);
         assert_eq!(last_checkpoint_hint.sidecar_size_in_bytes(), None);
     }
 
-    #[test]
-    fn explicit_sidecars_without_non_file_actions() {
+    #[rstest]
+    fn explicit_sidecar_statistics_survive_list_removal(
+        #[values(false, true)] include_non_file_actions: bool,
+        #[values(false, true)] invalid_size: bool,
+    ) {
+        // GIVEN: Three sidecars whose sizes disagree with the optional aggregate tag.
         let mut last_checkpoint_hint = classic_sidecar_hint();
         let v2_checkpoint = last_checkpoint_hint.v2_checkpoint.as_mut().unwrap();
-        v2_checkpoint.non_file_actions = None;
-        v2_checkpoint.sidecar_files = Some(vec![
-            Sidecar::new("a".into(), 1, 20, None /* tags */),
-            Sidecar::new("b".into(), 2, 10, None /* tags */),
-            Sidecar::new("c".into(), 3, 30, None /* tags */),
-        ]);
-        assert_eq!(last_checkpoint_hint.num_sidecars(), Some(3));
-        assert_eq!(last_checkpoint_hint.num_add_files(), Some(5));
-        assert_eq!(last_checkpoint_hint.num_remove_files(), None);
-        assert_eq!(last_checkpoint_hint.sidecar_size_in_bytes(), Some(6));
-        assert_eq!(
-            last_checkpoint_hint.oldest_sidecar_modification_time(),
-            Some(10)
+        if !include_non_file_actions {
+            v2_checkpoint.non_file_actions = None;
+        }
+        let second_size = if invalid_size { -1 } else { 2 };
+        let sidecars = [("a", 1, 20), ("b", second_size, 10), ("c", 3, 30)];
+        v2_checkpoint.sidecar_files = Some(
+            sidecars
+                .into_iter()
+                .map(|(path, size_in_bytes, modification_time)| {
+                    Sidecar::new(
+                        path.into(),
+                        size_in_bytes,
+                        modification_time,
+                        None, /* tags */
+                    )
+                })
+                .collect(),
         );
-        let v2_checkpoint = last_checkpoint_hint.v2_checkpoint.as_mut().unwrap();
-        v2_checkpoint.sidecar_files.as_mut().unwrap()[1].size_in_bytes = -1;
-        assert_eq!(last_checkpoint_hint.sidecar_size_in_bytes(), None);
+
+        // WHEN: Snapshot creation drops the lists and a later refresh sees the same root.
+        let parts = [create_log_path(
+            "memory:///_delta_log/00000000000000000005.checkpoint.parquet",
+        )];
+        let retained = last_checkpoint_hint
+            .clone()
+            .drop_classic_action_lists(&parts);
+        let refreshed = retained.clone().drop_classic_action_lists(&parts);
+
+        // THEN: The paths are gone but the count, sum and oldest timestamp remain available.
+        assert_ne!(last_checkpoint_hint, retained);
+        let v2_checkpoint = retained.v2_checkpoint.as_ref().unwrap();
+        assert!(v2_checkpoint.non_file_actions.is_none() && v2_checkpoint.sidecar_files.is_none());
+        for snapshot_hint in [last_checkpoint_hint, retained, refreshed] {
+            assert_eq!(snapshot_hint.num_sidecars(), Some(3));
+            assert_eq!(snapshot_hint.num_add_files(), Some(5));
+            assert_eq!(
+                snapshot_hint.num_remove_files(),
+                include_non_file_actions.then_some(35)
+            );
+            assert_eq!(
+                snapshot_hint.average_file_actions_per_sidecar(),
+                include_non_file_actions.then_some(40.0 / 3.0)
+            );
+            assert_eq!(
+                snapshot_hint.sidecar_size_in_bytes(),
+                (!invalid_size).then_some(6)
+            );
+            assert_eq!(snapshot_hint.oldest_sidecar_modification_time(), Some(10));
+        }
     }
 
     #[rstest]
