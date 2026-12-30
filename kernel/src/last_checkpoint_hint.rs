@@ -559,6 +559,17 @@ impl LastCheckpointHint {
         log_root: &Url,
         metric_context: &SnapshotLoadMetricContext,
     ) -> KernelResult<Option<LastCheckpointHint>> {
+        let (hint, outcome) = Self::read_hint(storage, log_root)?;
+        record_read_outcome(outcome);
+        Ok(hint)
+    }
+
+    /// Read the same bounded hint for discovery and on-demand scheduling. Only the
+    /// discovery caller records the outcome on a snapshot load span.
+    pub(crate) fn read_hint(
+        storage: &dyn StorageHandler,
+        log_root: &Url,
+    ) -> KernelResult<(Option<Self>, LastCheckpointReadOutcome)> {
         let file_path = Self::path(log_root)?;
         match storage.read_small_file((file_path, None)) {
             Ok(data) => {
@@ -578,18 +589,17 @@ impl LastCheckpointHint {
                         }
                         true
                     });
-                record_read_outcome(if result.is_some() {
+                let outcome = if result.is_some() {
                     LastCheckpointReadOutcome::Success
                 } else {
                     LastCheckpointReadOutcome::Invalid
-                });
+                };
                 info!(hint = result.as_ref().map(|h| h.summary()));
-                Ok(result)
+                Ok((result, outcome))
             }
             Err(KernelError::FileNotFound(_)) => {
-                record_read_outcome(LastCheckpointReadOutcome::NotFound);
                 info!("_last_checkpoint file not found");
-                Ok(None)
+                Ok((None, LastCheckpointReadOutcome::NotFound))
             }
             Err(err) => Err(err),
         }

@@ -69,10 +69,10 @@ expose those internal processing counters.
 
 ## Completion outcomes
 
-`LastCheckpointReadCompleted` reports every `_last_checkpoint` read attempt with an outcome and
-elapsed time through storage access, parsing, and validation. Its outcome describes the hint read,
-not the enclosing snapshot build. `Success` means a parsed hint was retained; it does not guarantee
-that the caller can use the checkpoint it names. See the type's rustdoc for outcome semantics.
+`LastCheckpointReadCompleted` reports each `_last_checkpoint` read during snapshot discovery.
+It measures storage access, parsing, and validation. `Success` means the reader retained a parsed
+hint. The caller still checks whether it can use the checkpoint the hint names. On-demand reads
+for checkpoint scheduling do not emit this event. See the type's rustdoc for outcome semantics.
 
 The span records `outcome` explicitly. The error channel fills an unrecorded outcome with `Error`
 without overwriting an explicit classification. Malformed outcome labels decode to `Unknown` and

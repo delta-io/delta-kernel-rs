@@ -12,6 +12,7 @@ use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
 use crate::clustering::ClusteringColumnInfo;
 use crate::engine::CancellableEngine;
 use crate::expressions::ColumnName;
+use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_segment::DomainMetadataMap;
 use crate::{CancellationTokenRef, Engine, KernelResult};
 
@@ -127,6 +128,41 @@ impl<'a> SnapshotReader<'a> {
     pub fn with_correlation_id(mut self, id: impl Into<Arc<str>>) -> Self {
         self.correlation_id = Some(id.into()).filter(|id| !id.is_empty());
         self
+    }
+
+    /// Returns the stored `_last_checkpoint` hint for the selected checkpoint, if available.
+    ///
+    /// Each call reads the hint once when the snapshot has a selected checkpoint.
+    /// This read does not emit the `LastCheckpointReadCompleted` event used during
+    /// snapshot discovery.
+    ///
+    /// Returns `None` if the hint is missing, cannot be parsed, or names a different
+    /// checkpoint. Matching follows replay. For UUID checkpoints it compares the version
+    /// and filename, ignoring `sizeInBytes` and `parts`. Storage and cancellation errors
+    /// propagate.
+    ///
+    /// Two writers can use the same classic filename at the same version with different
+    /// sidecar layouts. A matching hint can therefore report a different `size` or
+    /// `sizeInBytes` from the checkpoint on disk. Use these estimates for scheduling only.
+    /// They cannot establish whether sidecar reuse is safe.
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn get_last_checkpoint_hint(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<Option<LastCheckpointHint>> {
+        self.read(engine, |snapshot, engine| {
+            let segment = snapshot.log_segment();
+            let checkpoint_parts = &segment.listed.checkpoint_parts;
+            if checkpoint_parts.is_empty() {
+                return Ok(None);
+            }
+            let (last_checkpoint_hint, _) = LastCheckpointHint::read_hint(
+                engine.storage_handler().as_ref(),
+                &segment.log_root,
+            )?;
+            Ok(last_checkpoint_hint.filter(|stored_hint| stored_hint.applies_to(checkpoint_parts)))
+        })
     }
 
     /// Sets the cancellation token for this reader's handler-backed reads.
