@@ -361,9 +361,8 @@ fn read_stats_parsed_output(
         };
         let probe_min = int_col(&min_values, probe)?;
         let probe_max = int_col(&max_values, probe)?;
-        for row in 0..batch.num_rows() {
-            min_max.push((probe_min.value(row), probe_max.value(row)));
-        }
+        min_max
+            .extend((0..batch.num_rows()).map(|row| (probe_min.value(row), probe_max.value(row))));
     }
     min_max.sort_unstable();
     Ok(StatsParsedOutput {

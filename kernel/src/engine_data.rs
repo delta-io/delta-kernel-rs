@@ -199,7 +199,6 @@ impl<'a> MapItem<'a> {
     }
 
     /// Iterates over non-null entries in storage order.
-    #[cfg(feature = "declarative-plans")]
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&'a str, &'a str)> + use<'a> {
         let (keys, values) = (self.keys, self.values);
         self.offsets
@@ -210,13 +209,10 @@ impl<'a> MapItem<'a> {
 
     pub fn materialize(&self) -> HashMap<String, String> {
         let mut ret = HashMap::with_capacity(self.offsets.len());
-        for idx in self.offsets.clone() {
-            if self.values.is_valid(idx) {
-                let key = self.keys.value(idx).to_string();
-                let value = self.values.value(idx).to_string();
-                ret.insert(key, value);
-            }
-        }
+        ret.extend(
+            self.entries()
+                .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        );
         ret
     }
 }

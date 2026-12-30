@@ -759,12 +759,10 @@ impl StagedDataCheck for PartitionValuesCheck {
             Predicate::is_null(partition_values()),
             Predicate::ne(partition_values().map_len(), lit(num_columns)),
         ];
-        for column in &self.columns {
-            mismatches.push(Predicate::not(Predicate::map_has_key(
-                partition_values(),
-                lit(column.as_str()),
-            )));
-        }
+        mismatches.extend(self.columns.iter().map(|column| {
+            let has_key = Predicate::map_has_key(partition_values(), lit(column.as_str()));
+            Predicate::not(has_key)
+        }));
         let is_add = Predicate::is_not_null(col!("add"));
         let has_mismatch = Predicate::or_from(mismatches);
         let is_failed = Predicate::and(is_add, has_mismatch);

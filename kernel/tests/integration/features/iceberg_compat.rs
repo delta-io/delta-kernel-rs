@@ -1096,13 +1096,10 @@ impl<'a> SchemaTransform<'a> for ExpectedFieldIdMap {
             // Each key is a relative path rooted at the field's physical name, e.g.
             // `<phys>.key`, `<phys>.key.element`. We translate it to its corresponding
             // `parquet_schema_path`.
-            for (physical_nested_path, value) in obj {
-                let Some(id) = value.as_i64() else { continue };
-                self.expected.insert(
-                    translate_nested_path(&field_parquet_schema_path, physical_nested_path),
-                    id,
-                );
-            }
+            self.expected.extend(obj.iter().filter_map(|(path, value)| {
+                let id = value.as_i64()?;
+                Some((translate_nested_path(&field_parquet_schema_path, path), id))
+            }));
         }
         self.recurse_into_struct_field(field);
         self.parquet_schema_path_stack.pop();
@@ -1231,9 +1228,8 @@ fn verify_scan_contents(
     let mut expected: Vec<(String, i32, bool)> = Vec::new();
     for random_seed in 0..4_i32 {
         for region in PARTITION_REGIONS {
-            for i in 0..ROWS_PER_PARTITION {
-                expected.push((region.to_string(), random_seed + i, i % 2 == 0));
-            }
+            let row = |i| (region.to_string(), random_seed + i, i % 2 == 0);
+            expected.extend((0..ROWS_PER_PARTITION).map(row));
         }
     }
     expected.sort();

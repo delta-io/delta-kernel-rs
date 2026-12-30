@@ -231,7 +231,7 @@ impl TableChangesScan {
         let dv_engine_ref = engine.clone();
 
         let table_root_copy = self.table_changes.table_root().clone();
-        let physical_predicate = self.physical_predicate().clone();
+        let physical_predicate = self.physical_predicate();
 
         let result = scan_files
             .map(move |scan_file| {

@@ -584,9 +584,7 @@ fn table_for_numbers(nums: Vec<u32>) -> Vec<String> {
     .into_iter()
     .map(String::from)
     .collect();
-    for num in nums.iter() {
-        res.push(format!("| {num}.{num}     | {num}      |"));
-    }
+    res.extend(nums.iter().map(|n| format!("| {n}.{n}     | {n}      |")));
     res.push("+---------+--------+".to_string());
     res
 }

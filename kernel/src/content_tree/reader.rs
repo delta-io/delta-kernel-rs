@@ -3954,9 +3954,8 @@ mod tests {
             let paths = add.column_by_name(PATH_NAME).unwrap().as_string::<i32>();
             let base_row_ids = add.column_by_name(BASE_ROW_ID_NAME).unwrap();
             let base_row_ids = base_row_ids.as_primitive::<Int64Type>();
-            for row in 0..batch.num_rows() {
-                adds.push((paths.value(row).to_string(), base_row_ids.value(row)));
-            }
+            let add_row = |i| (paths.value(i).to_string(), base_row_ids.value(i));
+            adds.extend((0..batch.num_rows()).map(add_row));
         }
         Ok(adds)
     }

@@ -1149,8 +1149,8 @@ impl From<&TableFeature> for TableFeature {
 
 /// Formats a slice of table features using Delta's standard serialization (camelCase).
 pub(crate) fn format_features(features: &[TableFeature]) -> String {
-    let feature_strings: Vec<&str> = features.iter().map(|f| f.as_ref()).collect_vec();
-    format!("[{}]", feature_strings.join(", "))
+    let names = features.iter().map(TableFeature::as_ref);
+    format!("[{}]", names.format(", "))
 }
 
 /// Extract the reader features enabled for `protocol`. For `min_reader_version == 3` returns the

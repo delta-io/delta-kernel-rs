@@ -222,9 +222,7 @@ fn decode_pfor(bytes: &mut Bytes, count: usize) -> KernelResult<Vec<u8>> {
             chunk[offset] |= high << b1; // exception supplies the high bits above b1
         }
 
-        for value in chunk {
-            values.push((value as u8).wrapping_add(min));
-        }
+        values.extend(chunk.into_iter().map(|v| (v as u8).wrapping_add(min)));
     }
     Ok(values)
 }
@@ -558,11 +556,9 @@ pub(crate) mod tests {
         let positions = [0u32, 255, 256, 0x12345, 40000, 0x1FFFF];
         let container_count = (*positions.iter().max().unwrap() as usize / 256) + 1;
         let mut by_container: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
-        for &p in &positions {
-            by_container
-                .entry(p as usize >> 8)
-                .or_default()
-                .push((p & 0xFF) as u8);
+        for &pos in &positions {
+            let (container, value) = split_position(pos);
+            by_container.entry(container).or_default().push(value);
         }
         let entries: Vec<(usize, Body)> = by_container
             .into_iter()

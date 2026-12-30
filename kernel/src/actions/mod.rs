@@ -1778,16 +1778,12 @@ impl CheckpointAction {
             checkpoint_action_union_element(METADATA_NAME, self.metadata.into())?,
         ];
         for txn in self.transactions {
-            elements.push(checkpoint_action_union_element(
-                SET_TRANSACTION_NAME,
-                txn.into(),
-            )?);
+            let element = checkpoint_action_union_element(SET_TRANSACTION_NAME, txn.into())?;
+            elements.push(element);
         }
         for dm in self.domain_metadata {
-            elements.push(checkpoint_action_union_element(
-                DOMAIN_METADATA_NAME,
-                dm.into(),
-            )?);
+            let element = checkpoint_action_union_element(DOMAIN_METADATA_NAME, dm.into())?;
+            elements.push(element);
         }
         for sidecar in self.txn_sidecars {
             let element = content_sidecar_element(SET_TRANSACTION_NAME, sidecar)?;

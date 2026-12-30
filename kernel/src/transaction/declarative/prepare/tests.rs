@@ -567,13 +567,11 @@ fn commits_deletion_vector_replacement(
         .scan_builder()
         .with_stats(StatsOptions::all_struct())
         .build()?;
-    let mut inputs = Vec::new();
-    for batch in scan.scan_metadata(&engine)? {
-        inputs.push(PlanBuilder::relation_source(retain_scan_files(
-            &executor, batch?,
-        )?));
-    }
-    let mut files = PlanBuilder::union_all(inputs)?;
+    let inputs = scan.scan_metadata(&engine)?.map(|batch| {
+        let retained = retain_scan_files(&executor, batch?)?;
+        Ok(PlanBuilder::relation_source(retained))
+    });
+    let mut files = PlanBuilder::union_all(inputs.collect::<Result<Vec<_>>>()?)?;
     if extended_stats {
         files = files.project_patch(|p| {
             p.drop("stats")

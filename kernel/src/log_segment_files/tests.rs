@@ -898,16 +898,7 @@ fn dense_multipart_checkpoint_files(
         .map(|v| (v, LogPathFileType::Commit, CommitSource::Filesystem))
         .collect();
     for version in (10..=end_version).filter(|v| v % 10 < 8) {
-        log_files.extend((1..=4).map(|part_num| {
-            (
-                version,
-                LogPathFileType::MultiPartCheckpoint {
-                    part_num,
-                    num_parts: 4,
-                },
-                CommitSource::Filesystem,
-            )
-        }));
+        log_files.extend(checkpoint_parts(version, 4));
     }
     log_files
 }
@@ -1596,32 +1587,27 @@ fn checkpoint_instance_orders_like_delta_spark() {
     assert!(uuid_a < uuid_b);
 }
 
+fn checkpoint_parts(
+    version: Version,
+    num_parts: u32,
+) -> impl Iterator<Item = (Version, LogPathFileType, CommitSource)> {
+    (1..=num_parts).map(move |part_num| {
+        let file_type = LogPathFileType::MultiPartCheckpoint {
+            part_num,
+            num_parts,
+        };
+        (version, file_type, CommitSource::Filesystem)
+    })
+}
+
 /// The reported failure: two writers checkpointed one version with different part counts.
 #[tokio::test]
 async fn two_complete_checkpoints_at_one_version_selects_more_parts() {
     let mut log_files: Vec<_> = (0..=6)
         .map(|v| (v, LogPathFileType::Commit, CommitSource::Filesystem))
         .collect();
-    for part_num in 1..=2 {
-        log_files.push((
-            4,
-            LogPathFileType::MultiPartCheckpoint {
-                part_num,
-                num_parts: 2,
-            },
-            CommitSource::Filesystem,
-        ));
-    }
-    for part_num in 1..=11 {
-        log_files.push((
-            4,
-            LogPathFileType::MultiPartCheckpoint {
-                part_num,
-                num_parts: 11,
-            },
-            CommitSource::Filesystem,
-        ));
-    }
+    log_files.extend(checkpoint_parts(4, 2));
+    log_files.extend(checkpoint_parts(4, 11));
     let (storage, log_root) = create_storage(log_files).await;
 
     let (commit_files, _, checkpoint_parts, _, _, _) =
@@ -1642,27 +1628,9 @@ async fn torn_higher_ranked_checkpoint_loses_to_complete_lower_ranked() {
     let mut log_files: Vec<_> = (0..=6)
         .map(|v| (v, LogPathFileType::Commit, CommitSource::Filesystem))
         .collect();
-    for part_num in 1..=2 {
-        log_files.push((
-            4,
-            LogPathFileType::MultiPartCheckpoint {
-                part_num,
-                num_parts: 2,
-            },
-            CommitSource::Filesystem,
-        ));
-    }
+    log_files.extend(checkpoint_parts(4, 2));
     // A writer got 3 of its 11 parts out before dying: outranks the 2-part group, unusable.
-    for part_num in 1..=3 {
-        log_files.push((
-            4,
-            LogPathFileType::MultiPartCheckpoint {
-                part_num,
-                num_parts: 11,
-            },
-            CommitSource::Filesystem,
-        ));
-    }
+    log_files.extend(checkpoint_parts(4, 11).take(3));
     let (storage, log_root) = create_storage(log_files).await;
 
     let (commit_files, _, checkpoint_parts, _, _, _) =
@@ -1688,16 +1656,7 @@ async fn torn_multipart_checkpoint_loses_to_classic_checkpoint() {
             CommitSource::Filesystem,
         ),
     ];
-    for part_num in 1..=2 {
-        log_files.push((
-            1,
-            LogPathFileType::MultiPartCheckpoint {
-                part_num,
-                num_parts: 3,
-            },
-            CommitSource::Filesystem,
-        ));
-    }
+    log_files.extend(checkpoint_parts(1, 3).take(2));
     let (storage, log_root) = create_storage(log_files).await;
 
     let (_, _, checkpoint_parts, _, _, _) =

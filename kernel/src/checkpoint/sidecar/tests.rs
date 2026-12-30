@@ -107,11 +107,9 @@ fn collect_string_column(batches: &[RecordBatch], path: &[&str]) -> Vec<String> 
             continue;
         };
         let string_col = leaf.as_string::<i32>();
-        for row in 0..string_col.len() {
-            if parent.is_valid(row) && string_col.is_valid(row) {
-                values.push(string_col.value(row).to_string());
-            }
-        }
+        let rows =
+            (0..string_col.len()).filter(|&row| parent.is_valid(row) && string_col.is_valid(row));
+        values.extend(rows.map(|row| string_col.value(row).to_string()));
     }
     values.sort();
     values
@@ -508,11 +506,9 @@ async fn test_generate_sidecars_stats_and_partition_values() -> Result<()> {
     let writer = snapshot.create_checkpoint_writer(&engine)?;
 
     let (data_iter, schema) = writer.sidecar_checkpoint_data(&engine, Default::default())?;
-    let mut all_batches = Vec::new();
-    for batch_result in data_iter {
-        let data = batch_result?.apply_selection_vector()?;
-        all_batches.push(data.try_into_record_batch()?);
-    }
+    let all_batches = data_iter
+        .map(|batch| batch?.apply_selection_vector()?.try_into_record_batch())
+        .collect::<KernelResult<Vec<_>>>()?;
 
     // Validate the checkpoint data schema
     let add_field = schema.field(ADD_NAME).expect("schema should have 'add'");

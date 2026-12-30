@@ -209,9 +209,7 @@ impl EngineData for ArrowEngineData {
         // - AwaitingGetter: leaf column that needs a getter extracted
         // - HasGetter: leaf column with getter successfully extracted (set during extraction)
         //
-        // This is used to guide our depth-first extraction. If the list contains any non-leaf,
-        // duplicate, or missing column references, the extracted column list will be too
-        // short (error out below).
+        // Extraction follows schema order. Resolve the getters in the visitor's order afterwards.
         let mut column_map = HashMap::with_capacity(leaf_columns.len() * 2);
 
         for (column, data_type) in leaf_columns.iter().zip(leaf_types.iter()) {
@@ -232,24 +230,16 @@ impl EngineData for ArrowEngineData {
         // Extract all columns, transitioning AwaitingGetter -> HasGetter
         Self::extract_columns(&mut vec![], &mut column_map, &self.data)?;
 
-        // Extract getters in the requested column order, verifying state transitions
         let mut getters = Vec::with_capacity(leaf_columns.len());
-        for column in leaf_columns {
+        leaf_columns.iter().try_for_each(|column| {
             let Some(ColumnState::HasGetter(getter)) = column_map.get(column.as_ref()) else {
                 return Err(KernelError::MissingColumn(format!(
                     "Column {column} not found in the data"
                 )));
             };
             getters.push(*getter);
-        }
-
-        if getters.len() != leaf_columns.len() {
-            return Err(KernelError::MissingColumn(format!(
-                "Visitor expected {} leaf columns, but only {} were found in the data",
-                leaf_columns.len(),
-                getters.len()
-            )));
-        }
+            Ok(())
+        })?;
         visitor.visit(self.len(), &getters)
     }
 
@@ -571,6 +561,7 @@ impl ArrowEngineData {
 mod tests {
     use std::sync::{Arc, LazyLock};
 
+    use itertools::Itertools;
     use rstest::rstest;
 
     use super::{ArrowEngineData, extract_record_batch};
@@ -951,6 +942,30 @@ mod tests {
         Ok(())
     }
 
+    struct BinaryVisitor {
+        values: Vec<Option<Vec<u8>>>,
+    }
+
+    impl RowVisitor for BinaryVisitor {
+        fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+            static NAMES: LazyLock<Vec<ColumnName>> = LazyLock::new(|| vec![column_name!("data")]);
+            static TYPES: LazyLock<Vec<DataType>> = LazyLock::new(|| vec![DataType::BINARY]);
+            (&NAMES, &TYPES)
+        }
+
+        fn visit<'a>(
+            &mut self,
+            row_count: usize,
+            getters: &[&'a dyn GetData<'a>],
+        ) -> KernelResult<()> {
+            assert_eq!(getters.len(), 1);
+            (0..row_count)
+                .map(|i| getters[0].get_binary(i, "data"))
+                .map_ok(|value| value.map(ToOwned::to_owned))
+                .process_results(|values| self.values.extend(values))
+        }
+    }
+
     #[test]
     fn test_binary_column_extraction() -> KernelResult<()> {
         // Create a RecordBatch with binary data
@@ -972,36 +987,6 @@ mod tests {
         let arrow_data = ArrowEngineData::new(batch);
 
         // Create a visitor to extract binary data
-        struct BinaryVisitor {
-            values: Vec<Option<Vec<u8>>>,
-        }
-
-        impl RowVisitor for BinaryVisitor {
-            fn selected_column_names_and_types(
-                &self,
-            ) -> (&'static [ColumnName], &'static [DataType]) {
-                static NAMES: LazyLock<Vec<ColumnName>> =
-                    LazyLock::new(|| vec![column_name!("data")]);
-                static TYPES: LazyLock<Vec<DataType>> = LazyLock::new(|| vec![DataType::BINARY]);
-                (&NAMES, &TYPES)
-            }
-
-            fn visit<'a>(
-                &mut self,
-                row_count: usize,
-                getters: &[&'a dyn GetData<'a>],
-            ) -> KernelResult<()> {
-                assert_eq!(getters.len(), 1);
-                let getter = getters[0];
-
-                for i in 0..row_count {
-                    self.values
-                        .push(getter.get_binary(i, "data")?.map(|b| b.to_vec()));
-                }
-                Ok(())
-            }
-        }
-
         let mut visitor = BinaryVisitor { values: vec![] };
         arrow_data.visit_rows(&[column_name!("data")], &mut visitor)?;
 
@@ -1034,36 +1019,6 @@ mod tests {
         let arrow_data = ArrowEngineData::new(batch);
 
         // Create a visitor that tries to extract binary data from an int column
-        struct BinaryVisitor {
-            values: Vec<Option<Vec<u8>>>,
-        }
-
-        impl RowVisitor for BinaryVisitor {
-            fn selected_column_names_and_types(
-                &self,
-            ) -> (&'static [ColumnName], &'static [DataType]) {
-                static NAMES: LazyLock<Vec<ColumnName>> =
-                    LazyLock::new(|| vec![column_name!("data")]);
-                static TYPES: LazyLock<Vec<DataType>> = LazyLock::new(|| vec![DataType::BINARY]);
-                (&NAMES, &TYPES)
-            }
-
-            fn visit<'a>(
-                &mut self,
-                row_count: usize,
-                getters: &[&'a dyn GetData<'a>],
-            ) -> KernelResult<()> {
-                assert_eq!(getters.len(), 1);
-                let getter = getters[0];
-
-                for i in 0..row_count {
-                    self.values
-                        .push(getter.get_binary(i, "data")?.map(|b| b.to_vec()));
-                }
-                Ok(())
-            }
-        }
-
         let mut visitor = BinaryVisitor { values: vec![] };
         let result = arrow_data.visit_rows(&[column_name!("data")], &mut visitor);
 
@@ -1146,9 +1101,16 @@ mod tests {
         }
 
         let mut visitor = Visitor { values: vec![] };
-        ArrowEngineData::new(batch).visit_rows(&REQUESTED_COLUMNS, &mut visitor)?;
+        let data = ArrowEngineData::new(batch);
+        let mut missing = REQUESTED_COLUMNS.clone();
+        missing[1] = column_name!("z");
+        missing[2] = column_name!("a");
+        let result = data.visit_rows(&missing, &mut visitor);
+        assert_result_error_with_message(result, "Column z not found in the data");
+        assert!(visitor.values.is_empty());
 
         // Verify values match requested order, not schema order
+        data.visit_rows(&REQUESTED_COLUMNS, &mut visitor)?;
         assert_eq!(visitor.values, vec![(1000, 10, 100, 1), (2000, 20, 200, 2)]);
         Ok(())
     }
@@ -1767,11 +1729,10 @@ mod tests {
                 row_count: usize,
                 getters: &[&'a dyn GetData<'a>],
             ) -> KernelResult<()> {
-                for i in 0..row_count {
-                    self.values
-                        .push(getters[0].get_str(i, "name")?.map(|s| s.to_string()));
-                }
-                Ok(())
+                (0..row_count)
+                    .map(|i| getters[0].get_str(i, "name"))
+                    .map_ok(|value| value.map(ToOwned::to_owned))
+                    .process_results(|values| self.values.extend(values))
             }
         }
 
@@ -1801,32 +1762,7 @@ mod tests {
         )?;
         let arrow_data = ArrowEngineData::new(batch);
 
-        struct Visitor {
-            values: Vec<Option<Vec<u8>>>,
-        }
-        impl RowVisitor for Visitor {
-            fn selected_column_names_and_types(
-                &self,
-            ) -> (&'static [ColumnName], &'static [DataType]) {
-                static NAMES: LazyLock<Vec<ColumnName>> =
-                    LazyLock::new(|| vec![column_name!("data")]);
-                static TYPES: &[DataType] = &[DataType::BINARY];
-                (&NAMES, TYPES)
-            }
-            fn visit<'a>(
-                &mut self,
-                row_count: usize,
-                getters: &[&'a dyn GetData<'a>],
-            ) -> KernelResult<()> {
-                for i in 0..row_count {
-                    self.values
-                        .push(getters[0].get_binary(i, "data")?.map(|b| b.to_vec()));
-                }
-                Ok(())
-            }
-        }
-
-        let mut visitor = Visitor { values: vec![] };
+        let mut visitor = BinaryVisitor { values: vec![] };
         arrow_data.visit_rows(&[column_name!("data")], &mut visitor)?;
         assert_eq!(
             visitor.values,
@@ -2070,10 +2006,9 @@ mod tests {
             row_count: usize,
             getters: &[&'a dyn GetData<'a>],
         ) -> KernelResult<()> {
-            for i in 0..row_count {
-                self.collected.push(getters[0].get_int(i, "leaf")?);
-            }
-            Ok(())
+            (0..row_count)
+                .map(|i| getters[0].get_int(i, "leaf"))
+                .process_results(|values| self.collected.extend(values))
         }
     }
 

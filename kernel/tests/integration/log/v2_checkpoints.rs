@@ -8,7 +8,7 @@ use delta_kernel::arrow::array::{
     StructArray,
 };
 use delta_kernel::arrow::datatypes::{
-    DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
+    DataType as ArrowDataType, Field as ArrowField, Int64Type, Schema as ArrowSchema,
 };
 use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use delta_kernel::committer::FileSystemCommitter;
@@ -684,43 +684,27 @@ async fn test_v2_checkpoint_partition_values_parsed_and_stats(
 
         let num_records_col = stats_parsed
             .column_by_name(NUM_RECORDS)
-            .expect("stats_parsed should have numRecords");
-        for &row in &add_rows {
-            all_record_counts.push(
-                num_records_col
-                    .as_primitive::<delta_kernel::arrow::datatypes::Int64Type>()
-                    .value(row),
-            );
-        }
+            .expect("stats_parsed should have numRecords")
+            .as_primitive::<Int64Type>();
+        all_record_counts.extend(add_rows.iter().map(|&row| num_records_col.value(row)));
 
         let min_id_col = get_struct_column_from_struct_array(stats_parsed, MIN_VALUES)
             .column_by_name("id")
-            .expect("minValues should have id");
-        for &row in &add_rows {
-            all_min_ids.push(
-                min_id_col
-                    .as_primitive::<delta_kernel::arrow::datatypes::Int64Type>()
-                    .value(row),
-            );
-        }
+            .expect("minValues should have id")
+            .as_primitive::<Int64Type>();
+        all_min_ids.extend(add_rows.iter().map(|&row| min_id_col.value(row)));
 
         let max_id_col = get_struct_column_from_struct_array(stats_parsed, MAX_VALUES)
             .column_by_name("id")
-            .expect("maxValues should have id");
-        for &row in &add_rows {
-            all_max_ids.push(
-                max_id_col
-                    .as_primitive::<delta_kernel::arrow::datatypes::Int64Type>()
-                    .value(row),
-            );
-        }
+            .expect("maxValues should have id")
+            .as_primitive::<Int64Type>();
+        all_max_ids.extend(add_rows.iter().map(|&row| max_id_col.value(row)));
 
-        let part_key_col = get_struct_column_from_struct_array(add_col, "partitionValues_parsed")
+        let parts = get_struct_column_from_struct_array(add_col, "partitionValues_parsed")
             .column_by_name("part_key")
-            .expect("partitionValues_parsed should have part_key field");
-        for &row in &add_rows {
-            all_part_values.push(part_key_col.as_string::<i32>().value(row).to_string());
-        }
+            .expect("partitionValues_parsed should have part_key field")
+            .as_string::<i32>();
+        all_part_values.extend(add_rows.iter().map(|&row| parts.value(row).to_owned()));
     }
 
     all_record_counts.sort();

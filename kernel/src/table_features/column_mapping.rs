@@ -822,8 +822,7 @@ impl<'a> SchemaTransform<'a> for MaxColumnId {
             .metadata()
             .get(ColumnMetadataKey::ColumnMappingNestedIds.as_ref())
         {
-            for v in obj.values() {
-                let Some(n) = v.as_i64() else { continue };
+            if let Some(n) = obj.values().filter_map(serde_json::Value::as_i64).max() {
                 self.observe(n);
             }
             // A `file` held in an Array/Map slot reserves the ids after the slot's id.
@@ -1892,21 +1891,19 @@ mod tests {
             UNANNOTATED_FIELD_NAMES[0],
             DataType::STRING,
         )];
-        for (i, id) in preserved_ids.iter().enumerate() {
+        fields.extend(preserved_ids.iter().enumerate().map(|(i, id)| {
             let name = format!("preserved_{i}");
-            fields.push(
-                StructField::not_null(&name, DataType::INTEGER).add_metadata([
-                    (
-                        ColumnMetadataKey::ColumnMappingId.as_ref(),
-                        MetadataValue::Number(*id),
-                    ),
-                    (
-                        ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
-                        MetadataValue::String(format!("p-{name}")),
-                    ),
-                ]),
-            );
-        }
+            StructField::not_null(&name, DataType::INTEGER).add_metadata([
+                (
+                    ColumnMetadataKey::ColumnMappingId.as_ref(),
+                    MetadataValue::Number(*id),
+                ),
+                (
+                    ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                    MetadataValue::String(format!("p-{name}")),
+                ),
+            ])
+        }));
         fields.extend(
             UNANNOTATED_FIELD_NAMES[1..]
                 .iter()

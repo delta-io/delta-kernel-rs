@@ -2792,6 +2792,12 @@ mod tests {
         )
     }
 
+    fn iceberg_properties(feature: &str, extra: &[(&str, &str)]) -> HashMap<String, String> {
+        let mut properties = HashMap::from([(feature.to_string(), "true".to_string())]);
+        properties.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        properties
+    }
+
     /// V3 create-table flow with the same schema for minimum and maximum feature sets.
     /// Validates selected features, CM id assignments, and nested-id JSON contents.
     #[rstest]
@@ -2827,11 +2833,7 @@ mod tests {
         #[case] expected_features: &[TableFeature],
     ) {
         let schema = build_iceberg_compat_test_schema();
-        let mut props: HashMap<String, String> =
-            HashMap::from([(ENABLE_ICEBERG_COMPAT_V3.to_string(), "true".to_string())]);
-        for (k, v) in extra_props {
-            props.insert(k.to_string(), v.to_string());
-        }
+        let props = iceberg_properties(ENABLE_ICEBERG_COMPAT_V3, extra_props);
         let mut validated = validate_properties(props).unwrap();
 
         // === V3 dependency defaults ===
@@ -2981,13 +2983,8 @@ mod tests {
         #[case] expected_parameters: &[(&str, &str)],
     ) {
         // GIVEN: V3 is enabled with an incompatible dependency property.
-        let mut properties: HashMap<String, String> =
-            HashMap::from([(ENABLE_ICEBERG_COMPAT_V3.to_string(), "true".to_string())]);
-        for (k, v) in extra_props {
-            properties.insert(k.to_string(), v.to_string());
-        }
         let mut validated = ValidatedTableProperties {
-            properties,
+            properties: iceberg_properties(ENABLE_ICEBERG_COMPAT_V3, extra_props),
             reader_features: Vec::new(),
             writer_features: Vec::new(),
         };
@@ -3160,13 +3157,8 @@ mod tests {
         #[case] extra_props: &[(&str, &str)],
         #[case] expected_cm: Option<&str>,
     ) {
-        let mut properties: HashMap<String, String> =
-            HashMap::from([(ENABLE_ICEBERG_COMPAT_V2.to_string(), "true".to_string())]);
-        for (k, v) in extra_props {
-            properties.insert(k.to_string(), v.to_string());
-        }
         let mut validated = ValidatedTableProperties {
-            properties,
+            properties: iceberg_properties(ENABLE_ICEBERG_COMPAT_V2, extra_props),
             reader_features: Vec::new(),
             writer_features: Vec::new(),
         };
@@ -3240,13 +3232,8 @@ mod tests {
         #[case] expected_parameters: &[(&str, &str)],
     ) {
         // GIVEN: V2 is enabled with an incompatible dependency property.
-        let mut properties: HashMap<String, String> =
-            HashMap::from([(ENABLE_ICEBERG_COMPAT_V2.to_string(), "true".to_string())]);
-        for (k, v) in extra_props {
-            properties.insert(k.to_string(), v.to_string());
-        }
         let mut validated = ValidatedTableProperties {
-            properties,
+            properties: iceberg_properties(ENABLE_ICEBERG_COMPAT_V2, extra_props),
             reader_features: Vec::new(),
             writer_features: Vec::new(),
         };

@@ -75,13 +75,9 @@ impl ParquetHandler for ShapedParquetHandler {
                 // while preserving intra-file row order.
                 let mut batches = Vec::new();
                 loop {
-                    let mut any = false;
-                    for stream in &mut streams {
-                        let Some(batch) = stream.next() else { continue };
-                        batches.push(batch);
-                        any = true;
-                    }
-                    if !any {
+                    let before = batches.len();
+                    batches.extend(streams.iter_mut().filter_map(Iterator::next));
+                    if batches.len() == before {
                         break;
                     }
                 }

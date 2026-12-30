@@ -233,12 +233,11 @@ fn collect_variant_bounds(
             let variant = get_column!(bounds, "v", StructArray);
             let metadata = get_column!(variant, "metadata", BinaryArray);
             let value = get_column!(variant, "value", BinaryArray);
-            for row in 0..batch.num_rows() {
+            actual.extend((0..batch.num_rows()).map(|row| {
                 let path = paths.value(row).to_string();
                 let row_metadata = metadata.value(row).to_vec();
-                let row_value = value.value(row).to_vec();
-                actual.push((path, bound, row_metadata, row_value));
-            }
+                (path, bound, row_metadata, value.value(row).to_vec())
+            }));
         }
     }
     actual.sort();

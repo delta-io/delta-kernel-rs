@@ -574,6 +574,7 @@ fn struct_expr_from_schema(
 
 #[cfg(test)]
 mod tests {
+    use itertools::Itertools;
     use rstest::rstest;
 
     use super::*;
@@ -601,11 +602,9 @@ mod tests {
             row_count: usize,
             getters: &[&'a dyn GetData<'a>],
         ) -> KernelResult<()> {
-            for row in 0..row_count {
-                self.tracking
-                    .push(TrackingInfo::try_from_getters(row, getters)?);
-            }
-            Ok(())
+            (0..row_count)
+                .map(|row| TrackingInfo::try_from_getters(row, getters))
+                .process_results(|rows| self.tracking.extend(rows))
         }
     }
 

@@ -691,7 +691,7 @@ impl fmt::Display for FeatureSet {
         if self.table_properties.is_empty() {
             return write!(f, "empty");
         }
-        let props: Vec<_> = self
+        let props = self
             .table_properties
             .iter()
             .map(|(k, v)| {
@@ -702,8 +702,8 @@ impl fmt::Display for FeatureSet {
                     .unwrap_or(k);
                 format!("{short_key}={v}")
             })
-            .collect();
-        write!(f, "{}", props.join(", "))
+            .format(", ");
+        write!(f, "{props}")
     }
 }
 
@@ -801,7 +801,7 @@ impl fmt::Display for TableConfig {
         if self.table_properties.is_empty() {
             return write!(f, "default");
         }
-        let props: Vec<_> = self
+        let props = self
             .table_properties
             .iter()
             .map(|(k, v)| {
@@ -811,8 +811,8 @@ impl fmt::Display for TableConfig {
                     .unwrap_or(k);
                 format!("{short_key}={v}")
             })
-            .collect();
-        write!(f, "{}", props.join(", "))
+            .format(", ");
+        write!(f, "{props}")
     }
 }
 
