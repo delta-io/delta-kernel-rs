@@ -425,9 +425,10 @@ impl LastCheckpointHint {
             .map(|amt| amt.manifest_commit_version)
     }
 
-    /// Match the same checkpoint as replay. A UUID hint must also describe one root
-    /// and agree with its listed size when the hint includes that field.
-    pub(crate) fn matches_for_scheduling(&self, checkpoint_parts: &[ParsedLogPath]) -> bool {
+    /// Returns true if the hint matches the checkpoint selected by the snapshot.
+    /// In addition to the identity check in [`Self::applies_to`], a UUID hint must identify
+    /// a single root and agree with its listed size when the hint includes that field.
+    pub(crate) fn matches_selected_checkpoint(&self, checkpoint_parts: &[ParsedLogPath]) -> bool {
         if !self.applies_to(checkpoint_parts) {
             return false;
         }
@@ -1394,12 +1395,12 @@ mod tests {
         };
         assert!(v2.applies_to(&[part(selected)]));
         assert!(!v2.applies_to(&[part(other)]), "wrong v2 path");
-        assert!(v2.matches_for_scheduling(&[part(selected)]));
-        assert!(!v2.matches_for_scheduling(&[part(other)]));
-        assert!(!v2.matches_for_scheduling(&[part(selected), part(other)]));
+        assert!(v2.matches_selected_checkpoint(&[part(selected)]));
+        assert!(!v2.matches_selected_checkpoint(&[part(other)]));
+        assert!(!v2.matches_selected_checkpoint(&[part(selected), part(other)]));
         let mut conflicting_parts = v2.clone();
         conflicting_parts.parts = Some(1);
-        assert!(!conflicting_parts.matches_for_scheduling(&[part(selected)]));
+        assert!(!conflicting_parts.matches_selected_checkpoint(&[part(selected)]));
         let v2_wrong_version = LastCheckpointHint {
             version: 2,
             ..v2.clone()
@@ -1412,10 +1413,10 @@ mod tests {
         // V1 multi-part: the part count comes from the selected part's file name.
         let mp1 = "00000000000000000001.checkpoint.0000000001.0000000002.parquet";
         let mp2 = "00000000000000000001.checkpoint.0000000002.0000000002.parquet";
-        assert!(!v2.matches_for_scheduling(&[part(mp1), part(mp2)]));
+        assert!(!v2.matches_selected_checkpoint(&[part(mp1), part(mp2)]));
         let mut multi_part_hint = v2.clone();
         multi_part_hint.v2_checkpoint.as_mut().unwrap().path = mp1.into();
-        assert!(!multi_part_hint.matches_for_scheduling(&[part(mp1)]));
+        assert!(!multi_part_hint.matches_selected_checkpoint(&[part(mp1)]));
         let v1_multi = LastCheckpointHint {
             version: 1,
             parts: Some(2),
@@ -2202,7 +2203,7 @@ mod tests {
         let root = create_log_path("memory:///_delta_log/00000000000000000005.checkpoint.parquet");
         let parts = [root];
         assert!(!retained.applies_to(&parts));
-        assert!(!retained.matches_for_scheduling(&parts));
+        assert!(!retained.matches_selected_checkpoint(&parts));
         assert_eq!(retained.estimated_num_sidecars(), Some(31));
         assert_eq!(retained.raw_num_add_files(), top_level_add_count);
         assert_eq!(retained.num_add_files(), has_add_tag.then_some(5));

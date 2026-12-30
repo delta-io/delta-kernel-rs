@@ -160,7 +160,7 @@ impl<'a> SnapshotReader<'a> {
                 &segment.log_root,
             )?;
             Ok(last_checkpoint_hint.filter(|last_checkpoint_hint| {
-                last_checkpoint_hint.matches_for_scheduling(checkpoint_parts)
+                last_checkpoint_hint.matches_selected_checkpoint(checkpoint_parts)
             }))
         })
     }
