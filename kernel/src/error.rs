@@ -300,6 +300,14 @@ pub enum KernelError {
         source: BoxedError,
     },
 
+    /// A typed table-property read or audit rejected a stored value.
+    #[error("{source}")]
+    InvalidTableProperty {
+        /// Property context and its typed parser error.
+        #[source]
+        source: BoxedError,
+    },
+
     /// A catalog operation failed or returned an invalid response.
     ///
     /// Use the source to decide whether retrying is appropriate.
