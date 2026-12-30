@@ -1013,6 +1013,25 @@ async fn last_checkpoint_hint_omits_oversized_lists_independently(
         segment.checkpoint_hint_sidecars().is_some(),
         num_sidecars <= 30
     );
+
+    // The scheduling API reads the matching hint independently of replay.
+    let last_checkpoint_hint = reloaded_snapshot
+        .reader()
+        .get_last_checkpoint_hint(&engine)?
+        .unwrap();
+    assert_eq!(
+        last_checkpoint_hint.num_sidecars(),
+        (num_non_file_actions <= 30 || num_sidecars <= 30).then_some(num_sidecars)
+    );
+    assert_eq!(last_checkpoint_hint.size, hint_json["size"]);
+    assert_eq!(
+        last_checkpoint_hint.num_of_add_files,
+        Some(num_sidecars as i64)
+    );
+    assert_eq!(
+        last_checkpoint_hint.size_in_bytes,
+        hint_json["sizeInBytes"].as_i64()
+    );
     Ok(())
 }
 
@@ -1092,7 +1111,7 @@ fn last_checkpoint_hint_preserves_null_map_handling() -> KernelResult<()> {
 #[rstest::rstest]
 #[case::embedded_sidecar_list(1, false)]
 #[case::omitted_sidecar_list(31, true)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
     #[case] num_add_commits: u64,
     #[case] sidecar_list_omitted: bool,
@@ -1118,7 +1137,15 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
         .await?;
     }
     let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
-    assert!(snapshot.last_checkpoint_hint().is_none());
+    let counting_engine =
+        CountingEngine::new_only_storage_io(Arc::new(SyncEngine::new_with_store(store.clone())));
+    assert!(
+        snapshot
+            .reader()
+            .get_last_checkpoint_hint(&counting_engine)?
+            .is_none()
+    );
+    assert_eq!(counting_engine.storage.op_count(), 0);
     let checkpoint_spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
         file_actions_per_sidecar_hint: Some(1),
     });
@@ -1126,8 +1153,12 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
     // WHEN: The writer publishes the checkpoint and returns a snapshot.
     let (_, checkpointed_snapshot) = snapshot.checkpoint(&engine, Some(&checkpoint_spec))?;
 
-    // THEN: Both snapshots see only the fields that survived the hint limits.
-    let last_checkpoint_hint = checkpointed_snapshot.last_checkpoint_hint().unwrap();
+    // THEN: Reading the published hint takes one storage operation and no Parquet reads.
+    let last_checkpoint_hint = checkpointed_snapshot
+        .reader()
+        .get_last_checkpoint_hint(&counting_engine)?
+        .unwrap();
+    assert_eq!(counting_engine.storage.op_count(), 1);
     assert_eq!(last_checkpoint_hint.version(), num_add_commits);
     assert_eq!(
         last_checkpoint_hint.num_sidecars(),
@@ -1151,27 +1182,28 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
     );
 
     let reloaded_snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
-    // Hint equality excludes cached statistics, so compare those separately.
-    let sidecar_stats = |snapshot: &Snapshot| {
-        let last_checkpoint_hint = snapshot.last_checkpoint_hint().unwrap();
-        (
-            last_checkpoint_hint.num_sidecars(),
-            last_checkpoint_hint.num_remove_files(),
-            last_checkpoint_hint.average_file_actions_per_sidecar(),
-            last_checkpoint_hint.sidecar_size_in_bytes(),
-            last_checkpoint_hint.oldest_sidecar_modification_time(),
-        )
-    };
-    let expected = sidecar_stats(&checkpointed_snapshot);
-    assert_eq!(sidecar_stats(&reloaded_snapshot), expected);
-    for snapshot in [&checkpointed_snapshot, &reloaded_snapshot] {
-        let segment = snapshot.log_segment();
-        assert_eq!(segment.checkpoint_hint(), Some(last_checkpoint_hint));
-        assert!(segment.checkpoint_hint_sidecars().is_none());
-        assert!(segment.checkpoint_hint_sidecar_file_schema().is_none());
-    }
+    assert_eq!(
+        reloaded_snapshot
+            .reader()
+            .get_last_checkpoint_hint(&counting_engine)?
+            .as_ref(),
+        Some(&last_checkpoint_hint)
+    );
+    assert_eq!(counting_engine.storage.op_count(), 2);
+    assert!(
+        reloaded_snapshot
+            .log_segment()
+            .checkpoint_hint_sidecars()
+            .is_none()
+    );
+    assert!(
+        reloaded_snapshot
+            .log_segment()
+            .checkpoint_hint_sidecar_file_schema()
+            .is_none()
+    );
 
-    // Adding a commit preserves the hint for the selected checkpoint.
+    // WHEN: A commit advances the table without changing the selected checkpoint.
     let next_version = num_add_commits + 1;
     write_commit_to_store(
         &store,
@@ -1182,16 +1214,20 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
     let snapshot_after_commit =
         Snapshot::builder_from(checkpointed_snapshot.clone()).build(&engine)?;
     assert_eq!(snapshot_after_commit.version(), next_version);
-    assert_eq!(sidecar_stats(&snapshot_after_commit), expected);
     assert_eq!(
-        snapshot_after_commit.last_checkpoint_hint(),
+        snapshot_after_commit
+            .reader()
+            .get_last_checkpoint_hint(&engine)?,
         Some(last_checkpoint_hint)
     );
 
-    // A new checkpoint replaces the hint. Refreshing from a listing alone clears it.
+    // THEN: The same hint remains available until the next checkpoint replaces it.
     let (_, next_checkpointed_snapshot) =
         snapshot_after_commit.checkpoint(&engine, Some(&checkpoint_spec))?;
-    let next_checkpoint_hint = next_checkpointed_snapshot.last_checkpoint_hint().unwrap();
+    let next_checkpoint_hint = next_checkpointed_snapshot
+        .reader()
+        .get_last_checkpoint_hint(&engine)?
+        .unwrap();
     assert_eq!(next_checkpoint_hint.version(), next_version);
     assert_eq!(
         next_checkpoint_hint.num_add_files(),
@@ -1202,14 +1238,57 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
         snapshot_from_listing.log_segment().checkpoint_version,
         Some(next_version)
     );
-    assert!(snapshot_from_listing.last_checkpoint_hint().is_none());
+    assert_eq!(
+        snapshot_from_listing
+            .reader()
+            .get_last_checkpoint_hint(&engine)?,
+        Some(next_checkpoint_hint)
+    );
+    assert!(
+        snapshot_after_commit
+            .reader()
+            .get_last_checkpoint_hint(&engine)?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_or_invalid_hint_after_snapshot_load() -> Result<()> {
+    // GIVEN: A snapshot with a matching hint on disk.
+    let (store, _) = new_in_memory_store();
+    let engine = SyncEngine::new_with_store(store.clone());
+    write_commit_to_store(
+        &store,
+        vec![
+            create_basic_protocol_action(),
+            create_metadata_action(),
+            create_add_action("A"),
+        ],
+        0, /* version */
+    )
+    .await?;
+    let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
+    snapshot.checkpoint(&engine, Some(&CheckpointSpec::V1))?;
+    let loaded = Snapshot::builder_for("memory:///").build(&engine)?;
+    let reader = loaded.reader();
+    assert!(reader.get_last_checkpoint_hint(&engine)?.is_some());
+
+    // WHEN: The hint disappears or the latest contents cannot be parsed.
+    let hint_path = Path::from("_delta_log/_last_checkpoint");
+    store.delete(&hint_path).await.unwrap();
+    assert!(reader.get_last_checkpoint_hint(&engine)?.is_none());
+    store.put(&hint_path, "{".into()).await.unwrap();
+
+    // THEN: Repeating the lookup never returns the previously loaded statistics.
+    assert!(reader.get_last_checkpoint_hint(&engine)?.is_none());
     Ok(())
 }
 
 #[rstest::rstest]
 #[case::v1(false)]
 #[case::inline_v2(true)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inline_checkpoint_hint_keeps_only_published_totals(
     #[case] use_v2: bool,
 ) -> crate::Result<()> {
@@ -1241,14 +1320,19 @@ async fn inline_checkpoint_hint_keeps_only_published_totals(
     let (_, checkpointed_snapshot) = snapshot.checkpoint(&engine, Some(&checkpoint_spec))?;
 
     // THEN: The inline hint has totals but no sidecar or Remove statistics.
-    let last_checkpoint_hint = checkpointed_snapshot.last_checkpoint_hint().unwrap();
+    let last_checkpoint_hint = checkpointed_snapshot
+        .reader()
+        .get_last_checkpoint_hint(&engine)?
+        .unwrap();
     assert_eq!(last_checkpoint_hint.num_add_files(), Some(1));
     assert_eq!(last_checkpoint_hint.num_sidecars(), None);
     assert_eq!(last_checkpoint_hint.num_remove_files(), None);
     assert_eq!(last_checkpoint_hint.sidecar_size_in_bytes(), None);
     let reloaded_snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
     assert_eq!(
-        reloaded_snapshot.last_checkpoint_hint(),
+        reloaded_snapshot
+            .reader()
+            .get_last_checkpoint_hint(&engine)?,
         Some(last_checkpoint_hint)
     );
     Ok(())
@@ -1678,7 +1762,12 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     assert_eq!(snapshot_v1.log_segment().last_checkpoint_version(), Some(2));
     let hint_path = Path::from("_delta_log/_last_checkpoint");
     let previous_hint = store.get(&hint_path).await.unwrap().bytes().await.unwrap();
-    assert!(snapshot_v1.last_checkpoint_hint().is_none());
+    assert!(
+        snapshot_v1
+            .reader()
+            .get_last_checkpoint_hint(&engine)?
+            .is_none()
+    );
     if declarative {
         write_v1_checkpoint(&snapshot_v1, &engine, declarative)?;
     } else {
@@ -1687,7 +1776,12 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
             historical_snapshot.log_segment().last_checkpoint_version(),
             Some(2)
         );
-        assert!(historical_snapshot.last_checkpoint_hint().is_none());
+        assert!(
+            historical_snapshot
+                .reader()
+                .get_last_checkpoint_hint(&engine)?
+                .is_none()
+        );
     }
 
     // THEN: the checkpoint exists and every byte of the newer hint is unchanged.

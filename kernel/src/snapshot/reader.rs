@@ -12,6 +12,7 @@ use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
 use crate::clustering::ClusteringColumnInfo;
 use crate::engine::CancellableEngine;
 use crate::expressions::ColumnName;
+use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_segment::DomainMetadataMap;
 use crate::{CancellationTokenRef, Engine, KernelResult};
 
@@ -127,6 +128,39 @@ impl<'a> SnapshotReader<'a> {
     pub fn with_correlation_id(mut self, id: impl Into<Arc<str>>) -> Self {
         self.correlation_id = Some(id.into()).filter(|id| !id.is_empty());
         self
+    }
+
+    /// Reads `_last_checkpoint` once when the snapshot has a selected checkpoint.
+    ///
+    /// Returns `None` for a missing, invalid, or mismatched hint, including when another
+    /// writer has advanced it. Storage and cancellation errors propagate. The statistics
+    /// are estimates for scheduling and cannot establish whether reuse is safe.
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn get_last_checkpoint_hint(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<Option<LastCheckpointHint>> {
+        self.read(engine, |snapshot, engine| {
+            let segment = snapshot.log_segment();
+            let checkpoint_parts = &segment.listed.checkpoint_parts;
+            let Some(selected_root) = checkpoint_parts.first() else {
+                return Ok(None);
+            };
+            let (last_checkpoint_hint, _) = LastCheckpointHint::read_hint(
+                engine.storage_handler().as_ref(),
+                &segment.log_root,
+            )?;
+            Ok(last_checkpoint_hint.filter(|hint| {
+                // A UUID identifies the root, but a conflicting size invalidates its estimates.
+                hint.applies_to(checkpoint_parts)
+                    && hint
+                        .v2_checkpoint
+                        .as_ref()
+                        .and_then(|root| root.size_in_bytes)
+                        .is_none_or(|size| u64::try_from(size) == Ok(selected_root.location.size))
+            }))
+        })
     }
 
     /// Sets the cancellation token for this reader's handler-backed reads.

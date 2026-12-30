@@ -2021,9 +2021,8 @@ impl Snapshot {
     /// [`CheckpointWriteResult::AlreadyExists`] with the original snapshot unchanged.
     /// Otherwise, writes the checkpoint and returns [`CheckpointWriteResult::Written`] with
     /// an updated [`SnapshotRef`]. The returned snapshot drops commits and compaction files
-    /// covered by the checkpoint and retains the published `_last_checkpoint` hint. If the
-    /// existing hint points to a newer checkpoint, Kernel leaves it unchanged and the returned
-    /// snapshot has no matching hint for the checkpoint just written.
+    /// covered by the checkpoint. Kernel publishes `_last_checkpoint` unless the snapshot
+    /// already observed a newer hint. Readers can request the matching hint from storage.
     ///
     /// # Parameters
     /// - `engine`: Engine for data processing and I/O
@@ -2170,11 +2169,7 @@ impl Snapshot {
         );
         // TODO(#3828): Report separate outcome and duration metrics for `_last_checkpoint`
         // publication.
-        let last_checkpoint_hint = writer.write_last_checkpoint(
-            engine,
-            &info.last_checkpoint_stats,
-            info.v2_checkpoint,
-        )?;
+        writer.write_last_checkpoint(engine, &info.last_checkpoint_stats, info.v2_checkpoint)?;
 
         let checkpoint_log_path = ParsedLogPath::new(info.file_meta).ok_or_else(|| {
             KernelError::internal_error("Checkpoint path could not be parsed as a log path")
@@ -2193,7 +2188,7 @@ impl Snapshot {
         };
         let new_log_segment = self
             .log_segment
-            .try_new_with_checkpoint(checkpoint_log_path, last_checkpoint_hint)?;
+            .try_new_with_checkpoint(checkpoint_log_path)?;
         // Carry only an at-version CRC forward: the checkpoint drops the commits below it, so a
         // stale base could no longer be advanced over them.
         let mut new_snapshot = Snapshot::new_with_crc(
@@ -2722,12 +2717,9 @@ mod tests {
         let engine = engine_with_published_commits();
         let segment = source
             .log_segment()
-            .try_new_with_checkpoint(
-                create_log_path(
-                    "memory:///publication/_delta_log/00000000000000000002.checkpoint.parquet",
-                ),
-                None, /* last_checkpoint_hint */
-            )
+            .try_new_with_checkpoint(create_log_path(
+                "memory:///publication/_delta_log/00000000000000000002.checkpoint.parquet",
+            ))
             .unwrap();
         let source = Arc::new(
             Snapshot::new_with_crc(
@@ -4401,6 +4393,46 @@ mod tests {
         let mut new_log_segment = baseline.log_segment().clone();
         mutate(&mut new_log_segment.listed, &new_log_segment.log_root);
         Snapshot::new(new_log_segment, baseline.table_configuration().clone()).unwrap()
+    }
+
+    #[test]
+    fn scheduling_does_not_compare_v1_totals_with_root_size() {
+        let table = TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(1).with_checkpoint_at([1]))
+            .build()
+            .unwrap();
+        let engine = SyncEngine::new_with_store(table.store().clone());
+        let snapshot = Snapshot::builder_for(table.table_root())
+            .build(&engine)
+            .unwrap();
+        let conflicting = snapshot_with_extra_files(&snapshot, |files, _| {
+            files.checkpoint_parts[0].location.size += 1;
+        });
+        let last_checkpoint_hint = conflicting
+            .reader()
+            .get_last_checkpoint_hint(&engine)
+            .unwrap()
+            .unwrap();
+        assert!(last_checkpoint_hint.v2_checkpoint.is_none());
+        assert!(last_checkpoint_hint.size_in_bytes.is_some());
+    }
+
+    #[test]
+    fn scheduling_rejects_conflicting_uuid_root_size() {
+        let (engine, snapshot, _table_dir) =
+            crate::unit_test_utils::load_test_table("v2-parquet-sidecars-struct-stats-only")
+                .unwrap();
+        let conflicting = snapshot_with_extra_files(&snapshot, |files, _| {
+            files.checkpoint_parts[0].location.size += 1;
+        });
+        assert!(conflicting.log_segment().checkpoint_hint().is_some());
+        assert!(
+            conflicting
+                .reader()
+                .get_last_checkpoint_hint(engine.as_ref())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[rstest]

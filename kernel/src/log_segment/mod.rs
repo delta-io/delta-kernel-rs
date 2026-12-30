@@ -877,18 +877,10 @@ impl LogSegment {
     /// The checkpoint must be at `end_version`. Kernel does not write multi-part checkpoints,
     /// so the checkpoint must be a single file (classic parquet or V2 UUID).
     ///
-    /// `Some(last_checkpoint_hint)` replaces the retained hint after dropping classic action
-    /// lists. Pass `None` when publication was skipped because the existing hint points to a
-    /// newer checkpoint. The segment keeps that hint so later writes cannot regress it.
-    ///
     /// If the existing `latest_crc_file` is older than the new checkpoint version, it is
     /// cleared to preserve the `LogSegmentFiles` invariant that `latest_crc_file.version >=
     /// checkpoint version`.
-    pub(crate) fn try_new_with_checkpoint(
-        &self,
-        checkpoint: ParsedLogPath,
-        last_checkpoint_hint: Option<LastCheckpointHint>,
-    ) -> KernelResult<Self> {
+    pub(crate) fn try_new_with_checkpoint(&self, checkpoint: ParsedLogPath) -> KernelResult<Self> {
         require!(
             matches!(
                 checkpoint.file_type,
@@ -924,12 +916,13 @@ impl LogSegment {
             .listed
             .latest_crc_file
             .take_if(|crc| crc.version < checkpoint_version);
-        if let Some(last_checkpoint_hint) = last_checkpoint_hint {
-            new_log_segment.last_checkpoint_metadata = Some(
-                last_checkpoint_hint
-                    .drop_classic_action_lists(&new_log_segment.listed.checkpoint_parts),
-            );
-        }
+        // Drop the previous checkpoint's hint. Keep a newer hint observed during time
+        // travel so subsequent writes cannot move _last_checkpoint backwards.
+        // TODO(#839): Include the output schema in _last_checkpoint once CheckpointWriter
+        // exposes it. Replay still reads the Parquet footer for classic checkpoints.
+        new_log_segment
+            .last_checkpoint_metadata
+            .take_if(|hint| hint.version <= checkpoint_version);
         Ok(new_log_segment)
     }
 
