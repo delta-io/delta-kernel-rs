@@ -37,6 +37,7 @@ use crate::engine::arrow_utils::{
 };
 use crate::engine::data_file_writer_options;
 use crate::expressions::{ArrayData, ColumnName, PredicateRef, Scalar};
+use crate::file_uri::resolve_file_uri;
 use crate::object_store::DynObjectStore;
 use crate::parquet::arrow::arrow_writer::ArrowWriterOptions;
 use crate::parquet::basic::Compression;
@@ -341,7 +342,12 @@ impl SyncPlanExecutor {
         };
         let output_schema = Arc::new(output_schema.as_ref().try_into_arrow()?);
         let bytes = encode(input)?;
-        let meta = self.write_file_result(file_path, bytes.into(), overwrite)?;
+        let meta = self.write_file_result(
+            file_path,
+            bytes.into(),
+            overwrite,
+            /* relative_location */ None,
+        )?;
         Ok(vec![append_stats(output_schema, meta, &stats)?])
     }
 
@@ -512,8 +518,9 @@ impl SyncPlanExecutor {
             Arc::new(write.output_schema.as_ref().try_into_arrow()?);
         let mut output = Vec::new();
         for (bytes, stats) in files {
-            let path = write.generate_file_url()?;
-            let meta = self.write_file_result(&path, bytes.into(), false)?;
+            let location = write.file_namer.next_path()?;
+            let url = resolve_file_uri(&write.base_url, &location)?;
+            let meta = self.write_file_result(&url, bytes.into(), false, Some(location))?;
             output.push(append_stats(output_schema.clone(), meta, &stats)?);
         }
         Ok(output)
@@ -524,6 +531,7 @@ impl SyncPlanExecutor {
         file_path: &url::Url,
         bytes: Bytes,
         overwrite: bool,
+        relative_location: Option<String>,
     ) -> KernelResult<RecordBatch> {
         put_bytes(self.storage.store(), file_path, bytes, overwrite)?;
         // TODO(#3070): Preserve write success when the following HEAD fails.
@@ -533,7 +541,7 @@ impl SyncPlanExecutor {
         values_to_record_batch(Values::new(
             FILE_META_SCHEMA.clone(),
             vec![vec![
-                meta.location.to_string().into(),
+                Scalar::String(relative_location.unwrap_or(meta.location.into())),
                 size.into(),
                 meta.last_modified.into(),
             ]],
@@ -1063,6 +1071,7 @@ mod tests {
                 .eq(plan.schema.fields().take(FILE_META_SCHEMA.num_fields()))
         );
         let output_schema: ArrowSchema = plan.schema.as_ref().try_into_arrow()?;
+        let mut base = None;
         let (file_type, path, schema) = plan
             .nodes
             .iter()
@@ -1077,6 +1086,7 @@ mod tests {
                     &write.write_schema,
                 )),
                 Operator::WriteMultiFileParquet(write) => {
+                    base = Some(write.base_url.clone());
                     Some((FileType::Parquet, None, &write.write_schema))
                 }
                 _ => None,
@@ -1102,7 +1112,11 @@ mod tests {
             )?;
             Ok(Box::new(ArrowEngineData::new(metadata)) as Box<dyn crate::EngineData>)
         });
-        let meta = FileMeta::collect_batches(data)?;
+        let raw = crate::FileMetaRaw::collect_batches(data)?;
+        let location = Url::options()
+            .base_url(base.as_ref())
+            .parse(&raw.location)?;
+        let meta = FileMeta::new(location, raw.last_modified, raw.size.try_into().unwrap());
         let path = path.unwrap_or_else(|| meta.location.clone());
         assert_eq!(meta, executor.storage.head(&path)?);
         assert_eq!(
@@ -1729,7 +1743,7 @@ mod tests {
             let name = meta.location.path_segments().unwrap().next_back().unwrap();
             Uuid::parse_str(name.strip_suffix(".parquet").unwrap()).unwrap();
             let row = vec![
-                meta.location.to_string().into(),
+                name.into(),
                 (meta.size as i64).into(),
                 meta.last_modified.into(),
             ];
@@ -1915,6 +1929,8 @@ mod tests {
 
     #[rstest]
     #[case::no_prefix(FileNamer::UuidParquet { prefix: None }, "")]
+    #[case::nested(FileNamer::UuidParquet { prefix: Some("sub/part-".into()) }, "sub/part-")]
+    #[case::encoded(FileNamer::UuidParquet { prefix: Some("part%20".into()) }, "part%20")]
     #[case::sidecar(FileNamer::for_sidecar(7), "00000000000000000007.checkpoint.")]
     fn write_multi_file_parquet_serialized_namer_uses_nested_base(
         #[case] file_namer: FileNamer,
@@ -1957,15 +1973,8 @@ mod tests {
         assert_eq!(stored.len(), 2);
         let mut names = actual
             .iter()
-            .flat_map(|batch| {
-                batch["location"].as_string::<i32>().iter().map(|location| {
-                    location
-                        .unwrap()
-                        .strip_prefix(base.as_str())
-                        .unwrap()
-                        .to_owned()
-                })
-            })
+            .flat_map(|batch| batch["location"].as_string::<i32>().iter())
+            .map(Option::unwrap)
             .collect::<Vec<_>>();
         names.sort();
         assert_eq!(names.len(), 3);
@@ -1981,7 +1990,7 @@ mod tests {
             assert!(
                 stored
                     .iter()
-                    .any(|meta| meta.location == base.join(&name).unwrap())
+                    .any(|meta| meta.location == base.join(name).unwrap())
             );
         }
         let scan = PlanBuilder::scan_parquet(stored, &[], schema)?.build()?;
@@ -2407,7 +2416,7 @@ mod tests {
         }
         .project_file_meta()?
         .build()?;
-        let result = executor.execute_plan_into::<Vec<FileMeta>>(write);
+        let result = executor.execute_plan_into::<Vec<crate::FileMetaRaw>>(write);
         // THEN: invalid values leave storage untouched; valid values retain FILE and field IDs.
         let problem = if cfg!(feature = "arrow-60") {
             problem
@@ -2415,7 +2424,7 @@ mod tests {
             Some("requires the `arrow-60` feature")
         };
         if let Some(problem) = problem {
-            let error = result.expect_err("FILE write must fail");
+            let Err(error) = result else { panic!("FILE write must fail") };
             assert!(error.to_string().contains(problem), "{error}");
             assert_eq!(get_bytes(executor.storage.store(), &path)?, original);
             assert_eq!(executor.storage.list_from(&base, None)?.count(), 1);
@@ -2424,9 +2433,12 @@ mod tests {
         assert!(!expected_file.is_empty());
         #[cfg(feature = "arrow-60")]
         {
-            let files = result?;
-            for file in &files {
-                let bytes = get_bytes(executor.storage.store(), &file.location)?;
+            let mut files = Vec::new();
+            for file in result? {
+                let location = base.join(&file.location).map_err(KernelError::from)?;
+                let bytes = get_bytes(executor.storage.store(), &location)?;
+                let size = file.size.try_into().unwrap();
+                files.push(FileMeta::new(location, file.last_modified, size));
                 assert_parquet_physical_options(
                     bytes.clone(),
                     if page_format.is_some() {
