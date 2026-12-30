@@ -4,20 +4,25 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, instrument, warn};
 use url::Url;
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::CheckpointAction;
+use crate::actions::visitors::{
+    DomainMetadataVisitor, MetadataVisitor, ProtocolVisitor, SetTransactionVisitor, SidecarVisitor,
+};
 use crate::actions::{
     CheckpointMetadata, DomainMetadata, Metadata, Protocol, SetTransaction, Sidecar,
 };
+use crate::engine_data::RowVisitor;
 use crate::metrics::events::LAST_CHECKPOINT_READ_SPAN;
 use crate::metrics::{LastCheckpointReadOutcome, SnapshotLoadMetricContext};
 use crate::path::{CheckpointInstance, ParsedLogPath};
 use crate::schema::SchemaRef;
-use crate::{FileMeta, KernelError, KernelResult, StorageHandler, Version};
+use crate::{EngineData, FileMeta, KernelError, KernelResult, StorageHandler, Version};
 
 /// Name of the _last_checkpoint file that provides metadata about the last checkpoint
 /// created for the table. This file is used as a hint for the engine to quickly locate
@@ -57,8 +62,7 @@ pub(crate) struct LastCheckpointHint {
     pub(crate) checksum: Option<String>,
     /// Additional metadata about the last checkpoint.
     pub(crate) tags: Option<HashMap<String, String>>,
-    /// For a V2 checkpoint, the embedded V2 checkpoint info. Identifies the specific checkpoint
-    /// file the hint describes. Absent for V1 / classic checkpoints.
+    /// Identifies a UUID-named V2 root. Kernel omits this field for classic filenames.
     pub(crate) v2_checkpoint: Option<LastCheckpointV2>,
 
     /// The checkpoint format the writer recorded in `_last_checkpoint`.
@@ -161,17 +165,15 @@ pub(crate) struct AmtCheckpoint {
 
 /// The `v2Checkpoint` object embedded in a `_last_checkpoint` hint for a V2 checkpoint.
 ///
-/// Carries the V2 checkpoint file's identity and metadata plus the actions a reader would otherwise
-/// read from the checkpoint itself -- its sidecar references and its non-file actions. Absent for
-/// V1 / classic checkpoints.
+/// Stores the root identity, optional sidecar references and non-file actions. Replay
+/// interprets this object as a UUID identity. For a classic filename it ignores the
+/// entire hint, including the top-level totals, and reads the current checkpoint.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(Default))]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
 pub(crate) struct LastCheckpointV2 {
-    /// Bare file name of the V2 checkpoint this hint describes, matched against the selected
-    /// checkpoint part's file name. Several V2 checkpoints can share a version, so this identifies
-    /// which one the hint's fields describe.
+    /// Bare filename of the V2 checkpoint described by this hint.
     pub(crate) path: String,
 
     /// Size in bytes of the V2 checkpoint file named by `path`.
@@ -185,11 +187,13 @@ pub(crate) struct LastCheckpointV2 {
     /// Empty/absent for a leaf checkpoint that inlines its file actions. Also dropped to `None` by
     /// [`LastCheckpointHint::drop_oversized_fields`] when the count exceeds the threshold, so
     /// absence is a missing optimization, never a signal that the checkpoint is a leaf.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) sidecar_files: Option<Vec<Sidecar>>,
 
     /// The checkpoint's non-file actions (see [`HintAction`]), letting a reader obtain them
     /// without reading the checkpoint file. Dropped to `None` by
     /// [`LastCheckpointHint::drop_oversized_fields`] when the count exceeds the threshold.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) non_file_actions: Option<Vec<HintAction>>,
 }
 
@@ -548,6 +552,77 @@ impl LastCheckpointV2 {
 }
 
 impl LastCheckpointV2 {
+    /// Returns an empty list when there are no sidecars and `None` above the list limit.
+    pub(crate) fn collect_sidecars(
+        sidecar_batch: Option<&dyn EngineData>,
+    ) -> KernelResult<Option<Vec<Sidecar>>> {
+        let Some(sidecar_batch) = sidecar_batch else {
+            return Ok(Some(Vec::new()));
+        };
+        if sidecar_batch.len() > LAST_CHECKPOINT_SIDECARS_THRESHOLD {
+            return Ok(None);
+        }
+        let mut sidecar_visitor = SidecarVisitor::default();
+        sidecar_visitor.visit_rows_of(sidecar_batch)?;
+        if sidecar_visitor.sidecars.len() != sidecar_batch.len() {
+            return Err(KernelError::internal_error(
+                "missing sidecar path in checkpoint root",
+            ));
+        }
+        Ok(Some(sidecar_visitor.sidecars))
+    }
+
+    /// Includes the final checkpointMetadata row. Returns `None` if the list exceeds the limit.
+    pub(crate) fn collect_non_file_actions(
+        non_file_action_batches: &[Box<dyn EngineData>],
+        checkpoint_metadata: &CheckpointMetadata,
+    ) -> KernelResult<Option<Vec<HintAction>>> {
+        // Count the final checkpointMetadata row before materializing any of the buffered batches.
+        let num_non_file_actions = non_file_action_batches
+            .iter()
+            .fold(1usize, |total, batch| total.saturating_add(batch.len()));
+        if num_non_file_actions > LAST_CHECKPOINT_NON_FILE_ACTIONS_THRESHOLD {
+            return Ok(None);
+        }
+        let mut protocol_visitor = ProtocolVisitor::default();
+        let mut metadata_visitor = MetadataVisitor::default();
+        let mut transaction_visitor = SetTransactionVisitor::default();
+        let mut domain_visitor = DomainMetadataVisitor::default();
+        for batch in non_file_action_batches {
+            let batch = batch.as_ref();
+            protocol_visitor.visit_rows_of(batch)?;
+            metadata_visitor.visit_rows_of(batch)?;
+            transaction_visitor.visit_rows_of(batch)?;
+            domain_visitor.visit_rows_of(batch)?;
+        }
+
+        // Group actions by type as in Delta Spark. Sort map entries for stable output.
+        let mut actions = Vec::with_capacity(num_non_file_actions);
+        actions.extend(protocol_visitor.protocol.map(HintAction::Protocol));
+        actions.extend(metadata_visitor.metadata.map(HintAction::Metadata));
+        let transactions = transaction_visitor.set_transactions.into_values();
+        let domains = domain_visitor
+            .into_domain_metadatas_including_tombstones()
+            .into_values();
+        actions.extend(
+            transactions
+                .sorted_by(|a, b| a.app_id.cmp(&b.app_id))
+                .map(HintAction::Txn),
+        );
+        actions.extend(
+            domains
+                .sorted_by(|a, b| a.domain().cmp(b.domain()))
+                .map(HintAction::DomainMetadata),
+        );
+        actions.push(HintAction::CheckpointMetadata(checkpoint_metadata.clone()));
+        if actions.len() != num_non_file_actions {
+            return Err(KernelError::internal_error(
+                "unrecognized non-file checkpoint action",
+            ));
+        }
+        Ok(Some(actions))
+    }
+
     /// Reconstructs V2 checkpoint state from its serialized fields.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
@@ -745,7 +820,7 @@ mod tests {
         assert!(matches!(&actions[4], HintAction::CheckpointMetadata(c) if c.version == 5));
     }
 
-    /// A `_last_checkpoint` without a `v2Checkpoint` object (V1 / classic) parses to `None`.
+    /// A missing `v2Checkpoint` field parses to `None`.
     #[test]
     fn v2_checkpoint_absent_parses_to_none() {
         let json = br#"{"version": 5, "size": 10}"#;
