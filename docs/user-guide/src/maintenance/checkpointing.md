@@ -52,6 +52,10 @@ Kernel writes V2 when the table supports the `v2Checkpoint` feature and sets
 `delta.checkpointPolicy` to `v2`. A classic or unset policy selects V1 even when the
 table supports V2.
 
+Pass `&CheckpointSpec::V1` to write V1 on a V2 table. This leaves the policy unchanged
+for future writes. When migrating a caller that previously passed `None`, check the
+policy on V2-capable tables. The old default selected V2 on feature support alone.
+
 To split file actions into sidecars when the policy selects V2, pass
 `V2CheckpointOptions::with_sidecars(None)`. The default target is 50,000 actions
 per sidecar. A batch can take the file over that target. V1 ignores the sidecar options.

@@ -10,7 +10,9 @@ use delta_kernel::arrow::array::{
 use delta_kernel::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
 };
-use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig, V2CheckpointOptions};
+#[cfg(feature = "internal-api")]
+use delta_kernel::checkpoint::LegacyCheckpointSpec;
+use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointOptions};
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryFromKernel;
 use delta_kernel::expressions::Scalar;
@@ -811,26 +813,26 @@ async fn test_v2_checkpoint_partition_values_parsed_and_stats(
     Ok(())
 }
 
-/// Parameterized negative tests for writing v2 checkpoint with sidecars.
+#[cfg(feature = "internal-api")]
 #[apply(test_all_txn_modes)]
 #[case::v2_spec_requires_v2checkpoint_feature(
     false,
-    CheckpointSpec::V2(V2CheckpointConfig::NoSidecar),
+    LegacyCheckpointSpec::V2NoSidecar,
     "v2Checkpoint"
 )]
-#[case::v1_rejected_on_v2_table(true, CheckpointSpec::V1, "V1")]
+#[case::v1_rejected_on_v2_table(true, LegacyCheckpointSpec::V1, "V1")]
 #[case::sidecar_hint_zero_rejected(
     true,
-    CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+    LegacyCheckpointSpec::V2WithSidecar {
         file_actions_per_sidecar_hint: Some(0),
-    }),
+    },
     "greater than 0"
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_checkpoint_spec_rejected(
+async fn legacy_checkpoint_spec_rejected(
     helper: impl TransactionTestHelper,
     #[case] enable_v2checkpoint: bool,
-    #[case] spec: CheckpointSpec,
+    #[case] spec: LegacyCheckpointSpec,
     #[case] err_substring: &str,
 ) -> delta_kernel::Result<()> {
     let state = helper.new_state(None);
@@ -848,7 +850,7 @@ async fn test_checkpoint_spec_rejected(
 
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
-    let result = snapshot.checkpoint(engine.as_ref(), Some(&spec));
+    let result = snapshot.checkpoint_for_ffi(engine.as_ref(), Some(&spec));
     let err_msg = result.expect_err("spec should be rejected").to_string();
     assert!(
         err_msg.contains(err_substring),
@@ -1320,12 +1322,16 @@ async fn create_partitioned_stats_table<E: TaskExecutor>(
     Ok(snapshot2)
 }
 
-/// The default spec writes inline file actions when the policy selects V2.
 #[apply(test_all_txn_modes)]
+#[case::follow_v2_policy(CheckpointSpec::default(), true)]
+#[case::override_with_v1(CheckpointSpec::V1, false)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_snapshot_checkpoint_default_on_v2_table(
+async fn inline_checkpoint_on_v2_table(
     helper: impl TransactionTestHelper,
+    #[case] spec: CheckpointSpec,
+    #[case] expect_v2: bool,
 ) -> delta_kernel::Result<()> {
+    // GIVEN: A table configured to write V2 checkpoints with a data file.
     let schema = get_simple_schema();
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let mut snapshot = create_table_and_load_snapshot(
@@ -1346,16 +1352,18 @@ async fn test_snapshot_checkpoint_default_on_v2_table(
     .await?;
 
     let version = snapshot.version();
-    snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
+    // WHEN: The caller follows the policy or overrides this write with V1.
+    snapshot.checkpoint(engine.as_ref(), &spec)?;
+
+    // THEN: Both layouts are inline. Only V2 includes checkpointMetadata.
 
     let sidecars_dir = std::path::Path::new(&table_path).join("_delta_log/_sidecars");
     assert!(
         !sidecars_dir.exists(),
-        "_sidecars directory should not exist for a no-sidecar V2 checkpoint, found: {}",
+        "_sidecars directory should not exist for a checkpoint without sidecars, found: {}",
         sidecars_dir.display()
     );
 
-    // V2 checkpoint must contain a `checkpointMetadata` column.
     let ckpt_path = load_existing_single_file_checkpoint_path(&table_path, version);
     let file = std::fs::File::open(&ckpt_path).map_err(KernelError::from)?;
     let reader = ParquetRecordBatchReaderBuilder::try_new(file)
@@ -1363,9 +1371,16 @@ async fn test_snapshot_checkpoint_default_on_v2_table(
         .build()
         .map_err(KernelError::from)?;
     let schema = reader.schema();
-    assert!(
+    assert_eq!(
         schema.field_with_name("checkpointMetadata").is_ok(),
-        "V2 checkpoint must contain `checkpointMetadata` column, found schema: {schema:?}"
+        expect_v2
+    );
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(reloaded.version(), version);
+    assert_eq!(reloaded.log_segment().checkpoint_version, Some(version));
+    assert_eq!(
+        reloaded.table_properties().checkpoint_policy,
+        Some(delta_kernel::table_properties::CheckpointPolicy::V2)
     );
 
     Ok(())

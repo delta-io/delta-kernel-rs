@@ -17,7 +17,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use delta_kernel::actions::Protocol;
-use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+use delta_kernel::checkpoint::LegacyCheckpointSpec;
 use delta_kernel::history_manager::{
     CommitAt, HistoryCommitType, first_version_after as kernel_first_version_after,
     get_earliest_commit as kernel_get_earliest_commit,
@@ -1379,9 +1379,7 @@ impl FfiCheckpointWriteResult {
     }
 }
 
-/// Checkpoint write configuration for [`checkpoint_snapshot`]. Mirrors the kernel's
-/// [`CheckpointSpec`] and [`V2CheckpointConfig`] across the C ABI; see those types for the
-/// authoritative semantics and constraints.
+/// Checkpoint write configuration for [`checkpoint_snapshot`].
 ///
 /// Pass `Option<&FfiCheckpointSpec>::None` to [`checkpoint_snapshot`] to let the kernel
 /// auto-pick V1 or V2 based on the table's protocol features.
@@ -1389,36 +1387,30 @@ impl FfiCheckpointWriteResult {
 /// cbindgen:prefix-with-name=true
 #[repr(C)]
 pub enum FfiCheckpointSpec {
-    /// See [`CheckpointSpec::V1`].
+    /// Write V1 on a table without the `v2Checkpoint` feature.
     V1,
-    /// See [`V2CheckpointConfig::NoSidecar`].
+    /// Write V2 inline. Requires the `v2Checkpoint` feature.
     V2NoSidecar,
-    /// See [`V2CheckpointConfig::WithSidecar`].
+    /// Write V2 with sidecars. Requires the `v2Checkpoint` feature.
     V2WithSidecar {
-        /// See [`V2CheckpointConfig::WithSidecar`]. `None` selects the kernel default hint.
+        /// Positive target number of file actions per sidecar. `None` uses the default.
         file_actions_per_sidecar_hint: OptionalValue<usize>,
     },
 }
 
 impl FfiCheckpointSpec {
-    fn to_kernel(&self) -> CheckpointSpec {
+    fn to_kernel(&self) -> LegacyCheckpointSpec {
         match self {
-            FfiCheckpointSpec::V1 => CheckpointSpec::V1,
-            FfiCheckpointSpec::V2NoSidecar => CheckpointSpec::V2(V2CheckpointConfig::NoSidecar),
-            FfiCheckpointSpec::V2WithSidecar {
+            Self::V1 => LegacyCheckpointSpec::V1,
+            Self::V2NoSidecar => LegacyCheckpointSpec::V2NoSidecar,
+            Self::V2WithSidecar {
                 file_actions_per_sidecar_hint,
-            } => {
-                // Forward the hint verbatim (including `Some(0)`) so the kernel applies the same
-                // validation as a native `V2CheckpointConfig::WithSidecar`; `None` => kernel
-                // default.
-                let file_actions_per_sidecar_hint = match file_actions_per_sidecar_hint {
-                    OptionalValue::Some(hint) => Some(*hint),
+            } => LegacyCheckpointSpec::V2WithSidecar {
+                file_actions_per_sidecar_hint: match file_actions_per_sidecar_hint {
+                    OptionalValue::Some(target) => Some(*target),
                     OptionalValue::None => None,
-                };
-                CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-                    file_actions_per_sidecar_hint,
-                })
-            }
+                },
+            },
         }
     }
 }
@@ -1435,8 +1427,7 @@ pub unsafe extern "C" fn free_snapshot(snapshot: Handle<SharedSnapshot>) {
     unsafe { snapshot.drop_handle() }
 }
 
-/// Perform a checkpoint write on the given snapshot. Mirrors the kernel's
-/// [`delta_kernel::snapshot::Snapshot::checkpoint`] API across the C ABI.
+/// Write a checkpoint using the feature-based format selection of the C API.
 ///
 /// Pass `Option<&FfiCheckpointSpec>::None` to let the kernel auto-pick V1 or V2 based on the
 /// table's protocol features and emit an inline checkpoint with no sidecars. Pass `Some(&spec)`
@@ -1462,7 +1453,7 @@ pub unsafe extern "C" fn checkpoint_snapshot(
         let snapshot_ref: SnapshotRef = unsafe { snapshot.clone_as_arc() };
         let kernel_spec = spec.map(|s| s.to_kernel());
         snapshot_ref
-            .checkpoint(engine_ref.engine().as_ref(), kernel_spec.as_ref())
+            .checkpoint_for_ffi(engine_ref.engine().as_ref(), kernel_spec.as_ref())
             .map(|(result, updated)| FfiCheckpointWriteResult::from_kernel(result, updated))
     });
     unsafe { result.into_extern_result(&engine.as_ref()) }

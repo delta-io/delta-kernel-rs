@@ -280,7 +280,7 @@ struct CheckpointSchemaContext {
     is_v2: bool,
 }
 
-/// Default value for [`V2CheckpointConfig::WithSidecar::file_actions_per_sidecar_hint`].
+/// Default value for [`SidecarOptions::file_actions_per_sidecar_hint`].
 /// It's the suggested upper bound of file actions (`add` and `remove`) per sidecar file when
 /// the caller does not provide an explicit hint.
 pub const DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT: usize = 50_000;
@@ -291,17 +291,9 @@ pub enum CheckpointSpec {
     /// Write V2 only when the table supports `v2Checkpoint` and sets `delta.checkpointPolicy`
     /// to `v2`. Otherwise write V1 and ignore the V2 options.
     UseCheckpointPolicy(V2CheckpointOptions),
-    /// Write a checkpoint following the V1 spec, the original checkpoint format, without
-    /// sidecar files or checkpoint metadata. See [V1 spec] for more details.
-    ///
-    /// [V1 spec]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#v1-spec
+    /// Write a classic V1 checkpoint even when the table policy selects V2.
+    /// This only affects the current write. The table properties and protocol stay unchanged.
     V1,
-    /// Write a checkpoint following the V2 spec, which allows putting file actions (`add`
-    /// and `remove`) in sidecar files. Requires the `v2Checkpoint` reader/writer feature.
-    /// See [V2 spec] and [`V2CheckpointConfig::WithSidecar`] for more details.
-    ///
-    /// [V2 spec]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#v2-spec
-    V2(V2CheckpointConfig),
 }
 
 impl Default for CheckpointSpec {
@@ -337,38 +329,44 @@ pub struct SidecarOptions {
     pub file_actions_per_sidecar_hint: Option<NonZeroUsize>,
 }
 
-/// Configuration for V2 checkpoints.
-///
-/// Note: "File actions" here means `add` and `remove` actions. "Non-file actions" means
-/// the rest (`protocol`, `metaData`, `txn`, etc.).
+/// Feature-based format requests from the C API.
+#[cfg(feature = "internal-api")]
+#[doc(hidden)]
 #[derive(Debug)]
-pub enum V2CheckpointConfig {
-    /// Write a V2 checkpoint without sidecar files.
-    NoSidecar,
-    /// Write a V2 checkpoint with file actions split into [Sidecar Files]. A main
-    /// checkpoint file is written, with one `sidecar` action pointing to each sidecar file.
-    ///
-    /// # Benefits of Sidecars
-    /// - **Read parallelism**: readers can fetch sidecars in parallel.
-    /// - **Smaller main checkpoint**: callers that only need non-file actions (e.g. `protocol`,
-    ///   `metaData`) can skip the sidecars entirely.
-    ///
-    /// # Note
-    /// Sidecars add extra write cost (one parquet file per sidecar).
-    ///
-    /// [Sidecar Files]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#sidecar-files
-    WithSidecar {
-        /// Suggested number of file actions per sidecar file. When there are X file actions,
-        /// the number of sidecars will roughly be `X / file_actions_per_sidecar_hint`.
-        ///
-        /// This is a hint, not a strict limit, because file actions are stored in `EngineData`
-        /// batches that cannot be split. For example, if the hint is 99 but a single
-        /// `EngineData` batch contains 100 file actions, all 100 will be written to one sidecar.
-        ///
-        /// When `None`, kernel uses [`DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT`] (50,000) as the
-        /// default.
+pub enum LegacyCheckpointSpec {
+    V1,
+    V2NoSidecar,
+    V2WithSidecar {
         file_actions_per_sidecar_hint: Option<usize>,
     },
+}
+
+/// Validate C requests after the existing-checkpoint and standalone-write checks.
+#[cfg(feature = "internal-api")]
+pub(crate) fn legacy_sidecar_target(
+    spec: Option<&LegacyCheckpointSpec>,
+    v2_supported: bool,
+) -> KernelResult<Option<usize>> {
+    match spec {
+        Some(LegacyCheckpointSpec::V1) if v2_supported => Err(KernelError::unsupported(
+            "Kernel does not support writing V1 checkpoints when the table supports v2Checkpoint",
+        )),
+        None | Some(LegacyCheckpointSpec::V1) => Ok(None),
+        Some(_) if !v2_supported => Err(KernelError::checkpoint_write(
+            "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
+        )),
+        Some(LegacyCheckpointSpec::V2NoSidecar) => Ok(None),
+        Some(LegacyCheckpointSpec::V2WithSidecar {
+            file_actions_per_sidecar_hint,
+        }) => match file_actions_per_sidecar_hint {
+            Some(0) => Err(KernelError::checkpoint_write(
+                "file_actions_per_sidecar_hint must be greater than 0",
+            )),
+            target => Ok(Some(
+                target.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT),
+            )),
+        },
+    }
 }
 
 /// Schema of the `_last_checkpoint` file

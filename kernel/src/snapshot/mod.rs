@@ -34,7 +34,7 @@ use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA
 use crate::checkpoint::CheckpointInfo;
 use crate::checkpoint::{
     CheckpointSpec, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
-    SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
+    SelectedCheckpointType, ensure_standalone_checkpoint_supported,
 };
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
 #[cfg(feature = "declarative-cdf-in-dev")]
@@ -131,6 +131,13 @@ pub enum CheckpointWriteResult {
     AlreadyExists,
     /// The checkpoint was successfully written to storage.
     Written,
+}
+
+#[derive(Debug)]
+enum CheckpointRequest<'a> {
+    Spec(&'a CheckpointSpec),
+    #[cfg(feature = "internal-api")]
+    Legacy(Option<&'a crate::checkpoint::LegacyCheckpointSpec>),
 }
 
 // TODO expose methods for accessing the files of a table (with file pruning).
@@ -2027,17 +2034,13 @@ impl Snapshot {
     /// # Parameters
     /// - `engine`: Engine for data processing and I/O
     /// - `spec`: Pass `&CheckpointSpec::default()` to follow the table policy and keep file actions
-    ///   inline. Use [`CheckpointSpec::UseCheckpointPolicy`] to configure sidecars. Passing `None`
-    ///   retains feature-based selection without consulting the policy.
+    ///   inline. Use [`CheckpointSpec::UseCheckpointPolicy`] to configure sidecars or
+    ///   [`CheckpointSpec::V1`] to write V1 regardless of the table policy.
     ///
     /// # Errors
     /// - If Kernel does not support reading or writing the table.
     /// - If the table has adaptiveMetadata enabled: Kernel does not yet support standalone
     ///   checkpoints for such tables.
-    /// - If `CheckpointSpec::V2` is used but the table does not support the `v2Checkpoint` feature.
-    /// - If `CheckpointSpec::V1` is used but the table supports `v2Checkpoint` feature. Note: the
-    ///   Delta protocol permits writing V1 checkpoints to such tables; this is a kernel limitation.
-    /// - If `file_actions_per_sidecar_hint` is `Some(0)`.
     /// - If the checkpoint write fails (e.g. I/O, parquet write). A `FileAlreadyExists` error is
     ///   not propagated; it returns [`CheckpointWriteResult::AlreadyExists`] instead. Note: this
     ///   also fires on the (unlikely) case of a sidecar UUID filename collision, where
@@ -2052,10 +2055,35 @@ impl Snapshot {
     ///       are using the default engine, make sure to build it with the multi-threaded executor
     ///       if you want to use this method.
     ///
-    /// [`CheckpointSpec`]: crate::checkpoint::CheckpointSpec
-    ///
-    /// Note: There is currently no public api for callers to determine whether a table supports V2
-    /// checkpoints directly. Tracked in <https://github.com/delta-io/delta-kernel-rs/issues/2450>.
+    /// # Example
+    /// ```
+    /// # use delta_kernel::{Engine, Result};
+    /// # use delta_kernel::snapshot::SnapshotRef;
+    /// use delta_kernel::checkpoint::CheckpointSpec;
+    /// # fn checkpoint(snapshot: &SnapshotRef, engine: &dyn Engine) -> Result<()> {
+    /// let (result, updated_snapshot) = snapshot.checkpoint(engine, &CheckpointSpec::default())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn checkpoint(
+        self: &SnapshotRef,
+        engine: &dyn Engine,
+        spec: &CheckpointSpec,
+    ) -> Result<(CheckpointWriteResult, SnapshotRef)> {
+        self.checkpoint_impl(engine, CheckpointRequest::Spec(spec))
+    }
+
+    /// Preserve the C API's feature-based selection and validation.
+    #[cfg(feature = "internal-api")]
+    #[doc(hidden)]
+    pub fn checkpoint_for_ffi(
+        self: &SnapshotRef,
+        engine: &dyn Engine,
+        spec: Option<&crate::checkpoint::LegacyCheckpointSpec>,
+    ) -> Result<(CheckpointWriteResult, SnapshotRef)> {
+        self.checkpoint_impl(engine, CheckpointRequest::Legacy(spec))
+    }
+
     #[instrument(
         parent = &self.span,
         name = "snap.checkpoint",
@@ -2068,12 +2096,11 @@ impl Snapshot {
             parquet_write_duration_ns, verification_duration_ns, bytes_written, num_sidecars_written),
         err
     )]
-    pub fn checkpoint<'a>(
+    fn checkpoint_impl(
         self: &SnapshotRef,
         engine: &dyn Engine,
-        spec: impl Into<Option<&'a CheckpointSpec>>,
+        spec: CheckpointRequest<'_>,
     ) -> Result<(CheckpointWriteResult, SnapshotRef)> {
-        let spec = spec.into();
         let start = Instant::now();
         let span = tracing::Span::current();
         if self.log_segment.checkpoint_version == Some(self.log_segment.end_version) {
@@ -2097,7 +2124,7 @@ impl Snapshot {
             .table_configuration()
             .is_feature_supported(&TableFeature::V2Checkpoint);
         let (is_v2, sidecar_target) = match spec {
-            Some(CheckpointSpec::UseCheckpointPolicy(options)) => {
+            CheckpointRequest::Spec(CheckpointSpec::UseCheckpointPolicy(options)) => {
                 let is_v2 = v2_supported
                     && self.table_properties().checkpoint_policy == Some(CheckpointPolicy::V2);
                 let target = options.sidecars.as_ref().filter(|_| is_v2).map(|sidecars| {
@@ -2107,29 +2134,12 @@ impl Snapshot {
                 });
                 (is_v2, target)
             }
-            Some(CheckpointSpec::V2(_)) if !v2_supported => {
-                return Err(Error::Kernel(KernelError::checkpoint_write(
-                    "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
-                )));
-            }
-            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-                file_actions_per_sidecar_hint,
-            })) => {
-                let target =
-                    file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT);
-                if target == 0 {
-                    return Err(Error::Kernel(KernelError::checkpoint_write(
-                        "file_actions_per_sidecar_hint must be greater than 0",
-                    )));
-                }
-                (true, Some(target))
-            }
-            Some(CheckpointSpec::V1) if v2_supported => {
-                return Err(Error::Kernel(KernelError::unsupported(
-                    "Kernel does not support writing V1 checkpoints when the table supports v2Checkpoint",
-                )));
-            }
-            _ => (v2_supported, None),
+            CheckpointRequest::Spec(CheckpointSpec::V1) => (false, None),
+            #[cfg(feature = "internal-api")]
+            CheckpointRequest::Legacy(spec) => (
+                v2_supported,
+                crate::checkpoint::legacy_sidecar_target(spec, v2_supported)?,
+            ),
         };
         let mode = match sidecar_target {
             Some(_) => CheckpointWriteMode::V2WithSidecars,
