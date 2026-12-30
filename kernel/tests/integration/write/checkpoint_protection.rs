@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::object_store::local::LocalFileSystem;
@@ -43,7 +44,7 @@ async fn checkpoint_protection_allows_writes(
     let committed = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
-    let (_, checkpointed) = committed.checkpoint(engine.as_ref(), None /* spec */)?;
+    let (_, checkpointed) = committed.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
     checkpointed.write_checksum(engine.as_ref())?;
     test_read(&data, &table_url, engine.clone())?;
 

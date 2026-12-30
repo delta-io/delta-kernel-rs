@@ -9,6 +9,7 @@ use delta_kernel::arrow::array::{
 };
 use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
 use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ColumnName, expr};
@@ -224,7 +225,7 @@ async fn test_write_stats_for_complex_type_columns(
 
     // Optionally checkpoint to verify stats survive the checkpoint round-trip
     let scan_snapshot = if use_checkpoint {
-        snapshot2.checkpoint(engine.as_ref(), None)?;
+        snapshot2.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
         Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?
     } else {
         snapshot2

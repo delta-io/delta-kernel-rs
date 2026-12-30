@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::schema::{DataType, schema_ref};
 use test_utils::rstest_reuse::apply;
@@ -157,7 +158,7 @@ mod supported {
             Some(&serde_json::json!("d"))
         );
 
-        snapshot.checkpoint(engine.as_ref(), None)?;
+        snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
         let checkpoint_path =
             load_existing_single_file_checkpoint_path(&table_path, snapshot.version());
         let checkpoint_batch = read_parquet_file(&checkpoint_path);

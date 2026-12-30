@@ -11,6 +11,7 @@ use delta_kernel::arrow::array::{
 use delta_kernel::arrow::compute::filter_record_batch;
 use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
 use delta_kernel::arrow::util::display::{ArrayFormatter, FormatOptions};
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{Predicate as Pred, column_name, expr};
 use delta_kernel::object_store::local::LocalFileSystem;
@@ -308,7 +309,7 @@ async fn checkpoint_preserves_missing_empty_and_populated_stats_shapes(
     add_commit(table_url.as_str(), &store, snapshot.version() + 1, actions).await?;
 
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    snapshot.checkpoint(engine.as_ref(), None)?;
+    snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
 
     let checkpoint_path =
         load_existing_single_file_checkpoint_path(&table_path, snapshot.version());
@@ -394,7 +395,7 @@ async fn checkpoint_stats_diagnostic_for_predicate_free_listing(
     )
     .await?;
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    snapshot.checkpoint(engine.as_ref(), None)?;
+    snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
     let checkpoint = read_parquet_file(&load_existing_single_file_checkpoint_path(
         &table_path,
         snapshot.version(),

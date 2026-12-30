@@ -4,6 +4,7 @@ use delta_kernel::arrow::array::{AsArray, Int32Array};
 use delta_kernel::arrow::compute::concat_batches;
 use delta_kernel::arrow::datatypes::{Int32Type, Int64Type};
 use delta_kernel::arrow::record_batch::RecordBatch;
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::schema::{MetadataColumnSpec, schema_ref};
@@ -619,7 +620,7 @@ mod row_tracking_preservation {
         );
 
         // === Checkpoint the OPTIMIZE commit ===
-        optimized_snapshot.checkpoint(engine.as_ref(), None)?;
+        optimized_snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
         let checkpoint_path = std::path::Path::new(&table_path)
             .join("_delta_log")
             .join(format!("{optimize_version:020}.checkpoint.parquet"));

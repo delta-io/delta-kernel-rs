@@ -53,7 +53,7 @@ fn snapshot_for_root(engine: &dyn Engine, root: CrcRoot) -> Result<SnapshotRef> 
                 .unwrap_committed();
         }
         CrcRoot::Checkpoint => {
-            snapshot.checkpoint(engine, None)?;
+            snapshot.checkpoint(engine, &crate::checkpoint::CheckpointSpec::default())?;
         }
         CrcRoot::VersionZero => {}
     }

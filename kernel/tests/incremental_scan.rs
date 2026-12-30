@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use delta_kernel::arrow::array::{Int32Array, MapArray, RecordBatch, StringArray, StructArray};
 use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::DelegatingEngine;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
@@ -2376,7 +2377,7 @@ async fn predicate_pushdown_reconciled_with_base_matches_full_scan_across_checkp
         )
         .await?;
     }
-    let (_, snapshot) = snapshot.checkpoint(engine.as_ref(), None)?;
+    let (_, snapshot) = snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
     let base_version = snapshot.version();
 
     // Files added after the checkpoint: id 35, 45. These live only in raw commit JSON.
