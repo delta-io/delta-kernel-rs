@@ -873,7 +873,10 @@ mod tests {
         snapshot: SnapshotRef,
         engine: &dyn Engine,
     ) -> KernelResult<CheckpointWriter> {
-        let schema_context = CheckpointWriter::checkpoint_schema_context(&snapshot, engine)?;
+        let is_v2 = snapshot
+            .table_configuration()
+            .is_feature_supported(&crate::table_features::TableFeature::V2Checkpoint);
+        let schema_context = CheckpointWriter::checkpoint_schema_context(&snapshot, engine, is_v2)?;
         let read_schema = build_checkpoint_read_schema(
             &schema_context.checkpoint_base_schema,
             &schema_context.stats_schema,

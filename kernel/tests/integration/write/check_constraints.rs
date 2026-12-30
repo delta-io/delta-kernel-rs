@@ -1,6 +1,7 @@
 //! Integration tests for the `checkConstraints` writer feature: constraint discovery on `Snapshot`
 //! and `Transaction`, and the `ack_check_constraints` gate on commits and `write_state`.
 
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::schema::{DataType, StructField, schema_ref};
@@ -134,7 +135,7 @@ async fn snapshot_and_transaction_return_stored_constraints_in_name_order(
 
     let mut snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     if checkpoint {
-        snapshot.checkpoint(engine.as_ref(), None)?;
+        snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
         // A reloaded snapshot reads Metadata from the checkpoint instead of the commit.
         snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     }

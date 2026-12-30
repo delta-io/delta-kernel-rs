@@ -78,7 +78,7 @@ use crate::table_configuration::{InCommitTimestampEnablement, TableConfiguration
 use crate::table_features::{Operation, TableFeature, physical_to_logical_column_name_and_type};
 #[cfg(feature = "check-constraints-in-dev")]
 use crate::table_properties::CheckConstraint;
-use crate::table_properties::TableProperties;
+use crate::table_properties::{CheckpointPolicy, TableProperties};
 use crate::transaction::{UpdateTableOperation, UpdateTableTransactionBuilder};
 use crate::utils::require;
 use crate::{
@@ -2026,9 +2026,9 @@ impl Snapshot {
     ///
     /// # Parameters
     /// - `engine`: Engine for data processing and I/O
-    /// - `spec`: Checkpoint format specification. `None` uses the default checkpoint settings
-    ///   (auto-detecting V1/V2 from table features). For V2 checkpoints, the default is to not
-    ///   write sidecar files.
+    /// - `spec`: Pass `&CheckpointSpec::default()` to follow the table policy and keep file actions
+    ///   inline. Use [`CheckpointSpec::UseCheckpointPolicy`] to configure sidecars. Passing `None`
+    ///   retains feature-based selection without consulting the policy.
     ///
     /// # Errors
     /// - If Kernel does not support reading or writing the table.
@@ -2068,11 +2068,12 @@ impl Snapshot {
             parquet_write_duration_ns, verification_duration_ns, bytes_written, num_sidecars_written),
         err
     )]
-    pub fn checkpoint(
+    pub fn checkpoint<'a>(
         self: &SnapshotRef,
         engine: &dyn Engine,
-        spec: Option<&CheckpointSpec>,
+        spec: impl Into<Option<&'a CheckpointSpec>>,
     ) -> Result<(CheckpointWriteResult, SnapshotRef)> {
+        let spec = spec.into();
         let start = Instant::now();
         let span = tracing::Span::current();
         if self.log_segment.checkpoint_version == Some(self.log_segment.end_version) {
@@ -2095,54 +2096,56 @@ impl Snapshot {
         let v2_supported = self
             .table_configuration()
             .is_feature_supported(&TableFeature::V2Checkpoint);
-        match spec {
-            Some(CheckpointSpec::V2(cfg)) => {
-                if !v2_supported {
-                    return Err(Error::Kernel(KernelError::checkpoint_write(
-                        "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
-                    )));
-                }
-                if let V2CheckpointConfig::WithSidecar {
-                    file_actions_per_sidecar_hint: Some(0),
-                } = cfg
-                {
+        let (is_v2, sidecar_target) = match spec {
+            Some(CheckpointSpec::UseCheckpointPolicy(options)) => {
+                let is_v2 = v2_supported
+                    && self.table_properties().checkpoint_policy == Some(CheckpointPolicy::V2);
+                let target = options.sidecars.as_ref().filter(|_| is_v2).map(|sidecars| {
+                    sidecars
+                        .file_actions_per_sidecar_hint
+                        .map_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT, |target| target.get())
+                });
+                (is_v2, target)
+            }
+            Some(CheckpointSpec::V2(_)) if !v2_supported => {
+                return Err(Error::Kernel(KernelError::checkpoint_write(
+                    "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
+                )));
+            }
+            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+                file_actions_per_sidecar_hint,
+            })) => {
+                let target =
+                    file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT);
+                if target == 0 {
                     return Err(Error::Kernel(KernelError::checkpoint_write(
                         "file_actions_per_sidecar_hint must be greater than 0",
                     )));
                 }
+                (true, Some(target))
             }
             Some(CheckpointSpec::V1) if v2_supported => {
-                // TODO: remove this once we support writing V1 checkpoints even if table supports
-                // v2Checkpoint See <https://github.com/delta-io/delta-kernel-rs/issues/2454>.
                 return Err(Error::Kernel(KernelError::unsupported(
                     "Kernel does not support writing V1 checkpoints when the table supports v2Checkpoint",
                 )));
             }
-            _ => {}
-        }
-
-        let mode = match spec {
-            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar { .. })) => {
-                CheckpointWriteMode::V2WithSidecars
-            }
-            _ if v2_supported => CheckpointWriteMode::V2WithoutSidecars,
-            _ => CheckpointWriteMode::V1,
+            _ => (v2_supported, None),
+        };
+        let mode = match sidecar_target {
+            Some(_) => CheckpointWriteMode::V2WithSidecars,
+            None if is_v2 => CheckpointWriteMode::V2WithoutSidecars,
+            None => CheckpointWriteMode::V1,
         };
         span.record("mode", mode.as_ref());
 
         let metrics = crate::checkpoint::metrics::CheckpointMetrics::new(&span);
         let _metrics_report = metrics.report_on_drop(span.clone());
-        let writer = Arc::clone(self).create_checkpoint_writer(engine)?;
-
-        let write_result = match spec {
-            Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-                file_actions_per_sidecar_hint,
-            })) => {
-                let hint =
-                    file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT);
-                writer.write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone())
+        let writer = CheckpointWriter::try_new_for_format(self.clone(), engine, is_v2)?;
+        let write_result = match sidecar_target {
+            Some(target) => {
+                writer.write_v2_checkpoint_with_sidecars(engine, target, metrics.clone())
             }
-            _ => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
+            None => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
         };
 
         let info = match write_result {

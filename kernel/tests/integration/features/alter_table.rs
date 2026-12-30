@@ -6,6 +6,7 @@ use std::sync::Arc;
 use delta_kernel::arrow::array::{Array, Int32Array, StringArray, new_null_array};
 use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
 use delta_kernel::arrow::record_batch::RecordBatch;
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
@@ -611,7 +612,9 @@ async fn add_columns_lifecycle(
         let post = committed
             .post_commit_snapshot()
             .expect("post-commit snapshot");
-        let (_, ckpt) = post.clone().checkpoint(engine.as_ref(), None)?;
+        let (_, ckpt) = post
+            .clone()
+            .checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
         current = ckpt;
     }
 
@@ -909,7 +912,9 @@ async fn back_to_back_alters_with_checkpoint(
         .expect("post-commit snapshot at v1");
 
     // Checkpoint at v1.
-    let (_, v1_ckpt) = v1_snap.clone().checkpoint(engine.as_ref(), None)?;
+    let (_, v1_ckpt) = v1_snap
+        .clone()
+        .checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
 
     // v2: add column "b" on top of the checkpointed snapshot.
     let txn = helper.build_txn(
@@ -1596,7 +1601,9 @@ async fn set_nullable_on_layout_column_with_checkpoint(
     assert!(v2_snap.schema().field(col_name).unwrap().is_nullable());
 
     // Checkpoint at v2 so reload exercises the checkpoint path.
-    v2_snap.clone().checkpoint(engine.as_ref(), None)?;
+    v2_snap
+        .clone()
+        .checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
 
     // Reload from scratch and verify the schema and row survive.
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1700,7 +1707,9 @@ async fn chain_add_column_and_set_nullable(
     let v1_snap = v1
         .post_commit_snapshot()
         .expect("post-commit snapshot at v1");
-    let (_, v1_ckpt) = v1_snap.clone().checkpoint(engine.as_ref(), None)?;
+    let (_, v1_ckpt) = v1_snap
+        .clone()
+        .checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
     let txn = helper.build_txn(
         v1_ckpt
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
@@ -1714,7 +1723,9 @@ async fn chain_add_column_and_set_nullable(
     let v2_snap = v2
         .post_commit_snapshot()
         .expect("post-commit snapshot at v2");
-    v2_snap.clone().checkpoint(engine.as_ref(), None)?;
+    v2_snap
+        .clone()
+        .checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
 
     let reloaded = Snapshot::builder_for(table_path).build(engine.as_ref())?;
     let schema = reloaded.schema();

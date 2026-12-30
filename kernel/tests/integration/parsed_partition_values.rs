@@ -9,6 +9,7 @@ use delta_kernel::arrow::array::{
     TimestampMicrosecondArray,
 };
 use delta_kernel::arrow::compute::filter_record_batch;
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
@@ -400,7 +401,9 @@ async fn parsed_partition_values_read_foreign_empty_string(
         let snapshot = Snapshot::builder_for(url.clone())
             .build(engine.as_ref())
             .unwrap();
-        snapshot.checkpoint(engine.as_ref(), None).unwrap();
+        snapshot
+            .checkpoint(engine.as_ref(), &CheckpointSpec::default())
+            .unwrap();
     }
 
     // Confirm the scan reads from the intended source: the checkpoint axis must actually place a
@@ -478,7 +481,9 @@ async fn empty_string_partition_pruning(#[values(false, true)] native_checkpoint
         let snapshot = Snapshot::builder_for(url.clone())
             .build(engine.as_ref())
             .unwrap();
-        snapshot.checkpoint(engine.as_ref(), None).unwrap();
+        snapshot
+            .checkpoint(engine.as_ref(), &CheckpointSpec::default())
+            .unwrap();
     }
 
     let surviving = |predicate: Predicate| -> Vec<String> {
@@ -615,7 +620,9 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     let snapshot = Snapshot::builder_for(&table_path)
         .build(engine.as_ref())
         .unwrap();
-    snapshot.checkpoint(engine.as_ref(), None).unwrap();
+    snapshot
+        .checkpoint(engine.as_ref(), &CheckpointSpec::default())
+        .unwrap();
 
     insert_raw_timestamp_partitions(
         &snapshot,
@@ -835,7 +842,9 @@ async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
     let snapshot = Snapshot::builder_for(&table_path)
         .build(engine.as_ref())
         .unwrap();
-    snapshot.checkpoint(engine.as_ref(), None).unwrap();
+    snapshot
+        .checkpoint(engine.as_ref(), &CheckpointSpec::default())
+        .unwrap();
 
     insert_raw_timestamp_partitions(
         &snapshot,

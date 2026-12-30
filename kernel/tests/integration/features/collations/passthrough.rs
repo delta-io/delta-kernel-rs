@@ -14,7 +14,7 @@ use delta_kernel::Snapshot;
 use delta_kernel::arrow::array::RecordBatch;
 use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
 use delta_kernel::arrow::util::pretty::pretty_format_batches;
-use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointOptions};
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::{TryFromArrow, TryIntoArrow};
 use delta_kernel::expressions::{col, column_name, lit};
@@ -555,10 +555,13 @@ async fn crc_and_time_travel_keep_schema_and_protocol_at_each_version(
 /// Preserves hints through append, ALTER, checkpoints and CRCs (RFC: "Collation versions").
 #[apply(test_all_txn_modes)]
 #[case::v1(CheckpointSpec::V1, false)]
-#[case::v2_inline(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar), true)]
-#[case::v2_sidecars(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-    file_actions_per_sidecar_hint: Some(1),
-}), true)]
+#[case::v2_inline(CheckpointSpec::default(), true)]
+#[case::v2_sidecars(
+    CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(
+        std::num::NonZeroUsize::new(1)
+    )),
+    true
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn collation_domain_hints_survive_append_alter_checkpoint_and_crc(
     helper: impl TransactionTestHelper,
@@ -577,7 +580,7 @@ async fn collation_domain_hints_survive_append_alter_checkpoint_and_crc(
     let mut builder = create_table(&path, fixture.schema.clone(), "test", false)
         .with_domain_metadata("collations", configuration.clone());
     if v2 {
-        builder = builder.with_table_properties([("delta.feature.v2Checkpoint", "supported")]);
+        builder = builder.with_table_properties([("delta.checkpointPolicy", "v2")]);
     }
     let txn = helper.build_txn(builder, engine.as_ref())?;
     let mut seeded = helper
@@ -617,7 +620,7 @@ async fn collation_domain_hints_survive_append_alter_checkpoint_and_crc(
         );
     }
     assert_eq!(
-        altered.checkpoint(engine.as_ref(), Some(&spec))?.0,
+        altered.checkpoint(engine.as_ref(), &spec)?.0,
         CheckpointWriteResult::Written
     );
     let checkpointed = Snapshot::builder_for(&path).build(engine.as_ref())?;
@@ -804,10 +807,13 @@ async fn snapshot_loading_requires_collation_feature_for_annotated_schema(
 /// Preserves sparse, versioned bounds through checkpoints (RFC: "Per-file Statistics").
 #[apply(test_all_txn_modes)]
 #[case::v1(CheckpointSpec::V1, false)]
-#[case::v2_inline(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar), true)]
-#[case::v2_sidecars(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-    file_actions_per_sidecar_hint: Some(1),
-}), true)]
+#[case::v2_inline(CheckpointSpec::default(), true)]
+#[case::v2_sidecars(
+    CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(
+        std::num::NonZeroUsize::new(1)
+    )),
+    true
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_repeatedly_preserves_multiple_identifiers_and_sparse_bounds(
     helper: impl TransactionTestHelper,
@@ -832,7 +838,7 @@ async fn checkpoint_repeatedly_preserves_multiple_identifiers_and_sparse_bounds(
         ("delta.columnMapping.mode", mapping),
     ];
     if v2 {
-        properties.push(("delta.feature.v2Checkpoint", "supported"));
+        properties.push(("delta.checkpointPolicy", "v2"));
     }
     let mut snapshot =
         create_fixture(&helper, &path, engine.as_ref(), &fixture, &properties).await?;
@@ -859,7 +865,7 @@ async fn checkpoint_repeatedly_preserves_multiple_identifiers_and_sparse_bounds(
         .collect();
     for round in 0..3 {
         assert_eq!(
-            snapshot.checkpoint(engine.as_ref(), Some(&spec))?.0,
+            snapshot.checkpoint(engine.as_ref(), &spec)?.0,
             CheckpointWriteResult::Written
         );
         snapshot = Snapshot::builder_for(&path).build(engine.as_ref())?;

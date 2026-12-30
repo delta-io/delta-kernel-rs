@@ -9,6 +9,7 @@ use delta_kernel::actions::deletion_vector_writer::KernelDeletionVector;
 use delta_kernel::actions::{NUM_RECORDS, TIGHT_BOUNDS};
 use delta_kernel::arrow::array::{BooleanArray, Int64Array, StructArray};
 use delta_kernel::arrow::record_batch::RecordBatch;
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::object_store::ObjectStoreExt as _;
@@ -577,7 +578,7 @@ async fn test_dv_update_stats_tight_bound(
     // Checkpoint and validate the tightBounds of stats_parsed.
     let snapshot_v2 = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let mt_engine = create_default_engine_mt_executor(&table_url)?;
-    snapshot_v2.checkpoint(mt_engine.as_ref(), None)?;
+    snapshot_v2.checkpoint(mt_engine.as_ref(), &CheckpointSpec::default())?;
 
     let ckpt_snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let scan = ckpt_snapshot

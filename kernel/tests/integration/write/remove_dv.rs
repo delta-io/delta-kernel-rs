@@ -17,6 +17,7 @@ use delta_kernel::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, Int64Type, Schema as ArrowSchema,
 };
 use delta_kernel::arrow::error::ArrowError;
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
@@ -2527,7 +2528,7 @@ async fn test_remove_files_after_predicate_scan_includes_stats_parsed(
             // log segment lazily while writing). This requires `TokioMultiThreadExecutor`,
             // which uses `block_in_place` to avoid deadlocking a single-thread runtime.
             let mt_engine = create_default_engine_mt_executor(&table_url)?;
-            snapshot_v2.checkpoint(mt_engine.as_ref(), None)?;
+            snapshot_v2.checkpoint(mt_engine.as_ref(), &CheckpointSpec::default())?;
             Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?
         } else {
             Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?
