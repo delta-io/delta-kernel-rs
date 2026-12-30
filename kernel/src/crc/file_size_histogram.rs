@@ -351,10 +351,8 @@ mod tests {
         #[case] total_bytes: Vec<i64>,
         #[case] expected_msg: &str,
     ) {
-        assert_result_error_with_message(
-            FileSizeHistogram::try_new(boundaries, file_counts, total_bytes),
-            expected_msg,
-        );
+        let result = FileSizeHistogram::try_new(boundaries, file_counts, total_bytes);
+        assert_result_error_with_message(result, expected_msg);
     }
 
     // ===== Binary search =====

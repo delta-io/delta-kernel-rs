@@ -809,15 +809,13 @@ mod tests {
     }
 
     fn container_loosened(position: &[DataTypePathStep]) -> FieldChangeKind {
-        FieldChangeKind::ContainerNullabilityLoosened {
-            position: position.to_vec(),
-        }
+        let position = position.to_vec();
+        FieldChangeKind::ContainerNullabilityLoosened { position }
     }
 
     fn container_tightened(position: &[DataTypePathStep]) -> FieldChangeKind {
-        FieldChangeKind::ContainerNullabilityTightened {
-            position: position.to_vec(),
-        }
+        let position = position.to_vec();
+        FieldChangeKind::ContainerNullabilityTightened { position }
     }
 
     fn updated_paths(diff: &SchemaDiff) -> HashSet<ColumnName> {

@@ -143,10 +143,8 @@ fn file_column(
                 Arc::new(files),
                 None,
             );
-            (
-                ArrayType::new(DataType::file_type(), true).into(),
-                Arc::new(array),
-            )
+            let array_type = ArrayType::new(DataType::file_type(), true).into();
+            (array_type, Arc::new(array))
         }
         _ => unreachable!("unknown layout {layout}"),
     }

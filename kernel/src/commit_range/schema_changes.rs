@@ -165,10 +165,9 @@ impl SchemaComparison {
         }
         for field in after.fields() {
             if unmatched.contains_key(field.physical_name(self.after_mode)) {
-                changes.push(SchemaChange::AddColumn {
-                    column: field_path(path, field),
-                    nullable: field.is_nullable(),
-                });
+                let column = field_path(path, field);
+                let nullable = field.is_nullable();
+                changes.push(SchemaChange::AddColumn { column, nullable });
             }
         }
         Ok(())
@@ -311,10 +310,9 @@ mod tests {
     }
 
     fn add(parent: &[&str], field: StructField) -> SchemaChange {
-        SchemaChange::AddColumn {
-            column: field_path(&column(parent), &field),
-            nullable: field.is_nullable(),
-        }
+        let column = field_path(&column(parent), &field);
+        let nullable = field.is_nullable();
+        SchemaChange::AddColumn { column, nullable }
     }
 
     fn rename(path: &[&str], new_name: &str) -> SchemaChange {
@@ -361,10 +359,8 @@ mod tests {
 
     fn mapped_array_of_struct(name: &str, id: i64, fields: Vec<StructField>) -> StructField {
         let element = StructType::try_new(fields).unwrap();
-        mapped(
-            StructField::nullable(name, ArrayType::new(element, true)),
-            id,
-        )
+        let field = StructField::nullable(name, ArrayType::new(element, true));
+        mapped(field, id)
     }
 
     #[rstest]

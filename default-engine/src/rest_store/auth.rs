@@ -92,10 +92,9 @@ impl RefreshingHeaderProvider {
     pub fn new(
         produce: impl Fn() -> ObjectStoreResult<(HeaderMap, Option<Duration>)> + Send + Sync + 'static,
     ) -> Self {
-        Self {
-            produce: Box::new(produce),
-            cached: std::sync::Mutex::new(None),
-        }
+        let produce = Box::new(produce);
+        let cached = std::sync::Mutex::new(None);
+        Self { produce, cached }
     }
 }
 

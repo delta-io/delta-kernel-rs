@@ -552,8 +552,7 @@ fn acceptance_workloads_test(spec_path: &Path) -> datatest_stable::Result<()> {
                 test_case.workload_name
             )
         }
-        (Err(_), Some(_)) => {}
-        (Ok(_), None) => {}
+        (Err(_), Some(_)) | (Ok(_), None) => {}
         (Ok(_), Some((reason, _))) => panic!(
             "Workload '{}' was expected to fail but succeeded! \
              Reason: {reason}. Remove from EXPECTED_KERNEL_FAILURES!",

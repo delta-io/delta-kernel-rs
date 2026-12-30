@@ -119,10 +119,9 @@ fn collect_string_column(batches: &[RecordBatch], path: &[&str]) -> Vec<String> 
 
 /// Extracts sorted add/remove paths from sidecar record batches.
 fn collect_file_action_paths(batches: &[RecordBatch]) -> (Vec<String>, Vec<String>) {
-    (
-        collect_string_column(batches, &["add", "path"]),
-        collect_string_column(batches, &["remove", "path"]),
-    )
+    let adds = collect_string_column(batches, &["add", "path"]);
+    let removes = collect_string_column(batches, &["remove", "path"]);
+    (adds, removes)
 }
 
 /// Extract a typed value from a named field of a [`StructArray`] at the given row.
@@ -511,36 +510,33 @@ async fn test_generate_sidecars_stats_and_partition_values() -> Result<()> {
     let (data_iter, schema) = writer.sidecar_checkpoint_data(&engine, Default::default())?;
     let mut all_batches = Vec::new();
     for batch_result in data_iter {
-        let batch = batch_result?;
-        let data = batch.apply_selection_vector()?;
+        let data = batch_result?.apply_selection_vector()?;
         all_batches.push(data.try_into_record_batch()?);
     }
 
     // Validate the checkpoint data schema
     let add_field = schema.field(ADD_NAME).expect("schema should have 'add'");
-    if let DataType::Struct(ref add_struct) = add_field.data_type {
-        assert!(
-            add_struct.field("stats").is_some(),
-            "add should have 'stats'"
-        );
-        assert!(
-            add_struct.field("stats_parsed").is_some(),
-            "add should have 'stats_parsed'"
-        );
-        let pv_field = add_struct
-            .field("partitionValues_parsed")
-            .expect("add should have 'partitionValues_parsed'");
-        if let DataType::Struct(ref pv_struct) = pv_field.data_type {
-            assert!(
-                pv_struct.field("category").is_some(),
-                "partitionValues_parsed should have 'category'"
-            );
-        } else {
-            panic!("partitionValues_parsed should be a struct");
-        }
-    } else {
+    let DataType::Struct(ref add_struct) = add_field.data_type else {
         panic!("add should be a struct");
-    }
+    };
+    assert!(
+        add_struct.field("stats").is_some(),
+        "add should have 'stats'"
+    );
+    assert!(
+        add_struct.field("stats_parsed").is_some(),
+        "add should have 'stats_parsed'"
+    );
+    let pv_field = add_struct
+        .field("partitionValues_parsed")
+        .expect("add should have 'partitionValues_parsed'");
+    let DataType::Struct(ref pv_struct) = pv_field.data_type else {
+        panic!("partitionValues_parsed should be a struct");
+    };
+    assert!(
+        pv_struct.field("category").is_some(),
+        "partitionValues_parsed should have 'category'"
+    );
 
     // Validate the actual values.
     let mut found_add = false;

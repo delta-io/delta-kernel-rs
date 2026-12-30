@@ -199,11 +199,10 @@ async fn live_create_table(helper: impl TransactionTestHelper) {
     // `address.city` so it carries `delta.clustering`.
     let mut disk_props = get_required_properties_for_disk(&resp.table_id);
     disk_props.insert("delta.enableRowTracking".to_string(), "true".to_string());
-    let committer = Box::new(UCCommitter::new(
-        Arc::new(uc_client.clone()),
-        resp.table_id.clone(),
-        TableIdentifier::new(catalog.clone(), schema_name.clone(), name.to_string()),
-    ));
+    let catalog_client = Arc::new(uc_client.clone());
+    let table_id = resp.table_id.clone();
+    let identifier = TableIdentifier::new(catalog.clone(), schema_name.clone(), name.to_string());
+    let committer = Box::new(UCCommitter::new(catalog_client, table_id, identifier));
     let txn = helper
         .build_txn(
             create_table(
@@ -298,11 +297,10 @@ async fn live_create_table(helper: impl TransactionTestHelper) {
             Arc::new(StringArray::from(vec!["10001", "94103", "90001"])) as ArrayRef,
         ),
     ]));
-    let append_committer = Box::new(UCCommitter::new(
-        Arc::new(uc_client.clone()),
-        resp.table_id.clone(),
-        TableIdentifier::new(catalog.clone(), schema_name.clone(), name.to_string()),
-    ));
+    let catalog_client = Arc::new(uc_client.clone());
+    let table_id = resp.table_id.clone();
+    let identifier = TableIdentifier::new(catalog.clone(), schema_name.clone(), name.to_string());
+    let append_committer = Box::new(UCCommitter::new(catalog_client, table_id, identifier));
     let (result, _) = insert_data_with_in(
         &helper,
         snapshot,

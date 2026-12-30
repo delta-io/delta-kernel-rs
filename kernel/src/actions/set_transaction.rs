@@ -34,8 +34,7 @@ impl SetTransactionScanner {
         snapshot: &Snapshot,
         engine: &dyn Engine,
     ) -> KernelResult<SetTransactionMap> {
-        let actions = replay_for_app_ids(snapshot, engine)?;
-        scan_application_transactions(actions, None)
+        scan_application_transactions(replay_for_app_ids(snapshot, engine)?, None)
     }
 
     /// Fetch the latest `txn` action for `application_id`, rooted in an authoritative (`Complete`)
@@ -114,10 +113,9 @@ mod tests {
 
         let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
 
-        (
-            SetTransactionScanner::get_all(&snapshot, &engine).unwrap(),
-            SetTransactionScanner::get_one(&snapshot, app_id, &engine).unwrap(),
-        )
+        let txns = SetTransactionScanner::get_all(&snapshot, &engine).unwrap();
+        let txn = SetTransactionScanner::get_one(&snapshot, app_id, &engine).unwrap();
+        (txns, txn)
     }
 
     #[test]

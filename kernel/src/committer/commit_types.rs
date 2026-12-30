@@ -321,8 +321,7 @@ impl CommitMetadata {
     /// that changes the protocol.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn with_protocol_change(mut self) -> Self {
-        let protocol = self.effective_protocol().ok().cloned();
-        self.protocol_metadata.new_protocol = protocol;
+        self.protocol_metadata.new_protocol = self.effective_protocol().ok().cloned();
         self
     }
 
@@ -332,8 +331,7 @@ impl CommitMetadata {
     /// that changes the metadata.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn with_metadata_change(mut self) -> Self {
-        let metadata = self.effective_metadata().ok().cloned();
-        self.protocol_metadata.new_metadata = metadata;
+        self.protocol_metadata.new_metadata = self.effective_metadata().ok().cloned();
         self
     }
 

@@ -386,10 +386,9 @@ impl StagedDataCheck for FileActionUniquenessCheck {
     /// )
     /// ```
     fn project_error(&self) -> Expression {
-        let no_dvs = Predicate::and(
-            col!("addDv.storageType").is_null(),
-            col!("removeDv.storageType").is_null(),
-        );
+        let no_add_dv = col!("addDv.storageType").is_null();
+        let no_remove_dv = col!("removeDv.storageType").is_null();
+        let no_dvs = Predicate::and(no_add_dv, no_remove_dv);
         let matching_dvs = Predicate::and_from([
             col!("addDv.storageType").eq(col!("removeDv.storageType")),
             col!("addDv.pathOrInlineDv").eq(col!("removeDv.pathOrInlineDv")),
@@ -588,10 +587,9 @@ impl ClusteringStatsCheck {
             Predicate::is_null(col!("add.stats.numRecords")),
             Predicate::ne(col!("add.stats.numRecords"), stat(NULL_COUNT)),
         );
-        let missing_bounds = Predicate::or(
-            Predicate::is_null(stat(MIN_VALUES)),
-            Predicate::is_null(stat(MAX_VALUES)),
-        );
+        let missing_min = Predicate::is_null(stat(MIN_VALUES));
+        let missing_max = Predicate::is_null(stat(MAX_VALUES));
+        let missing_bounds = Predicate::or(missing_min, missing_max);
         // TODO(#4631): Validate carried-over clustering stats using the original DV and bounds.
         let is_failed = Predicate::and_from([
             col!("add").is_not_null(),
@@ -687,10 +685,9 @@ impl StagedDataCheck for NoClusteringProviderCheck {
     /// `add IS NOT NULL` selects add rows, because remove rows have a NULL `add`. A NULL or absent
     /// provider passes.
     fn project_error(&self) -> Expression {
-        let is_failed = Predicate::and(
-            Predicate::is_not_null(col!("add")),
-            Predicate::is_not_null(col!("add.clusteringProvider")),
-        );
+        let is_add = Predicate::is_not_null(col!("add"));
+        let has_provider = Predicate::is_not_null(col!("add.clusteringProvider"));
+        let is_failed = Predicate::and(is_add, has_provider);
         Expression::struct_with_nullability_from([col!("add.path")], Expression::from(is_failed))
     }
 
@@ -768,10 +765,9 @@ impl StagedDataCheck for PartitionValuesCheck {
                 lit(column.as_str()),
             )));
         }
-        let is_failed = Predicate::and(
-            Predicate::is_not_null(col!("add")),
-            Predicate::or_from(mismatches),
-        );
+        let is_add = Predicate::is_not_null(col!("add"));
+        let has_mismatch = Predicate::or_from(mismatches);
+        let is_failed = Predicate::and(is_add, has_mismatch);
         Expression::struct_with_nullability_from(
             [col!("add.path"), lit(self.columns.join(", "))],
             Expression::from(is_failed),

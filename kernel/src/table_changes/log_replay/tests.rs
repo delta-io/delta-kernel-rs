@@ -103,9 +103,8 @@ fn get_default_table_config(table_root: &url::Url) -> TableConfiguration {
 
 /// Helper to create a Metadata action with the given schema and configuration
 fn metadata_action(schema: SchemaRef, configuration: HashMap<String, String>) -> Action {
-    Action::Metadata(
-        Metadata::try_new(None, None, schema.clone(), vec![], 0, configuration).unwrap(),
-    )
+    let metadata = Metadata::try_new(None, None, schema.clone(), vec![], 0, configuration).unwrap();
+    Action::Metadata(metadata)
 }
 
 /// Helper to create a Metadata action with row tracking enabled
@@ -1135,10 +1134,7 @@ async fn data_skipping_filter() {
     let table_config = get_default_table_config(&table_root_url);
     let sv = table_changes_action_iter(engine, &table_config, commits, logical_schema, predicate)
         .unwrap()
-        .flat_map(|scan_metadata| {
-            let scan_metadata = scan_metadata.unwrap();
-            scan_metadata.selection_vector
-        })
+        .flat_map(|scan_metadata| scan_metadata.unwrap().selection_vector)
         .collect_vec();
 
     // Note: since the first pair is a dv operation, remove action will always be filtered

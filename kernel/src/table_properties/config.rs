@@ -267,12 +267,10 @@ impl PropertySetOperation {
     /// Preserves interval diagnostics so callers can identify parse failures without matching text.
     fn invalid_value(self, key: &str, value: &str, error: InvalidPropertyError) -> KernelError {
         if let InvalidPropertyError::InvalidInterval(source) = error {
-            return ParseIntervalError::InvalidProperty {
-                key: key.to_owned(),
-                value: value.to_owned(),
-                source: Box::new(source),
-            }
-            .into();
+            let key = key.to_owned();
+            let value = value.to_owned();
+            let source = Box::new(source);
+            return ParseIntervalError::InvalidProperty { key, value, source }.into();
         }
         self.error(match self {
             Self::Create => format!("Invalid value '{value}' for '{key}'"),

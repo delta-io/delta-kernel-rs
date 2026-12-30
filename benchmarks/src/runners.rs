@@ -104,11 +104,10 @@ impl SnapshotStrategy {
 
 /// Splits a `"catalog.schema.table"` name into its three parts.
 fn parse_three_part_name(name: &str) -> Result<(&str, &str, &str), Box<dyn std::error::Error>> {
-    match name.split('.').collect::<Vec<_>>()[..] {
-        [catalog, schema, table] => Ok((catalog, schema, table)),
-        _ => Err(
-            format!("expected a three-part table name 'catalog.schema.table', got: {name}").into(),
-        ),
+    if let [catalog, schema, table] = name.split('.').collect::<Vec<_>>()[..] {
+        Ok((catalog, schema, table))
+    } else {
+        Err(format!("expected a three-part table name 'catalog.schema.table', got: {name}").into())
     }
 }
 
@@ -477,12 +476,8 @@ mod tests {
     fn test_read_metadata_runner_with_invalid_predicate() {
         let mut spec = test_read_spec();
         spec.predicate = Some("a LIKE '%foo'".to_string());
-        let result = ReadMetadataRunner::setup(
-            configured_benchmark_name(&test_table_info(), "test_case", "serial"),
-            &spec,
-            &test_table_info(),
-            test_runtime(),
-        );
+        let name = configured_benchmark_name(&test_table_info(), "test_case", "serial");
+        let result = ReadMetadataRunner::setup(name, &spec, &test_table_info(), test_runtime());
         assert!(result.is_err());
     }
 

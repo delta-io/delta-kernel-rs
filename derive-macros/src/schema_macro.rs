@@ -274,11 +274,10 @@ fn parse_paren_to_end<T: syn::parse::Parse>(input: ParseStream, what: &str) -> s
 
 /// Errors out (pointing at the trailing tokens) if `content` is not fully consumed.
 fn ensure_empty(content: ParseStream, what: &str) -> syn::Result<()> {
-    if content.is_empty() {
-        Ok(())
-    } else {
-        Err(content.error(format!("unexpected tokens after {what}")))
+    if !content.is_empty() {
+        return Err(content.error(format!("unexpected tokens after {what}")));
     }
+    Ok(())
 }
 
 /// Records a name occurrence in the given namespace. When the same key reappears in this body,

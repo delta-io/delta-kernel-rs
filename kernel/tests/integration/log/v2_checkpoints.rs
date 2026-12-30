@@ -533,10 +533,9 @@ async fn test_v2_checkpoint_with_sidecars(
     let mut txn_pairs: Vec<(String, i64)> = txn_rows
         .iter()
         .map(|&r| {
-            (
-                txn_app_id_col.value(r).to_string(),
-                txn_version_col.value(r),
-            )
+            let app_id = txn_app_id_col.value(r).to_string();
+            let version = txn_version_col.value(r);
+            (app_id, version)
         })
         .collect();
     txn_pairs.sort();
@@ -694,8 +693,7 @@ async fn test_v2_checkpoint_partition_values_parsed_and_stats(
             );
         }
 
-        let min_values = get_struct_column_from_struct_array(stats_parsed, MIN_VALUES);
-        let min_id_col = min_values
+        let min_id_col = get_struct_column_from_struct_array(stats_parsed, MIN_VALUES)
             .column_by_name("id")
             .expect("minValues should have id");
         for &row in &add_rows {
@@ -706,8 +704,7 @@ async fn test_v2_checkpoint_partition_values_parsed_and_stats(
             );
         }
 
-        let max_values = get_struct_column_from_struct_array(stats_parsed, MAX_VALUES);
-        let max_id_col = max_values
+        let max_id_col = get_struct_column_from_struct_array(stats_parsed, MAX_VALUES)
             .column_by_name("id")
             .expect("maxValues should have id");
         for &row in &add_rows {
@@ -718,8 +715,7 @@ async fn test_v2_checkpoint_partition_values_parsed_and_stats(
             );
         }
 
-        let pv_parsed = get_struct_column_from_struct_array(add_col, "partitionValues_parsed");
-        let part_key_col = pv_parsed
+        let part_key_col = get_struct_column_from_struct_array(add_col, "partitionValues_parsed")
             .column_by_name("part_key")
             .expect("partitionValues_parsed should have part_key field");
         for &row in &add_rows {
@@ -959,9 +955,8 @@ async fn v2_table_with_domain_metadata_and_txn<E: TaskExecutor>(
 ) -> delta_kernel::Result<Arc<Snapshot>> {
     let state = helper.new_state(None);
     fn make_info_array(names: &[&str]) -> ArrayRef {
-        let name_array: ArrayRef = Arc::new(StringArray::from(
-            names.iter().map(|s| Some(*s)).collect::<Vec<_>>(),
-        ));
+        let values = names.iter().map(|s| Some(*s)).collect::<Vec<_>>();
+        let name_array: ArrayRef = Arc::new(StringArray::from(values));
         let field = Arc::new(ArrowField::new("name", ArrowDataType::Utf8, true));
         Arc::new(StructArray::from(vec![(field, name_array)]))
     }

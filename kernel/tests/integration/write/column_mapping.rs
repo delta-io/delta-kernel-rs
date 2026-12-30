@@ -177,12 +177,11 @@ async fn test_column_mapping_write(
 
             for (i, &selected) in sel.iter().enumerate().take(batch.num_rows()) {
                 if selected && !stats_parsed.is_null(i) {
-                    stats_rows.push((
-                        min_row_num.value(i),
-                        max_row_num.value(i),
-                        min_st.value(i).to_string(),
-                        max_st.value(i).to_string(),
-                    ));
+                    let min_row = min_row_num.value(i);
+                    let max_row = max_row_num.value(i);
+                    let min_street = min_st.value(i).to_string();
+                    let max_street = max_st.value(i).to_string();
+                    stats_rows.push((min_row, max_row, min_street, max_street));
                 }
             }
         }
@@ -251,8 +250,7 @@ async fn test_column_mapping_write(
         let batches: Vec<RecordBatch> = scan
             .execute(engine.clone())?
             .map(|r| {
-                let data = r.unwrap();
-                let arrow = ArrowEngineData::try_from_engine_data(data).unwrap();
+                let arrow = ArrowEngineData::try_from_engine_data(r.unwrap()).unwrap();
                 arrow.record_batch().clone()
             })
             .collect();
@@ -452,10 +450,8 @@ async fn test_same_phy_name_different_path(
         vec![Arc::new(Int32Array::from(vec![100, 200])) as ArrayRef],
         None,
     );
-    let batch = RecordBatch::try_new(
-        Arc::new(arrow_schema),
-        vec![Arc::new(outer1_array), Arc::new(outer2_array)],
-    )?;
+    let schema = Arc::new(arrow_schema);
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(outer1_array), Arc::new(outer2_array)])?;
 
     let snapshot =
         write_batch_to_table(&helper, &snapshot, engine.as_ref(), batch, HashMap::new()).await?;

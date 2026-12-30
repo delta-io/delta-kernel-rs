@@ -211,11 +211,10 @@ impl TableChangesScan {
 
     /// Get the predicate [`PredicateRef`] of the scan.
     fn physical_predicate(&self) -> Option<PredicateRef> {
-        if let PhysicalPredicate::Some(ref predicate, _) = self.state_info.physical_predicate {
-            Some(predicate.clone())
-        } else {
-            None
-        }
+        let PhysicalPredicate::Some(ref predicate, _) = self.state_info.physical_predicate else {
+            return None;
+        };
+        Some(predicate.clone())
     }
 
     /// Perform an "all in one" scan to get the change data feed. This will use the provided
@@ -225,8 +224,7 @@ impl TableChangesScan {
         &self,
         engine: Arc<dyn Engine>,
     ) -> Result<impl ResultIterator<Box<dyn EngineData>> + use<>> {
-        let scan_metadata = self.scan_metadata(engine.clone())?;
-        let scan_files = scan_metadata_to_scan_file(scan_metadata);
+        let scan_files = scan_metadata_to_scan_file(self.scan_metadata(engine.clone())?);
 
         let table_root = self.table_changes.table_root().clone();
         let state_info = self.state_info.clone();
@@ -535,8 +533,7 @@ mod tests {
     #[test]
     fn cdf_predicate_on_unprojected_data_column_in_table_schema_succeeds() {
         let url_str = "memory:///test_table/";
-        let store = Arc::new(InMemory::new());
-        let engine = SyncEngine::new_with_store(store);
+        let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
 
         let schema = schema_ref! {
             nullable "id": INTEGER,

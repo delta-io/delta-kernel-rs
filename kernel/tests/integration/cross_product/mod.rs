@@ -98,8 +98,7 @@ fn assert_table_state(
             .scan_builder()
             .with_schema(scan_schema)
             .build()?;
-        let batches = read_scan(&scan, engine.clone())?;
-        assert_row_ids_unique(&batches);
+        assert_row_ids_unique(&read_scan(&scan, engine.clone())?);
     }
 
     write_and_assert_checksum(&snap, log_state, expected_version, engine.as_ref())?;

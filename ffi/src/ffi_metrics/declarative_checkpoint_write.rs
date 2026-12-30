@@ -291,9 +291,8 @@ mod tests {
         // WHEN: the FFI adapter brackets all borrowed storage in the existing metric callback.
         with_ffi_event(&event, |event| {
             calls += 1;
-            let record = match event {
-                MetricEvent::DeclarativeCheckpointWriteCompleted(record) => record,
-                _ => panic!("wrong event"),
+            let MetricEvent::DeclarativeCheckpointWriteCompleted(record) = event else {
+                panic!("wrong event")
             };
             assert_eq!(record.ctx.operation_id.bytes, ctx.operation_id.as_bytes());
             for (field, expected) in [
@@ -393,9 +392,8 @@ mod tests {
         // WHEN: the callback copies the nested schema and hint before their borrowed views expire.
         with_ffi_event(&event, |event| {
             calls += 1;
-            let record = match event {
-                MetricEvent::DeclarativeCheckpointWriteCompleted(record) => record,
-                _ => panic!("expected a checkpoint-write event"),
+            let MetricEvent::DeclarativeCheckpointWriteCompleted(record) = event else {
+                panic!("expected a checkpoint-write event")
             };
             assert_eq!(
                 record.outcome,
@@ -409,10 +407,9 @@ mod tests {
             let info = unsafe { checkpoint.info.as_ref() }.unwrap();
             assert_eq!(info.checkpoint_type, FfiSelectedCheckpointType::V2);
             assert_eq!((info.leaf_file_count, info.size_in_bytes), (1, 30));
-            copied = Some((
-                unsafe { String::try_from_slice(&info.leaf_schema) }.unwrap(),
-                unsafe { info.last_checkpoint.try_to_kernel() }.unwrap(),
-            ));
+            let leaf_schema = unsafe { String::try_from_slice(&info.leaf_schema) }.unwrap();
+            let last_checkpoint = unsafe { info.last_checkpoint.try_to_kernel() }.unwrap();
+            copied = Some((leaf_schema, last_checkpoint));
         });
         drop(event);
 

@@ -482,10 +482,8 @@ mod tests {
     ) {
         let options = value
             .map(|value| {
-                (
-                    REST_BUILDER_OPTION_TLS_ALLOW_INVALID_HOSTNAMES.to_string(),
-                    value.to_string(),
-                )
+                let option = REST_BUILDER_OPTION_TLS_ALLOW_INVALID_HOSTNAMES.to_string();
+                (option, value.to_string())
             })
             .into_iter()
             .collect();

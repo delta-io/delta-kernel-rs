@@ -282,11 +282,10 @@ fn compaction_maps_missing_file_errors(
         fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
             assert!(matches!(op, Operation::QueryPlan(_)));
             let error = KernelError::FileNotFound(self.path.clone()).with_backtrace();
-            if self.lazy {
-                Ok(PlanResult::Data(Box::new(std::iter::once(Err(error)))))
-            } else {
-                Err(error)
+            if !self.lazy {
+                return Err(error);
             }
+            Ok(PlanResult::Data(Box::new(std::iter::once(Err(error)))))
         }
     }
     let table = TestTableBuilder::new()

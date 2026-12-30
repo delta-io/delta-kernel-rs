@@ -202,8 +202,7 @@ mod tests {
 
     #[test]
     fn registers_interest_only_in_marked_spans() {
-        let reporter = Arc::new(CapturingFrameReporter::default());
-        let layer = FrameReporterLayer::new(reporter);
+        let layer = FrameReporterLayer::new(Arc::new(CapturingFrameReporter::default()));
 
         with_default(Registry::default(), || {
             let unmarked = trace_span!("unmarked-trace");

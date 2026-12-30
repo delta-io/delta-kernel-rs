@@ -18,20 +18,17 @@ impl Parse for HandleDescriptorParams {
     fn parse(input: ParseStream) -> Result<Self> {
         // Parse the "target=..." field (always first)
         let key: Ident = input.parse()?;
-        if let "target" = key.to_string().as_str() {
-            let _: Token![=] = input.parse()?;
-        } else {
+        if key != "target" {
             return Err(Error::new(key.span(), "expected `target` field"));
         }
+        let _: Token![=] = input.parse()?;
         let target: Type = input.parse()?;
         let is_trait = match target {
             Type::Path(_) => false,
             Type::TraitObject(_) => true,
             _ => {
-                return Err(Error::new(
-                    target.span(),
-                    "expected a type or a trait object",
-                ));
+                let span = target.span();
+                return Err(Error::new(span, "expected a type or a trait object"));
             }
         };
 

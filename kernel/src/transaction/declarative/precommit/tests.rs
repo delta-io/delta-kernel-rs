@@ -39,8 +39,7 @@ fn run_checks(checks: CheckList, actions: &[StagedAction]) -> KernelResult<()> {
         }
     }
     let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA, None)?;
-    let summary = executor.execute_plan_into(plan)?;
-    validate_result(summary, &checks)
+    validate_result(executor.execute_plan_into(plan)?, &checks)
 }
 
 fn assert_result(result: KernelResult<()>, expected_error: Option<&str>) -> KernelResult<()> {
@@ -460,8 +459,7 @@ fn partition_values_check_validates_all_rows_in_a_batch() -> KernelResult<()> {
     let adds = vec![make_ref(&executor, &actions)?];
     let checks: CheckList = vec![Box::new(PartitionValuesCheck::try_new(["p1".to_string()])?)];
     let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA, None)?;
-    let summary = executor.execute_plan_into(plan)?;
-    let error = validate_result(summary, &checks).unwrap_err();
+    let error = validate_result(executor.execute_plan_into(plan)?, &checks).unwrap_err();
     let is_partition_values_error = matches!(
         error.without_backtrace(),
         KernelError::InvalidPartitionValues(_)
@@ -587,8 +585,7 @@ fn clustering_statistics_identify_failing_physical_column(
     ];
     let plan = build_plan(&[source], &[], &checks, &stats_schema, None)?;
     assert_eq!(plan.schema, *CheckResults::schema_ref());
-    let summary = executor.execute_plan_into(plan)?;
-    let result = validate_result(summary, &checks);
+    let result = validate_result(executor.execute_plan_into(plan)?, &checks);
     if let Some(column) = expected_column {
         let error = result.unwrap_err();
         assert!(error.to_string().contains("AddFile for 'part'"), "{error}");
@@ -870,8 +867,7 @@ fn empty_inputs(#[values(false, true)] with_source: bool) -> KernelResult<()> {
         vec![]
     };
     let plan = build_plan(&sources, &[], &checks, &STATS_SCHEMA, None)?;
-    let summary = executor.execute_plan_into(plan)?;
-    validate_result(summary, &checks)
+    validate_result(executor.execute_plan_into(plan)?, &checks)
 }
 
 #[rstest]
@@ -1004,8 +1000,7 @@ fn duplicate_paths_within_relation_are_rejected(
     };
     // GIVEN: identical paths in one retained relation, within or across batches.
     let source = if multiple_batches {
-        let source = make_ref(&executor, &[action])?;
-        let input = PlanBuilder::relation_source(source);
+        let input = PlanBuilder::relation_source(make_ref(&executor, &[action])?);
         executor.execute_and_retain(
             "multi-batch",
             PlanBuilder::union_all([input.clone(), input])?.build()?,

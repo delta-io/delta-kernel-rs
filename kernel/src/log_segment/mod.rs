@@ -225,11 +225,8 @@ pub(crate) fn validate_catalog_managed_log_tail(
         )
     );
 
-    validate_catalog_version_bounds(
-        requested_version,
-        max_catalog_version,
-        log_tail.last().map(|path| path.version),
-    )
+    let last_version = log_tail.last().map(|path| path.version);
+    validate_catalog_version_bounds(requested_version, max_catalog_version, last_version)
 }
 
 /// Validate requested and terminal commit versions against a supplied catalog bound.
@@ -522,8 +519,7 @@ impl LogSegment {
             HintAction::CheckpointMetadata(cp) => cp.tags.as_ref(),
             _ => None,
         })?;
-        let raw = tags.get(SIDECAR_FILE_SCHEMA_TAG)?;
-        serde_json::from_str::<StructType>(raw)
+        serde_json::from_str::<StructType>(tags.get(SIDECAR_FILE_SCHEMA_TAG)?)
             .inspect_err(|e| warn!("Unparseable sidecarFileSchema tag, ignoring: {e}"))
             .ok()
     }
@@ -633,11 +629,8 @@ impl LogSegment {
                     checkpoint_search_batch_size,
                     metric_context,
                 )?;
-                (
-                    listing.files,
-                    Some(listing.target_version),
-                    listing.retained_hint,
-                )
+                let target_version = Some(listing.target_version);
+                (listing.files, target_version, listing.retained_hint)
             }
             // Case 3: no usable hint and a requested version. Search backward for a checkpoint.
             (hint, Some(end)) => (
@@ -1615,10 +1608,8 @@ impl LogSegment {
         } else {
             FileType::Parquet
         };
-        Ok(Some((
-            file_type,
-            Self::version_tagged_scan_files(parts, ParsedLogPath::version_as_i64)?,
-        )))
+        let files = Self::version_tagged_scan_files(parts, ParsedLogPath::version_as_i64)?;
+        Ok(Some((file_type, files)))
     }
 
     /// Determines the file actions schema and extracts sidecar file references for checkpoints.
@@ -1994,16 +1985,11 @@ impl LogSegment {
             .ascending_compaction_files
             .iter()
             .fold(0, |cur, f| {
-                if let &ParsedLogPath {
-                    file_type: LogPathFileType::CompactedCommit { hi },
-                    ..
-                } = f
-                {
-                    Version::max(cur, hi)
-                } else {
+                let LogPathFileType::CompactedCommit { hi } = f.file_type else {
                     warn!("Found invalid ParsedLogPath in ascending_compaction_files: {f:?}");
-                    cur
-                }
+                    return cur;
+                };
+                Version::max(cur, hi)
             });
         // we want to subtract off the max of the max compaction end or the checkpoint version
         let to_sub = Version::max(self.checkpoint_version.unwrap_or(0), max_compaction_end);

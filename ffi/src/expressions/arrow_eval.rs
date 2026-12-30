@@ -292,8 +292,7 @@ fn call_eval_pred(
         }
     };
 
-    let arr = import_ffi_array(result_ffi)?;
-    require_boolean_array(arr, num_rows)
+    require_boolean_array(import_ffi_array(result_ffi)?, num_rows)
 }
 
 // === ArrowOpaquePredicateOp ====================================================
@@ -417,18 +416,16 @@ mod tests {
     unsafe fn take_ffi_record_batch(args_in: ArrowFFIData) -> RecordBatch {
         let ArrowFFIData { array, schema } = args_in;
         let array_data = unsafe { from_ffi(array, &schema) }.unwrap();
-        let sa = StructArray::from(array_data);
-        sa.into()
+        StructArray::from(array_data).into()
     }
 
     /// Write an `ArrayRef` into kernel's result slot as Arrow C Data Interface structs, the way a
     /// real engine returns its result from `eval_pred` (out-pointer convention).
     unsafe fn write_result(out: *mut EngineExecResult<ArrowFFIData>, arr: ArrayRef) {
         let array_data = arr.to_data();
-        let ffi = ArrowFFIData {
-            array: FFI_ArrowArray::new(&array_data),
-            schema: FFI_ArrowSchema::try_from(array_data.data_type()).unwrap(),
-        };
+        let array = FFI_ArrowArray::new(&array_data);
+        let schema = FFI_ArrowSchema::try_from(array_data.data_type()).unwrap();
+        let ffi = ArrowFFIData { array, schema };
         unsafe { *out = EngineExecResult::Success(ffi) };
     }
 
@@ -553,10 +550,9 @@ mod tests {
 
     #[test]
     fn composite_starts_with_lower_predicate_round_trips() {
-        let pred = Predicate::arrow_opaque(
-            FfiOpaquePredicateOp::new("STARTS_WITH_LOWER", callbacks_for(engine_starts_with_lower)),
-            [col!("col"), lit("foo")],
-        );
+        let op =
+            FfiOpaquePredicateOp::new("STARTS_WITH_LOWER", callbacks_for(engine_starts_with_lower));
+        let pred = Predicate::arrow_opaque(op, [col!("col"), lit("foo")]);
 
         let batch = batch_with_col(vec![Some("FOOBAR"), Some("Apple"), None, Some("foozzz")]);
         let result = evaluate_predicate(&pred, &batch, false).unwrap();
@@ -571,10 +567,8 @@ mod tests {
     #[test]
     fn starts_with_is_case_sensitive() {
         // Plain op (no LOWER) matches exactly, so case matters here -- unlike the LOWER variant.
-        let pred = Predicate::arrow_opaque(
-            FfiOpaquePredicateOp::new("STARTS_WITH", callbacks_for(engine_starts_with)),
-            [col!("col"), lit("foo")],
-        );
+        let op = FfiOpaquePredicateOp::new("STARTS_WITH", callbacks_for(engine_starts_with));
+        let pred = Predicate::arrow_opaque(op, [col!("col"), lit("foo")]);
         let batch = batch_with_col(vec![Some("foobar"), Some("FOOBAR")]);
         let result = evaluate_predicate(&pred, &batch, false).unwrap();
         assert!(result.value(0), "foobar starts with foo");
@@ -583,10 +577,9 @@ mod tests {
 
     #[test]
     fn inversion_flips_verdicts() {
-        let pred = Predicate::arrow_opaque(
-            FfiOpaquePredicateOp::new("STARTS_WITH_LOWER", callbacks_for(engine_starts_with_lower)),
-            [col!("col"), lit("foo")],
-        );
+        let op =
+            FfiOpaquePredicateOp::new("STARTS_WITH_LOWER", callbacks_for(engine_starts_with_lower));
+        let pred = Predicate::arrow_opaque(op, [col!("col"), lit("foo")]);
         let batch = batch_with_col(vec![Some("FOOBAR"), Some("Apple")]);
         let result = evaluate_predicate(&pred, &batch, true).unwrap();
         assert!(!result.value(0), "inverted: FOOBAR no longer matches");
@@ -598,14 +591,10 @@ mod tests {
     #[test]
     fn composition_and_of_two_opaque_predicates() {
         let cb = callbacks_for(engine_starts_with);
-        let lhs = Predicate::arrow_opaque(
-            FfiOpaquePredicateOp::new("STARTS_WITH", cb.clone()),
-            [col!("col"), lit("F")],
-        );
-        let rhs = Predicate::arrow_opaque(
-            FfiOpaquePredicateOp::new("STARTS_WITH", cb),
-            [col!("col"), lit("FO")],
-        );
+        let op = FfiOpaquePredicateOp::new("STARTS_WITH", cb.clone());
+        let lhs = Predicate::arrow_opaque(op, [col!("col"), lit("F")]);
+        let op = FfiOpaquePredicateOp::new("STARTS_WITH", cb);
+        let rhs = Predicate::arrow_opaque(op, [col!("col"), lit("FO")]);
         let and_pred = Predicate::and_from([lhs, rhs]);
 
         let batch = batch_with_col(vec![Some("FOOBAR"), Some("FBAR"), Some("BAR")]);
@@ -628,10 +617,8 @@ mod tests {
         ) {
             // Leave *out as the pre-initialized `Uninit`: the engine returned without writing.
         }
-        let pred = Predicate::arrow_opaque(
-            FfiOpaquePredicateOp::new("WRITES_NOTHING", callbacks_for(engine_noop)),
-            [col!("col")],
-        );
+        let op = FfiOpaquePredicateOp::new("WRITES_NOTHING", callbacks_for(engine_noop));
+        let pred = Predicate::arrow_opaque(op, [col!("col")]);
         let batch = batch_with_col(vec![Some("x")]);
         let err = evaluate_predicate(&pred, &batch, false).unwrap_err();
         assert!(
@@ -656,10 +643,8 @@ mod tests {
             };
             unsafe { *out = EngineExecResult::Failure(err) };
         }
-        let pred = Predicate::arrow_opaque(
-            FfiOpaquePredicateOp::new("FAILS", callbacks_for(engine_fail)),
-            [col!("col")],
-        );
+        let op = FfiOpaquePredicateOp::new("FAILS", callbacks_for(engine_fail));
+        let pred = Predicate::arrow_opaque(op, [col!("col")]);
         let batch = batch_with_col(vec![Some("x")]);
         let err = evaluate_predicate(&pred, &batch, false).unwrap_err();
         assert!(
@@ -681,10 +666,8 @@ mod tests {
             let arr: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
             unsafe { write_result(out, arr) }
         }
-        let pred = Predicate::arrow_opaque(
-            FfiOpaquePredicateOp::new("RETURNS_INT", callbacks_for(engine_int)),
-            [col!("col")],
-        );
+        let op = FfiOpaquePredicateOp::new("RETURNS_INT", callbacks_for(engine_int));
+        let pred = Predicate::arrow_opaque(op, [col!("col")]);
         let batch = batch_with_col(vec![Some("x"), Some("y"), Some("z")]);
         let err = evaluate_predicate(&pred, &batch, false).unwrap_err();
         assert!(format!("{err}").contains("non-boolean array"), "got: {err}");
@@ -703,10 +686,8 @@ mod tests {
             let arr: ArrayRef = Arc::new(BooleanArray::from(vec![true]));
             unsafe { write_result(out, arr) }
         }
-        let pred = Predicate::arrow_opaque(
-            FfiOpaquePredicateOp::new("RETURNS_SHORT", callbacks_for(engine_short)),
-            [col!("col")],
-        );
+        let op = FfiOpaquePredicateOp::new("RETURNS_SHORT", callbacks_for(engine_short));
+        let pred = Predicate::arrow_opaque(op, [col!("col")]);
         let batch = batch_with_col(vec![Some("x"), Some("y"), Some("z")]);
         let err = evaluate_predicate(&pred, &batch, false).unwrap_err();
         assert!(
@@ -728,10 +709,8 @@ mod tests {
             let _ = unsafe { take_ffi_record_batch(args_in) };
             unsafe { *out = EngineExecResult::Success(ArrowFFIData::empty()) };
         }
-        let pred = Predicate::arrow_opaque(
-            FfiOpaquePredicateOp::new("EMPTY", callbacks_for(engine_empty)),
-            [col!("col")],
-        );
+        let op = FfiOpaquePredicateOp::new("EMPTY", callbacks_for(engine_empty));
+        let pred = Predicate::arrow_opaque(op, [col!("col")]);
         let batch = batch_with_col(vec![Some("x")]);
         let err = evaluate_predicate(&pred, &batch, false).unwrap_err();
         assert!(format!("{err}").contains("no result array"), "got: {err}");
@@ -754,10 +733,8 @@ mod tests {
             let arr: ArrayRef = Arc::new(BooleanArray::from(vec![true; n]));
             unsafe { write_result(out, arr) }
         }
-        let pred = Predicate::arrow_opaque(
-            FfiOpaquePredicateOp::new("ZERO_ARG", callbacks_for(engine_always_true)),
-            [] as [Expression; 0],
-        );
+        let op = FfiOpaquePredicateOp::new("ZERO_ARG", callbacks_for(engine_always_true));
+        let pred = Predicate::arrow_opaque(op, [] as [Expression; 0]);
         let batch = batch_with_col(vec![Some("a"); 5]);
         let result = evaluate_predicate(&pred, &batch, false).unwrap();
         assert_eq!(result.len(), 5);
@@ -826,10 +803,8 @@ mod tests {
         );
 
         // StatsMode routes to eval_pred_stats only.
-        let stats_pred = Predicate::arrow_opaque(
-            FfiOpaquePredicateOp::new("OP", callbacks()).with_mode(EvalMode::StatsMode),
-            [col!("col")],
-        );
+        let op = FfiOpaquePredicateOp::new("OP", callbacks()).with_mode(EvalMode::StatsMode);
+        let stats_pred = Predicate::arrow_opaque(op, [col!("col")]);
         evaluate_predicate(&stats_pred, &batch, false).unwrap();
         assert_eq!(
             ROWS.load(AtomicOrdering::SeqCst),
@@ -947,11 +922,8 @@ mod tests {
                 Some(stats_col_numrecords())
             }
             fn eval_pred_scalar(&self, val: &Scalar, inverted: bool) -> Option<Predicate> {
-                if let Scalar::Boolean(b) = val {
-                    Some(Predicate::literal(*b != inverted))
-                } else {
-                    None
-                }
+                let Scalar::Boolean(b) = val else { return None };
+                Some(Predicate::literal(*b != inverted))
             }
             fn eval_pred_scalar_is_null(&self, _: &Scalar, _: bool) -> Option<Predicate> {
                 None

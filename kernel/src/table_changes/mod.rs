@@ -815,14 +815,10 @@ mod tests {
         let url = delta_kernel::try_parse_uri(path).unwrap();
         let table_changes =
             Arc::new(TableChanges::try_new(url, engine.as_ref(), 0, Some(1)).unwrap());
-        assert_result_error_with_message(
-            table_changes.materialized_row_id_column_name(),
-            "only available for row-tracking change feeds",
-        );
-        assert_result_error_with_message(
-            table_changes.materialized_row_commit_version_column_name(),
-            "only available for row-tracking change feeds",
-        );
+        let result = table_changes.materialized_row_id_column_name();
+        assert_result_error_with_message(result, "only available for row-tracking change feeds");
+        let result = table_changes.materialized_row_commit_version_column_name();
+        assert_result_error_with_message(result, "only available for row-tracking change feeds");
         let res = table_changes.scan_file_listing(engine, TableChangesListingMode::AllChanges);
         assert!(
             matches!(res, Err(Error::Kernel(KernelError::Unsupported(_)))),
@@ -851,10 +847,9 @@ mod tests {
             .await;
 
         let table_root = url::Url::from_directory_path(mock_table.table_root()).unwrap();
-        assert_result_error_with_message(
-            TableChanges::try_new_row_tracking_cdf_listing(table_root, engine.as_ref(), 0, Some(0)),
-            missing_property,
-        );
+        let result =
+            TableChanges::try_new_row_tracking_cdf_listing(table_root, engine.as_ref(), 0, Some(0));
+        assert_result_error_with_message(result, missing_property);
     }
 
     #[test]

@@ -728,8 +728,7 @@ fn dynamic_scan_files(
                     "SyncPlanExecutor DynamicScan with deletion vectors",
                 ));
             }
-            let path = path.value(row);
-            let location = dynamic_scan.base_url.join(path)?;
+            let location = dynamic_scan.base_url.join(path.value(row))?;
             if size.is_null(row) {
                 return Err(KernelError::generic(
                     "DynamicScan file size must not be null",
@@ -2584,8 +2583,7 @@ mod tests {
             vec![Arc::new(nested)],
         )?;
         let executor = SyncPlanExecutor::default();
-        let source = executor.create_ref("nested", schema, batch)?;
-        let plan = PlanBuilder::relation_source(source)
+        let plan = PlanBuilder::relation_source(executor.create_ref("nested", schema, batch)?)
             .filter(Predicate::is_not_null(col!("nested.value")))?
             .project(
                 Expression::struct_from([col!("nested.value")]),

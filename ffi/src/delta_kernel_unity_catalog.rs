@@ -121,19 +121,18 @@ impl UpdateTableClient for FfiUCCommitClient {
             }
         };
 
-        if let Some(client_commit_info) = add_commit {
-            let file_name = client_commit_info.file_name;
-            let commit_info = Some(Commit {
-                version: client_commit_info.version,
-                timestamp: client_commit_info.timestamp,
-                file_name: kernel_string_slice!(file_name),
-                file_size: client_commit_info.file_size,
-                file_modification_timestamp: client_commit_info.file_modification_timestamp,
-            });
-            send_request(commit_info.into())
-        } else {
-            send_request(None.into())
-        }
+        let Some(client_commit_info) = add_commit else {
+            return send_request(None.into());
+        };
+        let file_name = client_commit_info.file_name;
+        let commit_info = Some(Commit {
+            version: client_commit_info.version,
+            timestamp: client_commit_info.timestamp,
+            file_name: kernel_string_slice!(file_name),
+            file_size: client_commit_info.file_size,
+            file_modification_timestamp: client_commit_info.file_modification_timestamp,
+        });
+        send_request(commit_info.into())
     }
 }
 
@@ -254,13 +253,12 @@ fn get_uc_committer_impl(
     let catalog_str: String = unsafe { TryFromStringSlice::try_from_slice(&catalog) }?;
     let schema_str: String = unsafe { TryFromStringSlice::try_from_slice(&schema) }?;
     let table_name_str: String = unsafe { TryFromStringSlice::try_from_slice(&table_name) }?;
-    let committer: Box<dyn Committer> = Box::new(FfiUCCommitter {
-        inner: UCCommitter::new(
-            client,
-            table_id_str,
-            TableIdentifier::new(catalog_str, schema_str, table_name_str),
-        ),
-    });
+    let inner = UCCommitter::new(
+        client,
+        table_id_str,
+        TableIdentifier::new(catalog_str, schema_str, table_name_str),
+    );
+    let committer: Box<dyn Committer> = Box::new(FfiUCCommitter { inner });
     Ok(committer.into())
 }
 
@@ -340,18 +338,17 @@ pub(crate) mod tests {
             context.last_staged_filename = Some(file_name);
         }
         context.last_commit_table_id = Some(table_id.clone());
-        if context.should_fail_commit {
-            let error_msg = "Test commit failure";
-            let error_str = unsafe {
-                ok_or_panic(allocate_kernel_string(
-                    kernel_string_slice!(error_msg),
-                    &TEST_ERROR_ALLOCATORS,
-                ))
-            };
-            OptionalValue::Some(error_str)
-        } else {
-            OptionalValue::None
+        if !context.should_fail_commit {
+            return OptionalValue::None;
         }
+        let error_msg = "Test commit failure";
+        let error_str = unsafe {
+            ok_or_panic(allocate_kernel_string(
+                kernel_string_slice!(error_msg),
+                &TEST_ERROR_ALLOCATORS,
+            ))
+        };
+        OptionalValue::Some(error_str)
     }
 
     #[test]

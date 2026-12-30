@@ -20,8 +20,7 @@ use crate::common::write_utils::collect_all_parquet_field_ids;
 
 #[tokio::test]
 async fn test_nested_field_ids_round_trip() {
-    let nested_ids_meta_key = ColumnMetadataKey::ColumnMappingNestedIds.as_ref();
-    let kernel_schema = build_kernel_schema(nested_ids_meta_key);
+    let kernel_schema = build_kernel_schema(ColumnMetadataKey::ColumnMappingNestedIds.as_ref());
     let arrow_schema: ArrowSchema = (&kernel_schema).try_into_arrow().unwrap();
 
     // Empty record batch is enough; the parquet writer still emits the schema (with field ids)

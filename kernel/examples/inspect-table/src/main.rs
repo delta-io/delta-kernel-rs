@@ -216,8 +216,7 @@ fn try_main() -> delta_kernel::Result<()> {
             let scan = ScanBuilder::new(snapshot).build()?;
             let scan_metadata_iter = scan.scan_metadata(&engine)?;
             for res in scan_metadata_iter {
-                let scan_metadata = res?;
-                scan_metadata.visit_scan_files((), print_scan_file)?;
+                res?.visit_scan_files((), print_scan_file)?;
             }
         }
         Commands::Actions { oldest_first } => {

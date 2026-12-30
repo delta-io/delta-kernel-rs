@@ -86,13 +86,11 @@ impl<'de> Deserialize<'de> for MetadataKey {
             }
 
             fn visit_bytes<E: serde::de::Error>(self, key: &[u8]) -> Result<Self::Value, E> {
-                let key = std::str::from_utf8(key).map_err(E::custom)?;
-                Ok(key.into())
+                Ok(std::str::from_utf8(key).map_err(E::custom)?.into())
             }
 
             fn visit_byte_buf<E: serde::de::Error>(self, key: Vec<u8>) -> Result<Self::Value, E> {
-                let key = String::from_utf8(key).map_err(E::custom)?;
-                Ok(key.into())
+                Ok(String::from_utf8(key).map_err(E::custom)?.into())
             }
         }
         deserializer.deserialize_string(KeyVisitor)
@@ -216,11 +214,9 @@ mod tests {
     fn moving_custom_keys_into_strings_preserves_the_allocation() {
         let owned = "custom.key".to_owned();
         let pointer = owned.as_ptr();
-        let key = MetadataKey::from(Cow::Owned(owned));
-        let owned = String::from(key);
+        let owned = String::from(MetadataKey::from(Cow::Owned(owned)));
         assert_eq!(owned.as_ptr(), pointer);
-        let key = MetadataKey::from(owned.into_boxed_str());
-        let owned = String::from(key);
+        let owned = String::from(MetadataKey::from(owned.into_boxed_str()));
         assert_eq!(owned.as_ptr(), pointer);
     }
 

@@ -493,8 +493,7 @@ fn test_physical_predicate_case_insensitive_unknown_column() {
 #[test]
 fn test_scan_builder_accepts_predicate_on_unprojected_data_column() {
     let url = "memory:///test_table/";
-    let store = Arc::new(InMemory::new());
-    let engine = SyncEngine::new_with_store(store);
+    let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
 
     let schema = schema_ref! {
         nullable "number": LONG,
@@ -527,8 +526,7 @@ fn test_scan_builder_accepts_predicate_on_unprojected_data_column() {
 #[test]
 fn test_scan_builder_rejects_predicate_on_projection_only_metadata_column() {
     let url = "memory:///test_table/";
-    let store = Arc::new(InMemory::new());
-    let engine = SyncEngine::new_with_store(store);
+    let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
 
     let schema = schema_ref! { nullable "id": LONG };
     create_table(url, schema, "DefaultEngine", true)
@@ -672,12 +670,11 @@ fn test_without_row_transforms_scan_metadata_lists_files_column_mapping() {
 #[test]
 fn test_without_row_transforms_rejects_execute() {
     let (engine, snapshot) = without_transforms_snapshot("./tests/data/basic_partitioned/");
-    let scan = snapshot
+    let err = snapshot
         .scan_builder()
         .without_row_transforms()
         .build()
-        .unwrap();
-    let err = scan
+        .unwrap()
         .execute(engine)
         .err()
         .expect("execute must error when row transforms are skipped");
@@ -759,8 +756,7 @@ fn get_files_for_scan(scan: Scan, engine: &dyn Engine) -> Result<Vec<String>> {
     }
     let mut files = vec![];
     for res in scan_metadata_iter {
-        let scan_metadata = res?;
-        files = scan_metadata.visit_scan_files(files, scan_metadata_callback)?;
+        files = res?.visit_scan_files(files, scan_metadata_callback)?;
     }
     Ok(files)
 }
@@ -773,8 +769,7 @@ fn test_scan_metadata_paths() {
     let engine = SyncEngine::new();
 
     let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
-    let scan = snapshot.scan_builder().build().unwrap();
-    let files = get_files_for_scan(scan, &engine).unwrap();
+    let files = get_files_for_scan(snapshot.scan_builder().build().unwrap(), &engine).unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(
         files[0],
@@ -1336,8 +1331,7 @@ fn test_scan_with_checkpoint() -> Result<()> {
     let engine = SyncEngine::new();
 
     let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
-    let scan = snapshot.scan_builder().build()?;
-    let files = get_files_for_scan(scan, &engine)?;
+    let files = get_files_for_scan(snapshot.scan_builder().build()?, &engine)?;
     // test case:
     //
     // commit0:     P and M, no add/remove
@@ -1721,11 +1715,8 @@ impl CheckpointParquetBuilder {
             true,
         )];
         if include_partition_values {
-            add_fields.push(Field::new(
-                "partitionValues_parsed",
-                ArrowDataType::Struct(partition_fields.clone()),
-                true,
-            ));
+            let partition_type = ArrowDataType::Struct(partition_fields.clone());
+            add_fields.push(Field::new("partitionValues_parsed", partition_type, true));
         }
         let add_fields = Fields::from(add_fields);
         let arrow_schema = Arc::new(ArrowSchema::new(vec![Field::new(
@@ -1733,8 +1724,7 @@ impl CheckpointParquetBuilder {
             ArrowDataType::Struct(add_fields.clone()),
             true,
         )]));
-        let buffer = Vec::new();
-        let writer = ArrowWriter::try_new(buffer, arrow_schema.clone(), None).unwrap();
+        let writer = ArrowWriter::try_new(Vec::new(), arrow_schema.clone(), None).unwrap();
         Self {
             arrow_schema,
             stat_value_fields,
@@ -1826,10 +1816,8 @@ impl CheckpointParquetBuilder {
                 self.partition_fields[0].clone(),
                 Arc::new(StringArray::from(values.parts)) as Arc<dyn Array>,
             )]);
-            add_children.push((
-                self.add_fields[1].clone(),
-                Arc::new(partition_values) as Arc<dyn Array>,
-            ));
+            let field = self.add_fields[1].clone();
+            add_children.push((field, Arc::new(partition_values) as Arc<dyn Array>));
         }
         let add = StructArray::from(add_children);
         let batch = RecordBatch::try_new(self.arrow_schema.clone(), vec![Arc::new(add)]).unwrap();
@@ -1840,8 +1828,7 @@ impl CheckpointParquetBuilder {
 
     /// Finishes writing and returns the parquet bytes.
     fn finish(mut self) -> Bytes {
-        let writer = self.writer.take().unwrap();
-        self.buffer = writer.into_inner().unwrap();
+        self.buffer = self.writer.take().unwrap().into_inner().unwrap();
         Bytes::from(self.buffer)
     }
 }
@@ -2605,10 +2592,9 @@ fn scan_metadata_struct_columns_returns_expected_stats(
         for row in 0..filtered.num_rows() {
             assert!(!stats_parsed.is_null(row));
             assert_eq!(num_records.value(row), 100);
-            actual_min_max.push((
-                array_value_to_string(probe_min.as_ref(), row).unwrap(),
-                array_value_to_string(probe_max.as_ref(), row).unwrap(),
-            ));
+            let min = array_value_to_string(probe_min.as_ref(), row).unwrap();
+            let max = array_value_to_string(probe_max.as_ref(), row).unwrap();
+            actual_min_max.push((min, max));
         }
     }
 
@@ -2721,8 +2707,7 @@ fn scan_builder_tolerates_nonexistent_extra_indexed_column() {
 #[case::id_column_mapping(Some("id"))]
 fn scan_builder_stats_output_schemas_match_scan_output(#[case] column_mapping_mode: Option<&str>) {
     let table_root = "memory:///expected-stats-schemas/";
-    let store = Arc::new(InMemory::new());
-    let engine = SyncEngine::new_with_store(store);
+    let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
     let schema = schema_ref! {
         nullable "id": LONG,
         nullable "value": LONG,
@@ -2800,8 +2785,7 @@ fn scan_builder_stats_output_schemas_returns_none_without_data_columns(
         "memory:///expected-stats-schemas-empty-{}/",
         column_mapping_mode.unwrap_or("none")
     );
-    let store = Arc::new(InMemory::new());
-    let engine = SyncEngine::new_with_store(store);
+    let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
     let mut create_builder = create_table(
         &table_root,
         schema_ref! { nullable "id": LONG },
@@ -2838,8 +2822,7 @@ fn scan_builder_stats_output_schemas_respect_explicit_columns_and_partitions(
     #[case] column_mapping_mode: Option<&str>,
 ) {
     let table_root = "memory:///expected-stats-schemas-explicit/";
-    let store = Arc::new(InMemory::new());
-    let engine = SyncEngine::new_with_store(store);
+    let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
     let schema = schema_ref! {
         nullable "id": LONG,
         nullable "info": {
@@ -2893,8 +2876,7 @@ fn scan_builder_stats_output_schemas_respect_explicit_columns_and_partitions(
 #[test]
 fn scan_builder_stats_output_schemas_handle_extra_column_shapes() {
     let table_root = "memory:///expected-stats-schemas-extra-shapes/";
-    let store = Arc::new(InMemory::new());
-    let engine = SyncEngine::new_with_store(store);
+    let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
     let schema = schema_ref! {
         nullable "id": LONG,
         nullable "info": {
@@ -2946,8 +2928,7 @@ fn scan_builder_stats_output_schemas_handle_extra_column_shapes() {
 #[test]
 fn scan_builder_stats_output_schemas_validate_selected_columns() {
     let table_root = "memory:///expected-stats-schemas-selected-columns/";
-    let store = Arc::new(InMemory::new());
-    let engine = SyncEngine::new_with_store(store);
+    let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
     let schema = schema_ref! {
         nullable "info": {
             nullable "name": STRING,
@@ -3002,8 +2983,7 @@ fn scan_builder_stats_output_schemas_follow_struct_columns(
         "memory:///selected-stats-schemas-{}/",
         column_mapping_mode.unwrap_or("none")
     );
-    let store = Arc::new(InMemory::new());
-    let engine = SyncEngine::new_with_store(store);
+    let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
     let schema = schema_ref! {
         nullable "id": LONG,
         nullable "name": STRING,

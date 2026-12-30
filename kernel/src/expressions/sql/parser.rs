@@ -49,9 +49,8 @@ pub(super) struct Comparison {
 /// Parse a token stream into a single [`Comparison`]. The grammar has no junctions, so any tokens
 /// left over after one comparison are an error.
 pub(super) fn parse(tokens: Vec<Token>) -> KernelResult<Comparison> {
-    let mut parser = Parser {
-        tokens: tokens.into_iter().peekable(),
-    };
+    let tokens = tokens.into_iter().peekable();
+    let mut parser = Parser { tokens };
     let comparison = parser.parse_comparison()?;
     if parser.advance().is_some() {
         return Err(KernelError::generic(

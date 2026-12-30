@@ -369,9 +369,8 @@ mod tests {
     }
 
     fn decimal_type(precision: u8, scale: u8) -> DataType {
-        DataType::Primitive(PrimitiveType::Decimal(
-            DecimalType::try_new(precision, scale).unwrap(),
-        ))
+        let decimal = DecimalType::try_new(precision, scale).unwrap();
+        DataType::Primitive(PrimitiveType::Decimal(decimal))
     }
 
     #[rstest]

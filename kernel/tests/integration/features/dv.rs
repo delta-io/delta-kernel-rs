@@ -75,8 +75,7 @@ fn test_table_scan(
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
     let scan = snapshot.scan_builder().build()?;
 
-    let stream = scan.execute(engine)?;
-    let total_rows = count_total_scan_rows(stream)?;
+    let total_rows = count_total_scan_rows(scan.execute(engine)?)?;
     assert_eq!(total_rows, expected_rows);
     Ok(())
 }
@@ -232,8 +231,7 @@ async fn test_write_deletion_vectors_end_to_end(
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
 
     let scan = snapshot.scan_builder().build()?;
-    let stream = scan.execute(engine.clone())?;
-    let total_rows_before = count_total_scan_rows(stream)?;
+    let total_rows_before = count_total_scan_rows(scan.execute(engine.clone())?)?;
     assert_eq!(total_rows_before, 20, "Should have 20 rows before deletion");
 
     // Step 4: First deletion - Apply DV only to the first file (delete rows 2, 5, and 7)

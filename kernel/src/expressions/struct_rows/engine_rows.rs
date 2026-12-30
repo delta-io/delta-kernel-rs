@@ -57,21 +57,20 @@ fn read_fields<'a>(
     schema
         .fields()
         .map(|field| {
-            if let DataType::Struct(children) = field.data_type() {
-                path.path_mut().push(field.name().clone());
-                let nulls = batch.is_null(path)?;
-                let fields = read_fields(batch, children, path, getters)?;
-                path.path_mut().pop();
-                Ok(FieldReader::Struct {
-                    schema: Arc::new(children.as_ref().clone()),
-                    fields,
-                    nulls,
-                })
-            } else {
-                Ok(FieldReader::Leaf(getters.next().ok_or_else(|| {
+            let DataType::Struct(children) = field.data_type() else {
+                return Ok(FieldReader::Leaf(getters.next().ok_or_else(|| {
                     KernelError::missing_column("Missing result column getter")
-                })?))
-            }
+                })?));
+            };
+            path.path_mut().push(field.name().clone());
+            let nulls = batch.is_null(path)?;
+            let fields = read_fields(batch, children, path, getters)?;
+            path.path_mut().pop();
+            Ok(FieldReader::Struct {
+                schema: Arc::new(children.as_ref().clone()),
+                fields,
+                nulls,
+            })
         })
         .collect()
 }
@@ -142,15 +141,14 @@ pub(crate) fn ensure_supported(field: &StructField) -> KernelResult<()> {
         DataType::UserDefined(_) => false,
         DataType::Variant(_) | DataType::File(_) => false,
     };
-    if supported {
-        Ok(())
-    } else {
-        Err(KernelError::unsupported(format!(
+    if !supported {
+        return Err(KernelError::unsupported(format!(
             "Plan result field {} has unsupported type {}",
             field.name(),
             field.data_type()
-        )))
+        )));
     }
+    Ok(())
 }
 
 fn read_scalar<'a>(

@@ -788,8 +788,7 @@ fn treemap_to_bools_with(treemap: RoaringTreemap, set_bit: bool) -> Vec<bool> {
             let bitmaps = treemap.bitmaps();
             for (index, bitmap) in bitmaps {
                 for bit in bitmap.iter() {
-                    let vec_index = combine(index, bit);
-                    result[vec_index] = set_bit;
+                    result[combine(index, bit)] = set_bit;
                 }
             }
             result

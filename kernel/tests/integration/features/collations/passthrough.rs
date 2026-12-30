@@ -901,10 +901,9 @@ async fn checkpoint_repeatedly_preserves_multiple_identifiers_and_sparse_bounds(
 }
 
 fn remove_null_padding(value: &mut Value) {
-    if let Value::Object(fields) = value {
-        fields.retain(|_, value| {
-            remove_null_padding(value);
-            !value.is_null() && value.as_object().is_none_or(|fields| !fields.is_empty())
-        });
-    }
+    let Value::Object(fields) = value else { return };
+    fields.retain(|_, value| {
+        remove_null_padding(value);
+        !value.is_null() && value.as_object().is_none_or(|fields| !fields.is_empty())
+    });
 }

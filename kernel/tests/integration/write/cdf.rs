@@ -394,20 +394,19 @@ async fn test_file_rewrite_validates_explicit_data_change(
 
                 let batch = StructArray::from(batch);
                 let paths: &StringArray = resolve_struct_field(&batch, &["path".into()]);
-                if let Some(row) = paths
+                let Some(row) = paths
                     .iter()
                     .position(|path| path == Some("existing.parquet"))
-                {
-                    let dv_paths: &StringArray = resolve_struct_field(
-                        &batch,
-                        &["deletionVector".into(), "pathOrInlineDv".into()],
-                    );
-                    let cardinalities: &Int64Array = resolve_struct_field(
-                        &batch,
-                        &["deletionVector".into(), "cardinality".into()],
-                    );
-                    existing_dv = Some((dv_paths.value(row).to_string(), cardinalities.value(row)));
-                }
+                else {
+                    continue;
+                };
+                let dv_paths: &StringArray = resolve_struct_field(
+                    &batch,
+                    &["deletionVector".into(), "pathOrInlineDv".into()],
+                );
+                let cardinalities: &Int64Array =
+                    resolve_struct_field(&batch, &["deletionVector".into(), "cardinality".into()]);
+                existing_dv = Some((dv_paths.value(row).to_string(), cardinalities.value(row)));
             }
             assert_eq!(active_files, if use_dv { 2 } else { 1 });
             assert_eq!(

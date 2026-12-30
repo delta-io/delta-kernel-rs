@@ -183,10 +183,9 @@ impl ParquetStatsProvider for RowGroupFilter<'_> {
 fn extract_min_scalar(data_type: &DataType, column: &ColumnChunkMetaData) -> Option<Scalar> {
     let stats = column.statistics()?;
     let value = match (data_type.as_primitive_opt()?, stats) {
-        (PrimitiveType::String, _) => {
-            let bytes = byte_array_bound(stats, StatBound::Min)?;
-            std::str::from_utf8(bytes).ok()?.into()
-        }
+        (PrimitiveType::String, _) => std::str::from_utf8(byte_array_bound(stats, StatBound::Min)?)
+            .ok()?
+            .into(),
         (PrimitiveType::Long, Statistics::Int64(s)) => s.min_opt()?.into(),
         (PrimitiveType::Long, Statistics::Int32(s)) => (*s.min_opt()? as i64).into(),
         (PrimitiveType::Long, _) => return None,
@@ -238,10 +237,9 @@ fn extract_min_scalar(data_type: &DataType, column: &ColumnChunkMetaData) -> Opt
 fn extract_max_scalar(data_type: &DataType, column: &ColumnChunkMetaData) -> Option<Scalar> {
     let stats = column.statistics()?;
     let value = match (data_type.as_primitive_opt()?, stats) {
-        (PrimitiveType::String, _) => {
-            let bytes = byte_array_bound(stats, StatBound::Max)?;
-            std::str::from_utf8(bytes).ok()?.into()
-        }
+        (PrimitiveType::String, _) => std::str::from_utf8(byte_array_bound(stats, StatBound::Max)?)
+            .ok()?
+            .into(),
         (PrimitiveType::Long, Statistics::Int64(s)) => s.max_opt()?.into(),
         (PrimitiveType::Long, Statistics::Int32(s)) => (*s.max_opt()? as i64).into(),
         (PrimitiveType::Long, _) => return None,
@@ -535,8 +533,7 @@ impl<'a> CheckpointRowGroupFilter<'a> {
         get_index: impl FnOnce(&StatsColumnIndices) -> Option<usize>,
         extract: impl FnOnce(&DataType, &ColumnChunkMetaData) -> Option<Scalar>,
     ) -> Option<Scalar> {
-        let indices = self.stats_column_indices.get(col)?;
-        let stat_index = get_index(indices)?;
+        let stat_index = get_index(self.stats_column_indices.get(col)?)?;
         // If the stat column has any nulls, some files are missing this stat and the footer
         // aggregate is unreliable.
         if column_has_nulls(self.row_group, stat_index) {
@@ -569,8 +566,7 @@ impl ParquetStatsProvider for CheckpointRowGroupFilter<'_> {
             let &idx = self.partition_column_indices.get(col)?;
             return extract_nullcount(self.get_stats_at(idx));
         }
-        let indices = self.stats_column_indices.get(col)?;
-        let nullcount_index = indices.nullcount_index?;
+        let nullcount_index = self.stats_column_indices.get(col)?.nullcount_index?;
         // If the nullCount stat column itself has nulls, some files are missing nullCount
         // stats, making the aggregate unreliable.
         if column_has_nulls(self.row_group, nullcount_index) {

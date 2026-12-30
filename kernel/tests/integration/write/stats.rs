@@ -236,8 +236,7 @@ async fn test_write_stats_for_complex_type_columns(
     let batches: Vec<RecordBatch> = scan
         .execute(engine.clone())?
         .map(|r| {
-            let data = r.unwrap();
-            ArrowEngineData::try_from_engine_data(data)
+            ArrowEngineData::try_from_engine_data(r.unwrap())
                 .unwrap()
                 .record_batch()
                 .clone()
@@ -342,13 +341,8 @@ async fn test_write_stats_nested_complex_types_respect_column_limit(
         None,
     );
     let map_offsets = OffsetBuffer::new(vec![0, 1, 2, 2].into());
-    let map_array = MapArray::new(
-        map_entries_field,
-        map_offsets,
-        entries,
-        Some(NullBuffer::from_iter([true, true, false])),
-        map_sorted,
-    );
+    let nulls = Some(NullBuffer::from_iter([true, true, false]));
+    let map_array = MapArray::new(map_entries_field, map_offsets, entries, nulls, map_sorted);
 
     // Assemble the data struct
     let data_array = StructArray::new(

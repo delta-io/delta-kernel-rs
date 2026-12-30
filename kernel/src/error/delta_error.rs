@@ -735,11 +735,8 @@ struct DeltaErrorContext {
 /// and backtrace and is diagnostic text, not a stable classification key.
 impl fmt::Display for DeltaError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        render_template(
-            self.condition.message_template(),
-            &self.parameters,
-            formatter,
-        )
+        let template = self.condition.message_template();
+        render_template(template, &self.parameters, formatter)
     }
 }
 
@@ -857,10 +854,8 @@ mod tests {
         let backtrace = Box::new(Backtrace::force_capture());
         let original_backtrace = std::ptr::from_ref(backtrace.as_ref());
         let kernel = if backtraced {
-            KernelError::Backtraced {
-                source: Box::new(kernel),
-                backtrace,
-            }
+            let source = Box::new(kernel);
+            KernelError::Backtraced { source, backtrace }
         } else {
             kernel
         };
@@ -1391,8 +1386,7 @@ mod tests {
     fn envelope_preserves_original_cause_without_exposing_it_in_display() {
         let source = Box::new(io::Error::other("private cause"));
         let original_source = std::ptr::from_ref(source.as_ref());
-        let delta = version_gap_error("0, 2", Some(source));
-        let error = Error::from(delta);
+        let error = Error::from(version_gap_error("0, 2", Some(source)));
         let Error::Delta(delta) = &error else {
             panic!("expected a Delta error");
         };

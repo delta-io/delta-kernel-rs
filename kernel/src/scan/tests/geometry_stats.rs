@@ -210,11 +210,9 @@ fn collect_geometry_bounds(
         for bound in [MIN_VALUES, MAX_VALUES] {
             let corners = get_column!(get_column!(stats, bound, StructArray), "g", BinaryArray);
             for row in 0..batch.num_rows() {
-                actual.push((
-                    paths.value(row).to_owned(),
-                    bound,
-                    corners.is_valid(row).then(|| corners.value(row).to_vec()),
-                ));
+                let path = paths.value(row).to_owned();
+                let row_corners = corners.is_valid(row).then(|| corners.value(row).to_vec());
+                actual.push((path, bound, row_corners));
             }
         }
     }

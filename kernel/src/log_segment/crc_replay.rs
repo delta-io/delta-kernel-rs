@@ -102,10 +102,8 @@ impl LogSegment {
         // advancement as Delta errors using the base and target versions, preserving the
         // original error sources.
         let advanced = self.build_crc_from_base(engine, base)?;
-        Ok(Some((
-            Arc::new(advanced),
-            ProtocolMetadataSource::CrcAdvancedByReplay,
-        )))
+        let crc = Arc::new(advanced);
+        Ok(Some((crc, ProtocolMetadataSource::CrcAdvancedByReplay)))
     }
 
     /// Pick the latest CRC to use as an advance base: this segment's on-disk CRC or
@@ -1442,10 +1440,8 @@ mod tests {
         )
         .unwrap();
         for base in [0, 5] {
-            assert_result_error_with_message(
-                segment.build_crc_delta_from_base(&engine, base, None),
-                "must be strictly less than end_version",
-            );
+            let result = segment.build_crc_delta_from_base(&engine, base, None);
+            assert_result_error_with_message(result, "must be strictly less than end_version");
         }
     }
 

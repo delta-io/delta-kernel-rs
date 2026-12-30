@@ -411,8 +411,7 @@ fn read_scan_metadata(
     let scan_metadata = scan.scan_metadata(engine)?;
     let mut scan_files = vec![];
     for res in scan_metadata {
-        let scan_metadata = res?;
-        scan_files = scan_metadata.visit_scan_files(scan_files, scan_metadata_callback)?;
+        scan_files = res?.visit_scan_files(scan_files, scan_metadata_callback)?;
     }
 
     let mut batches = vec![];
@@ -504,12 +503,8 @@ fn read_table_data_str(
     predicate: Option<Pred>,
     expected: Vec<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    read_table_data(
-        path,
-        select_cols,
-        predicate,
-        expected.into_iter().map(String::from).collect(),
-    )
+    let expected = expected.into_iter().map(String::from).collect();
+    read_table_data(path, select_cols, predicate, expected)
 }
 
 #[test]
@@ -2303,8 +2298,7 @@ fn struct_stats_surfaced_in_scan_file(
 
     let mut scan_files = vec![];
     for res in scan.scan_metadata(engine.as_ref())? {
-        let scan_metadata = res?;
-        scan_files = scan_metadata.visit_scan_files(scan_files, scan_metadata_callback)?;
+        scan_files = res?.visit_scan_files(scan_files, scan_metadata_callback)?;
     }
 
     assert_eq!(scan_files.len(), 5, "expected 5 files in checkpoint");
@@ -2349,8 +2343,7 @@ fn struct_stats_only_no_op_on_json_only_table(
 
     let mut scan_files = vec![];
     for res in scan.scan_metadata(engine.as_ref())? {
-        let scan_metadata = res?;
-        scan_files = scan_metadata.visit_scan_files(scan_files, scan_metadata_callback)?;
+        scan_files = res?.visit_scan_files(scan_files, scan_metadata_callback)?;
     }
 
     assert!(!scan_files.is_empty());
@@ -2393,8 +2386,7 @@ fn struct_stats_only_preserves_data_skipping(
 
     let mut scan_files = vec![];
     for res in scan.scan_metadata(engine.as_ref())? {
-        let scan_metadata = res?;
-        scan_files = scan_metadata.visit_scan_files(scan_files, scan_metadata_callback)?;
+        scan_files = res?.visit_scan_files(scan_files, scan_metadata_callback)?;
     }
 
     assert_eq!(
@@ -2795,19 +2787,18 @@ async fn read_table_with_void_in_nested_struct() -> Result<(), Box<dyn std::erro
     let info_field = logical_schema
         .field("info")
         .expect("info should exist in scan");
-    if let DataType::Struct(inner) = info_field.data_type() {
-        assert!(
-            inner.field("v").is_some(),
-            "void field 'v' should be preserved"
-        );
-        assert!(
-            inner.field("name").is_some(),
-            "non-void field 'name' should remain"
-        );
-        assert_eq!(inner.fields().count(), 2);
-    } else {
+    let DataType::Struct(inner) = info_field.data_type() else {
         panic!("info should be a struct type");
-    }
+    };
+    assert!(
+        inner.field("v").is_some(),
+        "void field 'v' should be preserved"
+    );
+    assert!(
+        inner.field("name").is_some(),
+        "non-void field 'name' should remain"
+    );
+    assert_eq!(inner.fields().count(), 2);
 
     // Execute the scan and verify void field appears as null in the struct
     let batches = read_scan(&scan, engine)?;

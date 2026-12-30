@@ -459,10 +459,8 @@ mod row_tracking_preservation {
 
         // === Commit and verify the result ===
         if let Some(expected_error) = test_case.expects_error() {
-            assert_result_error_with_message(
-                helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state),
-                expected_error,
-            );
+            let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state);
+            assert_result_error_with_message(result, expected_error);
         } else {
             let snapshot = helper
                 .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
@@ -521,10 +519,8 @@ mod row_tracking_preservation {
         )?;
 
         // === Verify the commit is rejected ===
-        assert_result_error_with_message(
-            helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state),
-            "Transaction::ack_row_tracking_preservation()",
-        );
+        let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state);
+        assert_result_error_with_message(result, "Transaction::ack_row_tracking_preservation()");
         Ok(())
     }
 
@@ -825,10 +821,8 @@ mod row_tracking_preservation {
             .map(|row| {
                 assert!(base_row_ids.is_valid(row));
                 assert!(default_row_commit_versions.is_valid(row));
-                (
-                    base_row_ids.value(row),
-                    default_row_commit_versions.value(row),
-                )
+                let base_row_id = base_row_ids.value(row);
+                (base_row_id, default_row_commit_versions.value(row))
             })
             .collect::<Vec<_>>();
         metadata.sort_unstable();
@@ -1038,11 +1032,9 @@ fn collect_rows(
             .unwrap()
             .as_primitive::<Int64Type>();
         rows.extend((0..batch.num_rows()).map(|row| {
-            (
-                numbers.value(row),
-                row_ids.value(row),
-                row_commit_versions.value(row),
-            )
+            let number = numbers.value(row);
+            let row_id = row_ids.value(row);
+            (number, row_id, row_commit_versions.value(row))
         }));
     }
     rows.sort_unstable();

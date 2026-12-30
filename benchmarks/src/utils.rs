@@ -207,10 +207,8 @@ mod tests {
         let workload_keys: HashSet<_> = workloads
             .iter()
             .map(|workload| {
-                (
-                    workload.table_info.registry_table_key().unwrap(),
-                    workload.case_name.as_str(),
-                )
+                let table_key = workload.table_info.registry_table_key().unwrap();
+                (table_key, workload.case_name.as_str())
             })
             .collect();
         for (table, case) in registry.keys() {

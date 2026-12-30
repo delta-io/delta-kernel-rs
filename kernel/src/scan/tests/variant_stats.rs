@@ -234,12 +234,10 @@ fn collect_variant_bounds(
             let metadata = get_column!(variant, "metadata", BinaryArray);
             let value = get_column!(variant, "value", BinaryArray);
             for row in 0..batch.num_rows() {
-                actual.push((
-                    paths.value(row).to_string(),
-                    bound,
-                    metadata.value(row).to_vec(),
-                    value.value(row).to_vec(),
-                ));
+                let path = paths.value(row).to_string();
+                let row_metadata = metadata.value(row).to_vec();
+                let row_value = value.value(row).to_vec();
+                actual.push((path, bound, row_metadata, row_value));
             }
         }
     }

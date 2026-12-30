@@ -275,15 +275,14 @@ pub trait KernelPredicateEvaluator {
         inverted: bool,
     ) -> Option<Self::Output> {
         if let Scalar::Null(_) = val {
-            self.eval_pred_is_null(col, !inverted)
-        } else {
-            let mut args = [
-                self.eval_pred_is_null(col, inverted),
-                self.eval_pred_eq(col, val, !inverted),
-            ]
-            .into_iter();
-            self.finish_eval_pred_junction(JunctionPredicateOp::Or, &mut args, inverted)
+            return self.eval_pred_is_null(col, !inverted);
         }
+        let mut args = [
+            self.eval_pred_is_null(col, inverted),
+            self.eval_pred_eq(col, val, !inverted),
+        ]
+        .into_iter();
+        self.finish_eval_pred_junction(JunctionPredicateOp::Or, &mut args, inverted)
     }
 
     /// A (possibly inverted) IN-list check, e.g. `<col> [NOT] IN <array-value>`.
@@ -605,8 +604,7 @@ impl KernelPredicateEvaluatorDefaults {
         b: &Scalar,
         inverted: bool,
     ) -> Option<bool> {
-        let cmp = a.logical_partial_cmp(b)?;
-        let matched = cmp == ord;
+        let matched = a.logical_partial_cmp(b)? == ord;
         Some(matched != inverted)
     }
 
@@ -728,8 +726,7 @@ impl<R: ResolveColumnAsScalar> DefaultKernelPredicateEvaluator<R> {
             Expr::Cast(c) if c.options.mode() == CastMode::Strict => None,
             Expr::Cast(c) => cast_scalar(self.eval_expr(&c.expr)?, &c.target),
             // ParseJson and MapToStruct produce structured output, not scalar values
-            Expr::ParseJson(_) | Expr::MapToStruct(_) => None,
-            Expr::Unknown(_) => None,
+            Expr::ParseJson(_) | Expr::MapToStruct(_) | Expr::Unknown(_) => None,
         }
     }
 }

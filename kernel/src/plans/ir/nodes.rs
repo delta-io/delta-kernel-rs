@@ -2044,8 +2044,7 @@ mod tests {
 
     #[test]
     fn alias_overrides_default_output_name() {
-        let input = schema(&[("a", true)]);
-        let agg = Aggregate::group_by(input, [])
+        let agg = Aggregate::group_by(schema(&[("a", true)]), [])
             .aggregate_as(Agg::max(column_name!("a")), "a_max")
             .build()
             .unwrap();
@@ -2066,8 +2065,7 @@ mod tests {
 
     #[test]
     fn distinct_aliases_resolve_min_max_collision() {
-        let input = schema(&[("a", true)]);
-        let agg = Aggregate::group_by(input, [])
+        let agg = Aggregate::group_by(schema(&[("a", true)]), [])
             .aggregate_as(Agg::min(column_name!("a")), "a_min")
             .aggregate_as(Agg::max(column_name!("a")), "a_max")
             .build()
@@ -2094,8 +2092,7 @@ mod tests {
     /// (i.e. the validation does not ride on the grouped/nullability path).
     #[test]
     fn build_rejects_missing_non_null_by_key() {
-        let input = schema(&[("a", true)]);
-        let result = Aggregate::group_by(input, [])
+        let result = Aggregate::group_by(schema(&[("a", true)]), [])
             .max_non_null_by(
                 column_name!("a"),
                 column_name!("a"),
@@ -2107,8 +2104,7 @@ mod tests {
 
     #[test]
     fn build_rejects_missing_non_null_by_sentinel_column() {
-        let input = schema(&[("a", true), ("v", true)]);
-        let result = Aggregate::group_by(input, [])
+        let result = Aggregate::group_by(schema(&[("a", true), ("v", true)]), [])
             .max_non_null_by(
                 column_name!("a"),
                 column_name!("missing"),
@@ -2183,10 +2179,8 @@ mod tests {
             address: Address { city: "NYC".into() },
         }]);
         values.rows[0][0] = Scalar::from("not an integer");
-        assert_result_error_with_message(
-            Vec::<Person>::try_from(values),
-            "[0].id: expected i32, found string",
-        );
+        let result = Vec::<Person>::try_from(values);
+        assert_result_error_with_message(result, "[0].id: expected i32, found string");
     }
     #[rstest::rstest]
     #[case::top_level(column_name!("numRecords"), false)]

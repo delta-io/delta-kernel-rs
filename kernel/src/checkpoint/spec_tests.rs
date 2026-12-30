@@ -333,12 +333,11 @@ fn checkpoint_stats_diagnostic_reports_shape_without_extra_reads(
             .map(|batch| batch.unwrap().visit_scan_files(0, |n, _| *n += 1).unwrap())
             .sum();
         assert_eq!(files, 2);
-        (
-            engine.storage.op_count(),
-            engine.parquet.op_count(),
-            engine.json.op_count(),
-            engine.plan_op_count(),
-        )
+        let storage = engine.storage.op_count();
+        let parquet = engine.parquet.op_count();
+        let json = engine.json.op_count();
+        let plans = engine.plan_op_count();
+        (storage, parquet, json, plans)
     };
     // WHEN: the scan runs once without a subscriber and once with DEBUG event capture.
     let baseline =

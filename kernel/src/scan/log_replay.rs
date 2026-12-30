@@ -872,11 +872,10 @@ impl ScanLogReplayProcessor {
             );
             let result = visitor.visit_rows_of(actions.as_ref());
             result.map_err(|error| {
-                if visitor.partition_parse_failed {
-                    partition_value_error(error)
-                } else {
-                    Error::Kernel(error)
+                if !visitor.partition_parse_failed {
+                    return Error::Kernel(error);
                 }
+                partition_value_error(error)
             })?;
             (
                 visitor.selection_vector,
@@ -1277,8 +1276,7 @@ mod tests {
             nullable "value": INTEGER,
             nullable "date": DATE,
         };
-        let partition_cols = vec!["date".to_string()];
-        let state_info = get_simple_state_info(schema, partition_cols).unwrap();
+        let state_info = get_simple_state_info(schema, vec!["date".to_string()]).unwrap();
         let batch = vec![add_batch_with_partition_col(COMMIT_READ_SCHEMA.clone())];
         let (iter, _metrics) = scan_action_iter(
             &SyncEngine::new(),
@@ -1316,8 +1314,7 @@ mod tests {
         }
 
         for res in iter {
-            let scan_metadata = res.unwrap();
-            let transforms = scan_metadata.scan_file_transforms;
+            let transforms = res.unwrap().scan_file_transforms;
             // in this case we have a metadata action first and protocol 3rd, so we expect 4 items,
             // the first and 3rd being a `None`
             assert_eq!(transforms.len(), 4, "Should have 4 transforms");
@@ -1376,30 +1373,28 @@ mod tests {
         .unwrap();
 
         for res in iter {
-            let scan_metadata = res.unwrap();
-            let transforms = scan_metadata.scan_file_transforms;
+            let transforms = res.unwrap().scan_file_transforms;
             assert_eq!(transforms.len(), 1, "Should have 1 transform");
-            if let Some(Expr::StructPatch(patch)) = transforms[0].as_ref().map(Arc::as_ref) {
-                assert!(patch.input_path.is_none());
-                let row_id_patch = patch
-                    .field_patches
-                    .get("row_id_col")
-                    .expect("Should have row_id_col patch");
-                assert!(!row_id_patch.keep_input);
-                assert_eq!(row_id_patch.insertions.len(), 1);
-                let expr = &row_id_patch.insertions[0];
-                let expected_expr = Arc::new(Expr::coalesce([
-                    col!("row_id_col"),
-                    Expr::binary(
-                        BinaryExpressionOp::Plus,
-                        lit(42i64),
-                        col!("row_indexes_for_row_id_0"),
-                    ),
-                ]));
-                assert_eq!(expr, &expected_expr);
-            } else {
+            let Some(Expr::StructPatch(patch)) = transforms[0].as_ref().map(Arc::as_ref) else {
                 panic!("Should have been a StructPatch expression");
-            }
+            };
+            assert!(patch.input_path.is_none());
+            let row_id_patch = patch
+                .field_patches
+                .get("row_id_col")
+                .expect("Should have row_id_col patch");
+            assert!(!row_id_patch.keep_input);
+            assert_eq!(row_id_patch.insertions.len(), 1);
+            let expr = &row_id_patch.insertions[0];
+            let expected_expr = Arc::new(Expr::coalesce([
+                col!("row_id_col"),
+                Expr::binary(
+                    BinaryExpressionOp::Plus,
+                    lit(42i64),
+                    col!("row_indexes_for_row_id_0"),
+                ),
+            ]));
+            assert_eq!(expr, &expected_expr);
         }
     }
 
@@ -1484,8 +1479,7 @@ mod tests {
 
         let mut found_add = false;
         for res in iter {
-            let scan_metadata = res.unwrap();
-            scan_metadata
+            res.unwrap()
                 .visit_scan_files((), |_: &mut (), scan_file: ScanFile| {
                     assert!(scan_file.stats.is_none());
                 })

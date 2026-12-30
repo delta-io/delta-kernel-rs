@@ -681,11 +681,8 @@ fn complex_nested_data_type() -> DataType {
         nullable "inner_map": { [ nullable INTEGER ] => nullable INTEGER },
         nullable "n": INTEGER,
     };
-    DataType::from(MapType::new(
-        ArrayType::new(DataType::INTEGER, true),
-        inner_struct,
-        true,
-    ))
+    let key_type = ArrayType::new(DataType::INTEGER, true);
+    DataType::from(MapType::new(key_type, inner_struct, true))
 }
 
 const ROWS_PER_PARTITION: i32 = 3;
@@ -712,9 +709,8 @@ fn build_data_batch(random_seed: i32) -> RecordBatch {
             .map(|i| random_seed + i)
             .collect::<Vec<_>>(),
     ));
-    let bool_col: ArrayRef = Arc::new(BooleanArray::from(
-        (0..rows).map(|i| i % 2 == 0).collect::<Vec<_>>(),
-    ));
+    let bool_values = (0..rows).map(|i| i % 2 == 0).collect::<Vec<_>>();
+    let bool_col: ArrayRef = Arc::new(BooleanArray::from(bool_values));
     let byte_col: ArrayRef = Arc::new(Int8Array::from(
         (0..ROWS_PER_PARTITION)
             .map(|i| (random_seed + i) as i8)
@@ -755,9 +751,8 @@ fn build_data_batch(random_seed: i32) -> RecordBatch {
             .map(|i| format!("s-{random_seed}-{i}"))
             .collect::<Vec<_>>(),
     ));
-    let binary_col: ArrayRef = Arc::new(BinaryArray::from_iter_values(
-        (0..rows).map(|i| vec![(random_seed as u8).wrapping_add(i as u8)]),
-    ));
+    let binary_values = (0..rows).map(|i| vec![(random_seed as u8).wrapping_add(i as u8)]);
+    let binary_col: ArrayRef = Arc::new(BinaryArray::from_iter_values(binary_values));
     // Days since 1970-01-01.
     let date_col: ArrayRef = Arc::new(Date32Array::from(
         (0..ROWS_PER_PARTITION)
@@ -813,9 +808,8 @@ fn build_all_null_variant_array(rows: usize) -> ArrayRef {
     let value_arr: ArrayRef = Arc::new(BinaryArray::from(value_bytes));
     let arrow_variant: ArrowDataType =
         ArrowDataType::try_from_kernel(&DataType::unshredded_variant()).unwrap();
-    let fields = match arrow_variant {
-        ArrowDataType::Struct(fields) => fields,
-        _ => panic!("variant arrow type must be struct"),
+    let ArrowDataType::Struct(fields) = arrow_variant else {
+        panic!("variant arrow type must be struct")
     };
     Arc::new(
         StructArray::try_new(fields, vec![metadata_arr, value_arr], Some(null_bitmap)).unwrap(),
@@ -1103,12 +1097,11 @@ impl<'a> SchemaTransform<'a> for ExpectedFieldIdMap {
             // `<phys>.key`, `<phys>.key.element`. We translate it to its corresponding
             // `parquet_schema_path`.
             for (physical_nested_path, value) in obj {
-                if let Some(id) = value.as_i64() {
-                    self.expected.insert(
-                        translate_nested_path(&field_parquet_schema_path, physical_nested_path),
-                        id,
-                    );
-                }
+                let Some(id) = value.as_i64() else { continue };
+                self.expected.insert(
+                    translate_nested_path(&field_parquet_schema_path, physical_nested_path),
+                    id,
+                );
             }
         }
         self.recurse_into_struct_field(field);
@@ -1219,11 +1212,8 @@ fn verify_scan_contents(
             .expect("complex column missing");
 
         for i in 0..batch.num_rows() {
-            rows.push((
-                region_arr.value(i).to_string(),
-                int_arr.value(i),
-                bool_arr.value(i),
-            ));
+            let region = region_arr.value(i).to_string();
+            rows.push((region, int_arr.value(i), bool_arr.value(i)));
             if variant_arr.is_null(i) {
                 variant_null_count += 1;
             }

@@ -1559,16 +1559,13 @@ mod tests {
         let tempdir = tempfile::tempdir()?;
         let table_path = tempdir.path().join("table");
         std::fs::create_dir(&table_path)?;
-        let error = CreateTableTransactionBuilder::new(
-            table_path.to_string_lossy(),
-            test_schema(),
-            "test-engine",
-            true,
-        )
-        .with_data_layout(DataLayout::clustered(["id"]))
-        .with_domain_metadata("delta.clustering", "{}")
-        .build(&SyncEngine::new())
-        .unwrap_err();
+        let path = table_path.to_string_lossy();
+        let schema = test_schema();
+        let error = CreateTableTransactionBuilder::new(path, schema, "test-engine", true)
+            .with_data_layout(DataLayout::clustered(["id"]))
+            .with_domain_metadata("delta.clustering", "{}")
+            .build(&SyncEngine::new())
+            .unwrap_err();
 
         assert!(error.to_string().contains("system controlled"), "{error}");
         Ok(())
@@ -1640,13 +1637,9 @@ mod tests {
             (field_with_generation_expression("event_year", DataType::INTEGER, "YEAR(event_time)")),
         };
 
-        let result = CreateTableTransactionBuilder::new(
-            table_path.to_string_lossy(),
-            schema,
-            "test-engine",
-            true,
-        )
-        .build(&SyncEngine::new());
+        let path = table_path.to_string_lossy();
+        let result = CreateTableTransactionBuilder::new(path, schema, "test-engine", true)
+            .build(&SyncEngine::new());
 
         let is_unsupported = matches!(&result, Err(Error::Kernel(KernelError::Unsupported(_))));
         assert!(is_unsupported);
@@ -1898,19 +1891,17 @@ mod tests {
 
     #[test]
     fn test_create_rejects_conflicting_feature_signal_spellings_within_one_call() {
-        assert_result_error_with_message(
-            validate_extract_table_features_and_properties(vec![vec![
-                (
-                    "DELTA.FEATURE.DELETIONVECTORS".to_string(),
-                    "supported".to_string(),
-                ),
-                (
-                    "delta.feature.deletionVectors".to_string(),
-                    "supported".to_string(),
-                ),
-            ]]),
-            "Conflicting spellings of feature signal",
-        );
+        let result = validate_extract_table_features_and_properties(vec![vec![
+            (
+                "DELTA.FEATURE.DELETIONVECTORS".to_string(),
+                "supported".to_string(),
+            ),
+            (
+                "delta.feature.deletionVectors".to_string(),
+                "supported".to_string(),
+            ),
+        ]]);
+        assert_result_error_with_message(result, "Conflicting spellings of feature signal");
     }
 
     #[rstest]
@@ -1929,10 +1920,8 @@ mod tests {
         #[case] value: &str,
         #[case] expected: &str,
     ) {
-        assert_result_error_with_message(
-            validate_properties(HashMap::from([(key.to_string(), value.to_string())])),
-            expected,
-        );
+        let result = validate_properties(HashMap::from([(key.to_string(), value.to_string())]));
+        assert_result_error_with_message(result, expected);
     }
 
     #[test]
@@ -3292,14 +3281,10 @@ mod tests {
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let table_path = tempdir.path().join("table");
         std::fs::create_dir(&table_path).map_err(KernelError::from)?;
-        CreateTableTransactionBuilder::new(
-            table_path.to_string_lossy(),
-            schema,
-            "test-engine",
-            true,
-        )
-        .with_table_properties(properties.iter().copied())
-        .build(&SyncEngine::new())
+        let path = table_path.to_string_lossy();
+        CreateTableTransactionBuilder::new(path, schema, "test-engine", true)
+            .with_table_properties(properties.iter().copied())
+            .build(&SyncEngine::new())
     }
 
     #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -3447,10 +3432,8 @@ mod tests {
         #[case] properties: &[(&str, &str)],
         #[case] expected_substring: &str,
     ) {
-        assert_result_error_with_message(
-            build_create_table_txn(schema, properties),
-            expected_substring,
-        );
+        let result = build_create_table_txn(schema, properties);
+        assert_result_error_with_message(result, expected_substring);
     }
 
     #[cfg(feature = "adaptive-metadata-in-dev")]

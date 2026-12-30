@@ -1124,12 +1124,11 @@ fn assert_metadata_output_options(
         for batch in batches {
             let parsed = batch.column_by_name(PARTITION_VALUES_PARSED);
             assert_eq!(parsed.is_some(), parsed_partitions_requested);
-            if let Some(parsed) = parsed {
-                let parsed = parsed.as_any().downcast_ref::<StructArray>().unwrap();
-                assert_eq!(parsed.null_count(), 0, "requested parsed partitions");
-                for (field, values) in parsed.fields().iter().zip(parsed.columns()) {
-                    assert_eq!(values.null_count(), 0, "partition {}", field.name());
-                }
+            let Some(parsed) = parsed else { continue };
+            let parsed = parsed.as_any().downcast_ref::<StructArray>().unwrap();
+            assert_eq!(parsed.null_count(), 0, "requested parsed partitions");
+            for (field, values) in parsed.fields().iter().zip(parsed.columns()) {
+                assert_eq!(values.null_count(), 0, "partition {}", field.name());
             }
         }
     }

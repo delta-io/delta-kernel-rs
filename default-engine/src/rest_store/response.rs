@@ -121,9 +121,8 @@ pub(crate) fn classify_put_create_response(
     let response = match response {
         Ok(resp) => resp,
         Err(e) if is_transient(&e) => {
-            return Ok(PutCreateDisposition::Ambiguous {
-                failure: RetryFailure::Transport(e.to_string()),
-            });
+            let failure = RetryFailure::Transport(e.to_string());
+            return Ok(PutCreateDisposition::Ambiguous { failure });
         }
         Err(e) => return Err(generic_error(e)),
     };
@@ -134,16 +133,14 @@ pub(crate) fn classify_put_create_response(
     }
     if let Some(err) = typed_http_error(status, path) {
         if matches!(err, ObjectStoreError::AlreadyExists { .. }) && retries > 0 {
-            return Ok(PutCreateDisposition::Ambiguous {
-                failure: RetryFailure::ServerError(status),
-            });
+            let failure = RetryFailure::ServerError(status);
+            return Ok(PutCreateDisposition::Ambiguous { failure });
         }
         return Ok(PutCreateDisposition::Terminal(err));
     }
     if is_retryable_http_status(status) {
-        return Ok(PutCreateDisposition::Ambiguous {
-            failure: RetryFailure::ServerError(status),
-        });
+        let failure = RetryFailure::ServerError(status);
+        return Ok(PutCreateDisposition::Ambiguous { failure });
     }
     reject_remaining_non_success(response).map(|_| PutCreateDisposition::Success)
 }

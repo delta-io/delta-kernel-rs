@@ -132,10 +132,9 @@ fn generated_table(nested: bool, collated_fields: &[&str]) -> CollationTable {
         files: files
             .into_iter()
             .map(|(batch, bounds)| {
-                (
-                    batch,
-                    (!collated_fields.is_empty()).then_some(CollationStats { identifier, bounds }),
-                )
+                let stats =
+                    (!collated_fields.is_empty()).then_some(CollationStats { identifier, bounds });
+                (batch, stats)
             })
             .collect(),
     }

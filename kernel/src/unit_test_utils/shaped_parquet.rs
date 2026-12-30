@@ -77,10 +77,9 @@ impl ParquetHandler for ShapedParquetHandler {
                 loop {
                     let mut any = false;
                     for stream in &mut streams {
-                        if let Some(batch) = stream.next() {
-                            batches.push(batch);
-                            any = true;
-                        }
+                        let Some(batch) = stream.next() else { continue };
+                        batches.push(batch);
+                        any = true;
                     }
                     if !any {
                         break;

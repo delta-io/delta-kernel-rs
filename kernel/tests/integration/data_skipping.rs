@@ -1305,10 +1305,8 @@ async fn interval_partition_values_do_not_prune_files(
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
     let data_schema = schema! { nullable "v": LONG };
-    let batch = RecordBatch::try_new(
-        Arc::new((&data_schema).try_into_arrow()?),
-        vec![Arc::new(Int64Array::from(vec![1]))],
-    )?;
+    let arrow_schema = Arc::new((&data_schema).try_into_arrow()?);
+    let batch = RecordBatch::try_new(arrow_schema, vec![Arc::new(Int64Array::from(vec![1]))])?;
     snapshot = write_batch_to_table(
         &helper,
         &snapshot,

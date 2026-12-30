@@ -207,10 +207,7 @@ impl<'a> EvolutionContext<'a> {
     }
 
     fn is_partition_column(&self, path: &ColumnName) -> bool {
-        match path.path() {
-            [name] => self.partition_columns.contains(&name.to_lowercase()),
-            _ => false,
-        }
+        matches!(path.path(), [name] if self.partition_columns.contains(&name.to_lowercase()))
     }
 
     /// Returns `true` if `path` is a clustering column or contains one.
@@ -826,8 +823,7 @@ mod tests {
         if accepted {
             result.unwrap();
         } else {
-            let error = result.unwrap_err();
-            assert_schema_error(&error, "allowColumnDefaults");
+            assert_schema_error(&result.unwrap_err(), "allowColumnDefaults");
         }
     }
 
@@ -843,8 +839,7 @@ mod tests {
     fn changed_annotation_is_rejected(
         #[values(EXISTS_DEFAULT, CHAR_VARCHAR_TYPE_STRING, CHAR_VARCHAR_COLLATIONS)] key: &str,
     ) {
-        let error = reconcile(&[(key, "a")], &[(key, "b")]).unwrap_err();
-        assert_schema_error(&error, key);
+        assert_schema_error(&reconcile(&[(key, "a")], &[(key, "b")]).unwrap_err(), key);
     }
 
     fn annotation_value(key: &ColumnMetadataKey, id: i64) -> MetadataValue {
@@ -880,8 +875,7 @@ mod tests {
 
         // THEN: an omitted or equal value is kept, and a different value is rejected
         if target == Some(6) {
-            let error = result.unwrap_err();
-            assert_schema_error(&error, key.as_ref());
+            assert_schema_error(&result.unwrap_err(), key.as_ref());
         } else {
             let schema = result.unwrap();
             let field = schema.fields().next().unwrap();
@@ -941,8 +935,7 @@ mod tests {
                 Some(&MetadataValue::from("'a'"))
             ),
             Some(_) => {
-                let error = result.unwrap_err();
-                assert_schema_error(&error, EXISTS_DEFAULT);
+                assert_schema_error(&result.unwrap_err(), EXISTS_DEFAULT);
             }
         }
     }

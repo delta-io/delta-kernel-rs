@@ -201,8 +201,7 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
     /// Returns a log path for `location`, or `None` if it does not match the log path grammar.
     #[internal_api]
     pub(crate) fn new(location: Location) -> Option<ParsedLogPath<Location>> {
-        let url = location.as_url();
-        let mut path_segments = url.path_segments()?;
+        let mut path_segments = location.as_url().path_segments()?;
         #[allow(clippy::unwrap_used)]
         let filename = path_segments
             .next_back()
@@ -242,10 +241,9 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
                 (false, false)
             }
         } else {
-            (
-                subdir == Some(DELTA_LOG_DIR) && !path_contains_delta_log_dir(path_segments),
-                false,
-            )
+            let in_delta_log_dir =
+                subdir == Some(DELTA_LOG_DIR) && !path_contains_delta_log_dir(path_segments);
+            (in_delta_log_dir, false)
         };
 
         // Parse the file type, based on the number of remaining parts
@@ -456,8 +454,7 @@ impl ParsedLogPath<Url> {
     #[allow(unused)]
     /// Create a new ParsedCommitPath<Url> for a new json commit file
     pub(crate) fn new_commit(table_root: &Url, version: Version) -> KernelResult<Self> {
-        let filename = published_commit_file_name(version);
-        let path = Self::create_path(table_root, filename)?;
+        let path = Self::create_path(table_root, published_commit_file_name(version))?;
         if !path.is_commit() {
             return Err(KernelError::internal_error(
                 "ParsedLogPath::new_commit created a non-commit path",
@@ -878,8 +875,7 @@ pub(crate) mod tests {
         #[case] relative_path: &str,
         #[case] expected_file_type: LogPathFileType,
     ) {
-        let log_path = table_log_dir_url().join(relative_path).unwrap();
-        let parsed = ParsedLogPath::new(log_path)
+        let parsed = ParsedLogPath::new(table_log_dir_url().join(relative_path).unwrap())
             .unwrap_or_else(|| panic!("{relative_path} should parse to a known log path"));
         // Stored filename is the last path segment; only staged-commit cases include a parent dir.
         assert_eq!(

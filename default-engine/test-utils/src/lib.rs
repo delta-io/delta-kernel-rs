@@ -51,8 +51,7 @@ pub fn current_time_duration() -> KernelResult<Duration> {
 
 /// Returns the current time in milliseconds since Unix epoch.
 pub fn current_time_ms() -> KernelResult<i64> {
-    let duration = current_time_duration()?;
-    i64::try_from(duration.as_millis())
+    i64::try_from(current_time_duration()?.as_millis())
         .map_err(|_| KernelError::generic("Current timestamp exceeds i64 millisecond range"))
 }
 

@@ -672,10 +672,8 @@ impl TableConfiguration {
             &self.physical_data_schema_without_partition_columns(),
             &self.physical_collation_stats(collation_stats, false),
         )?;
-        StatsOutputSchemas::try_new(
-            Arc::new(schemas.logical.add(logical_field)?),
-            Arc::new(schemas.physical.add(physical_field)?),
-        )
+        let schema = Arc::new(schemas.logical.add(logical_field)?);
+        StatsOutputSchemas::try_new(schema, Arc::new(schemas.physical.add(physical_field)?))
     }
 
     /// Resolves the columns of each collation in `collation_stats` to physical names, as
@@ -829,11 +827,8 @@ impl TableConfiguration {
         let partition_fields: Vec<StructField> = self
             .physical_partition_fields()
             .map(|(field, physical_name)| {
-                StructField::new(
-                    physical_name.to_owned(),
-                    field.data_type().clone(),
-                    field.is_nullable(),
-                )
+                let name = physical_name.to_owned();
+                StructField::new(name, field.data_type().clone(), field.is_nullable())
             })
             .collect();
         Some(Arc::new(StructType::new_unchecked(partition_fields)))
@@ -3250,10 +3245,8 @@ mod test {
                     .build(),
             )
             .build();
-        assert_result_error_with_message(
-            config.ensure_operation_supported(operation),
-            "Feature 'geospatial' is not supported",
-        );
+        let result = config.ensure_operation_supported(operation);
+        assert_result_error_with_message(result, "Feature 'geospatial' is not supported");
     }
 
     /// A column-mapped table with `adaptive_metadata` and all its dependencies. When given,
@@ -3533,12 +3526,11 @@ mod test {
 
         // Verify field names are logical names
         let min_values = stats_schema.field(MIN_VALUES).unwrap().data_type();
-        if let DataType::Struct(inner) = min_values {
-            assert!(inner.field("col_a").is_some());
-            assert!(inner.field("col_b").is_some());
-        } else {
+        let DataType::Struct(inner) = min_values else {
             panic!("Expected minValues to be a struct");
-        }
+        };
+        assert!(inner.field("col_a").is_some());
+        assert!(inner.field("col_b").is_some());
     }
 
     #[test]
@@ -3557,19 +3549,18 @@ mod test {
 
         // Verify physical schema has physical names
         let physical_min_values = stats_schema.field(MIN_VALUES).unwrap().data_type();
-        if let DataType::Struct(inner) = physical_min_values {
-            assert!(
-                inner.field("phys_col_a").is_some(),
-                "Physical schema should have phys_col_a"
-            );
-            assert!(
-                inner.field("phys_col_b").is_some(),
-                "Physical schema should have phys_col_b"
-            );
-            assert!(inner.field("col_a").is_none());
-        } else {
+        let DataType::Struct(inner) = physical_min_values else {
             panic!("Expected minValues to be a struct");
-        }
+        };
+        assert!(
+            inner.field("phys_col_a").is_some(),
+            "Physical schema should have phys_col_a"
+        );
+        assert!(
+            inner.field("phys_col_b").is_some(),
+            "Physical schema should have phys_col_b"
+        );
+        assert!(inner.field("col_a").is_none());
     }
 
     #[test]
@@ -4924,10 +4915,8 @@ mod test {
                     .build(),
             )
             .build();
-        assert_result_error_with_message(
-            config.validate_feature_requirements(&feature_to_enable),
-            expected_error_substring,
-        );
+        let result = config.validate_feature_requirements(&feature_to_enable);
+        assert_result_error_with_message(result, expected_error_substring);
     }
 
     // V2's feature_requirements: ColumnMapping enabled, and V1/V3/DeletionVectors not enabled.

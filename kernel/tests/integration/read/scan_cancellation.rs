@@ -181,10 +181,8 @@ async fn precancelled_scan_over_checkpoint_yields_cancelled(
         let path = dir.path().join(test_name);
         (path, Some(dir))
     } else {
-        (
-            std::path::PathBuf::from(format!("./tests/data/{test_name}")),
-            None,
-        )
+        let table_path = std::path::PathBuf::from(format!("./tests/data/{test_name}"));
+        (table_path, None)
     };
     let url = url::Url::from_directory_path(
         std::fs::canonicalize(table_path).map_err(KernelError::from)?,

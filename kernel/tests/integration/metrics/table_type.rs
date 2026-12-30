@@ -61,8 +61,7 @@ async fn test_metric_events_carry_table_type(
     // When: a fresh snapshot is built and scanned with a metrics reporter installed.
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
-    let snapshot = build_snapshot(1)?;
-    let scan = snapshot.scan_builder().build()?;
+    let scan = build_snapshot(1)?.scan_builder().build()?;
     for batch in scan.scan_metadata(engine.as_ref())? {
         batch?;
     }

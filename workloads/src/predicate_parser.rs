@@ -119,14 +119,12 @@ fn synthesize_expr(schema: &Schema, expr: &PExpr) -> Option<(KExpr, DataType)> {
     match expr {
         PExpr::Identifier(ident) => {
             let ty = schema.field(ident.value.as_str())?.data_type().clone();
-            let expr = KExpr::column([ident.value.clone()]);
-            Some((expr, ty))
+            Some((KExpr::column([ident.value.clone()]), ty))
         }
         PExpr::CompoundIdentifier(parts) => {
             let col_name = ColumnName::new(parts.iter().map(|p| p.value.clone()));
             let ty = schema.field_at(&col_name).ok()?.data_type().clone();
-            let expr = KExpr::column(parts.iter().map(|p| p.value.clone()));
-            Some((expr, ty))
+            Some((KExpr::column(parts.iter().map(|p| p.value.clone())), ty))
         }
         PExpr::Value(v) => match &v.value {
             PVal::Boolean(b) => Some((lit(*b), DataType::BOOLEAN)),
@@ -142,8 +140,7 @@ fn synthesize_expr(schema: &Schema, expr: &PExpr) -> Option<(KExpr, DataType)> {
             if !is_numeric_literal(expr) {
                 return None;
             }
-            let expr = check_expr(schema, &target, expr).ok()?;
-            Some((expr, target))
+            Some((check_expr(schema, &target, expr).ok()?, target))
         }
         PExpr::Nested(inner) => synthesize_expr(schema, inner),
         PExpr::BinaryOp { left, op, right } => {
@@ -291,8 +288,7 @@ fn check_literal(
 
         // Other quoted literals use parse_scalar for Date, Timestamp, and similar types.
         (DataType::Primitive(prim), PVal::SingleQuotedString(s) | PVal::DoubleQuotedString(s)) => {
-            let scalar = prim.parse_scalar(s).map_err(|e| e.to_string())?;
-            Ok(lit(scalar))
+            Ok(lit(prim.parse_scalar(s).map_err(|e| e.to_string())?))
         }
 
         // Boolean literals
@@ -509,10 +505,9 @@ fn between_to_pred(
     let (expr_checked, low_checked, common_ty) = synthesize_binary_exprs(schema, expr, low)?;
     let high_checked = check_expr(schema, &common_ty, high)?;
 
-    let pred = KPred::and(
-        KPred::ge(expr_checked.clone(), low_checked),
-        KPred::le(expr_checked, high_checked),
-    );
+    let lower = KPred::ge(expr_checked.clone(), low_checked);
+    let upper = KPred::le(expr_checked, high_checked);
+    let pred = KPred::and(lower, upper);
     Ok(if negated { KPred::not(pred) } else { pred })
 }
 
@@ -973,8 +968,7 @@ mod tests {
     #[case("(a > 0) IS NULL")]
     #[case("(a > 0 AND b > 1) IS NULL")]
     fn unsupported_predicates_fail_gracefully(#[case] sql: &str) {
-        let schema = test_schema();
-        let result = parse_predicate(sql, &schema);
+        let result = parse_predicate(sql, &test_schema());
         assert!(
             result.is_err(),
             "Expected {sql:?} to fail, but it parsed as: {:?}",
@@ -993,8 +987,7 @@ mod tests {
     #[case("int_col < long_col", "Type mismatch")]
     #[case("byte_col = short_col", "Type mismatch")]
     fn type_error_rejected(#[case] sql: &str, #[case] error_contains: &str) {
-        let schema = test_schema();
-        let result = parse_predicate(sql, &schema);
+        let result = parse_predicate(sql, &test_schema());
         assert!(result.is_err(), "Expected error for: {}", sql);
         assert!(
             result.unwrap_err().to_string().contains(error_contains),
@@ -1005,8 +998,7 @@ mod tests {
 
     #[test]
     fn unknown_column_produces_error() {
-        let schema = test_schema();
-        let result = parse_predicate("unknown_col < 500", &schema);
+        let result = parse_predicate("unknown_col < 500", &test_schema());
         assert!(result.is_err(), "Unknown columns should produce an error");
         assert!(
             result
@@ -1033,8 +1025,7 @@ mod tests {
     // IN list with NULL values (tests ArrayType nullability)
     #[test]
     fn in_list_with_null_values() {
-        let schema = test_schema();
-        let pred = parse_predicate("a IN (1, 2, NULL)", &schema).unwrap();
+        let pred = parse_predicate("a IN (1, 2, NULL)", &test_schema()).unwrap();
         // The array should be nullable since it contains NULL
         let expected_array = ArrayData::try_new(
             ArrayType::new(DataType::LONG, true), // nullable = true
@@ -1081,8 +1072,7 @@ mod tests {
     // Typed literals (DATE, TIMESTAMP, TIMESTAMP_NTZ)
     #[test]
     fn parse_date_typed_literal() {
-        let schema = test_schema();
-        let pred = parse_predicate("date_col = DATE'2024-01-15'", &schema).unwrap();
+        let pred = parse_predicate("date_col = DATE'2024-01-15'", &test_schema()).unwrap();
         let expected = KPred::from_expr(expr!(col("date_col") == lit(Date(19737))));
         assert_eq!(pred, expected);
     }

@@ -86,36 +86,10 @@ impl<'col> StatsColumnFilter<'col> {
 
         // If data_skipping_stats_columns is specified, it takes precedence
         // over data_skipping_num_indexed_cols, even if that is also specified.
-        if let Some(column_names) = config.data_skipping_stats_columns {
-            let mut combined_trie = ColumnTrie::from_columns(column_names);
-
-            // Add required columns to the trie so they're included during traversal
-            if let Some(required_cols) = required_columns {
-                for col in required_cols {
-                    let col_path: Vec<String> = col.iter().map(|s| s.to_string()).collect();
-                    if !combined_trie.contains_prefix_of(&col_path) {
-                        tracing::warn!(
-                            "Required column '{}' not in dataSkippingStatsColumns; adding anyway",
-                            col
-                        );
-                    }
-                    combined_trie.insert(col);
-                }
-            }
-
-            Self {
-                n_columns: None,
-                added_columns: 0,
-                data_skipping_stats_trie: Some(combined_trie),
-                required_trie: None,    // Already in data_skipping_stats_trie
-                required_columns: None, // Already added to trie
-                requested_trie,
-                path: Vec::new(),
-            }
-        } else {
+        let Some(column_names) = config.data_skipping_stats_columns else {
             let n_cols = config.data_skipping_num_indexed_cols.unwrap_or_default();
             let required_trie = required_columns.map(ColumnTrie::from_columns);
-            Self {
+            return Self {
                 n_columns: Some(n_cols),
                 added_columns: 0,
                 data_skipping_stats_trie: None,
@@ -123,7 +97,32 @@ impl<'col> StatsColumnFilter<'col> {
                 required_columns, // Will be handled in Pass 2 of collect_columns()
                 requested_trie,
                 path: Vec::new(),
+            };
+        };
+        let mut combined_trie = ColumnTrie::from_columns(column_names);
+
+        // Add required columns to the trie so they're included during traversal
+        if let Some(required_cols) = required_columns {
+            for col in required_cols {
+                let col_path: Vec<String> = col.iter().map(|s| s.to_string()).collect();
+                if !combined_trie.contains_prefix_of(&col_path) {
+                    tracing::warn!(
+                        "Required column '{}' not in dataSkippingStatsColumns; adding anyway",
+                        col
+                    );
+                }
+                combined_trie.insert(col);
             }
+        }
+
+        Self {
+            n_columns: None,
+            added_columns: 0,
+            data_skipping_stats_trie: Some(combined_trie),
+            required_trie: None,    // Already in data_skipping_stats_trie
+            required_columns: None, // Already added to trie
+            requested_trie,
+            path: Vec::new(),
         }
     }
 
@@ -265,19 +264,16 @@ fn collect_required_leaf_paths(
     result: &mut Vec<ColumnName>,
     seen: &mut HashSet<ColumnName>,
 ) {
-    match data_type {
-        DataType::Struct(struct_type) | DataType::File(struct_type) => {
-            for child in struct_type.fields() {
-                path.push(child.name.clone());
-                collect_required_leaf_paths(path, child.data_type(), result, seen);
-                path.pop();
-            }
+    if let DataType::Struct(struct_type) | DataType::File(struct_type) = data_type {
+        for child in struct_type.fields() {
+            path.push(child.name.clone());
+            collect_required_leaf_paths(path, child.data_type(), result, seen);
+            path.pop();
         }
-        _ => {
-            let name = ColumnName::new(&*path);
-            if seen.insert(name.clone()) {
-                result.push(name);
-            }
+    } else {
+        let name = ColumnName::new(&*path);
+        if seen.insert(name.clone()) {
+            result.push(name);
         }
     }
 }

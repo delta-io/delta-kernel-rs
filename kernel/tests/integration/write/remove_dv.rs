@@ -656,9 +656,8 @@ fn apply_path_dv(
         &base_row.schema(),
         &vec![base_row.clone(); file_actions.len()],
     )?;
-    let paths = Arc::new(StringArray::from(
-        file_actions.iter().map(|file| file.path).collect_vec(),
-    ));
+    let files = file_actions.iter().map(|file| file.path).collect_vec();
+    let paths = Arc::new(StringArray::from(files));
     let batch = replace_column(&batch, "path", paths);
 
     let paths_or_inline_dvs = file_actions
@@ -856,10 +855,8 @@ async fn commit_validates_staged_remove_fields(
             (true, "path must not be empty") => "RemoveFile for '' has an empty path",
             _ => expected_error,
         };
-        assert_result_error_with_message(
-            helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state),
-            message,
-        );
+        let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state);
+        assert_result_error_with_message(result, message);
     } else {
         let snapshot = helper
             .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
@@ -961,8 +958,7 @@ async fn test_remove_files_adds_expected_entries(
     );
 
     assert_eq!(remove_actions.len(), 1);
-    let remove_action = remove_actions[0];
-    let remove = &remove_action["remove"];
+    let remove = &remove_actions[0]["remove"];
 
     // path (required)
     assert!(remove.get("path").is_some(), "Missing path field");
@@ -1319,8 +1315,7 @@ async fn test_update_deletion_vectors_adds_expected_entries(
         "Expected exactly one remove action"
     );
 
-    let remove_action = remove_actions[0];
-    let remove = &remove_action["remove"];
+    let remove = &remove_actions[0]["remove"];
 
     assert_eq!(
         remove["path"].as_str(),
@@ -1381,8 +1376,7 @@ async fn test_update_deletion_vectors_adds_expected_entries(
 
     assert_eq!(add_actions.len(), 1, "Expected exactly one add action");
 
-    let add_action = add_actions[0];
-    let add = &add_action["add"];
+    let add = &add_actions[0]["add"];
 
     assert_eq!(
         add["path"].as_str(),
@@ -1650,10 +1644,8 @@ async fn check_corrupted_scan_files(
             (true, "partitionValues") => "partitionValues that do not match the table",
             _ => expected_error,
         };
-        assert_result_error_with_message(
-            helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state),
-            message,
-        );
+        let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state);
+        assert_result_error_with_message(result, message);
     }
     let latest = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     assert_eq!(latest.version(), original_version);
@@ -2039,10 +2031,9 @@ async fn check_dv_selection(
         .map(|(path, dv)| Ok((path.clone(), dv.unique_id_for(&snapshot)?)))
         .collect::<KernelResult<_>>()?;
 
-    let scan_files = FilteredEngineData::try_new(
-        Box::new(ArrowEngineData::new(batch)),
-        selection_vector.to_vec(),
-    )?;
+    let data = Box::new(ArrowEngineData::new(batch));
+    let selected_rows = selection_vector.to_vec();
+    let scan_files = FilteredEngineData::try_new(data, selected_rows)?;
 
     let update_result =
         helper.update_deletion_vectors(&mut txn, dv_map, std::iter::once(Ok(scan_files)), &state);
@@ -2274,8 +2265,7 @@ fn with_missing_extended_metadata_fields(
         Arc::new(Expr::struct_patch(patch)?),
         schema.into(),
     )?;
-    let data = evaluator.evaluate(data.as_ref())?;
-    FilteredEngineData::try_new(data, selection_vector)
+    FilteredEngineData::try_new(evaluator.evaluate(data.as_ref())?, selection_vector)
 }
 
 #[apply(test_all_txn_modes)]
@@ -2315,8 +2305,7 @@ async fn test_remove_files_with_modified_selection_vector(
 
         let mut initial_file_count = 0;
         for metadata in scan.scan_metadata(engine.as_ref())? {
-            let metadata = metadata?;
-            initial_file_count += metadata
+            initial_file_count += metadata?
                 .scan_files
                 .selection_vector()
                 .iter()
@@ -2410,8 +2399,7 @@ async fn test_remove_files_with_modified_selection_vector(
         let new_scan = new_snapshot.scan_builder().build()?;
         let mut new_file_count = 0;
         for new_metadata in new_scan.scan_metadata(engine.as_ref())? {
-            let metadata = new_metadata?;
-            new_file_count += metadata
+            new_file_count += new_metadata?
                 .scan_files
                 .selection_vector()
                 .iter()
@@ -3044,20 +3032,17 @@ async fn commit_validates_remove_row_tracking_metadata(
     }
 
     // === When committing removals of the selected files ===
-    let corrupted = FilteredEngineData::try_new(
-        Box::new(ArrowEngineData::new(corrupted)),
-        selection_vector.to_vec(),
-    )?;
+    let data = Box::new(ArrowEngineData::new(corrupted));
+    let selected_rows = selection_vector.to_vec();
+    let corrupted = FilteredEngineData::try_new(data, selected_rows)?;
     let mut txn = begin_transaction(&helper, snapshot, engine.as_ref())?;
     txn.ack_row_tracking_preservation();
     helper.stage_file_removals(&mut txn, corrupted, &state)?;
 
     // === Expect a validation error or the exact surviving file metadata ===
     if let Some(expected_error) = expected_error {
-        assert_result_error_with_message(
-            helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state),
-            &format!("{expected_error} '{field}'"),
-        );
+        let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state);
+        assert_result_error_with_message(result, &format!("{expected_error} '{field}'"));
     } else {
         assert_row_tracking_files(
             helper
@@ -3107,10 +3092,9 @@ async fn commit_validates_dv_row_tracking_metadata(
     }
 
     // === When committing DV updates for the selected files ===
-    let corrupted = FilteredEngineData::try_new(
-        Box::new(ArrowEngineData::new(corrupted)),
-        selection_vector.to_vec(),
-    )?;
+    let data = Box::new(ArrowEngineData::new(corrupted));
+    let selected_rows = selection_vector.to_vec();
+    let corrupted = FilteredEngineData::try_new(data, selected_rows)?;
     let mut txn = begin_transaction(&helper, snapshot, engine.as_ref())?;
     txn.ack_row_tracking_preservation();
     helper.update_deletion_vectors(
@@ -3136,10 +3120,8 @@ async fn commit_validates_dv_row_tracking_metadata(
         expected_error.map(|message| format!("{message} '{field}'"))
     };
     if let Some(message) = expected_error {
-        assert_result_error_with_message(
-            helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state),
-            &message,
-        );
+        let result = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state);
+        assert_result_error_with_message(result, &message);
     } else {
         assert_row_tracking_files(
             helper
@@ -3277,13 +3259,12 @@ fn row_tracking_file_metadata(batch: &RecordBatch) -> HashMap<String, AddActionR
         .zip(base_row_ids.iter())
         .zip(versions.iter())
         .map(|((path, base_row_id), default_row_commit_version)| {
-            (
-                path.unwrap().to_owned(),
-                AddActionRowTracking {
-                    base_row_id,
-                    default_row_commit_version,
-                },
-            )
+            let file_path = path.unwrap().to_owned();
+            let tracking = AddActionRowTracking {
+                base_row_id,
+                default_row_commit_version,
+            };
+            (file_path, tracking)
         })
         .collect()
 }

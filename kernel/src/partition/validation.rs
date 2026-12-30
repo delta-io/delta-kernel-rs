@@ -302,8 +302,7 @@ mod tests {
 
     fn assert_type_ok(data_type: DataType, value: Scalar) {
         let schema = schema! { not_null "p": (data_type) };
-        let values = HashMap::from([("p".to_string(), value)]);
-        validate_types(&schema, &values).unwrap();
+        validate_types(&schema, &HashMap::from([("p".to_string(), value)])).unwrap();
     }
 
     fn assert_type_err(data_type: DataType, value: Scalar) -> String {
@@ -316,8 +315,7 @@ mod tests {
     /// since null scalars are only valid for nullable partition columns.
     fn assert_type_ok_nullable(data_type: DataType, value: Scalar) {
         let schema = schema! { nullable "p": (data_type) };
-        let values = HashMap::from([("p".to_string(), value)]);
-        validate_types(&schema, &values).unwrap();
+        validate_types(&schema, &HashMap::from([("p".to_string(), value)])).unwrap();
     }
 
     // ============================================================================
@@ -358,8 +356,7 @@ mod tests {
     #[test]
     fn test_validate_partition_keys_empty_columns_and_values_returns_ok() {
         let cols: Vec<String> = vec![];
-        let values = HashMap::new();
-        let result = validate_logical_keys(&cols, values).unwrap();
+        let result = validate_logical_keys(&cols, HashMap::new()).unwrap();
         assert!(result.is_empty());
     }
 

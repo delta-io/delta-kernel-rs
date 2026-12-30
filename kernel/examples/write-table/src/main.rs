@@ -262,8 +262,7 @@ fn create_sample_data(schema: &SchemaRef, num_rows: usize) -> KernelResult<Arrow
         columns.push(column);
     }
 
-    let arrow_schema = schema.as_ref().try_into_arrow()?;
-    let record_batch = RecordBatch::try_new(Arc::new(arrow_schema), columns)?;
+    let record_batch = RecordBatch::try_new(Arc::new(schema.as_ref().try_into_arrow()?), columns)?;
 
     Ok(ArrowEngineData::new(record_batch))
 }

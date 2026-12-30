@@ -90,8 +90,7 @@ pub(super) fn into_struct_data(input: &DeriveInput) -> Result<TokenStream, Error
             })
             .collect::<::std::vec::Vec<_>>()
     }};
-    let output = super::struct_data_encoder(struct_name, bounds, values);
-    Ok(output)
+    Ok(super::struct_data_encoder(struct_name, bounds, values))
 }
 
 pub(super) fn try_from_struct_data(struct_name: &Ident, variants: &[Variant<'_>]) -> TokenStream {

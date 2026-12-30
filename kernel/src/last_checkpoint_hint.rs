@@ -1069,9 +1069,8 @@ mod tests {
         // Log path -> JSON array -> serde: folds back to the identical typed action.
         let engine = SyncEngine::new();
         let data = action.clone().into_engine_data(&engine)?;
-        let bytes = to_json_bytes(std::iter::once(Ok(
-            FilteredEngineData::with_all_rows_selected(data),
-        )))?;
+        let data = FilteredEngineData::with_all_rows_selected(data);
+        let bytes = to_json_bytes(std::iter::once(Ok(data)))?;
         let commit: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let array = commit
             .get("checkpoint")

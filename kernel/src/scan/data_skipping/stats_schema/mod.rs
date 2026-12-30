@@ -324,9 +324,8 @@ impl<'col> BaseStatsTransform<'col> {
         required_columns: Option<&'col [ColumnName]>,
         requested_columns: Option<&'col [ColumnName]>,
     ) -> Self {
-        Self {
-            filter: StatsColumnFilter::new(config, required_columns, requested_columns),
-        }
+        let filter = StatsColumnFilter::new(config, required_columns, requested_columns);
+        Self { filter }
     }
 
     /// Checks whether a leaf column (primitive, array, map, or variant) should be included in the
@@ -1406,12 +1405,11 @@ mod tests {
 
         // Should include both columns
         let min_values = with_none.field(MIN_VALUES).expect("should have minValues");
-        if let DataType::Struct(inner) = min_values.data_type() {
-            assert!(inner.field("id").is_some());
-            assert!(inner.field("name").is_some());
-        } else {
+        let DataType::Struct(inner) = min_values.data_type() else {
             panic!("minValues should be a struct");
-        }
+        };
+        assert!(inner.field("id").is_some());
+        assert!(inner.field("name").is_some());
     }
 
     #[test]

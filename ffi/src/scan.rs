@@ -676,12 +676,11 @@ fn scan_metadata_next_impl(
     ),
 ) -> Result<bool> {
     let mut data = data.lock_iter()?;
-    if let Some(scan_metadata) = data.next().transpose()? {
-        (engine_visitor)(engine_context, Arc::new(scan_metadata).into());
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    let Some(scan_metadata) = data.next().transpose()? else {
+        return Ok(false);
+    };
+    (engine_visitor)(engine_context, Arc::new(scan_metadata).into());
+    Ok(true)
 }
 
 /// # Safety
@@ -2427,10 +2426,9 @@ mod tests {
             parameters: unsafe { info.parameters.try_as_slice().unwrap() }
                 .iter()
                 .map(|entry| unsafe {
-                    (
-                        entry.key.try_to_string().unwrap(),
-                        entry.value.try_to_string().unwrap(),
-                    )
+                    let key = entry.key.try_to_string().unwrap();
+                    let value = entry.value.try_to_string().unwrap();
+                    (key, value)
                 })
                 .collect(),
         };
@@ -2483,10 +2481,8 @@ mod tests {
             allocate_kernel_error: capture_scan_kernel,
             ..TEST_ERROR_ALLOCATORS
         };
-        let engine = engine_to_handle(
-            Arc::new(DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build()),
-            allocators,
-        );
+        let engine = Arc::new(DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build());
+        let engine = engine_to_handle(engine, allocators);
         let info = DvInfo::from(descriptor);
         let root_string = root.as_str();
         // WHEN: the connector requests row indexes or a selection vector through FFI.

@@ -203,9 +203,7 @@ mod tests {
         #[case] message: &str,
     ) {
         let engine = SyncEngine::in_memory();
-        assert_result_error_with_message(
-            ActionProjector::try_new(&engine, ADD_NAME, source, read_schema),
-            message,
-        );
+        let result = ActionProjector::try_new(&engine, ADD_NAME, source, read_schema);
+        assert_result_error_with_message(result, message);
     }
 }

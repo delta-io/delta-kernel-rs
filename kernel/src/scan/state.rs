@@ -91,10 +91,7 @@ impl DvInfo {
     ) -> Result<Option<Vec<u64>>> {
         self.deletion_vector
             .as_ref()
-            .map(|dv| {
-                let storage = engine.storage_handler();
-                dv.row_indexes(storage, table_root)
-            })
+            .map(|dv| dv.row_indexes(engine.storage_handler(), table_root))
             .transpose()
     }
 }

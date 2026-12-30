@@ -448,10 +448,8 @@ pub unsafe extern "C" fn create_table_txn_builder_with_clustering_columns(
     let result = catch_panic(|| {
         let builder = unsafe { *builder.into_inner() };
         let columns = unsafe { columns.try_to_column_names() };
-        create_table_txn_builder_with_data_layout_impl(
-            builder,
-            columns.map(|columns| DataLayout::Clustered { columns }),
-        )
+        let layout = columns.map(|columns| DataLayout::Clustered { columns });
+        create_table_txn_builder_with_data_layout_impl(builder, layout)
     });
     unsafe { result.into_extern_result(&engine) }
 }
@@ -481,10 +479,8 @@ pub unsafe extern "C" fn create_table_txn_builder_with_partition_columns(
     let result = catch_panic(|| {
         let builder = unsafe { *builder.into_inner() };
         let columns = unsafe { collect_create_table_columns(columns, num_columns) };
-        create_table_txn_builder_with_data_layout_impl(
-            builder,
-            columns.map(DataLayout::partitioned),
-        )
+        let layout = columns.map(DataLayout::partitioned);
+        create_table_txn_builder_with_data_layout_impl(builder, layout)
     });
     unsafe { result.into_extern_result(&engine) }
 }
@@ -578,8 +574,7 @@ fn create_table_txn_builder_with_table_property_impl(
     key: KernelResult<String>,
     value: KernelResult<String>,
 ) -> KernelResult<Handle<ExclusiveCreateTableTransactionBuilder>> {
-    let builder = builder.with_table_properties([(key?, value?)]);
-    Ok(Box::new(builder).into())
+    Ok(Box::new(builder.with_table_properties([(key?, value?)])).into())
 }
 
 /// Build a create-table transaction using the default [`FileSystemCommitter`]. Returns a

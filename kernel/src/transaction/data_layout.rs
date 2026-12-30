@@ -147,21 +147,19 @@ mod tests {
     #[test]
     fn test_clustered_layout_construction() {
         let layout = DataLayout::clustered(["col1", "col2"]);
-        if let DataLayout::Clustered { columns } = layout {
-            assert_eq!(columns.len(), 2);
-        } else {
+        let DataLayout::Clustered { columns } = layout else {
             panic!("Expected Clustered variant");
-        }
+        };
+        assert_eq!(columns.len(), 2);
     }
 
     #[test]
     fn test_partitioned_layout_construction() {
         let layout = DataLayout::partitioned(["year", "month"]);
-        if let DataLayout::Partitioned { columns } = layout {
-            assert_eq!(columns.len(), 2);
-        } else {
+        let DataLayout::Partitioned { columns } = layout else {
             panic!("Expected Partitioned variant");
-        }
+        };
+        assert_eq!(columns.len(), 2);
     }
 
     // Note: Validation tests (duplicates, schema compatibility, data types) are in

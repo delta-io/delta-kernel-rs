@@ -294,10 +294,8 @@ fn check_cast_compat(
             ArrowDataType::Int16,
             ArrowDataType::Int32 | ArrowDataType::Int64 | ArrowDataType::Float64,
         ) => Ok(DataTypeCompat::NeedsCast(target_type)),
-        (ArrowDataType::Int32, ArrowDataType::Int64 | ArrowDataType::Float64) => {
-            Ok(DataTypeCompat::NeedsCast(target_type))
-        }
-        (ArrowDataType::Float32, ArrowDataType::Float64) => {
+        (ArrowDataType::Int32, ArrowDataType::Int64 | ArrowDataType::Float64)
+        | (ArrowDataType::Float32, ArrowDataType::Float64) => {
             Ok(DataTypeCompat::NeedsCast(target_type))
         }
         (_, ArrowDataType::Decimal128(p, s))
@@ -565,14 +563,12 @@ mod tests {
     )]
     #[case::not_a_struct(ArrowDataType::Binary, "Incorrect datatype")]
     fn ensure_variant_rejects(#[case] arrow_type: ArrowDataType, #[case] expected_err: &str) {
-        assert_result_error_with_message(
-            ensure_data_types(
-                &DataType::unshredded_variant(),
-                &arrow_type,
-                ValidationMode::Full,
-            ),
-            expected_err,
+        let result = ensure_data_types(
+            &DataType::unshredded_variant(),
+            &arrow_type,
+            ValidationMode::Full,
         );
+        assert_result_error_with_message(result, expected_err);
     }
 
     /// The canonical Arrow shape of a `file`: a struct of its six fields.
@@ -668,10 +664,8 @@ mod tests {
     )]
     #[case::not_a_struct(ArrowDataType::Binary, "Incorrect datatype")]
     fn ensure_file_rejects(#[case] arrow_type: ArrowDataType, #[case] expected_err: &str) {
-        assert_result_error_with_message(
-            ensure_data_types(&DataType::file_type(), &arrow_type, ValidationMode::Full),
-            expected_err,
-        );
+        let result = ensure_data_types(&DataType::file_type(), &arrow_type, ValidationMode::Full);
+        assert_result_error_with_message(result, expected_err);
     }
 
     #[test]
@@ -868,10 +862,8 @@ mod tests {
             ArrowField::new("extra", Int64, true),
             ArrowField::new("x", ArrowDataType::Utf8, true),
         ]));
-        assert_result_error_with_message(
-            ensure_data_types(&kernel, &arrow, ValidationMode::Full),
-            "Incorrect datatype",
-        );
+        let result = ensure_data_types(&kernel, &arrow, ValidationMode::Full);
+        assert_result_error_with_message(result, "Incorrect datatype");
     }
 
     #[test]
@@ -944,14 +936,12 @@ mod tests {
             DataTypeCompat::NeedsCast(ArrowDataType::Date32)
         );
         // Reverse is not supported: Date32 -> Int32
-        assert_result_error_with_message(
-            ensure_data_types(
-                &DataType::INTEGER,
-                &ArrowDataType::Date32,
-                ValidationMode::TypesAndNames,
-            ),
-            "Incorrect datatype",
+        let result = ensure_data_types(
+            &DataType::INTEGER,
+            &ArrowDataType::Date32,
+            ValidationMode::TypesAndNames,
         );
+        assert_result_error_with_message(result, "Incorrect datatype");
     }
 
     #[test]
@@ -974,14 +964,12 @@ mod tests {
             DataTypeCompat::NeedsCast(ts_ntz)
         );
         // Reverse is not supported
-        assert_result_error_with_message(
-            ensure_data_types(
-                &DataType::LONG,
-                &ArrowDataType::Timestamp(TimeUnit::Microsecond, None),
-                ValidationMode::TypesAndNames,
-            ),
-            "Incorrect datatype",
+        let result = ensure_data_types(
+            &DataType::LONG,
+            &ArrowDataType::Timestamp(TimeUnit::Microsecond, None),
+            ValidationMode::TypesAndNames,
         );
+        assert_result_error_with_message(result, "Incorrect datatype");
     }
 
     #[test]
@@ -1017,10 +1005,8 @@ mod tests {
         )]
         arrow_type: ArrowDataType,
     ) {
-        assert_result_error_with_message(
-            ensure_data_types(&interval, &arrow_type, ValidationMode::TypesAndNames),
-            "Incorrect datatype",
-        );
+        let result = ensure_data_types(&interval, &arrow_type, ValidationMode::TypesAndNames);
+        assert_result_error_with_message(result, "Incorrect datatype");
     }
 
     #[rstest]
@@ -1078,10 +1064,8 @@ mod tests {
             nullable "b": LONG,
         });
         let arrow = ArrowDataType::Struct(vec![ArrowField::new("x", Int64, true)].into());
-        assert_result_error_with_message(
-            ensure_data_types(&kernel, &arrow, ValidationMode::TypesOnly),
-            "Struct field count mismatch",
-        );
+        let result = ensure_data_types(&kernel, &arrow, ValidationMode::TypesOnly);
+        assert_result_error_with_message(result, "Struct field count mismatch");
     }
 
     #[test]
@@ -1097,9 +1081,7 @@ mod tests {
             ]
             .into(),
         );
-        assert_result_error_with_message(
-            ensure_data_types(&kernel, &arrow, ValidationMode::TypesOnly),
-            "Incorrect datatype",
-        );
+        let result = ensure_data_types(&kernel, &arrow, ValidationMode::TypesOnly);
+        assert_result_error_with_message(result, "Incorrect datatype");
     }
 }

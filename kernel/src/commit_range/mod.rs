@@ -201,10 +201,9 @@ impl CommitRange {
                     anchor_version,
                     anchor_name,
                 )?;
-                (
-                    Some(table_config.protocol().clone()),
-                    Some(table_config.metadata().clone()),
-                )
+                let protocol = Some(table_config.protocol().clone());
+                let metadata = Some(table_config.metadata().clone());
+                (protocol, metadata)
             }
             None => (None, None),
         };
@@ -998,11 +997,7 @@ mod tests {
 
         (0..entries.len())
             .map(|idx| {
-                let value = if values.is_null(idx) {
-                    None
-                } else {
-                    Some(values.value(idx).to_string())
-                };
+                let value = (!values.is_null(idx)).then(|| values.value(idx).to_string());
                 (keys.value(idx).to_string(), value)
             })
             .collect()
@@ -1489,11 +1484,8 @@ mod tests {
     /// store as `physical_name`.
     #[cfg(feature = "declarative-cdf-in-dev")]
     pub(super) fn stored_as(name: &str, id: i64, physical_name: &str) -> StructField {
-        mapped_as(
-            StructField::nullable(name, DataType::INTEGER),
-            id,
-            physical_name,
-        )
+        let field = StructField::nullable(name, DataType::INTEGER);
+        mapped_as(field, id, physical_name)
     }
 
     /// A nullable INTEGER field with the column mapping ID `id`.

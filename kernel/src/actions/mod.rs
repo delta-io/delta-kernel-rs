@@ -200,10 +200,8 @@ static CHECKPOINT_ACTION_ELEMENT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! 
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
 pub(crate) static CHECKPOINT_ACTION_FIELD: LazyLock<StructField> = LazyLock::new(|| {
-    StructField::nullable(
-        CHECKPOINT_ACTION_NAME,
-        ArrayType::new(CHECKPOINT_ACTION_ELEMENT_SCHEMA.clone(), false),
-    )
+    let action_type = ArrayType::new(CHECKPOINT_ACTION_ELEMENT_SCHEMA.clone(), false);
+    StructField::nullable(CHECKPOINT_ACTION_NAME, action_type)
 });
 
 /// The `lastManifestCommit` field as nested in commitInfo actions and CRC files.
@@ -671,8 +669,7 @@ impl TryFrom<ProtocolRaw> for Protocol {
 fn parse_features(
     features: Option<impl IntoIterator<Item = impl Into<TableFeature>>>,
 ) -> Option<Vec<TableFeature>> {
-    let features = features?.into_iter().map(Into::into);
-    Some(features.collect())
+    Some(features?.into_iter().map(Into::into).collect())
 }
 
 impl Protocol {
@@ -2867,17 +2864,13 @@ mod tests {
     }
 
     fn tags_field() -> StructField {
-        StructField::nullable(
-            "tags",
-            MapType::new(DataType::STRING, DataType::STRING, true),
-        )
+        let map_type = MapType::new(DataType::STRING, DataType::STRING, true);
+        StructField::nullable("tags", map_type)
     }
 
     fn partition_values_field() -> StructField {
-        StructField::nullable(
-            "partitionValues",
-            MapType::new(DataType::STRING, DataType::STRING, true),
-        )
+        let map_type = MapType::new(DataType::STRING, DataType::STRING, true);
+        StructField::nullable("partitionValues", map_type)
     }
 
     fn deletion_vector_field() -> StructField {
@@ -3127,10 +3120,8 @@ mod tests {
                 "Invalid protocol action in the delta log: min_writer_version must be >= 1, got {wv}"
             )
         };
-        assert_result_error_with_message(
-            Protocol::try_new(rv, wv, TableFeature::NO_LIST, TableFeature::NO_LIST),
-            &expected,
-        );
+        let result = Protocol::try_new(rv, wv, TableFeature::NO_LIST, TableFeature::NO_LIST);
+        assert_result_error_with_message(result, &expected);
     }
 
     #[test]

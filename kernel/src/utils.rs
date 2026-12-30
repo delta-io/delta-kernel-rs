@@ -134,21 +134,20 @@ fn resolve_uri_type(table_uri: impl AsRef<str>) -> KernelResult<UriType> {
     } else {
         Cow::Owned(format!("{table_uri}/"))
     };
-    if let Ok(url) = Url::parse(&table_uri) {
-        let scheme = url.scheme().to_string();
-        if url.scheme() == "file" {
-            Ok(UriType::LocalPath(url.to_file_path().map_err(|_| {
-                KernelError::invalid_table_location(table_uri)
-            })?))
-        } else if scheme.len() == 1 {
-            // NOTE this check is required to support absolute windows paths which may properly
-            // parse as url we assume here that a single character scheme is a windows drive letter
-            Ok(UriType::LocalPath(PathBuf::from(table_uri.as_ref())))
-        } else {
-            Ok(UriType::Url(url))
-        }
+    let Ok(url) = Url::parse(&table_uri) else {
+        return Ok(UriType::LocalPath(table_uri.deref().into()));
+    };
+    let scheme = url.scheme().to_string();
+    if url.scheme() == "file" {
+        Ok(UriType::LocalPath(url.to_file_path().map_err(|_| {
+            KernelError::invalid_table_location(table_uri)
+        })?))
+    } else if scheme.len() == 1 {
+        // NOTE this check is required to support absolute windows paths which may properly
+        // parse as url we assume here that a single character scheme is a windows drive letter
+        Ok(UriType::LocalPath(PathBuf::from(table_uri.as_ref())))
     } else {
-        Ok(UriType::LocalPath(table_uri.deref().into()))
+        Ok(UriType::Url(url))
     }
 }
 
@@ -161,8 +160,7 @@ pub(crate) fn current_time_duration() -> KernelResult<Duration> {
 
 /// Returns the current time in milliseconds since Unix epoch.
 pub(crate) fn current_time_ms() -> KernelResult<i64> {
-    let duration = current_time_duration()?;
-    i64::try_from(duration.as_millis())
+    i64::try_from(current_time_duration()?.as_millis())
         .map_err(|_| KernelError::generic("Current timestamp exceeds i64 millisecond range"))
 }
 

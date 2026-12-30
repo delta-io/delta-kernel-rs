@@ -1088,10 +1088,8 @@ mod tests {
 
     #[test]
     fn typed_map_uses_existing_unknown_callback() {
-        let expression = Expression::map_from_entries(
-            MapType::new(DataType::STRING, DataType::STRING, true),
-            [],
-        );
+        let map_type = MapType::new(DataType::STRING, DataType::STRING, true);
+        let expression = Expression::map_from_entries(map_type, []);
         let mut builder = TestExpressionBuilder::default();
         let mut visitor = test_visitor(&mut builder);
         visit_expression_internal(&expression, &mut visitor);

@@ -1085,10 +1085,8 @@ impl Expression {
         exprs: impl IntoIterator<Item = impl Into<Arc<Self>>>,
         nullability_predicate: impl Into<Arc<Self>>,
     ) -> Self {
-        Self::Struct(
-            exprs.into_iter().map(Into::into).collect(),
-            Some(nullability_predicate.into()),
-        )
+        let exprs = exprs.into_iter().map(Into::into).collect();
+        Self::Struct(exprs, Some(nullability_predicate.into()))
     }
 
     /// Creates a new struct patch expression from a raw patch or patch builder.

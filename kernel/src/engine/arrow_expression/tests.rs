@@ -114,11 +114,8 @@ fn test_in_predicate_with_utf8view_list_column() {
     let values = StringViewArray::from(vec!["hello", "world", "foo", "bar", "hello", "baz"]);
     let offsets = OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 2, 3, 6]));
     let item_field = Arc::new(Field::new("item", DataType::Utf8View, true));
-    let list_field = Arc::new(Field::new(
-        "items",
-        DataType::List(item_field.clone()),
-        true,
-    ));
+    let list_type = DataType::List(item_field.clone());
+    let list_field = Arc::new(Field::new("items", list_type, true));
     let schema = Schema::new([list_field]);
     let list_array = ListArray::new(item_field, offsets, Arc::new(values), None);
     let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(list_array)]).unwrap();
@@ -139,11 +136,8 @@ fn test_in_predicate_with_list_view_column() {
     let offsets = ScalarBuffer::from(vec![0i32, 3, 6]);
     let sizes = ScalarBuffer::from(vec![3i32, 3, 3]);
     let item_field = Arc::new(Field::new("item", DataType::Int32, true));
-    let list_field = Arc::new(Field::new(
-        "items",
-        DataType::ListView(item_field.clone()),
-        true,
-    ));
+    let list_type = DataType::ListView(item_field.clone());
+    let list_field = Arc::new(Field::new("items", list_type, true));
     let schema = Schema::new([list_field]);
     let list_view_array = ListViewArray::new(item_field, offsets, sizes, Arc::new(values), None);
     let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(list_view_array)]).unwrap();
@@ -394,8 +388,7 @@ fn test_literal_complex_type_array() {
             .all(|(a, b)| a == b)
     );
 
-    let map_values = struct_values.column(3);
-    let map_array = map_values.as_map();
+    let map_array = struct_values.column(3).as_map();
     assert_eq!(map_array.keys().len(), 5 * 2 * 2);
     // values len = keys len
     assert_eq!(map_array.values().len(), 5 * 2 * 2);
@@ -508,8 +501,7 @@ fn test_extract_column() {
         vec![Arc::new(struct_array.clone())],
     )
     .unwrap();
-    let column = col!("b.a");
-    let results = evaluate_expression(&column, &batch, None).unwrap();
+    let results = evaluate_expression(&col!("b.a"), &batch, None).unwrap();
     assert_eq!(results.as_ref(), &values);
 }
 
@@ -733,8 +725,7 @@ impl ArrowOpaqueExpressionOp for OpaqueLessThanOp {
         result_type: Option<&KernelDataType>,
     ) -> KernelResult<ArrayRef> {
         assert!(matches!(result_type, None | Some(&KernelDataType::BOOLEAN)));
-        let result = self.eval_pred(args, batch, false)?;
-        Ok(Arc::new(result))
+        Ok(Arc::new(self.eval_pred(args, batch, false)?))
     }
 }
 
@@ -1033,12 +1024,10 @@ fn test_to_json_with_non_struct_array() {
     let result = to_json(&int_array);
     assert_result_error_with_message(result, "TO_JSON can only be applied to struct arrays");
 
-    let string_array = StringArray::from(vec!["hello", "world"]);
-    let result = to_json(&string_array);
+    let result = to_json(&StringArray::from(vec!["hello", "world"]));
     assert_result_error_with_message(result, "TO_JSON can only be applied to struct arrays");
 
-    let boolean_array = BooleanArray::from(vec![true, false]);
-    let result = to_json(&boolean_array);
+    let result = to_json(&BooleanArray::from(vec![true, false]));
     assert_result_error_with_message(result, "TO_JSON can only be applied to struct arrays");
 }
 
@@ -1182,8 +1171,7 @@ fn test_evaluator_mixed_string_types_identity_transform() {
 /// struct expression branch.
 #[test]
 fn test_evaluator_mixed_string_types_struct_expression() {
-    let inner_batch = make_mixed_string_batch();
-    let inner_struct: ArrayRef = Arc::new(StructArray::from(inner_batch));
+    let inner_struct: ArrayRef = Arc::new(StructArray::from(make_mixed_string_batch()));
     let inner_arrow_type = inner_struct.data_type().clone();
     let batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![Field::new("st", inner_arrow_type, false)])),
@@ -1718,8 +1706,7 @@ fn evaluator_accepts_round_trippable_arrow_representations() {
     ];
 
     for data_type in arrow_types {
-        let expected_type = (&data_type).try_into_kernel().unwrap();
-        assert_top_level_type_compatible(expected_type, data_type);
+        assert_top_level_type_compatible((&data_type).try_into_kernel().unwrap(), data_type);
     }
 }
 
@@ -1767,8 +1754,7 @@ fn empty_struct_type() -> KernelDataType {
 
 // helper to build a RecordBatch via `create_many` and assert it equals `expected`
 fn assert_create_many(rows: Vec<Vec<Scalar>>, schema: SchemaRef, expected: RecordBatch) {
-    let handler = ArrowEvaluationHandler;
-    let actual = handler.create_many(schema, rows).unwrap();
+    let actual = ArrowEvaluationHandler.create_many(schema, rows).unwrap();
     let actual_rb = actual.try_into_record_batch().unwrap();
     assert_eq!(actual_rb, expected);
 }
@@ -1820,10 +1806,8 @@ fn test_create_many_wrong_field_count_returns_error() {
     // Row has 3 scalars but schema has 2 fields
     let bad_row = vec![1.into(), "x".into(), 99.into()];
     let handler = ArrowEvaluationHandler;
-    assert_result_error_with_message(
-        handler.create_many(schema, vec![bad_row]),
-        "Row 0 has 3 scalars but schema has 2 fields",
-    );
+    let result = handler.create_many(schema, vec![bad_row]);
+    assert_result_error_with_message(result, "Row 0 has 3 scalars but schema has 2 fields");
 }
 
 #[test]
@@ -1898,8 +1882,7 @@ fn test_create_many_nested_struct() {
 
 #[test]
 fn test_void_scalar_to_array() {
-    let scalar = Scalar::Null(KernelDataType::VOID);
-    let array = scalar.to_array(5).unwrap();
+    let array = Scalar::Null(KernelDataType::VOID).to_array(5).unwrap();
     assert_eq!(array.len(), 5);
     assert_eq!(*array.data_type(), DataType::Null);
 }

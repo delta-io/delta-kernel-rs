@@ -251,10 +251,8 @@ mod tests {
         let kernel_schema: Schema = arrow_schema.as_ref().try_into_kernel().unwrap();
         let batch =
             RecordBatch::try_new(Arc::new(arrow_schema), columns).expect("valid RecordBatch");
-        (
-            Box::new(ArrowEngineData::new(batch)),
-            Arc::new(kernel_schema),
-        )
+        let data = Box::new(ArrowEngineData::new(batch));
+        (data, Arc::new(kernel_schema))
     }
 
     /// Helper: extract the inner "commitInfo" StructArray from a top-level RecordBatch.
@@ -598,10 +596,8 @@ mod tests {
         )
         .map_err(KernelError::from)?;
         let empty_schema = schema_ref! {};
-        let (engine, txn) = make_txn(Some((
-            Box::new(ArrowEngineData::new(empty_batch)),
-            empty_schema,
-        )))?;
+        let data = Box::new(ArrowEngineData::new(empty_batch));
+        let (engine, txn) = make_txn(Some((data, empty_schema)))?;
 
         let result = txn.generate_commit_info(engine.as_ref(), make_kernel_commit_info());
         if !succeeds {

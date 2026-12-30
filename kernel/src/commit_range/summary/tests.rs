@@ -161,20 +161,18 @@ fn dropped(name: &str) -> SchemaChange {
 }
 
 fn added(field: StructField) -> SchemaChange {
-    SchemaChange::AddColumn {
-        column: ColumnName::new([field.name()]),
-        nullable: field.is_nullable(),
-    }
+    let column = ColumnName::new([field.name()]);
+    let nullable = field.is_nullable();
+    SchemaChange::AddColumn { column, nullable }
 }
 
 /// The file facts of a summary: data change, then added and removed files.
 type Facts = (Option<bool>, [Option<i64>; 2]);
 
 fn facts(summary: &CommitSummary) -> Facts {
-    (
-        summary.has_data_change(),
-        [summary.num_added_files(), summary.num_removed_files()],
-    )
+    let has_changes = summary.has_data_change();
+    let files = [summary.num_added_files(), summary.num_removed_files()];
+    (has_changes, files)
 }
 
 /// Operation metrics by name, sorted.
@@ -525,10 +523,8 @@ async fn range_applies_to_the_state_of_its_table_at_the_version_before_it() {
         .unwrap();
     let other_engine = SyncEngine::new_with_store(other_store);
     let other_state = state_at(&other_engine, other_root, 0);
-    assert_result_error_with_message(
-        summarize(&range, Some(other_state)),
-        "does not match commit range table root",
-    );
+    let result = summarize(&range, Some(other_state));
+    assert_result_error_with_message(result, "does not match commit range table root");
 }
 
 #[tokio::test]
@@ -567,13 +563,12 @@ async fn state_after_a_commit_is_the_state_before_the_next_range() {
     let reported = |summaries: &[CommitSummary]| {
         Vec::from_iter(summaries.iter().map(|summary| {
             let state = summary.table_state();
-            (
-                state.version(),
-                state.schema().clone(),
-                state.partition_columns().to_vec(),
-                summary.schema_changes().to_vec(),
-                summary.partition_columns_changed(),
-            )
+            let version = state.version();
+            let schema = state.schema().clone();
+            let partitions = state.partition_columns().to_vec();
+            let changes = summary.schema_changes().to_vec();
+            let partitions_changed = summary.partition_columns_changed();
+            (version, schema, partitions, changes, partitions_changed)
         }))
     };
     assert_eq!(reported(&second), reported(&expected));
@@ -879,10 +874,8 @@ async fn plan_result_that_does_not_match_the_range_is_rejected() {
     // range, or hold an invalid version
     // THEN: the rows are rejected
     let twice = [rows_of_both.clone(), rows_of_both.clone()].concat();
-    assert_result_error_with_message(
-        summarize_batches(&both, twice),
-        "more than one row for version",
-    );
+    let result = summarize_batches(&both, twice);
+    assert_result_error_with_message(result, "more than one row for version");
     assert_result_error_with_message(summarize_batches(&both, Vec::new()), "no row for version 0");
     // The rows of both commits for a range that holds only the first one.
     let first = range_over(engine.as_ref(), table_root, 0, 0);
@@ -894,10 +887,8 @@ async fn plan_result_that_does_not_match_the_range_is_rejected() {
         version: -1,
         ..Default::default()
     };
-    assert_result_error_with_message(
-        first.summarize_rows(vec![negative], None),
-        "row for the invalid version -1",
-    );
+    let result = first.summarize_rows(vec![negative], None);
+    assert_result_error_with_message(result, "row for the invalid version -1");
 }
 
 #[tokio::test]

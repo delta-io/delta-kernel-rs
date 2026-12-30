@@ -20,9 +20,8 @@ pub enum FileNamer {
 impl FileNamer {
     /// Creates a namer for `<version:020>.checkpoint.<uuid>.parquet` sidecar file names.
     pub fn for_sidecar(version: Version) -> Self {
-        Self::UuidParquet {
-            prefix: Some(format!("{version:020}.checkpoint.")),
-        }
+        let prefix = Some(format!("{version:020}.checkpoint."));
+        Self::UuidParquet { prefix }
     }
 
     /// Generates a fresh relative file path.

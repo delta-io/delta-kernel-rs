@@ -830,8 +830,7 @@ fn create_struct_data_type(
         })
         .collect::<KernelResult<Vec<_>>>()?;
 
-    let struct_type = StructType::try_new(field_vec)?;
-    Ok(DataType::from(struct_type))
+    Ok(DataType::from(StructType::try_new(field_vec)?))
 }
 
 fn visit_field_struct_impl(

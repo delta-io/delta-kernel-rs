@@ -275,8 +275,7 @@ impl PlanBuilder {
     /// # }
     /// ```
     pub fn relation_source(relation_ref: RelationRef) -> Self {
-        let schema = Arc::clone(relation_ref.schema());
-        Self::present(schema, relation_ref, vec![])
+        Self::present(Arc::clone(relation_ref.schema()), relation_ref, vec![])
     }
 
     /// Writes `inputs` to one newline-delimited JSON file with the supplied configuration.
@@ -486,14 +485,12 @@ impl PlanBuilder {
             }
             // A global aggregate always emits one row, even over no input: aggregate an empty
             // Values relation and let the engine produce that row.
-            PlanBuilderRoot::Absent(input_schema) => {
-                let input = Self::present(
-                    Arc::clone(&input_schema),
-                    Values::new(input_schema, vec![]),
-                    vec![],
-                );
-                Ok(input.unary_op_or_absent(schema, aggregate))
-            }
+            PlanBuilderRoot::Absent(input_schema) => Ok(Self::present(
+                Arc::clone(&input_schema),
+                Values::new(input_schema, vec![]),
+                vec![],
+            )
+            .unary_op_or_absent(schema, aggregate)),
         }
     }
 
@@ -1692,10 +1689,8 @@ mod tests {
     #[test]
     fn semi_join_rejects_user_defined_key_type() {
         let udt = UserDefinedType::try_new(DataType::STRING, HashMap::new()).unwrap();
-        assert_result_error_with_message(
-            self_join_on(udt.into()),
-            "is not a supported join key type",
-        );
+        let result = self_join_on(udt.into());
+        assert_result_error_with_message(result, "is not a supported join key type");
     }
 
     /// `aggregate` outputs the group keys followed by the aggregate columns.
@@ -2317,10 +2312,8 @@ mod tests {
         let input = dynamic_scan_input_with(StructField::nullable("size", DataType::LONG));
         let valid_input = dynamic_scan_input_schema();
         let dynamic_scan = dynamic_scan_node(&valid_input, dynamic_scan_output_schema()).unwrap();
-        assert_result_error_with_message(
-            vals(input).dynamic_scan(dynamic_scan),
-            "required column `size` is nullable",
-        );
+        let result = vals(input).dynamic_scan(dynamic_scan);
+        assert_result_error_with_message(result, "required column `size` is nullable");
     }
 
     #[test]
@@ -2329,9 +2322,7 @@ mod tests {
         let mut dynamic_scan = dynamic_scan_node(&input, dynamic_scan_output_schema()).unwrap();
         dynamic_scan.base_url = url::Url::parse("s3://bucket/table/data").unwrap();
 
-        assert_result_error_with_message(
-            vals(input).dynamic_scan(dynamic_scan),
-            "must be hierarchical and end in `/`",
-        );
+        let result = vals(input).dynamic_scan(dynamic_scan);
+        assert_result_error_with_message(result, "must be hierarchical and end in `/`");
     }
 }

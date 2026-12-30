@@ -180,10 +180,8 @@ pub(crate) fn build_checkpoint_read_schema(
                 StructField::nullable(STATS_PARSED_FIELD, stats_schema.clone()),
             )
             .fold_with(partition_schema, |patch, pv_schema| {
-                patch.insert_after(
-                    PARTITION_VALUES_FIELD,
-                    StructField::nullable(PARTITION_VALUES_PARSED_FIELD, pv_schema.clone()),
-                )
+                let field = StructField::nullable(PARTITION_VALUES_PARSED_FIELD, pv_schema.clone());
+                patch.insert_after(PARTITION_VALUES_FIELD, field)
             })
             .build(add_struct)
     })
@@ -390,10 +388,8 @@ mod tests {
 
     fn add_schema(with_partition_schema: bool) -> StructType {
         let partition_values = with_partition_schema.then(|| {
-            StructField::nullable(
-                PARTITION_VALUES_FIELD,
-                MapType::new(DataType::STRING, DataType::STRING, true),
-            )
+            let map_type = MapType::new(DataType::STRING, DataType::STRING, true);
+            StructField::nullable(PARTITION_VALUES_FIELD, map_type)
         });
         schema! {
             not_null "path": STRING,

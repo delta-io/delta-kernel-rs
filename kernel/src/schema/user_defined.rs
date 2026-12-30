@@ -462,9 +462,8 @@ mod tests {
         };
         let result = PlanBuilder::union_all([input("Id"), input(class)]);
         assert_eq!(result.is_ok(), equal);
-        if let Err(error) = result {
-            assert!(error.to_string().contains("differing from input 0"));
-        }
+        let Err(error) = result else { return };
+        assert!(error.to_string().contains("differing from input 0"));
     }
 
     #[rstest]

@@ -134,8 +134,7 @@ fn test_dhat_large_table_data() -> Result<(), Box<dyn std::error::Error>> {
     // Step 5: Execute the scan and read data
     let mut row_count = 0;
     for data in scan.execute(engine)? {
-        let batch = data?.try_into_record_batch()?;
-        row_count += batch.num_rows();
+        row_count += data?.try_into_record_batch()?.num_rows();
     }
 
     let stats = dhat::HeapStats::get();

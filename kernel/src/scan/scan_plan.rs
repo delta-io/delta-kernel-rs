@@ -429,8 +429,7 @@ mod tests {
     }
 
     fn struct_stats_schema() -> SchemaRef {
-        let segment = log_segment(log_root(), &[], None);
-        mock_snapshot(segment)
+        mock_snapshot(log_segment(log_root(), &[], None))
             .unwrap()
             .scan_builder()
             .with_predicate(Arc::new(Predicate::from_expr(expr!(col("x") > 5i64))))
@@ -671,8 +670,7 @@ mod tests {
 
     #[test]
     fn metadata_plan_static_skip_all_is_none() -> Result<()> {
-        let segment = log_segment(log_root(), &[], None);
-        let scan = mock_snapshot(segment)?
+        let scan = mock_snapshot(log_segment(log_root(), &[], None))?
             .scan_builder()
             .with_predicate(Arc::new(Predicate::FALSE))
             .build()?;

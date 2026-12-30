@@ -299,11 +299,9 @@ mod tests {
                     is_log_batch,
                 } = batch?;
                 let batch = actions.try_into_record_batch()?;
-                Ok((
-                    is_log_batch,
-                    action_paths(&batch, ADD_NAME),
-                    action_paths(&batch, REMOVE_NAME),
-                ))
+                let adds = action_paths(&batch, ADD_NAME);
+                let removes = action_paths(&batch, REMOVE_NAME);
+                Ok((is_log_batch, adds, removes))
             })
             .collect()
     }
@@ -724,9 +722,7 @@ mod tests {
         let schema = get_commit_schema()
             .project(&[ADD_NAME, COMMIT_INFO_NAME])
             .unwrap();
-        assert_result_error_with_message(
-            read_checkpoint_action(&engine, &checkpoint, &log_root(), schema, None),
-            &format!("reading `{COMMIT_INFO_NAME}` actions"),
-        );
+        let result = read_checkpoint_action(&engine, &checkpoint, &log_root(), schema, None);
+        assert_result_error_with_message(result, &format!("reading `{COMMIT_INFO_NAME}` actions"));
     }
 }

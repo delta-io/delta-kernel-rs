@@ -95,11 +95,8 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
     let validation = result.validate(writer.snapshot.version(), &writer.checkpoint_path()?);
     // THEN: invalid inputs report integrity failures; valid statistics retain their values.
     if let Some(message) = expected_error {
-        assert_checkpoint_integrity_error(
-            validation.unwrap_err(),
-            writer.snapshot.version(),
-            message,
-        );
+        let error = validation.unwrap_err();
+        assert_checkpoint_integrity_error(error, writer.snapshot.version(), message);
     } else {
         let stats = validation?;
         assert_eq!(stats.num_actions, counts[0]);
@@ -269,9 +266,8 @@ impl PlanExecutor for InvalidCheckpointResult {
             let error = self
                 .late_stream_error
                 .then(|| Err(KernelError::generic("late result failure")));
-            return Ok(PlanResult::Data(Box::new(
-                std::iter::once(Ok(data)).chain(error),
-            )));
+            let iter = std::iter::once(Ok(data)).chain(error);
+            return Ok(PlanResult::Data(Box::new(iter)));
         }
         Ok(result)
     }
@@ -310,10 +306,8 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
 
     // WHEN: hint publication fails after the checkpoint data has completed.
     let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
-    ::test_utils::assert_result_error_with_message(
-        writer.write_declarative_checkpoint(&engine),
-        "hint publication failure",
-    );
+    let result = writer.write_declarative_checkpoint(&engine);
+    ::test_utils::assert_result_error_with_message(result, "hint publication failure");
     let path = writer.checkpoint_path()?;
     let data = file_bytes(&engine, &path)?;
     let error = writer.write_declarative_checkpoint(&engine).unwrap_err();

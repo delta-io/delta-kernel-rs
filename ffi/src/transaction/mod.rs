@@ -474,12 +474,8 @@ mod tests {
         let path = Path::from_url_path(url.path())?;
         store.put(&path, buf.into()).await?;
 
-        create_file_metadata(
-            file_path,
-            file_size_bytes,
-            res.file_metadata().num_rows(),
-            metadata_schema,
-        )
+        let num_rows = res.file_metadata().num_rows();
+        create_file_metadata(file_path, file_size_bytes, num_rows, metadata_schema)
     }
 
     #[tokio::test]
@@ -540,8 +536,7 @@ mod tests {
             // Ensure the ffi returns the correct table path
             let write_path = unsafe { get_write_path(write_context.shallow_copy(), allocate_str) };
             assert!(write_path.is_some());
-            let unwrapped_url = recover_string(write_path.unwrap());
-            let parsed_unwrapped_url = Url::parse(&unwrapped_url)?;
+            let parsed_unwrapped_url = Url::parse(&recover_string(write_path.unwrap()))?;
             assert_eq!(
                 std::fs::canonicalize(parsed_unwrapped_url.to_file_path().unwrap())?,
                 std::fs::canonicalize(table_url.to_file_path().unwrap())?
@@ -1891,13 +1886,11 @@ mod tests {
 
             // UC committer returns success from our mock callback
             let committed = ok_or_panic(commit_result);
-            let post_commit_snapshot =
-                match unsafe { committed_transaction_post_commit_snapshot(&committed) } {
-                    OptionalValue::Some(snapshot) => snapshot,
-                    OptionalValue::None => {
-                        panic!("UC commit should produce a post-commit snapshot")
-                    }
-                };
+            let OptionalValue::Some(post_commit_snapshot) =
+                (unsafe { committed_transaction_post_commit_snapshot(&committed) })
+            else {
+                panic!("UC commit should produce a post-commit snapshot")
+            };
             assert_eq!(unsafe { version(post_commit_snapshot.shallow_copy()) }, 1);
 
             let publish_committer = unsafe {
@@ -4466,11 +4459,10 @@ mod tests {
 
         assert_eq!(unsafe { committed_transaction_version(&committed) }, 0);
 
-        let snap = match unsafe { committed_transaction_post_commit_snapshot(&committed) } {
-            OptionalValue::Some(snap) => snap,
-            OptionalValue::None => {
-                panic!("create_table commit should produce a post-commit snapshot")
-            }
+        let OptionalValue::Some(snap) =
+            (unsafe { committed_transaction_post_commit_snapshot(&committed) })
+        else {
+            panic!("create_table commit should produce a post-commit snapshot")
         };
         assert_eq!(unsafe { version(snap.shallow_copy()) }, 0);
 
@@ -4505,20 +4497,18 @@ mod tests {
         let v = unsafe { committed_transaction_version(&committed) };
         assert_eq!(v, 2);
 
-        let snap = match unsafe { committed_transaction_post_commit_snapshot(&committed) } {
-            OptionalValue::Some(snap) => snap,
-            OptionalValue::None => {
-                panic!("existing-table commit should produce a post-commit snapshot")
-            }
+        let OptionalValue::Some(snap) =
+            (unsafe { committed_transaction_post_commit_snapshot(&committed) })
+        else {
+            panic!("existing-table commit should produce a post-commit snapshot")
         };
         assert_eq!(unsafe { version(snap.shallow_copy()) }, v);
 
         // Calling the accessor a second time must yield an independent handle (Arc clone).
-        let snap2 = match unsafe { committed_transaction_post_commit_snapshot(&committed) } {
-            OptionalValue::Some(snap) => snap,
-            OptionalValue::None => {
-                panic!("existing-table commit should produce a second post-commit snapshot")
-            }
+        let OptionalValue::Some(snap2) =
+            (unsafe { committed_transaction_post_commit_snapshot(&committed) })
+        else {
+            panic!("existing-table commit should produce a second post-commit snapshot")
         };
         assert_eq!(unsafe { version(snap2.shallow_copy()) }, v);
 

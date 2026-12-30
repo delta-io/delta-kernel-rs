@@ -97,10 +97,8 @@ fn add_column_defaults_feature_commit(
         serde_json::to_string(&protocol)?,
         serde_json::to_string(&metadata)?,
     );
-    fs::write(
-        table_path.join(format!("_delta_log/{version:020}.json")),
-        commit,
-    )?;
+    let log_path = table_path.join(format!("_delta_log/{version:020}.json"));
+    fs::write(log_path, commit)?;
     Ok(())
 }
 
@@ -958,10 +956,8 @@ async fn test_column_default_round_trips_with_column_mapping_and_checkpoint(
         Arc::new(Int64Array::from(vec![1, 2, 3])),
         Arc::new(Int32Array::from(vec![42, 42, 42])),
     ];
-    let batch = RecordBatch::try_new(
-        Arc::new((&data_schema).try_into_arrow()?),
-        data_columns.clone(),
-    )?;
+    let arrow_schema = Arc::new((&data_schema).try_into_arrow()?);
+    let batch = RecordBatch::try_new(arrow_schema, data_columns.clone())?;
     let post_commit_snapshot = write_batch_to_table(
         &helper,
         &snapshot,

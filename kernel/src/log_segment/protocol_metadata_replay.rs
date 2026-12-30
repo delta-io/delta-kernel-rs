@@ -236,10 +236,9 @@ impl LogSegment {
 
         // Required fields are non-null exactly when their Protocol or Metadata action is present.
         // Filter on required leaf fields so readers can use row group skipping.
-        let pm_action = Predicate::or(
-            col!(PROTOCOL_NAME, "minReaderVersion").is_not_null(),
-            col!(METADATA_NAME, "id").is_not_null(),
-        );
+        let is_protocol = col!(PROTOCOL_NAME, "minReaderVersion").is_not_null();
+        let is_metadata = col!(METADATA_NAME, "id").is_not_null();
+        let pm_action = Predicate::or(is_protocol, is_metadata);
         let relevant_action = extra_actions.iter().fold(pm_action, |filter, action| {
             Predicate::or(filter, action.keep.clone())
         });
@@ -984,10 +983,7 @@ fn batch_log_path(data: &dyn EngineData) -> KernelResult<ParsedLogPath<Url>> {
 
 /// Whether `winner` is set at a version at least `batch_version`.
 fn is_final<T>(winner: &Option<(i64, T)>, batch_version: Option<i64>) -> bool {
-    match (winner, batch_version) {
-        (Some((version, _)), Some(bv)) => *version >= bv,
-        _ => false,
-    }
+    matches!((winner, batch_version), (Some((version, _)), Some(bv)) if *version >= bv)
 }
 
 /// The Protocol and Metadata nested in a checkpoint action, each tagged with the action's
@@ -995,10 +991,9 @@ fn is_final<T>(winner: &Option<(i64, T)>, batch_version: Option<i64>) -> bool {
 #[cfg(feature = "adaptive-metadata-in-dev")]
 fn checkpoint_pm(checkpoint: &CheckpointAction) -> ((i64, Protocol), (i64, Metadata)) {
     let version = checkpoint.version();
-    (
-        (version, checkpoint.protocol().clone()),
-        (version, checkpoint.metadata().clone()),
-    )
+    let protocol = (version, checkpoint.protocol().clone());
+    let metadata = (version, checkpoint.metadata().clone());
+    (protocol, metadata)
 }
 
 /// Converts a log version read as `i64` to a [`Version`].
@@ -1091,10 +1086,9 @@ fn pm_candidate(batch: &VersionedBatch) -> KernelResult<PmCandidate> {
 /// A predicate matching rows that carry the `action` read from the log file at `version`.
 #[cfg(all(feature = "adaptive-metadata-in-dev", feature = "declarative-plans"))]
 fn action_at_version(action: &str, version: Version) -> KernelResult<Predicate> {
-    Ok(Predicate::and(
-        Expression::column([action]).is_not_null(),
-        col!("version").eq(lit(version_as_i64(version)?)),
-    ))
+    let has_action = Expression::column([action]).is_not_null();
+    let at_version = col!("version").eq(lit(version_as_i64(version)?));
+    Ok(Predicate::and(has_action, at_version))
 }
 
 // === P&M plan output columns: the versions the newest of each action was found at ===
@@ -1287,8 +1281,7 @@ mod tests {
     fn app_txn_checkpoint_snapshot() -> SnapshotRef {
         let path =
             std::fs::canonicalize(PathBuf::from("./tests/data/app-txn-checkpoint/")).unwrap();
-        let url = url::Url::from_directory_path(path).unwrap();
-        Snapshot::builder_for(url)
+        Snapshot::builder_for(url::Url::from_directory_path(path).unwrap())
             .build(&SyncEngine::new())
             .unwrap()
     }
@@ -1307,10 +1300,9 @@ mod tests {
 
     #[cfg(feature = "declarative-plans")]
     fn protocol_or_metadata() -> Predicate {
-        Predicate::or(
-            col!("protocol.minReaderVersion").is_not_null(),
-            col!("metaData.id").is_not_null(),
-        )
+        let is_protocol = col!("protocol.minReaderVersion").is_not_null();
+        let is_metadata = col!("metaData.id").is_not_null();
+        Predicate::or(is_protocol, is_metadata)
     }
 
     #[cfg(feature = "declarative-plans")]
@@ -1428,9 +1420,8 @@ mod tests {
                 ));
                 let error =
                     inject_error.then(|| Err(KernelError::generic("injected JSON read error")));
-                Ok(Box::new(
-                    std::iter::once(Ok(empty)).chain(error).chain(batches),
-                ))
+                let iter = std::iter::once(Ok(empty)).chain(error).chain(batches);
+                Ok(Box::new(iter))
             }));
             let engine = reads.engine();
 

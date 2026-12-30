@@ -435,8 +435,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
                     Ok((col.clone(), data_type))
                 })
                 .collect::<KernelResult<_>>()?;
-            let verifier = StatsColumnVerifier::new(columns_with_types);
-            verifier.verify(add_files)?;
+            StatsColumnVerifier::new(columns_with_types).verify(add_files)?;
         }
         Ok(())
     }
@@ -638,16 +637,15 @@ where
     let mut last_evaluator: Option<((bool, bool), Arc<dyn ExpressionEvaluator>)> = None;
     Ok(add_files_metadata.map(move |add_files_batch| {
         let add_files_batch = add_files_batch?;
-        let optional_columns = (
-            add_files_batch.has_field(&column_name!(TAGS_NAME)),
-            add_files_batch.has_field(&column_name!(CLUSTERING_PROVIDER_NAME)),
-        );
+        let has_tags = add_files_batch.has_field(&column_name!(TAGS_NAME));
+        let has_provider = add_files_batch.has_field(&column_name!(CLUSTERING_PROVIDER_NAME));
+        let optional_columns = (has_tags, has_provider);
         if let Some((cached_columns, evaluator)) = &last_evaluator
             && *cached_columns == optional_columns
         {
             return evaluator.evaluate(add_files_batch.deref());
         }
-        let input_schema = add_files_schema_with(optional_columns.0, optional_columns.1);
+        let input_schema = add_files_schema_with(has_tags, has_provider);
         let input_schema = if row_tracking {
             with_row_tracking_cols(input_schema)?
         } else {
@@ -1000,8 +998,7 @@ mod tests {
         match removal {
             DataRemoval::RemoveFile => txn.stage_file_removals(data),
             DataRemoval::DeletionVectorUpdate => {
-                let data = data.into();
-                txn.staged_data_changes.dv_matched_files.push(data)
+                txn.staged_data_changes.dv_matched_files.push(data.into())
             }
         }
     }

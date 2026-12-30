@@ -53,10 +53,8 @@ async fn test_write_txn_actions(
                     &engine,
                 )?
                 .with_transaction_id("app_id1".to_string(), 1);
-            assert_result_error_with_message(
-                helper.commit(txn, &engine, &FileSystemCommitter, &state),
-                "app_id app_id1",
-            );
+            let result = helper.commit(txn, &engine, &FileSystemCommitter, &state);
+            assert_result_error_with_message(result, "app_id app_id1");
         }
 
         let builder = snapshot.update_table(UpdateTableOperation::Write, "default engine", true);

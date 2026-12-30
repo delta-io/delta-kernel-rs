@@ -468,12 +468,10 @@ mod tests {
         let res = ok_or_panic(get_domain_metadata_helper(domain1));
         assert!(res.is_none());
 
-        let domain2 = "domain2";
-        let res = ok_or_panic(get_domain_metadata_helper(domain2));
+        let res = ok_or_panic(get_domain_metadata_helper("domain2"));
         assert_eq!(recover_string(res.unwrap()), "domain2_commit1");
 
-        let domain3 = "delta.domain3";
-        let res = get_domain_metadata_helper(domain3);
+        let res = get_domain_metadata_helper("delta.domain3");
         assert_extern_result_error_with_message(
             res,
             FFIKernelError::GenericError,

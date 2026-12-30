@@ -476,10 +476,8 @@ pub(crate) mod adaptive_metadata_fixtures {
         let table_config = adaptive_metadata_table_configuration(schema, &[]);
         let mut metadata = serde_json::to_value(table_config.metadata()).unwrap();
         metadata["partitionColumns"] = serde_json::json!(partition_columns);
-        (
-            table_config.protocol().clone(),
-            serde_json::from_value(metadata).unwrap(),
-        )
+        let protocol = table_config.protocol().clone();
+        (protocol, serde_json::from_value(metadata).unwrap())
     }
 
     /// Commit lines holding the top-level protocol and metadata of [`adaptive_metadata_pm`], and
@@ -1514,19 +1512,13 @@ fn build_arrow_input_with_stale_element_id() -> StructArray {
 }
 
 fn complex_nested_inner_map_type() -> KernelDataType {
-    KernelDataType::from(MapType::new(
-        KernelDataType::INTEGER,
-        ArrayType::new(KernelDataType::INTEGER, true),
-        true,
-    ))
+    let value_type = ArrayType::new(KernelDataType::INTEGER, true);
+    KernelDataType::from(MapType::new(KernelDataType::INTEGER, value_type, true))
 }
 
 fn complex_nested_outer_map_type(struct_value: StructType) -> KernelDataType {
-    KernelDataType::from(MapType::new(
-        ArrayType::new(KernelDataType::INTEGER, true),
-        struct_value,
-        true,
-    ))
+    let key_type = ArrayType::new(KernelDataType::INTEGER, true);
+    KernelDataType::from(MapType::new(key_type, struct_value, true))
 }
 
 /// Build the kernel schema described by [`complex_nested_with_field_ids`].
@@ -1586,11 +1578,8 @@ fn expected_complex_nested_arrow_schema() -> ArrowSchema {
     let inner_key = Field::new("key", DataType::Int32, false)
         .with_metadata(parquet_field_id_metadata(Some(200)));
     // top.value.inner.key_value: synthesized map-entries struct (no field id).
-    let inner_entries = Field::new(
-        "key_value",
-        DataType::Struct(vec![inner_key, inner_value].into()),
-        false,
-    );
+    let data_type = DataType::Struct(vec![inner_key, inner_value].into());
+    let inner_entries = Field::new("key_value", data_type, false);
     // top.value.inner: map<int, list<int>> (PARQUET:field_id=2).
     let inner_field = Field::new("inner", DataType::Map(Arc::new(inner_entries), false), true)
         .with_metadata(parquet_field_id_metadata(Some(2)));
@@ -1604,11 +1593,8 @@ fn expected_complex_nested_arrow_schema() -> ArrowSchema {
     let outer_key = Field::new("key", DataType::List(Arc::new(outer_key_element)), false)
         .with_metadata(parquet_field_id_metadata(Some(100)));
     // top.key_value: synthesized map-entries struct (no field id).
-    let outer_entries = Field::new(
-        "key_value",
-        DataType::Struct(vec![outer_key, struct_value_field].into()),
-        false,
-    );
+    let data_type = DataType::Struct(vec![outer_key, struct_value_field].into());
+    let outer_entries = Field::new("key_value", data_type, false);
     // top: map<list<int>, struct<...>> (PARQUET:field_id=1).
     let top_field = Field::new("top", DataType::Map(Arc::new(outer_entries), false), true)
         .with_metadata(parquet_field_id_metadata(Some(1)));

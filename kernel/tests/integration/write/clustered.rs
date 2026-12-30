@@ -322,8 +322,7 @@ async fn test_clustered_table_write_has_stats_parsed(
 
     let mut stats_rows: Vec<(i64, i64, String, String)> = Vec::new();
     for batch in reader {
-        let batch = batch?;
-        let batch_struct = StructArray::from(batch);
+        let batch_struct = StructArray::from(batch?);
         let add: &StructArray = resolve_struct_field(&batch_struct, &["add".into()]);
         let stats_parsed: &StructArray = resolve_struct_field(add, &["stats_parsed".into()]);
 
@@ -348,12 +347,11 @@ async fn test_clustered_table_write_has_stats_parsed(
 
         for i in 0..stats_parsed.len() {
             if !stats_parsed.is_null(i) {
-                stats_rows.push((
-                    min_row_num.value(i),
-                    max_row_num.value(i),
-                    min_st.value(i).to_string(),
-                    max_st.value(i).to_string(),
-                ));
+                let min_row = min_row_num.value(i);
+                let max_row = max_row_num.value(i);
+                let min_street = min_st.value(i).to_string();
+                let max_street = max_st.value(i).to_string();
+                stats_rows.push((min_row, max_row, min_street, max_street));
             }
         }
     }

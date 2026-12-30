@@ -53,8 +53,7 @@ async fn test_write_and_checkpoint_on_geospatial_table(
         .unwrap_post_commit_snapshot();
     snapshot.checkpoint(engine.as_ref(), None)?;
 
-    let table_url = snapshot.table_root().clone();
-    let reloaded = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    let reloaded = Snapshot::builder_for(snapshot.table_root().clone()).build(engine.as_ref())?;
     assert_eq!(reloaded.version(), 1);
     assert!(
         reloaded

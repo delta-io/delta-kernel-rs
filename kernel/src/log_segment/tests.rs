@@ -5600,10 +5600,8 @@ async fn test_try_new_with_crc_file_rejects_invalid_path(
         ..Default::default()
     })
     .await;
-    let url = Url::parse(path).unwrap();
-    let crc_path = ParsedLogPath::new(url).unwrap();
-    let result = log_segment.try_new_with_crc_file(crc_path);
-    assert_result_error_with_message(result, expected_error);
+    let crc_path = ParsedLogPath::new(Url::parse(path).unwrap()).unwrap();
+    assert_result_error_with_message(log_segment.try_new_with_crc_file(crc_path), expected_error);
 }
 
 #[tokio::test]

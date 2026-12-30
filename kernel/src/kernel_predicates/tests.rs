@@ -984,10 +984,7 @@ impl ParquetStatsProvider for OneStatsValue {
     }
 
     fn get_parquet_nullcount_stat(&self, _col: &ColumnName) -> Option<i64> {
-        let nullcount = match self.0 {
-            Scalar::Null(_) => 1,
-            _ => 0,
-        };
+        let nullcount = if let Scalar::Null(_) = self.0 { 1 } else { 0 };
         Some(nullcount)
     }
 

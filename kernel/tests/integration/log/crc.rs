@@ -50,8 +50,7 @@ async fn test_get_file_stats_from_crc() -> delta_kernel::Result<()> {
     let path = std::fs::canonicalize(PathBuf::from("./tests/data/crc-full/")).unwrap();
     let table_root = url::Url::from_directory_path(path).unwrap();
 
-    let store = Arc::new(LocalFileSystem::new());
-    let engine = DefaultEngineBuilder::new(store).build();
+    let engine = DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build();
 
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
     assert_eq!(snapshot.version(), 0);
@@ -150,8 +149,7 @@ async fn test_get_all_files_from_crc() -> delta_kernel::Result<()> {
     let path = std::fs::canonicalize(PathBuf::from("./tests/data/crc-full/")).unwrap();
     let table_root = url::Url::from_directory_path(path).unwrap();
 
-    let store = Arc::new(LocalFileSystem::new());
-    let engine = DefaultEngineBuilder::new(store).build();
+    let engine = DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build();
 
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
     assert_eq!(snapshot.version(), 0);
@@ -249,8 +247,7 @@ fn test_get_all_files_preserved_via_snapshot_hint() -> delta_kernel::Result<()> 
     let path = std::fs::canonicalize(PathBuf::from("./tests/data/crc-full/")).unwrap();
     let table_root = url::Url::from_directory_path(path).unwrap();
 
-    let store = Arc::new(LocalFileSystem::new());
-    let engine = DefaultEngineBuilder::new(store).build();
+    let engine = DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build();
 
     // From-scratch load: the v0 CRC on disk carries allFiles (10 files).
     let snapshot = Snapshot::builder_for(table_root.clone()).build(&engine)?;
@@ -418,8 +415,7 @@ async fn test_crc_returns_resolved_crc_at_snapshot_version() -> delta_kernel::Re
     let path = std::fs::canonicalize(PathBuf::from("./tests/data/crc-full/")).unwrap();
     let table_root = url::Url::from_directory_path(path).unwrap();
 
-    let store = Arc::new(LocalFileSystem::new());
-    let engine = DefaultEngineBuilder::new(store).build();
+    let engine = DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build();
 
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
     assert_eq!(snapshot.version(), 0);
@@ -1577,10 +1573,8 @@ async fn test_write_checksum_rejects_file_actions_with_unsafe_operation(
     if let Some(crc) = fresh.crc_at_version() {
         assert!(crc.file_stats_state().is_indeterminate());
     }
-    assert_result_error_with_message(
-        fresh.write_checksum(engine.as_ref()),
-        &format!("unsupported operation {operation:?}"),
-    );
+    let result = fresh.write_checksum(engine.as_ref());
+    assert_result_error_with_message(result, &format!("unsupported operation {operation:?}"));
 
     Ok(())
 }
@@ -2473,8 +2467,7 @@ async fn test_set_txn_expired_newest_returns_none_not_older_via_log_replay(
 /// subdirectories and would require a recursive walk.
 fn parquet_paths_on_disk(table_path: &str) -> Vec<PathBuf> {
     let url = delta_kernel::try_parse_uri(table_path).unwrap();
-    let dir = url.to_file_path().unwrap();
-    std::fs::read_dir(dir)
+    std::fs::read_dir(url.to_file_path().unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "parquet"))

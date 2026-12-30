@@ -168,15 +168,14 @@ fn validate_single_segment(segment: &str, span: Span) -> Result<(), Error> {
 pub fn derive_to_schema(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let struct_ident = &input.ident;
-    let schema_fields = match &input.data {
-        Data::Enum(_) => {
-            enum_derives::variants(&input).map(|variants| enum_derives::schema_fields(&variants))
-        }
-        _ => gen_schema_fields(
+    let schema_fields = if let Data::Enum(_) = &input.data {
+        enum_derives::variants(&input).map(|variants| enum_derives::schema_fields(&variants))
+    } else {
+        gen_schema_fields(
             &input.data,
             struct_ident.span(),
             has_schema_snake_case(&input.attrs),
-        ),
+        )
     };
     let schema_fields = match schema_fields {
         Ok(fields) => fields,
@@ -311,100 +310,97 @@ fn is_list_segment(seg: &syn::PathSegment) -> bool {
 
 /// Check if any of `attrs` is a bare-path attribute named `name` (e.g. `#[skip_schema]`).
 fn has_named_attr(attrs: &[Attribute], name: &str) -> bool {
-    attrs.iter().any(|attr| match &attr.meta {
-        Meta::Path(path) => path.is_ident(name),
-        _ => false,
-    })
+    attrs
+        .iter()
+        .any(|attr| matches!(&attr.meta, Meta::Path(path) if path.is_ident(name)))
 }
 
 fn gen_schema_field(field: &Field, snake_case: bool) -> TokenStream {
     let name = schema_field_name(field.ident.as_ref().unwrap(), snake_case);
     let have_schema_null = has_named_attr(&field.attrs, "allow_null_container_values");
 
-    match field.ty {
-        Type::Path(ref type_path) => {
-            let type_path_quoted = type_path.path.segments.iter().map(|segment| {
-                let segment_ident = &segment.ident;
-                match &segment.arguments {
-                    PathArguments::None => quote! { #segment_ident :: },
-                    PathArguments::AngleBracketed(angle_args) => {
-                        quote! { #segment_ident::#angle_args :: }
-                    }
-                    _ => Error::new(
-                        segment.arguments.span(),
-                        "Can only handle <> type path args",
-                    )
-                    .to_compile_error(),
+    if let Type::Path(ref type_path) = field.ty {
+        let type_path_quoted = type_path.path.segments.iter().map(|segment| {
+            let segment_ident = &segment.ident;
+            match &segment.arguments {
+                PathArguments::None => quote! { #segment_ident :: },
+                PathArguments::AngleBracketed(angle_args) => {
+                    quote! { #segment_ident::#angle_args :: }
                 }
-            });
+                _ => Error::new(
+                    segment.arguments.span(),
+                    "Can only handle <> type path args",
+                )
+                .to_compile_error(),
+            }
+        });
 
-            let base_call = if have_schema_null {
-                if let Some(last_seg) = type_path.path.segments.last() {
-                    let is_valid = last_seg.ident == "HashMap" || is_option_of(last_seg, "HashMap");
-                    if !is_valid {
-                        return Error::new(
-                            last_seg.ident.span(),
-                            format!(
-                                "Can only use allow_null_container_values on HashMap or \
-                                 Option<HashMap> fields, not {}",
-                                last_seg.ident
-                            ),
-                        )
-                        .to_compile_error();
-                    }
-                }
-                quote_spanned! { field.span() => #(#type_path_quoted)* get_nullable_container_struct_field(stringify!(#name)) }
-            } else {
-                quote_spanned! { field.span() => #(#type_path_quoted)* get_struct_field(stringify!(#name)) }
-            };
-
-            let field_id = match get_named_attr_id(&field.attrs, "field_id") {
-                Ok(v) => v,
-                Err(e) => return e.to_compile_error(),
-            };
-            let nested_field_id = match get_named_attr_id(&field.attrs, "nested_field_id") {
-                Ok(v) => v,
-                Err(e) => return e.to_compile_error(),
-            };
-
-            let with_field_id = if let Some(id) = field_id {
-                quote_spanned! { field.span() => #base_call.add_metadata([(delta_kernel::schema::ColumnMetadataKey::ParquetFieldId.as_ref(), #id)]) }
-            } else {
-                quote_spanned! { field.span() => #base_call }
-            };
-
-            if let Some(elem_id) = nested_field_id {
-                // The `<field>.element` nested id is only meaningful for a list element; reject it
-                // on any other type, mirroring the allow_null_container_values guard above.
-                let is_list = type_path.path.segments.last().is_some_and(is_list_segment);
-                if !is_list {
+        let base_call = if have_schema_null {
+            if let Some(last_seg) = type_path.path.segments.last() {
+                let is_valid = last_seg.ident == "HashMap" || is_option_of(last_seg, "HashMap");
+                if !is_valid {
                     return Error::new(
-                        field.span(),
+                        last_seg.ident.span(),
                         format!(
-                            "Can only use nested_field_id on Vec or Option<Vec> fields, not {}",
-                            type_path.path.segments.last().map_or_else(
-                                || "<empty path>".to_string(),
-                                |seg| seg.ident.to_string()
-                            )
+                            "Can only use allow_null_container_values on HashMap or \
+                                 Option<HashMap> fields, not {}",
+                            last_seg.ident
                         ),
                     )
                     .to_compile_error();
                 }
-                let nested_key = format!("{}.element", name);
-                quote_spanned! { field.span() =>
-                    #with_field_id.add_metadata([(
-                        delta_kernel::schema::ColumnMetadataKey::ColumnMappingNestedIds.as_ref().to_string(),
-                        delta_kernel::schema::MetadataValue::Other(
-                            ::serde_json::json!({ #nested_key: #elem_id })
-                        )
-                    )])
-                }
-            } else {
-                with_field_id
             }
+            quote_spanned! { field.span() => #(#type_path_quoted)* get_nullable_container_struct_field(stringify!(#name)) }
+        } else {
+            quote_spanned! { field.span() => #(#type_path_quoted)* get_struct_field(stringify!(#name)) }
+        };
+
+        let field_id = match get_named_attr_id(&field.attrs, "field_id") {
+            Ok(v) => v,
+            Err(e) => return e.to_compile_error(),
+        };
+        let nested_field_id = match get_named_attr_id(&field.attrs, "nested_field_id") {
+            Ok(v) => v,
+            Err(e) => return e.to_compile_error(),
+        };
+
+        let with_field_id = if let Some(id) = field_id {
+            quote_spanned! { field.span() => #base_call.add_metadata([(delta_kernel::schema::ColumnMetadataKey::ParquetFieldId.as_ref(), #id)]) }
+        } else {
+            quote_spanned! { field.span() => #base_call }
+        };
+
+        if let Some(elem_id) = nested_field_id {
+            // The `<field>.element` nested id is only meaningful for a list element; reject it
+            // on any other type, mirroring the allow_null_container_values guard above.
+            let is_list = type_path.path.segments.last().is_some_and(is_list_segment);
+            if !is_list {
+                return Error::new(
+                    field.span(),
+                    format!(
+                        "Can only use nested_field_id on Vec or Option<Vec> fields, not {}",
+                        type_path.path.segments.last().map_or_else(
+                            || "<empty path>".to_string(),
+                            |seg| seg.ident.to_string()
+                        )
+                    ),
+                )
+                .to_compile_error();
+            }
+            let nested_key = format!("{}.element", name);
+            quote_spanned! { field.span() =>
+                #with_field_id.add_metadata([(
+                    delta_kernel::schema::ColumnMetadataKey::ColumnMappingNestedIds.as_ref().to_string(),
+                    delta_kernel::schema::MetadataValue::Other(
+                        ::serde_json::json!({ #nested_key: #elem_id })
+                    )
+                )])
+            }
+        } else {
+            with_field_id
         }
-        _ => Error::new(field.span(), format!("Can't handle type: {:?}", field.ty))
-            .to_compile_error(),
+    } else {
+        Error::new(field.span(), format!("Can't handle type: {:?}", field.ty)).to_compile_error()
     }
 }
 
@@ -517,8 +513,7 @@ pub fn into_struct_data_derive(input: proc_macro::TokenStream) -> proc_macro::To
 
     let bounds = quote! { #(#field_types: Into<delta_kernel::expressions::Scalar>,)* };
     let values = quote! { vec![ #(#field_values),* ] };
-    let output = struct_data_encoder(struct_name, bounds, values);
-    output.into()
+    struct_data_encoder(struct_name, bounds, values).into()
 }
 
 fn struct_data_encoder(
@@ -576,8 +571,7 @@ fn struct_data_encoder(
     )
 )]
 pub fn try_from_struct_data_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    try_from_struct_data_impl(&input)
+    try_from_struct_data_impl(&parse_macro_input!(input as DeriveInput))
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }
@@ -585,8 +579,7 @@ pub fn try_from_struct_data_derive(input: proc_macro::TokenStream) -> proc_macro
 fn try_from_struct_data_impl(input: &DeriveInput) -> Result<TokenStream, Error> {
     if matches!(input.data, Data::Enum(_)) {
         let variants = enum_derives::variants(input)?;
-        let output = enum_derives::try_from_struct_data(&input.ident, &variants);
-        return Ok(output);
+        return Ok(enum_derives::try_from_struct_data(&input.ident, &variants));
     }
     let struct_name = &input.ident;
     let fields = try_from_struct_data_fields(&input.data, "TryFromStructData", struct_name.span())?;
@@ -622,8 +615,7 @@ fn try_from_struct_data_impl(input: &DeriveInput) -> Result<TokenStream, Error> 
         .unzip();
 
     let result = quote! { Self { #(#field_idents: #field_values,)* } };
-    let output = struct_data_decoder(struct_name, field_types, result);
-    Ok(output)
+    Ok(struct_data_decoder(struct_name, field_types, result))
 }
 
 /// Derives collection of mixed rows into a struct with named payload fields.
@@ -637,8 +629,7 @@ fn try_from_struct_data_impl(input: &DeriveInput) -> Result<TokenStream, Error> 
 /// conversions, as generated by `TryFromStructData`.
 #[proc_macro_derive(TryFromStructRows)]
 pub fn try_from_struct_rows_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    try_from_struct_rows_impl(&input)
+    try_from_struct_rows_impl(&parse_macro_input!(input as DeriveInput))
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }
@@ -822,8 +813,7 @@ pub fn pub_macro(
     _attr: proc_macro::TokenStream,
     item: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
-    let input = parse_macro_input!(item as Item);
-    expand_attribute(input, pub_macro_impl).into()
+    expand_attribute(parse_macro_input!(item as Item), pub_macro_impl).into()
 }
 
 /// Mark items as `internal_api` to make them public iff the `internal-api` feature is enabled.
@@ -840,8 +830,7 @@ pub fn internal_api(
     _attr: proc_macro::TokenStream,
     item: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
-    let input = parse_macro_input!(item as Item);
-    expand_attribute(input, internal_api_impl).into()
+    expand_attribute(parse_macro_input!(item as Item), internal_api_impl).into()
 }
 
 fn expand_attribute(

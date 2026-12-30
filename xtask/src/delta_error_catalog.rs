@@ -301,10 +301,9 @@ fn variant_name(name: &str) -> String {
     let mut variant = String::with_capacity(name.len());
     for word in name.split(['_', '.']) {
         let mut chars = word.chars();
-        if let Some(first) = chars.next() {
-            variant.push(first.to_ascii_uppercase());
-            variant.extend(chars.map(|c| c.to_ascii_lowercase()));
-        }
+        let Some(first) = chars.next() else { continue };
+        variant.push(first.to_ascii_uppercase());
+        variant.extend(chars.map(|c| c.to_ascii_lowercase()));
     }
     variant
 }

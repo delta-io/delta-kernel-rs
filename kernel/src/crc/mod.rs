@@ -872,10 +872,9 @@ mod tests {
 
     #[test]
     fn ser_partial_dm_and_partial_txns_serialize_to_null() {
-        let crc = crc_with(
-            SetTransactionState::Partial(HashMap::new()),
-            DomainMetadataState::Partial(HashMap::new()),
-        );
+        let transactions = SetTransactionState::Partial(HashMap::new());
+        let domains = DomainMetadataState::Partial(HashMap::new());
+        let crc = crc_with(transactions, domains);
         let json = serde_json::to_value(&crc).unwrap();
         // Partial is not authoritative for misses; persisting it would falsely promote
         // to `Complete(empty)` on the next read.
@@ -890,10 +889,9 @@ mod tests {
             "delta.rowTracking".to_string(),
             DomainMetadata::new("delta.rowTracking".to_string(), "{}".to_string()),
         );
-        let crc = crc_with(
-            SetTransactionState::Partial(HashMap::new()),
-            DomainMetadataState::Partial(partial),
-        );
+        let transactions = SetTransactionState::Partial(HashMap::new());
+        let domains = DomainMetadataState::Partial(partial);
+        let crc = crc_with(transactions, domains);
         let json = serde_json::to_value(&crc).unwrap();
         // Even non-empty Partial maps drop on serialize.
         assert!(json["domainMetadata"].is_null());
@@ -906,10 +904,9 @@ mod tests {
             "my-app".to_string(),
             SetTransaction::new("my-app".to_string(), 1, None),
         );
-        let crc = crc_with(
-            SetTransactionState::Partial(partial),
-            DomainMetadataState::Partial(HashMap::new()),
-        );
+        let transactions = SetTransactionState::Partial(partial);
+        let domains = DomainMetadataState::Partial(HashMap::new());
+        let crc = crc_with(transactions, domains);
         let json = serde_json::to_value(&crc).unwrap();
         // Even non-empty Partial maps drop on serialize.
         assert!(json["setTransactions"].is_null());
@@ -933,10 +930,9 @@ mod tests {
             DomainMetadata::new("delta.rowTracking".to_string(), "{}".to_string()),
         );
 
-        let original = crc_with(
-            SetTransactionState::Complete(txns),
-            DomainMetadataState::Complete(domains),
-        );
+        let transactions = SetTransactionState::Complete(txns);
+        let domains = DomainMetadataState::Complete(domains);
+        let original = crc_with(transactions, domains);
 
         let json_str = serde_json::to_string(&original).unwrap();
         let deserialized = Crc::try_from_json_bytes(json_str.as_bytes(), 0).unwrap();
@@ -946,10 +942,9 @@ mod tests {
 
     #[test]
     fn round_trip_empty_complete_dm_and_empty_txns() {
-        let original = crc_with(
-            SetTransactionState::Complete(HashMap::new()),
-            DomainMetadataState::Complete(HashMap::new()),
-        );
+        let transactions = SetTransactionState::Complete(HashMap::new());
+        let domains = DomainMetadataState::Complete(HashMap::new());
+        let original = crc_with(transactions, domains);
 
         let json_str = serde_json::to_string(&original).unwrap();
         let deserialized = Crc::try_from_json_bytes(json_str.as_bytes(), 0).unwrap();
@@ -969,10 +964,9 @@ mod tests {
             "delta.rowTracking".to_string(),
             DomainMetadata::new("delta.rowTracking".to_string(), "{}".to_string()),
         );
-        let original = crc_with(
-            SetTransactionState::Partial(HashMap::new()),
-            DomainMetadataState::Partial(partial),
-        );
+        let transactions = SetTransactionState::Partial(HashMap::new());
+        let domains = DomainMetadataState::Partial(partial);
+        let original = crc_with(transactions, domains);
 
         let json_str = serde_json::to_string(&original).unwrap();
         let deserialized = Crc::try_from_json_bytes(json_str.as_bytes(), 0).unwrap();
@@ -990,10 +984,9 @@ mod tests {
             "my-app".to_string(),
             SetTransaction::new("my-app".to_string(), 7, Some(1000)),
         );
-        let original = crc_with(
-            SetTransactionState::Partial(partial),
-            DomainMetadataState::Partial(HashMap::new()),
-        );
+        let transactions = SetTransactionState::Partial(partial);
+        let domains = DomainMetadataState::Partial(HashMap::new());
+        let original = crc_with(transactions, domains);
 
         let json_str = serde_json::to_string(&original).unwrap();
         let deserialized = Crc::try_from_json_bytes(json_str.as_bytes(), 0).unwrap();

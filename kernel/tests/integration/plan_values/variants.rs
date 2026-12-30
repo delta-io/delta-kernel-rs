@@ -309,8 +309,7 @@ fn variant_decoders_report_neither_and_both_fields<T: Debug>(
             .map(|field| Scalar::Null(field.data_type().clone()))
             .collect()
     };
-    let row = StructData::try_new(schema, values)?;
-    assert_result_error_with_message(decode(row), &message);
+    assert_result_error_with_message(decode(StructData::try_new(schema, values)?), &message);
     Ok(())
 }
 

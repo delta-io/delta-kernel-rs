@@ -114,8 +114,7 @@ mod supported {
         };
         assert_column_mapping_config(&snapshot, expected_cm_mode);
 
-        let read_schema = snapshot.schema();
-        let stripped_schema = strip_column_mapping_metadata(&read_schema);
+        let stripped_schema = strip_column_mapping_metadata(&snapshot.schema());
         assert_eq!(
             &stripped_schema,
             schema.as_ref(),

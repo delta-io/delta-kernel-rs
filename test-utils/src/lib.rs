@@ -325,8 +325,7 @@ pub fn copy_directory(source: &std::path::Path, dest: &std::path::Path) -> Kerne
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
         let path = entry.path();
-        let file_name = entry.file_name();
-        let dest_path = dest.join(&file_name);
+        let dest_path = dest.join(entry.file_name());
 
         if path.is_dir() {
             copy_directory(&path, &dest_path)?;
@@ -418,8 +417,7 @@ pub fn actions_to_string_with_metadata(actions: Vec<TestAction>, metadata: &str)
 /// convert a RecordBatch into a vector of bytes. We can't use `From` since these are both foreign
 /// types
 pub fn record_batch_to_bytes(batch: &RecordBatch) -> Vec<u8> {
-    let props = WriterProperties::builder().build();
-    record_batch_to_bytes_with_props(batch, props)
+    record_batch_to_bytes_with_props(batch, WriterProperties::builder().build())
 }
 
 pub fn record_batch_to_bytes_with_props(
@@ -759,8 +757,7 @@ pub fn create_default_engine_with_batch(
     table_root: &url::Url,
     batch_size: Option<usize>,
 ) -> KernelResult<Arc<DefaultEngine<TokioBackgroundExecutor>>> {
-    let store = store_from_url(table_root)?;
-    let mut builder = DefaultEngineBuilder::new(store);
+    let mut builder = DefaultEngineBuilder::new(store_from_url(table_root)?);
     if let Some(batch_size) = batch_size {
         builder = builder.with_batch_size(NonZero::new(batch_size).unwrap());
     }
@@ -774,9 +771,8 @@ pub fn create_default_engine_mt_executor(
     table_root: &url::Url,
 ) -> KernelResult<Arc<DefaultEngine<TokioMultiThreadExecutor>>> {
     let store = store_from_url(table_root)?;
-    let task_executor = Arc::new(TokioMultiThreadExecutor::new(
-        tokio::runtime::Handle::current(),
-    ));
+    let handle = tokio::runtime::Handle::current();
+    let task_executor = Arc::new(TokioMultiThreadExecutor::new(handle));
     Ok(Arc::new(
         DefaultEngineBuilder::new(store)
             .with_task_executor(task_executor)
@@ -1053,10 +1049,10 @@ async fn create_table_impl(
     });
 
     // Add commitInfo with ICT if ICT is enabled
-    let commit_info = if writer_features.contains(&"inCommitTimestamp") {
+    let commit_info = writer_features.contains(&"inCommitTimestamp").then(|| {
         // When ICT is enabled from version 0, we need to include it in the initial commit
         let timestamp = TEST_ICT_ENABLEMENT_TIMESTAMP;
-        Some(json!({
+        json!({
             "commitInfo": {
                 "timestamp": timestamp,
                 "inCommitTimestamp": timestamp,
@@ -1064,10 +1060,8 @@ async fn create_table_impl(
                 "operationParameters": {},
                 "isBlindAppend": true
             }
-        }))
-    } else {
-        None
-    };
+        })
+    });
 
     let data = if let Some(commit_info) = commit_info {
         [
@@ -1188,21 +1182,17 @@ pub async fn setup_test_table_p37(
 )> {
     let table_name = format!("{table_base_name}_37");
     let (store, engine, table_location) = engine_store_setup(table_name.as_str(), local_directory);
-    Ok((
-        create_table(
-            store.clone(),
-            table_location,
-            schema,
-            partition_columns,
-            true,
-            vec![],
-            vec![],
-        )
-        .await?,
-        engine,
-        store,
-        "test_table_37",
-    ))
+    let table_url = create_table(
+        store.clone(),
+        table_location,
+        schema,
+        partition_columns,
+        true,
+        vec![],
+        vec![],
+    )
+    .await?;
+    Ok((table_url, engine, store, "test_table_37"))
 }
 
 /// Creates two empty test tables, one with 37 protocol and one with 11 protocol.  the tables will
@@ -1252,8 +1242,7 @@ pub async fn setup_test_tables(
 }
 
 pub fn read_scan(scan: &Scan, engine: Arc<dyn Engine>) -> Result<Vec<RecordBatch>> {
-    let scan_results = scan.execute(engine)?;
-    scan_results
+    scan.execute(engine)?
         .map(|batch| batch.and_then(|batch| batch.try_into_record_batch().map_err(Into::into)))
         .try_collect()
 }
@@ -1387,8 +1376,7 @@ pub async fn insert_data_with_in<M: TransactionTestHelper, E: TaskExecutor>(
     let mut txn = helper.build_txn(builder, engine.as_ref())?;
     txn.ack_column_defaults();
 
-    let write_state = txn.write_state()?;
-    let write_context = write_state.write_context_builder().build()?;
+    let write_context = txn.write_state()?.write_context_builder().build()?;
     let add_files_metadata = engine
         .write_parquet(&ArrowEngineData::new(batch), &write_context)
         .await?;
@@ -1451,9 +1439,8 @@ impl Committer for TestCatalogCommitter {
             engine
                 .json_handler()
                 .write_json_file(&path, Box::new(actions), false)?;
-        Ok(CommitResponse::Committed {
-            file_meta: FileMeta::new(path, commit_metadata.in_commit_timestamp(), written_size),
-        })
+        let file_meta = FileMeta::new(path, commit_metadata.in_commit_timestamp(), written_size);
+        Ok(CommitResponse::Committed { file_meta })
     }
 
     #[cfg(feature = "declarative-plans")]
@@ -1468,9 +1455,8 @@ impl Committer for TestCatalogCommitter {
             actions,
             metadata.published_commit_path()?,
         )?;
-        Ok(CommitResponse::Committed {
-            file_meta: FileMeta::new(file.location, metadata.in_commit_timestamp(), file.size),
-        })
+        let file_meta = FileMeta::new(file.location, metadata.in_commit_timestamp(), file.size);
+        Ok(CommitResponse::Committed { file_meta })
     }
 
     fn is_catalog_committer(&self) -> bool {
@@ -2015,13 +2001,11 @@ pub fn token_capturing_engine(inner: Arc<dyn Engine>) -> (DelegatingEngine, Capt
         .with_json_handler(json_handler.clone())
         .with_parquet_handler(parquet_handler.clone())
         .without_plan_executor();
-    (
-        engine,
-        CapturedReadTokens {
-            json_handler,
-            parquet_handler,
-        },
-    )
+    let tokens = CapturedReadTokens {
+        json_handler,
+        parquet_handler,
+    };
+    (engine, tokens)
 }
 
 /// Tokens recorded by the JSON and Parquet handlers installed by [`token_capturing_engine`].
@@ -2168,17 +2152,15 @@ pub fn read_add_infos(snapshot: &Snapshot, engine: &impl Engine) -> KernelResult
     let batches = snapshot.log_segment().read_actions(engine, schema)?;
     let mut actions = Vec::new();
     for batch_result in batches {
-        let actions_batch = batch_result?;
-        let engine_data = ArrowEngineData::try_from_engine_data(actions_batch.actions)?;
+        let engine_data = ArrowEngineData::try_from_engine_data(batch_result?.actions)?;
         let record_batch = engine_data.record_batch();
-        let add_struct = match record_batch.schema().index_of("add").ok().and_then(|idx| {
+        let Some(add_struct) = record_batch.schema().index_of("add").ok().and_then(|idx| {
             record_batch
                 .column(idx)
                 .as_any()
                 .downcast_ref::<StructArray>()
-        }) {
-            Some(s) => s,
-            None => continue,
+        }) else {
+            continue;
         };
         let path_arr = add_struct
             .column_by_name("path")

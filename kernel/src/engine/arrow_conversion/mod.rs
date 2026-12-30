@@ -397,9 +397,8 @@ impl TryFromKernel<&DataType> for ArrowDataType {
                         "Incorrect Variant Schema: {t}. Only the unshredded variant schema is supported right now."
                     )));
                 }
-                Ok(ArrowDataType::Struct(
-                    try_kernel_struct_to_arrow_fields(s)?.into(),
-                ))
+                let fields = try_kernel_struct_to_arrow_fields(s)?.into();
+                Ok(ArrowDataType::Struct(fields))
             }
             DataType::File(s) => {
                 if *t != DataType::file_type() {
@@ -407,9 +406,8 @@ impl TryFromKernel<&DataType> for ArrowDataType {
                         "Incorrect File Schema: {t}. Only the canonical file schema is supported."
                     )));
                 }
-                Ok(ArrowDataType::Struct(
-                    try_kernel_struct_to_arrow_fields(s)?.into(),
-                ))
+                let fields = try_kernel_struct_to_arrow_fields(s)?.into();
+                Ok(ArrowDataType::Struct(fields))
             }
         }
     }
@@ -466,10 +464,8 @@ impl TryFromArrow<&ArrowField> for StructField {
                             arrow_field.name()
                         ))
                     })?;
-                    return Ok((
-                        ColumnMetadataKey::ParquetFieldId.as_ref().into(),
-                        MetadataValue::Number(id),
-                    ));
+                    let key = ColumnMetadataKey::ParquetFieldId.as_ref().into();
+                    return Ok((key, MetadataValue::Number(id)));
                 }
                 if k == ColumnMetadataKey::Collations.as_ref() {
                     let value = serde_json::from_str(v).map_err(|error| {
@@ -572,8 +568,7 @@ impl TryFromArrow<&ArrowDataType> for DataType {
     fn try_from_arrow(arrow_datatype: &ArrowDataType) -> Result<Self, ArrowError> {
         match arrow_datatype {
             ArrowDataType::Utf8 => Ok(DataType::STRING),
-            ArrowDataType::LargeUtf8 => Ok(DataType::STRING),
-            ArrowDataType::Utf8View => Ok(DataType::STRING),
+            ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View => Ok(DataType::STRING),
             ArrowDataType::Int64 => Ok(DataType::LONG), // undocumented type
             ArrowDataType::Int32 => Ok(DataType::INTEGER),
             ArrowDataType::Int16 => Ok(DataType::SHORT),
@@ -588,8 +583,7 @@ impl TryFromArrow<&ArrowDataType> for DataType {
             ArrowDataType::Boolean => Ok(DataType::BOOLEAN),
             ArrowDataType::Binary => Ok(DataType::BINARY),
             ArrowDataType::FixedSizeBinary(_) => Ok(DataType::BINARY),
-            ArrowDataType::LargeBinary => Ok(DataType::BINARY),
-            ArrowDataType::BinaryView => Ok(DataType::BINARY),
+            ArrowDataType::LargeBinary | ArrowDataType::BinaryView => Ok(DataType::BINARY),
             ArrowDataType::Decimal128(p, s) => {
                 if *s < 0 {
                     return Err(ArrowError::from_external_error(
@@ -600,8 +594,7 @@ impl TryFromArrow<&ArrowDataType> for DataType {
                 DataType::decimal(*p, *s as u8)
                     .map_err(|e| ArrowError::from_external_error(e.into()))
             }
-            ArrowDataType::Date32 => Ok(DataType::DATE),
-            ArrowDataType::Date64 => Ok(DataType::DATE),
+            ArrowDataType::Date32 | ArrowDataType::Date64 => Ok(DataType::DATE),
             ArrowDataType::Timestamp(TimeUnit::Microsecond, None) => Ok(DataType::TIMESTAMP_NTZ),
             ArrowDataType::Timestamp(TimeUnit::Microsecond, Some(tz))
                 if tz.eq_ignore_ascii_case("utc") =>
@@ -627,27 +620,11 @@ impl TryFromArrow<&ArrowDataType> for DataType {
                 fields.iter().map(|field| field.as_ref().try_into_kernel()),
             )
             .map_err(|e| ArrowError::from_external_error(e.into())),
-            ArrowDataType::List(field) => Ok(ArrayType::new(
-                DataType::try_from_arrow((*field).data_type())?,
-                (*field).is_nullable(),
-            )
-            .into()),
-            ArrowDataType::ListView(field) => Ok(ArrayType::new(
-                DataType::try_from_arrow((*field).data_type())?,
-                (*field).is_nullable(),
-            )
-            .into()),
-            ArrowDataType::LargeList(field) => Ok(ArrayType::new(
-                DataType::try_from_arrow((*field).data_type())?,
-                (*field).is_nullable(),
-            )
-            .into()),
-            ArrowDataType::LargeListView(field) => Ok(ArrayType::new(
-                DataType::try_from_arrow((*field).data_type())?,
-                (*field).is_nullable(),
-            )
-            .into()),
-            ArrowDataType::FixedSizeList(field, _) => Ok(ArrayType::new(
+            ArrowDataType::List(field)
+            | ArrowDataType::ListView(field)
+            | ArrowDataType::LargeList(field)
+            | ArrowDataType::LargeListView(field)
+            | ArrowDataType::FixedSizeList(field, _) => Ok(ArrayType::new(
                 DataType::try_from_arrow((*field).data_type())?,
                 (*field).is_nullable(),
             )
@@ -957,10 +934,8 @@ mod tests {
                 .to_string(),
             MetadataValue::String("not a json object".to_string()),
         )]);
-        assert_result_error_with_message(
-            ArrowSchema::try_from_kernel(&schema),
-            "must be a JSON object",
-        );
+        let result = ArrowSchema::try_from_kernel(&schema);
+        assert_result_error_with_message(result, "must be a JSON object");
 
         let schema = array_in_map_kernel_schema([(
             ColumnMetadataKey::ColumnMappingNestedIds
@@ -968,10 +943,8 @@ mod tests {
                 .to_string(),
             MetadataValue::Other(serde_json::json!({ "array_in_map.key": "oops" })),
         )]);
-        assert_result_error_with_message(
-            ArrowSchema::try_from_kernel(&schema),
-            "must be an integer",
-        );
+        let result = ArrowSchema::try_from_kernel(&schema);
+        assert_result_error_with_message(result, "must be an integer");
     }
 
     #[test]
@@ -1120,10 +1093,8 @@ mod tests {
                     "2".to_string(),
                 ),
             ]));
-        assert_result_error_with_message(
-            StructField::try_from_arrow(&arrow_field),
-            "conflicting parquet field IDs",
-        );
+        let result = StructField::try_from_arrow(&arrow_field);
+        assert_result_error_with_message(result, "conflicting parquet field IDs");
     }
 
     /// Inverse of `test_try_into_arrow_threads_nested_ids_onto_arrow_schema`: feed the same
@@ -1167,10 +1138,8 @@ mod tests {
                 (PARQUET_FIELD_ID_META_KEY.to_string(), "oops".to_string()),
             ]));
         let list_field = ArrowField::new("arr", ArrowDataType::List(Arc::new(element_field)), true);
-        assert_result_error_with_message(
-            StructField::try_from_arrow(&list_field),
-            "must be an integer",
-        );
+        let result = StructField::try_from_arrow(&list_field);
+        assert_result_error_with_message(result, "must be an integer");
     }
 
     /// Every list-flavored Arrow datatype that the converter accepts must also be walked by the
@@ -1184,8 +1153,7 @@ mod tests {
     fn test_try_from_arrow_aggregates_nested_id_for_all_list_kinds(
         #[case] dt: ArrowDataType,
     ) -> KernelResult<()> {
-        let arrow_field = ArrowField::new("arr", dt, true);
-        let kernel = StructField::try_from_arrow(&arrow_field)?;
+        let kernel = StructField::try_from_arrow(&ArrowField::new("arr", dt, true))?;
         assert_eq!(
             kernel
                 .metadata()
@@ -1201,12 +1169,10 @@ mod tests {
     /// type), so a nested-ids walker must still descend through it.
     #[test]
     fn test_try_from_arrow_aggregates_nested_id_through_dictionary() -> KernelResult<()> {
-        let arrow_dict = ArrowDataType::Dictionary(
-            Box::new(ArrowDataType::Int32),
-            Box::new(ArrowDataType::List(arc_elem_with_id(7))),
-        );
-        let arrow_field = ArrowField::new("arr", arrow_dict, true);
-        let kernel = StructField::try_from_arrow(&arrow_field)?;
+        let key_type = Box::new(ArrowDataType::Int32);
+        let value_type = Box::new(ArrowDataType::List(arc_elem_with_id(7)));
+        let arrow_dict = ArrowDataType::Dictionary(key_type, value_type);
+        let kernel = StructField::try_from_arrow(&ArrowField::new("arr", arrow_dict, true))?;
         assert_eq!(
             kernel
                 .metadata()

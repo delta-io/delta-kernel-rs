@@ -134,12 +134,11 @@ pub(crate) fn validate_clustering_columns(
 /// The JSON format is: `{"clusteringColumns": [["col1"], ["col2"]]}`
 /// Each column is represented as an array of path components to support nested columns.
 pub(crate) fn create_clustering_domain_metadata(columns: &[ColumnName]) -> DomainMetadata {
-    let metadata = ClusteringDomainMetadata {
-        clustering_columns: columns
-            .iter()
-            .map(|c| c.path().iter().map(|s| s.to_string()).collect())
-            .collect(),
-    };
+    let clustering_columns = columns
+        .iter()
+        .map(|c| c.path().iter().map(|s| s.to_string()).collect())
+        .collect();
+    let metadata = ClusteringDomainMetadata { clustering_columns };
     // ClusteringDomainMetadata serialization cannot fail (only contains Vec<Vec<String>>)
     #[allow(clippy::unwrap_used)]
     let config = serde_json::to_string(&metadata).unwrap();

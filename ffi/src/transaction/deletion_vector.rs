@@ -211,8 +211,7 @@ fn dv_descriptor_map_insert_impl(
     data_file_path: KernelResult<&str>,
     descriptor: DeletionVectorDescriptor,
 ) -> KernelResult<()> {
-    let path = data_file_path?;
-    let owned_path = path.to_string();
+    let owned_path = data_file_path?.to_string();
     map.inner.insert(owned_path, descriptor);
     Ok(())
 }

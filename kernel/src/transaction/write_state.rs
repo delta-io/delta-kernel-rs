@@ -447,8 +447,7 @@ impl WriteState {
                 }
             }
         }
-        let patch = add_void_stripping(patch, &self.full_logical_schema);
-        Expression::struct_patch(patch)
+        Expression::struct_patch(add_void_stripping(patch, &self.full_logical_schema))
     }
 }
 
@@ -549,8 +548,7 @@ mod tests {
         );
         let state = Arc::get_mut(&mut original).unwrap();
         state.iceberg_compat_v3_enabled = iceberg_compat_v3_enabled;
-        let encoded = original.encode().unwrap();
-        let decoded = WriteState::decode(&encoded).unwrap();
+        let decoded = WriteState::decode(&original.encode().unwrap()).unwrap();
         assert_eq!(decoded.full_logical_schema, original.full_logical_schema);
         assert_eq!(
             decoded.base_logical_data_schema,

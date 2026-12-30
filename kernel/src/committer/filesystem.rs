@@ -273,9 +273,8 @@ mod tests {
         let _ = storage;
         match style {
             CommitStyle::Imperative => {
-                let actions = Box::new(std::iter::once(Ok(
-                    FilteredEngineData::with_all_rows_selected(action),
-                )));
+                let data = FilteredEngineData::with_all_rows_selected(action);
+                let actions = Box::new(std::iter::once(Ok(data)));
                 committer.commit(engine, actions, commit_metadata)
             }
             #[cfg(feature = "declarative-plans")]

@@ -115,8 +115,7 @@ pub fn load_existing_single_file_checkpoint_path(
 
 /// Open a parquet file and return its root schema.
 pub fn read_parquet_root_schema(parquet_file: &std::path::Path) -> ParquetType {
-    let file = std::fs::File::open(parquet_file).unwrap();
-    let reader = SerializedFileReader::new(file).unwrap();
+    let reader = SerializedFileReader::new(std::fs::File::open(parquet_file).unwrap()).unwrap();
     reader
         .metadata()
         .file_metadata()
@@ -226,10 +225,7 @@ pub async fn get_and_check_all_parquet_sizes(store: Arc<DynObjectStore>, path: &
     let files: Vec<_> = store.list(Some(&Path::from(path))).collect().await;
     let parquet_files = files
         .into_iter()
-        .filter(|f| match f {
-            Ok(f) => f.location.extension() == Some("parquet"),
-            Err(_) => false,
-        })
+        .filter(|f| matches!(f, Ok(f) if f.location.extension() == Some("parquet")))
         .collect::<Vec<_>>();
     assert_eq!(parquet_files.len(), 2);
     let size = parquet_files.first().unwrap().as_ref().unwrap().size;

@@ -1132,24 +1132,21 @@ fn crc_with_dm_and_txn_states(dm: DomainMetadataState, txn: SetTransactionState)
 }
 
 fn crc_complete_empty_dm_set_txn() -> Crc {
-    crc_with_dm_and_txn_states(
-        DomainMetadataState::Complete(HashMap::new()),
-        SetTransactionState::Complete(HashMap::new()),
-    )
+    let domains = DomainMetadataState::Complete(HashMap::new());
+    let transactions = SetTransactionState::Complete(HashMap::new());
+    crc_with_dm_and_txn_states(domains, transactions)
 }
 
 fn dm_entry(domain: &str, configuration: &str) -> (String, DomainMetadata) {
-    (
-        domain.to_string(),
-        DomainMetadata::new(domain.to_string(), configuration.to_string()),
-    )
+    let key = domain.to_string();
+    let metadata = DomainMetadata::new(domain.to_string(), configuration.to_string());
+    (key, metadata)
 }
 
 fn txn_entry(app_id: &str, version: i64, last_updated: Option<i64>) -> (String, SetTransaction) {
-    (
-        app_id.to_string(),
-        SetTransaction::new(app_id.to_string(), version, last_updated),
-    )
+    let key = app_id.to_string();
+    let txn = SetTransaction::new(app_id.to_string(), version, last_updated);
+    (key, txn)
 }
 
 // === Protocol / metadata ===

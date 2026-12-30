@@ -160,10 +160,8 @@ pub(crate) static BASE_ADD_FILES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! 
 // The optional per-file add-files columns. Each has the type of the Add action field of the same
 // name and is copied into each Add action unchanged.
 static ADD_FILE_TAGS_FIELD: LazyLock<StructField> = LazyLock::new(|| {
-    StructField::nullable(
-        TAGS_NAME,
-        MapType::new(DataType::STRING, DataType::STRING, true),
-    )
+    let map_type = MapType::new(DataType::STRING, DataType::STRING, true);
+    StructField::nullable(TAGS_NAME, map_type)
 });
 static ADD_FILE_CLUSTERING_PROVIDER_FIELD: LazyLock<StructField> =
     LazyLock::new(|| StructField::nullable(CLUSTERING_PROVIDER_NAME, DataType::STRING));
@@ -933,11 +931,10 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         } else {
             let snap = self.read_snapshot()?;
             let read_config = snap.table_configuration();
-            (
-                Some(read_config.protocol().clone()),
-                Some(read_config.metadata().clone()),
-                snap.log_segment().listed.max_published_version,
-            )
+            let protocol = Some(read_config.protocol().clone());
+            let metadata = Some(read_config.metadata().clone());
+            let published_version = snap.log_segment().listed.max_published_version;
+            (protocol, metadata, published_version)
         };
         let protocol_metadata = CommitProtocolMetadata::try_new(
             read_protocol,
@@ -2095,8 +2092,7 @@ mod tests {
         let engine = SyncEngine::new();
         let path =
             std::fs::canonicalize(PathBuf::from("./tests/data/table-with-dv-small/")).unwrap();
-        let url = url::Url::from_directory_path(path).unwrap();
-        let snapshot = Snapshot::builder_for(url)
+        let snapshot = Snapshot::builder_for(url::Url::from_directory_path(path).unwrap())
             .at_version(1)
             .build(&engine)
             .unwrap();
@@ -2500,8 +2496,7 @@ mod tests {
             .add_column(StructField::nullable("fresh_column", DataType::INTEGER))
             .build(&engine)?;
 
-        let updated_write_state = txn.write_state()?;
-        let updated_write_context = updated_write_state.write_context_builder().build()?;
+        let updated_write_context = txn.write_state()?.write_context_builder().build()?;
         assert!(
             updated_write_context
                 .logical_data_schema()
@@ -2868,8 +2863,7 @@ mod tests {
         let physical_schema = wc.physical_data_schema();
         let l2p = wc.logical_to_physical();
 
-        let handler = ArrowEvaluationHandler;
-        let evaluator = handler.new_expression_evaluator(
+        let evaluator = ArrowEvaluationHandler.new_expression_evaluator(
             input_schema.into(),
             l2p,
             physical_schema.clone().into(),
@@ -3291,10 +3285,8 @@ mod tests {
         // Blind append validations only consider staged DV updates (not whether any selection
         // vector actually matched), so a blind append is still disallowed.
         txn.is_blind_append = true;
-        assert_result_error_with_message(
-            txn.validate_commit(),
-            "Blind append cannot update deletion vectors",
-        );
+        let result = txn.validate_commit();
+        assert_result_error_with_message(result, "Blind append cannot update deletion vectors");
         Ok(())
     }
 
@@ -3784,8 +3776,7 @@ mod tests {
 
         // Evaluate the logical_to_physical expression
         let input_schema: SchemaRef = logical_schema.clone();
-        let handler = ArrowEvaluationHandler;
-        let evaluator = handler.new_expression_evaluator(
+        let evaluator = ArrowEvaluationHandler.new_expression_evaluator(
             input_schema,
             logical_to_physical_expression.clone(),
             physical_schema.clone().into(),
@@ -3983,8 +3974,7 @@ mod tests {
         helper: impl TransactionTestHelper,
     ) {
         let state = helper.new_state(None);
-        let storage = Arc::new(InMemory::new());
-        let engine = crate::engine::sync::SyncEngine::new_with_store(storage);
+        let engine = crate::engine::sync::SyncEngine::new_with_store(Arc::new(InMemory::new()));
 
         // Create a non-catalog-managed table using a catalog committer
         let schema = schema_ref! { nullable "id": INTEGER };
@@ -4027,9 +4017,8 @@ mod tests {
             commit_metadata: CommitMetadata,
         ) -> KernelResult<CommitResponse> {
             *self.captured.lock().unwrap() = Some(commit_metadata.in_commit_timestamp());
-            Ok(CommitResponse::Conflict {
-                version: commit_metadata.version(),
-            })
+            let version = commit_metadata.version();
+            Ok(CommitResponse::Conflict { version })
         }
         #[cfg(feature = "declarative-plans")]
         fn commit_declarative(
@@ -4039,9 +4028,8 @@ mod tests {
             commit_metadata: CommitMetadata,
         ) -> KernelResult<CommitResponse> {
             *self.captured.lock().unwrap() = Some(commit_metadata.in_commit_timestamp());
-            Ok(CommitResponse::Conflict {
-                version: commit_metadata.version(),
-            })
+            let version = commit_metadata.version();
+            Ok(CommitResponse::Conflict { version })
         }
         fn is_catalog_committer(&self) -> bool {
             false

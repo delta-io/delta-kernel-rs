@@ -407,13 +407,12 @@ impl MetricsReporter for FfiMetricsReporter {
                 return;
             }
         };
-        if let Some(callback) = callback {
-            #[allow(
-                clippy::redundant_closure,
-                reason = "extern C callbacks do not implement FnOnce on the MSRV"
-            )]
-            with_ffi_event(&event, |ffi_event| callback(ffi_event));
-        }
+        let Some(callback) = callback else { return };
+        #[allow(
+            clippy::redundant_closure,
+            reason = "extern C callbacks do not implement FnOnce on the MSRV"
+        )]
+        with_ffi_event(&event, |ffi_event| callback(ffi_event));
     }
 }
 
@@ -791,17 +790,15 @@ mod tests {
     }
 
     fn create_metrics_dispatch(callback: MetricsEventFn) -> Dispatch {
-        let reporter = Arc::new(FfiMetricsReporter {
-            callback: Arc::new(Mutex::new(Some(callback))),
-        });
+        let callback = Arc::new(Mutex::new(Some(callback)));
+        let reporter = Arc::new(FfiMetricsReporter { callback });
         let layer = ReportGeneratorLayer::new(reporter).with_filter(LevelFilter::TRACE);
         Dispatch::new(Registry::default().with(layer))
     }
 
     fn create_frame_dispatch(callback: FrameEventFn) -> Dispatch {
-        let reporter = Arc::new(FfiFrameReporter {
-            callback: Arc::new(OnceLock::from(callback)),
-        });
+        let callback = Arc::new(OnceLock::from(callback));
+        let reporter = Arc::new(FfiFrameReporter { callback });
         let layer = FrameReporterLayer::new(reporter).with_filter(LevelFilter::TRACE);
         Dispatch::new(Registry::default().with(layer))
     }
@@ -983,16 +980,15 @@ mod tests {
             }
             let time_after = get_time_test_str();
             with_messages(|messages| {
-                if let Some(messages) = messages {
-                    assert_eq!(messages.len(), lines.len());
-                    for (got, expect) in messages.iter().zip(lines) {
-                        assert!(got.ends_with(expect));
-                        assert!(!got.contains("INFO"));
-                        assert!(!got.contains("delta_kernel_ffi::ffi_tracing::tests"));
-                        assert_timestamp_in_range(got, &time_before, &time_after);
-                    }
-                } else {
+                let Some(messages) = messages else {
                     panic!("Messages wasn't Some");
+                };
+                assert_eq!(messages.len(), lines.len());
+                for (got, expect) in messages.iter().zip(lines) {
+                    assert!(got.ends_with(expect));
+                    assert!(!got.contains("INFO"));
+                    assert!(!got.contains("delta_kernel_ffi::ffi_tracing::tests"));
+                    assert_timestamp_in_range(got, &time_before, &time_after);
                 }
             });
         })
@@ -1356,9 +1352,8 @@ mod tests {
     #[test]
     fn frame_filter_enables_existing_trace_callsites_when_reloaded() {
         let events = capture_frame_events(|| {
-            let reporter = Arc::new(FfiFrameReporter {
-                callback: Arc::new(OnceLock::from(capture_frame_event as FrameEventFn)),
-            });
+            let callback = Arc::new(OnceLock::from(capture_frame_event as FrameEventFn));
+            let reporter = Arc::new(FfiFrameReporter { callback });
             let (filter_layer, filter_handle) = reload::Layer::new(LevelFilter::OFF);
             let layer = FrameReporterLayer::new(reporter).with_filter(filter_layer);
             let dispatch = Dispatch::new(Registry::default().with(layer));

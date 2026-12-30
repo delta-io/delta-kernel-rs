@@ -103,8 +103,7 @@ fn test_deleted_file_retention_timestamp(
     #[case] retention: Option<Duration>,
     #[case] expected_timestamp: i64,
 ) -> KernelResult<()> {
-    let reference_time_secs = 10_000;
-    let reference_time = Duration::from_secs(reference_time_secs);
+    let reference_time = Duration::from_secs(10_000);
 
     let result = deleted_file_retention_timestamp_with_time(retention, reference_time)?;
     assert_eq!(result, expected_timestamp);
@@ -1245,28 +1244,27 @@ fn verify_checkpoint_schema_with_partitions(
         .field_with_name("add")
         .expect("schema should have 'add' field");
 
-    if let DataType::Struct(add_fields) = add_field.data_type() {
-        let has_stats = add_fields.iter().any(|f| f.name() == "stats");
-        let has_stats_parsed = add_fields.iter().any(|f| f.name() == "stats_parsed");
-        let has_pv_parsed = add_fields
-            .iter()
-            .any(|f| f.name() == "partitionValues_parsed");
-
-        assert_eq!(
-            has_stats, expect_stats,
-            "stats field: expected={expect_stats}, actual={has_stats}"
-        );
-        assert_eq!(
-            has_stats_parsed, expect_stats_parsed,
-            "stats_parsed field: expected={expect_stats_parsed}, actual={has_stats_parsed}"
-        );
-        assert_eq!(
-            has_pv_parsed, expect_partition_values_parsed,
-            "partitionValues_parsed field: expected={expect_partition_values_parsed}, actual={has_pv_parsed}"
-        );
-    } else {
+    let DataType::Struct(add_fields) = add_field.data_type() else {
         panic!("add field should be a struct");
-    }
+    };
+    let has_stats = add_fields.iter().any(|f| f.name() == "stats");
+    let has_stats_parsed = add_fields.iter().any(|f| f.name() == "stats_parsed");
+    let has_pv_parsed = add_fields
+        .iter()
+        .any(|f| f.name() == "partitionValues_parsed");
+
+    assert_eq!(
+        has_stats, expect_stats,
+        "stats field: expected={expect_stats}, actual={has_stats}"
+    );
+    assert_eq!(
+        has_stats_parsed, expect_stats_parsed,
+        "stats_parsed field: expected={expect_stats_parsed}, actual={has_stats_parsed}"
+    );
+    assert_eq!(
+        has_pv_parsed, expect_partition_values_parsed,
+        "partitionValues_parsed field: expected={expect_partition_values_parsed}, actual={has_pv_parsed}"
+    );
     Ok(())
 }
 

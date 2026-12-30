@@ -1864,10 +1864,9 @@ async fn missing_checkpoint_recovery_uses_checkpoint_search_batch_size(
         .chain(backward_ranges)
         .chain([(end_version, end_version)])
         .map(|(start, end)| {
-            (
-                root.join(&format!("{start:020}")).unwrap(),
-                Some(delta_log_listing_end(&root, end).unwrap()),
-            )
+            let start_path = root.join(&format!("{start:020}")).unwrap();
+            let end_path = Some(delta_log_listing_end(&root, end).unwrap());
+            (start_path, end_path)
         })
         .collect_vec();
     assert_eq!(*counted.ranges.lock().unwrap(), expected_ranges);
@@ -1922,10 +1921,9 @@ async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint() 
         .chain(backward_ranges)
         .chain([(v, tip)])
         .map(|(start, end)| {
-            (
-                root.join(&format!("{start:020}")).unwrap(),
-                Some(delta_log_listing_end(&root, end).unwrap()),
-            )
+            let start_path = root.join(&format!("{start:020}")).unwrap();
+            let end_path = Some(delta_log_listing_end(&root, end).unwrap());
+            (start_path, end_path)
         })
         .collect_vec();
     assert_eq!(*counted.ranges.lock().unwrap(), expected_ranges);

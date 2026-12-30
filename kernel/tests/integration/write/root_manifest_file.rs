@@ -226,10 +226,9 @@ async fn test_with_root_manifest_file_merges_domain_metadata_and_transactions(
         .iter()
         .filter_map(|e| e.get("domainMetadata"))
         .map(|dm| {
-            (
-                dm["domain"].as_str().unwrap().to_string(),
-                dm["configuration"].as_str().unwrap().to_string(),
-            )
+            let domain = dm["domain"].as_str().unwrap().to_string();
+            let configuration = dm["configuration"].as_str().unwrap().to_string();
+            (domain, configuration)
         })
         .collect();
     assert_eq!(domain_metadata.get("my.domain"), Some(&"v2".to_string()));
@@ -238,10 +237,9 @@ async fn test_with_root_manifest_file_merges_domain_metadata_and_transactions(
         .iter()
         .filter_map(|e| e.get("txn"))
         .map(|txn| {
-            (
-                txn["appId"].as_str().unwrap().to_string(),
-                txn["version"].as_i64().unwrap(),
-            )
+            let app_id = txn["appId"].as_str().unwrap().to_string();
+            let version = txn["version"].as_i64().unwrap();
+            (app_id, version)
         })
         .collect();
     assert_eq!(transactions.get("app-1"), Some(&5));

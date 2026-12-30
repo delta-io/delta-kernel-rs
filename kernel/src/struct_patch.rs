@@ -670,8 +670,7 @@ fn schema_walk<Item: SchemaPatchItem>(
     output.reserve(input_schema.num_fields() + fields.len());
 
     for input_field in input_schema.fields() {
-        let field_name = input_field.name();
-        let field_patch = fields.remove(field_name).unwrap_or_default();
+        let field_patch = fields.remove(input_field.name()).unwrap_or_default();
         match field_patch.action {
             FieldPatchOp::Drop { .. } => {}
             FieldPatchOp::Keep => output.push(input_field.clone()),
@@ -747,8 +746,7 @@ impl<'a> ProjectionStructPatchBuilder<'a> {
         ]
         .into_iter()
         .collect();
-        let field = self.input_schema.field_at(&field_path)?;
-        Ok(field.clone())
+        Ok(self.input_schema.field_at(&field_path)?.clone())
     }
 
     /// Creates a new top-level projection patch builder over `input_schema`.
@@ -942,8 +940,7 @@ impl<'a> ProjectionStructPatchBuilder<'a> {
 
 /// Joins an optional input prefix with a field name into a (possibly nested) input column path.
 fn join_prefix(prefix: Option<&ColumnName>, name: &str) -> ColumnName {
-    let leaf = ColumnName::new([name]);
-    leaf.fold_with(prefix, |leaf, prefix| prefix.join(&leaf))
+    ColumnName::new([name]).fold_with(prefix, |leaf, prefix| prefix.join(&leaf))
 }
 
 #[cfg(test)]

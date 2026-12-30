@@ -861,14 +861,12 @@ impl PhysicalPredicate {
         let mut apply_mappings = ApplyColumnMappings {
             column_mappings: get_referenced_fields.column_mappings,
         };
-        if let Some(predicate) = apply_mappings.transform_pred(predicate) {
-            Ok(PhysicalPredicate::Some(
-                Arc::new(predicate.into_owned()),
-                Arc::new(schema.into_owned()),
-            ))
-        } else {
-            Ok(PhysicalPredicate::None)
-        }
+        let Some(predicate) = apply_mappings.transform_pred(predicate) else {
+            return Ok(PhysicalPredicate::None);
+        };
+        let predicate = Arc::new(predicate.into_owned());
+        let schema = Arc::new(schema.into_owned());
+        Ok(PhysicalPredicate::Some(predicate, schema))
     }
 }
 
@@ -1232,11 +1230,10 @@ impl Scan {
 
     /// Get the predicate [`PredicateRef`] of the scan.
     pub fn physical_predicate(&self) -> Option<PredicateRef> {
-        if let PhysicalPredicate::Some(ref predicate, _) = self.state_info.physical_predicate {
-            Some(predicate.clone())
-        } else {
-            None
-        }
+        let PhysicalPredicate::Some(ref predicate, _) = self.state_info.physical_predicate else {
+            return None;
+        };
+        Some(predicate.clone())
     }
 
     /// Get an iterator of [`ScanMetadata`]s that should be used to facilitate a scan. This handles
@@ -1396,8 +1393,7 @@ impl Scan {
         )?;
         let apply_transform = move |data: KernelResult<Box<dyn EngineData>>| {
             let data = data?;
-            let data = transform.evaluate(data.as_ref())?;
-            Ok(ActionsBatch::new(data, false))
+            Ok(ActionsBatch::new(transform.evaluate(data.as_ref())?, false))
         };
 
         let log_segment = self.snapshot.log_segment();
@@ -1511,12 +1507,11 @@ impl Scan {
         let is_catalog_managed = self.snapshot.table_configuration().is_catalog_managed();
         let correlation_id = self.correlation_id.clone();
 
-        let (iter, metrics) = match self.state_info.physical_predicate {
-            PhysicalPredicate::StaticSkipAll => {
+        let (iter, metrics) =
+            if let PhysicalPredicate::StaticSkipAll = self.state_info.physical_predicate {
                 info!("Predicate statically evaluated to false; skipping all files");
                 (None, Arc::new(ScanMetrics::default()))
-            }
-            _ => {
+            } else {
                 let (it, m) = scan_action_iter(
                     engine,
                     actions_with_checkpoint_info.actions,
@@ -1526,8 +1521,7 @@ impl Scan {
                     self.partition_values_options(),
                 )?;
                 (Some(it), m)
-            }
-        };
+            };
 
         let on_complete = move || {
             let event = metrics.to_event(

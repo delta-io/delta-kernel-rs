@@ -485,12 +485,9 @@ fn string_lists_reject_null_elements_with_hidden_bytes(
         .map(|value| (*value).to_owned())
         .collect();
     let values = hidden_strings(values, vec![false, true, true, false, true, false])?;
-    let list = ListArray::new(
-        Arc::new(Field::new("item", ArrowDataType::Utf8, true)),
-        OffsetBuffer::new(vec![offsets.start as i32, offsets.end as i32].into()),
-        values,
-        None,
-    );
+    let item = Arc::new(Field::new("item", ArrowDataType::Utf8, true));
+    let offsets = OffsetBuffer::new(vec![offsets.start as i32, offsets.end as i32].into());
+    let list = ListArray::new(item, offsets, values, None);
     let batch = generate_batch([("tags", Arc::new(list) as ArrayRef)])?;
     // The logical list contract is non-null; Arrow also stores nulls outside the selected range.
     let result = data(vec![Ok(batch)]);

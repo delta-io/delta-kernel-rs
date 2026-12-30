@@ -215,10 +215,8 @@ async fn read_udt_as_sql_type_preserves_logical_schema(
         );
         physical_columns[1] = Arc::new(reordered);
     }
-    let physical_batch = RecordBatch::try_new(
-        Arc::new(ArrowSchema::new(physical_fields)),
-        physical_columns,
-    )?;
+    let schema = Arc::new(ArrowSchema::new(physical_fields));
+    let physical_batch = RecordBatch::try_new(schema, physical_columns)?;
     let bytes = record_batch_to_bytes(&physical_batch);
     let store = Arc::new(InMemory::new());
     let table_root = "memory:///";

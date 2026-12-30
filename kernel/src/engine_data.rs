@@ -212,10 +212,9 @@ impl<'a> MapItem<'a> {
         let mut ret = HashMap::with_capacity(self.offsets.len());
         for idx in self.offsets.clone() {
             if self.values.is_valid(idx) {
-                ret.insert(
-                    self.keys.value(idx).to_string(),
-                    self.values.value(idx).to_string(),
-                );
+                let key = self.keys.value(idx).to_string();
+                let value = self.values.value(idx).to_string();
+                ret.insert(key, value);
             }
         }
         ret
@@ -697,9 +696,8 @@ mod tests {
             true,
         )]));
         let data: Vec<String> = (0..rows).map(|i| format!("row{i}")).collect();
-        Box::new(ArrowEngineData::new(
-            RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(data))]).unwrap(),
-        ))
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(data))]).unwrap();
+        Box::new(ArrowEngineData::new(batch))
     }
 
     #[test]
@@ -783,15 +781,10 @@ mod tests {
         // Selection vector with 3 elements for 2 rows of data - should fail
         let result = FilteredEngineData::try_new(data, vec![true, false, true]);
 
-        // Should return an error
-        assert!(result.is_err());
-        if let Err(e) = result {
-            assert!(
-                e.to_string()
-                    .contains("Selection vector is larger than data length")
-            );
-            assert!(e.to_string().contains("3 > 2"));
-        }
+        test_utils::assert_result_error_with_message(
+            result,
+            "Selection vector is larger than data length: 3 > 2",
+        );
     }
 
     #[test]
@@ -845,10 +838,7 @@ mod tests {
 
         // Test using get() for missing required field should error
         let result: KernelResult<&[u8]> = getter.get(0, "binary_field");
-        assert!(result.is_err());
-        if let Err(e) = result {
-            assert!(e.to_string().contains("Data missing for field"));
-        }
+        test_utils::assert_result_error_with_message(result, "Data missing for field");
     }
 
     #[test]
@@ -892,8 +882,7 @@ mod tests {
 
     #[test]
     fn filtered_apply_seclection_vector_partial() {
-        let data = get_engine_data(4);
-        let filtered = FilteredEngineData::try_new(data, vec![true, false]).unwrap();
+        let filtered = FilteredEngineData::try_new(get_engine_data(4), vec![true, false]).unwrap();
         let data = filtered.apply_selection_vector().unwrap();
         assert_eq!(data.len(), 3);
     }

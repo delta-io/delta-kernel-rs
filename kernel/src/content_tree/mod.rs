@@ -653,18 +653,14 @@ mod tests {
             Scalar::Integer(9),
         );
         let batch = struct_batch(&engine, &[entry]);
-        assert_result_error_with_message(
-            visit_tracking(batch.as_ref()),
-            "Invalid AMT tracking status value: 9",
-        );
+        let result = visit_tracking(batch.as_ref());
+        assert_result_error_with_message(result, "Invalid AMT tracking status value: 9");
     }
 
     #[test]
     fn tracking_info_rejects_wrong_getter_count() {
-        assert_result_error_with_message(
-            TrackingInfo::try_from_getters(0, &[]),
-            "AMT tracking getters, got 0",
-        );
+        let result = TrackingInfo::try_from_getters(0, &[]);
+        assert_result_error_with_message(result, "AMT tracking getters, got 0");
     }
 
     #[test]

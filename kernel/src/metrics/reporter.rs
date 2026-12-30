@@ -186,10 +186,9 @@ where
             _ => None,
         };
 
-        if let Some(span) = ctx.span(id) {
-            let mut extensions = span.extensions_mut();
-            extensions.insert(EventVisitor::new(event));
-        }
+        let Some(span) = ctx.span(id) else { return };
+        let mut extensions = span.extensions_mut();
+        extensions.insert(EventVisitor::new(event));
     }
 
     // RUNTIME CHANNEL. on_event carries log lines, not metric writes; its only metric effect is the
@@ -214,11 +213,10 @@ where
         // Stash the start time on first entry. Spans entered and exited multiple times (e.g.
         // iterator adapters) keep the original timestamp so on_close measures wall time from the
         // span's first entry.
-        if let Some(span) = ctx.span(id) {
-            let mut extensions = span.extensions_mut();
-            if extensions.get_mut::<Instant>().is_none() {
-                extensions.insert(Instant::now());
-            }
+        let Some(span) = ctx.span(id) else { return };
+        let mut extensions = span.extensions_mut();
+        if extensions.get_mut::<Instant>().is_none() {
+            extensions.insert(Instant::now());
         }
     }
 
@@ -243,9 +241,8 @@ where
             }
             visitor.event.take()
         }; // unlock the extensions before reporting; the reporter is free to warn!() etc.
-        if let Some(event) = event {
-            self.reporter.report(event);
-        }
+        let Some(event) = event else { return };
+        self.reporter.report(event);
     }
 }
 

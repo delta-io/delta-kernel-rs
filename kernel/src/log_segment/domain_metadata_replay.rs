@@ -156,8 +156,7 @@ mod tests {
     /// Log replay visits commits newest-first, so commit 1 is the first batch and commit 0
     /// is the second batch.
     fn build_two_commit_log() -> (impl crate::Engine, std::sync::Arc<Snapshot>) {
-        let store = Arc::new(InMemory::new());
-        let engine = SyncEngine::new_with_store(store);
+        let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
         let url = Url::parse("memory:///").unwrap();
 
         // Commit 0: CREATE TABLE (protocol + metadata) with "domainC" in the same commit.

@@ -68,10 +68,9 @@ pub struct ArrowFFIData {
 #[cfg(feature = "default-engine-base")]
 impl ArrowFFIData {
     pub fn empty() -> Self {
-        Self {
-            array: FFI_ArrowArray::empty(),
-            schema: FFI_ArrowSchema::empty(),
-        }
+        let array = FFI_ArrowArray::empty();
+        let schema = FFI_ArrowSchema::empty();
+        Self { array, schema }
     }
 
     /// Convert opaque engine data into Arrow C Data Interface structs.
@@ -80,8 +79,7 @@ impl ArrowFFIData {
     /// either importing it (via `from_ffi`) or dropping it (the `Drop` impls on
     /// `FFI_ArrowArray`/`FFI_ArrowSchema` call their release callbacks).
     pub fn try_from_engine_data(data: Box<dyn EngineData>) -> KernelResult<Self> {
-        let record_batch = data.try_into_record_batch()?;
-        Self::try_from_record_batch(record_batch)
+        Self::try_from_record_batch(data.try_into_record_batch()?)
     }
 
     /// Export a `RecordBatch` as Arrow C Data Interface structs.
@@ -202,8 +200,7 @@ mod tests {
     fn make_arrow_ffi_data() -> ArrowFFIData {
         let column = Arc::new(Int32Array::from(vec![1, 2, 3]));
         let field = Arc::new(Field::new("x", DataType::Int32, true));
-        let struct_array = StructArray::from(vec![(field, column as _)]);
-        let array_data = struct_array.into_data();
+        let array_data = StructArray::from(vec![(field, column as _)]).into_data();
         let (array, schema) = to_ffi(&array_data).expect("to_ffi");
         ArrowFFIData { array, schema }
     }

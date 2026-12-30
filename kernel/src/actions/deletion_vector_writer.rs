@@ -762,8 +762,7 @@ mod tests {
             let mut dv = KernelDeletionVector::new();
             dv.add_deleted_row_indexes(indexes);
 
-            let write_result = writer.write_deletion_vector(dv).unwrap();
-            descriptors.push(write_result);
+            descriptors.push(writer.write_deletion_vector(dv).unwrap());
         }
 
         writer.finalize().unwrap();

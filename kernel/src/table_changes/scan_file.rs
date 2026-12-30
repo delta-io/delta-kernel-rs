@@ -152,13 +152,11 @@ impl TableChangesFileAction {
                 let remove = scan_file.remove_dv.as_ref().map(|dv| {
                     TableChangesScanFile::from_scan_file(&scan_file, dv.deletion_vector.clone())
                 });
-                Ok(TableChangesFileAction {
-                    add: Some(TableChangesScanFile::from_scan_file(
-                        &scan_file,
-                        scan_file.dv_info.deletion_vector.clone(),
-                    )),
-                    remove,
-                })
+                let add = Some(TableChangesScanFile::from_scan_file(
+                    &scan_file,
+                    scan_file.dv_info.deletion_vector.clone(),
+                ));
+                Ok(TableChangesFileAction { add, remove })
             }
             CdfScanFileType::Remove => Ok(TableChangesFileAction {
                 add: None,
@@ -932,10 +930,8 @@ mod tests {
             default_row_commit_version,
         };
 
-        assert_result_error_with_message(
-            TableChangesFileAction::try_from_scan_file(scan_file),
-            expected,
-        );
+        let result = TableChangesFileAction::try_from_scan_file(scan_file);
+        assert_result_error_with_message(result, expected);
     }
 
     #[test]

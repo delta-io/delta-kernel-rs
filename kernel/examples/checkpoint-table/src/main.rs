@@ -66,9 +66,8 @@ async fn try_main() -> delta_kernel::Result<()> {
 
     use delta_kernel_default_engine::storage::store_from_url;
     let store = store_from_url(&url)?;
-    let executor = Arc::new(TokioMultiThreadExecutor::new(
-        tokio::runtime::Handle::current(),
-    ));
+    let handle = tokio::runtime::Handle::current();
+    let executor = Arc::new(TokioMultiThreadExecutor::new(handle));
     let engine = DefaultEngineBuilder::new(store)
         .with_task_executor(executor)
         .build();

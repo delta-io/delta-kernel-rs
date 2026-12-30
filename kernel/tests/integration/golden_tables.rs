@@ -120,13 +120,11 @@ fn assert_cols_eq(actual: &dyn Array, expected: &dyn Array) {
     match actual.data_type() {
         DataType::Struct(_) => {
             let actual_sa = actual.as_struct();
-            let expected_sa = expected.as_struct();
-            assert_eq(actual_sa, expected_sa);
+            assert_eq(actual_sa, expected.as_struct());
         }
         DataType::List(_) => {
             let actual_la = actual.as_list::<i32>();
-            let expected_la = expected.as_list::<i32>();
-            assert_cols_eq(actual_la.values(), expected_la.values());
+            assert_cols_eq(actual_la.values(), expected.as_list::<i32>().values());
         }
         DataType::Map(_, _) => {
             let actual_ma = actual.as_map();

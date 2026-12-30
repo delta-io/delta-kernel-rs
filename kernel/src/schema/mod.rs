@@ -330,9 +330,7 @@ impl MetadataColumnSpec {
     /// The data type of the specified metadata column.
     pub fn data_type(&self) -> DataType {
         match self {
-            Self::RowIndex => DataType::LONG,
-            Self::RowId => DataType::LONG,
-            Self::RowCommitVersion => DataType::LONG,
+            Self::RowIndex | Self::RowId | Self::RowCommitVersion => DataType::LONG,
             Self::FilePath => DataType::STRING,
         }
     }
@@ -340,10 +338,7 @@ impl MetadataColumnSpec {
     /// Whether the specified metadata column is nullable.
     pub fn nullable(&self) -> bool {
         match self {
-            Self::RowIndex => false,
-            Self::RowId => false,
-            Self::RowCommitVersion => false,
-            Self::FilePath => false,
+            Self::RowIndex | Self::RowId | Self::RowCommitVersion | Self::FilePath => false,
         }
     }
 
@@ -915,12 +910,11 @@ impl StructTypeBuilder {
     }
 
     pub fn from_schema(schema: &StructType) -> Self {
-        Self {
-            fields: schema
-                .fields()
-                .map(|field| (field.name.clone(), field.clone()))
-                .collect(),
-        }
+        let fields = schema
+            .fields()
+            .map(|field| (field.name.clone(), field.clone()))
+            .collect();
+        Self { fields }
     }
 
     pub fn add_field(mut self, field: StructField) -> Self {
@@ -1067,8 +1061,7 @@ impl StructType {
     /// the returned schema will match the order passed to this function, which can be different
     /// from this order in this schema. Returns an Err if a specified field doesn't exist.
     pub fn project(&self, names: &[impl AsRef<str>]) -> KernelResult<SchemaRef> {
-        let struct_type = self.project_as_struct(names)?;
-        Ok(Arc::new(struct_type))
+        Ok(Arc::new(self.project_as_struct(names)?))
     }
 
     /// Adds fields to this [`StructType`], returning a new [`StructType`].
@@ -1122,8 +1115,7 @@ impl StructType {
 
     /// Checks whether this schema contains the field at the given column path.
     pub fn contains_col(&self, col: impl CollectInto<ColumnName>) -> bool {
-        let col = col.collect_into();
-        self.field_at(&col).is_ok()
+        self.field_at(&col.collect_into()).is_ok()
     }
 
     /// Visits all fields along the given column path.
@@ -1491,9 +1483,8 @@ impl IntoIterator for StructType {
     type IntoIter = StructFieldIntoIter;
 
     fn into_iter(self) -> Self::IntoIter {
-        StructFieldIntoIter {
-            inner: self.fields.into_values(),
-        }
+        let inner = self.fields.into_values();
+        StructFieldIntoIter { inner }
     }
 }
 
@@ -1502,9 +1493,8 @@ impl<'a> IntoIterator for &'a StructType {
     type IntoIter = StructFieldRefIter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
-        StructFieldRefIter {
-            inner: self.fields.values(),
-        }
+        let inner = self.fields.values();
+        StructFieldRefIter { inner }
     }
 }
 
@@ -2002,9 +1992,8 @@ impl GeometryType {
     /// not in AUTHORITY:CODE form.
     pub fn try_new(crs: &str) -> KernelResult<Self> {
         validate_crs(crs)?;
-        Ok(Self {
-            crs: crs.to_string(),
-        })
+        let crs = crs.to_string();
+        Ok(Self { crs })
     }
 
     pub fn crs(&self) -> &str {
@@ -2035,10 +2024,8 @@ impl GeographyType {
     /// returns an error if the CRS is not in AUTHORITY:CODE form.
     pub fn try_new(crs: &str, algorithm: EdgeInterpolationAlgorithm) -> KernelResult<Self> {
         validate_crs(crs)?;
-        Ok(Self {
-            crs: crs.to_string(),
-            algorithm,
-        })
+        let crs = crs.to_string();
+        Ok(Self { crs, algorithm })
     }
 
     pub fn crs(&self) -> &str {
@@ -3634,10 +3621,8 @@ mod tests {
     ) {
         // Raw JSON preserves duplicate keys so the deserializer can reject them.
         let json = format!(r#"{{"name":"value","type":"long",{fields}}}"#);
-        assert_result_error_with_message(
-            serde_json::from_str::<StructField>(&json),
-            expected_error,
-        );
+        let result = serde_json::from_str::<StructField>(&json);
+        assert_result_error_with_message(result, expected_error);
     }
 
     #[test]
@@ -3805,21 +3790,19 @@ mod tests {
     fn test_unshredded_variant() {
         let unshredded_variant_type = DataType::unshredded_variant();
 
-        match &unshredded_variant_type {
-            DataType::Variant(struct_type) => {
-                let fields: Vec<_> = struct_type.fields().collect();
-                assert_eq!(fields.len(), 2);
+        let DataType::Variant(struct_type) = &unshredded_variant_type else {
+            panic!("Expected DataType::Variant, got {unshredded_variant_type:?}")
+        };
+        let fields: Vec<_> = struct_type.fields().collect();
+        assert_eq!(fields.len(), 2);
 
-                assert_eq!(fields[0].name, "metadata");
-                assert_eq!(fields[0].data_type, DataType::BINARY);
-                assert!(!fields[0].nullable);
+        assert_eq!(fields[0].name, "metadata");
+        assert_eq!(fields[0].data_type, DataType::BINARY);
+        assert!(!fields[0].nullable);
 
-                assert_eq!(fields[1].name, "value");
-                assert_eq!(fields[1].data_type, DataType::BINARY);
-                assert!(!fields[1].nullable);
-            }
-            _ => panic!("Expected DataType::Variant, got {unshredded_variant_type:?}"),
-        }
+        assert_eq!(fields[1].name, "value");
+        assert_eq!(fields[1].data_type, DataType::BINARY);
+        assert!(!fields[1].nullable);
     }
 
     #[rstest]
@@ -4284,14 +4267,10 @@ mod tests {
             (cm_field("b", 2, ArrayType::new(inner, true))),
             (cm_field("c", 3, DataType::STRING)),
         };
-        assert_result_error_with_message(
-            schema.make_physical(ColumnMappingMode::Id),
-            "Duplicate column mapping ID",
-        );
-        assert_result_error_with_message(
-            MakePhysical::validate_read_column_mapping(ColumnMappingMode::Id, &schema),
-            "Duplicate column mapping ID",
-        );
+        let result = schema.make_physical(ColumnMappingMode::Id);
+        assert_result_error_with_message(result, "Duplicate column mapping ID");
+        let result = MakePhysical::validate_read_column_mapping(ColumnMappingMode::Id, &schema);
+        assert_result_error_with_message(result, "Duplicate column mapping ID");
     }
 
     #[rstest]
@@ -4414,19 +4393,8 @@ mod tests {
                     "col-a7f4159c-53be-4cb0-b81a-f7e5240cfc49"
                 );
 
-                // The subfield should also have ParquetFieldId present it column mapping id mode
                 match mode {
-                    ColumnMappingMode::Id => {
-                        assert!(matches!(
-                            struct_field.get_config_value(&ColumnMetadataKey::ParquetFieldId),
-                            Some(MetadataValue::Number(5))
-                        ));
-                        assert!(matches!(
-                            struct_field.get_config_value(&ColumnMetadataKey::ColumnMappingId),
-                            Some(MetadataValue::Number(5))
-                        ));
-                    }
-                    ColumnMappingMode::Name => {
+                    ColumnMappingMode::Id | ColumnMappingMode::Name => {
                         assert!(matches!(
                             struct_field.get_config_value(&ColumnMetadataKey::ParquetFieldId),
                             Some(MetadataValue::Number(5))
@@ -4468,10 +4436,8 @@ mod tests {
             ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
             MetadataValue::String("phys".to_string()),
         )]);
-        assert_result_error_with_message(
-            field.make_physical(ColumnMappingMode::Name),
-            "must not have column mapping annotations",
-        );
+        let result = field.make_physical(ColumnMappingMode::Name);
+        assert_result_error_with_message(result, "must not have column mapping annotations");
     }
 
     #[test]
@@ -5158,8 +5124,7 @@ mod tests {
     fn test_add_column() -> KernelResult<()> {
         let schema = schema! { nullable "col1": STRING };
 
-        let new_field = StructField::nullable("col2", DataType::INTEGER);
-        let updated_schema = schema.add([new_field])?;
+        let updated_schema = schema.add([StructField::nullable("col2", DataType::INTEGER)])?;
 
         assert_eq!(updated_schema.fields().count(), 2);
         assert!(updated_schema.contains("col1"));

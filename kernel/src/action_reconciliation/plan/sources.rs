@@ -120,12 +120,11 @@ pub(crate) fn commit_arm(
         let Some(path) = ParsedLogPath::new(file.meta.location.clone()) else {
             continue;
         };
-        let end = match path.file_type {
-            LogPathFileType::CompactedCommit { hi } => {
-                report.compaction_file_count += 1;
-                hi
-            }
-            _ => path.version,
+        let end = if let LogPathFileType::CompactedCommit { hi } = path.file_type {
+            report.compaction_file_count += 1;
+            hi
+        } else {
+            path.version
         };
         report.commit_start_version = Some(path.version);
         report.commit_end_version.get_or_insert(end);

@@ -148,10 +148,8 @@ pub struct ActionReconciliationIterator {
 impl ActionReconciliationIterator {
     /// Create a new iterator with counters initialized to 0
     pub(crate) fn new(inner: Box<dyn KernelResultIterator<ActionReconciliationBatch>>) -> Self {
-        Self {
-            inner,
-            state: Arc::new(ActionReconciliationIteratorState::default()),
-        }
+        let state = Arc::new(ActionReconciliationIteratorState::default());
+        Self { inner, state }
     }
 
     /// Get the shared state. This allows sharing of stats.
@@ -1518,8 +1516,7 @@ mod tests {
             // This will create valid data that parses correctly
             r#"{"add":{"path":"test","partitionValues":{},"size":100,"modificationTime":123,"dataChange":true}}"#,
         ].into();
-        let actions = parse_json_batch(json_strings);
-        let batch = ActionsBatch::new(actions, true);
+        let batch = ActionsBatch::new(parse_json_batch(json_strings), true);
 
         // Create a processor and try to process the batch
         // We can't easily trigger an error in the normal flow since parse_json_batch creates valid

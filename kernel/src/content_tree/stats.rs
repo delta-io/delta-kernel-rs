@@ -971,9 +971,8 @@ fn aligned_struct_expr(
             child_names().collect::<Vec<_>>(),
         )));
     }
-    Ok(Expression::struct_from(
-        children.into_iter().map(|(_, expr)| expr),
-    ))
+    let exprs = children.into_iter().map(|(_, expr)| expr);
+    Ok(Expression::struct_from(exprs))
 }
 
 #[cfg(test)]
@@ -2336,9 +2335,8 @@ mod tests {
             DELETED_ROWS_COUNT,
             REPLACED_ROWS_COUNT,
         ];
-        StructType::new_unchecked(
-            rows_counts.map(|name| StructField::not_null(name, DataType::LONG)),
-        )
+        let row_fields = rows_counts.map(|name| StructField::not_null(name, DataType::LONG));
+        StructType::new_unchecked(row_fields)
     }
 
     /// The input schema the conversion reads: `content_stats` read with [`projected_stats_schema`],
@@ -2835,9 +2833,7 @@ mod tests {
             min_values: stat_cols(["id", "score"]),
             max_values: stat_cols(["id", "score"]),
         });
-        assert_result_error_with_message(
-            parsed_stats_expression(&table, &delta),
-            "but the table walk produced",
-        );
+        let result = parsed_stats_expression(&table, &delta);
+        assert_result_error_with_message(result, "but the table walk produced");
     }
 }

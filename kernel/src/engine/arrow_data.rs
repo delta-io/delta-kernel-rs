@@ -77,8 +77,7 @@ pub(crate) fn extract_record_batch(engine_data: &dyn EngineData) -> KernelResult
 pub(crate) fn unshredded_variant_arrow_type() -> ArrowDataType {
     let metadata_field = ArrowField::new("metadata", ArrowDataType::Binary, false);
     let value_field = ArrowField::new("value", ArrowDataType::Binary, false);
-    let fields = vec![metadata_field, value_field];
-    ArrowDataType::Struct(fields.into())
+    ArrowDataType::Struct(vec![metadata_field, value_field].into())
 }
 
 impl ArrowEngineData {
@@ -236,14 +235,12 @@ impl EngineData for ArrowEngineData {
         // Extract getters in the requested column order, verifying state transitions
         let mut getters = Vec::with_capacity(leaf_columns.len());
         for column in leaf_columns {
-            match column_map.get(column.as_ref()) {
-                Some(ColumnState::HasGetter(getter)) => getters.push(*getter),
-                _ => {
-                    return Err(KernelError::MissingColumn(format!(
-                        "Column {column} not found in the data"
-                    )));
-                }
-            }
+            let Some(ColumnState::HasGetter(getter)) = column_map.get(column.as_ref()) else {
+                return Err(KernelError::MissingColumn(format!(
+                    "Column {column} not found in the data"
+                )));
+            };
+            getters.push(*getter);
         }
 
         if getters.len() != leaf_columns.len() {
@@ -1138,12 +1135,11 @@ mod tests {
                 getters: &[&'a dyn GetData<'a>],
             ) -> KernelResult<()> {
                 for i in 0..row_count {
-                    self.values.push((
-                        getters[0].get(i, "nested.y")?,
-                        getters[1].get(i, "field_b")?,
-                        getters[2].get(i, "nested.x")?,
-                        getters[3].get(i, "field_a")?,
-                    ));
+                    let nested_y = getters[0].get(i, "nested.y")?;
+                    let field_b = getters[1].get(i, "field_b")?;
+                    let nested_x = getters[2].get(i, "nested.x")?;
+                    let field_a = getters[3].get(i, "field_a")?;
+                    self.values.push((nested_y, field_b, nested_x, field_a));
                 }
                 Ok(())
             }
@@ -1340,13 +1336,12 @@ mod tests {
                 getters: &[&'a dyn GetData<'a>],
             ) -> KernelResult<()> {
                 for i in 0..row_count {
-                    self.data.push((
-                        getters[0].get_str(i, "s")?.map(|s| s.to_string()),
-                        getters[1].get_int(i, "i")?,
-                        getters[2].get_long(i, "l")?,
-                        getters[3].get_bool(i, "b")?,
-                        getters[4].get_binary(i, "bin")?.map(|b| b.to_vec()),
-                    ));
+                    let string = getters[0].get_str(i, "s")?.map(|s| s.to_string());
+                    let int = getters[1].get_int(i, "i")?;
+                    let long = getters[2].get_long(i, "l")?;
+                    let boolean = getters[3].get_bool(i, "b")?;
+                    let binary = getters[4].get_binary(i, "bin")?.map(|b| b.to_vec());
+                    self.data.push((string, int, long, boolean, binary));
                 }
                 Ok(())
             }
@@ -1472,8 +1467,7 @@ mod tests {
         let map_array =
             create_map_array(vec![vec![("a", Some("1")), ("b", None), ("c", Some("3"))]]);
 
-        let item = map_item_from(&map_array, 0);
-        let result = item.materialize();
+        let result = map_item_from(&map_array, 0).materialize();
 
         // Null values should be excluded from materialized map
         assert_eq!(result.len(), 2);
@@ -1488,8 +1482,7 @@ mod tests {
         // Create MapArray with empty map
         let map_array = create_map_array(vec![vec![]]);
 
-        let item = map_item_from(&map_array, 0);
-        let result = item.materialize();
+        let result = map_item_from(&map_array, 0).materialize();
 
         assert_eq!(result.len(), 0);
         Ok(())
@@ -1503,14 +1496,12 @@ mod tests {
             vec![("x", Some("10")), ("y", Some("20"))],
         ]);
 
-        let item0 = map_item_from(&map_array, 0);
-        let result0 = item0.materialize();
+        let result0 = map_item_from(&map_array, 0).materialize();
         assert_eq!(result0.len(), 2);
         assert_eq!(result0.get("a"), Some(&"1".to_string()));
         assert_eq!(result0.get("b"), Some(&"2".to_string()));
 
-        let item1 = map_item_from(&map_array, 1);
-        let result1 = item1.materialize();
+        let result1 = map_item_from(&map_array, 1).materialize();
         assert_eq!(result1.len(), 2);
         assert_eq!(result1.get("x"), Some(&"10".to_string()));
         assert_eq!(result1.get("y"), Some(&"20".to_string()));
@@ -1645,11 +1636,8 @@ mod tests {
                 vec![column],
                 Some(vec![false, true, false, true].into()),
             )?;
-            (
-                Arc::new(parent) as ArrayRef,
-                ColumnName::new(["value", "leaf"]),
-                expected,
-            )
+            let array = Arc::new(parent) as ArrayRef;
+            (array, ColumnName::new(["value", "leaf"]), expected)
         } else {
             (column, column_name!("value"), expected)
         };
@@ -2023,8 +2011,7 @@ mod tests {
         )]
         flavor: ListFlavor,
     ) -> KernelResult<()> {
-        let items = struct_list_fixture_as(&[&[1, 2], &[3]], flavor);
-        let arrow_data = engine_data_with_items(items)?;
+        let arrow_data = engine_data_with_items(struct_list_fixture_as(&[&[1, 2], &[3]], flavor))?;
 
         let mut visitor = StructListVisitor::default();
         arrow_data.visit_rows(&[ColumnName::new(["items"])], &mut visitor)?;
@@ -2132,12 +2119,8 @@ mod tests {
         // Wrap the element structs in a single-row list so they are visited via the public
         // `get_struct_list` -> `visit_with` path, which exposes no offsets.
         let element_field = Arc::new(ArrowField::new("item", elements.data_type().clone(), false));
-        let list = ListArray::new(
-            element_field,
-            OffsetBuffer::from_lengths([elements.len()]),
-            Arc::new(elements),
-            None,
-        );
+        let offsets = OffsetBuffer::from_lengths([elements.len()]);
+        let list = ListArray::new(element_field, offsets, Arc::new(elements), None);
 
         let mut visitor = LeafCollector {
             declared,

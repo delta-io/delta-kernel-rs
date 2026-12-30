@@ -311,10 +311,8 @@ impl StructDataFields {
             ))
         })?;
         let missing = || {
-            add_scalar_path_context(
-                KernelError::scalar_conversion("present field", "missing field"),
-                field_name,
-            )
+            let error = KernelError::scalar_conversion("present field", "missing field");
+            add_scalar_path_context(error, field_name)
         };
         let (index, actual_field) = self
             .actual

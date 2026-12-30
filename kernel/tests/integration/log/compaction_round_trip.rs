@@ -1041,11 +1041,10 @@ fn test_engine_with_plan(
 
 #[cfg(feature = "declarative-plans")]
 fn plan_uses_compaction(plan: &Plan) -> bool {
-    plan.nodes.iter().any(|node| match &node.op {
-        Operator::ScanJson(scan) => scan
+    plan.nodes.iter().any(|node| {
+        matches!(&node.op, Operator::ScanJson(scan) if scan
             .files
             .iter()
-            .any(|file| file.meta.location.path().ends_with(".compacted.json")),
-        _ => false,
+            .any(|file| file.meta.location.path().ends_with(".compacted.json")))
     })
 }

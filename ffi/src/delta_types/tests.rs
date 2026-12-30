@@ -75,14 +75,13 @@ fn last_checkpoint_with_parts(parts: u64) -> FfiLastCheckpoint {
 }
 
 fn empty_strings(present: bool) -> OptionalValue<FfiStringArray> {
-    if present {
-        OptionalValue::Some(FfiStringArray {
-            ptr: std::ptr::null(),
-            len: 0,
-        })
-    } else {
-        OptionalValue::None
+    if !present {
+        return OptionalValue::None;
     }
+    OptionalValue::Some(FfiStringArray {
+        ptr: std::ptr::null(),
+        len: 0,
+    })
 }
 
 fn empty_map() -> FfiStringMap {

@@ -384,10 +384,9 @@ impl<S> Transaction<S, Declarative> {
             .iter()
             .flatten()
             .map(|column| {
-                Ok((
-                    column.clone(),
-                    physical_schema.field_at(column)?.data_type().clone(),
-                ))
+                let name = column.clone();
+                let data_type = physical_schema.field_at(column)?.data_type().clone();
+                Ok((name, data_type))
             })
             .collect::<KernelResult<Vec<_>>>()?;
         if !columns.is_empty() {

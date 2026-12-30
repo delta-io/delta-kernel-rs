@@ -57,9 +57,8 @@ impl MeteredJsonHandler {
     ) -> KernelResult<FileDataReadResultIterator> {
         let mut trace = JsonReadTrace::new(files);
         let inner = result.inspect_err(|_| {
-            if let Some(trace) = &mut trace {
-                trace.finish("failure");
-            }
+            let Some(trace) = &mut trace else { return };
+            trace.finish("failure");
         })?;
         let num_files = files.len() as u64;
         let bytes_read = files.iter().map(|f| f.size).sum();
@@ -70,11 +69,10 @@ impl MeteredJsonHandler {
             bytes_read,
             emit_json_read_completed,
         );
-        if let Some(trace) = trace {
-            Ok(Box::new(TracedJsonRead { inner, trace }))
-        } else {
-            Ok(Box::new(inner))
-        }
+        let Some(trace) = trace else {
+            return Ok(Box::new(inner));
+        };
+        Ok(Box::new(TracedJsonRead { inner, trace }))
     }
 }
 
@@ -141,10 +139,9 @@ impl JsonReadTrace {
         if files.is_empty() || !tracing::level_enabled!(Level::DEBUG) {
             return None;
         }
-        Some(Self {
-            paths: files.iter().map(|file| file.location.clone()).collect(),
-            dispatch: tracing::dispatcher::get_default(Clone::clone),
-        })
+        let paths = files.iter().map(|file| file.location.clone()).collect();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        Some(Self { paths, dispatch })
     }
 
     fn finish(&mut self, outcome: &'static str) {

@@ -811,10 +811,9 @@ mod tests {
                 .unwrap()
             })
             .collect();
-        assert_result_error_with_message(
-            merge_published_and_ratified_commits(&root, 1, &[], &tail, max_catalog_version),
-            message,
-        );
+        let result =
+            merge_published_and_ratified_commits(&root, 1, &[], &tail, max_catalog_version);
+        assert_result_error_with_message(result, message);
     }
 
     #[rstest]

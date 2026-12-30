@@ -601,8 +601,7 @@ impl From<&UnaryExpression> for proto_expr::UnaryExpression {
                 UnaryExpressionOp::ToJson {
                     full_precision_timestamps,
                 } => full_precision_timestamps,
-                UnaryExpressionOp::UriEncodeFileLocation => false,
-                UnaryExpressionOp::MapLen => false,
+                UnaryExpressionOp::UriEncodeFileLocation | UnaryExpressionOp::MapLen => false,
             },
         }
     }
@@ -656,9 +655,8 @@ impl From<&MapToStructExpression> for proto_expr::MapToStructExpression {
 
 impl From<&MapToStructOptions> for proto_expr::MapToStructOptions {
     fn from(options: &MapToStructOptions) -> Self {
-        Self {
-            timestamp_timezone: options.timestamp_timezone().map(ToOwned::to_owned),
-        }
+        let timestamp_timezone = options.timestamp_timezone().map(ToOwned::to_owned);
+        Self { timestamp_timezone }
     }
 }
 
@@ -831,10 +829,9 @@ impl From<&Scalar> for proto_expr::Scalar {
 
 impl From<&DecimalData> for proto_expr::DecimalData {
     fn from(decimal: &DecimalData) -> Self {
-        proto_expr::DecimalData {
-            bits: decimal.bits().to_be_bytes().to_vec(),
-            decimal_type: Some((*decimal.ty()).into()),
-        }
+        let bits = decimal.bits().to_be_bytes().to_vec();
+        let decimal_type = Some((*decimal.ty()).into());
+        proto_expr::DecimalData { bits, decimal_type }
     }
 }
 
@@ -849,10 +846,9 @@ impl From<&IntervalYearMonthData> for proto_expr::IntervalYearMonthData {
 
 impl From<&StructData> for proto_expr::StructData {
     fn from(struct_data: &StructData) -> Self {
-        proto_expr::StructData {
-            fields: struct_data.fields().map(Into::into).collect(),
-            values: convert_vec(struct_data.values()),
-        }
+        let fields = struct_data.fields().map(Into::into).collect();
+        let values = convert_vec(struct_data.values());
+        proto_expr::StructData { fields, values }
     }
 }
 
@@ -957,10 +953,9 @@ impl From<&PrimitiveType> for proto_schema::PrimitiveType {
 
 impl From<DecimalType> for proto_schema::DecimalType {
     fn from(decimal: DecimalType) -> Self {
-        proto_schema::DecimalType {
-            precision: u32::from(decimal.precision()),
-            scale: u32::from(decimal.scale()),
-        }
+        let precision = u32::from(decimal.precision());
+        let scale = u32::from(decimal.scale());
+        proto_schema::DecimalType { precision, scale }
     }
 }
 
@@ -1030,9 +1025,8 @@ impl From<&MapType> for proto_schema::MapType {
 
 impl From<&StructType> for proto_schema::StructType {
     fn from(struct_type: &StructType) -> Self {
-        proto_schema::StructType {
-            fields: struct_type.fields().map(Into::into).collect(),
-        }
+        let fields = struct_type.fields().map(Into::into).collect();
+        proto_schema::StructType { fields }
     }
 }
 
@@ -1440,8 +1434,7 @@ mod tests {
     }
 
     fn decode(op: &Operation) -> proto_op::Operation {
-        let bytes = op.to_proto_bytes();
-        prost::Message::decode(bytes.as_slice()).expect("decode succeeds")
+        prost::Message::decode(op.to_proto_bytes().as_slice()).expect("decode succeeds")
     }
 
     fn io_op(op: &Operation) -> proto_op::io_operation::Op {
@@ -2272,9 +2265,8 @@ mod tests {
     }
 
     fn proto_join_key_primitive(primitive: JoinKeyPrimitive) -> proto_plan::JoinKeyType {
-        proto_plan::JoinKeyType {
-            kind: Some(JoinKeyTypeKind::Primitive(primitive as i32)),
-        }
+        let kind = Some(JoinKeyTypeKind::Primitive(primitive as i32));
+        proto_plan::JoinKeyType { kind }
     }
 
     #[rstest]
@@ -2425,15 +2417,11 @@ mod tests {
     ) {
         // GIVEN: a cast whose target includes its complete logical type and explicit failure mode.
         let (expression, expected_mode) = if strict {
-            (
-                Expression::cast_strict(col!("n"), target.clone()),
-                proto_expr::CastMode::Strict,
-            )
+            let expr = Expression::cast_strict(col!("n"), target.clone());
+            (expr, proto_expr::CastMode::Strict)
         } else {
-            (
-                Expression::cast(col!("n"), target.clone()),
-                proto_expr::CastMode::Safe,
-            )
+            let expr = Expression::cast(col!("n"), target.clone());
+            (expr, proto_expr::CastMode::Safe)
         };
         // WHEN: the typed expression crosses the protobuf wire.
         let proto = proto_expr::Expression::from(&expression);
@@ -3083,14 +3071,13 @@ mod tests {
 
     #[test]
     fn reject_user_defined_proto_without_physical_type() {
-        let proto = proto_schema::DataType {
-            kind: Some(proto_schema::data_type::Kind::UserDefined(Box::new(
-                proto_schema::UserDefinedType {
-                    sql_type: None,
-                    annotation: Default::default(),
-                },
-            ))),
-        };
+        let kind = Some(proto_schema::data_type::Kind::UserDefined(Box::new(
+            proto_schema::UserDefinedType {
+                sql_type: None,
+                annotation: Default::default(),
+            },
+        )));
+        let proto = proto_schema::DataType { kind };
         let error = DataType::try_from(proto).unwrap_err();
         #[cfg(feature = "udt-in-dev")]
         assert!(error.to_string().contains("missing sql_type"));
@@ -3111,9 +3098,8 @@ mod tests {
             sql_type: Some(Box::new(if reserved_key {
                 proto_schema::DataType::from(&DataType::LONG)
             } else {
-                proto_schema::DataType {
-                    kind: Some(proto_schema::data_type::Kind::UserDefined(Box::new(inner))),
-                }
+                let kind = Some(proto_schema::data_type::Kind::UserDefined(Box::new(inner)));
+                proto_schema::DataType { kind }
             })),
             annotation: if reserved_key {
                 [(
@@ -3125,11 +3111,10 @@ mod tests {
                 Default::default()
             },
         };
-        let proto = proto_schema::DataType {
-            kind: Some(proto_schema::data_type::Kind::UserDefined(Box::new(
-                invalid,
-            ))),
-        };
+        let kind = Some(proto_schema::data_type::Kind::UserDefined(Box::new(
+            invalid,
+        )));
+        let proto = proto_schema::DataType { kind };
         let error = DataType::try_from(proto).unwrap_err();
         assert!(error.to_string().contains(if reserved_key {
             "reserved"
@@ -3502,11 +3487,10 @@ mod tests {
     fn primitive_data_type(
         kind: Option<proto_schema::primitive_type::Kind>,
     ) -> proto_schema::DataType {
-        proto_schema::DataType {
-            kind: Some(proto_schema::data_type::Kind::Primitive(
-                proto_schema::PrimitiveType { kind },
-            )),
-        }
+        let kind = Some(proto_schema::data_type::Kind::Primitive(
+            proto_schema::PrimitiveType { kind },
+        ));
+        proto_schema::DataType { kind }
     }
 
     fn simple_primitive_data_type(value: i32) -> proto_schema::DataType {

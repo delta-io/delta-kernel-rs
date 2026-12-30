@@ -1764,10 +1764,8 @@ async fn add_column_with_stray_cm_metadata_on_non_cm_table_is_stripped(
         );
         (outer, vec!["outer".to_string(), "inner".to_string()])
     } else {
-        (
-            field_with_stray_key("tainted", &key, DataType::STRING),
-            vec!["tainted".to_string()],
-        )
+        let field = field_with_stray_key("tainted", &key, DataType::STRING);
+        (field, vec!["tainted".to_string()])
     };
 
     let txn = helper.build_txn(
@@ -2116,8 +2114,7 @@ async fn add_column_with_only_id_fills_physical_name(
         engine.as_ref(),
         &[("delta.columnMapping.mode", cm_mode)],
     )?;
-    let original_max = max_column_id(&snapshot).expect("CM table must have maxColumnId");
-    let supplied_id = original_max + 7;
+    let supplied_id = max_column_id(&snapshot).expect("CM table must have maxColumnId") + 7;
 
     let field = fixtures::cm_field_id_only("id_only", supplied_id, DataType::STRING);
 

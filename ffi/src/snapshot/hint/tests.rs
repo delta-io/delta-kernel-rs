@@ -61,11 +61,10 @@ fn none_i64() -> OptionalValue<i64> {
 }
 
 fn empty_strings(present: bool) -> OptionalValue<FfiStringArray> {
-    if present {
-        OptionalValue::Some(FfiStringArray::empty())
-    } else {
-        OptionalValue::None
+    if !present {
+        return OptionalValue::None;
     }
+    OptionalValue::Some(FfiStringArray::empty())
 }
 
 fn empty_map() -> FfiStringMap {
@@ -146,10 +145,8 @@ fn empty_crc() -> FfiCrc {
 }
 
 fn test_engine() -> Handle<SharedExternEngine> {
-    engine_to_handle(
-        Arc::new(CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory()))),
-        TEST_ERROR_ALLOCATORS,
-    )
+    let engine = Arc::new(CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory())));
+    engine_to_handle(engine, TEST_ERROR_ALLOCATORS)
 }
 
 struct SingleHeadStorage(Mutex<Option<FileMeta>>);
@@ -215,10 +212,8 @@ fn log_segment_stats_borrows_handles_and_propagates_errors_without_io(
     ];
     let hint = test_snapshot_hint(&paths, 1, FfiSnapshotHintFreshness::Latest);
     let builder = unsafe {
-        ok_or_panic(snapshot_builder_with_snapshot_hint(
-            test_builder(&engine),
-            &hint,
-        ))
+        let builder = test_builder(&engine);
+        ok_or_panic(snapshot_builder_with_snapshot_hint(builder, &hint))
     };
     let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
     for _ in 0..2 {
@@ -289,10 +284,8 @@ fn compacted_hint_reports_missing_originals_without_io(
     let hint = test_snapshot_hint(&paths, 1, FfiSnapshotHintFreshness::Latest);
     // When the hint is built with an engine that rejects I/O.
     let builder = unsafe {
-        ok_or_panic(snapshot_builder_with_snapshot_hint(
-            test_builder(&engine),
-            &hint,
-        ))
+        let builder = test_builder(&engine);
+        ok_or_panic(snapshot_builder_with_snapshot_hint(builder, &hint))
     };
     let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
     // Then getters require the relevant original commits and preserve borrowed handles.
@@ -458,10 +451,8 @@ fn metadata_visit_preserves_original_schema_json_and_does_not_consume_snapshot()
     hint.metadata.schema_string = slice("{ \"fields\" : [], \"type\" : \"struct\" }\n");
     let expected = unsafe { hint.metadata.try_to_kernel() }.unwrap();
     let builder = unsafe {
-        ok_or_panic(snapshot_builder_with_snapshot_hint(
-            test_builder(&engine),
-            &hint,
-        ))
+        let builder = test_builder(&engine);
+        ok_or_panic(snapshot_builder_with_snapshot_hint(builder, &hint))
     };
     let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
     let metadata = read_snapshot_metadata(&snapshot);
@@ -499,10 +490,8 @@ fn exported_hint_copy_outlives_snapshot_and_preserves_state(
         hint.crc = &crc;
     }
     let builder = unsafe {
-        ok_or_panic(snapshot_builder_with_snapshot_hint(
-            test_builder(&engine),
-            &hint,
-        ))
+        let builder = test_builder(&engine);
+        ok_or_panic(snapshot_builder_with_snapshot_hint(builder, &hint))
     };
     let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
     // The protocol lacks v2Checkpoint, so the type is known without I/O.
@@ -586,10 +575,8 @@ fn hint_checkpoint_type_round_trips_without_io(#[case] checkpoint_type: FfiSelec
     };
     hint.checkpoint_type = OptionalValue::Some(checkpoint_type);
     let builder = unsafe {
-        ok_or_panic(snapshot_builder_with_snapshot_hint(
-            test_builder(&engine),
-            &hint,
-        ))
+        let builder = test_builder(&engine);
+        ok_or_panic(snapshot_builder_with_snapshot_hint(builder, &hint))
     };
     let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
     // When the type is requested, the hint supplies it: the engine panics on any I/O.
@@ -670,10 +657,8 @@ fn assert_exported_paths_and_round_trip(snapshot: Handle<SharedSnapshot>) {
         .chain(files.latest_commit_file.iter())
         .chain(files.latest_crc_file.iter())
         .map(|path| {
-            (
-                path.location.location.as_str().to_owned(),
-                path.location.clone(),
-            )
+            let location = path.location.location.as_str().to_owned();
+            (location, path.location.clone())
         })
         .collect();
     let engine = test_engine();
@@ -704,10 +689,8 @@ fn assert_exported_paths_and_round_trip(snapshot: Handle<SharedSnapshot>) {
     );
 
     let builder = unsafe {
-        ok_or_panic(get_snapshot_builder(
-            KernelStringSlice::new_unsafe(&table_root),
-            engine.shallow_copy(),
-        ))
+        let path = KernelStringSlice::new_unsafe(&table_root);
+        ok_or_panic(get_snapshot_builder(path, engine.shallow_copy()))
     };
     let builder = ok_or_panic(install_through_visitor(&snapshot, builder, &engine));
     unsafe { free_snapshot(snapshot) };
@@ -752,10 +735,8 @@ fn exported_hint_sorts_and_deduplicates_supplied_paths(#[case] checkpoint_versio
     ];
     let hint = test_snapshot_hint(&paths, 3, FfiSnapshotHintFreshness::Latest);
     let builder = unsafe {
-        ok_or_panic(snapshot_builder_with_snapshot_hint(
-            test_builder(&engine),
-            &hint,
-        ))
+        let builder = test_builder(&engine);
+        ok_or_panic(snapshot_builder_with_snapshot_hint(builder, &hint))
     };
     let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
     assert_exported_paths_and_round_trip(snapshot);
@@ -885,10 +866,8 @@ fn publication_watermark_distinguishes_inference_from_explicit_state(
     );
     hint.publication_watermark = watermark;
     let builder = unsafe {
-        ok_or_panic(snapshot_builder_with_snapshot_hint(
-            test_builder(&engine),
-            &hint,
-        ))
+        let builder = test_builder(&engine);
+        ok_or_panic(snapshot_builder_with_snapshot_hint(builder, &hint))
     };
     let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
     assert_eq!(
@@ -956,10 +935,8 @@ fn visited_hint_round_trips_explicit_watermark_and_outlives_source(
         hint.crc = &crc;
     }
     let builder = unsafe {
-        ok_or_panic(snapshot_builder_with_snapshot_hint(
-            test_builder(&engine),
-            &hint,
-        ))
+        let builder = test_builder(&engine);
+        ok_or_panic(snapshot_builder_with_snapshot_hint(builder, &hint))
     };
     let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
     let expected_segment = unsafe { snapshot.as_ref() }.log_segment().clone();
@@ -1052,10 +1029,8 @@ fn visited_hint_preserves_partial_crc_maps_and_indeterminate_file_stats() {
     );
     hint.crc = &crc;
     let builder = unsafe {
-        ok_or_panic(snapshot_builder_with_snapshot_hint(
-            test_builder(&engine),
-            &hint,
-        ))
+        let builder = test_builder(&engine);
+        ok_or_panic(snapshot_builder_with_snapshot_hint(builder, &hint))
     };
     let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
     let rebuilt = rebuild_through_visitor(&snapshot, &engine);
@@ -1411,10 +1386,8 @@ fn exported_hint_rejects_cross_table_paths_at_install_and_version_mismatch_at_bu
     let builder = unsafe { with_minimal_hint(test_builder(&engine)) };
     let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
     let builder = unsafe {
-        ok_or_panic(get_snapshot_builder(
-            slice(table_root),
-            engine.shallow_copy(),
-        ))
+        let path = slice(table_root);
+        ok_or_panic(get_snapshot_builder(path, engine.shallow_copy()))
     };
     let builder = if version_mismatch {
         unsafe { snapshot_builder_with_version(builder, 1) }
