@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ use crate::arrow::array::{
 use crate::arrow::datatypes::{DataType, Field, Schema};
 use crate::checkpoint::{
     CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointSpec, CheckpointWriter, LastCheckpointHintStats,
-    SelectedCheckpointType, V2CheckpointConfig, V2CheckpointOptions, create_last_checkpoint_data,
+    SelectedCheckpointType, V2CheckpointOptions, create_last_checkpoint_data,
 };
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
@@ -318,6 +319,13 @@ fn create_metadata_action_with_config(configuration: HashMap<String, String>) ->
 /// Create a Metadata action with no configuration.
 pub(super) fn create_metadata_action() -> Action {
     create_metadata_action_with_config(HashMap::new())
+}
+
+fn create_v2_checkpoint_metadata_action() -> Action {
+    create_metadata_action_with_config(HashMap::from([(
+        "delta.checkpointPolicy".into(),
+        "v2".into(),
+    )]))
 }
 
 fn try_finalize_checkpoint(
@@ -760,7 +768,7 @@ async fn classic_sidecar_checkpoint_keeps_flat_hint_totals() -> Result<()> {
         &store,
         vec![
             protocol,
-            create_metadata_action(),
+            create_v2_checkpoint_metadata_action(),
             create_add_action("a.parquet"),
         ],
         0, /* version */
@@ -768,10 +776,8 @@ async fn classic_sidecar_checkpoint_keeps_flat_hint_totals() -> Result<()> {
     .await?;
     // WHEN: The public writer creates a classic root and one sidecar.
     let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
-    let spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: None,
-    });
-    snapshot.checkpoint(&engine, Some(&spec))?;
+    let spec = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(None));
+    snapshot.checkpoint(&engine, &spec)?;
 
     // THEN: The flat hint matches the root and retains all five actions after reload.
     let hint_json = read_last_checkpoint_file(&store).await?;
@@ -807,10 +813,7 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
     let (store, log_root) = new_in_memory_store();
     let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
     let protocol = Protocol::try_new_modern(["v2Checkpoint"], ["v2Checkpoint", "domainMetadata"])?;
-    let metadata = create_metadata_action_with_config(HashMap::from([(
-        "delta.checkpointPolicy".into(),
-        "v2".into(),
-    )]));
+    let metadata = create_v2_checkpoint_metadata_action();
     let expected_metadata = json!(metadata);
     let mut initial_actions = vec![
         Action::Protocol(protocol.clone()),
@@ -1122,7 +1125,7 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
         &store,
         vec![
             create_v2_checkpoint_protocol_action(),
-            create_metadata_action(),
+            create_v2_checkpoint_metadata_action(),
         ],
         0, /* version */
     )
@@ -1145,12 +1148,12 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
             .is_none()
     );
     assert_eq!(counting_engine.storage.op_count(), 0);
-    let checkpoint_spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: Some(1),
-    });
+    let checkpoint_spec = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(
+        NonZeroUsize::new(1),
+    ));
 
     // WHEN: The writer publishes the checkpoint and returns a snapshot.
-    let (_, checkpointed_snapshot) = snapshot.checkpoint(&engine, Some(&checkpoint_spec))?;
+    let (_, checkpointed_snapshot) = snapshot.checkpoint(&engine, &checkpoint_spec)?;
 
     // THEN: Reading the published hint takes one storage operation and no Parquet reads.
     let last_checkpoint_hint = checkpointed_snapshot
@@ -1234,7 +1237,7 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
 
     // THEN: The same hint remains available until the next checkpoint replaces it.
     let (_, next_checkpointed_snapshot) =
-        snapshot_after_commit.checkpoint(&engine, Some(&checkpoint_spec))?;
+        snapshot_after_commit.checkpoint(&engine, &checkpoint_spec)?;
     let next_checkpoint_hint = next_checkpointed_snapshot
         .reader()
         .get_last_checkpoint_hint(&engine)?
@@ -1280,7 +1283,7 @@ async fn missing_or_invalid_hint_after_snapshot_load() -> Result<()> {
     )
     .await?;
     let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
-    snapshot.checkpoint(&engine, Some(&CheckpointSpec::V1))?;
+    snapshot.checkpoint(&engine, &CheckpointSpec::V1)?;
     let loaded = Snapshot::builder_for("memory:///").build(&engine)?;
     let reader = loaded.reader();
     assert!(reader.get_last_checkpoint_hint(&engine)?.is_some());
@@ -1314,21 +1317,22 @@ async fn inline_checkpoint_hint_keeps_only_published_totals(
             2, /* min_writer_version */
         )?)
     };
+    let metadata = if use_v2 {
+        create_v2_checkpoint_metadata_action()
+    } else {
+        create_metadata_action()
+    };
     write_commit_to_store(
         &store,
-        vec![protocol, create_metadata_action(), create_add_action("A")],
+        vec![protocol, metadata, create_add_action("A")],
         0, /* version */
     )
     .await?;
     let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
-    let checkpoint_spec = if use_v2 {
-        CheckpointSpec::V2(V2CheckpointConfig::NoSidecar)
-    } else {
-        CheckpointSpec::V1
-    };
+    let checkpoint_spec = CheckpointSpec::default();
 
     // WHEN: The writer publishes the checkpoint and returns a snapshot.
-    let (_, checkpointed_snapshot) = snapshot.checkpoint(&engine, Some(&checkpoint_spec))?;
+    let (_, checkpointed_snapshot) = snapshot.checkpoint(&engine, &checkpoint_spec)?;
 
     // THEN: The inline hint has totals but no sidecar or Remove statistics.
     let last_checkpoint_hint = checkpointed_snapshot
@@ -1845,7 +1849,8 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     if declarative {
         write_v1_checkpoint(&snapshot_v1, &engine, declarative)?;
     } else {
-        let (_, historical_snapshot) = snapshot_v1.checkpoint(&engine, None /* spec */)?;
+        let (_, historical_snapshot) =
+            snapshot_v1.checkpoint(&engine, &CheckpointSpec::default())?;
         assert_eq!(
             historical_snapshot.log_segment().last_checkpoint_version(),
             Some(2)
