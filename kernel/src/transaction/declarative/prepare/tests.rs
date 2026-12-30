@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use rstest::rstest;
 use serde_json::json;
-use test_utils::{IntoArray, assert_batches_sorted_eq, record_batch_to_bytes};
+use test_utils::{IntoArray, add_commit, assert_batches_sorted_eq, record_batch_to_bytes};
 
 use super::*;
 use crate::Result;
@@ -15,17 +17,20 @@ use crate::engine::arrow_data::EngineDataArrowExt;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::Predicate;
+use crate::object_store::local::LocalFileSystem;
 use crate::plans::{Operation, PlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
 use crate::scan::log_replay::scan_row_schema_with_parsed_columns;
 use crate::scan::{ScanMetadata, StatsOptions};
-use crate::schema::{ColumnName, StructField, StructType, ToSchema as _};
+use crate::schema::{ColumnName, SchemaRef, StructField, StructType, ToSchema as _, schema_ref};
+use crate::table_configuration::TableConfiguration;
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
 use crate::transaction::declarative::test_utils::{
     StagedAction, Stats, add, add_with_stats, make_ref, stage_rows,
 };
+use crate::unit_test_utils::plans::json_rows;
 use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
 
 fn action_batches(
@@ -136,7 +141,7 @@ fn assembles_create_actions_with_commit_info_first(
         &engine,
         &executor,
         &txn.prepare_nonfile_actions(&engine)?,
-        None,
+        &txn.validate_file_actions(&engine, &executor, None)?,
     )?;
     // THEN: CommitInfo comes first, adds preserve their stats, and row ID ranges are contiguous.
     assert_eq!(batches.actions.len(), 2);
@@ -241,7 +246,7 @@ fn assembles_append_without_row_tracking_fields() -> Result<()> {
         engine.as_ref(),
         &executor,
         &txn.prepare_nonfile_actions(engine.as_ref())?,
-        None,
+        &txn.validate_file_actions(engine.as_ref(), &executor, None)?,
     )?;
     assert!(batches.domain_metadata_changes.is_empty());
     assert_batches_sorted_eq!(
@@ -307,7 +312,7 @@ fn rejects_invalid_num_records_when_assigning_row_ids(#[case] stats: Stats) -> R
 
     // WHEN/THEN: Pre-commit validation rejects the invalid row count before action preparation.
     assert_result_error_with_message(
-        txn.validate_file_actions(&executor, &stats_schema, None),
+        txn.validate_file_actions(&engine, &executor, None),
         "numRecords",
     );
     Ok(())
@@ -326,7 +331,7 @@ fn assembles_only_one_relation_for_a_commit_with_no_other_actions() -> Result<()
         engine.as_ref(),
         &executor,
         &txn.prepare_nonfile_actions(engine.as_ref())?,
-        None,
+        &txn.validate_file_actions(engine.as_ref(), &executor, None)?,
     )?;
 
     assert_eq!(batches.actions.len(), 1);
@@ -426,7 +431,7 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
         &engine,
         &executor,
         &txn.prepare_nonfile_actions(&engine)?,
-        None,
+        &txn.validate_file_actions(&engine, &executor, None)?,
     )?;
     // THEN: Domain tombstones and removes preserve their metadata and adds use fresh row IDs.
     assert_eq!(batches.actions.len(), 2);
@@ -755,7 +760,8 @@ fn only_matching_paths_produce_dv_updates(
         assert_eq!(paths, expected_paths);
     }
     assert_eq!(
-        txn.validate_file_actions(&executor, &stats_schema, Some(&dv_updates))?,
+        txn.validate_file_actions(engine.as_ref(), &executor, Some(dv_updates))?
+            .num_dv_updates,
         expected_paths.len() as u64
     );
     Ok(())
@@ -770,6 +776,7 @@ fn only_matching_paths_produce_dv_updates(
 fn dv_replacements_validate_and_preserve_row_ids(
     #[case] invalid_field: Option<(&str, serde_json::Value)>,
     #[values(false, true)] row_tracking_enabled: bool,
+    #[values(false, true)] connector_assigned: bool,
 ) -> Result<()> {
     // GIVEN: even before enablement, row tracking support assigns IDs to the original Adds.
     let dir = tempfile::tempdir().map_err(KernelError::from)?;
@@ -780,7 +787,7 @@ fn dv_replacements_validate_and_preserve_row_ids(
         dir.path().to_string_lossy(),
         schema_ref! { not_null "id": LONG },
         "test-engine",
-        true,
+        true, // data_change
     )
     .with_table_properties([
         ("delta.feature.rowTracking", "supported"),
@@ -810,16 +817,35 @@ fn dv_replacements_validate_and_preserve_row_ids(
     let old = test_utils::read_actions_from_commit(&url, 0, ADD_NAME).unwrap();
     let snapshot = crate::Snapshot::builder_for(url.clone()).build(&engine)?;
     let mut txn = snapshot
-        .update_table(UpdateTableOperation::Update, "test-engine", true)
+        .update_table(
+            UpdateTableOperation::Update,
+            "test-engine",
+            true, /* data_change */
+        )
         .with_execution_mode::<Declarative>()
         .build(&engine)?;
     if row_tracking_enabled {
         txn.ack_row_tracking_preservation();
     }
-    txn.stage_file_additions_ref(make_ref(
-        &executor,
-        &[add_with_stats("fresh", Stats::with_num_records(2)).with_stats_schema(stats_schema)],
-    )?)?;
+    let fresh_base = if connector_assigned { 20 } else { 10 };
+    let fresh = if connector_assigned {
+        stage_rows(
+            &executor,
+            tracked_add_schema(stats_schema),
+            [tracked_add(
+                "fresh",
+                Some(fresh_base),
+                Some(1), /* version */
+                2,       /* records */
+            )],
+        )?
+    } else {
+        make_ref(
+            &executor,
+            &[add_with_stats("fresh", Stats::with_num_records(2)).with_stats_schema(stats_schema)],
+        )?
+    };
+    txn.stage_file_additions_ref(fresh)?;
     let stats = txn.stats_schema()?;
     for (index, file) in old.iter().enumerate() {
         let stats = if index == 0 {
@@ -886,7 +912,7 @@ fn dv_replacements_validate_and_preserve_row_ids(
         );
     }
     let fresh = adds.iter().find(|add| add["path"] == "fresh").unwrap();
-    assert_eq!(fresh["baseRowId"], 10);
+    assert_eq!(fresh["baseRowId"], fresh_base);
     assert_eq!(fresh["defaultRowCommitVersion"], 1);
     let domains = test_utils::read_actions_from_commit(&url, 1, DOMAIN_METADATA_NAME).unwrap();
     let tracking = domains
@@ -895,7 +921,7 @@ fn dv_replacements_validate_and_preserve_row_ids(
         .unwrap();
     assert_eq!(
         parse_row_tracking_high_water_mark(tracking["configuration"].as_str().unwrap())?,
-        11
+        fresh_base + 1
     );
     Ok(())
 }
@@ -1201,5 +1227,508 @@ fn dv_commit_checks_effective_table_features(
         ids.sort_unstable();
         assert_eq!(ids, [10, 20, 30, 40, 50]);
     }
+    Ok(())
+}
+
+fn tracked_add(
+    path: &str,
+    base: Option<i64>,
+    version: Option<i64>,
+    records: i64,
+) -> serde_json::Value {
+    json!({
+        "path": path, "partitionValues": {}, "size": 10, "modificationTime": 100,
+        "tags": {"source": path}, "baseRowId": base, "defaultRowCommitVersion": version,
+        "stats": {"numRecords": records},
+    })
+}
+
+fn tracked_add_schema(stats: SchemaRef) -> SchemaRef {
+    schema_ref! {
+        ..(crate::transaction::mandatory_add_file_schema().fields()),
+        nullable "stats": (stats),
+        nullable "tags": { STRING => nullable STRING },
+        nullable "baseRowId": LONG,
+        nullable "defaultRowCommitVersion": LONG,
+    }
+}
+
+fn active_files(
+    snapshot: crate::SnapshotRef,
+    engine: &dyn Engine,
+) -> Result<Vec<serde_json::Value>> {
+    let mut batches = Vec::new();
+    for batch in snapshot.scan_builder().build()?.scan_metadata(engine)? {
+        batches.push(
+            batch?
+                .scan_files
+                .apply_selection_vector()?
+                .try_into_record_batch()?,
+        );
+    }
+    Ok(json_rows(&batches, false /* explicit_nulls */)?)
+}
+
+fn create_tracked_files(
+    url: &url::Url,
+    enabled: bool,
+    base: i64,
+) -> Result<(crate::SnapshotRef, DelegatingEngine, Arc<SyncPlanExecutor>)> {
+    let executor = Arc::new(SyncPlanExecutor::default());
+    let engine =
+        DelegatingEngine::new(Arc::new(SyncEngine::new())).with_plan_executor(executor.clone());
+    let mut create = create_table(
+        url.as_str(),
+        schema_ref! { not_null "id": LONG },
+        "test-engine",
+        true, // data_change
+    )
+    .with_table_properties([
+        ("delta.feature.rowTracking", "supported"),
+        (
+            "delta.enableRowTracking",
+            if enabled { "true" } else { "false" },
+        ),
+    ])
+    .with_execution_mode::<Declarative>()
+    .build(&engine)?;
+    let schema = tracked_add_schema(create.stats_schema()?);
+    let mut old = tracked_add(
+        "old",
+        Some(base),
+        Some(0), /* version */
+        3,       /* records */
+    );
+    old["tags"] = json!({"source": "original"});
+    create.stage_file_additions_ref(stage_rows(
+        &executor,
+        schema,
+        [
+            tracked_add(
+                "earlier",
+                Some(0), /* base */
+                Some(0), /* version */
+                3,       /* records */
+            ),
+            old,
+            tracked_add(
+                "empty",
+                Some(13), /* base */
+                Some(0),  /* version */
+                0,        /* records */
+            ),
+        ],
+    )?)?;
+    let snapshot = create
+        .commit_declarative(&engine, &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot();
+    Ok((snapshot, engine, executor))
+}
+
+#[rstest]
+#[case::preserve("old", Some(10), Some(0), 3, None)]
+#[case::null_base("old", None, Some(0), 3, Some("non-negative baseRowId"))]
+#[case::null_version("old", Some(10), None, 3, Some("non-negative defaultRowCommitVersion"))]
+#[case::null_both("old", None, None, 3, Some("non-negative baseRowId"))]
+#[case::old_above_mark("old", Some(50), Some(0), 3, Some("implies a recommit"))]
+#[case::changed_version("old", Some(10), Some(1), 3, Some("fresh baseRowId above"))]
+#[case::crosses_mark("old", Some(10), Some(0), 4, Some("implies a recommit"))]
+#[case::stale_version("other", Some(13), Some(0), 3, Some("implies a recommit"))]
+#[case::reused_ids("other", Some(12), Some(1), 3, Some("fresh baseRowId above"))]
+#[case::same_base("other", Some(25), Some(1), 1, Some("overlapping fresh row ID ranges"))]
+#[case::shared_endpoint("other", Some(18), Some(1), 3, Some("overlapping fresh row ID ranges"))]
+#[case::nested_range(
+    "other",
+    Some(22),
+    Some(1),
+    1,
+    Some("overlapping fresh row ID ranges [20..=24] for 'new' and [22..=22] for 'other'")
+)]
+fn staged_row_tracking_on_active_and_fresh_paths(
+    #[case] path: &str,
+    #[case] base: Option<i64>,
+    #[case] version: Option<i64>,
+    #[case] records: i64,
+    #[case] error: Option<&str>,
+    #[values(false, true)] enabled: bool,
+) -> Result<()> {
+    // GIVEN: An active file uses IDs 10 through 12 from its first commit.
+    let dir = tempfile::tempdir().map_err(KernelError::from)?;
+    let url = url::Url::from_directory_path(dir.path()).unwrap();
+    let (snapshot, engine, executor) = create_tracked_files(&url, enabled, 10 /* base */)?;
+    assert_eq!(
+        snapshot
+            .reader()
+            .get_row_tracking_high_water_mark(&engine)?,
+        Some(12)
+    );
+
+    // WHEN: Stage the candidate and fresh ranges out of order. A gap before IDs 20-26
+    // can hide an overlap from a check that compares the total row count to the ID span.
+    let mut txn = snapshot
+        .update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        )
+        .with_execution_mode::<Declarative>()
+        .build(&engine)?;
+    let schema = tracked_add_schema(txn.stats_schema()?);
+    txn.stage_file_additions_ref(stage_rows(
+        &executor,
+        schema.clone(),
+        [
+            tracked_add(path, base, version, records),
+            tracked_add(
+                "first",
+                Some(13), /* base */
+                Some(1),  /* version */
+                1,        /* records */
+            ),
+            tracked_add(
+                "last",
+                Some(25), /* base */
+                Some(1),  /* version */
+                2,        /* records */
+            ),
+        ],
+    )?)?;
+    txn.stage_file_additions_ref(stage_rows(
+        &executor,
+        schema,
+        [tracked_add(
+            "new",
+            Some(20), /* base */
+            Some(1),  /* version */
+            5,        /* records */
+        )],
+    )?)?;
+    let result = txn.commit_declarative(&engine, &FileSystemCommitter);
+
+    // THEN: Invalid assignments prevent publication. Valid ranges advance the mark to 26.
+    if let Some(message) = error {
+        assert_result_error_with_message(result, message);
+        assert_eq!(
+            crate::Snapshot::builder_for(url).build(&engine)?.version(),
+            0
+        );
+        return Ok(());
+    }
+    let snapshot = result?.unwrap_post_commit_snapshot();
+    assert_eq!(
+        snapshot
+            .reader()
+            .get_row_tracking_high_water_mark(&engine)?,
+        Some(26)
+    );
+    let files = active_files(snapshot, &engine)?;
+    assert_eq!(files.len(), 6);
+    for (path, base, version) in [
+        ("first", 13, 1),
+        ("earlier", 0, 0),
+        ("empty", 13, 0),
+        ("old", 10, 0),
+        ("last", 25, 1),
+        ("new", 20, 1),
+    ] {
+        let file = files.iter().find(|file| file["path"] == path).unwrap();
+        let add = &file["fileConstantValues"];
+        assert_eq!(add["baseRowId"], base);
+        assert_eq!(add["defaultRowCommitVersion"], version);
+        assert_eq!(add["tags"], json!({"source": path}));
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::negative_base(Some(-1), Some(0), 2, "non-negative baseRowId")]
+#[case::negative_version(Some(0), Some(-1), 2, "non-negative defaultRowCommitVersion")]
+#[case::future_version(
+    Some(0),
+    Some(1),
+    2,
+    "above the commit version (baseRowId=0, defaultRowCommitVersion=1, numRecords=2, \
+     commitVersion=0, rowIdHighWaterMark=-1)"
+)]
+#[case::overflow(Some(i64::MAX), Some(0), 2, "overflow")]
+#[case::negative_records(Some(10), Some(0), i64::MIN, "numRecords")]
+fn rejects_invalid_staged_row_tracking(
+    #[case] base: Option<i64>,
+    #[case] version: Option<i64>,
+    #[case] records: i64,
+    #[case] error: &str,
+) -> Result<()> {
+    // GIVEN: A connector supplies invalid row tracking metadata for a new file.
+    let engine = SyncEngine::in_memory();
+    let executor = SyncPlanExecutor::default();
+    let mut txn = create_table(
+        "memory:///tracked",
+        schema_ref! { not_null "id": LONG },
+        "test-engine",
+        true, // data_change
+    )
+    .with_table_properties([("delta.enableRowTracking", "true")])
+    .with_execution_mode::<Declarative>()
+    .build(&engine)?;
+    let schema = tracked_add_schema(txn.stats_schema()?);
+    txn.stage_file_additions_ref(stage_rows(
+        &executor,
+        schema,
+        [tracked_add("new", base, version, records)],
+    )?)?;
+
+    // WHEN/THEN: The shared pre-commit plan rejects the input before action preparation.
+    assert_result_error_with_message(txn.validate_file_actions(&engine, &executor, None), error);
+    Ok(())
+}
+
+#[rstest]
+fn staging_rejects_row_tracking_when_unsupported_or_suspended(
+    #[values(false, true)] suspended: bool,
+) -> Result<()> {
+    // GIVEN: A table without row tracking support or with assignment suspended.
+    let mut txn = create_table(
+        "memory:///untracked",
+        schema_ref! { not_null "id": LONG },
+        "test-engine",
+        true, // data_change
+    )
+    .with_table_properties(suspended.then_some(("delta.feature.rowTracking", "supported")))
+    .with_execution_mode::<Declarative>()
+    .build(&SyncEngine::in_memory())?;
+    if suspended {
+        let config = &txn.effective_table_config;
+        let metadata = config
+            .metadata()
+            .clone()
+            .with_configuration_entry("delta.rowTrackingSuspended", "true");
+        txn.replace_effective_table_config(TableConfiguration::try_new_with_schema(
+            config,
+            metadata,
+            config.logical_schema(),
+        )?);
+    }
+    // WHEN: An unevaluated relation declares the tracking columns.
+    let adds = RelationRef::new("unmaterialized", tracked_add_schema(txn.stats_schema()?));
+    let result = txn.stage_file_additions_ref(adds);
+
+    // THEN: Staging rejects the schema before retaining the relation or inspecting values.
+    let cause = if suspended {
+        "delta.rowTrackingSuspended is true"
+    } else {
+        "protocol does not support row tracking"
+    };
+    assert_result_error_with_message(result, cause);
+    assert!(txn.staged_data_changes.add_files.is_empty());
+    Ok(())
+}
+
+#[rstest]
+#[case::recommit(false, 0, 0, 3, None, Ok(12))]
+#[case::empty_fresh(false, 100, 1, 0, None, Ok(12))]
+#[case::empty_recommit(false, 13, 0, 0, None, Ok(12))]
+#[case::last_id(false, i64::MAX, 1, 1, None, Ok(i64::MAX))]
+#[case::blind_append(true, 13, 1, 1, None, Ok(13))]
+#[case::blind_recommit(true, 0, 0, 3, None, Err("blind append"))]
+#[case::below_fresh_range(false, 20, 1, 5, Some(23), Err("calculated value 24"))]
+#[case::at_fresh_end(false, 20, 1, 5, Some(24), Ok(24))]
+#[case::reserve_above_fresh(false, 20, 1, 5, Some(40), Ok(40))]
+#[case::below_snapshot(false, 0, 0, 3, Some(11), Err("calculated value 12"))]
+#[case::reserve_on_recommit(false, 0, 0, 3, Some(15), Ok(15))]
+fn connector_assignments_respect_the_row_id_high_water_mark(
+    #[case] blind: bool,
+    #[case] base: i64,
+    #[case] version: i64,
+    #[case] records: i64,
+    #[case] provided: Option<i64>,
+    #[case] expected: std::result::Result<i64, &str>,
+) -> Result<()> {
+    // GIVEN: The earlier file uses IDs 0 through 2 and a second file uses IDs 10 through 12.
+    let dir = tempfile::tempdir().map_err(KernelError::from)?;
+    let url = url::Url::from_directory_path(dir.path()).unwrap();
+    let (snapshot, engine, executor) =
+        create_tracked_files(&url, true /* enabled */, 10 /* base */)?;
+    let mut builder = snapshot
+        .update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        )
+        .with_execution_mode::<Declarative>();
+    if blind {
+        builder = builder.with_blind_append();
+    }
+    let mut txn = builder.build(&engine)?;
+    if let Some(mark) = provided {
+        txn = txn.with_row_tracking_high_water_mark(mark)?;
+    }
+    let path = match (version, records) {
+        (0, 0) => "empty",
+        (0, _) => "earlier",
+        _ => "fresh",
+    };
+    // A distinct tag proves the scan sees this Add even when its row IDs are unchanged.
+    let mut add = tracked_add(path, Some(base), Some(version), records);
+    add["tags"] = json!({"source": "update"});
+    txn.stage_file_additions_ref(stage_rows(
+        &executor,
+        tracked_add_schema(txn.stats_schema()?),
+        [add],
+    )?)?;
+
+    // WHEN: Commit the supplied assignment without allocating any IDs in Kernel.
+    let result = txn.commit_declarative(&engine, &FileSystemCommitter);
+
+    // THEN: An explicit mark must cover the previous mark and every fresh ID.
+    let expected_mark = match expected {
+        Ok(mark) => mark,
+        Err(message) => {
+            assert_result_error_with_message(result, message);
+            assert_eq!(
+                crate::Snapshot::builder_for(url).build(&engine)?.version(),
+                0
+            );
+            return Ok(());
+        }
+    };
+    let snapshot = result?.unwrap_post_commit_snapshot();
+    assert_eq!(
+        snapshot
+            .reader()
+            .get_row_tracking_high_water_mark(&engine)?,
+        Some(expected_mark)
+    );
+    let files = active_files(snapshot, &engine)?;
+    let file = files.iter().find(|file| file["path"] == path).unwrap();
+    let values = &file["fileConstantValues"];
+    assert_eq!(values["tags"], json!({"source": "update"}));
+    assert_eq!(values["baseRowId"], base);
+    assert_eq!(values["defaultRowCommitVersion"], version);
+    if provided.is_none() && (version == 0 || records == 0) {
+        let domains = test_utils::read_actions_from_commit(&url, 1, DOMAIN_METADATA_NAME).unwrap();
+        assert!(
+            domains
+                .iter()
+                .all(|domain| domain["domain"] != ROW_TRACKING_DOMAIN_NAME)
+        );
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::last_two_ids(i64::MAX - 4, 1, None)]
+#[case::first_id_overflows(i64::MAX - 2, 1, Some("overflow LONG"))]
+#[case::last_id_overflows(i64::MAX - 3, 1, Some("overflow LONG"))]
+#[case::count_overflows(10, i64::MAX, Some("overflowed"))]
+fn kernel_assignment_after_connector_ids_reaches_long_max_and_rejects_overflow(
+    #[case] base: i64,
+    #[case] records: i64,
+    #[case] error: Option<&str>,
+) -> Result<()> {
+    // GIVEN: The connector assigned three IDs starting at base in the previous commit.
+    let dir = tempfile::tempdir().map_err(KernelError::from)?;
+    let url = url::Url::from_directory_path(dir.path()).unwrap();
+    let (snapshot, engine, executor) = create_tracked_files(&url, true /* enabled */, base)?;
+
+    // WHEN: Kernel assigns IDs for two new files without connector-supplied tracking fields.
+    let mut txn = snapshot
+        .update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        )
+        .with_execution_mode::<Declarative>()
+        .build(&engine)?;
+    let stats = txn.stats_schema()?;
+    txn.stage_file_additions_ref(make_ref(
+        &executor,
+        &[
+            add_with_stats("a", Stats::with_num_records(records)).with_stats_schema(stats.clone()),
+            add_with_stats("b", Stats::with_num_records(1)).with_stats_schema(stats),
+        ],
+    )?)?;
+    let result = txn.commit_declarative(&engine, &FileSystemCommitter);
+
+    // THEN: Kernel can allocate through LONG_MAX but cannot publish an overflowing range.
+    if let Some(message) = error {
+        assert_result_error_with_message(result, message);
+        assert_eq!(
+            crate::Snapshot::builder_for(url).build(&engine)?.version(),
+            0
+        );
+    } else {
+        let snapshot = result?.unwrap_post_commit_snapshot();
+        assert_eq!(
+            snapshot
+                .reader()
+                .get_row_tracking_high_water_mark(&engine)?,
+            Some(i64::MAX)
+        );
+        let files = active_files(snapshot, &engine)?;
+        let mut bases: Vec<_> = files
+            .iter()
+            .filter(|file| file["path"] == "a" || file["path"] == "b")
+            .map(|file| file["fileConstantValues"]["baseRowId"].as_i64().unwrap())
+            .collect();
+        bases.sort_unstable();
+        assert_eq!(bases, [i64::MAX - 1, i64::MAX]);
+    }
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn malformed_watermark_blocks_fresh_row_ids(
+    #[values(false, true)] connector_assigned: bool,
+) -> Result<()> {
+    // GIVEN: A later commit replaces a valid row tracking domain with a missing high-water mark.
+    let dir = tempfile::tempdir().map_err(KernelError::from)?;
+    let url = url::Url::from_directory_path(dir.path()).unwrap();
+    let (_, engine, executor) =
+        create_tracked_files(&url, true /* enabled */, 10 /* base */)?;
+    let domain = json!({"domainMetadata": {
+        "domain": ROW_TRACKING_DOMAIN_NAME, "configuration": "{}", "removed": false,
+    }});
+    add_commit(url.as_str(), &LocalFileSystem::new(), 1, domain.to_string())
+        .await
+        .unwrap();
+    let snapshot = crate::Snapshot::builder_for(&url).build(&engine)?;
+
+    // WHEN: A new file needs fresh IDs, either supplied by the connector or assigned by Kernel.
+    let mut txn = snapshot
+        .update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true, /* data_change */
+        )
+        .with_execution_mode::<Declarative>()
+        .build(&engine)?;
+    let stats = txn.stats_schema()?;
+    let adds = if connector_assigned {
+        stage_rows(
+            &executor,
+            tracked_add_schema(stats),
+            [tracked_add(
+                "new",
+                Some(13), /* base */
+                Some(2),  /* version */
+                1,        /* records */
+            )],
+        )?
+    } else {
+        make_ref(
+            &executor,
+            &[add_with_stats("new", Stats::with_num_records(1)).with_stats_schema(stats)],
+        )?
+    };
+    txn.stage_file_additions_ref(adds)?;
+    let result = txn.commit_declarative(&engine, &FileSystemCommitter);
+
+    // THEN: Neither mode can assume that the prior ID range is empty and publish a commit.
+    assert_result_error_with_message(result, "rowIdHighWaterMark");
+    assert_eq!(
+        crate::Snapshot::builder_for(url).build(&engine)?.version(),
+        1
+    );
     Ok(())
 }

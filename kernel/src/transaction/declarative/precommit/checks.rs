@@ -158,6 +158,131 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
     }
 }
 
+/// Requires non-null, non-negative `baseRowId` and `defaultRowCommitVersion` on ordinary Adds.
+/// Versions cannot exceed the committing version and must equal it for blind appends. Fresh
+/// bases must exceed the snapshot's high-water mark. Nonempty ranges must fit in LONG and
+/// recommitted ranges must end at or below the mark. DV replacements have a separate check
+/// (see [`DvRowTrackingCheck`]).
+pub(in crate::transaction::declarative) struct AddRowTrackingCheck {
+    pub(in crate::transaction::declarative) commit_version: i64,
+    pub(in crate::transaction::declarative) blind_append: bool,
+    pub(in crate::transaction::declarative) watermark: i64,
+}
+
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct AddRowTrackingError {
+    path: Option<String>,
+    message: String,
+    base_row_id: Option<i64>,
+    default_row_commit_version: Option<i64>,
+    num_records: Option<i64>,
+    commit_version: i64,
+    watermark: i64,
+}
+
+impl StagedDataCheck for AddRowTrackingCheck {
+    type ErrorInfo = AddRowTrackingError;
+    const NAME: &'static str = "addRowTracking";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.add_row_tracking.as_ref()
+    }
+
+    fn project_error(&self) -> Expression {
+        #[expect(
+            non_snake_case,
+            reason = "Match the Delta field names in the predicates"
+        )]
+        let (baseRowId, defaultRowCommitVersion, numRecords) = (
+            col!("add.baseRowId"),
+            col!("add.defaultRowCommitVersion"),
+            col!("add.stats.numRecords"),
+        );
+        let fresh = defaultRowCommitVersion.clone().eq(lit(self.commit_version));
+        // Compare the base against the remaining space to avoid overflowing the range end.
+        // NumRecordsCheck rejects invalid counts, but both checks run on the same input.
+        let offset = Expression::case_when(
+            [(numRecords.clone().gt(lit(0i64)), numRecords.clone())],
+            lit(1i64),
+        ) - lit(1i64);
+        let message = Expression::case_when(
+            [
+                (
+                    Predicate::or(baseRowId.clone().is_null(), baseRowId.clone().lt(lit(0i64))),
+                    lit("requires a non-null, non-negative baseRowId"),
+                ),
+                (
+                    Predicate::or(
+                        defaultRowCommitVersion.clone().is_null(),
+                        defaultRowCommitVersion.clone().lt(lit(0i64)),
+                    ),
+                    lit("requires a non-null, non-negative defaultRowCommitVersion"),
+                ),
+                (
+                    defaultRowCommitVersion.gt(lit(self.commit_version)),
+                    lit("has a defaultRowCommitVersion above the commit version"),
+                ),
+                (
+                    Predicate::and(
+                        Predicate::literal(self.blind_append),
+                        Predicate::not(fresh.clone()),
+                    ),
+                    lit("requires the committing defaultRowCommitVersion for a blind append"),
+                ),
+                (
+                    Predicate::and(fresh.clone(), baseRowId.clone().le(lit(self.watermark))),
+                    lit("requires a fresh baseRowId above the row ID high-water mark"),
+                ),
+                (
+                    baseRowId.clone().gt(lit(i64::MAX) - offset.clone()),
+                    lit("has a row ID range that would overflow LONG"),
+                ),
+                (
+                    Predicate::and_from([
+                        Predicate::not(fresh),
+                        numRecords.gt(lit(0i64)),
+                        baseRowId.gt(lit(self.watermark) - offset),
+                    ]),
+                    lit("defaultRowCommitVersion implies a recommit above the high-water mark"),
+                ),
+            ],
+            null_lit(DataType::STRING),
+        );
+        let failed = Predicate::and_from([
+            col!("add").is_not_null(),
+            col!("replacedDv").is_null(),
+            message.clone().is_not_null(),
+        ]);
+        Expression::struct_with_nullability_from(
+            [
+                col!("path"),
+                message,
+                col!("add.baseRowId"),
+                col!("add.defaultRowCommitVersion"),
+                col!("add.stats.numRecords"),
+                lit(self.commit_version),
+                lit(self.watermark),
+            ],
+            Expression::from(failed),
+        )
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        let value = |v: Option<i64>| v.map_or_else(|| "NULL".to_owned(), |n| n.to_string());
+        Ok(KernelError::invalid_transaction_state(format!(
+            "AddFile {} {} (baseRowId={}, defaultRowCommitVersion={}, numRecords={}, \
+             commitVersion={}, rowIdHighWaterMark={})",
+            file_context(sample.path.as_deref()),
+            sample.message,
+            value(sample.base_row_id),
+            value(sample.default_row_commit_version),
+            value(sample.num_records),
+            sample.commit_version,
+            sample.watermark,
+        )))
+    }
+}
+
 /// Requires non-null, non-negative `baseRowId` and `defaultRowCommitVersion` on ordinary
 /// removals when row tracking is enabled.
 pub(in crate::transaction::declarative) struct RemoveRowTrackingCheck;
@@ -869,7 +994,7 @@ fn is_dv_update_add() -> Predicate {
     Predicate::and(col!("add").is_not_null(), col!("replacedDv").is_not_null())
 }
 
-fn file_context(path: Option<&str>) -> String {
+pub(super) fn file_context(path: Option<&str>) -> String {
     path.map(|p| format!("for '{p}'"))
         .unwrap_or_else(|| "with missing path".to_owned())
 }

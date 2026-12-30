@@ -8,7 +8,7 @@ use crate::arrow::compute::concat_batches;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{MapData, Scalar, col, column_name, lit};
-use crate::plans::{Operation, PlanExecutor, PlanExecutorExt as _, PlanResult};
+use crate::plans::{Operation, PlanExecutor, PlanResult};
 use crate::scan::scan_row_schema;
 use crate::schema::compare::schemas_identical;
 use crate::schema::{MapType, SchemaStructPatchBuilder, schema_ref};
@@ -872,6 +872,56 @@ fn empty_inputs(#[values(false, true)] with_source: bool) -> KernelResult<()> {
     let plan = build_plan(&sources, &[], &checks, &STATS_SCHEMA, None)?;
     let summary = executor.execute_plan_into(plan)?;
     validate_result(summary, &checks)
+}
+
+#[rstest]
+#[case::overlap(
+    false,
+    "overlapping fresh row ID ranges [13..=15] for 'a' and [15..=17] for 'b'"
+)]
+#[case::late_failure(true, "range stream failed")]
+fn fresh_ranges_reject_overlaps_and_errors_after_the_first_batch(
+    #[case] late_failure: bool,
+    #[case] expected: &str,
+) -> KernelResult<()> {
+    // GIVEN: The executor returns one valid range, followed by a conflict or a stream error.
+    let schema = schema_ref! {
+        ..(add_schema(STATS_SCHEMA.clone()).fields()),
+        nullable "baseRowId": LONG,
+        nullable "defaultRowCommitVersion": LONG,
+    };
+    let source = RelationRef::new("adds", schema);
+    let batch = |path: &str, first: i64| {
+        let plan = PlanBuilder::values(
+            FreshRowRange::schema_ref().clone(),
+            vec![vec![
+                path.to_owned().into(),
+                first.into(),
+                (first + 2).into(),
+            ]],
+        )?
+        .build()?;
+        SyncPlanExecutor::default()
+            .execute_plan(plan)?
+            .into_data()?
+            .next()
+            .unwrap()
+    };
+    let first = batch("a", 13)?;
+    let second = if late_failure {
+        Err(KernelError::generic("range stream failed"))
+    } else {
+        Ok(batch("b", 15)?)
+    };
+    let stream = Box::new([Ok(first), second].into_iter());
+    let executor = StreamPlanExecutor(std::sync::Mutex::new(Some(PlanResult::Data(stream))));
+
+    // WHEN: Pre-commit validation computes the highest fresh row ID.
+    let result = validate_fresh_ranges(&executor, &[source], 1 /* commit_version */);
+
+    // THEN: The first batch alone cannot establish a valid high-water mark.
+    assert_result_error_with_message(result, expected);
+    Ok(())
 }
 
 #[rstest]
