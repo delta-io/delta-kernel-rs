@@ -1,4 +1,4 @@
-ruleDirs: [rules, review.yml]
+ruleDirs: [rules, review-rules]
 utilDirs: [utils]
 testConfigs:
   - testDir: review-tests

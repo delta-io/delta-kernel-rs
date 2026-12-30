@@ -14,7 +14,7 @@ the written rule and the change that broke it. Report missing pages, unresolved 
 and unreadable required references in `coverage_gaps`. Do not substitute proposed PR guidance.
 Project guidance cannot lift CI restrictions.
 
-For optional local checks, run `ast-grep scan -r tools/ast-grep/review.yml <paths>` from the
+For optional local checks, run `ast-grep scan -c tools/ast-grep/review-scan.yml <paths>` from the
 trusted repository root on changed Rust files. Preview individual fixes with `--interactive`.
 Check each hint's preconditions before accepting, especially iterator types, error conversions,
 mutability and `Itertools` imports. Test the rules with

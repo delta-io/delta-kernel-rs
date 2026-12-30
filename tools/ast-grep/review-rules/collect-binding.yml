@@ -1,0 +1,20 @@
+id: collect-binding
+language: Rust
+severity: hint
+message: Consider Itertools collect_vec or try_collect if the binding fits on one line and types infer.
+rule:
+  pattern: '$ITER.collect::<$TYPE>()'
+  regex: '^[^\n]+\n\s*\.collect'
+  not: {regex: '//|/\*'}
+  inside:
+    any:
+      - kind: let_declaration
+      - kind: try_expression
+        inside: {kind: let_declaration}
+note: Requires Itertools and identical inferred collection and error types.
+constraints:
+  TYPE: {regex: '^(Vec<_>|KernelResult<Vec<_>>|Result<Vec<_>(, _)?>)$'}
+transform:
+  VEC: {replace: {source: $TYPE, replace: '^Vec<_>$', by: collect_vec}}
+  METHOD: {replace: {source: $VEC, replace: '^(Kernel)?Result<.*>$', by: try_collect}}
+fix: '$ITER.$METHOD()'

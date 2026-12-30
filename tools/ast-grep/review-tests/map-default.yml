@@ -1,0 +1,17 @@
+id: map-default
+valid:
+  - 'value.map(get).unwrap_or(0)'
+  - |
+    value.map(get)
+        .unwrap_or(default_type())
+  - |
+    value.map(get)
+        .unwrap_or(local)
+invalid:
+  - |
+    scalars.first()
+        .map(|s| s.data_type())
+        .unwrap_or(DataType::LONG)
+  - |
+    value.map(get)
+        .unwrap_or(0)

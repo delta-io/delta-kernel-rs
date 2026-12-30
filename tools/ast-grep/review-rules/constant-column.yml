@@ -1,0 +1,10 @@
+id: constant-column
+language: Rust
+severity: hint
+message: Use col! if each constant is a nonempty ASCII alphanumeric or underscore segment.
+note: Verify the values. A dot in a constant fails compile-time validation.
+files: ['kernel/{src,tests}/**/*.rs']
+rule:
+  pattern: 'Expression::column([$$$NAMES])'
+  regex: '^Expression::column\(\[\s*[A-Z][A-Z_0-9]*(,\s*[A-Z][A-Z_0-9]*)*\s*,?\s*\]\)$'
+fix: '::delta_kernel::expressions::col!($$$NAMES)'

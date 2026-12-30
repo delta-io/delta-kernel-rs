@@ -1,0 +1,21 @@
+id: named-test-column
+language: Rust
+severity: hint
+message: Use get_column! in Arrow tests when the messages only identify the column and type.
+note: Confirm both messages describe only the requested column and test_utils is available.
+files: ['{acceptance,default-engine,delta-kernel-unity-catalog,ffi,kernel}/{src,tests}/**/*.rs']
+rule:
+  matches: test-code
+  any:
+    - pattern: >-
+        $SRC.column_by_name($NAME).unwrap_or_else(|| panic!($MISSING))
+        .as_any().downcast_ref::<$TYPE>().unwrap_or_else(|| panic!($WRONG))
+    - pattern: '$SRC.column_by_name($NAME).expect($MISS).as_any().downcast_ref::<$TYPE>().expect($BAD)'
+  not: {regex: '//|/\*'}
+constraints:
+  NAME: {any: [{kind: identifier}, {kind: string_literal}]}
+  MISSING: {regex: '^"((batch|struct) should have (column|field) ''\{\w+\}''|field ''\{\w+\}'' not found)"$'}
+  WRONG: {regex: '^"(field|column) ''\{\w+\}'' (is not|should be) an? \w+Array"$'}
+  MISS: {regex: '^"(column \w+|\w+ column|should have ''\w+'')"$'}
+  BAD: {regex: '(?i)^"\w+ (is|should be) (an? )?(u?int\d*|bool(ean)?|string|struct|map|list)"$'}
+fix: 'test_utils::get_column!($SRC, $NAME, $TYPE)'

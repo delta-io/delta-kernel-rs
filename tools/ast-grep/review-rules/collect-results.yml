@@ -1,0 +1,30 @@
+id: collect-results
+language: Rust
+severity: hint
+message: Collect a fresh vector from an iterable of Results.
+note: Requires itertools, no later mutation or use of the output by the iterable, and equivalent error and drop behavior.
+rule:
+  kind: expression_statement
+  has:
+    pattern: 'for $ITEM in $ITER { $OUT.push($ITEM?); }'
+  not: {regex: '//|/\*'}
+  follows: {matches: fresh}
+constraints:
+  ITEM: {kind: identifier}
+  OUT: {kind: identifier}
+utils:
+  fresh:
+    pattern: $DECL
+    any:
+      - pattern: 'let mut $OUT = Vec::new();'
+      - pattern: 'let mut $OUT: Vec<$T> = Vec::new();'
+    not:
+      any:
+        - regex: '//|/\*'
+        - follows: {kind: attribute_item}
+transform:
+  BINDING: {replace: {source: $DECL, replace: '(?s)^let\s+mut\s+(.+?)\s*=\s*Vec.*$', by: '$1'}}
+fix:
+  template: 'let $BINDING = ::itertools::process_results($ITER, |it| it.collect::<Vec<_>>())?;'
+  # Native snapshots show only the loop replacement. The scanner also removes the declaration.
+  expandStart: {matches: fresh}

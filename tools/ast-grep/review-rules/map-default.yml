@@ -1,0 +1,11 @@
+id: map-default
+language: Rust
+severity: hint
+message: Consider map_or if the default can be evaluated first and the chain fits on one line.
+rule:
+  pattern: '$OPT.map($F).unwrap_or($DEFAULT)'
+  regex: '^[^\n]+(?:\n\s*\.map[^\n]+)?\n\s*\.unwrap_or'
+  not: {regex: '//|/\*'}
+constraints:
+  DEFAULT: {regex: '^(?:\d+|"[^"]*"|(?:\w+::)*[A-Z_]+)$'}
+fix: '$OPT.map_or($DEFAULT, $F)'

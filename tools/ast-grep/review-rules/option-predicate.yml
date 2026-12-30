@@ -1,0 +1,11 @@
+id: option-predicate
+language: Rust
+severity: hint
+message: Use is_some_and or is_none_or for Option, or map_or for Result.
+rule:
+  pattern: '$OPT.map($PRED).unwrap_or($BOOL)'
+  not: {regex: '//|/\*'}
+constraints:
+  BOOL: {kind: boolean_literal}
+note: Use this map_or fix for Result. For Option prefer is_some_and (false) or is_none_or (true).
+fix: '$OPT.map_or($BOOL, $PRED)'

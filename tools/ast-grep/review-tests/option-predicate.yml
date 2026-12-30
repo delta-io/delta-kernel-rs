@@ -1,0 +1,6 @@
+id: option-predicate
+valid:
+  - 'value.map(check).unwrap_or(fallback())'
+invalid:
+  - 'value.map(check).unwrap_or(false)'
+  - 'value.map(check).unwrap_or(true)'

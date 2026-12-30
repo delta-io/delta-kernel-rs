@@ -1,0 +1,16 @@
+id: return-tuple
+language: Rust
+severity: hint
+message: Check whether coercion can replace the cast or naming a computed element shortens the return.
+rule:
+  pattern: 'Ok($TUPLE)'
+  regex: '\n'
+constraints:
+  TUPLE:
+    kind: tuple_expression
+    all:
+      - has: {kind: identifier}
+      - any:
+          - has: {kind: type_cast_expression}
+          - pattern: '($FIRST, $SECOND)'
+            has: {kind: call_expression}

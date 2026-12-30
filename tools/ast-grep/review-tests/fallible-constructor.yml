@@ -1,0 +1,7 @@
+id: fallible-constructor
+valid:
+  - 'impl T { pub fn new() -> Result<Self> { Ok(T) } }'
+  - 'impl T { #[internal_api] pub(crate) fn new() -> Result<Self> { Ok(T) } }'
+  - 'impl Make for T { fn new() -> Result<Self> { Ok(T) } }'
+invalid:
+  - 'impl T { pub(crate) fn new() -> KernelResult<Self> { Ok(T) } }'

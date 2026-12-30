@@ -1,0 +1,29 @@
+id: split-test-column
+language: Rust
+severity: hint
+message: Use get_column! when a test immediately shadows the required column with its downcast.
+files: ['{acceptance,default-engine,delta-kernel-unity-catalog,ffi,kernel}/{src,tests}/**/*.rs']
+rule:
+  matches: test-code
+  any:
+    - pattern: 'let $ID = $ID.as_any().downcast_ref::<$TYPE>().unwrap();'
+    - pattern: 'let $ID = $ID.as_any().downcast_ref::<$TYPE>().expect($BAD);'
+  not: {regex: '//|/\*'}
+  follows: {matches: lookup}
+utils:
+  lookup:
+    any:
+      - pattern: 'let $ID = $SRC.column_by_name($NAME).unwrap();'
+      - pattern: 'let $ID = $SRC.column_by_name($NAME).expect($MISS);'
+    not:
+      any:
+        - regex: '//|/\*'
+        - follows: {kind: attribute_item}
+constraints:
+  NAME: {any: [{kind: identifier}, {kind: string_literal}]}
+  ID: {kind: identifier}
+  MISS: {regex: '^"(missing |struct )?column"$'}
+  BAD: {regex: '^"(int|struct|string|boolean|map|list)( column)?"$'}
+fix:
+  template: 'let $ID = test_utils::get_column!($SRC, $NAME, $TYPE);'
+  expandStart: {matches: lookup}

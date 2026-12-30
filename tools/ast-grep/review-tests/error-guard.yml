@@ -1,0 +1,12 @@
+id: error-guard
+valid:
+  - 'if ready { run(); } else { recover(); }'
+  - 'if ready { Ok(x) } else { Err(error) }'
+  - 'if x { a(); } else if y { b(); } else { return Err(error); }'
+invalid:
+  - 'if ready { run(); } else { return Err(error); }'
+  - |
+    if ready {
+        check()?;
+        Ok(x)
+    } else { Err(error) }
