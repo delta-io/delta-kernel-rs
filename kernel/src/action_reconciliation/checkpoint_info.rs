@@ -192,9 +192,8 @@ fn derived_last_checkpoint(
                 .and_then(|value| value.parse::<i64>().ok())
                 .filter(|count| *count >= 0)
         });
-    // Existing _last_checkpoint readers interpret v2Checkpoint as UUID-named identity.
-    // Classic-named checkpoints can still contain V2 actions and reference sidecars.
-    // Identity fields come from the selected root, not the hint.
+    // Only UUID roots can carry reusable action lists in a portable replay hint. A classic
+    // root can be replaced at the same path, even when its stored hint includes V2 details.
     let v2_checkpoint = if matches!(root.file_type, LogPathFileType::UuidCheckpoint) {
         Some(LastCheckpointV2 {
             path: root.filename.clone(),

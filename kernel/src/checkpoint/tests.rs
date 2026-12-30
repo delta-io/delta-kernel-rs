@@ -22,17 +22,16 @@ use crate::arrow::array::{
 };
 use crate::arrow::datatypes::{DataType, Field, Schema};
 use crate::checkpoint::{
-    CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointWriter, LastCheckpointHintStats,
-    create_last_checkpoint_data,
+    CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointSpec, CheckpointWriter, LastCheckpointHintStats,
+    V2CheckpointConfig, create_last_checkpoint_data,
 };
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::SyncEngine;
 use crate::engine::{CountingEngine, DelegatingEngine};
-use crate::last_checkpoint_hint::LastCheckpointHint;
+use crate::last_checkpoint_hint::{LastCheckpointHint, LastCheckpointV2};
 use crate::log_replay::HasSelectionVector;
+use crate::metrics::{CheckpointHintOutcome, MetricEvent};
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
@@ -40,7 +39,9 @@ use crate::schema::{DataType as KernelDataType, StructField, schema_ref};
 use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
-use crate::unit_test_utils::{Action, string_array_to_engine_data};
+use crate::unit_test_utils::{
+    Action, CapturingReporter, install_thread_local_metrics_reporter, string_array_to_engine_data,
+};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::{
     adaptive_metadata_table_configuration, test_schema_flat_with_column_mapping,
@@ -915,23 +916,15 @@ async fn last_checkpoint_hint_omits_oversized_lists_independently(
 
     // WHEN: Each add batch produces one sidecar.
     let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
-    let writer = snapshot.create_checkpoint_writer(&engine)?;
-    let checkpoint_info = writer.write_v2_checkpoint_with_sidecars(
-        &engine,
-        1, /* file_actions_per_sidecar_hint */
-        Default::default(),
-    )?;
-    writer.write_last_checkpoint(
-        &engine,
-        &checkpoint_info.last_checkpoint_stats,
-        checkpoint_info.v2_checkpoint,
-    )?;
+    let checkpoint_spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+        file_actions_per_sidecar_hint: Some(1),
+    });
+    snapshot.checkpoint(&engine, Some(&checkpoint_spec))?;
 
     // THEN: Oversized fields disappear entirely while the totals still include every action.
     let hint_json = read_last_checkpoint_file(&store).await?;
     assert_eq!(hint_json["size"], num_non_file_actions + 2 * num_sidecars);
     let v2_checkpoint = &hint_json["v2Checkpoint"];
-    assert_eq!(v2_checkpoint["sizeInBytes"], checkpoint_info.file_meta.size);
     for (field_name, num_entries) in [
         ("sidecarFiles", num_sidecars),
         ("nonFileActions", num_non_file_actions),
@@ -944,6 +937,53 @@ async fn last_checkpoint_hint_omits_oversized_lists_independently(
             "{field_name}"
         );
     }
+
+    // Reloading uses the totals but replay must still read the classic checkpoint root.
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let reloaded_snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
+    let segment = reloaded_snapshot.log_segment();
+    let last_checkpoint_hint = segment.checkpoint_hint().unwrap();
+    assert_eq!(last_checkpoint_hint.size, hint_json["size"]);
+    assert_eq!(
+        last_checkpoint_hint.num_of_add_files,
+        Some(num_sidecars as i64)
+    );
+    assert_eq!(
+        last_checkpoint_hint.size_in_bytes,
+        hint_json["sizeInBytes"].as_i64()
+    );
+    assert!(segment.checkpoint_hint_sidecars().is_none());
+    assert!(segment.checkpoint_hint_sidecar_file_schema().is_none());
+    assert!(reporter.events().iter().any(|event| matches!(
+        event,
+        MetricEvent::SnapshotBuildSuccess(build)
+            if build.checkpoint_hint_outcome == CheckpointHintOutcome::UsedHint
+    )));
+    Ok(())
+}
+
+#[test]
+fn last_checkpoint_hint_rejects_missing_root_actions() -> KernelResult<()> {
+    assert_eq!(LastCheckpointV2::collect_sidecars(None)?, Some(vec![]));
+    let empty_row = SyncEngine::new().json_handler().parse_json(
+        string_array_to_engine_data(StringArray::from(vec!["{}"])),
+        CHECKPOINT_ACTIONS_SCHEMA_V2.clone(),
+    )?;
+    let error = LastCheckpointV2::collect_sidecars(Some(empty_row.as_ref())).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("missing sidecar path in checkpoint root")
+    );
+    let checkpoint_metadata = CheckpointMetadata::new(0, None /* tags */);
+    let error =
+        LastCheckpointV2::collect_non_file_actions(&[empty_row], &checkpoint_metadata).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unrecognized non-file checkpoint action")
+    );
     Ok(())
 }
 
@@ -977,9 +1017,9 @@ fn last_checkpoint_hint_preserves_null_map_handling() -> KernelResult<()> {
     )?;
 
     // WHEN: The writer collects the root's non-file actions.
-    let checkpoint_metadata = CheckpointMetadata::new(0, None);
+    let checkpoint_metadata = CheckpointMetadata::new(0, None /* tags */);
     let non_file_actions =
-        LastCheckpointHint::collect_non_file_actions(&[metadata_batch], &checkpoint_metadata)?
+        LastCheckpointV2::collect_non_file_actions(&[metadata_batch], &checkpoint_metadata)?
             .unwrap();
 
     // THEN: The hint uses the same map defaults and null handling as metadata replay.

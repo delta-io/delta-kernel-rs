@@ -508,7 +508,7 @@ impl CheckpointWriter {
         engine: &dyn Engine,
         last_checkpoint_stats: &LastCheckpointHintStats,
     ) -> KernelResult<()> {
-        self.write_last_checkpoint(engine, last_checkpoint_stats, None)?;
+        self.write_last_checkpoint(engine, last_checkpoint_stats, None /* v2_checkpoint */)?;
         Ok(())
     }
 
@@ -545,10 +545,17 @@ impl CheckpointWriter {
             None, /* tags */
             v2_checkpoint,
         )?;
+        // The flat JSON handler schema cannot represent nested V2 actions. Keep its existing
+        // field set for V1 and inline V2 checkpoints.
         if last_checkpoint_hint.v2_checkpoint.is_some() {
+            let serialized_hint = serde_json::to_vec(&last_checkpoint_hint).map_err(|error| {
+                KernelError::checkpoint_write(format!(
+                    "Failed to serialize _last_checkpoint: {error}"
+                ))
+            })?;
             engine.storage_handler().put(
                 &last_checkpoint_path,
-                serde_json::to_vec(&last_checkpoint_hint)?.into(),
+                serialized_hint.into(),
                 true, /* overwrite */
             )?;
         } else {
@@ -564,7 +571,7 @@ impl CheckpointWriter {
             engine.json_handler().write_json_file(
                 &last_checkpoint_path,
                 Box::new(std::iter::once(Ok(last_checkpoint_batch))),
-                true,
+                true, /* overwrite */
             )?;
         }
         Ok(Some(last_checkpoint_hint))
@@ -805,7 +812,9 @@ impl CheckpointWriter {
             sidecar_sizes_sum,
             sidecar_schema_tag(&sidecar_file_schema)?,
         )?;
-        let non_file_actions = LastCheckpointHint::collect_non_file_actions(
+        // Oversized lists are optional. A malformed row in the root we are about to write
+        // is a checkpoint error, so propagate failures while decoding these batches.
+        let non_file_actions = LastCheckpointV2::collect_non_file_actions(
             &non_file_action_batches,
             &checkpoint_metadata,
         )?;
@@ -818,7 +827,7 @@ impl CheckpointWriter {
         // <size>, modificationTime: <time>, tags: null }`, with all other action columns
         // left null.
         let sidecar_batch = create_sidecar_action_batch(engine, &output_schema, &sidecar_metadata)?;
-        let sidecar_files = LastCheckpointHint::collect_sidecars(sidecar_batch.as_deref())?;
+        let sidecar_files = LastCheckpointV2::collect_sidecars(sidecar_batch.as_deref())?;
 
         // Write main checkpoint file: non-file actions + sidecar references
         let checkpoint_root_path = ParsedLogPath::new_classic_parquet_checkpoint(

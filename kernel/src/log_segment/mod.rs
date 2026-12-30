@@ -2367,7 +2367,7 @@ impl LogSegment {
             checkpoint_version,
             log_root,
             last_checkpoint_metadata: last_checkpoint_metadata.map(|last_checkpoint_hint| {
-                last_checkpoint_hint.for_snapshot(&listed_files.checkpoint_parts)
+                last_checkpoint_hint.drop_classic_action_lists(&listed_files.checkpoint_parts)
             }),
             listed: std::mem::take(listed_files),
         };

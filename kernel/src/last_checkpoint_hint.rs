@@ -21,7 +21,7 @@ use crate::actions::{
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::metrics::events::LAST_CHECKPOINT_READ_SPAN;
 use crate::metrics::{LastCheckpointReadOutcome, SnapshotLoadMetricContext};
-use crate::path::{CheckpointInstance, LogPathFileType, ParsedLogPath};
+use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, ToSchema, schema};
 use crate::{EngineData, FileMeta, KernelError, KernelResult, StorageHandler, Version};
 
@@ -63,7 +63,7 @@ pub(crate) struct LastCheckpointHint {
     pub(crate) checksum: Option<String>,
     /// Additional metadata about the last checkpoint.
     pub(crate) tags: Option<HashMap<String, String>>,
-    /// Identifies the V2 checkpoint file, which may have a classic or UUID-based name.
+    /// Optional V2 checkpoint details for a classic or UUID-based filename. Absent for V1.
     pub(crate) v2_checkpoint: Option<LastCheckpointV2>,
 
     /// The checkpoint format the writer recorded in `_last_checkpoint`.
@@ -168,6 +168,7 @@ pub(crate) struct AmtCheckpoint {
 ///
 /// Carries the V2 checkpoint file's identity and metadata plus the actions a reader would otherwise
 /// read from the checkpoint itself, including sidecar references and non-file actions.
+/// A snapshot drops both lists for a matching classic root because the file can be replaced.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(Default))]
 #[serde(rename_all = "camelCase")]
@@ -279,48 +280,6 @@ impl LastCheckpointHint {
         self.v2_checkpoint.as_ref()
     }
 
-    pub(crate) fn collect_sidecars(
-        sidecar_batch: Option<&dyn EngineData>,
-    ) -> KernelResult<Option<Vec<Sidecar>>> {
-        let Some(sidecar_batch) = sidecar_batch else {
-            return Ok(Some(Vec::new()));
-        };
-        if sidecar_batch.len() > LAST_CHECKPOINT_SIDECARS_THRESHOLD {
-            return Ok(None);
-        }
-        let mut sidecar_visitor = SidecarVisitor::default();
-        sidecar_visitor.visit_rows_of(sidecar_batch)?;
-        if sidecar_visitor.sidecars.len() != sidecar_batch.len() {
-            return Err(KernelError::internal_error(
-                "missing sidecar path in checkpoint root",
-            ));
-        }
-        Ok(Some(sidecar_visitor.sidecars))
-    }
-
-    pub(crate) fn collect_non_file_actions(
-        non_file_action_batches: &[Box<dyn EngineData>],
-        checkpoint_metadata: &CheckpointMetadata,
-    ) -> KernelResult<Option<Vec<HintAction>>> {
-        // Count the final checkpointMetadata row before materializing any of the buffered batches.
-        let num_non_file_actions = non_file_action_batches
-            .iter()
-            .fold(1usize, |total, batch| total.saturating_add(batch.len()));
-        if num_non_file_actions > LAST_CHECKPOINT_NON_FILE_ACTIONS_THRESHOLD {
-            return Ok(None);
-        }
-        let mut non_file_action_visitor = NonFileActionVisitor {
-            actions: Vec::with_capacity(num_non_file_actions),
-        };
-        for batch in non_file_action_batches {
-            non_file_action_visitor.visit_rows_of(batch.as_ref())?;
-        }
-        non_file_action_visitor
-            .actions
-            .push(HintAction::CheckpointMetadata(checkpoint_metadata.clone()));
-        Ok(Some(non_file_action_visitor.actions))
-    }
-
     /// Reconstructs a checkpoint hint from its serialized fields, dropping oversized sidecar and
     /// non-file-action arrays so the retained hint is always bounded.
     ///
@@ -373,9 +332,9 @@ impl LastCheckpointHint {
             .map(|amt| amt.manifest_commit_version)
     }
 
-    /// Classic checkpoints can be replaced at the same path. Replay cannot trust their
-    /// embedded actions, so avoid keeping a second copy of table metadata on the snapshot.
-    pub(crate) fn for_snapshot(mut self, checkpoint_parts: &[ParsedLogPath]) -> Self {
+    /// Drop both action lists before retaining a matching classic hint on a snapshot.
+    /// Another writer can replace the file at the same path, so replay must read the root.
+    pub(crate) fn drop_classic_action_lists(mut self, checkpoint_parts: &[ParsedLogPath]) -> Self {
         if let [checkpoint_root] = checkpoint_parts
             && checkpoint_root.file_type == LogPathFileType::ClassicCheckpoint
             && let Some(v2_checkpoint) = &mut self.v2_checkpoint
@@ -387,39 +346,45 @@ impl LastCheckpointHint {
         self
     }
 
-    /// Whether this hint describes the checkpoint a log segment selected, given that segment's
-    /// `checkpoint_parts`. Multiple checkpoints can share a version, so a matching version alone is
-    /// not enough: the hint's own identity must equal the selected checkpoint's.
-    ///
-    /// On a mismatch, callers read the checkpoint file itself instead of trusting the hint's
-    /// fields.
+    /// Match the selected checkpoint before using the hint's totals. A UUID identifies a
+    /// specific file. For a replaceable classic V2 root, also require its size and timestamp.
+    /// Even a match cannot establish that the embedded actions are safe for replay.
     pub(crate) fn applies_to(&self, checkpoint_parts: &[ParsedLogPath<FileMeta>]) -> bool {
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if self.amt_checkpoint.is_some() {
+            return false;
+        }
         let Some(selected) = checkpoint_parts.first() else {
             return false;
         };
-        self.version == selected.version
-            && CheckpointInstance::of(selected) == self.implied_instance()
-    }
-
-    /// The checkpoint identity this hint's fields describe, mirroring Delta-Spark's
-    /// `getFormatEnum`: an `amtCheckpoint` object means an AMT checkpoint, else a `v2Checkpoint`
-    /// object means uuid-named, else `parts` means multi-part, else classic-named. `None` for an
-    /// AMT checkpoint (it has no checkpoint file) or if `parts` overflows `u32`, so no checkpoint
-    /// can match it.
-    fn implied_instance(&self) -> Option<CheckpointInstance> {
-        #[cfg(feature = "adaptive-metadata-in-dev")]
-        if self.amt_checkpoint.is_some() {
-            return None;
+        if self.version != selected.version {
+            return false;
         }
-        Some(match (&self.v2_checkpoint, self.parts) {
-            (Some(v2), _) => CheckpointInstance::Uuid {
-                filename: v2.path.clone(),
-            },
-            (None, Some(parts)) => CheckpointInstance::MultiPart {
-                num_parts: parts.try_into().ok()?,
-            },
-            (None, None) => CheckpointInstance::Classic,
-        })
+        if let Some(v2_checkpoint) = &self.v2_checkpoint {
+            if checkpoint_parts.len() != 1
+                || self.parts.is_some()
+                || v2_checkpoint.path != selected.filename
+            {
+                return false;
+            }
+            return match selected.file_type {
+                LogPathFileType::UuidCheckpoint => true,
+                LogPathFileType::ClassicCheckpoint => {
+                    v2_checkpoint.modification_time == Some(selected.location.last_modified)
+                        && v2_checkpoint
+                            .size_in_bytes
+                            .is_some_and(|size| u64::try_from(size) == Ok(selected.location.size))
+                }
+                _ => false,
+            };
+        }
+        match selected.file_type {
+            LogPathFileType::ClassicCheckpoint => self.parts.is_none(),
+            LogPathFileType::MultiPartCheckpoint { num_parts, .. } => {
+                self.parts == Some(num_parts as usize)
+            }
+            _ => false,
+        }
     }
 
     /// Describes why this hint's `checkpointType`, `amtCheckpoint`, and `v2Checkpoint` fields
@@ -610,6 +575,50 @@ impl LastCheckpointV2 {
 }
 
 impl LastCheckpointV2 {
+    /// Returns an empty list when there are no sidecars and `None` above the list limit.
+    pub(crate) fn collect_sidecars(
+        sidecar_batch: Option<&dyn EngineData>,
+    ) -> KernelResult<Option<Vec<Sidecar>>> {
+        let Some(sidecar_batch) = sidecar_batch else {
+            return Ok(Some(Vec::new()));
+        };
+        if sidecar_batch.len() > LAST_CHECKPOINT_SIDECARS_THRESHOLD {
+            return Ok(None);
+        }
+        let mut sidecar_visitor = SidecarVisitor::default();
+        sidecar_visitor.visit_rows_of(sidecar_batch)?;
+        if sidecar_visitor.sidecars.len() != sidecar_batch.len() {
+            return Err(KernelError::internal_error(
+                "missing sidecar path in checkpoint root",
+            ));
+        }
+        Ok(Some(sidecar_visitor.sidecars))
+    }
+
+    /// Includes the final checkpointMetadata row. Returns `None` if the list exceeds the limit.
+    pub(crate) fn collect_non_file_actions(
+        non_file_action_batches: &[Box<dyn EngineData>],
+        checkpoint_metadata: &CheckpointMetadata,
+    ) -> KernelResult<Option<Vec<HintAction>>> {
+        // Count the final checkpointMetadata row before materializing any of the buffered batches.
+        let num_non_file_actions = non_file_action_batches
+            .iter()
+            .fold(1usize, |total, batch| total.saturating_add(batch.len()));
+        if num_non_file_actions > LAST_CHECKPOINT_NON_FILE_ACTIONS_THRESHOLD {
+            return Ok(None);
+        }
+        let mut non_file_action_visitor = NonFileActionVisitor {
+            actions: Vec::with_capacity(num_non_file_actions),
+        };
+        for batch in non_file_action_batches {
+            non_file_action_visitor.visit_rows_of(batch.as_ref())?;
+        }
+        non_file_action_visitor
+            .actions
+            .push(HintAction::CheckpointMetadata(checkpoint_metadata.clone()));
+        Ok(Some(non_file_action_visitor.actions))
+    }
+
     /// Reconstructs V2 checkpoint state from its serialized fields.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
@@ -863,7 +872,7 @@ mod tests {
         assert!(matches!(&actions[4], HintAction::CheckpointMetadata(c) if c.version == 5));
     }
 
-    /// A `_last_checkpoint` without a `v2Checkpoint` object (V1 / classic) parses to `None`.
+    /// A missing `v2Checkpoint` field parses to `None`.
     #[test]
     fn v2_checkpoint_absent_parses_to_none() {
         let json = br#"{"version": 5, "size": 10}"#;
@@ -1256,6 +1265,44 @@ mod tests {
         assert_eq!(hint, reparsed);
     }
 
+    #[rstest]
+    #[case::classic("00000000000000000001.checkpoint.parquet", true)]
+    #[case::uuid(
+        "00000000000000000001.checkpoint.11111111-1111-1111-1111-111111111111.parquet",
+        false
+    )]
+    #[case::multipart("00000000000000000001.checkpoint.0000000001.0000000001.parquet", false)]
+    fn only_matching_classic_roots_drop_action_lists(
+        #[case] filename: &str,
+        #[case] drop_lists: bool,
+    ) {
+        let root = create_log_path(&format!("memory:///_delta_log/{filename}"));
+        let last_checkpoint_hint = LastCheckpointHint {
+            version: 1,
+            v2_checkpoint: Some(LastCheckpointV2 {
+                path: filename.into(),
+                size_in_bytes: Some(0),
+                sidecar_files: Some(vec![]),
+                non_file_actions: Some(vec![]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let other = create_log_path("memory:///_delta_log/00000000000000000002.checkpoint.parquet");
+        for parts in [vec![], vec![other]] {
+            let retained = last_checkpoint_hint
+                .clone()
+                .drop_classic_action_lists(&parts);
+            assert_eq!(retained, last_checkpoint_hint);
+        }
+        let retained = last_checkpoint_hint.drop_classic_action_lists(&[root]);
+        let v2_checkpoint = retained.v2_checkpoint.unwrap();
+        assert_eq!(v2_checkpoint.path, filename);
+        assert_eq!(v2_checkpoint.size_in_bytes, Some(0));
+        assert_eq!(v2_checkpoint.sidecar_files.is_none(), drop_lists);
+        assert_eq!(v2_checkpoint.non_file_actions.is_none(), drop_lists);
+    }
+
     /// `applies_to` accepts the hint only for the checkpoint a segment actually selected: same
     /// version, and the identity the hint's fields imply must equal the selected checkpoint's.
     #[test]
@@ -1267,7 +1314,7 @@ mod tests {
             "00000000000000000001.checkpoint.11111111-1111-1111-1111-111111111111.parquet";
         let other = "00000000000000000001.checkpoint.22222222-2222-2222-2222-222222222222.parquet";
 
-        // V2 single-part: applies only when the version and the file name both match.
+        // UUID-named V2: applies only when the version and the file name both match.
         let v2 = LastCheckpointHint {
             version: 1,
             v2_checkpoint: Some(LastCheckpointV2 {
@@ -1306,6 +1353,20 @@ mod tests {
         };
         let classic = "00000000000000000001.checkpoint.parquet";
         assert!(v1_single.applies_to(&[part(classic)]));
+
+        // Replacing a classic V2 root can leave the same filename in the hint.
+        let mut classic_v2 = v2.clone();
+        let details = classic_v2.v2_checkpoint.as_mut().unwrap();
+        details.path = classic.into();
+        details.size_in_bytes = Some(0);
+        details.modification_time = Some(0);
+        assert!(classic_v2.applies_to(&[part(classic)]));
+        let mut replaced = part(classic);
+        replaced.location.size += 1;
+        assert!(!classic_v2.applies_to(&[replaced]));
+        let mut replaced = part(classic);
+        replaced.location.last_modified += 1;
+        assert!(!classic_v2.applies_to(&[replaced]));
 
         // Naming has to match, not just part count: a 1-of-1 multi-part and a uuid-named checkpoint
         // each hold one part too.
