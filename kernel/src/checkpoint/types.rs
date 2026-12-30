@@ -73,7 +73,7 @@ mod tests {
     #[cfg(feature = "declarative-plans")]
     use crate::Snapshot;
     #[cfg(feature = "declarative-plans")]
-    use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+    use crate::checkpoint::{CheckpointSpec, V2CheckpointOptions};
     #[cfg(feature = "declarative-plans")]
     use crate::engine::sync::SyncEngine;
     #[cfg(feature = "declarative-plans")]
@@ -235,10 +235,14 @@ mod tests {
         );
 
         // When Kernel writes a checkpoint, it already knows its specification.
-        let spec = sidecars.then_some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-            file_actions_per_sidecar_hint: Some(1),
-        }));
-        let (_, checkpointed) = snapshot.checkpoint(&engine, spec.as_ref()).unwrap();
+        let spec = if sidecars {
+            CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(
+                std::num::NonZeroUsize::new(1),
+            ))
+        } else {
+            CheckpointSpec::default()
+        };
+        let (_, checkpointed) = snapshot.checkpoint(&engine, &spec).unwrap();
         // Then the writer's type is available without checkpoint discovery.
         assert_eq!(
             checkpointed.reader().get_checkpoint_type(&no_io).unwrap(),
@@ -247,7 +251,7 @@ mod tests {
         assert!(checkpointed.cached_checkpoint_info().is_none());
 
         // When an incremental load selects a newer checkpoint.
-        updated.checkpoint(&engine, spec.as_ref()).unwrap();
+        updated.checkpoint(&engine, &spec).unwrap();
         let reloaded = Snapshot::builder_from(checkpointed).build(&engine).unwrap();
         // Then it starts with the new checkpoint's evidence and can resolve its type.
         assert_eq!(reloaded.log_segment().checkpoint_version, Some(3));
