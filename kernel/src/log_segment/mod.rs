@@ -877,6 +877,10 @@ impl LogSegment {
     /// The checkpoint must be at `end_version`. Kernel does not write multi-part checkpoints,
     /// so the checkpoint must be a single file (classic parquet or V2 UUID).
     ///
+    /// `Some(last_checkpoint_hint)` replaces the retained hint after dropping classic action
+    /// lists. Pass `None` when publication was skipped because the existing hint points to a
+    /// newer checkpoint. The segment keeps that hint so later writes cannot regress it.
+    ///
     /// If the existing `latest_crc_file` is older than the new checkpoint version, it is
     /// cleared to preserve the `LogSegmentFiles` invariant that `latest_crc_file.version >=
     /// checkpoint version`.
@@ -920,7 +924,6 @@ impl LogSegment {
             .listed
             .latest_crc_file
             .take_if(|crc| crc.version < checkpoint_version);
-        // If finalization skipped publication, keep the newer hint on the cloned segment.
         if let Some(last_checkpoint_hint) = last_checkpoint_hint {
             new_log_segment.last_checkpoint_metadata = Some(
                 last_checkpoint_hint

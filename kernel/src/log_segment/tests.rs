@@ -5510,7 +5510,8 @@ async fn test_try_new_with_checkpoint_rejects_invalid_path(
         ..Default::default()
     })
     .await;
-    let result = log_segment.try_new_with_checkpoint(create_log_path(path), None);
+    let result = log_segment
+        .try_new_with_checkpoint(create_log_path(path), None /* last_checkpoint_hint */);
     assert_result_error_with_message(result, expected_error);
 }
 
@@ -5546,7 +5547,10 @@ async fn test_try_new_with_checkpoint(
     assert!(!log_segment.listed.ascending_compaction_files.is_empty());
 
     let result = log_segment
-        .try_new_with_checkpoint(create_log_path(&ckpt_url), None)
+        .try_new_with_checkpoint(
+            create_log_path(&ckpt_url),
+            None, /* last_checkpoint_hint */
+        )
         .unwrap();
 
     assert_eq!(result.checkpoint_version, Some(CHECKPOINT_VERSION));

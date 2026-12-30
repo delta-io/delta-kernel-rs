@@ -2725,7 +2725,7 @@ mod tests {
                 create_log_path(
                     "memory:///publication/_delta_log/00000000000000000002.checkpoint.parquet",
                 ),
-                None,
+                None, /* last_checkpoint_hint */
             )
             .unwrap();
         let source = Arc::new(
