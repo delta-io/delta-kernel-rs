@@ -2836,6 +2836,7 @@ fn scan_builder_stats_output_schemas_returns_none_without_data_columns(
 #[case::id_column_mapping(Some("id"))]
 fn scan_builder_stats_output_schemas_respect_explicit_columns_and_partitions(
     #[case] column_mapping_mode: Option<&str>,
+    #[values("info.name", "INFO.Name")] stats_columns: &str,
 ) {
     let table_root = "memory:///expected-stats-schemas-explicit/";
     let store = Arc::new(InMemory::new());
@@ -2851,7 +2852,7 @@ fn scan_builder_stats_output_schemas_respect_explicit_columns_and_partitions(
     };
     let mut create_builder = create_table(table_root, schema, "DefaultEngine", true)
         .with_data_layout(DataLayout::partitioned(["part"]))
-        .with_table_properties([("delta.dataSkippingStatsColumns", "info.name")]);
+        .with_table_properties([("delta.dataSkippingStatsColumns", stats_columns)]);
     if let Some(mode) = column_mapping_mode {
         create_builder = create_builder.with_table_properties([("delta.columnMapping.mode", mode)]);
     }
