@@ -62,7 +62,8 @@ pub(crate) struct LastCheckpointHint {
     pub(crate) checksum: Option<String>,
     /// Additional metadata about the last checkpoint.
     pub(crate) tags: Option<HashMap<String, String>>,
-    /// Optional V2 checkpoint details for a classic or UUID-based filename. Absent for V1.
+    /// Writers may include V2 details for classic or UUID filenames. Replay accepts
+    /// a hint with this field only for a matching UUID filename. V1 omits it.
     pub(crate) v2_checkpoint: Option<LastCheckpointV2>,
 
     /// The checkpoint format the writer recorded in `_last_checkpoint`.
@@ -165,10 +166,9 @@ pub(crate) struct AmtCheckpoint {
 
 /// The `v2Checkpoint` object embedded in a `_last_checkpoint` hint for a V2 checkpoint.
 ///
-/// Carries the V2 checkpoint file's identity and metadata plus the actions a reader would otherwise
-/// read from the checkpoint itself, including sidecar references and non-file actions.
-/// For a classic filename the lists are informational. Replay reads the current checkpoint
-/// because another writer can replace the file at the same path.
+/// Stores the root identity, optional sidecar references and non-file actions. Replay
+/// interprets this object as a UUID identity. For a classic filename it ignores the
+/// entire hint, including the top-level totals, and reads the current checkpoint.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(Default))]
 #[serde(rename_all = "camelCase")]

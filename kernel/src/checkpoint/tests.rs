@@ -965,20 +965,24 @@ async fn last_checkpoint_hint_omits_oversized_lists_independently(
 
 #[test]
 fn last_checkpoint_hint_rejects_missing_root_actions() -> KernelResult<()> {
+    // GIVEN: A missing sidecar batch is valid, but a row with no action is malformed.
     assert_eq!(LastCheckpointV2::collect_sidecars(None)?, Some(vec![]));
     let empty_row = SyncEngine::new().json_handler().parse_json(
         string_array_to_engine_data(StringArray::from(vec!["{}"])),
         CHECKPOINT_ACTIONS_SCHEMA_V2.clone(),
     )?;
+    // WHEN: Each collector decodes the all-null row.
     let sidecars = LastCheckpointV2::collect_sidecars(Some(empty_row.as_ref()));
+    let checkpoint_metadata = CheckpointMetadata::new(0, None /* tags */);
+    let non_file_actions =
+        LastCheckpointV2::collect_non_file_actions(&[empty_row], &checkpoint_metadata);
+
+    // THEN: Both collectors report an internal error identifying the missing action.
     assert!(matches!(
         sidecars.as_ref().unwrap_err().without_backtrace(),
         KernelError::InternalError(_)
     ));
     assert_result_error_with_message(sidecars, "missing sidecar path in checkpoint root");
-    let checkpoint_metadata = CheckpointMetadata::new(0, None /* tags */);
-    let non_file_actions =
-        LastCheckpointV2::collect_non_file_actions(&[empty_row], &checkpoint_metadata);
     assert!(matches!(
         non_file_actions.as_ref().unwrap_err().without_backtrace(),
         KernelError::InternalError(_)
