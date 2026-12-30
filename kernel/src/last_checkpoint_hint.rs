@@ -445,30 +445,6 @@ impl LastCheckpointHint {
             .map(|amt| amt.manifest_commit_version)
     }
 
-    /// A matching classic V2 hint is useful for estimates even though replay requires
-    /// the stronger identity check in `applies_to`.
-    pub(crate) fn matches_for_scheduling(&self, checkpoint_parts: &[ParsedLogPath]) -> bool {
-        let Some(v2_checkpoint) = &self.v2_checkpoint else {
-            return self.applies_to(checkpoint_parts);
-        };
-        let [checkpoint_root] = checkpoint_parts else {
-            return false;
-        };
-        self.version == checkpoint_root.version
-            && self.parts.is_none()
-            && v2_checkpoint.path == checkpoint_root.filename
-            && v2_checkpoint
-                .size_in_bytes
-                .is_none_or(|size| u64::try_from(size) == Ok(checkpoint_root.location.size))
-            && match checkpoint_root.file_type {
-                LogPathFileType::UuidCheckpoint => true,
-                LogPathFileType::ClassicCheckpoint => v2_checkpoint
-                    .modification_time
-                    .is_none_or(|modified| modified == checkpoint_root.location.last_modified),
-                _ => false,
-            }
-    }
-
     /// A classic root can be replaced at the same path. Replay cannot trust its embedded
     /// actions, so keep only their scheduling statistics on the snapshot.
     pub(crate) fn drop_classic_action_lists(mut self, checkpoint_parts: &[ParsedLogPath]) -> Self {
@@ -2025,8 +2001,7 @@ mod tests {
         v2_checkpoint.path = checkpoint_root.filename.clone();
         v2_checkpoint.modification_time = Some(checkpoint_root.location.last_modified);
         assert!(last_checkpoint_hint.applies_to(&checkpoint_parts));
-        assert!(last_checkpoint_hint.matches_for_scheduling(&checkpoint_parts));
-        assert!(!last_checkpoint_hint.matches_for_scheduling(&[]));
+        assert!(!last_checkpoint_hint.applies_to(&[]));
 
         // WHEN: The snapshot drops the lists that replay cannot trust.
         let retained_hint = last_checkpoint_hint
@@ -2055,7 +2030,7 @@ mod tests {
                 "size" => v2_checkpoint.size_in_bytes = Some(-1),
                 _ => v2_checkpoint.modification_time = Some(-1),
             }
-            assert!(!stale_hint.matches_for_scheduling(&checkpoint_parts));
+            assert!(!stale_hint.applies_to(&checkpoint_parts));
         }
     }
 }

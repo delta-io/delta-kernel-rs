@@ -823,12 +823,17 @@ impl Snapshot {
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn last_checkpoint_hint(&self) -> Option<&LastCheckpointHint> {
         let log_segment = self.log_segment();
-        log_segment
-            .last_checkpoint_metadata
-            .as_ref()
-            .filter(|last_checkpoint_hint| {
-                last_checkpoint_hint.matches_for_scheduling(&log_segment.listed.checkpoint_parts)
-            })
+        let last_checkpoint_hint = log_segment.checkpoint_hint()?;
+        // UUID filenames establish identity for replay, but a conflicting root size makes
+        // the hint's byte estimates unreliable.
+        if let Some(v2_checkpoint) = &last_checkpoint_hint.v2_checkpoint
+            && let Some(root_size) = v2_checkpoint.size_in_bytes
+            && let [root] = log_segment.listed.checkpoint_parts.as_slice()
+            && u64::try_from(root_size) != Ok(root.location.size)
+        {
+            return None;
+        }
+        Some(last_checkpoint_hint)
     }
 
     /// Returns the selected checkpoint's type when it is known without I/O: from completed
