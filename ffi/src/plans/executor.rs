@@ -2,61 +2,76 @@
 //! execution to happen outside of Rust).
 use std::sync::Arc;
 
-use delta_kernel::plans::PlanExecutorCapabilities;
 use delta_kernel::plans::proto::schema as proto_schema;
+use delta_kernel::plans::{Plan, PlanExecutorCapabilities, RelationRef};
 use delta_kernel::schema::StructType;
 use delta_kernel::{KernelError, KernelResult, Operation, ParquetFooter, PlanExecutor, PlanResult};
 use delta_kernel_ffi_macros::handle_descriptor;
 use prost::Message as _;
 
 use crate::error::EngineExecResult;
+use crate::handle::Handle;
 use crate::plans::iter::{FfiBytesIter, FfiEngineDataIter, FfiFileMetaIter};
 use crate::plans::result::{CParquetFooter, CPlanResult};
-use crate::{KernelBytesSlice, NullableCvoid, kernel_bytes_slice};
+use crate::{
+    ExclusiveRustString, KernelBytesSlice, KernelStringSlice, NullableCvoid, kernel_bytes_slice,
+    kernel_string_slice,
+};
 
 /// A shared (`Arc`-like) handle to an [`PlanExecutor`].
 #[handle_descriptor(target=dyn PlanExecutor, mutable=false)]
 pub struct SharedPlanExecutor;
 
-/// C callback, provided by the Engine, for executing an [`Operation`].
+/// Executes the protobuf-encoded [`Operation`] in `plan_proto` using the registered `context`.
 ///
-/// `context` - an opaque pointer, originally passed to
-/// [`get_plan_executor`](super::get_plan_executor).
-/// `plan_proto` - a byte slice containing the proto-serialized representation of an [`Operation`]
-/// `out` - an out pointer into which the engine writes the result.
-///
-/// Since the out result is written to caller (Kernel) provided memory, the kernel will also be
-/// responsible for freeing it. Kernel will pre-initialize the out pointer to
-/// [`EngineExecResult::Uninit`] before handing it to the engine upcall.
+/// Borrow `plan_proto` and `out` only for this call. Kernel initializes `out` to
+/// [`EngineExecResult::Uninit`] and takes ownership of the result written before return.
 pub type CExecuteOpFn = extern "C" fn(
     context: NullableCvoid,
     plan_proto: KernelBytesSlice,
     out: *mut EngineExecResult<CPlanResult>,
 );
 
+/// Executes the query in `plan_proto` and retains its result in the connector's relation store.
+///
+/// `name` is a debugging hint and may repeat. Choose a non-empty ID distinct from all other
+/// staged and retained relations in this store. Resolve the ID verbatim in later queries.
+/// On success, transfer an owned ID from [`allocate_kernel_string`](crate::allocate_kernel_string)
+/// to Kernel via [`EngineExecResult::Success`]. The connector keeps the underlying data.
+///
+/// Borrow `name`, `plan_proto` and `out` only for this call. The same lifetime and thread-safety
+/// requirements apply as for [`CExecuteOpFn`].
+pub type CRetainPlanFn = extern "C" fn(
+    context: NullableCvoid,
+    name: KernelStringSlice,
+    plan_proto: KernelBytesSlice,
+    out: *mut EngineExecResult<Handle<ExclusiveRustString>>,
+);
+
 /// A [`PlanExecutor`] implementation that forwards each [`Operation`] to a C callback.
 ///
-/// Constructed via [`get_plan_executor`](super::get_plan_executor), and released via
-/// [`free_plan_executor`](super::free_plan_executor) when not consumed by an engine.
+/// Use [`get_plan_executor_with_retention`](super::get_plan_executor_with_retention) for
+/// declarative commits that retain intermediate query results.
 pub struct FfiPlanExecutor {
     context: NullableCvoid,
     callback: CExecuteOpFn,
+    retain: Option<CRetainPlanFn>,
     capabilities: PlanExecutorCapabilities,
 }
 
 impl FfiPlanExecutor {
-    /// Construct an [`FfiPlanExecutor`] from a context pointer and C callback.
-    ///
-    /// The `context` pointer and `callback` must satisfy the thread-safety and lifetime
-    /// requirements documented on [`get_plan_executor`](super::get_plan_executor).
+    /// The context and callbacks must satisfy the thread-safety and lifetime requirements
+    /// of [`get_plan_executor`](super::get_plan_executor).
     pub(crate) fn new(
         context: NullableCvoid,
         callback: CExecuteOpFn,
+        retain: Option<CRetainPlanFn>,
         capabilities: PlanExecutorCapabilities,
     ) -> Self {
         Self {
             context,
             callback,
+            retain,
             capabilities,
         }
     }
@@ -71,22 +86,35 @@ impl PlanExecutor for FfiPlanExecutor {
         self.capabilities
     }
 
+    fn execute_and_retain(&self, name: &str, plan: Plan) -> KernelResult<RelationRef> {
+        let retain = self.retain.ok_or_else(|| {
+            KernelError::unsupported("This executor does not support retaining relations")
+        })?;
+        let schema = plan.schema.clone();
+        let bytes = Operation::QueryPlan(plan).to_proto_bytes();
+        let mut out = EngineExecResult::Uninit;
+        retain(
+            self.context,
+            kernel_string_slice!(name),
+            kernel_bytes_slice!(bytes),
+            &mut out,
+        );
+        let id = out.into_output("execute_and_retain")?;
+        // SAFETY: a successful callback transfers the string handle to Kernel exactly once.
+        let id = *unsafe { id.into_inner() };
+        if id.is_empty() {
+            return Err(KernelError::missing_data("retained relation ID"));
+        }
+        Ok(RelationRef::new(id, schema))
+    }
+
     fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
         let plan_proto_bytes = op.to_proto_bytes();
         let plan_proto_slice = kernel_bytes_slice!(plan_proto_bytes);
 
         let mut out = EngineExecResult::Uninit;
         (self.callback)(self.context, plan_proto_slice, &mut out);
-        let plan_result = match out {
-            EngineExecResult::Success(plan) => plan,
-            EngineExecResult::Failure(err) => return Err(err.into()),
-            EngineExecResult::Uninit => {
-                return Err(KernelError::internal_error(
-                    "FFI engine returned from execute_op upcall without writing the plan result",
-                ));
-            }
-        };
-        match plan_result {
+        match out.into_output("execute_op")? {
             CPlanResult::Unit => Ok(PlanResult::Unit),
             CPlanResult::Data(it) => Ok(PlanResult::Data(Box::new(FfiEngineDataIter::new(it)))),
             CPlanResult::FileMeta(it) => {
@@ -96,6 +124,18 @@ impl PlanExecutor for FfiPlanExecutor {
             CPlanResult::ParquetFooter(footer) => {
                 Ok(PlanResult::ParquetFooter(decode_parquet_footer(footer)?))
             }
+        }
+    }
+}
+
+impl<T> EngineExecResult<T> {
+    fn into_output(self, callback: &str) -> KernelResult<T> {
+        match self {
+            Self::Success(value) => Ok(value),
+            Self::Failure(err) => Err(err.into()),
+            Self::Uninit => Err(KernelError::internal_error(format!(
+                "FFI engine returned from {callback} upcall without writing the plan result"
+            ))),
         }
     }
 }
@@ -125,16 +165,17 @@ mod tests {
     use delta_kernel::plans::proto::{operation as proto, schema as proto_schema};
     use delta_kernel::schema::{DataType as KernelDataType, schema};
     use prost::Message;
+    use rstest::rstest;
     use url::Url;
 
     use super::*;
     use crate::error::{EngineExecError, FFIKernelError};
-    use crate::handle::Handle;
+    use crate::ffi_test_utils::{TEST_ERROR_ALLOCATORS, ok_or_panic};
     use crate::plans::iter::{CBytesIterator, CEngineDataIterator, CFileMetaIterator};
     use crate::plans::result::CParquetFooter;
     use crate::plans::{FfiPlanExecutorCapabilities, get_plan_executor};
     use crate::{
-        ExclusiveEngineData, ExclusiveRustString, OptionalValue, allocate_kernel_bytes,
+        ExclusiveEngineData, OptionalValue, allocate_kernel_bytes, allocate_kernel_string,
         kernel_bytes_slice,
     };
 
@@ -186,24 +227,23 @@ mod tests {
             .expect("Unit variant");
     }
 
-    /// A callback that writes an `EngineExecResult::Failure` must surface as the matching kernel
-    /// error, preserving the engine-supplied message.
+    fn callback_error() -> EngineExecError {
+        EngineExecError {
+            etype: FFIKernelError::UnsupportedError,
+            message: Box::new("kaboom".to_string()).into(),
+        }
+    }
+
+    extern "C" fn fail_execute_op(
+        _context: NullableCvoid,
+        _plan_proto: KernelBytesSlice,
+        out: *mut EngineExecResult<CPlanResult>,
+    ) {
+        unsafe { out.write(EngineExecResult::Failure(callback_error())) };
+    }
+
     #[test]
     fn execute_op_surfaces_engine_failure() {
-        extern "C" fn fail_execute_op(
-            _context: NullableCvoid,
-            _plan_proto: KernelBytesSlice,
-            out: *mut EngineExecResult<CPlanResult>,
-        ) {
-            // Mirror the engine downcalling `allocate_kernel_string` to build the message handle.
-            let message: Handle<ExclusiveRustString> = Box::new("kaboom".to_string()).into();
-            let err = EngineExecError {
-                etype: FFIKernelError::UnsupportedError,
-                message,
-            };
-            unsafe { out.write(EngineExecResult::Failure(err)) };
-        }
-
         let executor =
             unsafe { get_plan_executor(None, fail_execute_op, FfiPlanExecutorCapabilities::Full) };
         let plan_executor: Arc<dyn PlanExecutor> = unsafe { executor.into_inner() };
@@ -220,16 +260,15 @@ mod tests {
         );
     }
 
-    /// A callback that returns without writing the out pointer must surface as an internal error
+    extern "C" fn noop_execute_op(
+        _context: NullableCvoid,
+        _plan_proto: KernelBytesSlice,
+        _out: *mut EngineExecResult<CPlanResult>,
+    ) {
+    }
+
     #[test]
     fn execute_op_surfaces_uninitialized_out() {
-        extern "C" fn noop_execute_op(
-            _context: NullableCvoid,
-            _plan_proto: KernelBytesSlice,
-            _out: *mut EngineExecResult<CPlanResult>,
-        ) {
-        }
-
         let executor =
             unsafe { get_plan_executor(None, noop_execute_op, FfiPlanExecutorCapabilities::Full) };
         let plan_executor: Arc<dyn PlanExecutor> = unsafe { executor.into_inner() };
@@ -248,15 +287,15 @@ mod tests {
         );
     }
 
+    extern "C" fn empty_data_next(
+        _state: NullableCvoid,
+        out: *mut OptionalValue<EngineExecResult<Handle<ExclusiveEngineData>>>,
+    ) {
+        unsafe { out.write(OptionalValue::None) };
+    }
+
     #[test]
     fn execute_op_data_variant() {
-        extern "C" fn empty_data_next(
-            _state: NullableCvoid,
-            out: *mut OptionalValue<EngineExecResult<Handle<ExclusiveEngineData>>>,
-        ) {
-            unsafe { out.write(OptionalValue::None) };
-        }
-
         let iter = CEngineDataIterator {
             state: None,
             next: empty_data_next,
@@ -337,6 +376,129 @@ mod tests {
             matches!(err, KernelError::GenericError { .. }),
             "expected a proto decode error, got {err:?}"
         );
+    }
+
+    fn empty_query() -> KernelResult<Plan> {
+        let schema = Arc::new(schema! { nullable "id": INTEGER });
+        delta_kernel::PlanBuilder::values(schema, vec![])?.build()
+    }
+
+    extern "C" fn noop_retain(
+        _: NullableCvoid,
+        _: KernelStringSlice,
+        _: KernelBytesSlice,
+        _: *mut EngineExecResult<Handle<ExclusiveRustString>>,
+    ) {
+    }
+
+    extern "C" fn fail_retain(
+        _: NullableCvoid,
+        _: KernelStringSlice,
+        _: KernelBytesSlice,
+        out: *mut EngineExecResult<Handle<ExclusiveRustString>>,
+    ) {
+        unsafe { out.write(EngineExecResult::Failure(callback_error())) };
+    }
+
+    extern "C" fn empty_id(
+        _: NullableCvoid,
+        _: KernelStringSlice,
+        _: KernelBytesSlice,
+        out: *mut EngineExecResult<Handle<ExclusiveRustString>>,
+    ) {
+        unsafe { out.write(EngineExecResult::Success(Box::new(String::new()).into())) };
+    }
+
+    #[rstest]
+    #[case::missing_callback(
+        None,
+        FFIKernelError::UnsupportedError,
+        "does not support retaining relations"
+    )]
+    #[case::uninitialized(
+        Some(noop_retain as CRetainPlanFn),
+        FFIKernelError::InternalError,
+        "execute_and_retain"
+    )]
+    #[case::engine_failure(
+        Some(fail_retain as CRetainPlanFn),
+        FFIKernelError::UnsupportedError,
+        "kaboom"
+    )]
+    #[case::empty_id(
+        Some(empty_id as CRetainPlanFn),
+        FFIKernelError::MissingDataError,
+        "retained relation ID"
+    )]
+    fn retention_reports_callback_errors(
+        #[case] retain: Option<CRetainPlanFn>,
+        #[case] expected: FFIKernelError,
+        #[case] message: &str,
+    ) -> KernelResult<()> {
+        // GIVEN: the executor cannot return a valid relation ID.
+        let executor = FfiPlanExecutor::new(
+            None,
+            noop_execute_op,
+            retain,
+            PlanExecutorCapabilities::Full,
+        );
+        let plan = empty_query()?;
+
+        // WHEN: the transaction requests a retained relation.
+        let error = executor.execute_and_retain("commit", plan).unwrap_err();
+
+        // THEN: only an unwritten result is an internal error.
+        assert_eq!(FFIKernelError::from(&error), expected);
+        assert!(error.to_string().contains(message));
+        Ok(())
+    }
+
+    #[test]
+    fn retention_uses_connector_id_and_query_schema() -> KernelResult<()> {
+        extern "C" fn retain(
+            context: NullableCvoid,
+            name: KernelStringSlice,
+            plan: KernelBytesSlice,
+            out: *mut EngineExecResult<Handle<ExclusiveRustString>>,
+        ) {
+            // SAFETY: the test owns the cell. Kernel lends the input slices for this call.
+            let cell = unsafe { context.unwrap().cast::<Mutex<(String, Vec<u8>)>>().as_ref() };
+            let name = unsafe { name.try_to_string() }.unwrap();
+            let bytes = unsafe { std::slice::from_raw_parts(plan.ptr, plan.len) };
+            *cell.lock().unwrap() = (name, bytes.to_vec());
+            let opaque = "opaque/42";
+            let id = ok_or_panic(unsafe {
+                allocate_kernel_string(kernel_string_slice!(opaque), &TEST_ERROR_ALLOCATORS)
+            });
+            unsafe { out.write(EngineExecResult::Success(id)) };
+        }
+
+        // GIVEN: the connector chooses its own ID independently of the name.
+        let cell = Mutex::new((String::new(), Vec::<u8>::new()));
+        let context = Some(NonNull::from_ref(&cell).cast());
+        let executor = unsafe {
+            crate::plans::get_plan_executor_with_retention(
+                context,
+                noop_execute_op,
+                retain,
+                FfiPlanExecutorCapabilities::Full,
+            )
+            .into_inner()
+        };
+        let plan = empty_query()?;
+        let expected = Operation::QueryPlan(plan.clone()).to_proto_bytes();
+
+        // WHEN: Kernel retains a query.
+        let relation = executor.execute_and_retain("commitInfo", plan.clone())?;
+
+        // THEN: the plan and hint reach the connector and its ID is used verbatim.
+        assert_eq!(
+            cell.into_inner().unwrap(),
+            ("commitInfo".to_string(), expected)
+        );
+        assert_eq!(relation.id(), "opaque/42");
+        assert_eq!(relation.schema(), &plan.schema);
+        Ok(())
     }
 
     #[test]
