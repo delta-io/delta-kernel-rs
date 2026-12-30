@@ -102,6 +102,7 @@
 //! [`LastCheckpointHint`]: crate::last_checkpoint_hint::LastCheckpointHint
 //! [`Snapshot::checkpoint`]: crate::Snapshot::checkpoint
 //! [`Snapshot::create_checkpoint_writer`]: crate::Snapshot::create_checkpoint_writer
+use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use itertools::Itertools;
@@ -279,7 +280,7 @@ struct CheckpointSchemaContext {
     is_v2: bool,
 }
 
-/// Default value for [`V2CheckpointConfig::WithSidecar::file_actions_per_sidecar_hint`].
+/// Default value for [`SidecarOptions::file_actions_per_sidecar_hint`].
 /// It's the suggested upper bound of file actions (`add` and `remove`) per sidecar file when
 /// the caller does not provide an explicit hint.
 pub const DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT: usize = 50_000;
@@ -287,51 +288,85 @@ pub const DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT: usize = 50_000;
 /// Specifies the checkpoint format and behavior.
 #[derive(Debug)]
 pub enum CheckpointSpec {
-    /// Write a checkpoint following the V1 spec, the original checkpoint format, without
-    /// sidecar files or checkpoint metadata. See [V1 spec] for more details.
-    ///
-    /// [V1 spec]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#v1-spec
+    /// Write V2 only when the table supports `v2Checkpoint` and sets `delta.checkpointPolicy`
+    /// to `v2`. Otherwise write V1 and ignore the V2 options.
+    UseCheckpointPolicy(V2CheckpointOptions),
+    /// Write a classic V1 checkpoint even when the table policy selects V2.
+    /// This only affects the current write. The table properties and protocol stay unchanged.
     V1,
-    /// Write a checkpoint following the V2 spec, which allows putting file actions (`add`
-    /// and `remove`) in sidecar files. Requires the `v2Checkpoint` reader/writer feature.
-    /// See [V2 spec] and [`V2CheckpointConfig::WithSidecar`] for more details.
-    ///
-    /// [V2 spec]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#v2-spec
-    V2(V2CheckpointConfig),
 }
 
-/// Configuration for V2 checkpoints.
-///
-/// Note: "File actions" here means `add` and `remove` actions. "Non-file actions" means
-/// the rest (`protocol`, `metaData`, `txn`, etc.).
+impl Default for CheckpointSpec {
+    fn default() -> Self {
+        Self::UseCheckpointPolicy(V2CheckpointOptions::default())
+    }
+}
+
+/// Options for V2 output when the table policy selects V2.
+#[derive(Debug, Clone, Default)]
+pub struct V2CheckpointOptions {
+    /// Keep file actions inline by default. Set this to split them into Parquet sidecars.
+    pub sidecars: Option<SidecarOptions>,
+}
+
+impl V2CheckpointOptions {
+    /// Enable sidecars with a target number of file actions per sidecar.
+    /// Pass `None` for the [default target](DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT).
+    pub fn with_sidecars(file_actions_per_sidecar_hint: Option<NonZeroUsize>) -> Self {
+        Self {
+            sidecars: Some(SidecarOptions {
+                file_actions_per_sidecar_hint,
+            }),
+        }
+    }
+}
+
+/// Controls how the writer splits Add and Remove actions across Parquet files.
+#[derive(Debug, Clone, Default)]
+pub struct SidecarOptions {
+    /// Target file actions per sidecar. An indivisible batch can exceed this target.
+    /// `None` uses [the default](DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT) of 50,000.
+    pub file_actions_per_sidecar_hint: Option<NonZeroUsize>,
+}
+
+/// Feature-based format requests from the C API.
+#[cfg(feature = "internal-api")]
+#[doc(hidden)]
 #[derive(Debug)]
-pub enum V2CheckpointConfig {
-    /// Write a V2 checkpoint without sidecar files.
-    NoSidecar,
-    /// Write a V2 checkpoint with file actions split into [Sidecar Files]. A main
-    /// checkpoint file is written, with one `sidecar` action pointing to each sidecar file.
-    ///
-    /// # Benefits of Sidecars
-    /// - **Read parallelism**: readers can fetch sidecars in parallel.
-    /// - **Smaller main checkpoint**: callers that only need non-file actions (e.g. `protocol`,
-    ///   `metaData`) can skip the sidecars entirely.
-    ///
-    /// # Note
-    /// Sidecars add extra write cost (one parquet file per sidecar).
-    ///
-    /// [Sidecar Files]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#sidecar-files
-    WithSidecar {
-        /// Suggested number of file actions per sidecar file. When there are X file actions,
-        /// the number of sidecars will roughly be `X / file_actions_per_sidecar_hint`.
-        ///
-        /// This is a hint, not a strict limit, because file actions are stored in `EngineData`
-        /// batches that cannot be split. For example, if the hint is 99 but a single
-        /// `EngineData` batch contains 100 file actions, all 100 will be written to one sidecar.
-        ///
-        /// When `None`, kernel uses [`DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT`] (50,000) as the
-        /// default.
+pub enum LegacyCheckpointSpec {
+    V1,
+    V2NoSidecar,
+    V2WithSidecar {
         file_actions_per_sidecar_hint: Option<usize>,
     },
+}
+
+/// Validate C requests after the existing-checkpoint and standalone-write checks.
+#[cfg(feature = "internal-api")]
+pub(crate) fn legacy_sidecar_target(
+    spec: Option<&LegacyCheckpointSpec>,
+    v2_supported: bool,
+) -> KernelResult<Option<usize>> {
+    match spec {
+        Some(LegacyCheckpointSpec::V1) if v2_supported => Err(KernelError::unsupported(
+            "Kernel does not support writing V1 checkpoints when the table supports v2Checkpoint",
+        )),
+        None | Some(LegacyCheckpointSpec::V1) => Ok(None),
+        Some(_) if !v2_supported => Err(KernelError::checkpoint_write(
+            "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
+        )),
+        Some(LegacyCheckpointSpec::V2NoSidecar) => Ok(None),
+        Some(LegacyCheckpointSpec::V2WithSidecar {
+            file_actions_per_sidecar_hint,
+        }) => match file_actions_per_sidecar_hint {
+            Some(0) => Err(KernelError::checkpoint_write(
+                "file_actions_per_sidecar_hint must be greater than 0",
+            )),
+            target => Ok(Some(
+                target.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT),
+            )),
+        },
+    }
 }
 
 /// Schema of the `_last_checkpoint` file
@@ -404,6 +439,17 @@ impl RetentionCalculator for CheckpointWriter {
 impl CheckpointWriter {
     /// Creates a new [`CheckpointWriter`] for the given snapshot.
     pub(crate) fn try_new(snapshot: SnapshotRef, engine: &dyn Engine) -> Result<Self> {
+        let is_v2 = snapshot
+            .table_configuration()
+            .is_feature_supported(&TableFeature::V2Checkpoint);
+        Self::try_new_for_format(snapshot, engine, is_v2)
+    }
+
+    pub(crate) fn try_new_for_format(
+        snapshot: SnapshotRef,
+        engine: &dyn Engine,
+        is_v2: bool,
+    ) -> Result<Self> {
         snapshot
             .table_configuration()
             .ensure_read_write_supported()?;
@@ -414,7 +460,7 @@ impl CheckpointWriter {
         // create gaps in the version history, thereby breaking old readers.
         snapshot.log_segment().validate_published()?;
 
-        let schema_context = Self::checkpoint_schema_context(&snapshot, engine)?;
+        let schema_context = Self::checkpoint_schema_context(&snapshot, engine, is_v2)?;
         let read_schema = build_checkpoint_read_schema(
             &schema_context.checkpoint_base_schema,
             &schema_context.stats_schema,
@@ -617,8 +663,7 @@ impl CheckpointWriter {
         )
     }
 
-    /// Writes a checkpoint without sidecars, will automatically choose V1 or V2
-    /// based on the table features.
+    /// Writes the selected format with all file actions inline.
     pub(crate) fn write_checkpoint_without_sidecars(
         &self,
         engine: &dyn Engine,
@@ -931,12 +976,11 @@ impl CheckpointWriter {
     fn checkpoint_schema_context(
         snapshot: &SnapshotRef,
         engine: &dyn Engine,
+        is_v2: bool,
     ) -> KernelResult<CheckpointSchemaContext> {
         let tc = snapshot.table_configuration();
         let config = StatsTransformConfig::from_table_properties(snapshot.table_properties());
 
-        // Select schema based on V2 checkpoint support
-        let is_v2 = tc.is_feature_supported(&TableFeature::V2Checkpoint);
         let base_schema = if is_v2 {
             CHECKPOINT_ACTIONS_SCHEMA_V2.clone()
         } else {

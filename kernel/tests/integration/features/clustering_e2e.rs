@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use delta_kernel::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS};
 use delta_kernel::arrow::array::{ArrayRef, BooleanArray, Int32Array, new_null_array};
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::expressions::column_name;
@@ -119,7 +120,7 @@ async fn test_clustered_table_write_and_checkpoint(
     assert_eq!(total_rows, 5);
 
     // Checkpoint
-    snapshot.checkpoint(engine.as_ref(), None)?;
+    snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
 
     // Load fresh snapshot from checkpoint and verify everything survived
     let table_url = delta_kernel::try_parse_uri(&table_path)?;

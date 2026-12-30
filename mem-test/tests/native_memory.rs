@@ -4,7 +4,7 @@
 
 use std::io::Write;
 
-use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointOptions};
 use delta_kernel::engine::sync::SyncEngine;
 use delta_kernel::plans::ir::nodes::Operator;
 use delta_kernel::schema::{ArrayType, DataType, MapType, StructField, StructType, schema};
@@ -267,19 +267,18 @@ fn write_log(
             commit(0, 1000 /* files */)?;
             Snapshot::builder_for(root.clone())
                 .build(engine)?
-                .checkpoint(engine, Some(&CheckpointSpec::V1))?;
+                .checkpoint(engine, &CheckpointSpec::V1)?;
             for version in 1..=tail {
                 commit(version, 1 /* file */)?;
             }
         }
         V2 => {
             commit(0, 1 /* file */)?;
-            let spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-                file_actions_per_sidecar_hint: None,
-            });
+            let spec =
+                CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(None));
             Snapshot::builder_for(root.clone())
                 .build(engine)?
-                .checkpoint(engine, Some(&spec))?;
+                .checkpoint(engine, &spec)?;
             let sidecars = root.join("_delta_log/_sidecars/")?;
             let sidecar = storage
                 .list_from(&sidecars, /* end */ None)?

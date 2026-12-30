@@ -12,6 +12,7 @@ use delta_kernel::arrow::array::{
     TimestampMicrosecondArray,
 };
 use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
@@ -1165,7 +1166,7 @@ fn verify_and_checkpoint(
     let sorted = read_sorted(snapshot, engine.clone())?;
     assert_fn(&sorted);
 
-    snapshot.checkpoint(engine.as_ref(), None)?;
+    snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
     let reloaded = Snapshot::builder_for(snapshot.table_root()).build(engine.as_ref())?;
     let sorted = read_sorted(&reloaded, engine)?;
     assert_fn(&sorted);

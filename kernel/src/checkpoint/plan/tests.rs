@@ -219,7 +219,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
             Snapshot::builder_for(table.table_root())
                 .build(&engine)
                 .unwrap()
-                .checkpoint(&engine, Some(&spec))?;
+                .checkpoint(&engine, &spec)?;
         }
     }
     let snapshot = Snapshot::builder_for(table.table_root())

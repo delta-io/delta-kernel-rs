@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::commit_range::CommitRange;
 use delta_kernel::history_manager::{HistoryCommitType, first_version_after, latest_version_as_of};
 use delta_kernel::object_store::memory::InMemory;
@@ -342,7 +343,9 @@ async fn incremental_snapshot_skip_new_checkpoints_with_log_tail(
         .build(engine.as_ref())?;
     assert_eq!(initial_snapshot.version(), 1);
     if with_checkpoint {
-        initial_snapshot.clone().checkpoint(engine.as_ref(), None)?;
+        initial_snapshot
+            .clone()
+            .checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
         initial_snapshot = Snapshot::builder_for(table_root)
             .at_version(1)
             .with_max_catalog_version(2)
@@ -351,7 +354,7 @@ async fn incremental_snapshot_skip_new_checkpoints_with_log_tail(
             .at_version(2)
             .with_max_catalog_version(2)
             .build(engine.as_ref())?
-            .checkpoint(engine.as_ref(), None)?;
+            .checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
     }
 
     // Add a published version 3 that the staged catalog commit will supersede.

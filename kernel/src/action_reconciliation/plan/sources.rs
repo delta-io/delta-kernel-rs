@@ -151,7 +151,7 @@ mod tests {
     use crate::arrow::array::{BooleanArray, Int64Array, RecordBatch};
     use crate::arrow::compute::filter_record_batch;
     use crate::arrow::util::pretty::pretty_format_batches;
-    use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+    use crate::checkpoint::{CheckpointSpec, V2CheckpointOptions};
     use crate::committer::FileSystemCommitter;
     use crate::engine::arrow_data::EngineDataArrowExt as _;
     use crate::engine::sync::SyncEngine;
@@ -181,23 +181,19 @@ mod tests {
     fn checkpoint_actions_match_request(
         #[case] actions: ActionSet,
         #[case] names: &[&str],
-        #[values(
-            (CheckpointSpec::V1, false),
-            (CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-                file_actions_per_sidecar_hint: Some(1),
-            }), true),
-            (CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-                file_actions_per_sidecar_hint: Some(1),
-            }), false),
-        )]
-        checkpoint: (CheckpointSpec, bool),
+        #[values((false, false), (true, true), (true, false))] checkpoint: (bool, bool),
     ) -> crate::Result<()> {
         // Given: a checkpoint containing file actions, tombstones, and non-file actions.
-        let (spec, use_sidecar_hint) = checkpoint;
+        let (use_sidecars, use_sidecar_hint) = checkpoint;
         let mut features = FeatureSet::new().domain_metadata();
-        if matches!(spec, CheckpointSpec::V2(_)) {
+        let spec = if use_sidecars {
             features = features.v2_checkpoint();
-        }
+            CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(
+                std::num::NonZeroUsize::new(1),
+            ))
+        } else {
+            CheckpointSpec::default()
+        };
         let table = TestTableBuilder::new()
             .with_log_state(LogState::with_latest_version(1))
             .with_data(2, 10)
@@ -260,10 +256,10 @@ mod tests {
             names.len()
         );
 
-        let snapshot = snapshot.checkpoint(&engine, Some(&spec))?.1;
+        let snapshot = snapshot.checkpoint(&engine, &spec)?.1;
         let mut segment = snapshot.log_segment().clone();
         // V2 hints identify UUID-named manifests; Kernel's writer uses classic naming.
-        if matches!(spec, CheckpointSpec::V2(_)) {
+        if use_sidecars {
             let checkpoint = &mut segment.listed.checkpoint_parts[0];
             let path = ParsedLogPath::new_uuid_parquet_checkpoint(
                 snapshot.table_root(),

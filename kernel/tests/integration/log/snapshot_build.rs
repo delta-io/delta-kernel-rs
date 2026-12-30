@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use delta_kernel::arrow::array::{ArrayRef, Int32Array};
 use delta_kernel::arrow::util::pretty::pretty_format_batches;
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::commit_range::{CommitRange, DeltaAction};
 use delta_kernel::committer::{Committer, FileSystemCommitter};
 #[cfg(feature = "declarative-cdf-in-dev")]
@@ -432,7 +433,7 @@ async fn load_only_snapshot_rejects_metadata_reads_and_log_maintenance(
     );
     assert_result_error_with_message(snapshot.clone().log_compaction_writer(0, 1), &unsupported);
     assert_result_error_with_message(
-        snapshot.checkpoint(engine.as_ref(), None),
+        snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default()),
         &format!("{unsupported} for writes"),
     );
     assert_result_error_with_message(
@@ -531,7 +532,8 @@ async fn built_as_latest_is_inherited_by_derived_snapshots(
     assert_eq!(base.is_built_as_latest(), base_is_latest);
 
     // checkpoint and write_checksum inherit the base's flag.
-    let (ckpt_result, after_checkpoint) = base.checkpoint(engine.as_ref(), None)?;
+    let (ckpt_result, after_checkpoint) =
+        base.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
     assert_eq!(ckpt_result, CheckpointWriteResult::Written);
     assert_eq!(after_checkpoint.is_built_as_latest(), base_is_latest);
 

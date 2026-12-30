@@ -12,6 +12,7 @@ use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
 use delta_kernel::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
 };
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::{TryFromKernel, TryIntoArrow as _};
 use delta_kernel::expressions::{ColumnName, Scalar};
@@ -562,7 +563,7 @@ async fn v3_e2e_partitioned_writes_with_field_ids(
     Snapshot::builder_for(table_url.clone())
         .build(engine.as_ref())
         .unwrap()
-        .checkpoint(engine.as_ref(), None)
+        .checkpoint(engine.as_ref(), &CheckpointSpec::default())
         .unwrap();
     for commit_idx in 2..4_i32 {
         write_partitioned_data(&helper, &table_url, engine.clone(), commit_idx).await;
