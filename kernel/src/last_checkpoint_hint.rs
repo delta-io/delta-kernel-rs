@@ -21,7 +21,7 @@ use crate::actions::{
 use crate::engine_data::RowVisitor;
 use crate::metrics::events::LAST_CHECKPOINT_READ_SPAN;
 use crate::metrics::{LastCheckpointReadOutcome, SnapshotLoadMetricContext};
-use crate::path::{CheckpointInstance, ParsedLogPath};
+use crate::path::{CheckpointInstance, LogPathFileType, ParsedLogPath};
 use crate::schema::SchemaRef;
 use crate::{EngineData, FileMeta, KernelError, KernelResult, StorageHandler, Version};
 
@@ -423,6 +423,32 @@ impl LastCheckpointHint {
         self.amt_checkpoint
             .as_ref()
             .map(|amt| amt.manifest_commit_version)
+    }
+
+    /// Scheduling can use estimates from a classic V2 hint. Replay must still read the
+    /// current root because a replacement can have the same size and modification time.
+    pub(crate) fn matches_for_scheduling(&self, checkpoint_parts: &[ParsedLogPath]) -> bool {
+        let Some(v2_checkpoint) = &self.v2_checkpoint else {
+            return self.applies_to(checkpoint_parts);
+        };
+        let [root] = checkpoint_parts else {
+            return false;
+        };
+        if self.parts.is_some()
+            || self.version != root.version
+            || v2_checkpoint.path != root.filename
+        {
+            return false;
+        }
+        let size_matches = |size| u64::try_from(size) == Ok(root.location.size);
+        match root.file_type {
+            LogPathFileType::ClassicCheckpoint => {
+                v2_checkpoint.size_in_bytes.is_some_and(size_matches)
+                    && v2_checkpoint.modification_time == Some(root.location.last_modified)
+            }
+            LogPathFileType::UuidCheckpoint => v2_checkpoint.size_in_bytes.is_none_or(size_matches),
+            _ => false,
+        }
     }
 
     /// Whether this hint describes the checkpoint a log segment selected, given that segment's
@@ -1352,6 +1378,45 @@ mod tests {
         assert_eq!(amt.leaves.as_ref().expect("leaves present").len(), 2);
         let reparsed: LastCheckpointHint = serde_json::from_slice(&hint.to_json_bytes()).unwrap();
         assert_eq!(hint, reparsed);
+    }
+
+    #[rstest]
+    #[case::matching(Some(10), Some(20), true)]
+    #[case::missing_size(None, Some(20), false)]
+    #[case::missing_timestamp(Some(10), None, false)]
+    #[case::invalid_size(Some(-1), Some(20), false)]
+    #[case::different_size(Some(11), Some(20), false)]
+    #[case::different_timestamp(Some(10), Some(21), false)]
+    fn scheduling_requires_matching_classic_v2_root(
+        #[case] size_in_bytes: Option<i64>,
+        #[case] modification_time: Option<i64>,
+        #[case] matches: bool,
+    ) {
+        // GIVEN: An enriched hint for a classic checkpoint.
+        let mut root =
+            create_log_path("memory:///_delta_log/00000000000000000001.checkpoint.parquet");
+        root.location.size = 10;
+        root.location.last_modified = 20;
+        let mut last_checkpoint_hint = LastCheckpointHint {
+            version: 1,
+            v2_checkpoint: Some(LastCheckpointV2 {
+                path: root.filename.clone(),
+                size_in_bytes,
+                modification_time,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // WHEN: Replay and scheduling inspect the same checkpoint.
+        let parts = [root];
+        assert!(!last_checkpoint_hint.applies_to(&parts));
+        // THEN: Only scheduling can use the hint, and only with matching file metadata.
+        assert_eq!(last_checkpoint_hint.matches_for_scheduling(&parts), matches);
+        last_checkpoint_hint.version += 1;
+        assert!(!last_checkpoint_hint.matches_for_scheduling(&parts));
+        last_checkpoint_hint.version -= 1;
+        last_checkpoint_hint.parts = Some(1);
+        assert!(!last_checkpoint_hint.matches_for_scheduling(&parts));
     }
 
     /// `applies_to` accepts the hint only for the checkpoint a segment actually selected: same

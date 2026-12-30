@@ -144,21 +144,15 @@ impl<'a> SnapshotReader<'a> {
         self.read(engine, |snapshot, engine| {
             let segment = snapshot.log_segment();
             let checkpoint_parts = &segment.listed.checkpoint_parts;
-            let Some(selected_root) = checkpoint_parts.first() else {
+            if checkpoint_parts.is_empty() {
                 return Ok(None);
-            };
+            }
             let (last_checkpoint_hint, _) = LastCheckpointHint::read_hint(
                 engine.storage_handler().as_ref(),
                 &segment.log_root,
             )?;
-            Ok(last_checkpoint_hint.filter(|hint| {
-                // A UUID identifies the root, but a conflicting size invalidates its estimates.
-                hint.applies_to(checkpoint_parts)
-                    && hint
-                        .v2_checkpoint
-                        .as_ref()
-                        .and_then(|root| root.size_in_bytes)
-                        .is_none_or(|size| u64::try_from(size) == Ok(selected_root.location.size))
+            Ok(last_checkpoint_hint.filter(|last_checkpoint_hint| {
+                last_checkpoint_hint.matches_for_scheduling(checkpoint_parts)
             }))
         })
     }
