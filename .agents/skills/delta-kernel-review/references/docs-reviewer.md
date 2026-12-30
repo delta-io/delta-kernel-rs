@@ -73,7 +73,11 @@ README to a public Java call. A raw declaration in `DeltaKernelLib` alone cannot
    - Architecture docs
    - Any doc that references renamed/removed/changed items
 
-5. **Cross-reference consistency**: Ensure documentation is consistent across locations. If a concept is documented in multiple places, all instances should agree.
+5. **Check operation support changes**: Apply the operation support matrix maintenance policy in
+   `docs/user-guide/README.md#operation-support-matrix`.
+
+6. **Cross-reference consistency**: Check that documentation agrees across locations. If a concept
+   is documented in multiple places, all instances should agree.
 
 ## Project-Specific Style Rules (MUST enforce)
 
