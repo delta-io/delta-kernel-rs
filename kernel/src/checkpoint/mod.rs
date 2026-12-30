@@ -516,7 +516,7 @@ impl CheckpointWriter {
     pub(crate) fn write_last_checkpoint(
         self,
         engine: &dyn Engine,
-        stats: &LastCheckpointHintStats,
+        last_checkpoint_stats: &LastCheckpointHintStats,
         v2_checkpoint: Option<LastCheckpointV2>,
     ) -> KernelResult<Option<LastCheckpointHint>> {
         // Skip writing `_last_checkpoint` if the existing hint already points to a newer
@@ -533,40 +533,40 @@ impl CheckpointWriter {
             return Ok(None);
         }
 
-        let path = LastCheckpointHint::path(&self.snapshot.log_segment().log_root)?;
-        let hint = LastCheckpointHint::from_parts(
+        let last_checkpoint_path = LastCheckpointHint::path(&self.snapshot.log_segment().log_root)?;
+        let last_checkpoint_hint = LastCheckpointHint::from_parts(
             checkpoint_version,
-            stats.num_actions,
+            last_checkpoint_stats.num_actions,
             None, /* parts */
-            Some(stats.size_in_bytes),
-            Some(stats.num_of_add_files),
+            Some(last_checkpoint_stats.size_in_bytes),
+            Some(last_checkpoint_stats.num_of_add_files),
             None, /* checkpoint_schema */
             None, /* checksum */
             None, /* tags */
             v2_checkpoint,
         )?;
-        if hint.v2_checkpoint.is_some() {
+        if last_checkpoint_hint.v2_checkpoint.is_some() {
             engine.storage_handler().put(
-                &path,
-                serde_json::to_vec(&hint)?.into(),
+                &last_checkpoint_path,
+                serde_json::to_vec(&last_checkpoint_hint)?.into(),
                 true, /* overwrite */
             )?;
         } else {
-            let data = create_last_checkpoint_data(
+            let last_checkpoint_data = create_last_checkpoint_data(
                 engine,
                 self.version,
-                stats.num_actions,
-                stats.num_of_add_files,
-                stats.size_in_bytes,
+                last_checkpoint_stats.num_actions,
+                last_checkpoint_stats.num_of_add_files,
+                last_checkpoint_stats.size_in_bytes,
             )?;
-            let filtered_data = FilteredEngineData::with_all_rows_selected(data);
+            let hint_batch = FilteredEngineData::with_all_rows_selected(last_checkpoint_data);
             engine.json_handler().write_json_file(
-                &path,
-                Box::new(std::iter::once(Ok(filtered_data))),
+                &last_checkpoint_path,
+                Box::new(std::iter::once(Ok(hint_batch))),
                 true,
             )?;
         }
-        Ok(Some(hint))
+        Ok(Some(last_checkpoint_hint))
     }
 
     pub(crate) fn write_v2_checkpoint_with_sidecars(
@@ -808,9 +808,9 @@ impl CheckpointWriter {
             &non_file_action_batches,
             &checkpoint_metadata,
         )?;
-        let metadata =
+        let metadata_batch =
             Self::create_checkpoint_metadata_batch(engine, &output_schema, checkpoint_metadata)?;
-        non_file_action_batches.push(metadata.filtered_data.apply_selection_vector()?);
+        non_file_action_batches.push(metadata_batch.filtered_data.apply_selection_vector()?);
 
         // Create sidecar action rows for the main checkpoint file. Each row populates only
         // the `sidecar` column, e.g. `sidecar: { path: "<sidecar_filename>.parquet", sizeInBytes:
@@ -820,7 +820,7 @@ impl CheckpointWriter {
         let sidecar_files = LastCheckpointHint::collect_sidecars(sidecar_batch.as_deref())?;
 
         // Write main checkpoint file: non-file actions + sidecar references
-        let root = ParsedLogPath::new_classic_parquet_checkpoint(
+        let checkpoint_root_path = ParsedLogPath::new_classic_parquet_checkpoint(
             self.snapshot.table_root(),
             self.snapshot.version(),
         )?;
@@ -832,27 +832,28 @@ impl CheckpointWriter {
         );
         let main_size = metrics.write_parquet_file(
             engine.parquet_handler().as_ref(),
-            root.location.clone(),
+            checkpoint_root_path.location.clone(),
             main_data,
             false,
         )?;
 
-        let file_meta = verify_written_file(engine, &root.location, main_size, metrics)?;
-        let mut info = build_written_checkpoint_info(
+        let file_meta =
+            verify_written_file(engine, &checkpoint_root_path.location, main_size, metrics)?;
+        let mut checkpoint_info = build_written_checkpoint_info(
             file_meta,
             iter_state,
             sidecar_sizes_sum,
             sidecar_metadata.len() as u64,
-            metadata.actions_count,
+            metadata_batch.actions_count,
         )?;
-        info.v2_checkpoint = Some(LastCheckpointV2::from_parts(
-            root.filename,
-            Some(info.file_meta.size_as_i64()?),
-            Some(info.file_meta.last_modified),
+        checkpoint_info.v2_checkpoint = Some(LastCheckpointV2::from_parts(
+            checkpoint_root_path.filename,
+            Some(checkpoint_info.file_meta.size_as_i64()?),
+            Some(checkpoint_info.file_meta.last_modified),
             sidecar_files,
             non_file_actions,
         ));
-        Ok(info)
+        Ok(checkpoint_info)
     }
 
     /// Wraps the supplied [`CheckpointMetadata`] action in a single selected row using the

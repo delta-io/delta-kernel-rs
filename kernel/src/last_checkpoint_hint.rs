@@ -280,17 +280,17 @@ impl LastCheckpointHint {
     }
 
     pub(crate) fn collect_sidecars(
-        batch: Option<&dyn EngineData>,
+        sidecar_batch: Option<&dyn EngineData>,
     ) -> KernelResult<Option<Vec<Sidecar>>> {
-        let Some(batch) = batch else {
+        let Some(sidecar_batch) = sidecar_batch else {
             return Ok(Some(Vec::new()));
         };
-        if batch.len() > LAST_CHECKPOINT_SIDECARS_THRESHOLD {
+        if sidecar_batch.len() > LAST_CHECKPOINT_SIDECARS_THRESHOLD {
             return Ok(None);
         }
         let mut visitor = SidecarVisitor::default();
-        visitor.visit_rows_of(batch)?;
-        if visitor.sidecars.len() != batch.len() {
+        visitor.visit_rows_of(sidecar_batch)?;
+        if visitor.sidecars.len() != sidecar_batch.len() {
             return Err(KernelError::internal_error(
                 "missing sidecar path in checkpoint root",
             ));
@@ -299,20 +299,20 @@ impl LastCheckpointHint {
     }
 
     pub(crate) fn collect_non_file_actions(
-        batches: &[Box<dyn EngineData>],
+        non_file_action_batches: &[Box<dyn EngineData>],
         checkpoint_metadata: &CheckpointMetadata,
     ) -> KernelResult<Option<Vec<HintAction>>> {
         // Count the final checkpointMetadata row before materializing any of the buffered batches.
-        let count = batches
+        let num_non_file_actions = non_file_action_batches
             .iter()
-            .fold(1usize, |n, batch| n.saturating_add(batch.len()));
-        if count > LAST_CHECKPOINT_NON_FILE_ACTIONS_THRESHOLD {
+            .fold(1usize, |total, batch| total.saturating_add(batch.len()));
+        if num_non_file_actions > LAST_CHECKPOINT_NON_FILE_ACTIONS_THRESHOLD {
             return Ok(None);
         }
         let mut visitor = NonFileActionVisitor {
-            actions: Vec::with_capacity(count),
+            actions: Vec::with_capacity(num_non_file_actions),
         };
-        for batch in batches {
+        for batch in non_file_action_batches {
             visitor.visit_rows_of(batch.as_ref())?;
         }
         visitor
@@ -375,14 +375,14 @@ impl LastCheckpointHint {
 
     /// Classic checkpoints can be replaced at the same path. Replay cannot trust their
     /// embedded actions, so avoid keeping a second copy of table metadata on the snapshot.
-    pub(crate) fn for_snapshot(mut self, parts: &[ParsedLogPath]) -> Self {
-        if let [root] = parts
-            && root.file_type == LogPathFileType::ClassicCheckpoint
-            && let Some(v2) = &mut self.v2_checkpoint
-            && v2.path == root.filename
+    pub(crate) fn for_snapshot(mut self, checkpoint_parts: &[ParsedLogPath]) -> Self {
+        if let [checkpoint_root] = checkpoint_parts
+            && checkpoint_root.file_type == LogPathFileType::ClassicCheckpoint
+            && let Some(v2_checkpoint) = &mut self.v2_checkpoint
+            && v2_checkpoint.path == checkpoint_root.filename
         {
-            v2.sidecar_files = None;
-            v2.non_file_actions = None;
+            v2_checkpoint.sidecar_files = None;
+            v2_checkpoint.non_file_actions = None;
         }
         self
     }
@@ -656,19 +656,24 @@ impl RowVisitor for NonFileActionVisitor {
                 "wrong number of non-file action getters",
             ));
         }
-        let (protocol, rest) = getters.split_at(Protocol::leaf_columns().as_ref().0.len());
-        let (metadata, rest) = rest.split_at(Metadata::leaf_columns().as_ref().0.len());
-        let (txn, domain) = rest.split_at(SetTransaction::leaf_columns().as_ref().0.len());
+        let (protocol_getters, rest) = getters.split_at(Protocol::leaf_columns().as_ref().0.len());
+        let (metadata_getters, rest) = rest.split_at(Metadata::leaf_columns().as_ref().0.len());
+        let (txn_getters, domain_getters) =
+            rest.split_at(SetTransaction::leaf_columns().as_ref().0.len());
         for row in 0..row_count {
-            let action = if let Some(p) = visit_protocol_at(row, protocol)? {
-                HintAction::Protocol(p)
-            } else if let Some(m) = visit_metadata_at(row, metadata)? {
-                HintAction::Metadata(m)
-            } else if let Some(app_id) = txn[0].get_opt(row, "txn.appId")? {
-                HintAction::Txn(SetTransactionVisitor::visit_txn(row, app_id, txn)?)
-            } else if let Some(name) = domain[0].get_opt(row, "domainMetadata.domain")? {
+            let action = if let Some(protocol) = visit_protocol_at(row, protocol_getters)? {
+                HintAction::Protocol(protocol)
+            } else if let Some(metadata) = visit_metadata_at(row, metadata_getters)? {
+                HintAction::Metadata(metadata)
+            } else if let Some(app_id) = txn_getters[0].get_opt(row, "txn.appId")? {
+                HintAction::Txn(SetTransactionVisitor::visit_txn(row, app_id, txn_getters)?)
+            } else if let Some(domain_name) =
+                domain_getters[0].get_opt(row, "domainMetadata.domain")?
+            {
                 HintAction::DomainMetadata(DomainMetadataVisitor::visit_domain_metadata(
-                    row, name, domain,
+                    row,
+                    domain_name,
+                    domain_getters,
                 )?)
             } else {
                 return Err(KernelError::internal_error(
