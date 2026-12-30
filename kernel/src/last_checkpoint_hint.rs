@@ -296,9 +296,10 @@ impl LastCheckpointHint {
             .min()
     }
 
-    /// Estimates the average using the checkpoint-wide action and sidecar counts.
-    /// Returns `None` if either count is missing or zero, or the listed count disagrees
-    /// with the estimate described in [`Self::num_sidecars`].
+    /// Divides the file action count by the sidecar estimate in [`Self::num_sidecars`],
+    /// even when references are listed. It needs a usable `size`, embedded `nonFileActions`
+    /// and a positive `sidecarNumActions` tag for this version. It assumes the embedded list
+    /// is complete. An unavailable estimate or a conflicting listed count yields `None`.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn average_file_actions_per_sidecar(&self) -> Option<f64> {
@@ -936,7 +937,6 @@ mod tests {
         assert!(matches!(&actions[4], HintAction::CheckpointMetadata(c) if c.version == 5));
     }
 
-    /// A flat hint preserves the Add count, including zero, without sidecar statistics.
     #[rstest]
     fn flat_hint_preserves_add_count_without_sidecar_statistics(#[values(0, 5)] adds: i64) {
         let json = br#"{"version": 5, "size": 10}"#;
@@ -2078,7 +2078,7 @@ mod tests {
 
     #[rstest]
     #[case::valid([1, 2, 3], Some(6))]
-    #[case::negative([1, -1, 3], None)]
+    #[case::negative([-1, 0, 0], None)]
     #[case::overflow([i64::MAX; 3], None)]
     fn explicit_sidecar_statistics_take_precedence_over_tags(
         #[values(false, true)] include_non_file_actions: bool,
