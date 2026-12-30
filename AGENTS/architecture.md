@@ -39,7 +39,8 @@ Compute engine (Spark, Flink, DuckDB, Polars, ...)
 ```
 
 - Kernel describes I/O and computation through `Engine`; engine implementations perform them.
-- Declarative scans, single-part checkpoint reconstruction, and minor log compaction share
+- Declarative scans, checkpoint reconstruction (single-part V1 or separate V2 replays for
+  sidecar file actions and root metadata), and minor log compaction share
   `action_reconciliation::plan` replay. `ActionSet` selects source schemas, required-leaf filters,
   and replay identities. `MetadataPlanner` normalizes each source before replay; scans prune before
   reconciliation and checkpoints apply retention afterward. Non-file-only V2 source reads skip

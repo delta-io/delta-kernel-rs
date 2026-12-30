@@ -9,11 +9,12 @@ use crate::actions::{ADD_SCHEMA, METADATA_FIELD, Metadata, PROTOCOL_FIELD, Proto
 use crate::arrow::array::{AsArray as _, StringArray};
 use crate::arrow::compute::{filter, is_not_null};
 use crate::arrow::record_batch::RecordBatch;
-use crate::checkpoint::CheckpointSpec;
+use crate::checkpoint::CHECKPOINT_ACTIONS_SCHEMA_V2;
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::engine::sync::SyncEngine;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::path::Path;
+use crate::plans::PlanBuilder;
 use crate::schema::schema_ref;
 use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
 use crate::{KernelResult, Snapshot};
@@ -116,7 +117,7 @@ async fn checkpoint_plan_prefers_source_json_for_structured_stats(
 }
 
 #[rstest]
-#[case::v1(32, false)]
+#[case::indexed(32, false)]
 #[case::no_indexed_columns(0, false)]
 #[case::clustering_not_indexed(0, true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -124,9 +125,11 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
     #[case] indexed_columns: i32,
     #[case] clustered: bool,
     #[values(false, true)] transaction_retention: bool,
+    #[values(false, true)] v2: bool,
 ) -> KernelResult<(), Box<dyn std::error::Error>> {
     // GIVEN: a checkpoint and newer commits with superseded files, transactions, and domains.
-    let features = FeatureSet::new().deletion_vectors().domain_metadata();
+    let base = FeatureSet::new().deletion_vectors().domain_metadata();
+    let features = if v2 { base.v2_checkpoint() } else { base };
     let builder = TestTableBuilder::new()
         .with_features(features)
         .with_table_config(
@@ -160,7 +163,6 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
             .as_str()
             .unwrap(),
     )?;
-    let spec = CheckpointSpec::V1;
 
     metadata["id"] = json!("new");
     if transaction_retention {
@@ -219,7 +221,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
             Snapshot::builder_for(table.table_root())
                 .build(&engine)
                 .unwrap()
-                .checkpoint(&engine, Some(&spec))?;
+                .checkpoint(&engine, None)?;
         }
     }
     let snapshot = Snapshot::builder_for(table.table_root())
@@ -342,6 +344,29 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
                 }
             );
         }
+    }
+    if v2 {
+        // WHEN: V2 writes file and non-file actions through separate replays.
+        writer.write_declarative_checkpoint(&engine)?;
+        let written = Snapshot::builder_for(table.table_root()).build(&engine)?;
+        let info = written.checkpoint_info(&engine)?.unwrap();
+        let root = &written.log_segment().listed.checkpoint_parts[0];
+        let read = |files| {
+            let plan = PlanBuilder::scan_parquet(files, &[], CHECKPOINT_ACTIONS_SCHEMA_V2.clone())?;
+            json_rows(&execute(&engine, plan.build()?)?, false)
+        };
+        // THEN: the sidecars and root match the retained file and non-file actions respectively.
+        let (files, metadata): (Vec<_>, Vec<_>) = json_rows(&actual, false)?
+            .into_iter()
+            .partition(|row| row.get("add").is_some() || row.get("remove").is_some());
+        assert_eq!(read(info.sidecars.to_vec())?, files);
+        let mut rows = read(vec![root.location.clone()])?;
+        let tags = rows
+            .iter()
+            .find_map(|r| r["checkpointMetadata"].get("tags"));
+        assert_eq!(tags.unwrap()["sidecarNumActions"], files.len().to_string());
+        rows.retain(|row| row["sidecar"].is_null() && row["checkpointMetadata"].is_null());
+        assert_eq!(rows, metadata);
     }
     Ok(())
 }

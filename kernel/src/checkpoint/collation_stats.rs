@@ -310,7 +310,7 @@ mod tests {
     async fn checkpoint_sampling_stops_after_first_add_batch(
         #[case] has_collations: bool,
     ) -> Result<()> {
-        let (_, engine, snapshot) = checkpoint_table(false, false).await?;
+        let (_, engine, snapshot) = checkpoint_table(false, Some(true), false).await?;
         let stats = if has_collations {
             json!({ COLLATION_STATS: { "ICU.en_US.72": {} } })
         } else {
@@ -348,7 +348,7 @@ mod tests {
     async fn checkpoint_omits_unsampled_identifiers_without_relabeling_bounds(
         #[case] write_json: bool,
     ) -> Result<()> {
-        let (_, engine, snapshot) = checkpoint_table(write_json, false).await?;
+        let (_, engine, snapshot) = checkpoint_table(write_json, Some(true), false).await?;
         let writer = checkpoint_writer(snapshot, &engine)?;
         let (batches, output_schema) =
             writer.checkpoint_data_with_schema(&engine, Default::default())?;
@@ -395,7 +395,7 @@ mod tests {
     #[case::v2_sidecar_smoke(true)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn checkpoint_collation_bounds_round_trip(#[case] sidecars: bool) -> Result<()> {
-        let (store, engine, _) = checkpoint_table(false, sidecars).await?;
+        let (store, engine, _) = checkpoint_table(false, Some(true), sidecars).await?;
         for version in 1..=if sidecars { 1 } else { 2 } {
             if version == 2 {
                 commit(
@@ -426,6 +426,74 @@ mod tests {
                 let stats = serde_json::from_str(rows[path]["stats"].as_str().unwrap())
                     .map_err(KernelError::from)?;
                 assert_sampled_bounds(&stats, &bounds);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[case::default_structured_stats_rejected(None)]
+    #[case::explicit_structured_stats_rejected(Some(true))]
+    #[case::json_only_stats_written(Some(false))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_collations_reject_struct_stats(#[case] write_struct: Option<bool>) -> Result<()> {
+        fn log_files(
+            engine: &dyn Engine,
+            snapshot: &Snapshot,
+        ) -> KernelResult<Vec<crate::FileMeta>> {
+            engine
+                .storage_handler()
+                .list_from(&snapshot.log_segment().log_root, None)?
+                .collect()
+        }
+
+        // GIVEN: a collated V2 table with JSON stats and optionally structured stats.
+        let (_, engine, snapshot) = checkpoint_table(true, write_struct, true).await?;
+        let before = log_files(&engine, &snapshot)?;
+        // WHEN: the snapshot writes its default V2 checkpoint through the plan executor.
+        let result = snapshot
+            .clone()
+            .create_checkpoint_writer(&engine)?
+            .write_declarative_checkpoint(&engine);
+        // THEN: structured stats are rejected without writing any files; JSON-only succeeds.
+        if write_struct != Some(false) {
+            test_utils::assert_result_error_with_message(
+                result,
+                "Structured V2 checkpoint statistics are not supported for tables with collations",
+            );
+            assert_eq!(log_files(&engine, &snapshot)?, before);
+        } else {
+            result?;
+            let reloaded = Snapshot::builder_for("memory:///").build(&engine)?;
+            assert_eq!(
+                reloaded.log_segment().checkpoint_version,
+                Some(snapshot.version())
+            );
+            let info = reloaded.checkpoint_info(&engine)?.unwrap();
+            assert!(!info.sidecars.is_empty());
+            for sidecar in info.sidecars.iter() {
+                let schema = engine
+                    .parquet_handler()
+                    .read_parquet_footer(sidecar)?
+                    .schema;
+                assert!(
+                    schema
+                        .field_at(&crate::expressions::column_name!("add.stats_parsed"))
+                        .is_err()
+                );
+            }
+            let scan = reloaded.scan_builder().build()?;
+            let rows = sample_rows_by_path(json_rows(
+                scan.scan_metadata(&engine)?
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .map(|batch| Ok(batch.scan_files)),
+            )?);
+            for (path, bounds) in samples() {
+                let stats: Value = serde_json::from_str(rows[path]["stats"].as_str().unwrap())
+                    .map_err(KernelError::from)?;
+                assert_eq!(stats[COLLATION_STATS], bounds);
             }
         }
         Ok(())
@@ -735,7 +803,8 @@ mod tests {
 
     async fn checkpoint_table(
         write_json: bool,
-        sidecars: bool,
+        write_struct: Option<bool>,
+        v2_enabled: bool,
     ) -> Result<(Arc<DynObjectStore>, SyncEngine, SnapshotRef)> {
         let store: Arc<DynObjectStore> = Arc::new(InMemory::new());
         let engine = SyncEngine::new_with_store(store.clone());
@@ -743,14 +812,19 @@ mod tests {
             not_null "physical.with.dot": { (collated_field("a")), not_null "b": STRING },
             nullable "partition": STRING,
         };
-        let config = HashMap::from([
+        let mut config = HashMap::from([
             ("delta.dataSkippingNumIndexedCols".into(), "0".into()),
             (
                 "delta.checkpoint.writeStatsAsJson".into(),
                 write_json.to_string(),
             ),
-            ("delta.checkpoint.writeStatsAsStruct".into(), "true".into()),
         ]);
+        if let Some(write_struct) = write_struct {
+            config.insert(
+                "delta.checkpoint.writeStatsAsStruct".into(),
+                write_struct.to_string(),
+            );
+        }
         let metadata = Metadata::try_new(
             None,
             None,
@@ -759,8 +833,11 @@ mod tests {
             0,
             config,
         )?;
-        let protocol = if sidecars {
-            Protocol::try_new_modern(["v2Checkpoint"], ["v2Checkpoint", "collations"])?
+        let protocol = if v2_enabled {
+            Protocol::try_new_modern(
+                ["v2Checkpoint"],
+                ["v2Checkpoint", "collations", "domainMetadata"],
+            )?
         } else {
             Protocol::try_new_modern(Vec::<&str>::new(), ["collations"])?
         };

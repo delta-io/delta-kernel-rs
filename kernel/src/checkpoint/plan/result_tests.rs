@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use rstest::rstest;
 use serde_json::{Value, json};
-use url::Url;
 
 use super::CheckpointResult;
+use super::write_tests::checkpoint_table;
 use crate::actions::Protocol;
 use crate::arrow::array::{AsArray as _, StringArray, StructArray};
 use crate::arrow::record_batch::RecordBatch;
@@ -24,7 +24,8 @@ fn result_rows() -> KernelResult<Vec<Value>> {
             "size": 17, "lastModified": 19,
         },
         "protocol": Protocol::try_new_modern(TableFeature::EMPTY_LIST, TableFeature::EMPTY_LIST)?,
-        "metaData": metadata["metaData"], "numProtocols": 1, "numMetadata": 1,
+        "metaData": metadata["metaData"], "numProtocols": 1, "numMetadata": 1, "numRemoves": 0,
+        "numSidecars": 0,
     })])
 }
 
@@ -76,6 +77,10 @@ fn result_batches(
 #[case::missing_root_time(|rows: &mut Vec<Value>| rows[0]["root"]["lastModified"] = Value::Null, "cannot be null")]
 #[case::missing_protocol_count(|rows: &mut Vec<Value>| rows[0]["numProtocols"] = Value::Null, "cannot be null")]
 #[case::missing_metadata_count(|rows: &mut Vec<Value>| rows[0]["numMetadata"] = Value::Null, "cannot be null")]
+#[case::missing_remove_count(
+    |rows: &mut Vec<Value>| rows[0]["numRemoves"] = Value::Null,
+    "cannot be null"
+)]
 fn checkpoint_result_rejects_invalid_payloads(
     #[case] edit: fn(&mut Vec<Value>),
     #[case] expected_error: &str,
@@ -149,14 +154,44 @@ fn checkpoint_result_rejects_hidden_children_of_null_payload(
     // THEN: child values cannot hide the required parent's NULL.
     if matches!(field, "protocol" | "metaData") {
         let result = result?;
-        let expected_root = Url::parse(&result.root.location)?;
+        let (_table, snapshot, engine) = checkpoint_table("empty", None)?;
+        let writer = snapshot.create_checkpoint_writer(&engine)?;
         super::hint_tests::assert_checkpoint_integrity_error(
-            result.validate(0, &expected_root).unwrap_err(),
+            result.validate(&writer).unwrap_err(),
             0,
             "payload present=false",
         );
     } else {
         ::test_utils::assert_result_error_with_message(result, "cannot be null");
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::matching_crc(0, None)]
+#[case::mismatched_crc(1, Some("Checkpoint Add count does not match the CRC"))]
+fn checkpoint_result_validates_crc_add_count(
+    #[case] num_adds: i64,
+    #[case] expected_error: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: an empty V2 table with a current CRC.
+    let (_table, snapshot, engine) = checkpoint_table("v2_empty", None)?;
+    let (_, snapshot) = snapshot.write_checksum(&engine)?;
+    let writer = snapshot.create_checkpoint_writer(&engine)?;
+    // WHEN: the result reports either the matching or mismatched Add count.
+    let mut rows = result_rows()?;
+    rows[0]["root"]["location"] = json!(writer.checkpoint_path()?);
+    rows[0]["statistics"]["numActions"] = json!(3 + num_adds);
+    rows[0]["statistics"]["numOfAddFiles"] = json!(num_adds);
+    rows[0]["statistics"]["sizeInBytes"] = json!(17 + num_adds);
+    rows[0]["numSidecars"] = json!(i64::from(num_adds > 0));
+    let result = CheckpointResult::collect_batches(result_batches(result_batch(&rows)?, 1))?;
+    // THEN: matching CRC passes and mismatch reports an integrity error.
+    let validation = result.validate(&writer);
+    if let Some(message) = expected_error {
+        super::hint_tests::assert_checkpoint_integrity_error(validation.unwrap_err(), 0, message);
+    } else {
+        assert_eq!(validation?.num_of_add_files, num_adds);
     }
     Ok(())
 }
