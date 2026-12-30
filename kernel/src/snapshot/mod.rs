@@ -822,11 +822,13 @@ impl Snapshot {
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn last_checkpoint_hint(&self) -> Option<&LastCheckpointHint> {
-        let segment = self.log_segment();
-        segment
+        let log_segment = self.log_segment();
+        log_segment
             .last_checkpoint_metadata
             .as_ref()
-            .filter(|hint| hint.matches_for_scheduling(&segment.listed.checkpoint_parts))
+            .filter(|last_checkpoint_hint| {
+                last_checkpoint_hint.matches_for_scheduling(&log_segment.listed.checkpoint_parts)
+            })
     }
 
     /// Returns the selected checkpoint's type when it is known without I/O: from completed
