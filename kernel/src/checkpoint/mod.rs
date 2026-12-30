@@ -92,6 +92,8 @@
 //! ## Warning
 //! Multi-part (V1) checkpoints are DEPRECATED and UNSAFE.
 //!
+//! ## Checkpoint naming
+//!
 //! Kernel writes classic checkpoint filenames. Only UUID-named roots can embed sidecar
 //! references and non-file actions in `_last_checkpoint` for both Kernel and Delta Spark.
 //!
@@ -577,8 +579,8 @@ impl CheckpointWriter {
         file_actions_per_sidecar_hint: usize,
         metrics: CheckpointMetrics,
     ) -> KernelResult<WrittenCheckpointInfo> {
-        // TODO: Support opt-in UUID Parquet roots so connectors can get sidecar statistics
-        // from _last_checkpoint without opening the checkpoint root.
+        // TODO(#4736): Support opt-in UUID Parquet roots so connectors can get sidecar
+        // statistics from _last_checkpoint without opening the checkpoint root.
         let checkpoint_root_path = ParsedLogPath::new_classic_parquet_checkpoint(
             self.snapshot.table_root(),
             self.snapshot.version(),

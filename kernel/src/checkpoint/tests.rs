@@ -750,7 +750,7 @@ async fn test_v2_checkpoint_supported_table() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn classic_sidecar_checkpoint_keeps_flat_hint_totals() -> Result<()> {
     // GIVEN: A V2 table with one Add.
     let (store, _) = new_in_memory_store();
@@ -803,7 +803,7 @@ fn write_uuid_sidecar_checkpoint(
 
 #[tokio::test]
 async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> {
-    // GIVEN: Two commits with transactions and domains in reverse key order during replay.
+    // GIVEN: Unsorted transactions and domains, followed by updates and a removal.
     let (store, log_root) = new_in_memory_store();
     let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
     let protocol = Protocol::try_new_modern(["v2Checkpoint"], ["v2Checkpoint", "domainMetadata"])?;
@@ -812,30 +812,33 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
         "v2".into(),
     )]));
     let expected_metadata = json!(metadata);
-    let analytics_txn = SetTransaction::new("analytics".into(), 1, None /* last_updated */);
-    let audit_domain = DomainMetadata::new("audit".into(), "{}".into());
-    write_commit_to_store(
-        &store,
-        vec![
-            Action::Protocol(protocol.clone()),
-            metadata,
-            Action::Txn(analytics_txn.clone()),
-            Action::DomainMetadata(audit_domain.clone()),
-            Action::Txn(SetTransaction::new(
-                "app".into(),
-                1,
-                None, /* last_updated */
-            )),
-            create_add_action("one.parquet"),
-        ],
-        0,
-    )
-    .await?;
+    let mut initial_actions = vec![
+        Action::Protocol(protocol.clone()),
+        metadata,
+        create_add_action("one.parquet"),
+    ];
+    for key in [
+        "settings", "retired", "metrics", "billing", "audit", "alerts",
+    ] {
+        initial_actions.push(Action::DomainMetadata(DomainMetadata::new(
+            key.into(),
+            "{}".into(),
+        )));
+    }
+    for app_id in ["reports", "metrics", "billing", "app", "analytics"] {
+        initial_actions.push(Action::Txn(SetTransaction::new(
+            app_id.into(),
+            1,
+            None, /* last_updated */
+        )));
+    }
+    write_commit_to_store(&store, initial_actions, 0).await?;
     let latest_txn = SetTransaction::new("app".into(), 2, Some(123));
     let settings_domain = DomainMetadata::new("settings".into(), r#"{"key":"value"}"#.into());
     write_commit_to_store(
         &store,
         vec![
+            Action::DomainMetadata(DomainMetadata::remove("retired".into(), "{}".into())),
             Action::DomainMetadata(settings_domain.clone()),
             Action::Txn(latest_txn.clone()),
             create_remove_action("two.parquet"),
@@ -859,8 +862,8 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
     );
     let hint_json = read_last_checkpoint_file(&store).await?;
     assert_eq!(hint_json["version"], 1);
-    // Seven non-file actions, two file actions and two sidecar references.
-    assert_eq!(hint_json["size"], 11);
+    // Thirteen non-file actions, two file actions and two sidecar references.
+    assert_eq!(hint_json["size"], 17);
     assert_eq!(hint_json["numOfAddFiles"], 1);
     assert!(hint_json.get("checksum").is_none());
     for field in ["tags", "parts", "checkpointSchema"] {
@@ -897,17 +900,29 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
 
     // THEN: The hint groups actions by type and sorts transactions and domains by key.
     let non_file_actions = v2_checkpoint["nonFileActions"].as_array().unwrap();
-    assert_eq!(non_file_actions.len(), 7);
+    assert_eq!(non_file_actions.len(), 13);
     assert_eq!(non_file_actions[0], json!({"protocol": protocol}));
     assert_eq!(non_file_actions[1], expected_metadata);
-    assert_eq!(non_file_actions[2], json!({"txn": analytics_txn}));
-    assert_eq!(non_file_actions[3], json!({"txn": latest_txn}));
-    assert_eq!(non_file_actions[4], json!({"domainMetadata": audit_domain}));
+    let transactions = &non_file_actions[2..7];
+    let domains = &non_file_actions[7..12];
     assert_eq!(
-        non_file_actions[5],
-        json!({"domainMetadata": settings_domain})
+        transactions
+            .iter()
+            .map(|row| row["txn"]["appId"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["analytics", "app", "billing", "metrics", "reports"]
     );
-    let checkpoint_metadata = &non_file_actions[6]["checkpointMetadata"];
+    assert_eq!(
+        domains
+            .iter()
+            .map(|row| row["domainMetadata"]["domain"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["alerts", "audit", "billing", "metrics", "settings"]
+    );
+    // Only the latest transaction and settings survive. The retired domain is absent.
+    assert_eq!(transactions[1], json!({"txn": latest_txn}));
+    assert_eq!(domains[4], json!({"domainMetadata": settings_domain}));
+    let checkpoint_metadata = &non_file_actions[12]["checkpointMetadata"];
     assert_eq!(checkpoint_metadata["version"], 1);
     let checkpoint_tags = &checkpoint_metadata["tags"];
     assert_eq!(checkpoint_tags.as_object().unwrap().len(), 4);
