@@ -752,7 +752,7 @@ async fn test_v2_checkpoint_supported_table() -> Result<()> {
 
 #[tokio::test]
 async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> {
-    // GIVEN: Two file batches, a superseded transaction, and a domain update.
+    // GIVEN: Two commits with transactions and domains in reverse key order during replay.
     let (store, log_root) = new_in_memory_store();
     let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
     let protocol = Protocol::try_new_modern(["v2Checkpoint"], ["v2Checkpoint", "domainMetadata"])?;
@@ -761,11 +761,15 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
         "v2".into(),
     )]));
     let expected_metadata = json!(metadata);
+    let analytics_txn = SetTransaction::new("analytics".into(), 1, None /* last_updated */);
+    let audit_domain = DomainMetadata::new("audit".into(), "{}".into());
     write_commit_to_store(
         &store,
         vec![
             Action::Protocol(protocol.clone()),
             metadata,
+            Action::Txn(analytics_txn.clone()),
+            Action::DomainMetadata(audit_domain.clone()),
             Action::Txn(SetTransaction::new(
                 "app".into(),
                 1,
@@ -777,12 +781,12 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
     )
     .await?;
     let latest_txn = SetTransaction::new("app".into(), 2, Some(123));
-    let domain_metadata = DomainMetadata::new("settings".into(), r#"{"key":"value"}"#.into());
+    let settings_domain = DomainMetadata::new("settings".into(), r#"{"key":"value"}"#.into());
     write_commit_to_store(
         &store,
         vec![
+            Action::DomainMetadata(settings_domain.clone()),
             Action::Txn(latest_txn.clone()),
-            Action::DomainMetadata(domain_metadata.clone()),
             create_remove_action("two.parquet"),
         ],
         1,
@@ -813,7 +817,8 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
     );
     let hint_json = read_last_checkpoint_file(&store).await?;
     assert_eq!(hint_json["version"], 1);
-    assert_eq!(hint_json["size"], 9); // Five non-file actions, two file actions and two references.
+    // Seven non-file actions, two file actions and two sidecar references.
+    assert_eq!(hint_json["size"], 11);
     assert_eq!(hint_json["numOfAddFiles"], 1);
     assert!(hint_json.get("checksum").is_none());
     for field in ["tags", "parts", "checkpointSchema"] {
@@ -852,17 +857,19 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
         checkpoint_info.file_meta.size + sidecar_bytes
     );
 
-    // THEN: The root actions retain their order and the metadata tags describe both sidecars.
+    // THEN: The hint groups actions by type and sorts transactions and domains by key.
     let non_file_actions = v2_checkpoint["nonFileActions"].as_array().unwrap();
-    assert_eq!(non_file_actions.len(), 5);
-    assert_eq!(non_file_actions[0], json!({"txn": latest_txn}));
+    assert_eq!(non_file_actions.len(), 7);
+    assert_eq!(non_file_actions[0], json!({"protocol": protocol}));
+    assert_eq!(non_file_actions[1], expected_metadata);
+    assert_eq!(non_file_actions[2], json!({"txn": analytics_txn}));
+    assert_eq!(non_file_actions[3], json!({"txn": latest_txn}));
+    assert_eq!(non_file_actions[4], json!({"domainMetadata": audit_domain}));
     assert_eq!(
-        non_file_actions[1],
-        json!({"domainMetadata": domain_metadata})
+        non_file_actions[5],
+        json!({"domainMetadata": settings_domain})
     );
-    assert_eq!(non_file_actions[2], json!({"protocol": protocol}));
-    assert_eq!(non_file_actions[3], expected_metadata);
-    let checkpoint_metadata = &non_file_actions[4]["checkpointMetadata"];
+    let checkpoint_metadata = &non_file_actions[6]["checkpointMetadata"];
     assert_eq!(checkpoint_metadata["version"], 1);
     let checkpoint_tags = &checkpoint_metadata["tags"];
     assert_eq!(checkpoint_tags.as_object().unwrap().len(), 4);

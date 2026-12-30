@@ -1,9 +1,10 @@
 //! Utilities for reading and constructing portable `_last_checkpoint` metadata.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, instrument, warn};
 use url::Url;
@@ -11,18 +12,16 @@ use url::Url;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::CheckpointAction;
 use crate::actions::visitors::{
-    DomainMetadataVisitor, SetTransactionVisitor, SidecarVisitor, visit_metadata_at,
-    visit_protocol_at,
+    DomainMetadataVisitor, MetadataVisitor, ProtocolVisitor, SetTransactionVisitor, SidecarVisitor,
 };
 use crate::actions::{
-    CheckpointMetadata, DOMAIN_METADATA_FIELD, DomainMetadata, METADATA_FIELD, Metadata,
-    PROTOCOL_FIELD, Protocol, SET_TRANSACTION_FIELD, SetTransaction, Sidecar,
+    CheckpointMetadata, DomainMetadata, Metadata, Protocol, SetTransaction, Sidecar,
 };
-use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
+use crate::engine_data::RowVisitor;
 use crate::metrics::events::LAST_CHECKPOINT_READ_SPAN;
 use crate::metrics::{LastCheckpointReadOutcome, SnapshotLoadMetricContext};
 use crate::path::{CheckpointInstance, ParsedLogPath};
-use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, ToSchema, schema};
+use crate::schema::SchemaRef;
 use crate::{EngineData, FileMeta, KernelError, KernelResult, StorageHandler, Version};
 
 /// Name of the _last_checkpoint file that provides metadata about the last checkpoint
@@ -586,16 +585,43 @@ impl LastCheckpointV2 {
         if num_non_file_actions > LAST_CHECKPOINT_NON_FILE_ACTIONS_THRESHOLD {
             return Ok(None);
         }
-        let mut non_file_action_visitor = NonFileActionVisitor {
-            actions: Vec::with_capacity(num_non_file_actions),
-        };
+        let mut protocol_visitor = ProtocolVisitor::default();
+        let mut metadata_visitor = MetadataVisitor::default();
+        let mut transaction_visitor = SetTransactionVisitor::default();
+        let mut domain_visitor = DomainMetadataVisitor::default();
         for batch in non_file_action_batches {
-            non_file_action_visitor.visit_rows_of(batch.as_ref())?;
+            let batch = batch.as_ref();
+            protocol_visitor.visit_rows_of(batch)?;
+            metadata_visitor.visit_rows_of(batch)?;
+            transaction_visitor.visit_rows_of(batch)?;
+            domain_visitor.visit_rows_of(batch)?;
         }
-        non_file_action_visitor
-            .actions
-            .push(HintAction::CheckpointMetadata(checkpoint_metadata.clone()));
-        Ok(Some(non_file_action_visitor.actions))
+
+        // Group actions by type as in Delta Spark. Sort map entries for stable output.
+        let mut actions = Vec::with_capacity(num_non_file_actions);
+        actions.extend(protocol_visitor.protocol.map(HintAction::Protocol));
+        actions.extend(metadata_visitor.metadata.map(HintAction::Metadata));
+        let transactions = transaction_visitor.set_transactions.into_values();
+        let domains = domain_visitor
+            .into_domain_metadatas_including_tombstones()
+            .into_values();
+        actions.extend(
+            transactions
+                .sorted_by(|a, b| a.app_id.cmp(&b.app_id))
+                .map(HintAction::Txn),
+        );
+        actions.extend(
+            domains
+                .sorted_by(|a, b| a.domain().cmp(b.domain()))
+                .map(HintAction::DomainMetadata),
+        );
+        actions.push(HintAction::CheckpointMetadata(checkpoint_metadata.clone()));
+        if actions.len() != num_non_file_actions {
+            return Err(KernelError::internal_error(
+                "unrecognized non-file checkpoint action",
+            ));
+        }
+        Ok(Some(actions))
     }
 
     /// Reconstructs V2 checkpoint state from its serialized fields.
@@ -615,62 +641,6 @@ impl LastCheckpointV2 {
             sidecar_files,
             non_file_actions,
         }
-    }
-}
-
-/// Visit the reconciled rows in root order. The log visitors handle null metadata maps and
-/// preserve optional fields without converting the whole sparse checkpoint schema to JSON.
-struct NonFileActionVisitor {
-    actions: Vec<HintAction>,
-}
-
-impl RowVisitor for NonFileActionVisitor {
-    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
-        static LEAVES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
-            schema! {
-                (&PROTOCOL_FIELD),
-                (&METADATA_FIELD),
-                (&SET_TRANSACTION_FIELD),
-                (&DOMAIN_METADATA_FIELD),
-            }
-            .leaves(None)
-        });
-        LEAVES.as_ref()
-    }
-
-    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
-        if getters.len() != self.selected_column_names_and_types().0.len() {
-            return Err(KernelError::internal_error(
-                "wrong number of non-file action getters",
-            ));
-        }
-        let (protocol_getters, rest) = getters.split_at(Protocol::leaf_columns().as_ref().0.len());
-        let (metadata_getters, rest) = rest.split_at(Metadata::leaf_columns().as_ref().0.len());
-        let (txn_getters, domain_getters) =
-            rest.split_at(SetTransaction::leaf_columns().as_ref().0.len());
-        for row in 0..row_count {
-            let action = if let Some(protocol) = visit_protocol_at(row, protocol_getters)? {
-                HintAction::Protocol(protocol)
-            } else if let Some(metadata) = visit_metadata_at(row, metadata_getters)? {
-                HintAction::Metadata(metadata)
-            } else if let Some(app_id) = txn_getters[0].get_opt(row, "txn.appId")? {
-                HintAction::Txn(SetTransactionVisitor::visit_txn(row, app_id, txn_getters)?)
-            } else if let Some(domain_name) =
-                domain_getters[0].get_opt(row, "domainMetadata.domain")?
-            {
-                HintAction::DomainMetadata(DomainMetadataVisitor::visit_domain_metadata(
-                    row,
-                    domain_name,
-                    domain_getters,
-                )?)
-            } else {
-                return Err(KernelError::internal_error(
-                    "unrecognized non-file checkpoint action",
-                ));
-            };
-            self.actions.push(action);
-        }
-        Ok(())
     }
 }
 
