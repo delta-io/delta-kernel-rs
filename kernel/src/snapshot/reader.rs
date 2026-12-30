@@ -133,8 +133,7 @@ impl<'a> SnapshotReader<'a> {
     /// Returns the stored `_last_checkpoint` hint for the selected checkpoint, if available.
     ///
     /// Each call reads the hint once when the snapshot has a selected checkpoint.
-    /// The stored hint can include `v2Checkpoint` for a classic filename even when the
-    /// derived hint from `get_checkpoint_info` omits it. This read does not emit the
+    /// A hint with `v2Checkpoint` must name a UUID root. This read does not emit the
     /// `LastCheckpointReadCompleted` event used during snapshot discovery.
     ///
     /// Returns `None` for a missing, invalid, or mismatched hint, including when another
