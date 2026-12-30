@@ -1155,7 +1155,12 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
         reloaded_snapshot.last_checkpoint_hint(),
         Some(last_checkpoint_hint)
     );
-    assert!(reloaded_snapshot.log_segment().checkpoint_hint().is_none());
+    for snapshot in [&checkpointed_snapshot, &reloaded_snapshot] {
+        let segment = snapshot.log_segment();
+        assert_eq!(segment.checkpoint_hint(), Some(last_checkpoint_hint));
+        assert!(segment.checkpoint_hint_sidecars().is_none());
+        assert!(segment.checkpoint_hint_sidecar_file_schema().is_none());
+    }
 
     // Adding a commit preserves the hint for the selected checkpoint.
     let next_version = num_add_commits + 1;
