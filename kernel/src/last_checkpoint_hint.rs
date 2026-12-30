@@ -300,13 +300,13 @@ impl LastCheckpointHint {
             .min()
     }
 
-    /// Returns the average number of file actions per sidecar. This requires a positive
+    /// Estimates the average number of file actions per sidecar. This requires a positive
     /// sidecar estimate from the action counts, even when the hint lists sidecars.
     /// Returns `None` if the estimate is unavailable or conflicts with the listed count.
     /// See [`Self::estimated_num_sidecars`] for the assumptions behind the estimate.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-    pub(crate) fn average_file_actions_per_sidecar(&self) -> Option<f64> {
+    pub(crate) fn estimated_average_file_actions_per_sidecar(&self) -> Option<f64> {
         let num_actions = self.checkpoint_metadata_tag(SIDECAR_NUM_ACTIONS_TAG)?;
         let num_sidecars = self.estimate_sidecars_from_action_count(num_actions)?;
         if let Some(listed) = &self.v2_checkpoint.as_ref()?.sidecar_files
@@ -956,7 +956,7 @@ mod tests {
         assert_eq!(hint.sidecar_size_in_bytes(), None);
         assert_eq!(hint.oldest_sidecar_modification_time(), None);
         assert_eq!(hint.num_remove_files(), None);
-        assert_eq!(hint.average_file_actions_per_sidecar(), None);
+        assert_eq!(hint.estimated_average_file_actions_per_sidecar(), None);
     }
 
     /// A malformed `v2Checkpoint` -- missing the required `path`, or a type-mismatched field --
@@ -1898,7 +1898,7 @@ mod tests {
         assert_eq!(last_checkpoint_hint.num_add_files(), Some(5));
         assert_eq!(last_checkpoint_hint.num_remove_files(), Some(0));
         assert_eq!(
-            last_checkpoint_hint.average_file_actions_per_sidecar(),
+            last_checkpoint_hint.estimated_average_file_actions_per_sidecar(),
             Some(5.0)
         );
         assert_eq!(
@@ -1974,7 +1974,7 @@ mod tests {
         assert_eq!(last_checkpoint_hint.estimated_num_sidecars(), None);
         assert_eq!(last_checkpoint_hint.num_remove_files(), None);
         assert_eq!(
-            last_checkpoint_hint.average_file_actions_per_sidecar(),
+            last_checkpoint_hint.estimated_average_file_actions_per_sidecar(),
             None
         );
     }
@@ -2019,7 +2019,7 @@ mod tests {
         );
         assert_eq!(last_checkpoint_hint.num_remove_files(), None);
         assert_eq!(
-            last_checkpoint_hint.average_file_actions_per_sidecar(),
+            last_checkpoint_hint.estimated_average_file_actions_per_sidecar(),
             None
         );
     }
@@ -2125,7 +2125,7 @@ mod tests {
             include_non_file_actions.then_some(35)
         );
         assert_eq!(
-            last_checkpoint_hint.average_file_actions_per_sidecar(),
+            last_checkpoint_hint.estimated_average_file_actions_per_sidecar(),
             None
         );
         assert_eq!(last_checkpoint_hint.sidecar_size_in_bytes(), expected_bytes);
@@ -2152,7 +2152,7 @@ mod tests {
         }
         // The average depends on the action total and sidecar count, even without an Add tag.
         assert_eq!(
-            last_checkpoint_hint.average_file_actions_per_sidecar(),
+            last_checkpoint_hint.estimated_average_file_actions_per_sidecar(),
             Some(40.0 / 31.0)
         );
 
@@ -2168,7 +2168,7 @@ mod tests {
         assert_eq!(retained.num_add_files(), has_add_tag.then_some(5));
         assert_eq!(retained.num_remove_files(), has_add_tag.then_some(35));
         assert_eq!(
-            retained.average_file_actions_per_sidecar(),
+            retained.estimated_average_file_actions_per_sidecar(),
             Some(40.0 / 31.0)
         );
         assert_eq!(retained.sidecar_size_in_bytes(), Some(12588));
