@@ -816,9 +816,10 @@ impl Snapshot {
 
     /// Borrows the selected checkpoint's scheduling hint without performing I/O.
     ///
-    /// Returns `None` if there is no matching hint. Individual statistics can be missing
-    /// when the writer omitted a field. A classic checkpoint can be replaced at the same
-    /// path, so the hint cannot establish whether its sidecars are safe to reuse.
+    /// Returns `None` if no hint matches or its root size conflicts with the listed file.
+    /// Individual statistics can be missing when a writer omits a field or Kernel drops
+    /// an oversized list. A classic root can be replaced, so this hint cannot prove reuse
+    /// is safe.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn last_checkpoint_hint(&self) -> Option<&LastCheckpointHint> {
@@ -4416,6 +4417,18 @@ mod tests {
         let mut new_log_segment = baseline.log_segment().clone();
         mutate(&mut new_log_segment.listed, &new_log_segment.log_root);
         Snapshot::new(new_log_segment, baseline.table_configuration().clone()).unwrap()
+    }
+
+    #[test]
+    fn scheduling_rejects_conflicting_uuid_root_size() {
+        let (_, snapshot, _table_dir) =
+            crate::unit_test_utils::load_test_table("v2-parquet-sidecars-struct-stats-only")
+                .unwrap();
+        let conflicting = snapshot_with_extra_files(&snapshot, |files, _| {
+            files.checkpoint_parts[0].location.size += 1;
+        });
+        assert!(conflicting.log_segment().checkpoint_hint().is_some());
+        assert!(conflicting.last_checkpoint_hint().is_none());
     }
 
     #[rstest]
