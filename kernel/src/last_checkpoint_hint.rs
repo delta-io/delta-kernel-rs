@@ -936,18 +936,18 @@ mod tests {
         assert!(matches!(&actions[4], HintAction::CheckpointMetadata(c) if c.version == 5));
     }
 
-    /// A missing `v2Checkpoint` field parses to `None`.
-    #[test]
-    fn v2_checkpoint_absent_parses_to_none() {
+    /// A flat hint preserves the Add count, including zero, without sidecar statistics.
+    #[rstest]
+    fn flat_hint_preserves_add_count_without_sidecar_statistics(#[values(0, 5)] adds: i64) {
         let json = br#"{"version": 5, "size": 10}"#;
         let hint: LastCheckpointHint = serde_json::from_slice(json).unwrap();
         assert!(hint.v2_checkpoint.is_none());
         assert_eq!(hint.num_add_files(), None);
         let hint = LastCheckpointHint {
-            num_of_add_files: Some(5),
+            num_of_add_files: Some(adds),
             ..hint
         };
-        assert_eq!(hint.num_add_files(), Some(5));
+        assert_eq!(hint.num_add_files(), Some(adds as u64));
         assert_eq!(hint.num_sidecars(), None);
         assert_eq!(hint.sidecar_size_in_bytes(), None);
         assert_eq!(hint.oldest_sidecar_modification_time(), None);
@@ -2021,6 +2021,7 @@ mod tests {
     }
 
     #[rstest]
+    #[case::zero_adds_conflict_with_tag(Some(0), "5", Some(0))]
     #[case::conflicting_add_counts(Some(6), "5", Some(6))]
     #[case::more_adds_than_actions(None, "41", Some(41))]
     fn inconsistent_counts_hide_removes(
