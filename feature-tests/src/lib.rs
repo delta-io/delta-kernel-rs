@@ -17,7 +17,7 @@ pub fn test_default_engine_feature_flags() {
     }
 }
 
-/// Regression tests for rustls crypto provider conflicts.
+/// Regression tests for feature combinations and TLS crypto provider selection.
 ///
 /// rustls 0.23 panics at runtime if both `aws-lc-rs` and `ring` features are active and no
 /// provider is explicitly installed. object_store always brings `ring` transitively, so kernel
@@ -70,5 +70,53 @@ mod tests {
     #[cfg(feature = "default-engine-rustls")]
     fn test_rustls_reqwest_client_no_panic() {
         let _client = reqwest::Client::new();
+    }
+
+    #[cfg(feature = "internal-api")]
+    mod invariant_assertions {
+        use delta_kernel as kernel;
+        use kernel::utils::{invariant_assert, invariant_assert_eq, invariant_assert_ne};
+        use rstest::rstest;
+
+        #[test]
+        fn invariant_asserts_work_without_a_direct_tracing_dependency() {
+            let value = String::from("value");
+            invariant_assert!(!value.is_empty());
+            invariant_assert_eq!(value, String::from("value"));
+            invariant_assert_ne!(value, String::from("other"), "value should differ");
+        }
+
+        #[rstest]
+        #[case::satisfied(true)]
+        #[cfg_attr(
+            debug_assertions,
+            should_panic(expected = "condition from another crate")
+        )]
+        #[case::violated(false)]
+        fn invariant_assert_condition_from_another_crate(#[case] satisfied: bool) {
+            invariant_assert!(satisfied, "condition from another crate");
+        }
+
+        #[rstest]
+        #[case::equal(1)]
+        #[cfg_attr(
+            debug_assertions,
+            should_panic(expected = "equality from another crate")
+        )]
+        #[case::different(2)]
+        fn invariant_assert_equality_from_another_crate(#[case] right: i32) {
+            invariant_assert_eq!(1, right, "equality from another crate");
+        }
+
+        #[rstest]
+        #[case::different(2)]
+        #[cfg_attr(
+            debug_assertions,
+            should_panic(expected = "inequality from another crate")
+        )]
+        #[case::equal(1)]
+        fn invariant_assert_inequality_from_another_crate(#[case] right: i32) {
+            invariant_assert_ne!(1, right, "inequality from another crate");
+        }
     }
 }

@@ -19,8 +19,12 @@ delta_kernel_default_engine = { path = "../default-engine", default-features = f
 reqwest = { version = "0.13", default-features = false, optional = true }
 rustls = { version = "0.23", default-features = false, optional = true }
 
+[dev-dependencies]
+rstest = "0.23"
+
 [features]
 default = ["arrow"]
+internal-api = ["delta_kernel/internal-api"]
 arrow = ["arrow-60"]
 arrow-60 = ["delta_kernel/arrow-60"]
 arrow-59 = ["delta_kernel/arrow-59"]

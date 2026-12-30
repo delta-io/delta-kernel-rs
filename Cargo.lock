@@ -1911,6 +1911,7 @@ dependencies = [
  "delta_kernel",
  "delta_kernel_default_engine",
  "reqwest 0.13.2",
+ "rstest",
  "rustls",
 ]
 

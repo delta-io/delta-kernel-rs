@@ -31,6 +31,104 @@ macro_rules! require {
 }
 
 pub(crate) use require;
+// Export the logging macro through Kernel so callers do not need a direct tracing dependency.
+#[allow(unused_imports)]
+#[doc(hidden)]
+#[internal_api]
+pub(crate) use tracing::error as invariant_error;
+
+/// Formats an optional invariant message without evaluating its arguments more than once.
+#[doc(hidden)]
+#[internal_api]
+macro_rules! invariant_message {
+    () => { format_args!("") };
+    ($($message:tt)+) => { format_args!(": {}", format_args!($($message)+)) };
+}
+
+/// Emits a failed invariant's diagnostic at the invoking assertion's location.
+#[doc(hidden)]
+#[internal_api]
+macro_rules! report_invariant_failure {
+    ($invariant:expr, $($message:tt)+) => {{
+        // Keep borrowed formatting arguments alive for both emissions without allocating a String.
+        match format_args!($($message)+) {
+            message => {
+                $crate::utils::invariant_error!(invariant = $invariant, "{message}");
+                debug_assert!(false, "{message}");
+            }
+        }
+    }};
+}
+
+/// Borrows comparison operands and evaluates their comparison once before reporting a failure.
+#[doc(hidden)]
+#[internal_api]
+macro_rules! compare_invariant {
+    ($op:tt; $left:expr, $right:expr $(, $($message:tt)*)?) => {{
+        match (&$left, &$right) {
+            (left, right) => {
+                if !(*left $op *right) {
+                    $crate::utils::report_invariant_failure!(
+                        concat!(stringify!($left), " ", stringify!($op), " ", stringify!($right)),
+                        "Invariant violated: {}{}\n  left: {:?}\n right: {:?}",
+                        concat!(stringify!($left), " ", stringify!($op), " ", stringify!($right)),
+                        $crate::utils::invariant_message!($($($message)*)?),
+                        left,
+                        right,
+                    );
+                }
+            }
+        }
+    }};
+}
+
+/// Checks an internal invariant, logging an error on failure and also panicking when debug
+/// assertions are enabled. Execution continues after the log when debug assertions are disabled.
+///
+/// The condition is evaluated once. An optional message accepts `format_args!` syntax; its
+/// arguments are evaluated once on failure, even when logging is disabled. The log carries the
+/// invariant, message and assertion's source location.
+///
+/// Use this to codify internal assumptions that should always hold within the code's logical
+/// model. External input validation and expected runtime failures must return errors instead.
+///
+/// ```
+/// # #[cfg(feature = "internal-api")]
+/// # {
+/// use delta_kernel::utils::invariant_assert;
+///
+/// let checkpoint_version = 3;
+/// let replay_version = 4;
+/// invariant_assert!(replay_version >= checkpoint_version, "replay must cover its checkpoint");
+/// # }
+/// ```
+#[internal_api]
+macro_rules! invariant_assert {
+    ($condition:expr $(, $($message:tt)*)?) => {{
+        if !($condition) {
+            $crate::utils::report_invariant_failure!(
+                stringify!($condition),
+                "Invariant violated: {}{}",
+                stringify!($condition),
+                $crate::utils::invariant_message!($($($message)*)?),
+            );
+        }
+    }};
+}
+
+/// Equality variant of [`invariant_assert!`], with both operand values in failure diagnostics.
+/// Each operand is evaluated once and borrowed, and the comparison is performed once.
+#[internal_api]
+macro_rules! invariant_assert_eq {
+    ($($args:tt)*) => { $crate::utils::compare_invariant!(==; $($args)*) };
+}
+
+/// Inequality variant of [`invariant_assert!`], with both operand values in failure diagnostics.
+/// Each operand is evaluated once and borrowed, and the comparison is performed once.
+#[internal_api]
+macro_rules! invariant_assert_ne {
+    ($($args:tt)*) => { $crate::utils::compare_invariant!(!=; $($args)*) };
+}
 
 /// Dual of the `FromIterator` trait, similar to how `Into` is the dual of `From`. It is
 /// automatically implemented for any iterable whose items collect into `T`, and can drastically
@@ -267,7 +365,277 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::{Arc, Mutex};
+
+    use rstest::rstest;
+    use test_utils::{LogWriter, ensure_metrics_compatible_global_subscriber};
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::filter::LevelFilter;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
     use super::*;
+
+    fn invariant_log_subscriber(
+        logs: &Arc<Mutex<Vec<u8>>>,
+        logging: bool,
+    ) -> impl tracing::Subscriber + Send + Sync {
+        ensure_metrics_compatible_global_subscriber();
+        tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(Mutex::new(LogWriter(Arc::clone(logs))))
+                .with_ansi(false)
+                .with_file(true)
+                .with_line_number(true)
+                .with_filter(if logging {
+                    LevelFilter::ERROR
+                } else {
+                    LevelFilter::OFF
+                }),
+        )
+    }
+
+    #[rstest]
+    #[case::condition(|| invariant_assert!(false, "expected invariant failure"))]
+    #[case::equal(|| invariant_assert_eq!(1, 2, "expected invariant failure"))]
+    #[case::not_equal(|| invariant_assert_ne!(1, 1, "expected invariant failure"))]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "expected invariant failure")
+    )]
+    fn invariant_assert_failure_panics_only_with_debug_assertions(#[case] check: fn()) {
+        check();
+    }
+
+    #[rstest]
+    #[case::condition(InvariantKind::Condition)]
+    #[case::equal(InvariantKind::Equal)]
+    #[case::not_equal(InvariantKind::NotEqual)]
+    fn invariant_assert_evaluates_owned_inputs_once(
+        #[case] kind: InvariantKind,
+        #[values(true, false)] satisfied: bool,
+    ) {
+        // GIVEN: A consuming condition, an owned operand and a temporary comparison value.
+        let condition_calls = Cell::new(0);
+        let temporary_calls = Cell::new(0);
+        let message_calls = Cell::new(0);
+        let consumed = String::from("condition input");
+        let condition = || {
+            drop(consumed);
+            condition_calls.set(condition_calls.get() + 1);
+            satisfied
+        };
+        let value = String::from("value");
+        let temporary = || {
+            temporary_calls.set(temporary_calls.get() + 1);
+            if satisfied == (kind != InvariantKind::NotEqual) {
+                String::from("value")
+            } else {
+                String::from("other")
+            }
+        };
+        let diagnostic = || {
+            message_calls.set(message_calls.get() + 1);
+            "owned input invariant"
+        };
+
+        // WHEN: The selected invariant succeeds or reports a failure with borrowed diagnostics.
+        let result = catch_unwind(AssertUnwindSafe(|| match kind {
+            InvariantKind::Condition => {
+                invariant_assert!(condition(), "{}: {value}", diagnostic());
+            }
+            InvariantKind::Equal => {
+                invariant_assert_eq!(value, temporary(), "{}: {value}", diagnostic());
+            }
+            InvariantKind::NotEqual => {
+                invariant_assert_ne!(value, temporary(), "{}: {value}", diagnostic());
+            }
+        }));
+
+        // THEN: Inputs run once, only failures format messages and the owned value remains usable.
+        assert_eq!(
+            condition_calls.get(),
+            usize::from(kind == InvariantKind::Condition)
+        );
+        assert_eq!(
+            temporary_calls.get(),
+            usize::from(kind != InvariantKind::Condition)
+        );
+        assert_eq!(message_calls.get(), usize::from(!satisfied));
+        assert_eq!(result.is_err(), !satisfied && cfg!(debug_assertions));
+        assert_eq!(value, "value");
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum InvariantKind {
+        Condition,
+        Equal,
+        NotEqual,
+    }
+
+    #[rstest]
+    #[case::condition(InvariantKind::Condition)]
+    #[case::equal(InvariantKind::Equal)]
+    #[case::not_equal(InvariantKind::NotEqual)]
+    fn invariant_assert_diagnostics_preserve_inputs_and_caller_location(
+        #[case] kind: InvariantKind,
+        #[values(true, false)] satisfied: bool,
+        #[values(true, false)] logging: bool,
+        #[values(true, false)] custom_message: bool,
+    ) {
+        // GIVEN: Independent thread-local captures; repeated set_default calls are allowed.
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let _guard = tracing::subscriber::set_default(invariant_log_subscriber(&logs, logging));
+        let left = String::from("left");
+        let right = if satisfied == (kind != InvariantKind::NotEqual) {
+            "left"
+        } else {
+            "right"
+        }
+        .to_owned();
+        let left_calls = Cell::new(0);
+        let right_calls = Cell::new(0);
+        let message_calls = Cell::new(0);
+        let left_operand = || {
+            left_calls.set(left_calls.get() + 1);
+            &left
+        };
+        let right_operand = || {
+            right_calls.set(right_calls.get() + 1);
+            &right
+        };
+        let diagnostic = || {
+            message_calls.set(message_calls.get() + 1);
+            "comparison failed"
+        };
+        let assertion_line = Cell::new(0);
+
+        // WHEN: The invariant runs with failures caught so diagnostics survive a debug panic.
+        let result = catch_unwind(AssertUnwindSafe(|| match (kind, custom_message) {
+            (InvariantKind::Condition, true) => {
+                assertion_line.set(line!() + 1);
+                invariant_assert!(
+                    left_operand() == right_operand(),
+                    "{}: {left:?}",
+                    diagnostic()
+                );
+            }
+            (InvariantKind::Condition, false) => {
+                assertion_line.set(line!() + 1);
+                invariant_assert!(left_operand() == right_operand(),);
+            }
+            (InvariantKind::Equal, true) => {
+                assertion_line.set(line!() + 1);
+                invariant_assert_eq!(
+                    left_operand(),
+                    right_operand(),
+                    "{}: {left:?}",
+                    diagnostic()
+                );
+            }
+            (InvariantKind::Equal, false) => {
+                assertion_line.set(line!() + 1);
+                invariant_assert_eq!(left_operand(), right_operand(),);
+            }
+            (InvariantKind::NotEqual, true) => {
+                assertion_line.set(line!() + 1);
+                invariant_assert_ne!(
+                    left_operand(),
+                    right_operand(),
+                    "{}: {left:?}",
+                    diagnostic()
+                );
+            }
+            (InvariantKind::NotEqual, false) => {
+                assertion_line.set(line!() + 1);
+                invariant_assert_ne!(left_operand(), right_operand(),);
+            }
+        }));
+
+        // THEN: Diagnostics preserve the original expression, values and assertion call site.
+        assert_eq!(left_calls.get(), 1);
+        assert_eq!(right_calls.get(), 1);
+        assert_eq!(
+            message_calls.get(),
+            usize::from(!satisfied && custom_message)
+        );
+        assert_eq!(result.is_err(), !satisfied && cfg!(debug_assertions));
+        let invariant = if kind == InvariantKind::NotEqual {
+            "left_operand() != right_operand()"
+        } else {
+            "left_operand() == right_operand()"
+        };
+        let output = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        if let Err(panic) = result {
+            let message = panic.downcast_ref::<String>().unwrap();
+            assert!(message.starts_with(&format!("Invariant violated: {invariant}")));
+            assert!(!message.contains("assertion failed: false"), "{message}");
+            if logging {
+                assert!(output.contains(message), "{output}");
+            }
+        }
+        if satisfied || !logging {
+            assert!(output.is_empty());
+            return;
+        }
+        assert_eq!(output.matches("ERROR").count(), 1, "{output}");
+        assert!(
+            output.contains(&format!("invariant=\"{invariant}\"")),
+            "{output}"
+        );
+        assert_eq!(
+            output.contains("comparison failed"),
+            custom_message,
+            "{output}"
+        );
+        if custom_message {
+            assert!(
+                output.contains(&format!("comparison failed: {left:?}")),
+                "{output}"
+            );
+        }
+        if kind != InvariantKind::Condition {
+            assert!(output.contains(&format!("left: {left:?}")), "{output}");
+            assert!(output.contains(&format!("right: {right:?}")), "{output}");
+        }
+        assert!(
+            output.contains(&format!("{}:{}", file!(), assertion_line.get())),
+            "{output}"
+        );
+    }
+
+    #[rstest]
+    fn invariant_assert_comparisons_run_partial_eq_once(
+        #[values(true, false)] equality: bool,
+        #[values(true, false)] satisfied: bool,
+    ) {
+        // GIVEN: Equality itself has a side effect, independently of evaluating the operands.
+        #[derive(Debug)]
+        struct Counted<'a>(&'a Cell<usize>, bool);
+        impl PartialEq for Counted<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.0.set(self.0.get() + 1);
+                self.1 == other.1
+            }
+        }
+        let comparisons = Cell::new(0);
+        let left = Counted(&comparisons, true);
+        let right = Counted(&comparisons, equality == satisfied);
+
+        // WHEN: A comparison invariant succeeds or fails, possibly panicking after logging.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if equality {
+                invariant_assert_eq!(left, right);
+            } else {
+                invariant_assert_ne!(left, right);
+            }
+        }));
+
+        // THEN: Debug failure reporting never repeats even the comparison operation.
+        assert_eq!(comparisons.get(), 1);
+        assert_eq!(result.is_err(), !satisfied && cfg!(debug_assertions));
+    }
 
     #[test]
     fn test_path_parsing() {
