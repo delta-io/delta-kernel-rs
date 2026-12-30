@@ -282,6 +282,32 @@ async fn verify_row_tracking_in_commit(
 
 #[apply(test_all_txn_modes)]
 #[tokio::test]
+async fn test_row_tracking_append_rejects_row_id_overflow(
+    helper: impl TransactionTestHelper,
+) -> delta_kernel::Result<()> {
+    // GIVEN: a table whose high-water mark already uses the last row ID.
+    let tmp_test_dir = tempdir().map_err(KernelError::from)?;
+    let (schema, table_url, engine, store) =
+        setup_number_table(&tmp_test_dir, "test_row_id_overflow").await?;
+    let high_water_mark = format!(
+        r#"{{"domainMetadata":{{"domain":"delta.rowTracking","configuration":"{{\"rowIdHighWaterMark\":{}}}","removed":false}}}}"#,
+        i64::MAX
+    );
+    add_commit(table_url.as_str(), store.as_ref(), 1, high_water_mark).await?;
+
+    // WHEN: one more row is appended.
+    let data = generate_data(schema, [vec![int32_array(vec![1])]])?;
+    let result = write_data_to_table(&helper, &table_url, engine.clone(), data).await;
+
+    // THEN: the commit fails and publishes nothing.
+    assert_result_error_with_message(result, "would overflow LONG");
+    let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    assert_eq!(snapshot.version(), 1);
+    Ok(())
+}
+
+#[apply(test_all_txn_modes)]
+#[tokio::test]
 async fn test_row_tracking_append(helper: impl TransactionTestHelper) -> delta_kernel::Result<()> {
     // Setup
     let _ = tracing_subscriber::fmt::try_init();

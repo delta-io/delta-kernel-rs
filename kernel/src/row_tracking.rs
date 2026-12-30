@@ -135,19 +135,31 @@ impl RowVisitor for RowTrackingVisitor {
                     "{NUM_RECORDS} must be present in Add actions when row tracking is enabled."
                 ))
             })?;
+            let base_row_id = self
+                .row_id_high_water_mark
+                .checked_add(1)
+                .ok_or_else(row_id_overflow)?;
             if self.collect_base_row_ids {
-                self.base_row_ids.push(self.row_id_high_water_mark + 1);
+                self.base_row_ids.push(base_row_id);
             }
-            self.row_id_high_water_mark += num_records;
+            self.row_id_high_water_mark = self
+                .row_id_high_water_mark
+                .checked_add(num_records)
+                .ok_or_else(row_id_overflow)?;
         }
 
         Ok(())
     }
 }
 
+pub(crate) fn row_id_overflow() -> KernelError {
+    KernelError::invalid_transaction_state("Assigning fresh row IDs would overflow LONG")
+}
+
 #[cfg(test)]
 mod tests {
     use derive_more::Constructor;
+    use rstest::rstest;
 
     use super::*;
     use crate::engine_data::GetData;
@@ -220,6 +232,40 @@ mod tests {
 
         // High water mark should only increase by non-zero records
         assert_eq!(visitor.row_id_high_water_mark, 15); // 10 + 0 + 0 + 5
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::empty_file(i64::MAX, vec![Some(0)])]
+    #[case::within_file(i64::MAX - 1, vec![Some(2)])]
+    #[case::across_files(i64::MAX - 1, vec![Some(1), Some(1)])]
+    fn test_visit_rejects_row_id_overflow(
+        #[case] high_water_mark: i64,
+        #[case] num_records: Vec<Option<i64>>,
+        #[values(false, true)] dry_run: bool,
+    ) {
+        let mut visitor = if dry_run {
+            RowTrackingVisitor::dry_run(Some(high_water_mark))
+        } else {
+            RowTrackingVisitor::new(Some(high_water_mark))
+        };
+        let row_count = num_records.len();
+        let num_records_mock = MockGetData::new(num_records);
+
+        let result = visitor.visit(row_count, &create_getters(&num_records_mock));
+        assert_result_error_with_message(result, "would overflow LONG");
+    }
+
+    #[test]
+    fn test_visit_assigns_last_row_id() -> KernelResult<()> {
+        let mut visitor = RowTrackingVisitor::new(Some(i64::MAX - 1));
+        let num_records_mock = MockGetData::new(vec![Some(1)]);
+
+        visitor.visit(1, &create_getters(&num_records_mock))?;
+
+        assert_eq!(visitor.take_base_row_ids(), vec![i64::MAX]);
+        assert_eq!(visitor.row_id_high_water_mark, i64::MAX);
 
         Ok(())
     }

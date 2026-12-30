@@ -17,7 +17,9 @@ use crate::expressions::{
 };
 use crate::plans::ir::nodes::Agg;
 use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt, RelationRef};
-use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
+use crate::row_tracking::{
+    ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata, row_id_overflow,
+};
 use crate::scan::log_replay::{STATS_NAME, STATS_PARSED_NAME};
 use crate::schema::{DataType, StructField, schema_ref};
 use crate::transaction::actions::build_remove_action_projection;
@@ -309,8 +311,4 @@ fn count_add_records(
 struct AddRecordCount {
     count: i64,
     total_records: Option<i64>,
-}
-
-fn row_id_overflow() -> KernelError {
-    KernelError::invalid_transaction_state("Assigning fresh row IDs would overflow LONG")
 }
