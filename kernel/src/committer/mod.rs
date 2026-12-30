@@ -36,6 +36,7 @@ pub use commit_types::{CommitMetadata, CommitProtocolMetadata, CommitResponse, C
 #[cfg(feature = "declarative-plans")]
 pub use declarative::write_commit_json_declarative;
 pub use filesystem::FileSystemCommitter;
+pub(crate) use publish_types::versions_are_contiguous;
 pub use publish_types::{CatalogCommit, PublishMetadata};
 use url::Url;
 

@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use ::test_utils::{
     LoggingTest, TestAction, actions_to_string, actions_to_string_catalog_managed, add_commit,
-    add_staged_commit, test_all_txn_modes,
+    add_staged_commit, compacted_log_path_for_versions, test_all_txn_modes,
 };
 use bytes::Bytes;
 use itertools::Itertools;
@@ -30,8 +30,8 @@ use crate::schema::schema_ref;
 use crate::snapshot::{PublicationWatermark, SnapshotHint};
 use crate::table_features::TableFeature;
 use crate::{
-    Engine, Error, FileMeta, FileSlice, KernelError, KernelResult, KernelResultIterator, Result,
-    Snapshot, SnapshotRef, StorageHandler, Version,
+    DeltaErrorCondition, Engine, Error, FileMeta, FileSlice, KernelError, KernelResult,
+    KernelResultIterator, Result, Snapshot, SnapshotRef, StorageHandler, Version,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -166,9 +166,11 @@ enum Event {
 enum Fault {
     None,
     HeadIo,
+    HeadOther,
     FallbackHeadIo,
     RebindHeadIo,
     CopyIo,
+    CopyOther,
     CopySucceededButIo,
     PrefixCopyIo,
     CopyMissing,
@@ -196,6 +198,7 @@ impl StorageHandler for PublicationStorage {
         let fault = *self.fault.lock().unwrap();
         let fail = match fault {
             Fault::HeadIo => true,
+            Fault::HeadOther => return Err(KernelError::generic("terminal HEAD failure")),
             Fault::FallbackHeadIo => self.events.lock().unwrap().contains(&Event::Copy(version)),
             Fault::RebindHeadIo => version == 1,
             _ => false,
@@ -226,6 +229,7 @@ impl StorageHandler for PublicationStorage {
                 Fault::CopyIo => {
                     return Err(KernelError::IOError(std::io::Error::other("copy failed")));
                 }
+                Fault::CopyOther => return Err(KernelError::generic("terminal copy failure")),
                 Fault::CopySucceededButIo => {
                     self.inner.copy_atomic(src, dest)?;
                     return Err(
@@ -245,7 +249,11 @@ impl StorageHandler for PublicationStorage {
                     self.cleanup_storage.delete(src)?;
                     return Err(KernelError::FileNotFound(src.to_string()));
                 }
-                Fault::None | Fault::HeadIo | Fault::RebindHeadIo | Fault::PrefixCopyIo => (),
+                Fault::None
+                | Fault::HeadIo
+                | Fault::HeadOther
+                | Fault::RebindHeadIo
+                | Fault::PrefixCopyIo => (),
             }
         }
         self.inner.copy_atomic(src, dest)
@@ -399,8 +407,8 @@ async fn filesystem_commit_publishes_downgrade(
         store.as_ref(),
         source,
         checkpointed,
-        true,
-        true,
+        true, /* downgrade */
+        true, /* publish_prefix */
     )
     .await?;
     let catalog_commits = snapshot
@@ -488,9 +496,11 @@ async fn filesystem_commit_publishes_downgrade(
 
 #[apply(test_all_txn_modes)]
 #[case::head_io(Fault::HeadIo, false)]
+#[case::head_other(Fault::HeadOther, false)]
 #[case::fallback_head_io(Fault::FallbackHeadIo, false)]
 #[case::rebind_head_io(Fault::RebindHeadIo, false)]
 #[case::copy_io(Fault::CopyIo, false)]
+#[case::copy_other(Fault::CopyOther, false)]
 #[case::copy_succeeded_but_io(Fault::CopySucceededButIo, false)]
 #[case::missing_source(Fault::CopyMissing, false)]
 #[case::concurrent_publication(Fault::ConcurrentPublish, true)]
@@ -508,9 +518,9 @@ async fn publication_failure_or_race(
         engine.as_ref(),
         store.as_ref(),
         Source::Full,
-        false,
-        true,
-        true,
+        false, /* checkpointed */
+        true,  /* downgrade */
+        true,  /* publish_prefix */
     )
     .await?;
     let segment = snapshot.log_segment();
@@ -550,6 +560,21 @@ async fn publication_failure_or_race(
             engine.storage_handler().head(&successor),
             Err(KernelError::FileNotFound(_))
         ));
+        let terminal_failure: Option<(&str, &[Event])> = match fault {
+            Fault::HeadOther => Some(("terminal HEAD failure", &[Event::Head(2)])),
+            Fault::CopyOther => Some((
+                "terminal copy failure",
+                &[Event::Head(2), Event::Head(1), Event::Copy(2)],
+            )),
+            _ => None,
+        };
+        if let Some((message, expected_events)) = terminal_failure {
+            assert!(matches!(result, Err(Error::Kernel(error))
+                    if matches!(error.without_backtrace(), KernelError::Generic(actual)
+                        if actual == message)));
+            assert_eq!(storage.events.lock().unwrap().as_slice(), expected_events);
+            return Ok(());
+        }
         let retry = if fault == Fault::CopyMissing {
             assert!(matches!(result, Err(Error::Kernel(error))
                     if matches!(error.without_backtrace(), KernelError::FileNotFound(path)
@@ -595,8 +620,15 @@ async fn catalog_write_does_not_publish(
     // GIVEN: a catalog-managed snapshot and a storage handler that rejects publication HEADs.
     let store = Arc::new(InMemory::new());
     let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
-    let snapshot =
-        read_snapshot(engine.as_ref(), store.as_ref(), source, false, false, true).await?;
+    let snapshot = read_snapshot(
+        engine.as_ref(),
+        store.as_ref(),
+        source,
+        false, /* checkpointed */
+        false, /* downgrade */
+        true,  /* publish_prefix */
+    )
+    .await?;
     let state = helper.new_state(Some(store));
     let (write_engine, storage) = observed_engine(engine, Fault::HeadIo, &helper);
     let committer = ObservedCommitter::new(&storage, true);
@@ -623,9 +655,9 @@ async fn rejects_catalog_committer_before_publishing_downgrade(
         engine.as_ref(),
         store.as_ref(),
         Source::Full,
-        false,
-        true,
-        true,
+        false, /* checkpointed */
+        true,  /* downgrade */
+        true,  /* publish_prefix */
     )
     .await?;
     let state = helper.new_state(Some(store));
@@ -657,9 +689,9 @@ async fn published_successor_covers_historical_staged_paths(
         engine.as_ref(),
         store.as_ref(),
         Source::Full,
-        false,
-        true,
-        true,
+        false, /* checkpointed */
+        true,  /* downgrade */
+        true,  /* publish_prefix */
     )
     .await?;
     let staged = snapshot
@@ -749,9 +781,9 @@ async fn published_downgrade_with_crc_survives_staged_source_cleanup(
         engine.as_ref(),
         store.as_ref(),
         Source::Full,
-        false,
-        true,
-        true,
+        false, /* checkpointed */
+        true,  /* downgrade */
+        true,  /* publish_prefix */
     )
     .await?;
     let snapshot = snapshot.write_checksum(engine.as_ref())?.1;
@@ -806,9 +838,9 @@ async fn published_prefix_cleanup_requires_checkpoint_to_reconstruct_snapshot(
         engine.as_ref(),
         store.as_ref(),
         Source::Full,
-        false,
-        false,
-        true,
+        false, /* checkpointed */
+        false, /* downgrade */
+        true,  /* publish_prefix */
     )
     .await?;
     let segment = base.log_segment();
@@ -873,7 +905,15 @@ async fn published_prefix_cleanup_requires_checkpoint_to_reconstruct_snapshot(
         assert_eq!(result.log_segment().checkpoint_version, Some(2));
         assert_eq!(events.last(), Some(&Event::Commit));
     } else {
-        assert!(result.is_err());
+        let error = result.unwrap_err();
+        let Error::Delta(error) = error else {
+            panic!("expected a version gap in the rebuilt log, got {error:?}");
+        };
+        assert_eq!(
+            error.condition(),
+            DeltaErrorCondition::DeltaVersionsNotContiguous
+        );
+        assert_eq!(error.parameters()[0].value(), "0,2,3");
         assert!(!events.contains(&Event::Commit));
         assert!(matches!(
             engine.storage_handler().head(&Url::parse(
@@ -882,6 +922,89 @@ async fn published_prefix_cleanup_requires_checkpoint_to_reconstruct_snapshot(
             Err(KernelError::FileNotFound(_))
         ));
     }
+    Ok(())
+}
+
+#[apply(test_all_txn_modes)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compacted_hint_with_gapped_staged_suffix_cannot_publish(
+    helper: impl TransactionTestHelper,
+) -> KernelResult<(), Box<dyn std::error::Error>> {
+    // GIVEN: a downgrade hint with staged versions 1 and 4 and compacted replay of versions 2-3.
+    let store = Arc::new(InMemory::new());
+    let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
+    let base = read_snapshot(
+        engine.as_ref(),
+        store.as_ref(),
+        Source::Full,
+        false, /* checkpointed */
+        false, /* downgrade */
+        false, /* publish_prefix */
+    )
+    .await?;
+    let tail = vec![
+        stage_commit(store.as_ref(), 3, commit_actions(3, false)?).await?,
+        stage_commit(store.as_ref(), 4, commit_actions(4, true)?).await?,
+    ];
+    let snapshot = Snapshot::builder_from(base)
+        .with_log_tail(tail)
+        .with_max_catalog_version(4)
+        .build(engine.as_ref())?;
+    let exported = snapshot.to_snapshot_hint()?;
+    let mut paths = exported
+        .log_segment_files()
+        .ascending_commit_files()
+        .iter()
+        .filter(|file| !matches!(file.version, 2 | 3))
+        .map(|file| LogPath::try_new(file.location.clone()))
+        .collect::<KernelResult<Vec<_>>>()?;
+    let compaction = snapshot
+        .table_root()
+        .join(compacted_log_path_for_versions(2, 3, "json").as_ref())?;
+    // These versions contain only commitInfo, which compactions omit.
+    engine
+        .storage_handler()
+        .put(&compaction, Bytes::new(), false /* overwrite */)?;
+    paths.push(LogPath::try_new(FileMeta::new(compaction, 0, 0))?);
+    let hint = SnapshotHint::try_new(
+        snapshot.table_root(),
+        4,
+        PublicationWatermark::InferFromLogPaths,
+        paths,
+        exported.protocol().clone(),
+        exported.metadata().clone(),
+        None,
+        None,
+        exported.freshness(),
+        None,
+    )?;
+    let snapshot = Snapshot::builder_for(snapshot.table_root())
+        .at_version(4)
+        .with_snapshot_hint(hint)
+        .build(engine.as_ref())?;
+    let state = helper.new_state(Some(store));
+    let (write_engine, storage) = observed_engine(engine, Fault::None, &helper);
+    let committer = ObservedCommitter::new(&storage, false);
+    let txn = transaction(&helper, snapshot, &write_engine)?;
+
+    // WHEN: a filesystem writer attempts to recover publication from the compacted snapshot.
+    let error = helper
+        .commit(txn, &write_engine, &committer, &state)
+        .unwrap_err();
+
+    // THEN: the reader's replay cover is insufficient for publication and nothing is copied.
+    let Error::Delta(error) = error else {
+        panic!("expected a version gap in the staged suffix, got {error:?}");
+    };
+    assert_eq!(
+        error.condition(),
+        DeltaErrorCondition::DeltaVersionsNotContiguous
+    );
+    assert_eq!(error.parameters()[0].value(), "1,4");
+    assert_eq!(
+        storage.events.lock().unwrap().as_slice(),
+        &[Event::Head(4), Event::Head(1)]
+    );
     Ok(())
 }
 
@@ -905,9 +1028,9 @@ async fn multiple_pending_commits_publish_in_order_and_retry_partial_progress(
         engine.as_ref(),
         store.as_ref(),
         Source::Full,
-        false,
-        false,
-        false,
+        false, /* checkpointed */
+        false, /* downgrade */
+        false, /* publish_prefix */
     )
     .await?;
     let tail = vec![stage_commit(store.as_ref(), 3, commit_actions(3, true)?).await?];

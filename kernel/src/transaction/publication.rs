@@ -1,10 +1,10 @@
 use tracing::warn;
 
-use crate::committer::CatalogCommit;
-use crate::path::LogPathFileType::StagedCommit;
+use crate::committer::{CatalogCommit, versions_are_contiguous};
 use crate::utils::require;
 use crate::{
-    Engine, FileMeta, KernelError, KernelResult, Result, Snapshot, SnapshotRef, StorageHandler,
+    DeltaError, Engine, FileMeta, KernelError, KernelResult, Result, Snapshot, SnapshotRef,
+    StorageHandler,
 };
 
 /// Recovers a published predecessor for a filesystem write based on a ratified downgrade.
@@ -13,22 +13,9 @@ pub(super) fn publish_staged_suffix(
     snapshot: &Snapshot,
 ) -> Result<Option<SnapshotRef>> {
     let segment = snapshot.log_segment();
-    let listed = &segment.listed;
-    // A canonical successor proves the earlier commits were published in order.
-    if !listed
-        .latest_commit_file
-        .as_ref()
-        .is_some_and(|file| file.file_type == StagedCommit)
-    {
+    let Some(staged_tail) = segment.staged_commit_suffix() else {
         return Ok(None);
-    }
-
-    let commits = &listed.ascending_commit_files;
-    let staged_start = commits
-        .iter()
-        .rposition(|file| file.file_type != StagedCommit)
-        .map_or(0, |index| index + 1);
-    let staged_tail = &commits[staged_start..];
+    };
     let storage = engine.storage_handler();
     let mut confirmed_metadata = Vec::new();
 
@@ -55,12 +42,18 @@ pub(super) fn publish_staged_suffix(
             last_version = last.version,
             "More than one ratified commit appears unpublished after a downgrade"
         );
+        // Compacted replay can omit original commits. Publication requires the staged suffix.
+        let versions = pending.iter().map(|file| file.version);
         require!(
-            pending
-                .array_windows()
-                .all(|[a, b]| a.version + 1 == b.version),
-            KernelError::invalid_log_segment("Expected a contiguous unpublished commit suffix")
-                .into()
+            versions_are_contiguous(versions.clone()),
+            DeltaError::versions_not_contiguous(
+                versions,
+                first.version,
+                last.version,
+                snapshot.version(),
+                None,
+            )
+            .into()
         );
     }
     // The protocol requires each version to be visible before publishing its successor.

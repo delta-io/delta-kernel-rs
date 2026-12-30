@@ -39,7 +39,7 @@ use crate::checkpoint::{
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
 #[cfg(feature = "declarative-cdf-in-dev")]
 use crate::commit_range::TableState;
-use crate::committer::{Committer, PublishMetadata};
+use crate::committer::{CatalogCommit, Committer, PublishMetadata, versions_are_contiguous};
 use crate::crc::{
     Crc, CrcDelta, DomainMetadataState, FileSizeHistogram, FileStats, SetTransactionState,
     try_write_crc_file,
@@ -2281,9 +2281,11 @@ impl Snapshot {
             self.log_segment().listed.max_published_version
         } else {
             require!(
-                unpublished_catalog_commits
-                    .array_windows()
-                    .all(|[a, b]| a.version() + 1 == b.version()),
+                versions_are_contiguous(
+                    unpublished_catalog_commits
+                        .iter()
+                        .map(CatalogCommit::version)
+                ),
                 Error::Kernel(KernelError::generic(format!(
                     "Expected ordered and contiguous unpublished catalog commits. \
                  Got: {unpublished_catalog_commits:?}"

@@ -163,14 +163,16 @@ Publishing matters because:
 
 ## Writing after a downgrade
 
-If a downgrade writer stops before publishing, the next filesystem write can recover from a
-Snapshot that includes the ratified downgrade. Kernel checks the filesystem and publishes any
-missing commits in version order before writing the successor. This applies to both imperative
-and declarative commits.
+If a downgrade writer stops before publishing, use a `Snapshot` that includes the ratified
+downgrade and commit with a filesystem committer such as `FileSystemCommitter`. Kernel uses
+the engine's `StorageHandler::head` and `StorageHandler::copy_atomic` to publish missing commits
+in version order before writing the successor. This applies to both imperative and declarative
+commits.
 
-When the commit returns a retryable I/O error during publication, retry the transaction as you
-would after a committer I/O error. Kernel checks which copies already succeeded. After a successful
-recovery, the returned Snapshot uses the published paths for those commits.
+If publication returns a retryable I/O error, retry the returned transaction. Kernel checks which
+copies already succeeded. If a ratified commit is missing from both its staged and published
+paths, Kernel returns a terminal error. After successful recovery, the returned `Snapshot` uses
+the published paths.
 
 ## Maintenance operations
 

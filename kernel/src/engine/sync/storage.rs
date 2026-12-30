@@ -100,7 +100,7 @@ impl StorageHandler for SyncStorageHandler {
             self.store.as_ref(),
             dest,
             get_bytes(self.store.as_ref(), src)?,
-            false,
+            false, /* overwrite */
         )
     }
 

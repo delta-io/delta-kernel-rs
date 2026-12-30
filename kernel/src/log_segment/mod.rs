@@ -967,8 +967,9 @@ impl LogSegment {
     /// Replaces retained staged commit references through `max_published_version` with published
     /// paths and their storage metadata.
     ///
-    /// The caller establishes which commits have been published. This method reads each replacement
-    /// file's metadata with HEAD because publication can change its modification time.
+    /// The caller establishes which commits have been published. This method uses HEAD to read
+    /// each canonical commit JSON file's metadata because publication can change its modification
+    /// time.
     /// `num_metadata_lookups` accumulates HEAD attempts, including an attempt returning an error.
     /// `max_published_version` cannot exceed `self.end_version` or be less than
     /// `self.listed.max_published_version`.
@@ -986,8 +987,7 @@ impl LogSegment {
         num_metadata_lookups: &mut u64,
     ) -> KernelResult<Option<Self>> {
         self.new_as_published_with(max_published_version, |location| {
-            // We expect publication to need one file, so prefer HEAD for the common case.
-            // Use publication counts and timings (#3929) to evaluate HEAD versus LIST.
+            // Use publication counts and timings (#3929) to evaluate batch metadata lookups.
             *num_metadata_lookups += 1;
             engine.storage_handler().head(location)
         })
@@ -1063,6 +1063,24 @@ impl LogSegment {
             }
         }
         Ok(Some(new_log_segment))
+    }
+
+    /// Returns the staged replay suffix if the latest commit still has a staged path.
+    ///
+    /// A checkpoint can leave an empty suffix with a staged commit retained for timestamp reads.
+    pub(crate) fn staged_commit_suffix(&self) -> Option<&[ParsedLogPath]> {
+        let latest = self.listed.latest_commit_file.as_ref()?;
+        if latest.file_type != StagedCommit {
+            return None;
+        }
+
+        // A canonical successor establishes that earlier commits were published in order.
+        let commits = self.listed.ascending_commit_files();
+        let start = commits
+            .iter()
+            .rposition(|file| file.file_type != StagedCommit)
+            .map_or(0, |index| index + 1);
+        Some(&commits[start..])
     }
 
     pub(crate) fn get_unpublished_catalog_commits(&self) -> KernelResult<Vec<CatalogCommit>> {

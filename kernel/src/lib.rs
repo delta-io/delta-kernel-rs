@@ -732,8 +732,11 @@ pub trait StorageHandler: AsAny {
         self.read_small_file(file)
     }
 
-    /// Copy a file atomically from source to destination. If the destination file already exists,
-    /// it must return Err(KernelError::FileAlreadyExists).
+    /// Atomically create the destination with a copy of the source.
+    ///
+    /// A missing source returns [`KernelError::FileNotFound`]. An existing destination is preserved
+    /// and returns [`KernelError::FileAlreadyExists`]. If both conditions hold, either error is
+    /// valid.
     fn copy_atomic(&self, src: &Url, dest: &Url) -> KernelResult<()>;
 
     /// Write data to the specified path.

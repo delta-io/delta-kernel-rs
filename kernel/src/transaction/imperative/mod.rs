@@ -57,11 +57,10 @@ struct CommitBatches {
 // Imperative commit APIs
 // =============================================================================
 impl<STATE: 'static> Transaction<STATE, Imperative> {
-    /// Consume the transaction and commit it to the table. The result is a result of
-    /// [CommitResult] with the following semantics:
-    /// - Ok(CommitResult) for either success or a recoverable error (includes the failed
-    ///   transaction in case of a conflict so the user can retry, etc.)
-    /// - Err(KernelError) indicates a non-retryable error (e.g. logic/validation error).
+    /// Consume the transaction and commit it to the table.
+    ///
+    /// Successes and recoverable failures return a [`CommitResult`]. Terminal failures return an
+    /// error.
     ///
     /// `committer` performs the atomic commit. Catalog-managed tables require a catalog committer
     /// and path-based tables a non-catalog one, such as [`FileSystemCommitter`]. A retry of a
@@ -73,8 +72,12 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// A path-based write from a snapshot ending in a ratified downgrade ensures the retained
     /// staged suffix is published before preparing the commit. Kernel checks destinations with
     /// [`StorageHandler::head`] and publishes missing commits in version order with
-    /// [`StorageHandler::copy_atomic`]. Publication failures prevent the successor commit and use
-    /// the commit result semantics above.
+    /// [`StorageHandler::copy_atomic`].
+    ///
+    /// A [`KernelError::IOError`] during publication returns [`CommitResult::Retryable`] with the
+    /// transaction. A retry checks the destinations again and copies the remaining suffix. A
+    /// ratified commit missing from both its staged and canonical paths, or a log gap that prevents
+    /// rebuilding the read version, returns a terminal error before Kernel writes the successor.
     ///
     /// [`FileSystemCommitter`]: crate::committer::FileSystemCommitter
     /// [`RetryableTransaction`]: super::RetryableTransaction

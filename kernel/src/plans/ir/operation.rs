@@ -68,13 +68,12 @@ pub enum IoOperation {
     /// Retrieve metadata for a single file (HEAD request).
     ///
     /// Returns [`PlanResult::FileMeta`](crate::plans::PlanResult::FileMeta) with a single entry.
-    /// If the file does not exist, the executor should return an error.
+    /// A missing file returns [`KernelError::FileNotFound`](crate::KernelError::FileNotFound).
     HeadFile { url: Url },
     /// Atomically copy a file from `source` to `destination`.
     ///
-    /// The copy must be atomic: if `destination` already exists, the executor should return
-    /// [`KernelError::FileAlreadyExists`](crate::KernelError::FileAlreadyExists) without modifying
-    /// it. Returns [`PlanResult::Unit`](crate::plans::PlanResult::Unit) on success.
+    /// Follows [`StorageHandler::copy_atomic`](crate::StorageHandler::copy_atomic), including its
+    /// error semantics. Returns [`PlanResult::Unit`](crate::plans::PlanResult::Unit) on success.
     AtomicCopy { source: Url, destination: Url },
     /// Read the footer of a Parquet file.
     ///
