@@ -1219,7 +1219,10 @@ async fn inline_checkpoint_hint_keeps_only_published_totals(
     let protocol = if use_v2 {
         create_v2_checkpoint_protocol_action()
     } else {
-        Action::Protocol(Protocol::try_new_legacy(1, 2)?)
+        Action::Protocol(Protocol::try_new_legacy(
+            1, /* min_reader_version */
+            2, /* min_writer_version */
+        )?)
     };
     write_commit_to_store(
         &store,
@@ -1679,7 +1682,7 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     if declarative {
         write_v1_checkpoint(&snapshot_v1, &engine, declarative)?;
     } else {
-        let (_, historical_snapshot) = snapshot_v1.checkpoint(&engine, None)?;
+        let (_, historical_snapshot) = snapshot_v1.checkpoint(&engine, None /* spec */)?;
         assert_eq!(
             historical_snapshot.log_segment().last_checkpoint_version(),
             Some(2)

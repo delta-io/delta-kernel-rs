@@ -2019,10 +2019,11 @@ impl Snapshot {
     ///
     /// If a checkpoint already exists at this version, returns
     /// [`CheckpointWriteResult::AlreadyExists`] with the original snapshot unchanged.
-    /// Otherwise, writes a checkpoint parquet file and the `_last_checkpoint` file and returns
-    /// [`CheckpointWriteResult::Written`] with an updated [`SnapshotRef`] whose log segment
-    /// reflects the new checkpoint. Commits and compaction files subsumed by the checkpoint are
-    /// dropped from the returned snapshot.
+    /// Otherwise, writes the checkpoint and returns [`CheckpointWriteResult::Written`] with
+    /// an updated [`SnapshotRef`]. The returned snapshot drops commits and compaction files
+    /// covered by the checkpoint and retains the published `_last_checkpoint` hint. If the
+    /// existing hint points to a newer checkpoint, Kernel leaves it unchanged and the returned
+    /// snapshot has no matching hint for the checkpoint just written.
     ///
     /// # Parameters
     /// - `engine`: Engine for data processing and I/O

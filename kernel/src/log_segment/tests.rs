@@ -5546,13 +5546,34 @@ async fn test_try_new_with_checkpoint(
     assert!(!log_segment.listed.ascending_commit_files.is_empty());
     assert!(!log_segment.listed.ascending_compaction_files.is_empty());
 
+    // GIVEN: the segment already knows about a newer checkpoint.
+    log_segment.last_checkpoint_metadata = Some(LastCheckpointHint {
+        version: CHECKPOINT_VERSION + 1,
+        ..Default::default()
+    });
+    let checkpoint = create_log_path(&ckpt_url);
+
+    // WHEN: publication is skipped, preserve the newer hint for future writes.
+    let skipped = log_segment
+        .try_new_with_checkpoint(checkpoint.clone(), None /* last_checkpoint_hint */)
+        .unwrap();
+    assert_eq!(
+        skipped.last_checkpoint_metadata,
+        log_segment.last_checkpoint_metadata
+    );
+    assert!(skipped.checkpoint_hint().is_none());
+
+    // WHEN: publication succeeds, replace the previous hint.
+    let published_hint = LastCheckpointHint {
+        version: CHECKPOINT_VERSION,
+        ..Default::default()
+    };
     let result = log_segment
-        .try_new_with_checkpoint(
-            create_log_path(&ckpt_url),
-            None, /* last_checkpoint_hint */
-        )
+        .try_new_with_checkpoint(checkpoint, Some(published_hint.clone()))
         .unwrap();
 
+    // THEN: the new segment retains the published hint and drops the covered commits.
+    assert_eq!(result.last_checkpoint_metadata, Some(published_hint));
     assert_eq!(result.checkpoint_version, Some(CHECKPOINT_VERSION));
     assert_eq!(result.listed.checkpoint_parts.len(), 1);
     assert_eq!(
@@ -5561,7 +5582,6 @@ async fn test_try_new_with_checkpoint(
     );
     assert!(result.listed.ascending_commit_files.is_empty());
     assert!(result.listed.ascending_compaction_files.is_empty());
-    assert!(result.last_checkpoint_metadata.is_none());
     assert_eq!(
         result.listed.latest_crc_file.as_ref().map(|c| c.version),
         expected_crc_version
