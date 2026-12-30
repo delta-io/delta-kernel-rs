@@ -920,14 +920,10 @@ impl LogSegment {
             .listed
             .latest_crc_file
             .take_if(|crc| crc.version < checkpoint_version);
-        // Finalization skips publication if a newer hint was already observed. Keep that
-        // version guard on the returned snapshot, even though it cannot use the newer hint.
-        if self
-            .last_checkpoint_version()
-            .is_none_or(|v| v <= checkpoint_version)
-        {
+        // If finalization skipped publication, keep the newer hint on the cloned segment.
+        if let Some(hint) = hint {
             new_log_segment.last_checkpoint_metadata =
-                hint.map(|hint| hint.for_snapshot(&new_log_segment.listed.checkpoint_parts));
+                Some(hint.for_snapshot(&new_log_segment.listed.checkpoint_parts));
         }
         Ok(new_log_segment)
     }

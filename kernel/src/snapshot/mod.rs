@@ -2145,7 +2145,7 @@ impl Snapshot {
             _ => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
         };
 
-        let mut info = match write_result {
+        let info = match write_result {
             Ok(info) => info,
             Err(KernelError::FileAlreadyExists(_)) => {
                 // NOTE: Per write_parquet_file's documentation, it should silently overwrite
@@ -2169,7 +2169,8 @@ impl Snapshot {
         );
         // TODO(#3828): Report separate outcome and duration metrics for `_last_checkpoint`
         // publication.
-        writer.write_last_checkpoint(engine, &info.last_checkpoint_stats, info.v2_checkpoint)?;
+        let hint =
+            writer.write_last_checkpoint(engine, &info.last_checkpoint_stats, info.v2_checkpoint)?;
 
         let checkpoint_log_path = ParsedLogPath::new(info.file_meta).ok_or_else(|| {
             KernelError::internal_error("Checkpoint path could not be parsed as a log path")
@@ -2186,10 +2187,9 @@ impl Snapshot {
                 SelectedCheckpointType::V2
             }
         };
-        let hint = info.last_checkpoint_stats.take_hint(self.version())?;
         let new_log_segment = self
             .log_segment
-            .try_new_with_checkpoint(checkpoint_log_path, Some(hint))?;
+            .try_new_with_checkpoint(checkpoint_log_path, hint)?;
         // Carry only an at-version CRC forward: the checkpoint drops the commits below it, so a
         // stale base could no longer be advanced over them.
         let mut new_snapshot = Snapshot::new_with_crc(
