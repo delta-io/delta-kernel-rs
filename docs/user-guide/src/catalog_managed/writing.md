@@ -161,6 +161,19 @@ Publishing matters because:
   operate on published versions.
 - It reduces the number of commits the catalog needs to store and serve.
 
+## Writing after a downgrade
+
+If a downgrade writer stops before publishing, use a `Snapshot` that includes the ratified
+downgrade and commit with a filesystem committer such as `FileSystemCommitter`. Kernel uses
+the engine's `StorageHandler::head` and `StorageHandler::copy_atomic` to publish missing commits
+in version order before writing the successor. This applies to both imperative and declarative
+commits.
+
+If publication returns a retryable I/O error, retry the returned transaction. Kernel checks which
+copies already succeeded. If a ratified commit is missing from both its staged and published
+paths, Kernel returns a terminal error. After successful recovery, the returned `Snapshot` uses
+the published paths.
+
 ## Maintenance operations
 
 Once commits are published, you can perform maintenance operations on the published

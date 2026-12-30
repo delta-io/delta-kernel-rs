@@ -38,7 +38,8 @@ use crate::utils::{PhantomType, require};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::version_as_i64;
 use crate::{
-    DataType, Engine, EngineData, FileMeta, KernelResult, KernelResultIterator, Result, Version,
+    DataType, Engine, EngineData, Error, FileMeta, KernelResult, KernelResultIterator, Result,
+    Version,
 };
 
 #[cfg(feature = "internal-api")]
@@ -69,6 +70,9 @@ mod domain_metadata;
 mod exec_mode;
 mod imperative;
 mod operation;
+mod publication;
+#[cfg(test)]
+mod publication_tests;
 #[cfg(test)]
 mod test_fixtures;
 #[cfg(any(test, all(feature = "test-utils", feature = "default-engine-base")))]
@@ -884,7 +888,6 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             (true, true) => CommitType::CatalogManagedCreate,
             (true, false) => CommitType::PathBasedCreate,
             (false, true) => CommitType::CatalogManagedWrite,
-            // TODO(#3852): Publish retained catalog commits before executing a path-based write.
             (false, false) => CommitType::PathBasedWrite,
         }
     }
@@ -909,11 +912,29 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         }
     }
 
-    /// Builds the [`CommitMetadata`] for this transaction. Determines the commit type,
-    /// validates the committer, and assembles the protocol/metadata state.
+    /// Validates the committer and makes a ratified downgrade readable through its canonical paths
+    /// before action preparation reads the predecessor's in-commit timestamp.
+    fn prepare_commit(
+        &mut self,
+        engine: &dyn Engine,
+        committer: &dyn Committer,
+    ) -> Result<CommitType> {
+        let commit_type =
+            Self::determine_commit_type(self.is_create_table(), &self.effective_table_config);
+        Self::validate_commit_type(committer.is_catalog_committer(), &commit_type)?;
+        if commit_type == CommitType::PathBasedWrite
+            && let Some(published_snapshot) =
+                publication::publish_staged_suffix(engine, self.read_snapshot()?)?
+        {
+            self.read_snapshot_opt = Some(published_snapshot);
+        }
+        Ok(commit_type)
+    }
+
+    /// Assembles the protocol and metadata state for the selected commit type.
     fn create_commit_metadata(
         &self,
-        committer: &dyn Committer,
+        commit_type: CommitType,
         commit_version: Version,
         in_commit_timestamp: Option<i64>,
         new_protocol: Option<Protocol>,
@@ -921,14 +942,11 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         domain_metadata_changes: Vec<crate::actions::DomainMetadata>,
     ) -> KernelResult<CommitMetadata> {
         let log_root = LogRoot::new(self.effective_table_config.table_root().clone())?;
-        let is_create = self.is_create_table();
-        let commit_type = Self::determine_commit_type(is_create, &self.effective_table_config);
-        Self::validate_commit_type(committer.is_catalog_committer(), &commit_type)?;
         // For create-table: previous P&M is None (no prior table), new P&M is set.
         // For existing table with metadata change: previous P&M is from snapshot, new P&M
         // is from effective config.
         // For existing table without metadata change: previous P&M is from snapshot, new is None.
-        let (read_protocol, read_metadata, max_published_version) = if is_create {
+        let (read_protocol, read_metadata, max_published_version) = if commit_type.is_create() {
             (None, None, None)
         } else {
             let snap = self.read_snapshot()?;
@@ -1468,14 +1486,20 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                     .record("failure_reason", CommitFailureReason::Conflict.as_ref());
                 Ok(CommitResult::Conflicted(self.into_conflicted(version)))
             }
-            // TODO: we may want to be more or less selective about what is retryable (this is tied
-            // to the idea of "what kind of Errors should write_json_file return?")
-            Err(e) if matches!(e.without_backtrace(), KernelError::IOError(_)) => {
+            Err(error) => self.translate_commit_failure(error.into()),
+        }
+    }
+
+    fn translate_commit_failure(self, error: Error) -> Result<CommitResult<STATE, MODE>> {
+        match error {
+            Error::Kernel(error)
+                if matches!(error.without_backtrace(), KernelError::IOError(_)) =>
+            {
                 tracing::Span::current()
                     .record("failure_reason", CommitFailureReason::RetryableIo.as_ref());
-                Ok(CommitResult::Retryable(self.into_retryable(e)))
+                Ok(CommitResult::Retryable(self.into_retryable(error)))
             }
-            Err(e) => Err(e.into()),
+            error => Err(error),
         }
     }
 

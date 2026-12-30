@@ -57,11 +57,10 @@ struct CommitBatches {
 // Imperative commit APIs
 // =============================================================================
 impl<STATE: 'static> Transaction<STATE, Imperative> {
-    /// Consume the transaction and commit it to the table. The result is a result of
-    /// [CommitResult] with the following semantics:
-    /// - Ok(CommitResult) for either success or a recoverable error (includes the failed
-    ///   transaction in case of a conflict so the user can retry, etc.)
-    /// - Err(KernelError) indicates a non-retryable error (e.g. logic/validation error).
+    /// Consume the transaction and commit it to the table.
+    ///
+    /// Successes and recoverable failures return a [`CommitResult`]. Terminal failures return an
+    /// error.
     ///
     /// `committer` performs the atomic commit. Catalog-managed tables require a catalog committer
     /// and path-based tables a non-catalog one, such as [`FileSystemCommitter`]. A retry of a
@@ -70,8 +69,20 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// `ALTER TABLE` returns a validation error if any data-file batches or manifest writes are
     /// staged. Empty or fully unselected data-file batches are also rejected.
     ///
+    /// A path-based write from a snapshot ending in a ratified downgrade ensures the retained
+    /// staged suffix is published before preparing the commit. Kernel checks destinations with
+    /// [`StorageHandler::head`] and publishes missing commits in version order with
+    /// [`StorageHandler::copy_atomic`].
+    ///
+    /// A [`KernelError::IOError`] during publication returns [`CommitResult::Retryable`] with the
+    /// transaction. A retry checks the destinations again and copies the remaining suffix. A
+    /// ratified commit missing from both its staged and canonical paths, or a log gap that prevents
+    /// rebuilding the read version, returns a terminal error before Kernel writes the successor.
+    ///
     /// [`FileSystemCommitter`]: crate::committer::FileSystemCommitter
     /// [`RetryableTransaction`]: super::RetryableTransaction
+    /// [`StorageHandler::head`]: crate::StorageHandler::head
+    /// [`StorageHandler::copy_atomic`]: crate::StorageHandler::copy_atomic
     #[instrument(
         parent = &self.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -97,7 +108,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         err
     )]
     pub fn commit(
-        self,
+        mut self,
         engine: &dyn Engine,
         committer: &dyn Committer,
     ) -> Result<CommitResult<STATE>> {
@@ -108,6 +119,10 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         self.validate_commit()?;
         self.validate_removal_dependent_guards(self.staged_data_changes.num_dv_updates > 0)?;
         self.validate_file_actions()?;
+        let commit_type = match self.prepare_commit(engine, committer) {
+            Ok(commit_type) => commit_type,
+            Err(error) => return self.translate_commit_failure(error),
+        };
 
         // === Action generation ===
         let NonfileCommitActions {
@@ -133,7 +148,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
 
         // === Commit ===
         let commit_metadata = self.create_commit_metadata(
-            committer,
+            commit_type,
             commit_version,
             kernel_commit_info.in_commit_timestamp,
             protocol,

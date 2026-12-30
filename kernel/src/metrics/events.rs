@@ -1381,7 +1381,8 @@ pub struct TransactionCommitSuccess {
     pub is_blind_append: bool,
     pub data_change: bool,
     pub operation: Option<String>,
-    /// Time assembling and validating the commit, before the committer call.
+    /// Time before the committer call, including validation, action assembly, and any synchronous
+    /// publication needed after a downgrade.
     pub prepare_duration: Duration,
     /// Time in the committer's `commit()` call.
     pub committer_duration: Duration,

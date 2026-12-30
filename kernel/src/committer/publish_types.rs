@@ -1,5 +1,6 @@
 //! Types for publishing catalog commits to the Delta log.
 
+use itertools::Itertools as _;
 use url::Url;
 
 use crate::path::{LogPathFileType, ParsedLogPath, published_commit_file_name};
@@ -119,9 +120,7 @@ impl PublishMetadata {
     }
 
     fn validate_contiguous(commits_to_publish: &[CatalogCommit]) -> KernelResult<()> {
-        commits_to_publish
-            .array_windows()
-            .all(|[a, b]| a.version() + 1 == b.version())
+        versions_are_contiguous(commits_to_publish.iter().map(CatalogCommit::version))
             .then_some(())
             .ok_or_else(|| {
                 KernelError::Generic(format!(
@@ -148,6 +147,12 @@ impl PublishMetadata {
             ))),
         }
     }
+}
+
+pub(crate) fn versions_are_contiguous(versions: impl Iterator<Item = Version>) -> bool {
+    versions
+        .tuple_windows()
+        .all(|(previous, next)| previous.checked_add(1) == Some(next))
 }
 
 #[cfg(test)]

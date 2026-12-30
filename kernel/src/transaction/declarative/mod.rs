@@ -44,7 +44,8 @@ use crate::{Engine, KernelError, KernelResult, Result};
 impl<S> Transaction<S, Declarative> {
     /// Consume the transaction and commit it to the table.
     ///
-    /// See [`Transaction::commit`] for result semantics and validation requirements.
+    /// See [`Transaction::commit`] for result semantics, validation, and publication after a
+    /// catalog-managed table downgrade.
     /// The engine's plan executor runs plans against retained relations, which must remain valid
     /// for the duration of the transaction (see [`Declarative`]). The engine also reads the table
     /// metadata needed to prepare the commit.
@@ -77,7 +78,7 @@ impl<S> Transaction<S, Declarative> {
         err
     )]
     pub fn commit_declarative(
-        self,
+        mut self,
         engine: &dyn Engine,
         committer: &dyn Committer,
     ) -> Result<CommitResult<S, Declarative>> {
@@ -95,6 +96,10 @@ impl<S> Transaction<S, Declarative> {
             dv_updates.as_ref(),
         )?;
         self.validate_removal_dependent_guards(num_dv_updates > 0)?;
+        let commit_type = match self.prepare_commit(engine, committer) {
+            Ok(commit_type) => commit_type,
+            Err(error) => return self.translate_commit_failure(error),
+        };
 
         // === Action generation ===
         let nonfile = self.prepare_nonfile_actions(engine)?;
@@ -112,7 +117,7 @@ impl<S> Transaction<S, Declarative> {
 
         // === Commit ===
         let commit_metadata = self.create_commit_metadata(
-            committer,
+            commit_type,
             commit_version,
             kernel_commit_info.in_commit_timestamp,
             protocol,

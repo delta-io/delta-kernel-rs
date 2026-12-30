@@ -39,7 +39,7 @@ use crate::checkpoint::{
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
 #[cfg(feature = "declarative-cdf-in-dev")]
 use crate::commit_range::TableState;
-use crate::committer::{Committer, PublishMetadata};
+use crate::committer::{CatalogCommit, Committer, PublishMetadata, versions_are_contiguous};
 use crate::crc::{
     Crc, CrcDelta, DomainMetadataState, FileSizeHistogram, FileStats, SetTransactionState,
     try_write_crc_file,
@@ -305,6 +305,20 @@ impl Snapshot {
             #[cfg(feature = "adaptive-metadata-in-dev")]
             LastManifestCommitResolution::Unresolved,
         ))
+    }
+
+    /// Returns this snapshot with published file references at the same version.
+    pub(crate) fn with_published_log_segment(
+        &self,
+        log_segment: LogSegment,
+    ) -> Result<SnapshotRef> {
+        Ok(Arc::new(Self::new_with_crc(
+            log_segment,
+            self.table_configuration().clone(),
+            self.base_crc().cloned(),
+            self.built_as_latest,
+            self.skipped_new_checkpoints,
+        )?))
     }
 
     fn validate_configuration_and_crc(
@@ -2267,9 +2281,11 @@ impl Snapshot {
             self.log_segment().listed.max_published_version
         } else {
             require!(
-                unpublished_catalog_commits
-                    .array_windows()
-                    .all(|[a, b]| a.version() + 1 == b.version()),
+                versions_are_contiguous(
+                    unpublished_catalog_commits
+                        .iter()
+                        .map(CatalogCommit::version)
+                ),
                 Error::Kernel(KernelError::generic(format!(
                     "Expected ordered and contiguous unpublished catalog commits. \
                  Got: {unpublished_catalog_commits:?}"
@@ -2317,13 +2333,7 @@ impl Snapshot {
                 else {
                     return Ok(None);
                 };
-                Ok(Some(Arc::new(Snapshot::new_with_crc(
-                    log_segment,
-                    self.table_configuration().clone(),
-                    self.base_crc().cloned(),
-                    self.built_as_latest,
-                    self.skipped_new_checkpoints,
-                )?)))
+                self.with_published_log_segment(log_segment).map(Some)
             },
         );
         span.record("num_metadata_lookups", num_metadata_lookups);
