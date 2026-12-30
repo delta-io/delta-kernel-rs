@@ -234,13 +234,15 @@ impl LastCheckpointHint {
     }
 
     /// Derives the Remove count from `sidecarNumActions` minus the tagged `numOfAddFiles`.
-    /// Returns `None` if the sidecars have no file actions or the counts are missing or
-    /// inconsistent.
+    /// The calculation works without a sidecar list or a usable `size`. It returns `None`
+    /// for missing or inconsistent counts, zero file actions or an explicitly empty list.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn num_remove_files(&self) -> Option<u64> {
         let tagged_num_add_files = self.checkpoint_metadata_tag(CHECKPOINT_NUM_ADD_FILES_TAG)?;
-        if self.num_add_files() != Some(tagged_num_add_files) || self.num_sidecars()? == 0 {
+        if self.num_add_files() != Some(tagged_num_add_files)
+            || matches!(self.v2_checkpoint()?.sidecar_files(), Some([]))
+        {
             return None;
         }
         self.checkpoint_metadata_tag(SIDECAR_NUM_ACTIONS_TAG)
@@ -1953,10 +1955,8 @@ mod tests {
         let mut last_checkpoint_hint = classic_sidecar_hint();
         last_checkpoint_hint.size = size;
         assert_eq!(last_checkpoint_hint.num_sidecars(), expected);
-        assert_eq!(
-            last_checkpoint_hint.num_remove_files(),
-            expected.map(|_| 35)
-        );
+        // The tags still describe 40 actions and five Adds even if the size is unknown.
+        assert_eq!(last_checkpoint_hint.num_remove_files(), Some(35));
     }
 
     #[test]
@@ -2143,7 +2143,7 @@ mod tests {
                 .unwrap()
                 .remove(CHECKPOINT_NUM_ADD_FILES_TAG);
         }
-        let root = create_log_path("memory:///_delta_log/00000000000000000005.checkpoint.parquet");
+        // The average depends on the action total and sidecar count, even without an Add tag.
         assert_eq!(
             last_checkpoint_hint.average_file_actions_per_sidecar(),
             Some(40.0 / 31.0)
@@ -2154,6 +2154,7 @@ mod tests {
             serde_json::from_slice(&last_checkpoint_hint.to_json_bytes()).unwrap();
 
         // THEN: Statistics survive the round trip. Replay still reads the classic root.
+        let root = create_log_path("memory:///_delta_log/00000000000000000005.checkpoint.parquet");
         assert!(!retained.applies_to(&[root]));
         assert_eq!(retained.num_sidecars(), Some(31));
         assert_eq!(retained.num_add_files(), has_add_tag.then_some(5));
