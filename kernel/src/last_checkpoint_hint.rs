@@ -1913,7 +1913,7 @@ mod tests {
     #[rstest]
     #[case(PARQUET)]
     #[case("v2-json-sidecars-struct-stats-only")]
-    fn reads_dbr_hint_from_snapshot(#[case] name: &str) {
+    fn reads_v2_sidecar_statistics_from_snapshot_hint(#[case] name: &str) {
         let (_, snapshot, _dir) = load_test_table(name).unwrap();
         let hint = snapshot.last_checkpoint_hint().unwrap();
         let v2 = hint.v2_checkpoint.as_ref().unwrap();
