@@ -140,7 +140,7 @@ mod tests {
         true
     )]
     #[case::struct_with_file_key(
-        MapType::new(DataType::from(schema! { nullable "f": (DataType::file_type()) }),
+        MapType::new(schema! { nullable "f": (DataType::file_type()) },
                      DataType::STRING, true).into(),
         true
     )]

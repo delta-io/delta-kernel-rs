@@ -153,7 +153,7 @@ struct FileColumns<'a> {
 }
 
 impl<'a> FileColumns<'a> {
-    fn new(file: &'a StructArray) -> KernelResult<Self> {
+    fn try_new(file: &'a StructArray) -> KernelResult<Self> {
         let field = |name: &str| {
             file.column_by_name(name)
                 .ok_or_else(|| make_arrow_error(format!("`file` value is missing field '{name}'")))
@@ -427,7 +427,7 @@ fn visit_file(
     path: &[String],
     check: &impl Fn(&FileValue<'_>) -> Result<(), Cow<'static, str>>,
 ) -> KernelResult<()> {
-    let columns = FileColumns::new(file)?;
+    let columns = FileColumns::try_new(file)?;
     for row in (0..file.len()).filter(|&row| present[row]) {
         check(&FileValue {
             columns: &columns,
@@ -827,10 +827,8 @@ mod tests {
             Arc::new(list) as ArrayRef,
         )]);
         let inner = StructType::new_unchecked([StructField::nullable("f", DataType::file_type())]);
-        let schema = StructType::new_unchecked([StructField::nullable(
-            "a",
-            ArrayType::new(DataType::from(inner), true),
-        )]);
+        let schema =
+            StructType::new_unchecked([StructField::nullable("a", ArrayType::new(inner, true))]);
         validate_file_values_for_read(&data, &schema).unwrap();
     }
 

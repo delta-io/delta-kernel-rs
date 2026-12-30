@@ -16,7 +16,6 @@ use delta_kernel::engine::arrow_conversion::TryFromKernel;
 use delta_kernel::expressions::Scalar;
 use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use delta_kernel::schema::{StructType, schema, schema_ref};
-use delta_kernel::transaction::CommitResult;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Engine, KernelError, Snapshot};
@@ -287,13 +286,7 @@ async fn test_v2_checkpoint_parquet_write(
     )
     .await?;
 
-    let CommitResult::Committed(committed) = result else {
-        panic!("Expected Committed");
-    };
-
-    let snapshot = committed
-        .post_commit_snapshot()
-        .expect("expected post-commit snapshot");
+    let snapshot = result.unwrap_post_commit_snapshot();
 
     // This writes to parquet — will fail if the checkpointMetadata batch has a different
     // schema than the action batches.
@@ -1093,12 +1086,7 @@ async fn v2_table_with_domain_metadata_and_txn<E: TaskExecutor>(
 
 /// Extracts a named struct column from a `RecordBatch`, panicking if missing or wrong type.
 fn get_struct_column_from_record_batch<'a>(batch: &'a RecordBatch, name: &str) -> &'a StructArray {
-    batch
-        .column_by_name(name)
-        .unwrap_or_else(|| panic!("batch should have column '{name}'"))
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .unwrap_or_else(|| panic!("column '{name}' should be a StructArray"))
+    test_utils::get_column!(batch, name, StructArray)
 }
 
 /// Returns indices of non-null (valid) rows for a column in a batch.
@@ -1108,12 +1096,7 @@ fn valid_row_indices(col: &dyn Array, num_rows: usize) -> Vec<usize> {
 
 /// Extracts a named struct sub-column from a `StructArray`, panicking if missing or wrong type.
 fn get_struct_column_from_struct_array<'a>(parent: &'a StructArray, name: &str) -> &'a StructArray {
-    parent
-        .column_by_name(name)
-        .unwrap_or_else(|| panic!("struct should have field '{name}'"))
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .unwrap_or_else(|| panic!("field '{name}' should be a StructArray"))
+    test_utils::get_column!(parent, name, StructArray)
 }
 
 /// Lists all sidecar parquet files in the `_sidecars` directory.
@@ -1232,12 +1215,10 @@ fn assert_sidecars_contain_only_file_actions(
 
         let adds = sidecar_batch
             .column_by_name("add")
-            .map(|c| valid_row_indices(c, sidecar_batch.num_rows()).len())
-            .unwrap_or(0);
+            .map_or(0, |c| valid_row_indices(c, sidecar_batch.num_rows()).len());
         let removes = sidecar_batch
             .column_by_name("remove")
-            .map(|c| valid_row_indices(c, sidecar_batch.num_rows()).len())
-            .unwrap_or(0);
+            .map_or(0, |c| valid_row_indices(c, sidecar_batch.num_rows()).len());
         per_sidecar_counts.push((adds, removes));
     }
     per_sidecar_counts.sort();

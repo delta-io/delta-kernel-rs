@@ -1370,12 +1370,7 @@ mod tests {
         let meta = FileMeta::new(Url::parse("file:///x").unwrap(), 0, size);
         match expected {
             Some(v) => assert_eq!(meta.size_as_i64().unwrap(), v),
-            None => assert!(
-                meta.size_as_i64()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("exceeds i64::MAX")
-            ),
+            None => assert_result_error_with_message(meta.size_as_i64(), "exceeds i64::MAX"),
         }
     }
 }

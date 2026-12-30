@@ -23,6 +23,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use itertools::Itertools;
+
 use super::{build_evolved_table_config, missing_max_column_id};
 use crate::expressions::ColumnName;
 use crate::schema::collation_utils::rewrite_collation_field_prefix;
@@ -100,10 +102,9 @@ pub(crate) fn evolve_to_target_schema(
     let configuration = new_max_column_id
         .map(|id| (COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string()))
         .into_iter()
-        .chain(stats_columns.map(|columns| {
-            let columns: Vec<_> = columns.iter().map(ColumnName::to_string).collect();
-            (DATA_SKIPPING_STATS_COLUMNS, columns.join(","))
-        }));
+        .chain(
+            stats_columns.map(|columns| (DATA_SKIPPING_STATS_COLUMNS, columns.iter().join(","))),
+        );
     let evolved = build_evolved_table_config(table_config, evolved_schema, configuration)?;
     evolved.ensure_operation_supported(Operation::Write)?;
     Ok(evolved)
@@ -241,7 +242,7 @@ fn evolve_schema(
         .map_err(|e| KernelError::schema(format!("Invalid target schema: {e}")))?;
     validate_schema_diff(context, &diff)?;
 
-    let mut reconciler = AnnotationReconciler::new(current_schema)?;
+    let mut reconciler = AnnotationReconciler::try_new(current_schema)?;
     let evolved_schema = Arc::new(reconciler.transform_struct(target)?.into_owned());
     validate_schema(
         &evolved_schema,
@@ -251,10 +252,9 @@ fn evolve_schema(
     let new_max_column_id = find_max_column_id_in_schema(&evolved_schema)
         .unwrap_or(0)
         .max(context.current_max_column_id);
-    Ok((
-        evolved_schema,
-        (new_max_column_id != context.stored_max_column_id).then_some(new_max_column_id),
-    ))
+    let updated_id =
+        (new_max_column_id != context.stored_max_column_id).then_some(new_max_column_id);
+    Ok((evolved_schema, updated_id))
 }
 
 // === Validation ===
@@ -462,7 +462,7 @@ struct AnnotationReconciler<'c> {
 }
 
 impl<'c> AnnotationReconciler<'c> {
-    fn new(current: &'c StructType) -> KernelResult<Self> {
+    fn try_new(current: &'c StructType) -> KernelResult<Self> {
         let mut current_by_id = HashMap::new();
         try_for_each_schema_field(current, &mut |field| {
             current_by_id.insert(field.required_column_mapping_id()?, field);
@@ -773,7 +773,7 @@ mod tests {
     fn reconcile(current: &[(&str, &str)], target: &[(&str, &str)]) -> KernelResult<StructField> {
         let current = StructType::try_new([field_with_id(1, current)]).unwrap();
         let target = StructType::try_new([field_with_id(1, target)]).unwrap();
-        let mut reconciler = AnnotationReconciler::new(&current)?;
+        let mut reconciler = AnnotationReconciler::try_new(&current)?;
         let schema = reconciler.transform_struct(&target)?.into_owned();
         Ok(schema.field("c").unwrap().clone())
     }
@@ -781,7 +781,7 @@ mod tests {
     fn reconcile_fields(current: StructField, target: StructField) -> KernelResult<StructType> {
         let current = StructType::try_new([current]).unwrap();
         let target = StructType::try_new([target]).unwrap();
-        let mut reconciler = AnnotationReconciler::new(&current)?;
+        let mut reconciler = AnnotationReconciler::try_new(&current)?;
         Ok(reconciler.transform_struct(&target)?.into_owned())
     }
 
@@ -1042,8 +1042,7 @@ mod tests {
         let result = validate_removed_field(&context, &removed);
 
         // THEN: the drop is rejected
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("CHECK constraints"), "{error}");
+        test_utils::assert_result_error_with_message(result, "CHECK constraints");
     }
 
     #[rstest]

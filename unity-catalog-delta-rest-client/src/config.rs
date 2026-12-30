@@ -60,7 +60,7 @@ impl ClientConfig {
         ClientConfigBuilder::new(workspace, token)
     }
 
-    fn new(
+    fn try_new(
         workspace: impl Into<String>,
         token: impl Into<String>,
         user_agent: String,
@@ -157,7 +157,7 @@ impl ClientConfigBuilder {
 
     pub fn build(self) -> Result<ClientConfig> {
         let user_agent = compose_user_agent(&self.additional_versions);
-        let mut config = ClientConfig::new(self.workspace, self.token, user_agent)?;
+        let mut config = ClientConfig::try_new(self.workspace, self.token, user_agent)?;
         config.timeout = self.timeout;
         config.connect_timeout = self.connect_timeout;
         config.max_retries = self.max_retries;
@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn test_client_config() {
         let config =
-            ClientConfig::new("some-workspace.something.com", "token", client_user_agent())
+            ClientConfig::try_new("some-workspace.something.com", "token", client_user_agent())
                 .unwrap();
         assert!(
             config

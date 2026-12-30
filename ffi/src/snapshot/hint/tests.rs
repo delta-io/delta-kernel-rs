@@ -16,6 +16,7 @@ use delta_kernel::metrics::{MetricEvent, SnapshotLoadType};
 use delta_kernel::path::{LogPathFileType, ParsedLogPath};
 use delta_kernel::snapshot::{IncrementalReplay, PublicationWatermark, Snapshot};
 use delta_kernel::{FileMeta, FileSlice, KernelResult, KernelResultIterator, StorageHandler};
+use itertools::Itertools;
 use test_utils::table_builder::{LogState, TestTableBuilder};
 use test_utils::{CapturingReporter, CountingEngine, TestCatalogCommitter};
 use url::Url;
@@ -696,10 +697,7 @@ fn assert_exported_paths_and_round_trip(snapshot: Handle<SharedSnapshot>) {
             .array_windows()
             .all(|[a, b]| a.location.as_str() < b.location.as_str())
     );
-    assert_eq!(
-        state.files,
-        expected_files.into_values().collect::<Vec<_>>()
-    );
+    assert_eq!(state.files, expected_files.into_values().collect_vec());
     assert_eq!(
         state.crc_version,
         expected_crc.as_ref().map(|crc| crc.version)

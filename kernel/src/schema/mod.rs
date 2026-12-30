@@ -574,7 +574,7 @@ impl StructField {
         else {
             return Ok(None);
         };
-        ColumnDefault::new(raw_sql.to_string(), &self.data_type).map(Some)
+        ColumnDefault::try_new(raw_sql.to_string(), &self.data_type).map(Some)
     }
 
     /// Validates and extracts pre-existing column-mapping annotations on this field, returning
@@ -4711,11 +4711,8 @@ mod tests {
         let struct_type = StructType::new_unchecked(fields);
 
         // Test owned iteration (consumes the struct)
-        let mut field_names = Vec::new();
-        for field in struct_type {
-            field_names.push(field.name);
-        }
-        assert_eq!(field_names, vec!["a", "b"]);
+        let names = struct_type.into_iter().map(|field| field.name);
+        itertools::assert_equal(names, ["a", "b"]);
     }
 
     #[test]
@@ -4728,11 +4725,10 @@ mod tests {
         let struct_type = StructType::new_unchecked(fields);
 
         // Test reference iteration (does not consume the struct)
-        let mut field_names = Vec::new();
-        for field in &struct_type {
-            field_names.push(field.name().clone());
-        }
-        assert_eq!(field_names, vec!["x", "y", "z"]);
+        let names = (&struct_type)
+            .into_iter()
+            .map(|field| field.name().as_str());
+        itertools::assert_equal(names, ["x", "y", "z"]);
 
         // Should still be able to use struct_type after iteration
         assert_eq!(struct_type.field("x").unwrap().name, "x");

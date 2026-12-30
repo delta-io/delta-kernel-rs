@@ -2113,6 +2113,7 @@ mod tests {
     use delta_kernel::schema::schema_ref;
     use delta_kernel_default_engine::DefaultEngineBuilder;
     use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
+    use itertools::Itertools;
     use rstest::rstest;
     use serde_json::Value;
     use test_utils::table_builder::{LogState, TestTableBuilder};
@@ -3480,7 +3481,6 @@ mod tests {
         let protocol_and_metadata = METADATA
             .lines()
             .skip(1) // skip commitInfo
-            .collect::<Vec<_>>()
             .join("\n");
 
         {

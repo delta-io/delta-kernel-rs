@@ -15,7 +15,7 @@ use crate::content_tree::{
     struct_expr_from_schema,
 };
 use crate::engine_data::{EngineData, GetData, RowVisitor, TypedGetData as _};
-use crate::expressions::{ColumnName, Expression, lit};
+use crate::expressions::{ColumnName, Expression, col, lit};
 use crate::scan::log_replay::{
     BASE_ROW_ID_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME, PATH_NAME, SIZE_NAME, STATS_NAME,
 };
@@ -133,11 +133,11 @@ pub(crate) fn convert_append_metadata_to_root_entry_batch(
         // TODO(#3319): AMT `location` (Iceberg field id 100) is expected to be the
         // percent-decoded data-file path, but `path` is the raw RFC-2396-encoded `AddFile.path`.
         // A decode step is needed once kernel has an expression-level percent-decode op.
-        location: Expression::column([PATH_NAME]),
-        file_size_in_bytes: Expression::column([SIZE_NAME]),
-        sequence_number: Expression::column([DEFAULT_ROW_COMMIT_VERSION_NAME]),
-        record_count: Expression::column([STATS_NAME, NUM_RECORDS]),
-        first_row_id: Expression::column([BASE_ROW_ID_NAME]),
+        location: col!(PATH_NAME),
+        file_size_in_bytes: col!(SIZE_NAME),
+        sequence_number: col!(DEFAULT_ROW_COMMIT_VERSION_NAME),
+        record_count: col!(STATS_NAME, NUM_RECORDS),
+        first_row_id: col!(BASE_ROW_ID_NAME),
     };
 
     let expr = build_content_tree_entry_expression(&output_schema, &projections)?;
@@ -274,9 +274,7 @@ mod tests {
     }
 
     fn opt_long(value: Option<i64>) -> Scalar {
-        value
-            .map(Scalar::Long)
-            .unwrap_or(Scalar::Null(DataType::LONG))
+        value.map_or(Scalar::Null(DataType::LONG), Scalar::Long)
     }
 
     /// Builds a write-metadata input batch from fully-populated `(path, size, num_records,
@@ -310,8 +308,7 @@ mod tests {
                     )
                     .unwrap();
                     vec![
-                        path.map(Scalar::from)
-                            .unwrap_or(Scalar::Null(DataType::STRING)),
+                        path.map_or(Scalar::Null(DataType::STRING), Scalar::from),
                         opt_long(size),
                         Scalar::Struct(stats),
                         opt_long(base_row_id),

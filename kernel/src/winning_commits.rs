@@ -68,7 +68,7 @@ impl WinningCommits {
         end_version: Version,
         commits: Vec<WinningCommit>,
     ) -> KernelResult<Self> {
-        let log_root = LogRoot::new(table_root.clone())?;
+        let log_root = LogRoot::try_new(table_root.clone())?;
         let table_root = log_root.table_root();
         if start_version > end_version {
             return Err(KernelError::invalid_log_segment(
@@ -178,7 +178,7 @@ pub fn list_published_commits(
     start_version: Version,
     end_version: Option<Version>,
 ) -> crate::Result<Vec<WinningCommit>> {
-    let log_root = LogRoot::new(table_root.clone())?;
+    let log_root = LogRoot::try_new(table_root.clone())?;
     let end_version = end_version.unwrap_or(Version::MAX);
     let mut commits = Vec::new();
     for file in
@@ -217,7 +217,7 @@ pub fn merge_published_and_ratified_commits(
     ratified_commit_tail: &[LogPath],
     max_catalog_version: Version,
 ) -> crate::Result<WinningCommits> {
-    let log_root = LogRoot::new(table_root.clone())?;
+    let log_root = LogRoot::try_new(table_root.clone())?;
     let ratified_commit_paths: Vec<ParsedLogPath> = ratified_commit_tail
         .iter()
         .cloned()

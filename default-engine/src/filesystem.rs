@@ -312,11 +312,11 @@ impl<E: TaskExecutor> StorageHandler for ObjectStoreStorageHandler<E> {
 ///   stored in your Cloud Storage buckets, which are ordered in the list lexicographically by
 ///   name."
 fn supports_ordered_listing(url: &Url) -> bool {
-    !((url.scheme() == "file")
-        // S3 Directory Buckets
-        || url.domain().map(|d| d.contains("--x-s3")).unwrap_or(false)
-        // S3 Directory Bucket Access Points
-        || url.domain().map(|d| d.contains("-xa-s3")).unwrap_or(false))
+    // S3 directory buckets and their access points do not guarantee ordered listings.
+    url.scheme() != "file"
+        && url
+            .domain()
+            .is_none_or(|d| !d.contains("--x-s3") && !d.contains("-xa-s3"))
 }
 
 #[cfg(test)]

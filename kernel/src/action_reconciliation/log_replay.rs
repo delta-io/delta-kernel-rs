@@ -1474,9 +1474,7 @@ mod tests {
             &mut seen_domains,
             Some(1000),
         );
-        let defaults = (0..12)
-            .map(|_| MockErrorGetData::default())
-            .collect::<Vec<_>>();
+        let defaults = (0..12).map(|_| MockErrorGetData::default()).collect_vec();
         let error_mock = FlexibleMock {
             error_field: "lastUpdated",
         };
@@ -1499,15 +1497,11 @@ mod tests {
         let mut seen_domains = HashSet::new();
         let mut visitor =
             create_test_visitor(&mut seen_file_keys, &mut seen_txns, &mut seen_domains, None);
-        let defaults = (0..5)
-            .map(|_| MockErrorGetData::default())
-            .collect::<Vec<_>>();
+        let defaults = (0..5).map(|_| MockErrorGetData::default()).collect_vec();
         let error_mock = FlexibleMock {
             error_field: "deletionTimestamp",
         };
-        let defaults2 = (0..9)
-            .map(|_| MockErrorGetData::default())
-            .collect::<Vec<_>>();
+        let defaults2 = (0..9).map(|_| MockErrorGetData::default()).collect_vec();
         let mut getters: Vec<&dyn GetData<'_>> =
             defaults.iter().map(|g| g as &dyn GetData<'_>).collect();
         getters.push(&error_mock); // remove.path

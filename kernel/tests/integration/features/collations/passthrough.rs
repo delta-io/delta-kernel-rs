@@ -387,13 +387,7 @@ async fn alter_requires_existing_feature_without_upgrade(
         assert_eq!(reloaded.table_configuration().protocol(), &protocol);
         assert_eq!(reloaded.schema().field("name"), Some(&collated_field));
     } else {
-        assert!(
-            result
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("requires the 'collations'")
-        );
+        assert_result_error_with_message(result, "requires the 'collations'");
         assert_eq!(
             Snapshot::builder_for(&path)
                 .build(engine.as_ref())?

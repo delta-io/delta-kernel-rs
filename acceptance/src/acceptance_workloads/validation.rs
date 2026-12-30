@@ -379,18 +379,17 @@ fn validate_expected_error(
         delta_kernel::Error::Kernel(kernel) => expected_error_matches(expected, kernel),
         _ => false,
     };
-    if matches {
-        debug!(
-            "Got expected error '{}' with message: {:?}\nKernel error: {}",
-            expected.error_code, expected.error_message, actual
-        );
-        Ok(())
-    } else {
-        Err(format!(
+    if !matches {
+        return Err(format!(
             "Expected error category '{}', got: {actual}",
             expected.error_code
-        ))
+        ));
     }
+    debug!(
+        "Got expected error '{}' with message: {:?}\nKernel error: {}",
+        expected.error_code, expected.error_message, actual
+    );
+    Ok(())
 }
 
 /// Read expected data from parquet files in expected_dir/expected_data/.

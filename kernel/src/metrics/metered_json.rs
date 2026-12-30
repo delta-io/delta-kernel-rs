@@ -186,8 +186,9 @@ impl<I: Iterator<Item = KernelResult<Box<dyn EngineData>>>> Iterator for TracedJ
 mod tests {
     use std::sync::Arc;
 
+    use itertools::Itertools;
     use rstest::rstest;
-    use test_utils::JsonReadCapture;
+    use test_utils::{JsonReadCapture, assert_result_error_with_message};
     use url::Url;
 
     use super::*;
@@ -327,10 +328,7 @@ mod tests {
                 consume();
             }
         }
-        let paths = files
-            .iter()
-            .map(|file| file.location.clone())
-            .collect::<Vec<_>>();
+        let paths = files.iter().map(|file| file.location.clone()).collect_vec();
         assert_eq!(capture.requested_paths(), paths);
         assert_eq!(
             capture.successful_paths().len(),
@@ -473,12 +471,7 @@ mod tests {
         // THEN: The result and the event distinguish empty files from failed writes.
         match write_size {
             Some(size) => assert_eq!(result.unwrap(), size),
-            None => assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("does not support writes")
-            ),
+            None => assert_result_error_with_message(result, "does not support writes"),
         }
         let events = reporter.events();
         let [MetricEvent::JsonWriteCompleted(write)] = events.as_slice() else {

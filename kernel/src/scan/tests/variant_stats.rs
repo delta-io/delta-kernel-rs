@@ -1,4 +1,5 @@
 use ::test_utils::add_commit;
+use itertools::Itertools;
 
 use super::*;
 use crate::actions::{TIGHT_BOUNDS, get_commit_schema};
@@ -83,13 +84,7 @@ async fn setup_variant_stats_table() -> (DelegatingEngine, String) {
             inner: sync.evaluation_handler(),
         },
     ));
-    let commit = |actions: &[serde_json::Value]| {
-        actions
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+    let commit = |actions: &[serde_json::Value]| actions.iter().join("\n");
 
     let table_schema = schema! {
         nullable "id": LONG,

@@ -398,11 +398,12 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
             )
         }
         MetricEvent::CheckpointWriteFailure(event) if fail_setup || fail_after.is_some() => {
-            assert!(result.unwrap_err().to_string().contains(if fail_setup {
+            let message = if fail_setup {
                 "injected input setup failure"
             } else {
                 "injected input failure"
-            }));
+            };
+            assert_result_error_with_message(result, message);
             let consumed = fail_after.unwrap_or(0) as u64;
             assert_eq!(event.processing_stats.num_actions_from_log_tail, consumed);
             (
@@ -578,7 +579,7 @@ async fn previous_checkpoint_input_timing_includes_setup_and_pulls(
         }
         MetricEvent::CheckpointWriteFailure(event) => {
             assert!(fail_setup || fail_after.is_some());
-            assert!(result.unwrap_err().to_string().contains("injected input"));
+            assert_result_error_with_message(result, "injected input");
             assert_eq!(event.output_stats.bytes_written, 0);
             (&event.processing_stats, &event.output_stats, event.duration)
         }

@@ -1,6 +1,6 @@
 id: boxed-data-type
 language: Rust
-severity: warning
+severity: error
 message: Convert the container to DataType without explicit boxing.
 files: ['{kernel,ffi,default-engine,acceptance,delta-kernel-unity-catalog}/{src,tests}/**/*.rs']
 rule:
@@ -17,7 +17,7 @@ fix: DataType::from($VALUE)
 ---
 id: kernel-result-iterator
 language: Rust
-severity: warning
+severity: error
 message: Use the KernelResultIterator marker trait.
 files: ['kernel/src/**/*.rs']
 ignores: ['kernel/src/error.rs']
@@ -41,7 +41,7 @@ fix: '$PREFIXcrate::KernelResultIterator<$T>'
 ---
 id: literal-column
 language: Rust
-severity: warning
+severity: error
 message: Use col! for simple literal segments.
 files: ['{kernel,ffi,default-engine,acceptance,delta-kernel-unity-catalog}/{src,tests}/**/*.rs']
 rule:

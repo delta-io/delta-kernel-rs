@@ -1022,8 +1022,7 @@ mod tests {
             let error = result.unwrap_err();
             let expected_deleted = existing
                 .get(DELETED_FILE_RETENTION_DURATION)
-                .map(String::as_str)
-                .unwrap_or(DEFAULT_DELETED_FILE_RETENTION_DURATION);
+                .map_or(DEFAULT_DELETED_FILE_RETENTION_DURATION, String::as_str);
             assert!(
                 matches!(
                     error.without_backtrace(),

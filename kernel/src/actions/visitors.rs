@@ -385,17 +385,15 @@ impl RowVisitor for SetTransactionVisitor {
     fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
         // Assumes batches are visited in reverse order relative to the log
         for i in 0..row_count {
-            if let Some(app_id) = getters[0].get_opt(i, "txn.appId")? {
-                // if caller requested a specific id then only visit matches
-                if self
+            if let Some(app_id) = getters[0].get_opt(i, "txn.appId")?
+                && self
                     .application_id
                     .as_ref()
                     .is_none_or(|requested| requested.eq(&app_id))
-                {
-                    let txn = SetTransactionVisitor::visit_txn(i, app_id, getters)?;
-                    if !self.set_transactions.contains_key(&txn.app_id) {
-                        self.set_transactions.insert(txn.app_id.clone(), txn);
-                    }
+            {
+                let txn = SetTransactionVisitor::visit_txn(i, app_id, getters)?;
+                if !self.set_transactions.contains_key(&txn.app_id) {
+                    self.set_transactions.insert(txn.app_id.clone(), txn);
                 }
             }
         }

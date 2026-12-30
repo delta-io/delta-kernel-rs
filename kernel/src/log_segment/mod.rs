@@ -1206,7 +1206,7 @@ impl LogSegment {
         let checkpoint_actions = read_checkpoint_action(
             engine,
             checkpoint,
-            &LogRoot::new(table_root.clone())?,
+            &LogRoot::try_new(table_root.clone())?,
             checkpoint_read_schema.clone(),
             amt_stats_request.as_ref(),
         )

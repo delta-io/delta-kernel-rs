@@ -12,7 +12,7 @@ use delta_kernel::arrow::compute::filter_record_batch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
-use delta_kernel::expressions::{ColumnName, Expression, Predicate, Scalar, expr};
+use delta_kernel::expressions::{ColumnName, Predicate, Scalar, col, expr};
 #[cfg(feature = "declarative-plans")]
 use delta_kernel::metrics::{MetricEvent, ReplayBase, ScanPlanOutcome};
 use delta_kernel::object_store::DynObjectStore;
@@ -25,6 +25,7 @@ use delta_kernel::table_features::{ColumnMappingMode, get_any_level_column_physi
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Engine, Snapshot, SnapshotRef};
+use itertools::Itertools;
 use rstest::rstest;
 #[cfg(feature = "declarative-plans")]
 use test_utils::CapturingReporter;
@@ -99,11 +100,7 @@ fn scan_metadata_emits_partition_values_parsed_across_column_mapping(
             .unwrap()
     };
 
-    let scan_metadata_results: Vec<_> = scan
-        .scan_metadata(&engine)
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    let scan_metadata_results: Vec<_> = scan.scan_metadata(&engine).unwrap().try_collect().unwrap();
 
     assert!(
         !scan_metadata_results.is_empty(),
@@ -282,9 +279,7 @@ fn scan_metadata_partition_values_source_follows_emitted_column(
         builder = builder.with_partition_values(PartitionValuesOptions::with_struct());
     }
     if with_partition_predicate {
-        builder = builder.with_predicate(Arc::new(Predicate::is_not_null(Expression::column([
-            "part_int",
-        ]))));
+        builder = builder.with_predicate(Arc::new(Predicate::is_not_null(col!("part_int"))));
     }
     if skip_stats {
         builder = builder.with_stats(StatsOptions::none());
@@ -997,10 +992,7 @@ fn different_scans_require_timezone_support_only_for_timestamp_partitions(
     if timestamp_partitioned {
         assert_result_error_with_message(execute_result, "row transforms are disabled");
     } else {
-        let batches = execute_result
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        let batches: Vec<_> = execute_result.unwrap().try_collect().unwrap();
         assert!(!batches.is_empty());
     }
 }
@@ -1206,7 +1198,7 @@ async fn insert_raw_timestamp_partitions(
     )
     .unwrap();
     let table_path = snapshot.table_root().to_file_path().unwrap();
-    let actions: Vec<_> = files
+    let actions = files
         .iter()
         .map(|file| {
             let path = table_path.join(file.filename);
@@ -1230,14 +1222,13 @@ async fn insert_raw_timestamp_partitions(
                     "stats": "{\"numRecords\":1}",
                 },
             })
-            .to_string()
         })
-        .collect();
+        .join("\n");
     add_commit(
         snapshot.table_root().as_str(),
         &LocalFileSystem::new(),
         snapshot.version() + 1,
-        actions.join("\n"),
+        actions,
     )
     .await
     .unwrap();

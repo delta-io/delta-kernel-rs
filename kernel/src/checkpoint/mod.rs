@@ -606,10 +606,9 @@ impl CheckpointWriter {
             Self::create_checkpoint_metadata_batch(engine, &output_schema, metadata)
         });
 
-        Ok((
-            ActionReconciliationIterator::new(Box::new(actions.chain(checkpoint_metadata))),
-            output_schema,
-        ))
+        let actions = actions.chain(checkpoint_metadata);
+        let actions = ActionReconciliationIterator::new(Box::new(actions));
+        Ok((actions, output_schema))
     }
 
     /// The sidecar stream excludes checkpointMetadata because the root writer needs the final
@@ -962,7 +961,8 @@ fn write_single_sidecar(
     metrics: &CheckpointMetrics,
 ) -> KernelResult<Option<(String, FileMeta)>> {
     let mut iter =
-        SingleSidecarDataIterator::new(splitter.clone(), file_actions_per_sidecar_hint)?.peekable();
+        SingleSidecarDataIterator::try_new(splitter.clone(), file_actions_per_sidecar_hint)?
+            .peekable();
     if iter.peek().is_none() {
         return Ok(None);
     }

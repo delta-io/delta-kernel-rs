@@ -1048,7 +1048,7 @@ mod tests {
 
         assert_eq!(
             unwrap_kernel_expression(&mut state, id).unwrap(),
-            lit(Scalar::Null(data_type))
+            null_lit(data_type)
         );
     }
 

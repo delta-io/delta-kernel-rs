@@ -1292,8 +1292,7 @@ mod tests {
         let options = timestamp_timezone.map_or_else(MapToStructOptions::default, |timezone| {
             MapToStructOptions::default().with_timestamp_timezone(timezone)
         });
-        let expression =
-            Expression::map_to_struct(Expression::column(["partitionValues"]), options);
+        let expression = Expression::map_to_struct(col!("partitionValues"), options);
         let mut builder = TestExpressionBuilder::default();
         let mut visitor = test_visitor(&mut builder);
 

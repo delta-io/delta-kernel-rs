@@ -162,6 +162,7 @@ mod tests {
     use crate::schema::validation::validate_schema;
     use crate::schema::{ArrayType, MapType, StructType, schema};
     use crate::table_features::ColumnMappingMode;
+    use crate::unit_test_utils::assert_result_error_with_message;
 
     fn annotated(
         name: &str,
@@ -212,12 +213,7 @@ mod tests {
     fn malformed_annotations_are_rejected(#[case] annotation: serde_json::Value) {
         let schema =
             StructType::try_new([annotated("field", DataType::STRING, annotation)]).unwrap();
-        assert!(
-            validate_collation_annotations(&schema)
-                .unwrap_err()
-                .to_string()
-                .contains("__COLLATIONS")
-        );
+        assert_result_error_with_message(validate_collation_annotations(&schema), "__COLLATIONS");
     }
 
     #[rstest]

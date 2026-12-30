@@ -1,5 +1,6 @@
 //! Types for publishing catalog commits to the Delta log.
 
+use itertools::Itertools;
 use url::Url;
 
 use crate::path::{LogPathFileType, ParsedLogPath, published_commit_file_name};
@@ -126,10 +127,7 @@ impl PublishMetadata {
             .ok_or_else(|| {
                 KernelError::Generic(format!(
                     "Catalog commits must be contiguous: got versions {:?}",
-                    commits_to_publish
-                        .iter()
-                        .map(|c| c.version())
-                        .collect::<Vec<_>>()
+                    commits_to_publish.iter().map(|c| c.version()).collect_vec()
                 ))
             })
     }

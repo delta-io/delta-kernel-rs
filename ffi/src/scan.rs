@@ -1232,6 +1232,7 @@ mod scan_builder_tests {
     use std::sync::Arc;
 
     use delta_kernel::metrics::MetricEvent;
+    use itertools::Itertools;
     use rstest::rstest;
     use test_utils::{CapturingReporter, TestAction, actions_to_string};
     #[cfg(feature = "geo-type-in-dev")]
@@ -1763,9 +1764,8 @@ mod scan_builder_tests {
                     metadata["configuration"] =
                         serde_json::json!({"delta.dataSkippingNumIndexedCols": "1"});
                 }
-                action.to_string()
+                action
             })
-            .collect::<Vec<_>>()
             .join("\n");
         let (engine, snapshot) = setup_snapshot(metadata).await.unwrap();
         let builder = unsafe { scan_builder(snapshot.shallow_copy()) };

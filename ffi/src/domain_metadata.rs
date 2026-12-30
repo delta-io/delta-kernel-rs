@@ -327,6 +327,7 @@ mod tests {
     use delta_kernel::KernelResult;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel_default_engine::DefaultEngineBuilder;
+    use itertools::Itertools;
     use rstest::rstest;
     use serde_json::json;
     use test_utils::add_commit;
@@ -591,11 +592,7 @@ mod tests {
     }
 
     fn join_actions(actions: &[serde_json::Value]) -> String {
-        actions
-            .iter()
-            .map(|j| j.to_string())
-            .collect::<Vec<_>>()
-            .join("\n")
+        actions.iter().join("\n")
     }
 
     /// One visited clustering column: `(logical, physical, type_descriptor)`.

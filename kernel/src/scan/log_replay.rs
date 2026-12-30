@@ -142,7 +142,7 @@ impl ScanLogReplayProcessor {
     const REMOVE_DV_START_INDEX: usize = 9; // Start position of remove deletion vector columns
 
     /// Create a new [`ScanLogReplayProcessor`] instance
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         engine: &dyn Engine,
         state_info: Arc<StateInfo>,
         checkpoint_info: CheckpointReadInfo,
@@ -660,7 +660,7 @@ pub(crate) fn scan_row_schema_with_parsed_columns(
 
 /// Builds the final `stats_parsed` projection for log replay.
 ///
-/// [`ScanLogReplayProcessor::new`] calls this after its commit and checkpoint
+/// [`ScanLogReplayProcessor::try_new`] calls this after its commit and checkpoint
 /// transforms have established the internal metadata schema. It returns no evaluator when that
 /// schema already matches the consumer-facing schema.
 fn build_stats_output_projection(
@@ -956,7 +956,7 @@ pub(crate) fn scan_action_iter<I>(
 where
     I: KernelResultIterator<ActionsBatch>,
 {
-    let mut processor = ScanLogReplayProcessor::new(
+    let mut processor = ScanLogReplayProcessor::try_new(
         engine,
         state_info,
         checkpoint_info,
@@ -1139,7 +1139,7 @@ mod tests {
         )
         .unwrap();
         state.skip_row_transforms = skip_row_transforms;
-        let mut processor = ScanLogReplayProcessor::new(
+        let mut processor = ScanLogReplayProcessor::try_new(
             &engine,
             Arc::new(state),
             test_checkpoint_info(),
@@ -1207,7 +1207,7 @@ mod tests {
         // Build a normal replay processor so only the transform's retry behavior is replaced.
         let engine = SyncEngine::new();
         let schema = schema_ref! { nullable "value": INTEGER };
-        let mut processor = ScanLogReplayProcessor::new(
+        let mut processor = ScanLogReplayProcessor::try_new(
             &engine,
             Arc::new(get_simple_state_info(schema, vec![]).unwrap()),
             test_checkpoint_info(),

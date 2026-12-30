@@ -650,7 +650,7 @@ impl LeafReadContext {
     /// # Errors
     /// Returns an error if `parent` has a null `sequence_number` or `first_row_id`, or if the
     /// evaluator cannot be constructed.
-    fn new(
+    fn try_new(
         parent: &TrackingInfo,
         converter: impl FnOnce() -> KernelResult<EntryConverter>,
     ) -> KernelResult<Self> {
@@ -750,8 +750,8 @@ impl LeafToAddActions {
     /// # Errors
     /// Returns an error if two leaves share a location (their batches could not be told apart), if
     /// a leaf to read cannot yet be read (see [`LeafRef::check_readable`]), if a leaf's
-    /// context cannot be built (see [`LeafReadContext::new`]), or if the engine fails to start the
-    /// read.
+    /// context cannot be built (see [`LeafReadContext::try_new`]), or if the engine cannot start
+    /// the read.
     fn try_new(
         engine: &dyn Engine,
         leaves: Vec<LeafRef>,
@@ -773,7 +773,7 @@ impl LeafToAddActions {
             .map(|leaf| {
                 leaf.check_readable()?;
                 let location = leaf.file_meta.location.to_string();
-                let context = LeafReadContext::new(&leaf.parent_info, || {
+                let context = LeafReadContext::try_new(&leaf.parent_info, || {
                     if let Some(shared) = &converter {
                         return Ok(EntryConverter {
                             marker: make_entry_marker(engine, &kind.read_schema, leaf.removed)?,
@@ -997,15 +997,14 @@ fn build_entry_to_add_expression(
     // `struct_expr_from_schema` fills every unmatched (nullable) field with a typed null.
     let add = struct_expr_from_schema(&ctx.action_schema(), |name| {
         Some(match name {
-            n if n == PATH_NAME => Expression::coalesce([
-                Expression::column([ENCODED_PATH_HELPER]),
-                Expression::column([LOCATION]),
-            ]),
+            n if n == PATH_NAME => {
+                Expression::coalesce([col!(ENCODED_PATH_HELPER), col!(LOCATION)])
+            }
             // TODO(#3320): read partition values from the entry's `partition` tuple once the read
             // path carries a partition spec.
             n if n == PARTITION_VALUES_NAME => empty_partition_values.clone(),
-            n if n == SIZE_NAME => Expression::column([FILE_SIZE_IN_BYTES]),
-            n if n == TAGS_NAME => Expression::column([TAGS]),
+            n if n == SIZE_NAME => col!(FILE_SIZE_IN_BYTES),
+            n if n == TAGS_NAME => col!(TAGS),
             // The AMT entry carries neither of these; both come from the caller's `ReadContext`.
             n if n == MODIFICATION_TIME_NAME => lit(ctx.modification_time),
             n if n == DATA_CHANGE_NAME => lit(ctx.data_change),
@@ -1459,7 +1458,7 @@ mod tests {
 
     /// A leaf context under [`valid_parent`] for batches built by [`leaf_batch`].
     fn leaf_ctx(engine: &dyn Engine, removed: Predicate) -> LeafReadContext {
-        LeafReadContext::new(&valid_parent(), || {
+        LeafReadContext::try_new(&valid_parent(), || {
             make_entry_converter(engine, &read_ctx(), &leaf_kind(), removed)
         })
         .unwrap()
@@ -2497,7 +2496,7 @@ mod tests {
         };
         let kind = ManifestKind::leaf(None);
         let contexts = [a, b].map(|file| {
-            let context = LeafReadContext::new(&valid_parent(), || {
+            let context = LeafReadContext::try_new(&valid_parent(), || {
                 make_entry_converter(&engine, &read_ctx(), &kind, Predicate::FALSE)
             })
             .unwrap();
@@ -3510,7 +3509,7 @@ mod tests {
             file_sequence_number,
             first_row_id,
         );
-        let result = LeafReadContext::new(&parent, || {
+        let result = LeafReadContext::try_new(&parent, || {
             make_entry_converter(&engine, &read_ctx(), &leaf_kind(), Predicate::FALSE)
         });
         assert_result_error_with_message(result, expected_field);

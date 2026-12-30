@@ -575,7 +575,7 @@ pub(crate) mod adaptive_metadata_fixtures {
             .evaluation_handler()
             .create_many(schema, rows)
             .unwrap();
-        let log_root = LogRoot::new(table_root.clone()).unwrap();
+        let log_root = LogRoot::try_new(table_root.clone()).unwrap();
         let location = log_root
             .log_root()
             .join("_sidecars/")
@@ -706,7 +706,7 @@ pub(crate) mod adaptive_metadata_fixtures {
         version: Version,
         batches: Vec<Box<dyn EngineData>>,
     ) -> KernelResult<()> {
-        let commit_path = LogRoot::new(table_root.clone())?.new_commit_path(version)?;
+        let commit_path = LogRoot::try_new(table_root.clone())?.new_commit_path(version)?;
         let batches = batches
             .into_iter()
             .map(|data| Ok(FilteredEngineData::with_all_rows_selected(data)));

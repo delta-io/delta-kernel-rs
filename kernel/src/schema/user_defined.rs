@@ -174,6 +174,7 @@ fn contains_metadata_column(data_type: &DataType) -> bool {
 mod tests {
     use rstest::rstest;
     use serde_json::{Value, json};
+    use test_utils::assert_result_error_with_message;
 
     use super::*;
     #[cfg(feature = "declarative-plans")]
@@ -470,11 +471,9 @@ mod tests {
     #[case("type")]
     #[case("sqlType")]
     fn construction_rejects_reserved_annotation_keys(#[case] key: &str) {
-        assert!(
-            UserDefinedType::try_new(DataType::LONG, [(key.to_owned(), None)].into())
-                .unwrap_err()
-                .to_string()
-                .contains("reserved")
+        assert_result_error_with_message(
+            UserDefinedType::try_new(DataType::LONG, [(key.to_owned(), None)].into()),
+            "reserved",
         );
     }
 
@@ -484,22 +483,18 @@ mod tests {
     #[case::nested(schema! { nullable "f": (DataType::file_type()) }.into())]
     #[case::array_element(ArrayType::new(DataType::file_type(), true).into())]
     fn construction_rejects_file(#[case] sql_type: DataType) {
-        assert!(
-            UserDefinedType::try_new(sql_type, HashMap::new())
-                .unwrap_err()
-                .to_string()
-                .contains("must not contain a `file`")
+        assert_result_error_with_message(
+            UserDefinedType::try_new(sql_type, HashMap::new()),
+            "must not contain a `file`",
         );
     }
 
     #[test]
     fn construction_rejects_nested_udt() {
         let inner = UserDefinedType::try_new(DataType::LONG, HashMap::new()).unwrap();
-        assert!(
-            UserDefinedType::try_new(DataType::from(inner), HashMap::new())
-                .unwrap_err()
-                .to_string()
-                .contains("another UDT")
+        assert_result_error_with_message(
+            UserDefinedType::try_new(inner, HashMap::new()),
+            "another UDT",
         );
     }
 

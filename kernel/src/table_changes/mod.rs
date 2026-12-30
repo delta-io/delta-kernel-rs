@@ -606,10 +606,7 @@ mod tests {
             path: &Url,
             end: Option<&Url>,
         ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
-            let files = self
-                .inner
-                .list_from(path, end)?
-                .collect::<KernelResult<Vec<_>>>()?;
+            let files: Vec<_> = self.inner.list_from(path, end)?.try_collect()?;
             if !self.appended.swap(true, Ordering::SeqCst) {
                 self.inner.put(
                     &self.commit_path,

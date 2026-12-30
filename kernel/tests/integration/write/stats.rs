@@ -15,6 +15,7 @@ use delta_kernel::expressions::{ColumnName, expr};
 use delta_kernel::schema::{DataType, StructType, schema_ref};
 use delta_kernel::table_features::{ColumnMappingMode, get_any_level_column_physical_name};
 use delta_kernel::{Predicate as Pred, Snapshot};
+use itertools::Itertools;
 use rstest::rstest;
 use test_utils::rstest_reuse::apply;
 use test_utils::{
@@ -85,12 +86,8 @@ fn complex_type_batch(schema: &StructType, ids: &[i64], nulls: Option<&[bool]>) 
             .collect::<Vec<_>>(),
     );
     let variant_val_data: Vec<[u8; 2]> = ids.iter().map(|&id| [0x0Cu8, id as u8]).collect();
-    let variant_val = BinaryArray::from(
-        variant_val_data
-            .iter()
-            .map(|v| Some(&v[..]))
-            .collect::<Vec<_>>(),
-    );
+    let variant_val =
+        BinaryArray::from(variant_val_data.iter().map(|v| Some(&v[..])).collect_vec());
     let variant_fields = match arrow_schema.field_with_name("v").unwrap().data_type() {
         ArrowDataType::Struct(fields) => fields.clone(),
         other => panic!("expected Struct, got {other:?}"),

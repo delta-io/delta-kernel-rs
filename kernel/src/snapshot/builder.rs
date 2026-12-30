@@ -856,11 +856,7 @@ pub(super) mod tests {
             }),
         ];
 
-        let commit0_data = commit0
-            .iter()
-            .map(ToString::to_string)
-            .collect_vec()
-            .join("\n");
+        let commit0_data = commit0.iter().join("\n");
 
         let path = Path::from("_delta_log/00000000000000000000.json");
         store.put(&path, commit0_data.into()).await?;
@@ -908,8 +904,6 @@ pub(super) mod tests {
         });
         let commit0_data = [json!({"protocol": protocol}), json!({"metaData": metadata})]
             .iter()
-            .map(ToString::to_string)
-            .collect_vec()
             .join("\n");
         store
             .put(

@@ -2187,9 +2187,7 @@ mod tests {
         let reader = ParquetObjectReader::new(store, path);
         let builder = ParquetRecordBatchStreamBuilder::new(reader).await.unwrap();
         let kv = builder.metadata().file_metadata().key_value_metadata();
-        let has = kv
-            .map(|kv| kv.iter().any(|e| e.key == ARROW_SCHEMA_META_KEY))
-            .unwrap_or(false);
+        let has = kv.is_some_and(|kv| kv.iter().any(|e| e.key == ARROW_SCHEMA_META_KEY));
         assert!(
             !has,
             "Parquet file should not contain embedded Arrow schema metadata"

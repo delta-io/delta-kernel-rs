@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt};
 use delta_kernel::{KernelError, KernelResult};
+use itertools::Itertools;
 use serde_json::{Value, json};
 use url::Url;
 
@@ -54,11 +55,7 @@ pub async fn write_compaction_from_commits(
             winners.insert(key, action);
         }
     }
-    let content = winners
-        .values()
-        .map(Value::to_string)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let content = winners.values().join("\n");
     let relative_path = format!("_delta_log/{start:020}.{end:020}.compacted.json");
     let path = resolve_table_path(table_root.as_str(), &Path::from(relative_path.as_str()))?;
     store.put(&path, content.into()).await?;
@@ -174,25 +171,13 @@ mod tests {
                 json!({"txn": {"appId": "app", "version": 1}}),
             ]
             .iter()
-            .map(Value::to_string)
-            .collect::<Vec<_>>()
             .join("\n"),
         )
         .await?;
         let mut actions = expected.clone();
         actions.push(json!({"commitInfo": {"timestamp": 1}}));
         actions.push(json!({"cdc": {"path": "changes"}}));
-        add_commit(
-            "memory:///",
-            &store,
-            1,
-            actions
-                .iter()
-                .map(Value::to_string)
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
-        .await?;
+        add_commit("memory:///", &store, 1, actions.iter().join("\n")).await?;
         let path = write_compaction_from_commits("memory:///", &store, 0, 1).await?;
         let bytes = store
             .get(&Path::from_url_path(path.path())?)

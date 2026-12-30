@@ -491,9 +491,7 @@ impl fmt::Display for DeclarativeCheckpointWriteReport {
         let CheckpointHintWriteMetrics {
             duration_ns: hint_duration_ns,
             serialized_size_bytes,
-        } = hint
-            .map(DeclarativeCheckpointHintWriteOutcome::metrics)
-            .unwrap_or(&empty_hint);
+        } = hint.map_or(&empty_hint, DeclarativeCheckpointHintWriteOutcome::metrics);
         write!(
             f,
             "DeclarativeCheckpointWriteReport(operation_id={}, table_id={:?}, table_path={:?}, \

@@ -71,7 +71,7 @@ mod tests {
     }
 
     fn log_root() -> LogRoot {
-        LogRoot::new(table_root()).unwrap()
+        LogRoot::try_new(table_root()).unwrap()
     }
 
     fn txn(app_id: &str) -> Scalar {

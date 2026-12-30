@@ -804,9 +804,7 @@ impl Protocol {
                     if !orphaned_reader_writer_feature {
                         continue;
                     }
-                    if LEGACY_READER_FEATURES.contains(feature) {
-                        legacy_orphans.push(feature);
-                    } else {
+                    if !LEGACY_READER_FEATURES.contains(feature) {
                         return Err(KernelError::invalid_protocol(format!(
                             "Writer features must be Writer-only or also listed in reader features, \
                              but ReaderWriter feature {feature:?} is listed in writerFeatures and \
@@ -817,6 +815,7 @@ impl Protocol {
                              minWriterVersion={min_writer_version})"
                         )));
                     }
+                    legacy_orphans.push(feature);
                 }
                 // Reached only once the whole writer list is known valid.
                 for feature in legacy_orphans {

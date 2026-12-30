@@ -81,9 +81,7 @@ async fn read_sidecar_batches(store: &Arc<InMemory>, sidecar_urls: &[Url]) -> Ve
             .unwrap()
             .build()
             .unwrap();
-        for rb in reader {
-            batches.push(rb.unwrap());
-        }
+        batches.extend(reader.map(|batch| batch.unwrap()));
     }
     batches
 }
@@ -648,7 +646,7 @@ fn dummy_struct() -> DataType {
 )]
 fn test_splitter_rejects_invalid_schema(#[case] schema: StructType, #[case] expected_msg: &str) {
     let iter = ActionReconciliationIterator::new(Box::new(std::iter::empty()));
-    let result = SidecarSplitter::new(
+    let result = SidecarSplitter::try_new(
         iter,
         &ArrowEvaluationHandler,
         Arc::new(schema),
@@ -672,7 +670,7 @@ fn test_single_sidecar_data_iterator_rejects_zero_max_file_actions_hint() {
     let splitter =
         SidecarSplitter::new_mut_shared(iter, &ArrowEvaluationHandler, schema, Default::default())
             .unwrap();
-    let result = SingleSidecarDataIterator::new(splitter, 0);
+    let result = SingleSidecarDataIterator::try_new(splitter, 0);
     assert!(result.is_err());
     let err = result.err().unwrap();
     assert!(

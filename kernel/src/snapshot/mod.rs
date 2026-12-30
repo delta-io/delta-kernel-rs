@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use delta_kernel_derive::internal_api;
+#[cfg(test)]
+use itertools::Itertools;
 use tracing::{debug, error, info, instrument, trace, warn};
 use url::Url;
 
@@ -2367,11 +2369,7 @@ async fn commit(
     version: Version,
     commit: Vec<serde_json::Value>,
 ) {
-    let commit_data = commit
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<String>>()
-        .join("\n");
+    let commit_data = commit.iter().join("\n");
     test_utils::add_commit(table_root, store, version, commit_data)
         .await
         .unwrap();

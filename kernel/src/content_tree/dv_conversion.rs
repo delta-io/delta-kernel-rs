@@ -10,7 +10,7 @@ use crate::content_tree::{
     DeletionVectorInfo, KEY_METADATA, LOCATION,
 };
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
-use crate::expressions::{ArrayData, Expression, Scalar, lit, null_lit};
+use crate::expressions::{ArrayData, Expression, Scalar, col, lit, null_lit};
 use crate::schema::{
     ArrayType, ColumnName, DataType, SchemaRef, ToSchema as _, column_name, lazy_schema_ref,
 };
@@ -100,11 +100,8 @@ pub(crate) fn add_deletion_vector_expression() -> Expression {
     // they come from helper columns; every other field passes through.
     let descriptor = Expression::struct_with_nullability_from(
         [
-            Expression::column([DV_STORAGE_TYPE_HELPER]),
-            Expression::coalesce([
-                Expression::column([DV_ABSOLUTE_PATH_HELPER]),
-                dv_field(LOCATION),
-            ]),
+            col!(DV_STORAGE_TYPE_HELPER),
+            Expression::coalesce([col!(DV_ABSOLUTE_PATH_HELPER), dv_field(LOCATION)]),
             Expression::cast_strict(dv_field(DV_INFO_OFFSET), DataType::INTEGER),
             // Undo the +8 framing of `extract_deletion_vector_content`.
             Expression::cast_strict(
@@ -116,12 +113,12 @@ pub(crate) fn add_deletion_vector_expression() -> Expression {
         // Keyed off the storage type helper, not `deletion_vector`: row visitors read leaves
         // without the parent's null mask, so the descriptor must be null exactly where its
         // `storageType` leaf is, including for entries the caller drops.
-        Expression::from(Expression::column([DV_STORAGE_TYPE_HELPER]).is_not_null()),
+        Expression::from(col!(DV_STORAGE_TYPE_HELPER).is_not_null()),
     );
     // Engines need not null out the leaves of a null `deletion_vector` struct, and CASE evaluates a
     // branch only on the rows it selects, so the strict casts see only real deletion vectors.
     Expression::case_when(
-        [(Expression::column([DV_INFO]).is_not_null(), descriptor)],
+        [(col!(DV_INFO).is_not_null(), descriptor)],
         null_lit(DeletionVectorDescriptor::to_schema()),
     )
 }
@@ -502,8 +499,7 @@ mod tests {
     fn dv_scalar(dv: &DeletionVectorDescriptor) -> Scalar {
         let offset = dv
             .offset
-            .map(Scalar::Integer)
-            .unwrap_or(Scalar::Null(DataType::INTEGER));
+            .map_or(Scalar::Null(DataType::INTEGER), Scalar::Integer);
         Scalar::Struct(
             StructData::try_new(
                 DeletionVectorDescriptor::schema_ref().clone(),

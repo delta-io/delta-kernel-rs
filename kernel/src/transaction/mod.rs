@@ -920,7 +920,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         new_metadata: Option<Metadata>,
         domain_metadata_changes: Vec<crate::actions::DomainMetadata>,
     ) -> KernelResult<CommitMetadata> {
-        let log_root = LogRoot::new(self.effective_table_config.table_root().clone())?;
+        let log_root = LogRoot::try_new(self.effective_table_config.table_root().clone())?;
         let is_create = self.is_create_table();
         let commit_type = Self::determine_commit_type(is_create, &self.effective_table_config);
         Self::validate_commit_type(committer.is_catalog_committer(), &commit_type)?;

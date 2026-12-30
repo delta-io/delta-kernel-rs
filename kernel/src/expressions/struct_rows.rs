@@ -191,7 +191,7 @@ mod tests {
         if counts.contains(&count) {
             assert_eq!(result.unwrap(), expected);
         } else {
-            assert!(result.unwrap_err().to_string().contains("row"));
+            assert_result_error_with_message(result, "row");
         }
     }
 

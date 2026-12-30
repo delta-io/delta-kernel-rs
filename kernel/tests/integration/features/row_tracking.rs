@@ -829,24 +829,11 @@ async fn test_row_tracking_parallel_transactions_conflict(
 
     // Commit the first transaction - this should succeed
     let result1 = helper.commit(txn1, engine1.as_ref(), &FileSystemCommitter, &state)?;
-    match result1 {
-        CommitResult::Committed(committed) => {
-            assert_eq!(
-                committed.commit_version(),
-                1,
-                "First transaction should commit at version 1"
-            );
-        }
-        CommitResult::Conflicted(conflicted) => {
-            panic!(
-                "First transaction should not conflict, got conflict at version {}",
-                conflicted.conflict_version()
-            );
-        }
-        CommitResult::Retryable(_) => {
-            panic!("First transaction should not be retryable error");
-        }
-    }
+    assert_eq!(
+        result1.unwrap_committed().commit_version(),
+        1,
+        "First transaction should commit at version 1"
+    );
 
     // Commit the second transaction - this should result in a conflict
     let result2 = helper.commit(txn2, engine2.as_ref(), &FileSystemCommitter, &state)?;

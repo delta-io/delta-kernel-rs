@@ -23,6 +23,7 @@ use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
+use itertools::Itertools;
 use rstest::rstest;
 use test_utils::rstest_reuse::apply;
 use test_utils::{
@@ -1147,12 +1148,7 @@ async fn setup_and_write<M: TransactionTestHelper>(
     let snapshot =
         write_batch_to_table(helper, &snapshot, engine.as_ref(), batch, partition_values).await?;
 
-    Ok((
-        tmp_dir,
-        table_path,
-        snapshot,
-        engine as Arc<dyn delta_kernel::Engine>,
-    ))
+    Ok((tmp_dir, table_path, snapshot, engine))
 }
 
 /// Reads the snapshot, runs `assert_fn` on the sorted scan result, then checkpoints,
@@ -1179,11 +1175,7 @@ fn verify_and_checkpoint(
 /// Builds an unescaped Hive-style path prefix like `col1=val/col2=val/`.
 /// Only correct when `value` contains no Hive-special characters.
 fn hive_prefix(cols: &[&str], value: &str) -> String {
-    cols.iter()
-        .map(|c| format!("{c}={value}"))
-        .collect::<Vec<_>>()
-        .join("/")
-        + "/"
+    cols.iter().map(|c| format!("{c}={value}")).join("/") + "/"
 }
 
 /// Reads the commit JSON at the given version and returns all add actions.

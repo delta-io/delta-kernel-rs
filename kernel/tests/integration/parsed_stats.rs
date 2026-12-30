@@ -17,6 +17,7 @@ use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::scan::StatsOptions;
 use delta_kernel::schema::schema_ref;
 use delta_kernel::table_features::ColumnMappingMode;
+use itertools::Itertools;
 use rstest::rstest;
 use serde_json::json;
 use test_utils::rstest_reuse::apply;
@@ -170,11 +171,7 @@ fn scan_metadata_with_stats_columns_kernel_written(
         .build()
         .unwrap();
 
-    let scan_metadata_results: Vec<_> = scan
-        .scan_metadata(&engine)
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    let scan_metadata_results: Vec<_> = scan.scan_metadata(&engine).unwrap().try_collect().unwrap();
 
     assert!(
         !scan_metadata_results.is_empty(),

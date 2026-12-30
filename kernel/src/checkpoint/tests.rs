@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use itertools::Itertools;
 use serde_json::{Value, from_slice, json};
 use tempfile::tempdir;
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -171,12 +172,8 @@ fn test_create_checkpoint_metadata_batch() -> KernelResult<()> {
     assert_eq!(record_batch.num_rows(), 1);
 
     // Verify the checkpointMetadata action carries the expected tags and version
-    let checkpoint_metadata = record_batch
-        .column_by_name("checkpointMetadata")
-        .expect("Schema should have checkpointMetadata field")
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .expect("checkpointMetadata must be a struct");
+    let checkpoint_metadata =
+        test_utils::get_column!(record_batch, "checkpointMetadata", StructArray);
     let tags = checkpoint_metadata
         .column_by_name("tags")
         .expect("checkpointMetadata must carry a tags field");
@@ -266,11 +263,10 @@ pub(super) async fn write_commit_to_store(
     actions: Vec<Action>,
     version: u64,
 ) -> KernelResult<()> {
-    let json_lines: Vec<String> = actions
+    let content = actions
         .into_iter()
         .map(|action| serde_json::to_string(&action).expect("action to string"))
-        .collect();
-    let content = json_lines.join("\n");
+        .join("\n");
     let commit_path = delta_path_for_version(version, "json");
     store.put(&commit_path, content.into()).await?;
     Ok(())

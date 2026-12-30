@@ -295,6 +295,7 @@ mod tests {
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
+    use itertools::Itertools;
     use rstest::rstest;
 
     use super::*;
@@ -1819,11 +1820,7 @@ mod tests {
     }
 
     fn write_checkpoint_actions(path: &Path, actions: &[serde_json::Value]) {
-        let content = actions
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
+        let content = actions.iter().join("\n");
         std::fs::write(path, content).unwrap();
     }
 }

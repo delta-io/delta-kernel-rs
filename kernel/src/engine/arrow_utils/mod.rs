@@ -545,42 +545,41 @@ fn get_indices(
             }
             match field.data_type() {
                 ArrowDataType::Struct(fields) => {
-                    if let DataType::Struct(requested_schema)
+                    let (DataType::Struct(requested_schema)
                     | DataType::Variant(requested_schema)
-                    | DataType::File(requested_schema) = requested_type
-                    {
-                        let mask_before = mask_indices.len();
-                        let (parquet_advance, children) = get_indices(
-                            parquet_index + parquet_offset,
-                            requested_schema.as_ref(),
-                            fields,
-                            mask_indices,
-                        )?;
-                        // advance the number of parquet fields, but subtract 1 because the
-                        // struct will be counted by the `enumerate` call but doesn't count as
-                        // an actual index. Use saturating_sub to handle empty structs (0 fields).
-                        parquet_offset += parquet_advance.saturating_sub(1);
-                        // If no leaf columns were selected (mask unchanged), the parquet
-                        // reader will omit this struct entirely. We cannot create a Nested
-                        // entry because it would index into a column that doesn't exist.
-                        // The recursive call is still needed for the correct
-                        // `parquet_advance` value.
-                        found_fields.insert(requested_field.name());
-                        if mask_indices.len() > mask_before {
-                            reorder_indices.push(ReorderIndex::nested(index, children));
-                        } else {
-                            // The recursive call resolved all children (as nullable/missing
-                            // or the struct is empty), but no parquet leaves were selected.
-                            // Defer the Missing entry so it appears after all entries that
-                            // consume parquet input columns.
-                            debug_assert_eq!(children.len(), requested_schema.num_fields());
-                            deferred_missing.push(ReorderIndex::missing(
-                                index,
-                                Arc::new(requested_field.try_into_arrow()?),
-                            ));
-                        }
-                    } else {
+                    | DataType::File(requested_schema)) = requested_type
+                    else {
                         return Err(KernelError::unexpected_column_type(field.name()));
+                    };
+                    let mask_before = mask_indices.len();
+                    let (parquet_advance, children) = get_indices(
+                        parquet_index + parquet_offset,
+                        requested_schema.as_ref(),
+                        fields,
+                        mask_indices,
+                    )?;
+                    // advance the number of parquet fields, but subtract 1 because the
+                    // struct will be counted by the `enumerate` call but doesn't count as
+                    // an actual index. Use saturating_sub to handle empty structs (0 fields).
+                    parquet_offset += parquet_advance.saturating_sub(1);
+                    // If no leaf columns were selected (mask unchanged), the parquet
+                    // reader will omit this struct entirely. We cannot create a Nested
+                    // entry because it would index into a column that doesn't exist.
+                    // The recursive call is still needed for the correct
+                    // `parquet_advance` value.
+                    found_fields.insert(requested_field.name());
+                    if mask_indices.len() > mask_before {
+                        reorder_indices.push(ReorderIndex::nested(index, children));
+                    } else {
+                        // The recursive call resolved all children (as nullable/missing
+                        // or the struct is empty), but no parquet leaves were selected.
+                        // Defer the Missing entry so it appears after all entries that
+                        // consume parquet input columns.
+                        debug_assert_eq!(children.len(), requested_schema.num_fields());
+                        deferred_missing.push(ReorderIndex::missing(
+                            index,
+                            Arc::new(requested_field.try_into_arrow()?),
+                        ));
                     }
                 }
                 ArrowDataType::List(list_field)
@@ -589,69 +588,66 @@ fn get_indices(
                 | ArrowDataType::LargeListView(list_field) => {
                     // we just want to transparently recurse into lists, need to transform the
                     // kernel list data type into a schema
-                    if let DataType::Array(array_type) = requested_type {
-                        let requested_schema = schema! {
-                            (StructField::new(
-                                list_field.name().clone(), // so we find it in the inner call
-                                array_type.element_type.clone(),
-                                array_type.contains_null,
-                            )),
-                        };
-                        let mask_before = mask_indices.len();
-                        let (parquet_advance, mut children) = get_indices(
-                            parquet_index + parquet_offset,
-                            &requested_schema,
-                            &[list_field.clone()].into(),
-                            mask_indices,
-                        )?;
-                        // see comment above in struct match arm
-                        parquet_offset += parquet_advance - 1;
-                        found_fields.insert(requested_field.name());
-                        if mask_indices.len() <= mask_before {
-                            // No leaves selected inside this list. Defer a Missing entry.
-                            deferred_missing.push(ReorderIndex::missing(
-                                index,
-                                Arc::new(requested_field.try_into_arrow()?),
-                            ));
-                        } else if children.len() != 1 {
-                            return Err(KernelError::generic(
-                                "List call should not have generated more than one reorder index",
-                            ));
-                        } else {
-                            // safety, checked that we have 1 element
-                            let mut child = children.swap_remove(0);
-                            if let ReorderIndexTransform::Cast(element_target) = &child.transform {
-                                // The recursive plan targets the element type, but this reorder
-                                // entry consumes the outer list column. Cast the complete list so
-                                // Arrow applies the element conversion recursively while retaining
-                                // the physical list wrapper at each nesting level.
-                                let target_field: ArrowField = requested_field.try_into_arrow()?;
-                                let ArrowDataType::List(target_element_field) =
-                                    target_field.data_type()
-                                else {
-                                    return Err(KernelError::internal_error(
-                                        "Kernel array converted to a non-list Arrow type.",
-                                    ));
-                                };
-                                let target_element_field = Arc::new(
-                                    target_element_field
-                                        .as_ref()
-                                        .clone()
-                                        .with_data_type(element_target.clone()),
-                                );
-                                let target = list_type_with_element(
-                                    field.data_type(),
-                                    target_element_field,
-                                )?;
-                                child.transform = ReorderIndexTransform::Cast(target);
-                            }
-                            // the index is wrong, as it's the index from the inner schema.
-                            // Adjust it to be our index
-                            child.index = index;
-                            reorder_indices.push(child);
-                        }
-                    } else {
+                    let DataType::Array(array_type) = requested_type else {
                         return Err(KernelError::unexpected_column_type(list_field.name()));
+                    };
+                    let requested_schema = schema! {
+                        (StructField::new(
+                            list_field.name().clone(), // so we find it in the inner call
+                            array_type.element_type.clone(),
+                            array_type.contains_null,
+                        )),
+                    };
+                    let mask_before = mask_indices.len();
+                    let (parquet_advance, mut children) = get_indices(
+                        parquet_index + parquet_offset,
+                        &requested_schema,
+                        &[list_field.clone()].into(),
+                        mask_indices,
+                    )?;
+                    // see comment above in struct match arm
+                    parquet_offset += parquet_advance - 1;
+                    found_fields.insert(requested_field.name());
+                    if mask_indices.len() <= mask_before {
+                        // No leaves selected inside this list. Defer a Missing entry.
+                        deferred_missing.push(ReorderIndex::missing(
+                            index,
+                            Arc::new(requested_field.try_into_arrow()?),
+                        ));
+                    } else if children.len() != 1 {
+                        return Err(KernelError::generic(
+                            "List call should not have generated more than one reorder index",
+                        ));
+                    } else {
+                        // safety, checked that we have 1 element
+                        let mut child = children.swap_remove(0);
+                        if let ReorderIndexTransform::Cast(element_target) = &child.transform {
+                            // The recursive plan targets the element type, but this reorder
+                            // entry consumes the outer list column. Cast the complete list so
+                            // Arrow applies the element conversion recursively while retaining
+                            // the physical list wrapper at each nesting level.
+                            let target_field: ArrowField = requested_field.try_into_arrow()?;
+                            let ArrowDataType::List(target_element_field) =
+                                target_field.data_type()
+                            else {
+                                return Err(KernelError::internal_error(
+                                    "Kernel array converted to a non-list Arrow type.",
+                                ));
+                            };
+                            let target_element_field = Arc::new(
+                                target_element_field
+                                    .as_ref()
+                                    .clone()
+                                    .with_data_type(element_target.clone()),
+                            );
+                            let target =
+                                list_type_with_element(field.data_type(), target_element_field)?;
+                            child.transform = ReorderIndexTransform::Cast(target);
+                        }
+                        // the index is wrong, as it's the index from the inner schema.
+                        // Adjust it to be our index
+                        child.index = index;
+                        reorder_indices.push(child);
                     }
                 }
                 ArrowDataType::Map(key_val_field, _) => {
@@ -4889,8 +4885,7 @@ mod tests {
     ) {
         let empty = Arc::new(StructArray::new_empty_fields(len, None));
         let field = ArrowField::new("empty", empty.data_type().clone(), true);
-        let nulls =
-            parent_nulls.then(|| NullBuffer::from((0..len).map(|i| i != 0).collect::<Vec<_>>()));
+        let nulls = parent_nulls.then(|| NullBuffer::from((0..len).map(|i| i != 0).collect_vec()));
         let outer =
             StructArray::try_new_with_length(vec![field].into(), vec![empty], nulls, len).unwrap();
         let expected_nulls = outer.nulls().cloned();

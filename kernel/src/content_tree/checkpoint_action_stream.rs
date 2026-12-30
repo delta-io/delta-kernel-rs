@@ -236,7 +236,7 @@ mod tests {
     }
 
     fn log_root() -> LogRoot {
-        LogRoot::new(table_root()).unwrap()
+        LogRoot::try_new(table_root()).unwrap()
     }
 
     /// An adaptiveMetadata table that adds `a` and `b` (by [`TWO_ADDS_VERSION`]), then adds `c`

@@ -33,6 +33,7 @@ use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{Imperative, UpdateTableOperation};
 use delta_kernel::transforms::{SchemaTransform, transform_output_type};
 use delta_kernel::{Error, KernelError};
+use itertools::Itertools;
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::executor::tokio::{
     TokioBackgroundExecutor, TokioMultiThreadExecutor,
@@ -128,8 +129,6 @@ async fn snapshot_blocked_when_v3_schema_has_legacy_nested_ids() {
         }),
     ]
     .into_iter()
-    .map(|action| serde_json::to_string(&action).unwrap())
-    .collect::<Vec<_>>()
     .join("\n");
     add_commit(TABLE_ROOT, storage.as_ref(), 0, commit)
         .await
@@ -222,8 +221,6 @@ async fn v3_invalid_type_change_blocks_writes_but_not_snapshot_loading(
         }),
     ]
     .into_iter()
-    .map(|action| serde_json::to_string(&action).unwrap())
-    .collect::<Vec<_>>()
     .join("\n");
     add_commit(TABLE_ROOT, storage.as_ref(), 0, commit)
         .await
@@ -291,8 +288,6 @@ async fn v2_and_deletion_vectors_active_blocks_writes(helper: impl TransactionTe
         }),
     ]
     .into_iter()
-    .map(|action| serde_json::to_string(&action).unwrap())
-    .collect::<Vec<_>>()
     .join("\n");
     add_commit(TABLE_ROOT, storage.as_ref(), 0, commit)
         .await
@@ -585,12 +580,11 @@ async fn v3_e2e_partitioned_writes_with_field_ids(
     let expected_cm_mode = extra_props
         .iter()
         .find(|(k, _)| *k == "delta.columnMapping.mode")
-        .map(|(_, v)| match *v {
+        .map_or(ColumnMappingMode::Name, |(_, v)| match *v {
             "id" => ColumnMappingMode::Id,
             "name" => ColumnMappingMode::Name,
             other => panic!("unexpected column mapping mode {other:?}"),
-        })
-        .unwrap_or(ColumnMappingMode::Name);
+        });
     assert_eq!(cm_mode, expected_cm_mode);
 
     // === Per-data-file validations ===

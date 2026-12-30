@@ -37,9 +37,7 @@ use delta_kernel::path::ParsedLogPath;
 use delta_kernel::scan::StatsOptions;
 use delta_kernel::schema::{SchemaRef, StructType, schema_ref};
 use delta_kernel::table_features::ColumnMappingMode;
-use delta_kernel::transaction::{
-    BoundWriteContext, CommitResult, Transaction, UpdateTableOperation,
-};
+use delta_kernel::transaction::{BoundWriteContext, Transaction, UpdateTableOperation};
 use delta_kernel::{Engine, KernelError, KernelResult, Snapshot, Version};
 use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
@@ -290,20 +288,18 @@ pub async fn write_data_and_check_result_and_stats<M: TransactionTestHelper>(
     }
 
     // commit!
-    match helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)? {
-        CommitResult::Committed(committed) => {
-            assert_eq!(committed.commit_version(), expected_since_commit as Version);
-            assert_eq!(
-                committed.post_commit_stats().commits_since_checkpoint,
-                expected_since_commit
-            );
-            assert_eq!(
-                committed.post_commit_stats().commits_since_log_compaction,
-                expected_since_commit
-            );
-        }
-        _ => panic!("Commit should have succeeded"),
-    };
+    let committed = helper
+        .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
+        .unwrap_committed();
+    assert_eq!(committed.commit_version(), expected_since_commit as Version);
+    assert_eq!(
+        committed.post_commit_stats().commits_since_checkpoint,
+        expected_since_commit
+    );
+    assert_eq!(
+        committed.post_commit_stats().commits_since_log_compaction,
+        expected_since_commit
+    );
 
     Ok(())
 }

@@ -331,11 +331,10 @@ async fn write_json_to_store(
     actions: Vec<Action>,
     filename: &str,
 ) -> KernelResult<()> {
-    let json_lines: Vec<String> = actions
+    let content = actions
         .into_iter()
         .map(|action| serde_json::to_string(&action).expect("action to string"))
-        .collect();
-    let content = json_lines.join("\n");
+        .join("\n");
     let checkpoint_path = format!("_delta_log/{filename}");
 
     store

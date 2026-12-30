@@ -202,11 +202,7 @@ impl ValidatedTableProperties {
         match value.parse::<ColumnMappingMode>() {
             Ok(mode) if allowed.contains(&mode) => Ok(()),
             _ => {
-                let allowed = allowed
-                    .iter()
-                    .map(|mode| format!("'{mode}'"))
-                    .collect::<Vec<_>>()
-                    .join(" or ");
+                let allowed = allowed.iter().map(|mode| format!("'{mode}'")).join(" or ");
                 Err(KernelError::generic(format!(
                     "{feature_name} requires '{COLUMN_MAPPING_MODE}' to be {allowed}, got \
                      '{value}'"

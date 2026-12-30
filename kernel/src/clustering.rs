@@ -317,29 +317,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_validate_clustering_columns_unsupported_primitive_types() {
-        // Boolean and Binary are primitives but not supported for clustering
+    #[rstest::rstest]
+    fn test_validate_clustering_columns_unsupported_primitive_types(
+        #[values("bool_col", "binary_col")] name: &str,
+    ) {
         let schema = schema! {
             not_null "bool_col": BOOLEAN,
             not_null "binary_col": BINARY,
         };
-
-        for field in schema.fields() {
-            let columns = vec![ColumnName::new([field.name()])];
-            let result = validate_clustering_columns(&schema, &columns);
-            assert!(
-                result.is_err(),
-                "Type {} should NOT be supported for clustering",
-                field.data_type()
-            );
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("don't support data skipping")
-            );
-        }
+        let result = validate_clustering_columns(&schema, &[ColumnName::new([name])]);
+        test_utils::assert_result_error_with_message(result, "don't support data skipping");
     }
 
     #[test]

@@ -663,11 +663,7 @@ fn test_add_file_clustering_provider_on_unclustered_table(
             schema_ref! { nullable CLUSTERING_PROVIDER_NAME: STRING },
             vec![ArrayData::try_new(
                 ArrayType::new(DataType::STRING, true),
-                values.map(|value| {
-                    value
-                        .map(Scalar::from)
-                        .unwrap_or(Scalar::Null(DataType::STRING))
-                }),
+                values.map(|value| value.map_or(Scalar::Null(DataType::STRING), Scalar::from)),
             )?],
         )?;
     }

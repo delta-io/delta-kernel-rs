@@ -24,7 +24,9 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::plans::execute_plan;
-use crate::unit_test_utils::{MockProtocolBuilder, MockTableConfigurationBuilder};
+use crate::unit_test_utils::{
+    MockProtocolBuilder, MockTableConfigurationBuilder, assert_result_error_with_message,
+};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::{
     adaptive_metadata_table_configuration, test_schema_flat_with_column_mapping,
@@ -143,10 +145,11 @@ fn compaction_requires_snapshot_built_as_latest(
     if latest {
         assert_eq!(result?, engine.storage_handler().head(&path)?);
     } else {
-        assert!(result.unwrap_err().to_string().contains(&format!(
+        let message = format!(
             "Log compaction requires a snapshot built as latest (snapshot version {})",
             snapshot.version()
-        )));
+        );
+        assert_result_error_with_message(result, &message);
         assert!(engine.storage_handler().head(&path).is_err());
     }
     Ok(())
@@ -378,16 +381,12 @@ fn compaction_requires_interval_after_checkpoint(
     if valid && !skip_checkpoints {
         assert_eq!(result?, engine.storage_handler().head(&path)?);
     } else {
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains(if skip_checkpoints {
-                    "Log compaction requires checkpoint discovery"
-                } else {
-                    "Log compaction must start after the latest checkpoint"
-                })
-        );
+        let message = if skip_checkpoints {
+            "Log compaction requires checkpoint discovery"
+        } else {
+            "Log compaction must start after the latest checkpoint"
+        };
+        assert_result_error_with_message(result, message);
         assert!(engine.storage_handler().head(&path).is_err());
     }
     Ok(())

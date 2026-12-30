@@ -20,6 +20,7 @@ use delta_kernel::schema::{DataType, MetadataValue, StructField, schema, schema_
 use delta_kernel::table_features::{ColumnMappingMode, get_any_level_column_physical_name};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::{Engine, FileMeta, Snapshot};
+use itertools::Itertools;
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
@@ -148,9 +149,7 @@ async fn test_column_mapping_write(
             .scan_builder()
             .with_stats(StatsOptions::all())
             .build()?;
-        let scan_metadata_results: Vec<_> = scan
-            .scan_metadata(engine.as_ref())?
-            .collect::<Result<Vec<_>, _>>()?;
+        let scan_metadata_results: Vec<_> = scan.scan_metadata(engine.as_ref())?.try_collect()?;
 
         let mut stats_rows: Vec<(i64, i64, String, String)> = Vec::new();
         for sm in scan_metadata_results {

@@ -561,7 +561,7 @@ impl LogRoot {
     /// s3://bucket/table/_delta_log/)
     ///
     /// TODO: could take a `table_root: TableRoot`
-    pub(crate) fn new(mut table_root: Url) -> KernelResult<Self> {
+    pub(crate) fn try_new(mut table_root: Url) -> KernelResult<Self> {
         if !table_root.path().ends_with('/') {
             let new_path = format!("{}/", table_root.path());
             table_root.set_path(&new_path);
@@ -756,7 +756,7 @@ pub(crate) mod tests {
         #[values(false, true)] staged: bool,
     ) {
         // GIVEN: table-root and commit-root spellings and a published or staged commit.
-        let log_root = LogRoot::new(Url::parse(table_root).unwrap()).unwrap();
+        let log_root = LogRoot::try_new(Url::parse(table_root).unwrap()).unwrap();
         let filename = if staged {
             "00000000000000000001.00000000-0000-4000-8000-000000000001.json"
         } else {
@@ -902,7 +902,7 @@ pub(crate) mod tests {
 
         // WHEN: create the commit path from the table root and from LogRoot.
         let log_path = ParsedLogPath::new_commit(&table_root_dir, version).unwrap();
-        let log_root_path = LogRoot::new(table_root_dir)
+        let log_root_path = LogRoot::try_new(table_root_dir)
             .unwrap()
             .new_commit_path(version)
             .unwrap();

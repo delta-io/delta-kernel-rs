@@ -392,26 +392,24 @@ impl TryFromKernel<&DataType> for ArrowDataType {
                 false,
             )),
             DataType::Variant(s) => {
-                if *t == DataType::unshredded_variant() {
-                    Ok(ArrowDataType::Struct(
-                        try_kernel_struct_to_arrow_fields(s)?.into(),
-                    ))
-                } else {
-                    Err(ArrowError::SchemaError(format!(
+                if *t != DataType::unshredded_variant() {
+                    return Err(ArrowError::SchemaError(format!(
                         "Incorrect Variant Schema: {t}. Only the unshredded variant schema is supported right now."
-                    )))
+                    )));
                 }
+                Ok(ArrowDataType::Struct(
+                    try_kernel_struct_to_arrow_fields(s)?.into(),
+                ))
             }
             DataType::File(s) => {
-                if *t == DataType::file_type() {
-                    Ok(ArrowDataType::Struct(
-                        try_kernel_struct_to_arrow_fields(s)?.into(),
-                    ))
-                } else {
-                    Err(ArrowError::SchemaError(format!(
+                if *t != DataType::file_type() {
+                    return Err(ArrowError::SchemaError(format!(
                         "Incorrect File Schema: {t}. Only the canonical file schema is supported."
-                    )))
+                    )));
                 }
+                Ok(ArrowDataType::Struct(
+                    try_kernel_struct_to_arrow_fields(s)?.into(),
+                ))
             }
         }
     }
@@ -756,12 +754,7 @@ mod tests {
     fn invalid_arrow_collation_json_is_rejected() {
         let field = ArrowField::new("field", ArrowDataType::Utf8, true)
             .with_metadata(HashMap::from([("__COLLATIONS".into(), "{invalid".into())]));
-        assert!(
-            StructField::try_from_arrow(&field)
-                .unwrap_err()
-                .to_string()
-                .contains("__COLLATIONS")
-        );
+        assert_result_error_with_message(StructField::try_from_arrow(&field), "__COLLATIONS");
     }
 
     // Delta tables can have void columns. The kernel should parse them and convert

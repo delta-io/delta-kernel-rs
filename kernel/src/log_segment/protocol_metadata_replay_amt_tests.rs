@@ -5,6 +5,7 @@ use std::sync::Arc;
 #[cfg(feature = "declarative-plans")]
 use std::sync::Mutex;
 
+use itertools::Itertools;
 use rstest::rstest;
 use test_utils::{
     add_commit, assert_result_error_with_message, compacted_log_path_for_versions,
@@ -163,7 +164,6 @@ fn protocol_commit(min_reader_version: i32, min_writer_version: i32) -> String {
 fn json_batch_padding() -> String {
     (0..1024)
         .map(|i| txn_line(&format!("app{i}"), 0))
-        .collect::<Vec<_>>()
         .join("\n")
 }
 

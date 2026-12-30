@@ -553,7 +553,7 @@ pub(in crate::transaction::declarative) struct ClusteringStatsError {
 
 impl ClusteringStatsCheck {
     /// Creates a check for physical columns and their types, rejecting unsupported stats types.
-    pub(in crate::transaction::declarative) fn new(
+    pub(in crate::transaction::declarative) fn try_new(
         columns: impl IntoIterator<Item = (ColumnName, DataType)>,
     ) -> KernelResult<Self> {
         let columns = columns
@@ -718,7 +718,7 @@ pub(in crate::transaction::declarative) struct PartitionValuesError {
 
 impl PartitionValuesCheck {
     /// Creates a check for the table's physical partition column names, which may be empty.
-    pub(in crate::transaction::declarative) fn new(
+    pub(in crate::transaction::declarative) fn try_new(
         columns: impl IntoIterator<Item = String>,
     ) -> KernelResult<Self> {
         let columns: Vec<String> = columns.into_iter().collect();

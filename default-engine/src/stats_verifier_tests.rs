@@ -224,8 +224,7 @@ mod tests {
         let verifier = StatsColumnVerifier::new(columns);
         let result = verifier.verify(&[batch]);
         assert!(matches!(result, Err(KernelError::StatsValidation(_))));
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("minValues"));
+        test_utils::assert_result_error_with_message(result, "minValues");
     }
 
     /// Creates test data with two columns (col_a, col_b) in stats, both LONG.

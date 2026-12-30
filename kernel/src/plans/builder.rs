@@ -904,6 +904,7 @@ fn check_file_constant_columns<'a>(
 mod tests {
     use std::sync::LazyLock;
 
+    use itertools::Itertools;
     use test_utils::assert_result_error_with_message;
     use url::Url;
 
@@ -1783,10 +1784,7 @@ mod tests {
         let plan = vals(x_schema()).prefix_sum(column_name!("x"), "offset", start)?;
         let schema = plan.schema();
         assert_eq!(
-            schema
-                .fields()
-                .map(|f| f.name().as_str())
-                .collect::<Vec<_>>(),
+            schema.fields().map(|f| f.name().as_str()).collect_vec(),
             ["x", "offset"]
         );
         let built = assert_plan(plan, &[(&[], "values"), (&[0], "prefix_sum")]);

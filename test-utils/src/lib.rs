@@ -1697,8 +1697,7 @@ pub fn resolve_field<'a>(
     schema: &'a delta_kernel::schema::StructType,
     path: &[impl AsRef<str>],
 ) -> KernelResult<&'a delta_kernel::schema::StructField, String> {
-    let path_str: Vec<&str> = path.iter().map(|s| s.as_ref()).collect();
-    let display = path_str.join(".");
+    let display = path.iter().map(AsRef::as_ref).join(".");
     let (last, rest) = path.split_last().ok_or_else(|| "empty path".to_string())?;
     let mut current = schema;
     for name in rest {
@@ -1808,11 +1807,10 @@ pub fn create_add_files_metadata(
     let num_files = files.len();
 
     // Build arrays for each file
-    let path_array = StringArray::from(files.iter().map(|(p, _, _, _)| *p).collect::<Vec<_>>());
-    let size_array = Int64Array::from(files.iter().map(|(_, s, _, _)| *s).collect::<Vec<_>>());
-    let mod_time_array = Int64Array::from(files.iter().map(|(_, _, m, _)| *m).collect::<Vec<_>>());
-    let num_records_array =
-        Int64Array::from(files.iter().map(|(_, _, _, n)| *n).collect::<Vec<_>>());
+    let path_array = StringArray::from(files.iter().map(|(p, _, _, _)| *p).collect_vec());
+    let size_array = Int64Array::from(files.iter().map(|(_, s, _, _)| *s).collect_vec());
+    let mod_time_array = Int64Array::from(files.iter().map(|(_, _, m, _)| *m).collect_vec());
+    let num_records_array = Int64Array::from(files.iter().map(|(_, _, _, n)| *n).collect_vec());
 
     // Create empty map for partitionValues (repeated for each file)
     let entries_field = Arc::new(Field::new(

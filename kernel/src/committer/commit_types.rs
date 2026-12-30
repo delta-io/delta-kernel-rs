@@ -301,7 +301,7 @@ impl CommitMetadata {
         writer_features: Vec<&str>,
         configuration: HashMap<String, String>,
     ) -> KernelResult<Self> {
-        let log_root = crate::path::LogRoot::new(table_root)?;
+        let log_root = crate::path::LogRoot::try_new(table_root)?;
         let protocol = Protocol::try_new_modern(reader_features, writer_features)?;
         let schema = schema_ref! {};
         let metadata = Metadata::try_new(None, None, schema, vec![], 0, configuration)?;
@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn test_commit_metadata() {
         let table_root = Url::parse("s3://my-bucket/path/to/table/").unwrap();
-        let log_root = LogRoot::new(table_root).unwrap();
+        let log_root = LogRoot::try_new(table_root).unwrap();
         let version = 42;
         let ts = 1234;
         let max_published_version = Some(42);
@@ -470,7 +470,7 @@ mod tests {
         assert!(protocol_metadata.new_metadata().is_some());
 
         let commit_metadata = CommitMetadata::new(
-            LogRoot::new(Url::parse("s3://my-bucket/path/to/table/").unwrap()).unwrap(),
+            LogRoot::try_new(Url::parse("s3://my-bucket/path/to/table/").unwrap()).unwrap(),
             1,
             CommitType::PathBasedWrite,
             0,

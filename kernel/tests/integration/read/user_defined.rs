@@ -18,6 +18,7 @@ use delta_kernel::object_store::path::Path;
 use delta_kernel::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use delta_kernel::schema::{ArrayType, DataType, MapType, UserDefinedType, schema, schema_ref};
 use delta_kernel::table_features::{ColumnMappingMode, assign_column_mapping_metadata};
+use itertools::Itertools;
 use rstest::rstest;
 use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
@@ -202,12 +203,7 @@ async fn read_udt_as_sql_type_preserves_logical_schema(
             "reordered sqlType fixture must have multiple fields"
         );
         // Reversing the fields distinguishes sqlType-name matching from positional matching.
-        let fields = sql_struct
-            .fields()
-            .iter()
-            .rev()
-            .cloned()
-            .collect::<Vec<_>>();
+        let fields = sql_struct.fields().iter().rev().cloned().collect_vec();
         let columns = sql_struct.columns().iter().rev().cloned().collect();
         let reordered =
             StructArray::try_new(fields.clone().into(), columns, sql_struct.nulls().cloned())?;
@@ -251,17 +247,7 @@ async fn read_udt_as_sql_type_preserves_logical_schema(
             "modificationTime":0, "dataChange":true,
         }}),
     ];
-    add_commit(
-        table_root,
-        store.as_ref(),
-        0,
-        actions
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-    .await?;
+    add_commit(table_root, store.as_ref(), 0, actions.iter().join("\n")).await?;
     store.put(&Path::from("data.parquet"), bytes.into()).await?;
     let engine = Arc::new(DefaultEngineBuilder::new(store).build());
     let snapshot = Snapshot::builder_for(table_root).build(engine.as_ref())?;

@@ -577,10 +577,7 @@ mod tests {
     // Helper to build an IN predicate: `col IN (scalars...)`
     fn in_list(col: impl Into<KExpr>, scalars: Vec<Scalar>) -> KPred {
         let col = col.into();
-        let element_type = scalars
-            .first()
-            .map(|s| s.data_type())
-            .unwrap_or(DataType::LONG);
+        let element_type = scalars.first().map_or(DataType::LONG, |s| s.data_type());
         let array = ArrayData::try_new(ArrayType::new(element_type, false), scalars).unwrap();
         KPred::binary(KPredOp::In, col, lit(Array(array)))
     }

@@ -1588,10 +1588,7 @@ mod tests {
         let batch = values_to_record_batch(Values::new(schema, values))?;
         let formatted = pretty_format_batches(&[batch])?.to_string();
         let mut lines: Vec<String> = formatted.trim().lines().map(str::to_owned).collect();
-        let num_lines = lines.len();
-        if num_lines > 3 {
-            lines.as_mut_slice()[2..num_lines - 1].sort_unstable();
-        }
+        test_utils::sort_lines!(lines);
         Ok(lines)
     }
 
@@ -1717,10 +1714,7 @@ mod tests {
             .collect::<KernelResult<Vec<_>>>()?;
 
         // THEN: both consumers share the one completed file; its rows read back as written.
-        let stored = executor
-            .storage
-            .list_from(&base, None)?
-            .collect::<KernelResult<Vec<_>>>()?;
+        let stored: Vec<_> = executor.storage.list_from(&base, None)?.try_collect()?;
         assert_eq!(stored.len(), 1);
         let mut rows = Vec::new();
         for meta in &stored {
@@ -1950,10 +1944,7 @@ mod tests {
         let plan = PlanBuilder::union_all([first.clone(), first, second])?.build()?;
         let actual = executor.eval_plan(plan)?;
         // THEN: fresh names retain the prefix under the nested base and identify readable files.
-        let stored = executor
-            .storage
-            .list_from(&base, None)?
-            .collect::<KernelResult<Vec<_>>>()?;
+        let stored: Vec<_> = executor.storage.list_from(&base, None)?.try_collect()?;
         assert_eq!(stored.len(), 2);
         let mut names = actual
             .iter()

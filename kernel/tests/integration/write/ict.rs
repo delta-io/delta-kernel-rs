@@ -11,7 +11,6 @@ use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt as _};
 use delta_kernel::schema::SchemaRef;
-use delta_kernel::transaction::CommitResult;
 use rstest::rstest;
 use tempfile::TempDir;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
@@ -142,24 +141,11 @@ async fn test_ict_commit_e2e(
 
     // First commit
     let commit_result = helper.commit(txn, &engine, &FileSystemCommitter, &state)?;
-    match commit_result {
-        CommitResult::Committed(committed) => {
-            assert_eq!(
-                committed.commit_version(),
-                1,
-                "First commit should result in version 1"
-            );
-        }
-        CommitResult::Conflicted(conflicted) => {
-            panic!(
-                "First commit should not conflict, got conflict at version {}",
-                conflicted.conflict_version()
-            );
-        }
-        CommitResult::Retryable(_) => {
-            panic!("First commit should not be retryable error");
-        }
-    }
+    assert_eq!(
+        commit_result.unwrap_committed().commit_version(),
+        1,
+        "First commit should result in version 1"
+    );
 
     // VERIFY: Check that the commit log contains inCommitTimestamp
     let first_ict = get_ict_at_version(store.clone(), &table_url, 1).await?;
@@ -194,24 +180,11 @@ async fn test_ict_commit_e2e(
 
     // Second commit
     let commit_result2 = helper.commit(txn2, &engine, &FileSystemCommitter, &state)?;
-    match commit_result2 {
-        CommitResult::Committed(committed) => {
-            assert_eq!(
-                committed.commit_version(),
-                2,
-                "Second commit should result in version 2"
-            );
-        }
-        CommitResult::Conflicted(conflicted) => {
-            panic!(
-                "Second commit should not conflict, got conflict at version {}",
-                conflicted.conflict_version()
-            );
-        }
-        CommitResult::Retryable(_) => {
-            panic!("Second commit should not be retryable error");
-        }
-    }
+    assert_eq!(
+        commit_result2.unwrap_committed().commit_version(),
+        2,
+        "Second commit should result in version 2"
+    );
 
     // VERIFY: Check that second commit has proper monotonic ICT
     let second_ict = get_ict_at_version(store, &table_url, 2).await?;

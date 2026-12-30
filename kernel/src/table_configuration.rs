@@ -1419,9 +1419,7 @@ impl TableConfiguration {
 
     /// Helper to check if a feature is present in a feature list.
     fn has_feature(features: Option<&[TableFeature]>, feature: &TableFeature) -> bool {
-        features
-            .map(|features| features.contains(feature))
-            .unwrap_or(false)
+        features.is_some_and(|features| features.contains(feature))
     }
 
     /// Helper method to check if a feature is supported.
@@ -1562,6 +1560,7 @@ mod test {
     use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;
 
+    use itertools::Itertools;
     use rstest::rstest;
 
     use super::{InCommitTimestampEnablement, StatsOutputSchemas, TableConfiguration};
@@ -3933,10 +3932,7 @@ mod test {
             .with_protocol(MockProtocolBuilder::new().with_versions(2, 5).build())
             .build();
 
-        assert_eq!(
-            config.physical_partition_columns().collect::<Vec<_>>(),
-            expected
-        );
+        assert_eq!(config.physical_partition_columns().collect_vec(), expected);
     }
 
     #[rstest]

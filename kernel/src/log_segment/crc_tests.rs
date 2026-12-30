@@ -8,6 +8,7 @@ use std::sync::Arc;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use std::sync::LazyLock;
 
+use itertools::Itertools;
 use rstest::rstest;
 use serde_json::{Value, json};
 use test_utils::delta_path_for_version;
@@ -420,11 +421,7 @@ impl CrcReadTest {
         for op in self.ops {
             match op {
                 Op::Commit { version, actions } => {
-                    let content = actions
-                        .iter()
-                        .map(|a| a.to_string())
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    let content = actions.iter().join("\n");
                     put(&store, version, "json", &content).await;
                 }
                 Op::Crc {

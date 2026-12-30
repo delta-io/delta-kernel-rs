@@ -83,6 +83,7 @@ use delta_kernel_default_engine::executor::tokio::{
     TokioBackgroundExecutor, TokioMultiThreadExecutor,
 };
 use delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
+use itertools::Itertools;
 
 use crate::TransactionTestHelper;
 use crate::log_compaction::write_compaction_from_commits;
@@ -789,11 +790,7 @@ impl TableConfig {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let joined = columns
-            .into_iter()
-            .map(Into::into)
-            .collect::<Vec<_>>()
-            .join(",");
+        let joined = columns.into_iter().map(Into::into).join(",");
         self.table_properties
             .push(("delta.dataSkippingStatsColumns".into(), joined));
         self

@@ -753,6 +753,7 @@ mod tests {
     use std::cell::RefCell;
     use std::process::Command;
 
+    use itertools::Itertools;
     use tracing::field::Empty;
     use tracing::{debug, info, trace};
     use tracing_subscriber::fmt::time::FormatTime;
@@ -1016,7 +1017,6 @@ mod tests {
         events
             .iter()
             .map(|(s, lvl)| format!("{s}:{lvl}"))
-            .collect::<Vec<_>>()
             .join(", ")
     }
 
