@@ -4421,24 +4421,35 @@ mod tests {
     }
 
     #[test]
-    fn scheduling_rejects_conflicting_uuid_root_size() {
-        // GIVEN: A UUID hint includes a root size.
-        let (engine, snapshot, _table_dir) =
-            crate::unit_test_utils::load_test_table("v2-parquet-sidecars-struct-stats-only")
+    fn last_checkpoint_hint_matches_uuid_by_version_and_filename() {
+        // GIVEN: A snapshot with a UUID checkpoint and a matching hint.
+        let (table_root, _dir) =
+            crate::unit_test_utils::copy_test_table("v2-parquet-sidecars-struct-stats-only")
                 .unwrap();
-        // WHEN: The listed root size changes.
-        let conflicting = snapshot_with_extra_files(&snapshot, |files, _| {
-            files.checkpoint_parts[0].location.size += 1;
-        });
-        // THEN: Replay accepts the UUID identity, while scheduling rejects the size mismatch.
-        assert!(conflicting.log_segment().checkpoint_hint().is_some());
-        assert!(
-            conflicting
-                .reader()
-                .get_last_checkpoint_hint(engine.as_ref())
+        let engine = SyncEngine::new();
+        let snapshot = Snapshot::builder_for(&table_root).build(&engine).unwrap();
+        let reader = snapshot.reader();
+        let mut stored_hint = snapshot.log_segment().checkpoint_hint().unwrap().clone();
+        let last_checkpoint_path = table_root
+            .to_file_path()
+            .unwrap()
+            .join("_delta_log/_last_checkpoint");
+
+        // WHEN: The stored size and part count conflict with the listing.
+        stored_hint.checksum = None;
+        stored_hint.parts = Some(2);
+        stored_hint.v2_checkpoint.as_mut().unwrap().size_in_bytes = Some(0);
+        std::fs::write(&last_checkpoint_path, stored_hint.to_json_bytes()).unwrap();
+
+        // THEN: The getter accepts the same UUID but rejects another at the same version.
+        let matching = reader.get_last_checkpoint_hint(&engine).unwrap();
+        assert_eq!(matching.as_ref(), Some(&stored_hint));
+        stored_hint.v2_checkpoint.as_mut().unwrap().path =
+            ParsedLogPath::new_uuid_parquet_checkpoint(&table_root, stored_hint.version)
                 .unwrap()
-                .is_none()
-        );
+                .filename;
+        std::fs::write(last_checkpoint_path, stored_hint.to_json_bytes()).unwrap();
+        assert!(reader.get_last_checkpoint_hint(&engine).unwrap().is_none());
     }
 
     #[rstest]

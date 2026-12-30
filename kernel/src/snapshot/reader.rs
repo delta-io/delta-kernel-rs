@@ -133,11 +133,13 @@ impl<'a> SnapshotReader<'a> {
     /// Returns the stored `_last_checkpoint` hint for the selected checkpoint, if available.
     ///
     /// Each call reads the hint once when the snapshot has a selected checkpoint.
-    /// A hint with `v2Checkpoint` must name a UUID root. This read does not emit the
-    /// `LastCheckpointReadCompleted` event used during snapshot discovery.
+    /// This read does not emit the `LastCheckpointReadCompleted` event used during
+    /// snapshot discovery.
     ///
-    /// Returns `None` for a missing, invalid, or mismatched hint, including when another
-    /// writer has advanced it. Storage and cancellation errors propagate.
+    /// Returns `None` if the hint is missing, cannot be parsed, or names a different
+    /// checkpoint. Matching follows replay. For UUID checkpoints it compares the version
+    /// and filename, ignoring `sizeInBytes` and `parts`. Storage and cancellation errors
+    /// propagate.
     ///
     /// Two writers can use the same classic filename at the same version with different
     /// sidecar layouts. A matching hint can therefore report a different `size` or
@@ -159,9 +161,7 @@ impl<'a> SnapshotReader<'a> {
                 engine.storage_handler().as_ref(),
                 &segment.log_root,
             )?;
-            Ok(last_checkpoint_hint.filter(|last_checkpoint_hint| {
-                last_checkpoint_hint.matches_selected_checkpoint(checkpoint_parts)
-            }))
+            Ok(last_checkpoint_hint.filter(|stored_hint| stored_hint.applies_to(checkpoint_parts)))
         })
     }
 
