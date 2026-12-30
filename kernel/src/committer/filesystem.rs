@@ -19,6 +19,10 @@ use crate::{
 /// commits to a file system directly via `Engine::json_handler().write_json_file` for
 /// non-catalog-managed tables.
 ///
+/// It reports every occupied version as [`CommitResponse::Conflict`]. A resent write can make the
+/// transaction's own commit the first winner, see
+/// [`ConflictView`](crate::transaction::ConflictView).
+///
 /// SAFETY: it is _incorrect_ to use this committer for catalog-managed tables.
 #[derive(Debug, Default)]
 pub struct FileSystemCommitter;

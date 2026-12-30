@@ -12,7 +12,7 @@ use crate::{OptionalValue, SharedSnapshot};
 ///
 /// The returned handle owns the committed transaction and must be released with
 /// [`free_committed_transaction`].
-// TODO(#3504): Preserve retryable and conflicted transaction state across the FFI boundary.
+// TODO(#3504): Preserve retryable and conflicted state across the FFI boundary.
 pub(super) fn commit_result_to_committed_handle<STATE>(
     result: Result<CommitResult<STATE>>,
 ) -> Result<Handle<ExclusiveCommittedTransaction>> {
@@ -24,9 +24,10 @@ pub(super) fn commit_result_to_committed_handle<STATE>(
         .into()),
         CommitResult::Conflicted(conflicted) => Err(delta_kernel::KernelError::Generic(format!(
             "commit conflict at version {}",
-            conflicted.conflict_version()
+            conflicted.winners().start_version()
         ))
         .into()),
+        _ => Err(delta_kernel::KernelError::generic("unknown commit result").into()),
     }
 }
 

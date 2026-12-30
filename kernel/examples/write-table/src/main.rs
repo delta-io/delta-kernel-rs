@@ -113,7 +113,7 @@ async fn try_main() -> delta_kernel::Result<()> {
         txn = match txn.commit(&engine, &FileSystemCommitter)? {
             CommitResult::Committed(committed) => break committed,
             CommitResult::Conflicted(conflicted) => {
-                let conflicting_version = conflicted.conflict_version();
+                let conflicting_version = conflicted.winners().start_version();
                 println!(
                     "✗ Failed to write data, transaction conflicted with version: {conflicting_version}"
                 );
@@ -123,6 +123,7 @@ async fn try_main() -> delta_kernel::Result<()> {
                 println!("✗ Failed to commit, retrying... retryable error: {error}");
                 transaction
             }
+            _ => return Err(KernelError::generic("unknown commit result").into()),
         };
         retries += 1;
     };

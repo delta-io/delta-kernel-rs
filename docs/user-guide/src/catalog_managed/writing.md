@@ -123,8 +123,10 @@ match commit_result {
     }
     CommitResult::Conflicted(conflicted) => {
         // Another writer already committed at this version.
-        // `conflicted.conflict_version()` returns the version this transaction
-        // attempted. Rebase onto the new table state and retry with the same committer.
+        // `conflicted.winners().start_version()` returns the version this transaction
+        // attempted. `conflicted.winners()` lists the commits that won. Before you rebase,
+        // run the landed check on the first winner (see `ConflictView`). Then rebase onto
+        // the new table state and retry with the same committer.
     }
     CommitResult::Retryable(retryable) => {
         // Transient I/O error. `retryable.error` gives the underlying cause;
@@ -134,6 +136,7 @@ match commit_result {
         // variants; return other error kinds as-is rather than disguising
         // them as IOError to force retry.
     }
+    _ => return Err(KernelError::generic("unknown commit result").into()),
 }
 ```
 

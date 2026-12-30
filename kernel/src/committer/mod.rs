@@ -71,6 +71,13 @@ pub trait Committer: Send {
     /// 1. Persisted directly to object storage as published deltas (for filesystem-based tables),
     ///    or
     /// 2. Persisted as per the managing catalog's semantics (for catalog-managed tables)
+    ///
+    /// Return [`CommitResponse::Conflict`] only when another writer committed the version. A
+    /// committer must not report `Conflict` for a repeated request that it sent itself, because
+    /// the first request may have landed. This includes a request that a client resends internally,
+    /// such as a 5xx retry in a REST client. Return an IO error for such a request. Kernel treats
+    /// an IO error as retryable. The shipped committers can't detect a resent request, see
+    /// [`ConflictView`](crate::transaction::ConflictView).
     fn commit(
         &self,
         engine: &dyn Engine,
@@ -109,6 +116,8 @@ pub trait Committer: Send {
     /// Staged commits that the catalog has not ratified must be excluded. Missing history is an
     /// error, including history covered only by a checkpoint. This call does not submit or retry a
     /// commit.
+    ///
+    /// Kernel calls this after a first-call conflict.
     ///
     /// The default implementation returns [`crate::Error::Kernel`] wrapping
     /// [`KernelError::Unsupported`].
