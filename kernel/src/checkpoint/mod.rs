@@ -124,8 +124,7 @@ use crate::actions::{
 };
 use crate::engine_data::FilteredEngineData;
 use crate::expressions::Scalar;
-pub use crate::last_checkpoint_hint::LastCheckpointHint;
-use crate::last_checkpoint_hint::LastCheckpointV2;
+use crate::last_checkpoint_hint::{LastCheckpointHint, LastCheckpointV2};
 use crate::log_replay::HasSelectionVector;
 use crate::path::{self, ParsedLogPath};
 use crate::schema::{SchemaRef, StructField, StructType, lazy_schema_ref};

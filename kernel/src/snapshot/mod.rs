@@ -33,7 +33,7 @@ use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA
 #[cfg(feature = "declarative-plans")]
 use crate::checkpoint::CheckpointInfo;
 use crate::checkpoint::{
-    CheckpointSpec, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT, LastCheckpointHint,
+    CheckpointSpec, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
     SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
 };
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
@@ -48,6 +48,7 @@ use crate::expressions::ColumnName;
 #[cfg(feature = "declarative-plans")]
 use crate::expressions::lit;
 use crate::incremental_scan::IncrementalScanBuilder;
+use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::ActionsBatch;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::log_segment::{CheckpointReadOptions, LastManifestCommitResolution};
@@ -818,7 +819,9 @@ impl Snapshot {
     /// Returns `None` if there is no matching hint. Individual statistics can be missing
     /// when the writer omitted a field. A classic checkpoint can be replaced at the same
     /// path, so the hint cannot establish whether its sidecars are safe to reuse.
-    pub fn last_checkpoint_hint(&self) -> Option<&LastCheckpointHint> {
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn last_checkpoint_hint(&self) -> Option<&LastCheckpointHint> {
         let segment = self.log_segment();
         segment
             .last_checkpoint_metadata

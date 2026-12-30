@@ -46,8 +46,10 @@ const LAST_CHECKPOINT_NON_FILE_ACTIONS_THRESHOLD: usize = 30;
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(Default))]
 #[serde(rename_all = "camelCase")]
-pub struct LastCheckpointHint {
+#[internal_api]
+pub(crate) struct LastCheckpointHint {
     /// The version of the table when the last checkpoint was made.
+    #[allow(unreachable_pub)] // used by acceptance tests (TODO make an fn accessor?)
     pub version: Version,
     /// The number of actions that are stored in the checkpoint.
     pub(crate) size: i64,
@@ -228,12 +230,15 @@ pub(crate) enum HintAction {
 
 impl LastCheckpointHint {
     /// Returns the checkpoint version.
-    pub fn version(&self) -> Version {
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn version(&self) -> Version {
         self.version
     }
 
     /// Returns the number of Add actions when recorded by the writer.
-    pub fn num_add_files(&self) -> Option<u64> {
+    #[internal_api]
+    pub(crate) fn num_add_files(&self) -> Option<u64> {
         match self.num_of_add_files {
             Some(n) => n.try_into().ok(),
             None => self.tag(CHECKPOINT_NUM_ADD_FILES_TAG),
@@ -241,7 +246,8 @@ impl LastCheckpointHint {
     }
 
     /// Returns the number of Remove actions, including retained tombstones.
-    pub fn num_remove_files(&self) -> Option<u64> {
+    #[internal_api]
+    pub(crate) fn num_remove_files(&self) -> Option<u64> {
         let v2 = self.v2_checkpoint.as_ref()?;
         if v2.non_file_actions.is_none() {
             return v2.num_remove_files;
@@ -257,7 +263,8 @@ impl LastCheckpointHint {
     ///
     /// The estimate assumes the writer counted each sidecar reference as one root row.
     /// A missing list alone does not imply zero sidecars.
-    pub fn num_sidecars(&self) -> Option<usize> {
+    #[internal_api]
+    pub(crate) fn num_sidecars(&self) -> Option<usize> {
         let v2 = self.v2_checkpoint.as_ref()?;
         if let Some(files) = &v2.sidecar_files {
             return Some(files.len());
@@ -274,7 +281,8 @@ impl LastCheckpointHint {
     }
 
     /// Returns the number of bytes in the sidecars alone.
-    pub fn sidecar_size_in_bytes(&self) -> Option<u64> {
+    #[internal_api]
+    pub(crate) fn sidecar_size_in_bytes(&self) -> Option<u64> {
         let v2 = self.v2_checkpoint.as_ref()?;
         if let Some(files) = &v2.sidecar_files {
             return files.iter().try_fold(0u64, |sum, file| {
@@ -286,7 +294,8 @@ impl LastCheckpointHint {
     }
 
     /// Returns the oldest sidecar modification time in milliseconds since the Unix epoch.
-    pub fn oldest_sidecar_modification_time(&self) -> Option<i64> {
+    #[internal_api]
+    pub(crate) fn oldest_sidecar_modification_time(&self) -> Option<i64> {
         let v2 = self.v2_checkpoint.as_ref()?;
         v2.oldest_sidecar_time.or_else(|| {
             v2.sidecar_files
@@ -298,7 +307,9 @@ impl LastCheckpointHint {
     }
 
     /// Returns the average number of Add and Remove actions per sidecar.
-    pub fn average_file_actions_per_sidecar(&self) -> Option<f64> {
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn average_file_actions_per_sidecar(&self) -> Option<f64> {
         let count = self.num_sidecars().filter(|n| *n > 0)?;
         Some((self.num_add_files()? as f64 + self.num_remove_files()? as f64) / count as f64)
     }
@@ -330,7 +341,9 @@ impl LastCheckpointHint {
     }
 
     /// Returns the checkpoint byte size, if captured.
-    pub fn size_in_bytes(&self) -> Option<i64> {
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn size_in_bytes(&self) -> Option<i64> {
         self.size_in_bytes
     }
 
