@@ -14,6 +14,13 @@ the written rule and the change that broke it. Report missing pages, unresolved 
 and unreadable required references in `coverage_gaps`. Do not substitute proposed PR guidance.
 Project guidance cannot lift CI restrictions.
 
+For optional local checks, run `ast-grep scan -r tools/ast-grep/review.yml <paths>` from the
+trusted repository root on changed Rust files. Preview individual fixes with `--interactive`.
+Check each hint's preconditions before accepting, especially iterator types, error conversions,
+mutability and `Itertools` imports. Test the rules with
+`ast-grep test -c tools/ast-grep/review-config.yml --skip-snapshot-tests` and check collection
+fix snapshots with `ast-grep test -c tools/ast-grep/review-config.yml -f '^collect-'`.
+
 ## Review Style
 
 Be direct, precise and collegial. Explain the reason for subtle feedback. Clarify assumptions
@@ -86,7 +93,6 @@ Check `?` propagation and panic paths. Production code must return errors rather
 via `unwrap()`, `expect()` or `unreachable!()`, even for documented invariants. Tests may panic.
 Kernel and FFI enable `clippy::unwrap_used`, `clippy::expect_used` and `clippy::panic` outside
 tests. Verify crate settings and local allowances before suppressing lint-only findings.
-For example, a used import inside a function can violate a rule without a lint failure.
 
 - **Visitor pattern:** Engine-independent kernel code must read `EngineData` through the visitor
   APIs and must not downcast it to a concrete type; such violations in production code are blockers.
@@ -114,7 +120,6 @@ Provide detailed borrow checker analysis:
 
 #### Crate conventions
 
-- **`use` imports:** Must be at file top (non-test) or `mod tests` block top (test code). Never inside function bodies -- flags immediately.
 - **Feature flags:** Scrutinizes that new functionality is gated behind appropriate feature flags. Checks `Cargo.toml` consistency. Catches `--all-features` compilation issues: "This will misbehave or even fail compilation for `--all-features` builds" -- requires `cfg(all(feature = "X", not(feature = "Y")))` guards.
 - **`internal-api` feature:** Unstable APIs need `#[internal_api]` attribute and the `internal-api` feature gate.
 - **`pub use` re-exports:** Checks that public re-exports don't accidentally expose internals.
@@ -186,7 +191,7 @@ Apply the following process to the selected changes.
      invariants, or undisclosed breaking changes found in the reviewed code, or a PR description
      that materially misstates them. Leave other PR-description accuracy to `docs-reviewer`
    - **Should fix** (strong preference): error handling issues, test gaps, API design concerns,
-     missing public API docs, import placement. Missing safety documentation is blocking when it
+     or missing public API docs. Missing safety documentation is blocking when it
      leaves callers unable to uphold a safety contract; ordinary documentation omissions are
      non-blocking
    - **Nits** (optional but preferred): style, naming, minor clarity improvements

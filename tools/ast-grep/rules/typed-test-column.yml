@@ -6,6 +6,7 @@ note: Apply only to test code on an Arrow RecordBatch or StructArray with access
 files:
   - '{acceptance,default-engine,delta-kernel-unity-catalog,ffi,kernel}/{src,tests}/**/*.rs'
 rule:
+  matches: test-code
   all:
     - not:
         has:

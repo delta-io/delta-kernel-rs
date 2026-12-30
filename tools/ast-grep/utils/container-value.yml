@@ -1,0 +1,7 @@
+id: container-value
+language: Rust
+rule:
+  any:
+    - kind: identifier
+    - kind: call_expression
+      has: {field: function, regex: '^((Array|Map)Type::new|StructType::new_unchecked)$'}

@@ -1,0 +1,6 @@
+id: kernel-import
+language: Rust
+rule:
+  kind: use_declaration
+  regex: '^use (crate|delta_kernel)::(schema|expressions)::'
+  not: {follows: {kind: attribute_item}}

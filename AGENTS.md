@@ -137,21 +137,16 @@ Use `cargo metadata --no-deps` to discover current workspace package names. Read
   every combination. Before adding a test, check whether a nearby test has the same flow and
   should gain a new `#[case]`. A common pattern is toggling a feature (e.g. column mapping on/off)
   and asserting success vs. error.
-- Reuse helpers from `test_utils` and the integration-test fixtures instead of writing custom
-  ones, such as `test_table_setup`, `TestTableBuilder`, `add_commit`, `read_actions_from_commit`,
-  and `assert_result_error_with_message`. `AGENTS/testing.md` has the full catalog.
-- **Committing in tests:** Use `txn.commit(engine, &FileSystemCommitter)?.unwrap_committed()` to
-  assert a successful commit and get the `CommittedTransaction`. When you only need the resulting
-  snapshot, use `txn.commit(engine, &FileSystemCommitter)?.unwrap_post_commit_snapshot()` to
-  get the `SnapshotRef` directly. Do NOT use `match` + `panic!` for either: both helpers provide
-  a clear error message on failure. Available under `#[cfg(test)]` and the `test-utils` feature.
+- Reuse [test helpers and fixtures](AGENTS/testing.md#common-test-helpers). Apply ast-grep's
+  Arrow and error assertion fixes only in tests with access to `test_utils`.
+- Assert commit success with [`unwrap_committed()`](kernel/src/transaction/mod.rs) or, for just
+  the snapshot, `unwrap_post_commit_snapshot()`. Both require `cfg(test)` or `test-utils`.
 - **Prefer snapshot/public API assertions over reading raw commit JSON.** Only read raw
   commit JSON when the data is inaccessible via public API (e.g., system domain metadata
   is blocked by `get_domain_metadata`). For commit JSON reads, use `read_actions_from_commit`
   from `test_utils`: do NOT write local helpers that duplicate this.
-- **`add_commit`:** pass the same `table_root` URL string, with a trailing slash, to `add_commit`
-  and `Snapshot::builder_for`. Do NOT use `LocalFileSystem::new_with_prefix()` with `add_commit`:
-  the prefix double-nests the path.
+- Follow the [table URL and store rules](AGENTS/testing.md#add_commit-and-table-urls) when
+  pairing `add_commit` with `Snapshot::builder_for`.
 
 ## Common Gotchas
 
@@ -186,26 +181,15 @@ Use `cargo metadata --no-deps` to discover current workspace package names. Read
 
 - For FFI module organization, follow the [source layout guidance](ffi/AGENTS.md#source-layout).
 - Line width is 100 characters. Wrap comments and string literals at 100, not 80.
-- Place `use` imports at the top of the file (for non-test code) or at the top of the
-  `mod tests` block (for test code): never inside function bodies.
 - Prefer `==` over `matches!` for simple single-variant enum comparisons. `matches!` is
   for patterns with bindings or guards. For example: `self == Variant` not
   `matches!(self, Variant)`.
-- Prefer `StructField::nullable` / `StructField::not_null` over
-  `StructField::new(name, type, bool)` when nullability is known at compile time.
-  Reserve `StructField::new` for cases where nullability is a runtime value.
-- Leverage `impl Into<DataType>` to avoid `DataType::Struct/Array/Map(Box::new(...))`
-  boilerplate. `StructType`, `ArrayType`, and `MapType` all implement `Into<DataType>`,
-  and constructors like `StructField::new`/`nullable`/`not_null`, `ArrayType::new`, and
-  `MapType::new` accept `impl Into<DataType>`. So:
-  - When passing to a parameter that accepts `impl Into<DataType>`, pass the container
-    type directly: `StructField::nullable("a", ArrayType::new(DataType::INTEGER, true))`; do NOT
-    wrap in `DataType::from(...)` or `.into()` (redundant at best, and an ambiguous-type compile
-    error at worst).
-  - When a concrete `DataType` value is actually required (e.g. a `DataType`-typed
-    binding/field, a `[DataType]`/`Vec<DataType>` element, or a `&DataType` argument),
-    prefer `DataType::from(ArrayType::new(...))` over
-    `DataType::Array(Box::new(ArrayType::new(...)))`.
+- Run `ast-grep scan --min-severity error` from the root for the CI checks. Review
+  [Kernel](tools/ast-grep/rules/kernel-conventions.yml) and test fixes with
+  `ast-grep scan --interactive <paths>`. Check Arrow names, aliases and macro arguments manually.
+- Keep `StructField::new` and `Predicate::literal` for runtime booleans and `Predicate::NULL` for null.
+- Pass containers directly to `impl Into<DataType>` parameters. Reserve `DataType::from` for
+  concrete types because `.into()` can be ambiguous in generic calls.
 - Prefer an applicable Delta catalog error when the affected path has sufficient context, even
   if it is not yet exposed in Kernel. Select the condition in
   `kernel/error_catalog/selected-conditions.json`, run `cargo xtask generate-delta-error-conditions`,
@@ -235,19 +219,11 @@ Use `cargo metadata --no-deps` to discover current workspace package names. Read
   `Backtraced` wrappers do not change the classification. This borrows the underlying error.
   Preserve the original `error`, including its backtrace wrappers, when propagating it or attaching
   it as a source to another error.
-- Prefer the `KernelResultIterator<T>` marker trait over spelling
-  `Iterator<Item = KernelResult<T>> + Send`, including in public APIs. Use
-  `impl KernelResultIterator<T>` for unboxed streams and `Box<dyn KernelResultIterator<T>>`
-  (`'static`) or `Box<dyn KernelResultIterator<T> + '_>` (borrowed) at dyn/storage boundaries.
-- When building expressions inline, prefer `lit(value)` and `null_lit(data_type)` over
-  `Expression::literal(...)` and `lit(Scalar::Null(...))`, and the `col!` macro over
-  `Expression::column(...)`. `lit` takes `impl Into<Scalar>` and `null_lit` takes
-  `impl Into<DataType>`. `col!` uses the same compile-time segment rules as `column_name!`
-  (string literals split on `.`; constants are single simple segments); use
-  `Expression::column([...])` for runtime or non-simple names. (`column_expr!` is a doc-hidden
-  compatibility alias of `col!`.)
-- Prefer `Predicate::TRUE` / `FALSE` / `NULL` for predicates whose value is statically known,
-  reserving `Predicate::literal(b)` for runtime `bool` values.
+- Follow [`KernelResultIterator`](kernel/src/error.rs) for streams and storage. Keep explicit
+  `Item = KernelResult<T>` when it constrains an impl's type parameter.
+- Prefer [`lit`, `null_lit` and `col!`](kernel/src/expressions/mod.rs). `col!` splits literals on
+  dots and requires simple constant segments. Use `Expression::column` for runtime names and
+  non-simple segments, including names containing literal dots.
 - Prefer the `schema!` / `schema_ref!` macros for inline declarative schema literals,
   `lazy_schema_ref!` for `LazyLock<SchemaRef>` statics, and `try_schema!` when names of
   interpolated fields might collide. Outside the kernel crate, these macros require the

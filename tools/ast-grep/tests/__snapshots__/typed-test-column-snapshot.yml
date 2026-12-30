@@ -1,47 +1,48 @@
 id: typed-test-column
 snapshots:
-  ? |
-    batch
-        .column_by_name("id")
-        .unwrap()
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap()
-  : fixed: |
-      test_utils::get_column!(batch, "id", Int64Array)
+  "#[test]\nfn check() {\n    batch\n        .column_by_name(\"id\")\n        .unwrap()\n        .as_any()\n        .downcast_ref::<Int64Array>()\n        .unwrap();\n}\n":
+    fixed: |
+      #[test]
+      fn check() {
+          test_utils::get_column!(batch, "id", Int64Array);
+      }
     labels:
     - source: |-
         batch
-            .column_by_name("id")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
       style: primary
-      start: 0
-      end: 107
-  ? |
-    batch.column_by_name("row").unwrap().as_any().downcast_ref::<StructArray>().unwrap()
-        .column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap()
-  : fixed: |
-      test_utils::get_column!(batch, "row", StructArray)
-          .column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap()
+      start: 25
+      end: 152
+  "#[test]\nfn check() {\n    batch.column_by_name(\"row\").unwrap().as_any().downcast_ref::<StructArray>().unwrap()\n        .column_by_name(\"id\").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();\n}\n":
+    fixed: |
+      #[test]
+      fn check() {
+          test_utils::get_column!(batch, "row", StructArray)
+              .column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+      }
     labels:
-    - source: batch.column_by_name("row").unwrap().as_any().downcast_ref::<StructArray>().unwrap()
+    - source: >-
+        batch.column_by_name("row").unwrap().as_any().downcast_ref::<StructArray>().unwrap()
       style: primary
-      start: 0
-      end: 84
-  batch.column_by_name(name).unwrap().as_any().downcast_ref::<arrow::array::Int64Array>().unwrap():
-    fixed: test_utils::get_column!(batch, name, arrow::array::Int64Array)
+      start: 25
+      end: 109
+  "#[test] fn check() { batch.column_by_name(name).unwrap().as_any().downcast_ref::<arrow::array::Int64Array>().unwrap(); }":
+    fixed: "#[test] fn check() { test_utils::get_column!(batch, name, arrow::array::Int64Array); }"
     labels:
-    - source: batch.column_by_name(name).unwrap().as_any().downcast_ref::<arrow::array::Int64Array>().unwrap()
+    - source: >-
+        batch.column_by_name(name).unwrap().as_any().downcast_ref::<arrow::array::Int64Array>().unwrap()
       style: primary
-      start: 0
-      end: 96
-  nested.column_by_name(fields::ID).unwrap().as_any().downcast_ref::<StringArray>().unwrap():
-    fixed: test_utils::get_column!(nested, fields::ID, StringArray)
+      start: 21
+      end: 117
+  "#[test] fn check() { nested.column_by_name(fields::ID).unwrap().as_any().downcast_ref::<StringArray>().unwrap(); }":
+    fixed: "#[test] fn check() { test_utils::get_column!(nested, fields::ID, StringArray); }"
     labels:
-    - source: nested.column_by_name(fields::ID).unwrap().as_any().downcast_ref::<StringArray>().unwrap()
+    - source: >-
+        nested.column_by_name(fields::ID).unwrap().as_any().downcast_ref::<StringArray>().unwrap()
       style: primary
-      start: 0
-      end: 90
+      start: 21
+      end: 111

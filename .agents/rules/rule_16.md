@@ -8,6 +8,9 @@ term with an established Rust/std or project meaning (such as `result` vs. `std:
 or `state` as state machine vs. tracked info), or leave a partial rename behind elsewhere, including
 unchanged code, file names, or docs?
 
+Use `try_new` for private and crate-visible inherent constructors returning `Result<Self>` or
+`KernelResult<Self>`, including existing ones in scope. Exclude `pub` and `#[internal_api]` APIs.
+
 **A finding must show:** The concrete use site where the name creates confusion (grouping repeated
 occurrences from one partial rename into a single finding) and the more accurate name that matches
 the concept or sibling Rust, proto, FFI, or wire convention.

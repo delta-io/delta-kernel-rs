@@ -1,0 +1,28 @@
+id: test-error-expression
+language: Rust
+severity: warning
+message: Use assert_result_error_with_message for a test Result and literal substring.
+files: ['{acceptance,default-engine,delta-kernel-unity-catalog,ffi,kernel}/{src,tests}/**/*.rs']
+rule:
+  all:
+    - any:
+        - pattern: {context: 'assert!($FUNC($$$ARGS).unwrap_err().to_string().contains($EXPECTED))', strictness: cst}
+        - pattern: {context: 'assert!($TYPE::$FUNC($$$ARGS).unwrap_err().to_string().contains($EXPECTED))', strictness: cst}
+        - pattern: {context: 'assert!($ID.err().unwrap().to_string().contains($EXPECTED))', strictness: cst}
+        - pattern: {context: 'assert!($ID.unwrap_err().to_string().contains($EXPECTED))', strictness: cst}
+          inside: {kind: match_arm}
+    - any:
+        - pattern: {context: 'assert!($$$RESULT.unwrap_err().to_string().contains($EXPECTED))', strictness: cst}
+        - pattern: {context: 'assert!($$$RESULT.err().unwrap().to_string().contains($EXPECTED))', strictness: cst}
+  regex: '\n'
+  not: {regex: '//|/\*'}
+  inside:
+    kind: function_item
+    follows:
+      kind: attribute_item
+      regex: '^#\[(test|tokio::test|rstest(?:::rstest)?)(\]|\()'
+      stopBy: {not: {kind: attribute_item}}
+    stopBy: end
+constraints:
+  EXPECTED: {kind: string_literal, not: {regex: '[\r\n]'}}
+fix: '::test_utils::assert_result_error_with_message($$$RESULT, $EXPECTED)'
