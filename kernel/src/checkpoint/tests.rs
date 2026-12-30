@@ -768,7 +768,11 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
         vec![
             Action::Protocol(protocol.clone()),
             metadata,
-            Action::Txn(SetTransaction::new("app".into(), 1, None)),
+            Action::Txn(SetTransaction::new(
+                "app".into(),
+                1,
+                None, /* last_updated */
+            )),
             create_add_action("one.parquet"),
         ],
         0,
@@ -816,7 +820,9 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
     assert_eq!(hint_json["size"], 9); // Five non-file actions, two file actions and two references.
     assert_eq!(hint_json["numOfAddFiles"], 1);
     assert!(hint_json.get("checksum").is_none());
-    assert!(hint_json["tags"].is_null());
+    for field in ["tags", "parts", "checkpointSchema"] {
+        assert_eq!(hint_json.get(field), Some(&Value::Null), "{field}");
+    }
 
     let v2_checkpoint = &hint_json["v2Checkpoint"];
     assert_eq!(
@@ -842,7 +848,7 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
             sidecar_file["modificationTime"],
             sidecar_metadata.last_modified
         );
-        assert!(sidecar_file["tags"].is_null());
+        assert_eq!(sidecar_file.get("tags"), Some(&Value::Null));
         sidecar_bytes += sidecar_metadata.size;
     }
     assert_eq!(
@@ -901,7 +907,7 @@ async fn last_checkpoint_hint_omits_oversized_lists_independently(
         initial_actions.push(Action::Txn(SetTransaction::new(
             format!("app-{app_id}"),
             1,
-            None,
+            None, /* last_updated */
         )));
     }
     write_commit_to_store(&store, initial_actions, 0).await?;
@@ -1457,6 +1463,19 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     let hint_path = Path::from("_delta_log/_last_checkpoint");
     let previous_hint = store.get(&hint_path).await.unwrap().bytes().await.unwrap();
     write_v1_checkpoint(&snapshot_v1, &engine, declarative)?;
+
+    // A skipped publication returns no hint for the older snapshot.
+    let writer = snapshot_v1.clone().create_checkpoint_writer(&engine)?;
+    let stats = LastCheckpointHintStats {
+        num_actions: 3,
+        size_in_bytes: 10,
+        num_of_add_files: 1,
+    };
+    assert!(
+        writer
+            .write_last_checkpoint(&engine, &stats, None /* v2_checkpoint */)?
+            .is_none()
+    );
 
     // THEN: the checkpoint exists and every byte of the newer hint is unchanged.
     assert_eq!(

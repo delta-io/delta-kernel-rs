@@ -467,8 +467,9 @@ impl LogSegment {
         self.last_checkpoint_metadata.as_ref().map(|m| m.version)
     }
 
-    /// Returns the retained `_last_checkpoint` hint when its version and naming match the selected
-    /// checkpoint. For a classic filename, the hint can describe a file another writer replaced.
+    /// Returns the retained hint when its version and filename match the selected checkpoint.
+    /// For classic V2 hints, the root size and modification time must also match. The segment
+    /// drops both action lists via `LastCheckpointHint::drop_classic_action_lists`.
     #[internal_api]
     pub(crate) fn checkpoint_hint(&self) -> Option<&LastCheckpointHint> {
         self.checkpoint_version?;
@@ -491,11 +492,9 @@ impl LogSegment {
         self.checkpoint_hint()?.checkpoint_schema.clone()
     }
 
-    /// The hint's sidecar references, when it describes the selected checkpoint (see
-    /// [`Self::checkpoint_hint`]). `None` if there is no matching hint or it omitted
-    /// `sidecarFiles`; `Some(empty)` if the hint listed none (a definitive inline leaf). A
-    /// non-empty list identifies a manifest checkpoint whose file actions live in those
-    /// sidecars.
+    /// Returns the matching hint's sidecar references. An empty list means an inline checkpoint.
+    /// Returns `None` if the list is missing or `LastCheckpointHint::drop_classic_action_lists`
+    /// discarded it because the root has a classic filename.
     #[allow(unused)] // consumed by the scan-shape checkpoint classifier
     pub(crate) fn checkpoint_hint_sidecars(&self) -> Option<&Vec<Sidecar>> {
         self.checkpoint_hint()?
@@ -508,8 +507,9 @@ impl LogSegment {
     /// The sidecar files' schema from the applicable `_last_checkpoint` hint's
     /// `checkpointMetadata.tags["sidecarFileSchema"]`.
     ///
-    /// `None` when the hint is absent/mismatched, carried no `checkpointMetadata`
-    /// (e.g. `nonFileActions` was trimmed), lacked the tag, or the value failed to parse.
+    /// Returns `None` if there is no matching hint, the metadata or tag is missing, or the
+    /// schema cannot be parsed. `LastCheckpointHint::drop_classic_action_lists` discards the
+    /// metadata for classic roots.
     #[allow(unused)] // consumed by the scan-shape checkpoint classifier
     pub(crate) fn checkpoint_hint_sidecar_file_schema(&self) -> Option<StructType> {
         let non_file_actions = self

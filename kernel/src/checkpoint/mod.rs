@@ -545,8 +545,8 @@ impl CheckpointWriter {
             None, /* tags */
             v2_checkpoint,
         )?;
-        // The flat JSON handler schema cannot represent nested V2 actions. Keep its existing
-        // field set for V1 and inline V2 checkpoints.
+        // LAST_CHECKPOINT_SCHEMA has no `v2Checkpoint` field, so serialize the hint directly
+        // when it includes sidecar metadata. V1 and inline V2 keep the existing field set.
         if last_checkpoint_hint.v2_checkpoint.is_some() {
             let serialized_hint = serde_json::to_vec(&last_checkpoint_hint).map_err(|error| {
                 KernelError::checkpoint_write(format!(
