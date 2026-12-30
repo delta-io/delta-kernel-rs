@@ -162,8 +162,8 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertEqual(len(github.issues), 1)
         self.assertTrue(all(item["url"] for item in record["findings"]))
         main = github.issues[0]["body"]
-        order = ["## 🤖 AI Review 🧐", "🛑 0 Blockers · 🔧 1 Should Fix · 💡 4 Nits",
-                 "<summary>Overall assessment", "<summary>Key findings", "<sub>Reviewed", "Full AI review"]
+        order = ["## AI Review - ❌ Changes required for AI approval", "🛑 0 Blockers · 🔧 1 Should Fix · 💡 4 Nits",
+                 "<details><summary>Key findings", "<details><summary>Overall assessment", "<sub>Reviewed", "Full AI review"]
         offsets = [main.index(part) for part in order]
         self.assertEqual(offsets, sorted(offsets))
         self.assertNotIn("\n---\n", main)
@@ -176,6 +176,8 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertEqual(main.count("[Should Fix 1]"), 1)
         self.assertNotIn("[Nit 1]", main)
         self.assertIn("https://github.com/example/project/pull/1/checks", main)
+        self.assertIn("| Fix | Derive this value once. |", main)
+        self.assertIn("then run `/review`", main)
 
     def test_every_valid_anchor_is_posted_beyond_twelve_findings(self):
         github = FakeGitHub()
@@ -225,6 +227,8 @@ class FindingPublicationTest(unittest.TestCase):
                 if meta_hash:
                     expected["metadata_hash"] = meta_hash
                 self.assertEqual(source, expected)
+                self.assertEqual("PR title and description only" in github.issues[0]["body"],
+                                 metadata_only)
 
     def test_question_on_deleted_line_and_pr_text_request_have_distinct_threads(self):
         # GIVEN: A contested macro export and a separate request about the PR description.
@@ -241,7 +245,11 @@ class FindingPublicationTest(unittest.TestCase):
         # THEN: Only the assessment and links live in Conversation.
         self.assertTrue(first["complete"])
         self.assertEqual(len(github.issues), 1)
-        self.assertIn("[Question 1]", github.issues[0]["body"])
+        main = github.issues[0]["body"]
+        self.assertIn("[Question 1]", main)
+        self.assertIn("| Answer | Did the crate-root paths exist? |", main)
+        self.assertIn("AI approval is separate", main)
+        self.assertNotIn("Changes required", main)
         question, description = github.inline
         self.assertEqual((question["line"], question["side"]), (1, "LEFT"))
         self.assertEqual(description["subject_type"], "file")
@@ -419,6 +427,10 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertIsNone(record["findings"][0]["url"])
         self.assertIn("could not be confirmed", record["findings"][0]["error"])
         self.assertEqual(len(github.reads), 3)
+        main = github.issues[0]["body"]
+        self.assertIn("Review incomplete", main)
+        self.assertIn("Finding counts unavailable.", main)
+        self.assertNotIn("No Blocker", main)
 
     def test_unobserved_write_stays_incomplete_and_retry_reuses_prior_success(self):
         github = FakeGitHub()
@@ -677,6 +689,19 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertEqual(strip_review_body(body), "Changes a call.")
         self.assertNotIn("<summary>Key findings", body)
         self.assertIn("0 Blockers", body)
+        self.assertIn("AI approval is separate", body)
+        self.assertIn(f"[Check the verdict in Actions]({RUN_URL})", body)
+        self.assertIn("`/verdict` to request approval", body)
+        self.assertNotIn("approval granted", body)
+
+    def test_finding_table_keeps_pipes_and_html_inside_the_notes_cell(self):
+        github = FakeGitHub()
+        claim = "Handle `a | b`, `Vec<Option<i32>>` and `&[u8]` before </details>."
+        publish(github, [finding("Blocker1", claim)])
+        main = github.issues[0]["body"]
+        self.assertIn(r"| Fix | Handle `a \| b`, `Vec<Option<i32>>` and `&[u8]` before \</details\>. |",
+                      main)
+        self.assertEqual(strip_review_body(main), "Changes a call.")
 
     def test_readable_headings_keep_compact_metadata_ids(self):
         for finding_id, heading in (("Blocker1", "Blocker 1"),

@@ -22,7 +22,7 @@ from source_context import read_source_lines
 
 WITHHOLD_MARKER = "<!-- ai-verdict-withheld -->"
 OLD_WITHHOLD_MARKER = "<!-- final-review-withheld -->"
-NOT_APPROVED_HEADING = "## [Experimental] AI Verdict: Not Approved ❌"
+NOT_APPROVED_HEADING = "## ❌ AI approval withheld"
 EXPERIMENTAL_FOOTER = (
     "<sub>The AI verdict workflow is experimental and still under development. "
     "Its commands and PR messages may change.</sub>"
@@ -191,9 +191,9 @@ def read_comments(github, repo, number, trusted):
 def pr_problem(pr, head, base):
     """Return why the PR cannot be certified at this head and base, or None."""
     if pr["state"] != "open" or pr["draft"]:
-        return "the PR is closed or a draft."
+        return "the PR is closed or a draft. Open it for review and run `/review`."
     if pr["head"]["sha"] != head or pr["base"]["sha"] != base:
-        return "the PR head or base changed during verification."
+        return "the PR head or base changed during verification. Run `/review` again."
     return None
 
 
@@ -604,10 +604,10 @@ def assess(discussion, patch):
             )
         except subprocess.TimeoutExpired as error:
             print_tail(error.stderr, error.stdout)
-            return "the verifier model timed out.", []
+            return "the verifier model timed out. Retry `/verdict`.", []
     if result.returncode:
         print_tail(result.stderr, result.stdout)
-        return f"the verifier model failed (exit {result.returncode}).", []
+        return f"the verifier model failed (exit {result.returncode}). Retry `/verdict`.", []
     try:
         output = json.loads(result.stdout)
         decisions = (output.get("structured_output") or {}).get("decisions")
@@ -616,7 +616,7 @@ def assess(discussion, patch):
         valid = False
     if not valid:
         print_tail(result.stderr, result.stdout)
-        return "the verifier model returned an error or invalid output.", []
+        return "the verifier model returned an error or invalid output. Retry `/verdict`.", []
     tally = {status: sum(1 for d in decisions if isinstance(d, dict) and d.get("status") == status)
              for status in ("fixed", "informational", "blocked")}
     print(f"Verifier completed in {time.monotonic() - started:.1f}s: {tally['fixed']} fixed, "
@@ -625,27 +625,65 @@ def assess(discussion, patch):
         comments, {"patch": patch, "title": title, "description": body,
                    "source": list(excerpts.values())}, decisions)
     if problems:
-        return ("the final patch did not substantiate all requested fixes.", problems)
+        return ("the final patch did not substantiate all requested fixes. Address the linked "
+                "feedback and retry `/verdict`. Run `/review` first if the code changed.", problems)
     return None
 
 
-def withhold(head, reason, bullets=()):
-    """Log why approval is withheld and build the PR comment for a separate reporting job.
+# Verification stops at the first failed check. Keep these in verify() order.
+CHECKS = {
+    "Eligibility": {
+        "PR state": "Open, ready for review and on the expected head and base.",
+        "Stack": "No unmerged parent declared.",
+    },
+    "Review": {
+        "AI review": "The reviewed patch has no Blocker or Should Fix findings.",
+        "Threads": "No unresolved review threads.",
+        "Feedback": "Verified how each request was addressed.",
+    },
+}
 
-    Returns the step outputs: `withhold_body`, the comment as one JSON-encoded line.
-    """
+
+def verdict_body(head, failed=None, reason="", bullets=()):
+    """Render completed checks and distinguish the first failure from checks never reached."""
+    heading = NOT_APPROVED_HEADING if failed else "## ✅ AI approval granted"
+    parts = [heading, f"Reviewed commit `{head[:8]}`."]
+    stopped = False
+    for section, checks in CHECKS.items():
+        result = "Not run" if stopped else "✅ Passed"
+        rows = []
+        for name, success in checks.items():
+            if name == failed:
+                stopped = True
+                result = f"❌ Failed ({name})"
+                note = (reason[:1].upper() + reason[1:]).replace("|", "\\|")
+                rows.append(f"| {name} | ❌ | {note} |")
+            elif stopped:
+                rows.append(f"| {name} | — | Not run |")
+            else:
+                rows.append(f"| {name} | ✅ | {success} |")
+        parts.append(
+            f"<details>\n<summary><b>{section}</b> · {result}</summary>\n\n"
+            "| Check | Result | Notes |\n| --- | --- | --- |\n"
+            + "\n".join(rows) + "\n\n</details>"
+        )
+    if failed:
+        if not stopped:
+            raise ValueError(f"Unknown verdict check: {failed}")
+        parts.insert(0, WITHHOLD_MARKER)
+        if bullets:
+            parts.append("\n".join(f"- {bullet}" for bullet in bullets))
+        parts.append(NOT_APPROVED_NOTE)
+    parts.extend([f"[Workflow run]({os.environ['RUN_URL']})", EXPERIMENTAL_FOOTER])
+    return "\n\n".join(parts)
+
+
+def withhold(head, failed, reason, bullets=()):
+    """Log the first failed check and pass the comment to the separate reporting job."""
     print(f"Stamp withheld: {reason}")
     for bullet in bullets:
         print(f"- {bullet}")
-    short = head[:8]
-    body = "\n".join([
-        WITHHOLD_MARKER, NOT_APPROVED_HEADING, "",
-        reason[:1].upper() + reason[1:], "", *(f"- {bullet}" for bullet in bullets), "",
-        NOT_APPROVED_NOTE, "",
-        "---",
-        f"<sub>Reviewed `{short}` \u00b7 [Workflow run]({os.environ.get('RUN_URL', '')})</sub>",
-        EXPERIMENTAL_FOOTER,
-    ])
+    body = verdict_body(head, failed, reason, bullets)
     if len(body) > MAX_COMMENT_CHARS:
         body = body[:MAX_COMMENT_CHARS] + "\n\n[Truncated.]"
     return {"withhold_body": json.dumps(body)}
@@ -659,16 +697,17 @@ def verify(repo, number, head, base):
     pr = github.read(f"repos/{repo}/pulls/{number}")
     problem = pr_problem(pr, head, base)
     if problem:
-        return withhold(head, problem)
+        return withhold(head, "PR state", problem)
     try:
         parent_number = declared_parent_number(pr.get("body") or "", repo, int(number))
     except ValueError as error:
-        return withhold(head, f"the stack description is unusable: {safe_text(error)}")
+        return withhold(head, "Stack", f"the stack description is unusable. {safe_text(error)}. "
+                        "Retry `/verdict` after updating it.")
     if parent_number is not None:
         parent = github.read(f"repos/{repo}/pulls/{parent_number}")
         if not parent.get("merged_at"):
             return withhold(
-                head, f"The stacked parent PR #{parent_number} is not merged. Merge it and "
+                head, "Stack", f"The stacked parent PR #{parent_number} is not merged. Merge it and "
                 "rebase this PR, then run `/review` and `/verdict`.")
     comments = read_comments(github, repo, number, trusted)
 
@@ -680,7 +719,7 @@ def verify(repo, number, head, base):
 
     failure = latest_ai_review_check(comments, head, base, trusted, compare)
     if failure:
-        return withhold(head, *failure)
+        return withhold(head, "AI review", *failure)
     counts = HEADLINE.search(newest_review(comments, trusted)["body"])
     nits = int(counts[3])
     print(f"Found completed AI review for {head[:8]} (0 Blockers, 0 Should Fix, "
@@ -689,7 +728,7 @@ def verify(repo, number, head, base):
     if threads:
         count = len(threads)
         return withhold(
-            head, f"There {'is' if count == 1 else 'are'} {count} unresolved review "
+            head, "Threads", f"There {'is' if count == 1 else 'are'} {count} unresolved review "
             f"thread{'s' * (count != 1)}. Resolve all review threads, then post `/verdict`.",
             [comment_link(thread) for thread in threads])
     print("All review threads are resolved.")
@@ -704,7 +743,7 @@ def verify(repo, number, head, base):
     failure = assess({**discussion, "comments": feedback},
                      Path("/tmp/github_pr_diff.txt").read_text())
     if failure:
-        return withhold(head, *failure)
+        return withhold(head, "Feedback", *failure)
     result = fingerprint(discussion)
     print(f"Verification passed; fingerprint {result[:12]}.")
     return {"fingerprint": result}
@@ -761,8 +800,7 @@ def approve(repo, number, head, base):
     try:
         posted = github.write("POST", f"repos/{repo}/pulls/{number}/reviews", {
             "event": "APPROVE", "commit_id": head,
-            "body": f"Verified the resolved review feedback against `{head}`. "
-                    f"[AI PR Verdict]({os.environ['RUN_URL']}).",
+            "body": verdict_body(head),
         })
         print(f"Posted App approval for {head[:8]}.")
     except PublicationError as error:
@@ -876,6 +914,9 @@ def main():
         approve(repo, number, head, base)
         return
     outputs = verify(repo, number, head, base)
+    if "withhold_body" in outputs and (summary := os.environ.get("GITHUB_STEP_SUMMARY")):
+        with open(summary, "a") as stream:
+            print(json.loads(outputs["withhold_body"]), file=stream)
     if outputs:
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             for name, value in outputs.items():

@@ -220,6 +220,14 @@ class FinalReviewTest(unittest.TestCase):
             self.run_main("approve")
         self.assertEqual(write.call_args.args[2]["commit_id"], HEAD)
         self.assertEqual(write.call_args.args[2]["event"], "APPROVE")
+        body = write.call_args.args[2]["body"]
+        self.assertIn("✅ AI approval granted", body)
+        self.assertIn("Reviewed commit `aaaaaaaa`", body)
+        self.assertEqual(body.count("<details>"), 2)
+        self.assertNotIn("<details open", body)
+        self.assertEqual(body.count("| ✅ |"), 5)
+        self.assertNotIn("Not run", body)
+        self.assertNotIn(gate.WITHHOLD_MARKER, body)
         self.assertIn("Rechecking PR #7 (aaaaaaaa)", self.printed)
         for name, snapshot in (
                 ("closed or moved", None), ("comment edited", changed_comment),
@@ -737,7 +745,7 @@ class FinalReviewTest(unittest.TestCase):
                 self.assertEqual(assess.called, assessed)
                 body = self.posted(outputs, write)
                 self.assertTrue(body.startswith(
-                    f"<!-- ai-verdict-withheld -->\n{gate.NOT_APPROVED_HEADING}"))
+                    f"<!-- ai-verdict-withheld -->\n\n{gate.NOT_APPROVED_HEADING}"))
                 self.assertIn("`aaaaaaaa`", body)
                 self.assertIn("[Workflow run](https://example/run)", body)
                 self.assertIn(text, body)
@@ -753,15 +761,32 @@ class FinalReviewTest(unittest.TestCase):
         self.assertIn("- [b.rs](https://github.com/o/r/2)", body)
         self.assertIn("/verdict", self.printed)
 
-    def test_withhold_comment_has_the_polished_format(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            outputs = gate.withhold(HEAD, "no review.", ["[a.rs:1](https://github.com/o/r/1): x"])
-        self.assertEqual(json.loads(outputs["withhold_body"]), "\n".join([
-            "<!-- ai-verdict-withheld -->", gate.NOT_APPROVED_HEADING, "",
-            "No review.", "", "- [a.rs:1](https://github.com/o/r/1): x", "",
-            gate.NOT_APPROVED_NOTE, "", "---",
-            "<sub>Reviewed `aaaaaaaa` \u00b7 [Workflow run](https://example/run)</sub>",
-            gate.EXPERIMENTAL_FOOTER]))
+    def test_verdict_stops_at_the_failed_check_and_shows_the_same_reason_in_actions(self):
+        # GIVEN: Each fixture fails at a different point in the verification sequence.
+        for passed, (check, kwargs) in enumerate((
+                ("PR state", {"pr_update": {"draft": True}}),
+                ("Stack", {"pr_update": {"body": self.STACK_BODY}, "parent": {"merged_at": None}}),
+                ("AI review", {"comments": [self.ai_review(counts=(0, 1, 0))]}),
+                ("Threads", {"threads": [self.OPEN_THREAD]}),
+                ("Feedback", {"assessed": ("missing evidence.", ["See the earlier reply."])}))):
+            with self.subTest(check), tempfile.TemporaryDirectory() as directory:
+                # WHEN: Run the read-only verifier with an Actions summary destination.
+                summary = Path(directory, "summary")
+                with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)):
+                    outputs, write, _ = self.verify_with(**kwargs)
+                body = self.posted(outputs, write)
+
+                # THEN: A quiet automatic run explains the same decision as an explicit verdict.
+                self.assertEqual(summary.read_text(), body + "\n")
+                self.assertEqual(body.count("<details>"), 2)
+                self.assertNotIn("<details open", body)
+                self.assertIn(f"❌ Failed ({check})</summary>", body)
+                self.assertEqual(body.count("| ✅ |"), passed)
+                self.assertEqual(body.count("| ❌ |"), 1)
+                self.assertIn(f"| {check} | ❌ |", body)
+                self.assertEqual(body.count("| — | Not run |"), 4 - passed)
+                self.assertIn(gate.NOT_APPROVED_NOTE, body)
+                self.assertNotIn("AI approval granted", body)
 
     def test_verify_logs_progress_without_workflow_commands(self):
         outputs, _, _ = self.verify_with()
@@ -779,7 +804,7 @@ class FinalReviewTest(unittest.TestCase):
 
     def test_withhold_body_is_one_bounded_json_line(self):
         with contextlib.redirect_stdout(io.StringIO()):
-            outputs = gate.withhold(HEAD, "because.", ["x" * 40_000])
+            outputs = gate.withhold(HEAD, "Feedback", "because.", ["x" * 40_000])
         body = json.loads(outputs["withhold_body"])
         self.assertLess(len(body), 31_000)
         self.assertTrue(body.endswith("[Truncated.]"))
@@ -1362,10 +1387,12 @@ class FinalReviewTest(unittest.TestCase):
         result, body = self.run_report("")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(body.startswith(
-            f"<!-- ai-verdict-withheld -->\n{gate.NOT_APPROVED_HEADING}"))
+            f"<!-- ai-verdict-withheld -->\n\n{gate.NOT_APPROVED_HEADING}"))
         self.assertIn("[Workflow run](https://example/run)", body)
         self.assertIn(gate.NOT_APPROVED_NOTE, body)
         self.assertIn(gate.EXPERIMENTAL_FOOTER, body)
+        self.assertIn("retry `/verdict`", body)
+        self.assertNotIn("✅", body)
         result, body = self.run_report("{}")
         self.assertNotEqual(result.returncode, 0)
         self.assertIsNone(body)
