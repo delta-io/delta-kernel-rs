@@ -214,6 +214,20 @@ jobs:
           components: rustfmt
       - name: format
         run: cargo +nightly fmt -- --check
+      - name: Install ast-grep 0.51.4
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o ast-grep.zip https://github.com/ast-grep/ast-grep/releases/download/0.51.4/app-x86_64-unknown-linux-gnu.zip
+          echo 'd45e3e09868fe7feda84a8d3ea507529c651b5a251e4a39b628a4030180b02e1  ast-grep.zip' | sha256sum --check
+          unzip ast-grep.zip ast-grep -d bin
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Test ast-grep rules
+        run: |
+          ast-grep test
+          ast-grep test -c tools/ast-grep/review-config.yml --skip-snapshot-tests
+          ast-grep test -c tools/ast-grep/review-config.yml -f '^collect-'
+      - name: Check Rust with ast-grep
+        run: ast-grep scan --min-severity error
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: "3.12"

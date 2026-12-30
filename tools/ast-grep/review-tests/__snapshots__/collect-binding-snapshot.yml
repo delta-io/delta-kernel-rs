@@ -1,0 +1,100 @@
+id: collect-binding
+snapshots:
+  "let defaults = records.map(transform_record_value)\n    .collect::<Vec<_>>();\n":
+    fixed: |
+      let defaults = records.map(transform_record_value).collect_vec();
+    labels:
+    - source: |-
+        records.map(transform_record_value)
+            .collect::<Vec<_>>()
+      style: primary
+      start: 15
+      end: 75
+    - source: |-
+        let defaults = records.map(transform_record_value)
+            .collect::<Vec<_>>();
+      style: secondary
+      start: 0
+      end: 76
+  "let grouped = rows.map(|x| x.collect::<Result<Vec<_>>>().unwrap())\n    .collect::<Vec<_>>();\n":
+    fixed: |
+      let grouped = rows.map(|x| x.collect::<Result<Vec<_>>>().unwrap()).collect_vec();
+    labels:
+    - source: |-
+        rows.map(|x| x.collect::<Result<Vec<_>>>().unwrap())
+            .collect::<Vec<_>>()
+      style: primary
+      start: 14
+      end: 91
+    - source: |-
+        let grouped = rows.map(|x| x.collect::<Result<Vec<_>>>().unwrap())
+            .collect::<Vec<_>>();
+      style: secondary
+      start: 0
+      end: 92
+  "let stored: Vec<_> = executor.storage.list_from(&base, None)?\n    .collect::<KernelResult<Vec<_>>>()?;\n":
+    fixed: |
+      let stored: Vec<_> = executor.storage.list_from(&base, None)?.try_collect()?;
+    labels:
+    - source: |-
+        executor.storage.list_from(&base, None)?
+            .collect::<KernelResult<Vec<_>>>()
+      style: primary
+      start: 21
+      end: 100
+    - source: |-
+        let stored: Vec<_> = executor.storage.list_from(&base, None)?
+            .collect::<KernelResult<Vec<_>>>()?;
+      style: secondary
+      start: 0
+      end: 102
+    - source: |-
+        executor.storage.list_from(&base, None)?
+            .collect::<KernelResult<Vec<_>>>()?
+      style: secondary
+      start: 21
+      end: 101
+  "let values = records.map(parse)\n    .collect::<Result<Vec<_>, _>>()?;\n":
+    fixed: |
+      let values = records.map(parse).try_collect()?;
+    labels:
+    - source: |-
+        records.map(parse)
+            .collect::<Result<Vec<_>, _>>()
+      style: primary
+      start: 13
+      end: 67
+    - source: |-
+        let values = records.map(parse)
+            .collect::<Result<Vec<_>, _>>()?;
+      style: secondary
+      start: 0
+      end: 69
+    - source: |-
+        records.map(parse)
+            .collect::<Result<Vec<_>, _>>()?
+      style: secondary
+      start: 13
+      end: 68
+  "let values = records.map(parse)\n    .collect::<Result<Vec<_>>>()?;\n":
+    fixed: |
+      let values = records.map(parse).try_collect()?;
+    labels:
+    - source: |-
+        records.map(parse)
+            .collect::<Result<Vec<_>>>()
+      style: primary
+      start: 13
+      end: 64
+    - source: |-
+        let values = records.map(parse)
+            .collect::<Result<Vec<_>>>()?;
+      style: secondary
+      start: 0
+      end: 66
+    - source: |-
+        records.map(parse)
+            .collect::<Result<Vec<_>>>()?
+      style: secondary
+      start: 13
+      end: 65

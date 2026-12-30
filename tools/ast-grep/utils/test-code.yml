@@ -1,0 +1,12 @@
+id: test-code
+language: Rust
+rule:
+  inside:
+    stopBy: end
+    any:
+      - kind: function_item
+      - kind: mod_item
+    follows:
+      kind: attribute_item
+      regex: '^#\[(cfg\(test\)\]|(test|tokio::test|rstest(?:::rstest)?)(\]|\())'
+      stopBy: {not: {kind: attribute_item}}

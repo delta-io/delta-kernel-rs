@@ -1,0 +1,68 @@
+id: collect-results
+snapshots:
+  "let mut out = Vec::new(); for x in [Ok(1), Ok(2)] { out.push(x?); }":
+    fixed: >-
+      let mut out = Vec::new(); let out = ::itertools::process_results([Ok(1),
+      Ok(2)], |it| it.collect::<Vec<_>>())?;
+    labels:
+    - source: for x in [Ok(1), Ok(2)] { out.push(x?); }
+      style: primary
+      start: 26
+      end: 67
+    - source: for x in [Ok(1), Ok(2)] { out.push(x?); }
+      style: secondary
+      start: 26
+      end: 67
+    - source: let mut out = Vec::new();
+      style: secondary
+      start: 0
+      end: 25
+  "let mut out = Vec::new(); for x in iter { out.push(x?); }":
+    fixed: >-
+      let mut out = Vec::new(); let out = ::itertools::process_results(iter, |it|
+      it.collect::<Vec<_>>())?;
+    labels:
+    - source: for x in iter { out.push(x?); }
+      style: primary
+      start: 26
+      end: 57
+    - source: for x in iter { out.push(x?); }
+      style: secondary
+      start: 26
+      end: 57
+    - source: let mut out = Vec::new();
+      style: secondary
+      start: 0
+      end: 25
+  "let mut out = Vec::new(); for x in vec![Ok(1)] { out.push(x?); }":
+    fixed: >-
+      let mut out = Vec::new(); let out = ::itertools::process_results(vec![Ok(1)],
+      |it| it.collect::<Vec<_>>())?;
+    labels:
+    - source: for x in vec![Ok(1)] { out.push(x?); }
+      style: primary
+      start: 26
+      end: 64
+    - source: for x in vec![Ok(1)] { out.push(x?); }
+      style: secondary
+      start: 26
+      end: 64
+    - source: let mut out = Vec::new();
+      style: secondary
+      start: 0
+      end: 25
+  "let mut out: Vec<T> = Vec::new(); for x in iter { out.push(x?); }":
+    fixed: "let mut out: Vec<T> = Vec::new(); let out: Vec<T> = ::itertools::process_results(iter, |it| it.collect::<Vec<_>>())?;"
+    labels:
+    - source: for x in iter { out.push(x?); }
+      style: primary
+      start: 34
+      end: 65
+    - source: for x in iter { out.push(x?); }
+      style: secondary
+      start: 34
+      end: 65
+    - source: "let mut out: Vec<T> = Vec::new();"
+      style: secondary
+      start: 0
+      end: 33

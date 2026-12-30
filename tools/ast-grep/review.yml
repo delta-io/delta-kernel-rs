@@ -1,0 +1,51 @@
+id: collect-results
+language: Rust
+severity: hint
+message: Collect a fresh vector from an iterable of Results.
+note: Requires itertools, no later mutation or use of the output by the iterable, and equivalent error and drop behavior.
+rule:
+  kind: expression_statement
+  has:
+    pattern: 'for $ITEM in $ITER { $OUT.push($ITEM?); }'
+  not: {regex: '//|/\*'}
+  follows: {matches: fresh}
+constraints:
+  ITEM: {kind: identifier}
+  OUT: {kind: identifier}
+utils:
+  fresh:
+    pattern: $DECL
+    any:
+      - pattern: 'let mut $OUT = Vec::new();'
+      - pattern: 'let mut $OUT: Vec<$T> = Vec::new();'
+    not:
+      any:
+        - regex: '//|/\*'
+        - follows: {kind: attribute_item}
+transform:
+  BINDING: {replace: {source: $DECL, replace: '(?s)^let\s+mut\s+(.+?)\s*=\s*Vec.*$', by: '$1'}}
+fix:
+  template: 'let $BINDING = ::itertools::process_results($ITER, |it| it.collect::<Vec<_>>())?;'
+  # Native snapshots show only the loop replacement. The scanner also removes the declaration.
+  expandStart: {matches: fresh}
+---
+id: collect-binding
+language: Rust
+severity: hint
+message: Consider Itertools collect_vec or try_collect if the binding fits on one line and types infer.
+rule:
+  pattern: '$ITER.collect::<$TYPE>()'
+  regex: '^[^\n]+\n\s*\.collect'
+  not: {regex: '//|/\*'}
+  inside:
+    any:
+      - kind: let_declaration
+      - kind: try_expression
+        inside: {kind: let_declaration}
+note: Requires Itertools and identical inferred collection and error types.
+constraints:
+  TYPE: {regex: '^(Vec<_>|KernelResult<Vec<_>>|Result<Vec<_>(, _)?>)$'}
+transform:
+  VEC: {replace: {source: $TYPE, replace: '^Vec<_>$', by: collect_vec}}
+  METHOD: {replace: {source: $VEC, replace: '^(Kernel)?Result<.*>$', by: try_collect}}
+fix: '$ITER.$METHOD()'
