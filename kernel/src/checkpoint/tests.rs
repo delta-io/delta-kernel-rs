@@ -793,11 +793,8 @@ async fn sidecar_hint_matches_written_checkpoint() -> Result<()> {
         1, /* file_actions_per_sidecar_hint */
         Default::default(),
     )?;
-    let hint = writer.finalize_with_v2_checkpoint(
-        &counted,
-        &info.last_checkpoint_stats,
-        info.v2_checkpoint,
-    )?;
+    let hint =
+        writer.write_last_checkpoint(&counted, &info.last_checkpoint_stats, info.v2_checkpoint)?;
 
     // THEN: The only storage calls are the three verification heads and the hint put.
     assert_eq!(counted.storage.op_count(), 4);
@@ -894,7 +891,7 @@ async fn sidecar_hint_omits_oversized_lists_independently(
         1, /* file_actions_per_sidecar_hint */
         Default::default(),
     )?;
-    writer.finalize_with_v2_checkpoint(&engine, &info.last_checkpoint_stats, info.v2_checkpoint)?;
+    writer.write_last_checkpoint(&engine, &info.last_checkpoint_stats, info.v2_checkpoint)?;
 
     // THEN: Oversized fields disappear entirely while the totals still include every action.
     let json = read_last_checkpoint_file(&store).await?;

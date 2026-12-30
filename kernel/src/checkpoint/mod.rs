@@ -508,12 +508,12 @@ impl CheckpointWriter {
         engine: &dyn Engine,
         last_checkpoint_stats: &LastCheckpointHintStats,
     ) -> KernelResult<()> {
-        self.finalize_with_v2_checkpoint(engine, last_checkpoint_stats, None)?;
+        self.write_last_checkpoint(engine, last_checkpoint_stats, None)?;
         Ok(())
     }
 
     /// Returns the published hint, or `None` if a newer checkpoint was already observed.
-    pub(crate) fn finalize_with_v2_checkpoint(
+    pub(crate) fn write_last_checkpoint(
         self,
         engine: &dyn Engine,
         stats: &LastCheckpointHintStats,

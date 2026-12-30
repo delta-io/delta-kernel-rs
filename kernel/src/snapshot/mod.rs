@@ -2169,11 +2169,7 @@ impl Snapshot {
         );
         // TODO(#3828): Report separate outcome and duration metrics for `_last_checkpoint`
         // publication.
-        writer.finalize_with_v2_checkpoint(
-            engine,
-            &info.last_checkpoint_stats,
-            info.v2_checkpoint,
-        )?;
+        writer.write_last_checkpoint(engine, &info.last_checkpoint_stats, info.v2_checkpoint)?;
 
         let checkpoint_log_path = ParsedLogPath::new(info.file_meta).ok_or_else(|| {
             KernelError::internal_error("Checkpoint path could not be parsed as a log path")

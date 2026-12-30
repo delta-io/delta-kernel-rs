@@ -412,7 +412,7 @@ mod tests {
             } else {
                 writer.write_checkpoint_without_sidecars(&engine, Default::default())?
             };
-            writer.finalize_with_v2_checkpoint(
+            writer.write_last_checkpoint(
                 &engine,
                 &written.last_checkpoint_stats,
                 written.v2_checkpoint,
