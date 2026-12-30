@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use ::test_utils::{
-    TestAction, actions_to_string, actions_to_string_catalog_managed, add_commit,
+    LoggingTest, TestAction, actions_to_string, actions_to_string_catalog_managed, add_commit,
     add_staged_commit, test_all_txn_modes,
 };
 use bytes::Bytes;
@@ -886,6 +886,9 @@ async fn multiple_pending_commits_publish_in_order_and_retry_partial_progress(
     helper: impl TransactionTestHelper,
     #[case] fault: Fault,
 ) -> KernelResult<(), Box<dyn std::error::Error>> {
+    // Keep the snapshot and transaction spans on the same subscriber as the warning.
+    let logging = LoggingTest::new();
+
     // GIVEN: a ratified downgrade and two unpublished predecessors.
     let store = Arc::new(InMemory::new());
     let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
@@ -912,6 +915,19 @@ async fn multiple_pending_commits_publish_in_order_and_retry_partial_progress(
 
     // WHEN: a filesystem writer attempts recovery, possibly failing during publication.
     let result = helper.commit(txn, &write_engine, &committer, &state)?;
+    let logs = logging.logs();
+
+    // THEN: the attempt warns once with the observed unpublished range.
+    let warnings: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("More than one ratified commit appears unpublished"))
+        .collect();
+    let [warning] = warnings.as_slice() else {
+        panic!("expected one publication warning, got {warnings:?}");
+    };
+    for field in ["num_pending_commits=3", "first_version=1", "last_version=3"] {
+        assert!(warning.contains(field), "{warning}");
+    }
 
     // THEN: publication proceeds in order and stops submitting copies after any failure.
     let expected_copies: &[Version] = match fault {
