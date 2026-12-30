@@ -231,6 +231,9 @@ pub unsafe extern "C" fn get_testing_kernel_predicate() -> Handle<SharedPredicat
         Pred::from_expr(expr!(is_not_null(col("col")))),
         Pred::has_uri_scheme(col!("location")),
         Pred::map_has_key(col!("m"), lit("k")),
+        // A serialized Mumbling bitmap containing only position 42.
+        Pred::try_mumbling_bitmap_contains(vec![1, 1, 0, 0, 1, 0, 8, 0, 0, 1, 42], col!("pos"))
+            .unwrap(),
         Pred::opaque(OpaqueTestOp("bar".to_string()), vec![lit(42), lit(1.111)]),
         Pred::unknown("intrigue"),
         Pred::from_expr(Expr::case_when(

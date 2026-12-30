@@ -171,6 +171,9 @@ And
   MapHasKey
     Column(m)
     String(k)
+  MumblingBitmapContains
+    Binary(010100000100080000012a)
+    Column(pos)
   OpaquePredicate(bar)
     Integer(42)
     Double(1.111000)

@@ -146,6 +146,9 @@ void print_tree_helper(ExpressionItem ref, int depth) {
         case MapHasKey:
           printf("MapHasKey\n");
           break;
+        case MumblingBitmapContains:
+          printf("MumblingBitmapContains\n");
+          break;
       }
       print_expression_item_list(op->exprs, depth + 1);
       break;
