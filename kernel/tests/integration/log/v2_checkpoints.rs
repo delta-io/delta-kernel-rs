@@ -12,7 +12,7 @@ use delta_kernel::arrow::datatypes::{
 };
 #[cfg(feature = "internal-api")]
 use delta_kernel::checkpoint::LegacyCheckpointSpec;
-use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointOptions};
+use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointNaming, V2CheckpointOptions};
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryFromKernel;
 use delta_kernel::expressions::Scalar;
@@ -1852,13 +1852,12 @@ async fn build_v2_table_with_feature<E: TaskExecutor>(
     Ok(snapshot)
 }
 
-/// A version holding two complete checkpoints must load from the uuid-named one, since it outranks
-/// the classic-named one.
 #[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn snapshot_selects_uuid_checkpoint_over_classic_at_one_version(
+async fn uuid_checkpoint_round_trip_and_competing_roots(
     helper: impl TransactionTestHelper,
 ) -> delta_kernel::Result<()> {
+    // GIVEN: Writers start from the same V2 snapshot with one data file.
     let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
@@ -1881,61 +1880,87 @@ async fn snapshot_selects_uuid_checkpoint_over_classic_at_one_version(
     .await?;
     let version = snapshot.version();
 
-    // Writes `<version>.checkpoint.parquet` plus a `_last_checkpoint` describing it.
-    snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
+    // WHEN: The first writer opts into a UUID Parquet root with sidecars.
+    let spec = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions {
+        naming: V2CheckpointNaming::UuidParquet,
+        ..V2CheckpointOptions::with_sidecars(None)
+    });
+    let (_, checkpointed) = snapshot.checkpoint(engine.as_ref(), &spec)?;
+    let reloaded = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
 
-    // As of v0.27.0 kernel writes only classic names, which this test depends on.
-    let classic_path = load_existing_single_file_checkpoint_path(&table_path, version);
+    // THEN: Both snapshots select the published root and read the same rows.
+    let hint = read_last_checkpoint(&table_path);
+    let root_name = hint["v2Checkpoint"]["path"].as_str().unwrap();
+    let uuid = root_name
+        .strip_prefix(&format!("{version:020}.checkpoint."))
+        .and_then(|name| name.strip_suffix(".parquet"))
+        .unwrap();
+    assert!(uuid::Uuid::parse_str(uuid).is_ok());
+    for current in [checkpointed, reloaded] {
+        let segment = current.log_segment();
+        assert_eq!(segment.checkpoint_version, Some(version));
+        assert_eq!(segment.listed.checkpoint_parts.len(), 1);
+        assert_eq!(segment.listed.checkpoint_parts[0].filename, root_name);
+        assert!(segment.listed.ascending_commit_files.is_empty());
+        let last_checkpoint_hint = current
+            .reader()
+            .get_last_checkpoint_hint(engine.as_ref())?
+            .unwrap();
+        assert_eq!(
+            last_checkpoint_hint.v2_checkpoint().unwrap().path(),
+            root_name
+        );
+        assert_eq!(last_checkpoint_hint.num_add_files(), Some(1));
+        assert_eq!(last_checkpoint_hint.estimated_num_sidecars(), Some(1));
+        assert_eq!(last_checkpoint_hint.size(), 5);
+        let scan = current.scan_builder().build()?;
+        let batches = read_scan(&scan, engine.clone() as Arc<dyn Engine>)?;
+        assert_batches_sorted_eq!(
+            vec![
+                "+-------+",
+                "| value |",
+                "+-------+",
+                "| 1     |",
+                "| 2     |",
+                "| 3     |",
+                "+-------+"
+            ],
+            &batches
+        );
+    }
+
+    // WHEN: Two more writers publish a distinct UUID root and then a classic root.
+    let (_, other) = snapshot.checkpoint(engine.as_ref(), &spec)?;
+    let other_name = &other.log_segment().listed.checkpoint_parts[0].filename;
+    assert_ne!(other_name, root_name);
+    let (_, classic) = snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
     assert_eq!(
-        classic_path.file_name().unwrap().to_str().unwrap(),
-        format!("{version:020}.checkpoint.parquet"),
+        classic.log_segment().listed.checkpoint_parts[0].filename,
+        format!("{version:020}.checkpoint.parquet")
     );
+    let classic_hint = read_last_checkpoint(&table_path);
+    assert_eq!(classic_hint["version"], version);
+    assert!(classic_hint.get("parts").is_none());
+    assert!(classic_hint.get("v2Checkpoint").is_none());
 
-    // Add a second complete checkpoint at this version, uuid-named so it outranks the classic one.
-    // Kernel's write path cannot produce one, so copy the V2 (classic-named) checkpoint it wrote to
-    // a V2 (uuid-named) path: same contents, and both namings are spec-valid under
-    // `v2Checkpoint`.
-    let uuid_name = format!("{version:020}.checkpoint.{}.parquet", uuid::Uuid::new_v4());
-    let uuid_path = std::path::Path::new(&table_path)
-        .join("_delta_log")
-        .join(&uuid_name);
-    std::fs::copy(&classic_path, &uuid_path).expect("copy classic checkpoint to a uuid name");
-
-    // No path and no `parts` implies the classic checkpoint. Kernel doesn't write the
-    // `v2Checkpoint` field yet (TODO #1052), so a hint can never name a uuid checkpoint.
-    let last_checkpoint = read_last_checkpoint(&table_path);
-    assert_eq!(last_checkpoint["version"].as_u64(), Some(version));
-    assert!(last_checkpoint.get("parts").is_none());
-    assert!(last_checkpoint.get("v2Checkpoint").is_none());
-
-    let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
-    assert_eq!(snapshot.version(), version);
-
-    let log_segment = snapshot.log_segment();
-    let selected: Vec<&str> = log_segment
-        .listed
-        .checkpoint_parts
-        .iter()
-        .map(|p| p.filename.as_str())
-        .collect();
+    // THEN: The greatest UUID filename wins. The classic hint belongs to a different root.
+    let selected = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    let segment = selected.log_segment();
+    assert_eq!(segment.checkpoint_version, Some(version));
+    assert_eq!(segment.listed.checkpoint_parts.len(), 1);
     assert_eq!(
-        selected,
-        vec![uuid_name.as_str()],
-        "expected the uuid-named checkpoint to outrank the classic one"
+        segment.listed.checkpoint_parts[0].filename,
+        root_name.max(other_name.as_str())
     );
-    assert_eq!(log_segment.checkpoint_version, Some(version));
-
-    // The hint implies the classic checkpoint, not the selected uuid one, so its fields get
-    // dropped.
-    assert!(log_segment.checkpoint_hint().is_none());
-
-    // Replay returns the rows written above, so the hand-placed copy is a readable checkpoint.
-    let scan = snapshot.scan_builder().build()?;
-    let rows: usize = read_scan(&scan, engine.clone() as Arc<dyn Engine>)?
-        .iter()
-        .map(|b| b.num_rows())
-        .sum();
-    assert_eq!(rows, 3);
-
+    assert!(segment.checkpoint_hint().is_none());
+    assert!(
+        selected
+            .reader()
+            .get_last_checkpoint_hint(engine.as_ref())?
+            .is_none()
+    );
+    let scan = selected.scan_builder().build()?;
+    let batches = read_scan(&scan, engine.clone() as Arc<dyn Engine>)?;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
     Ok(())
 }

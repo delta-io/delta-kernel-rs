@@ -2123,25 +2123,27 @@ impl Snapshot {
         let v2_supported = self
             .table_configuration()
             .is_feature_supported(&TableFeature::V2Checkpoint);
-        let (is_v2, sidecar_target) = match spec {
+        let (is_v2, sidecar_options) = match spec {
             CheckpointRequest::Spec(CheckpointSpec::UseCheckpointPolicy(options)) => {
                 let is_v2 = v2_supported
                     && self.table_properties().checkpoint_policy == Some(CheckpointPolicy::V2);
-                let target = options.sidecars.as_ref().filter(|_| is_v2).map(|sidecars| {
-                    sidecars
+                let sidecar_options = options.sidecars.as_ref().filter(|_| is_v2).map(|sidecars| {
+                    let target = sidecars
                         .file_actions_per_sidecar_hint
-                        .map_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT, |target| target.get())
+                        .map_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT, |target| target.get());
+                    (target, options.naming)
                 });
-                (is_v2, target)
+                (is_v2, sidecar_options)
             }
             CheckpointRequest::Spec(CheckpointSpec::V1) => (false, None),
             #[cfg(feature = "internal-api")]
             CheckpointRequest::Legacy(spec) => (
                 v2_supported,
-                crate::checkpoint::legacy_sidecar_target(spec, v2_supported)?,
+                crate::checkpoint::legacy_sidecar_target(spec, v2_supported)?
+                    .map(|target| (target, crate::checkpoint::V2CheckpointNaming::Classic)),
             ),
         };
-        let mode = match sidecar_target {
+        let mode = match sidecar_options {
             Some(_) => CheckpointWriteMode::V2WithSidecars,
             None if is_v2 => CheckpointWriteMode::V2WithoutSidecars,
             None => CheckpointWriteMode::V1,
@@ -2151,9 +2153,9 @@ impl Snapshot {
         let metrics = crate::checkpoint::metrics::CheckpointMetrics::new(&span);
         let _metrics_report = metrics.report_on_drop(span.clone());
         let writer = CheckpointWriter::try_new_for_format(self.clone(), engine, is_v2)?;
-        let write_result = match sidecar_target {
-            Some(target) => {
-                writer.write_v2_checkpoint_with_sidecars(engine, target, metrics.clone())
+        let write_result = match sidecar_options {
+            Some((target, naming)) => {
+                writer.write_v2_checkpoint_with_sidecars(engine, target, naming, metrics.clone())
             }
             None => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
         };

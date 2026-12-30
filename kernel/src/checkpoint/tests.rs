@@ -25,7 +25,7 @@ use crate::arrow::array::{
 use crate::arrow::datatypes::{DataType, Field, Schema};
 use crate::checkpoint::{
     CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointSpec, CheckpointWriter, LastCheckpointHintStats,
-    SelectedCheckpointType, V2CheckpointOptions, create_last_checkpoint_data,
+    SelectedCheckpointType, V2CheckpointNaming, V2CheckpointOptions, create_last_checkpoint_data,
 };
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
@@ -789,25 +789,14 @@ async fn classic_sidecar_checkpoint_keeps_flat_hint_totals() -> Result<()> {
     Ok(())
 }
 
-fn write_uuid_sidecar_checkpoint(
-    writer: CheckpointWriter,
-    engine: &dyn Engine,
-) -> KernelResult<FileMeta> {
-    let root = crate::path::ParsedLogPath::new_uuid_parquet_checkpoint(
-        writer.snapshot.table_root(),
-        writer.snapshot.version(),
-    )?;
-    let info = writer.write_sidecar_checkpoint_at(
-        engine,
-        1, /* file_actions_per_sidecar_hint */
-        Default::default(),
-        root,
-    )?;
-    writer.write_last_checkpoint(engine, &info.last_checkpoint_stats, info.v2_checkpoint)?;
-    Ok(info.file_meta)
+fn uuid_sidecar_spec() -> CheckpointSpec {
+    CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions {
+        naming: V2CheckpointNaming::UuidParquet,
+        ..V2CheckpointOptions::with_sidecars(NonZeroUsize::new(1))
+    })
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> {
     // GIVEN: Unsorted transactions and domains, followed by updates and a removal.
     let (store, log_root) = new_in_memory_store();
@@ -850,11 +839,10 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
     )
     .await?;
     let snapshot = Snapshot::builder_for("memory:///").build(engine.as_ref())?;
-    let writer = snapshot.create_checkpoint_writer(engine.as_ref())?;
 
     // WHEN: The writer splits the two commits into separate sidecars and publishes its hint.
     let counting_engine = CountingEngine::new(engine.clone());
-    let root_file = write_uuid_sidecar_checkpoint(writer, &counting_engine)?;
+    let (_, checkpointed_snapshot) = snapshot.checkpoint(&counting_engine, &uuid_sidecar_spec())?;
 
     // THEN: The only storage calls are the three verification heads and the hint put.
     assert_eq!(counting_engine.storage.op_count(), 4);
@@ -874,7 +862,7 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
     }
 
     let v2_checkpoint = &hint_json["v2Checkpoint"];
-    let root = crate::path::ParsedLogPath::new(root_file).unwrap();
+    let root = &checkpointed_snapshot.log_segment().listed.checkpoint_parts[0];
     assert_eq!(root.file_type, crate::path::LogPathFileType::UuidCheckpoint);
     assert_eq!(v2_checkpoint["path"], root.filename);
     assert_eq!(v2_checkpoint["sizeInBytes"], root.location.size);
@@ -960,7 +948,7 @@ async fn last_checkpoint_hint_omits_oversized_lists_independently(
     let engine = SyncEngine::new_with_store(store.clone());
     let mut initial_actions = vec![
         create_v2_checkpoint_protocol_action(),
-        create_metadata_action(),
+        create_v2_checkpoint_metadata_action(),
     ];
     for app_id in 0..num_non_file_actions - 3 {
         initial_actions.push(Action::Txn(SetTransaction::new(
@@ -981,7 +969,7 @@ async fn last_checkpoint_hint_omits_oversized_lists_independently(
 
     // WHEN: Each add batch produces one sidecar.
     let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
-    write_uuid_sidecar_checkpoint(snapshot.create_checkpoint_writer(&engine)?, &engine)?;
+    snapshot.checkpoint(&engine, &uuid_sidecar_spec())?;
 
     // THEN: Oversized fields disappear entirely while the totals still include every action.
     let hint_json = read_last_checkpoint_file(&store).await?;
@@ -1393,12 +1381,11 @@ async fn checkpoint_policy_selects_the_stored_format(
     .await?;
     let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
 
-    // WHEN: The caller delegates format selection to the table.
-    let spec = if request_sidecars {
-        CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(None))
-    } else {
-        CheckpointSpec::default()
-    };
+    // WHEN: The caller requests UUID naming and delegates format selection to the table.
+    let spec = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions {
+        naming: V2CheckpointNaming::UuidParquet,
+        sidecars: request_sidecars.then(Default::default),
+    });
     let (_, checkpointed) = snapshot.checkpoint(&engine, &spec)?;
 
     // THEN: The returned type and stored action count agree on the layout. Every root has
@@ -1409,9 +1396,11 @@ async fn checkpoint_policy_selects_the_stored_format(
         SelectedCheckpointType::V2 if request_sidecars => 5,
         SelectedCheckpointType::V2 => 4,
     };
+    let hint_json = read_last_checkpoint_file(&store).await?;
+    assert_eq!(hint_json["size"], expected_actions);
     assert_eq!(
-        read_last_checkpoint_file(&store).await?["size"],
-        expected_actions
+        hint_json.get("v2Checkpoint").is_some(),
+        request_sidecars && expected == SelectedCheckpointType::V2
     );
     Ok(())
 }

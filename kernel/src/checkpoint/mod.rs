@@ -7,12 +7,12 @@
 //! [`Snapshot::checkpoint`] instead.
 //!
 //! ## Checkpoint Types and Selection Logic
-//! This API supports two checkpoint types, selected based on table features:
+//! [`Snapshot::create_checkpoint_writer`] selects V2 when the table supports the
+//! `v2Checkpoint` feature and V1 otherwise. Its [`CheckpointWriter::checkpoint_path`]
+//! returns a classic filename for either format.
 //!
-//! | Table Feature    | Resulting Checkpoint Type                   | Description                                                                                                             |
-//! |------------------|---------------------------------------------|-------------------------------------------------------------------------------------------------------------------------|
-//! | No v2Checkpoints | Single-file Classic-named V1                | Follows V1 specification without [`CheckpointMetadata`] action                                                          |
-//! | v2Checkpoints    | Classic-named V2 (with or without sidecars) | Follows V2 specification with [`CheckpointMetadata`] action while maintaining backward compatibility via classic naming |
+//! [`Snapshot::checkpoint`] follows the table policy or writes V1 explicitly. When the
+//! policy selects V2, the caller can keep file actions inline or write sidecars.
 //!
 //! For more information on the V1/V2 specifications, see the following protocol section:
 //! <https://github.com/delta-io/delta/blob/master/PROTOCOL.md#checkpoint-specs>
@@ -94,10 +94,11 @@
 //!
 //! ## Checkpoint naming
 //!
-//! Kernel writes classic checkpoint filenames. Only UUID-named roots can embed sidecar
-//! references and non-file actions in `_last_checkpoint` for both Kernel and Delta Spark.
+//! Kernel writes classic filenames by default. For V2 checkpoints with sidecars, use
+//! [`V2CheckpointNaming::UuidParquet`] to give the root a unique name. This lets readers
+//! use sidecar references and non-file actions embedded in `_last_checkpoint` without
+//! opening the root.
 //!
-//! [`CheckpointMetadata`]: crate::actions::CheckpointMetadata
 //! [`FileMeta`]: crate::FileMeta
 //! [`LastCheckpointHint`]: crate::last_checkpoint_hint::LastCheckpointHint
 //! [`Snapshot::checkpoint`]: crate::Snapshot::checkpoint
@@ -302,11 +303,35 @@ impl Default for CheckpointSpec {
     }
 }
 
+/// Filename for a V2 checkpoint root that references sidecars.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum V2CheckpointNaming {
+    /// Write `<version>.checkpoint.parquet` and a flat `_last_checkpoint` hint.
+    #[default]
+    Classic,
+    /// Write `<version>.checkpoint.<uuid>.parquet`. The hint identifies this specific root
+    /// and can include its sidecar references and non-file actions.
+    UuidParquet,
+}
+
 /// Options for V2 output when the table policy selects V2.
+///
+/// This example uses a UUID-named Parquet root and the default target of 50,000 actions
+/// per sidecar.
+/// ```
+/// use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointNaming, V2CheckpointOptions};
+///
+/// let spec = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions {
+///     naming: V2CheckpointNaming::UuidParquet,
+///     ..V2CheckpointOptions::with_sidecars(None)
+/// });
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct V2CheckpointOptions {
     /// Keep file actions inline by default. Set this to split them into Parquet sidecars.
     pub sidecars: Option<SidecarOptions>,
+    /// Root naming when `sidecars` is set. Inline checkpoints always use a classic name.
+    pub naming: V2CheckpointNaming,
 }
 
 impl V2CheckpointOptions {
@@ -317,6 +342,7 @@ impl V2CheckpointOptions {
             sidecars: Some(SidecarOptions {
                 file_actions_per_sidecar_hint,
             }),
+            naming: V2CheckpointNaming::Classic,
         }
     }
 }
@@ -623,29 +649,19 @@ impl CheckpointWriter {
         &self,
         engine: &dyn Engine,
         file_actions_per_sidecar_hint: usize,
+        naming: V2CheckpointNaming,
         metrics: CheckpointMetrics,
     ) -> KernelResult<WrittenCheckpointInfo> {
-        // TODO(#4736): Support opt-in UUID Parquet roots so connectors can get sidecar
-        // statistics from _last_checkpoint without opening the checkpoint root.
-        let checkpoint_root_path = ParsedLogPath::new_classic_parquet_checkpoint(
-            self.snapshot.table_root(),
-            self.snapshot.version(),
-        )?;
-        self.write_sidecar_checkpoint_at(
-            engine,
-            file_actions_per_sidecar_hint,
-            metrics,
-            checkpoint_root_path,
-        )
-    }
-
-    fn write_sidecar_checkpoint_at(
-        &self,
-        engine: &dyn Engine,
-        file_actions_per_sidecar_hint: usize,
-        metrics: CheckpointMetrics,
-        checkpoint_root_path: ParsedLogPath<Url>,
-    ) -> KernelResult<WrittenCheckpointInfo> {
+        let table_root = self.snapshot.table_root();
+        let version = self.snapshot.version();
+        let checkpoint_root_path = match naming {
+            V2CheckpointNaming::Classic => {
+                ParsedLogPath::new_classic_parquet_checkpoint(table_root, version)?
+            }
+            V2CheckpointNaming::UuidParquet => {
+                ParsedLogPath::new_uuid_parquet_checkpoint(table_root, version)?
+            }
+        };
         let (data_iter, output_schema) = self.sidecar_checkpoint_data(engine, metrics.clone())?;
         let root_parts = self.write_sidecars(
             engine,
