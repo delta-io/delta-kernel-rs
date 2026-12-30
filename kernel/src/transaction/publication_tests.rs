@@ -167,6 +167,7 @@ enum Fault {
     None,
     HeadIo,
     FallbackHeadIo,
+    RebindHeadIo,
     CopyIo,
     CopySucceededButIo,
     PrefixCopyIo,
@@ -190,16 +191,16 @@ fn version(path: &Url) -> Version {
 
 impl StorageHandler for PublicationStorage {
     fn head(&self, path: &Url) -> KernelResult<FileMeta> {
-        self.events.lock().unwrap().push(Event::Head(version(path)));
+        let version = version(path);
+        self.events.lock().unwrap().push(Event::Head(version));
         let fault = *self.fault.lock().unwrap();
-        if fault == Fault::HeadIo
-            || (fault == Fault::FallbackHeadIo
-                && self
-                    .events
-                    .lock()
-                    .unwrap()
-                    .contains(&Event::Copy(version(path))))
-        {
+        let fail = match fault {
+            Fault::HeadIo => true,
+            Fault::FallbackHeadIo => self.events.lock().unwrap().contains(&Event::Copy(version)),
+            Fault::RebindHeadIo => version == 1,
+            _ => false,
+        };
+        if fail {
             return Err(KernelError::IOError(std::io::Error::other("head failed")));
         }
         self.inner.head(path)
@@ -244,7 +245,7 @@ impl StorageHandler for PublicationStorage {
                     self.cleanup_storage.delete(src)?;
                     return Err(KernelError::FileNotFound(src.to_string()));
                 }
-                Fault::None | Fault::HeadIo | Fault::PrefixCopyIo => (),
+                Fault::None | Fault::HeadIo | Fault::RebindHeadIo | Fault::PrefixCopyIo => (),
             }
         }
         self.inner.copy_atomic(src, dest)
@@ -488,6 +489,7 @@ async fn filesystem_commit_publishes_downgrade(
 #[apply(test_all_txn_modes)]
 #[case::head_io(Fault::HeadIo, false)]
 #[case::fallback_head_io(Fault::FallbackHeadIo, false)]
+#[case::rebind_head_io(Fault::RebindHeadIo, false)]
 #[case::copy_io(Fault::CopyIo, false)]
 #[case::copy_succeeded_but_io(Fault::CopySucceededButIo, false)]
 #[case::missing_source(Fault::CopyMissing, false)]
@@ -499,7 +501,7 @@ async fn publication_failure_or_race(
     #[case] fault: Fault,
     #[case] succeeds: bool,
 ) -> KernelResult<(), Box<dyn std::error::Error>> {
-    // GIVEN: an unpublished downgrade and an injected publication failure or competing publisher.
+    // GIVEN: a retained staged downgrade and a publication failure or competing publisher.
     let store = Arc::new(InMemory::new());
     let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
     let snapshot = read_snapshot(
@@ -511,15 +513,16 @@ async fn publication_failure_or_race(
         true,
     )
     .await?;
-    let staged_source = snapshot
-        .log_segment()
-        .listed
-        .staged_commits()
-        .last()
-        .unwrap()
-        .location
-        .location
-        .to_string();
+    let segment = snapshot.log_segment();
+    let downgrade = segment.listed.staged_commits().last().unwrap();
+    let staged_source = downgrade.location.location.to_string();
+    if fault == Fault::RebindHeadIo {
+        // Both destinations exist, so recovery reaches the older file only when replacing paths.
+        let commit = CatalogCommit::try_new(&segment.log_root, downgrade)?;
+        engine
+            .storage_handler()
+            .copy_atomic(commit.location(), commit.published_location())?;
+    }
     let state = helper.new_state(Some(store));
     let (write_engine, storage) = observed_engine(engine.clone(), fault, &helper);
     let committer = ObservedCommitter::new(&storage, false);
@@ -533,6 +536,12 @@ async fn publication_failure_or_race(
         storage.events.lock().unwrap().contains(&Event::Commit),
         succeeds
     );
+    if fault == Fault::RebindHeadIo {
+        assert_eq!(
+            storage.events.lock().unwrap().as_slice(),
+            &[Event::Head(2), Event::Head(1)]
+        );
+    }
     if succeeds {
         result?.unwrap_committed();
     } else {
@@ -567,7 +576,7 @@ async fn publication_failure_or_race(
             .unwrap_committed();
         assert_eq!(
             storage.events.lock().unwrap().contains(&Event::Copy(2)),
-            fault != Fault::CopySucceededButIo
+            !matches!(fault, Fault::CopySucceededButIo | Fault::RebindHeadIo)
         );
     }
     Ok(())
