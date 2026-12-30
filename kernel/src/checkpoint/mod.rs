@@ -559,10 +559,11 @@ impl CheckpointWriter {
                 last_checkpoint_stats.num_of_add_files,
                 last_checkpoint_stats.size_in_bytes,
             )?;
-            let hint_batch = FilteredEngineData::with_all_rows_selected(last_checkpoint_data);
+            let last_checkpoint_batch =
+                FilteredEngineData::with_all_rows_selected(last_checkpoint_data);
             engine.json_handler().write_json_file(
                 &last_checkpoint_path,
-                Box::new(std::iter::once(Ok(hint_batch))),
+                Box::new(std::iter::once(Ok(last_checkpoint_batch))),
                 true,
             )?;
         }

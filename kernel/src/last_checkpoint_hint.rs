@@ -288,14 +288,14 @@ impl LastCheckpointHint {
         if sidecar_batch.len() > LAST_CHECKPOINT_SIDECARS_THRESHOLD {
             return Ok(None);
         }
-        let mut visitor = SidecarVisitor::default();
-        visitor.visit_rows_of(sidecar_batch)?;
-        if visitor.sidecars.len() != sidecar_batch.len() {
+        let mut sidecar_visitor = SidecarVisitor::default();
+        sidecar_visitor.visit_rows_of(sidecar_batch)?;
+        if sidecar_visitor.sidecars.len() != sidecar_batch.len() {
             return Err(KernelError::internal_error(
                 "missing sidecar path in checkpoint root",
             ));
         }
-        Ok(Some(visitor.sidecars))
+        Ok(Some(sidecar_visitor.sidecars))
     }
 
     pub(crate) fn collect_non_file_actions(
@@ -309,16 +309,16 @@ impl LastCheckpointHint {
         if num_non_file_actions > LAST_CHECKPOINT_NON_FILE_ACTIONS_THRESHOLD {
             return Ok(None);
         }
-        let mut visitor = NonFileActionVisitor {
+        let mut non_file_action_visitor = NonFileActionVisitor {
             actions: Vec::with_capacity(num_non_file_actions),
         };
         for batch in non_file_action_batches {
-            visitor.visit_rows_of(batch.as_ref())?;
+            non_file_action_visitor.visit_rows_of(batch.as_ref())?;
         }
-        visitor
+        non_file_action_visitor
             .actions
             .push(HintAction::CheckpointMetadata(checkpoint_metadata.clone()));
-        Ok(Some(visitor.actions))
+        Ok(Some(non_file_action_visitor.actions))
     }
 
     /// Reconstructs a checkpoint hint from its serialized fields, dropping oversized sidecar and

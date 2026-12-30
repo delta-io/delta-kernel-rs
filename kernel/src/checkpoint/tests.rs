@@ -440,8 +440,9 @@ async fn test_v1_checkpoint_latest_version_by_default() -> Result<()> {
     // - size: 1 metadata + 1 protocol + 1 add action + 1 remove action
     // - numOfAddFiles: 1 add file from 2nd commit (fake_path_2)
     // - sizeInBytes: passed to finalize (10)
-    let hint = assert_last_checkpoint_contents(&store, 2, 4, 1, size_in_bytes).await?;
-    assert!(hint.get("v2Checkpoint").is_none());
+    let last_checkpoint_hint =
+        assert_last_checkpoint_contents(&store, 2, 4, 1, size_in_bytes).await?;
+    assert!(last_checkpoint_hint.get("v2Checkpoint").is_none());
 
     Ok(())
 }
@@ -743,14 +744,15 @@ async fn test_v2_checkpoint_supported_table() -> Result<()> {
     // - size: 1 metadata + 1 protocol + 1 add action + 1 remove action + 1 checkpointMetadata
     // - numOfAddFiles: 1 add file from version 0
     // - sizeInBytes: passed to finalize (10)
-    let hint = assert_last_checkpoint_contents(&store, 1, 5, 1, size_in_bytes).await?;
-    assert!(hint.get("v2Checkpoint").is_none());
+    let last_checkpoint_hint =
+        assert_last_checkpoint_contents(&store, 1, 5, 1, size_in_bytes).await?;
+    assert!(last_checkpoint_hint.get("v2Checkpoint").is_none());
 
     Ok(())
 }
 
 #[tokio::test]
-async fn sidecar_hint_matches_written_checkpoint() -> Result<()> {
+async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> {
     // GIVEN: Two file batches, a superseded transaction, and a domain update.
     let (store, log_root) = new_in_memory_store();
     let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
@@ -771,13 +773,13 @@ async fn sidecar_hint_matches_written_checkpoint() -> Result<()> {
         0,
     )
     .await?;
-    let txn = SetTransaction::new("app".into(), 2, Some(123));
-    let domain = DomainMetadata::new("settings".into(), r#"{"key":"value"}"#.into());
+    let latest_txn = SetTransaction::new("app".into(), 2, Some(123));
+    let domain_metadata = DomainMetadata::new("settings".into(), r#"{"key":"value"}"#.into());
     write_commit_to_store(
         &store,
         vec![
-            Action::Txn(txn.clone()),
-            Action::DomainMetadata(domain.clone()),
+            Action::Txn(latest_txn.clone()),
+            Action::DomainMetadata(domain_metadata.clone()),
             create_remove_action("two.parquet"),
         ],
         1,
@@ -787,64 +789,92 @@ async fn sidecar_hint_matches_written_checkpoint() -> Result<()> {
     let writer = snapshot.create_checkpoint_writer(engine.as_ref())?;
 
     // WHEN: The writer splits the two commits into separate sidecars and publishes its hint.
-    let counted = CountingEngine::new(engine.clone());
-    let info = writer.write_v2_checkpoint_with_sidecars(
-        &counted,
+    let counting_engine = CountingEngine::new(engine.clone());
+    let checkpoint_info = writer.write_v2_checkpoint_with_sidecars(
+        &counting_engine,
         1, /* file_actions_per_sidecar_hint */
         Default::default(),
     )?;
-    let hint =
-        writer.write_last_checkpoint(&counted, &info.last_checkpoint_stats, info.v2_checkpoint)?;
+    let last_checkpoint_hint = writer.write_last_checkpoint(
+        &counting_engine,
+        &checkpoint_info.last_checkpoint_stats,
+        checkpoint_info.v2_checkpoint,
+    )?;
 
     // THEN: The only storage calls are the three verification heads and the hint put.
-    assert_eq!(counted.storage.op_count(), 4);
-    assert_eq!(counted.parquet.op_count(), 3, "only the three writes");
-    let json = read_last_checkpoint_file(&store).await?;
-    let published: LastCheckpointHint = serde_json::from_value(json.clone()).unwrap();
-    assert_eq!(Some(published), hint);
-    assert_eq!(json["version"], 1);
-    assert_eq!(json["size"], 9); // Five non-file actions, two file actions and two references.
-    assert_eq!(json["numOfAddFiles"], 1);
-    assert!(json.get("checksum").is_none());
-    assert!(json["tags"].is_null());
+    assert_eq!(counting_engine.storage.op_count(), 4);
+    assert_eq!(
+        counting_engine.parquet.op_count(),
+        3,
+        "only the three writes"
+    );
+    let hint_json = read_last_checkpoint_file(&store).await?;
+    let stored_hint: LastCheckpointHint = serde_json::from_value(hint_json.clone()).unwrap();
+    assert_eq!(Some(stored_hint), last_checkpoint_hint);
+    assert_eq!(hint_json["version"], 1);
+    assert_eq!(hint_json["size"], 9); // Five non-file actions, two file actions and two references.
+    assert_eq!(hint_json["numOfAddFiles"], 1);
+    assert!(hint_json.get("checksum").is_none());
+    assert!(hint_json["tags"].is_null());
 
-    let v2 = &json["v2Checkpoint"];
-    assert_eq!(v2["path"], "00000000000000000001.checkpoint.parquet");
-    assert_eq!(v2["sizeInBytes"], info.file_meta.size);
-    assert_eq!(v2["modificationTime"], info.file_meta.last_modified);
-    let files = v2["sidecarFiles"].as_array().unwrap();
-    assert_eq!(files.len(), 2);
-    assert_ne!(files[0]["path"], files[1]["path"]);
+    let v2_checkpoint = &hint_json["v2Checkpoint"];
+    assert_eq!(
+        v2_checkpoint["path"],
+        "00000000000000000001.checkpoint.parquet"
+    );
+    assert_eq!(v2_checkpoint["sizeInBytes"], checkpoint_info.file_meta.size);
+    assert_eq!(
+        v2_checkpoint["modificationTime"],
+        checkpoint_info.file_meta.last_modified
+    );
+    let sidecar_files = v2_checkpoint["sidecarFiles"].as_array().unwrap();
+    assert_eq!(sidecar_files.len(), 2);
+    assert_ne!(sidecar_files[0]["path"], sidecar_files[1]["path"]);
     let mut sidecar_bytes = 0;
-    for file in files {
-        let name = file["path"].as_str().unwrap();
-        assert!(!name.contains('/'));
-        let url = log_root.join(&format!("_sidecars/{name}")).unwrap();
-        let meta = engine.storage_handler().head(&url)?;
-        assert_eq!(file["sizeInBytes"], meta.size);
-        assert_eq!(file["modificationTime"], meta.last_modified);
-        assert!(file["tags"].is_null());
-        sidecar_bytes += meta.size;
+    for sidecar_file in sidecar_files {
+        let sidecar_path = sidecar_file["path"].as_str().unwrap();
+        assert!(!sidecar_path.contains('/'));
+        let sidecar_url = log_root.join(&format!("_sidecars/{sidecar_path}")).unwrap();
+        let sidecar_metadata = engine.storage_handler().head(&sidecar_url)?;
+        assert_eq!(sidecar_file["sizeInBytes"], sidecar_metadata.size);
+        assert_eq!(
+            sidecar_file["modificationTime"],
+            sidecar_metadata.last_modified
+        );
+        assert!(sidecar_file["tags"].is_null());
+        sidecar_bytes += sidecar_metadata.size;
     }
-    assert_eq!(json["sizeInBytes"], info.file_meta.size + sidecar_bytes);
+    assert_eq!(
+        hint_json["sizeInBytes"],
+        checkpoint_info.file_meta.size + sidecar_bytes
+    );
 
     // THEN: The root actions retain their order and the metadata tags describe both sidecars.
-    let actions = v2["nonFileActions"].as_array().unwrap();
-    assert_eq!(actions.len(), 5);
-    assert_eq!(actions[0], json!({"txn": txn}));
-    assert_eq!(actions[1], json!({"domainMetadata": domain}));
-    assert_eq!(actions[2], json!({"protocol": protocol}));
-    assert_eq!(actions[3], expected_metadata);
-    let checkpoint = &actions[4]["checkpointMetadata"];
-    assert_eq!(checkpoint["version"], 1);
-    let tags = &checkpoint["tags"];
-    assert_eq!(tags.as_object().unwrap().len(), 4);
-    assert_eq!(tags["numOfAddFiles"], "1");
-    assert_eq!(tags["sidecarNumActions"], "2");
-    assert_eq!(tags["sidecarSizeInBytes"], sidecar_bytes.to_string());
-    let schema: crate::schema::StructType =
-        serde_json::from_str(tags["sidecarFileSchema"].as_str().unwrap()).unwrap();
-    assert_eq!(schema.field_names().collect::<Vec<_>>(), ["add", "remove"]);
+    let non_file_actions = v2_checkpoint["nonFileActions"].as_array().unwrap();
+    assert_eq!(non_file_actions.len(), 5);
+    assert_eq!(non_file_actions[0], json!({"txn": latest_txn}));
+    assert_eq!(
+        non_file_actions[1],
+        json!({"domainMetadata": domain_metadata})
+    );
+    assert_eq!(non_file_actions[2], json!({"protocol": protocol}));
+    assert_eq!(non_file_actions[3], expected_metadata);
+    let checkpoint_metadata = &non_file_actions[4]["checkpointMetadata"];
+    assert_eq!(checkpoint_metadata["version"], 1);
+    let checkpoint_tags = &checkpoint_metadata["tags"];
+    assert_eq!(checkpoint_tags.as_object().unwrap().len(), 4);
+    assert_eq!(checkpoint_tags["numOfAddFiles"], "1");
+    assert_eq!(checkpoint_tags["sidecarNumActions"], "2");
+    assert_eq!(
+        checkpoint_tags["sidecarSizeInBytes"],
+        sidecar_bytes.to_string()
+    );
+    let sidecar_schema: crate::schema::StructType =
+        serde_json::from_str(checkpoint_tags["sidecarFileSchema"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        sidecar_schema.field_names().collect::<Vec<_>>(),
+        ["add", "remove"]
+    );
     Ok(())
 }
 
@@ -855,30 +885,30 @@ async fn sidecar_hint_matches_written_checkpoint() -> Result<()> {
 #[case::omit_actions(30, 31)]
 #[case::omit_both(31, 31)]
 #[tokio::test]
-async fn sidecar_hint_omits_oversized_lists_independently(
-    #[case] sidecars: usize,
-    #[case] non_file_actions: usize,
+async fn last_checkpoint_hint_omits_oversized_lists_independently(
+    #[case] num_sidecars: usize,
+    #[case] num_non_file_actions: usize,
 ) -> Result<()> {
     // GIVEN: Protocol, metadata, and checkpointMetadata count toward the non-file limit.
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
-    let mut actions = vec![
+    let mut initial_actions = vec![
         create_v2_checkpoint_protocol_action(),
         create_metadata_action(),
     ];
-    for i in 0..non_file_actions - 3 {
-        actions.push(Action::Txn(SetTransaction::new(
-            format!("app-{i}"),
+    for app_id in 0..num_non_file_actions - 3 {
+        initial_actions.push(Action::Txn(SetTransaction::new(
+            format!("app-{app_id}"),
             1,
             None,
         )));
     }
-    write_commit_to_store(&store, actions, 0).await?;
-    for i in 1..=sidecars {
+    write_commit_to_store(&store, initial_actions, 0).await?;
+    for version in 1..=num_sidecars {
         write_commit_to_store(
             &store,
-            vec![create_add_action(&format!("{i}.parquet"))],
-            i as u64,
+            vec![create_add_action(&format!("{version}.parquet"))],
+            version as u64,
         )
         .await?;
     }
@@ -886,35 +916,41 @@ async fn sidecar_hint_omits_oversized_lists_independently(
     // WHEN: Each add batch produces one sidecar.
     let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
-    let info = writer.write_v2_checkpoint_with_sidecars(
+    let checkpoint_info = writer.write_v2_checkpoint_with_sidecars(
         &engine,
         1, /* file_actions_per_sidecar_hint */
         Default::default(),
     )?;
-    writer.write_last_checkpoint(&engine, &info.last_checkpoint_stats, info.v2_checkpoint)?;
+    writer.write_last_checkpoint(
+        &engine,
+        &checkpoint_info.last_checkpoint_stats,
+        checkpoint_info.v2_checkpoint,
+    )?;
 
     // THEN: Oversized fields disappear entirely while the totals still include every action.
-    let json = read_last_checkpoint_file(&store).await?;
-    assert_eq!(json["size"], non_file_actions + 2 * sidecars);
-    let v2 = &json["v2Checkpoint"];
-    assert_eq!(v2["sizeInBytes"], info.file_meta.size);
-    for (key, count) in [
-        ("sidecarFiles", sidecars),
-        ("nonFileActions", non_file_actions),
+    let hint_json = read_last_checkpoint_file(&store).await?;
+    assert_eq!(hint_json["size"], num_non_file_actions + 2 * num_sidecars);
+    let v2_checkpoint = &hint_json["v2Checkpoint"];
+    assert_eq!(v2_checkpoint["sizeInBytes"], checkpoint_info.file_meta.size);
+    for (field_name, num_entries) in [
+        ("sidecarFiles", num_sidecars),
+        ("nonFileActions", num_non_file_actions),
     ] {
         assert_eq!(
-            v2.get(key).map(|list| list.as_array().unwrap().len()),
-            (count <= 30).then_some(count),
-            "{key}"
+            v2_checkpoint
+                .get(field_name)
+                .map(|list| list.as_array().unwrap().len()),
+            (num_entries <= 30).then_some(num_entries),
+            "{field_name}"
         );
     }
     Ok(())
 }
 
 #[test]
-fn sidecar_hint_handles_null_metadata_maps() -> KernelResult<()> {
+fn last_checkpoint_hint_preserves_null_map_handling() -> KernelResult<()> {
     // GIVEN: An engine batch with relaxed map nullability and a null configuration entry.
-    let schema = schema_ref! {
+    let non_file_action_schema = schema_ref! {
         (&PROTOCOL_FIELD),
         nullable "metaData": {
             not_null "id": STRING,
@@ -932,24 +968,26 @@ fn sidecar_hint_handles_null_metadata_maps() -> KernelResult<()> {
         (&SET_TRANSACTION_FIELD),
         (&DOMAIN_METADATA_FIELD),
     };
-    let mut row = json!(create_metadata_action());
-    row["metaData"]["format"]["options"] = Value::Null;
-    row["metaData"]["configuration"] = json!({"keep": "value", "ignored": null});
-    let batch = SyncEngine::new().json_handler().parse_json(
-        string_array_to_engine_data(StringArray::from(vec![row.to_string()])),
-        schema,
+    let mut metadata_row = json!(create_metadata_action());
+    metadata_row["metaData"]["format"]["options"] = Value::Null;
+    metadata_row["metaData"]["configuration"] = json!({"keep": "value", "ignored": null});
+    let metadata_batch = SyncEngine::new().json_handler().parse_json(
+        string_array_to_engine_data(StringArray::from(vec![metadata_row.to_string()])),
+        non_file_action_schema,
     )?;
 
     // WHEN: The writer collects the root's non-file actions.
-    let metadata = CheckpointMetadata::new(0, None);
-    let actions = LastCheckpointHint::collect_non_file_actions(&[batch], &metadata)?.unwrap();
+    let checkpoint_metadata = CheckpointMetadata::new(0, None);
+    let non_file_actions =
+        LastCheckpointHint::collect_non_file_actions(&[metadata_batch], &checkpoint_metadata)?
+            .unwrap();
 
     // THEN: The hint uses the same map defaults and null handling as metadata replay.
-    row["metaData"]["format"]["options"] = json!({});
-    row["metaData"]["configuration"] = json!({"keep": "value"});
+    metadata_row["metaData"]["format"]["options"] = json!({});
+    metadata_row["metaData"]["configuration"] = json!({"keep": "value"});
     assert_eq!(
-        json!(actions),
-        json!([row, {"checkpointMetadata": metadata}])
+        json!(non_file_actions),
+        json!([metadata_row, {"checkpointMetadata": checkpoint_metadata}])
     );
     Ok(())
 }
