@@ -223,15 +223,14 @@ impl LastCheckpointHint {
     }
 
     /// Returns the nonnegative Add count, falling back to the tag if the top-level field
-    /// is absent. All tag lookups require an embedded `checkpointMetadata` with the same
+    /// is absent or negative. Tags require an embedded `checkpointMetadata` with the same
     /// version as the hint. See [`Self::num_of_add_files`] for the raw field.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn num_add_files(&self) -> Option<u64> {
-        match self.num_of_add_files {
-            Some(num_add_files) => num_add_files.try_into().ok(),
-            None => self.tag(CHECKPOINT_NUM_ADD_FILES_TAG),
-        }
+        self.num_of_add_files
+            .and_then(|count| u64::try_from(count).ok())
+            .or_else(|| self.checkpoint_metadata_tag(CHECKPOINT_NUM_ADD_FILES_TAG))
     }
 
     /// Derives the Remove count from `sidecarNumActions` minus the tagged `numOfAddFiles`.
@@ -240,11 +239,11 @@ impl LastCheckpointHint {
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn num_remove_files(&self) -> Option<u64> {
-        let tagged_num_add_files = self.tag(CHECKPOINT_NUM_ADD_FILES_TAG)?;
+        let tagged_num_add_files = self.checkpoint_metadata_tag(CHECKPOINT_NUM_ADD_FILES_TAG)?;
         if self.num_add_files() != Some(tagged_num_add_files) || self.num_sidecars()? == 0 {
             return None;
         }
-        self.tag(SIDECAR_NUM_ACTIONS_TAG)
+        self.checkpoint_metadata_tag(SIDECAR_NUM_ACTIONS_TAG)
             .filter(|actions| *actions > 0)?
             .checked_sub(tagged_num_add_files)
     }
@@ -254,8 +253,9 @@ impl LastCheckpointHint {
     /// Spark and Kernel embed complete lists or omit them. If a writer truncates the
     /// list, the count and oldest timestamp describe only the listed sidecars.
     ///
-    /// The estimate assumes one row per reference and a complete non-file action list.
-    /// A partial non-file list can inflate it. Kernel drops lists above its retention limits.
+    /// The estimate follows Spark and Kernel. It assumes `size` counts all root rows
+    /// (including one per sidecar reference) plus every action in the sidecars. Writers
+    /// that count only root rows or embed a partial non-file list can skew the estimate.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn num_sidecars(&self) -> Option<usize> {
@@ -263,19 +263,7 @@ impl LastCheckpointHint {
         if let Some(sidecar_files) = &v2_checkpoint.sidecar_files {
             return Some(sidecar_files.len());
         }
-        self.estimated_num_sidecars(self.tag(SIDECAR_NUM_ACTIONS_TAG)?)
-    }
-
-    fn estimated_num_sidecars(&self, num_file_actions: u64) -> Option<usize> {
-        let non_file_actions = self.v2_checkpoint.as_ref()?.non_file_actions.as_ref()?;
-        let num_root_rows = u64::try_from(self.size)
-            .ok()?
-            .checked_sub(num_file_actions)?;
-        let estimated_sidecars = usize::try_from(num_root_rows)
-            .ok()?
-            .checked_sub(non_file_actions.len())?;
-        // Empty sidecars are possible. Zero sidecar actions could also mean inline files.
-        (num_file_actions > 0 && estimated_sidecars > 0).then_some(estimated_sidecars)
+        self.estimated_num_sidecars(self.checkpoint_metadata_tag(SIDECAR_NUM_ACTIONS_TAG)?)
     }
 
     /// Sums the listed sidecar sizes, even for a partial list. A negative size or overflow
@@ -289,7 +277,7 @@ impl LastCheckpointHint {
                 total_bytes.checked_add(sidecar.size_in_bytes.try_into().ok()?)
             });
         }
-        self.tag(SIDECAR_SIZE_IN_BYTES_TAG)
+        self.checkpoint_metadata_tag(SIDECAR_SIZE_IN_BYTES_TAG)
     }
 
     /// Returns the oldest listed modification time in milliseconds since the Unix epoch,
@@ -312,7 +300,7 @@ impl LastCheckpointHint {
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn average_file_actions_per_sidecar(&self) -> Option<f64> {
-        let num_actions = self.tag(SIDECAR_NUM_ACTIONS_TAG)?;
+        let num_actions = self.checkpoint_metadata_tag(SIDECAR_NUM_ACTIONS_TAG)?;
         let num_sidecars = self.estimated_num_sidecars(num_actions)?;
         if let Some(listed) = &self.v2_checkpoint.as_ref()?.sidecar_files
             && listed.len() != num_sidecars
@@ -600,7 +588,19 @@ impl LastCheckpointHint {
         }
     }
 
-    fn tag(&self, tag_name: &str) -> Option<u64> {
+    fn estimated_num_sidecars(&self, num_file_actions: u64) -> Option<usize> {
+        let non_file_actions = self.v2_checkpoint.as_ref()?.non_file_actions.as_ref()?;
+        let num_root_rows = u64::try_from(self.size)
+            .ok()?
+            .checked_sub(num_file_actions)?;
+        let estimated_sidecars = usize::try_from(num_root_rows)
+            .ok()?
+            .checked_sub(non_file_actions.len())?;
+        // Empty sidecars are possible. Zero sidecar actions could also mean inline files.
+        (num_file_actions > 0 && estimated_sidecars > 0).then_some(estimated_sidecars)
+    }
+
+    fn checkpoint_metadata_tag(&self, tag_name: &str) -> Option<u64> {
         let non_file_actions = self.v2_checkpoint.as_ref()?.non_file_actions.as_ref()?;
         non_file_actions.iter().find_map(|action| match action {
             HintAction::CheckpointMetadata(checkpoint_metadata)
@@ -1978,7 +1978,7 @@ mod tests {
     #[rstest]
     #[case::omitted(None, 100, None)]
     #[case::empty(Some(0), 0, None)]
-    #[case::empty_sidecar(Some(1), 100, Some(10))]
+    #[case::empty_sidecar(Some(1), 7, Some(10))]
     fn inline_removes_are_unknown(
         #[case] count: Option<usize>,
         #[case] bytes: u64,
@@ -1999,7 +1999,7 @@ mod tests {
         // WHEN: The writer omits the list, writes an empty list or lists one empty sidecar.
         let sidecar = Sidecar::new(
             "a".into(),
-            100,  /* bytes */
+            7,    /* bytes */
             10,   /* mtime */
             None, /* tags */
         );
@@ -2021,7 +2021,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::negative_count(Some(-1), "5", None)]
     #[case::conflicting_add_counts(Some(6), "5", Some(6))]
     #[case::more_adds_than_actions(None, "41", Some(41))]
     fn inconsistent_counts_hide_removes(
@@ -2031,7 +2030,7 @@ mod tests {
     ) {
         // GIVEN: The checkpoint has 40 file actions.
         let mut last_checkpoint_hint = classic_sidecar_hint();
-        // WHEN: The Add counts conflict, are negative or exceed the total.
+        // WHEN: The Add counts conflict or exceed the total.
         last_checkpoint_hint.num_of_add_files = top_level;
         metadata_mut(&mut last_checkpoint_hint)
             .tags
@@ -2085,9 +2084,10 @@ mod tests {
         #[case] sizes: [i64; 3],
         #[case] expected_bytes: Option<u64>,
     ) {
-        // GIVEN: Three sidecars whose sizes disagree with the optional aggregate tag.
+        // GIVEN: The hint has a top-level Add count and tags for 40 file actions.
         let mut last_checkpoint_hint = classic_sidecar_hint();
         let v2_checkpoint = last_checkpoint_hint.v2_checkpoint.as_mut().unwrap();
+        // WHEN: The writer lists three sidecars and optionally omits the actions with tags.
         if !include_non_file_actions {
             v2_checkpoint.non_file_actions = None;
         }
@@ -2107,14 +2107,16 @@ mod tests {
                 .collect(),
         );
 
-        // THEN: Explicit references determine the count, sum, and oldest timestamp.
+        // THEN: The list determines the count, bytes and oldest timestamp. The top-level
+        // Add count survives either way. Deriving Removes requires the tags.
         assert_eq!(last_checkpoint_hint.num_sidecars(), Some(3));
         assert_eq!(last_checkpoint_hint.num_add_files(), Some(5));
         assert_eq!(
             last_checkpoint_hint.num_remove_files(),
             include_non_file_actions.then_some(35)
         );
-        // Three of the 31 references cannot give a checkpoint-wide average.
+        // The three listed references disagree with the estimate of 31. Without tags,
+        // there is no estimate to check against the list.
         assert_eq!(
             last_checkpoint_hint.average_file_actions_per_sidecar(),
             None
@@ -2127,10 +2129,13 @@ mod tests {
     }
 
     #[rstest]
-    fn classic_statistics_without_top_level_add_count(#[values(false, true)] has_add_tag: bool) {
-        // GIVEN: A classic root with complete action totals and no top-level Add count.
+    fn classic_statistics_without_valid_top_level_add_count(
+        #[values(None, Some(-1))] top_level_add_count: Option<i64>,
+        #[values(false, true)] has_add_tag: bool,
+    ) {
+        // GIVEN: A classic root with a missing or negative top-level Add count.
         let mut last_checkpoint_hint = classic_sidecar_hint();
-        last_checkpoint_hint.num_of_add_files = None;
+        last_checkpoint_hint.num_of_add_files = top_level_add_count;
         if !has_add_tag {
             metadata_mut(&mut last_checkpoint_hint)
                 .tags
