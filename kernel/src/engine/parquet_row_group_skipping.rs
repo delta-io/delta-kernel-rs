@@ -196,6 +196,9 @@ fn extract_min_scalar(data_type: &DataType, column: &ColumnChunkMetaData) -> Opt
         (PrimitiveType::Short, _) => return None,
         (PrimitiveType::Byte, Statistics::Int32(s)) => (*s.min_opt()? as i8).into(),
         (PrimitiveType::Byte, _) => return None,
+        (PrimitiveType::Float | PrimitiveType::Double, _) if !float_bounds_are_usable(stats) => {
+            return None;
+        }
         (PrimitiveType::Float, Statistics::Float(s)) => s.min_opt()?.into(),
         (PrimitiveType::Float, _) => return None,
         (PrimitiveType::Double, Statistics::Double(s)) => s.min_opt()?.into(),
@@ -251,6 +254,9 @@ fn extract_max_scalar(data_type: &DataType, column: &ColumnChunkMetaData) -> Opt
         (PrimitiveType::Short, _) => return None,
         (PrimitiveType::Byte, Statistics::Int32(s)) => (*s.max_opt()? as i8).into(),
         (PrimitiveType::Byte, _) => return None,
+        (PrimitiveType::Float | PrimitiveType::Double, _) if !float_bounds_are_usable(stats) => {
+            return None;
+        }
         (PrimitiveType::Float, Statistics::Float(s)) => s.max_opt()?.into(),
         (PrimitiveType::Float, _) => return None,
         (PrimitiveType::Double, Statistics::Double(s)) => s.max_opt()?.into(),
@@ -295,6 +301,27 @@ fn extract_nullcount(stats: Option<&Statistics>) -> Option<i64> {
 enum StatBound {
     Min,
     Max,
+}
+
+/// Whether the bounds of a FLOAT or DOUBLE column chunk can be used for skipping.
+///
+/// Parquet leaves NaN out of floating-point `min_value`/`max_value`, but Arrow's comparison
+/// kernels order NaN above +Inf (and -NaN below -Inf), so a chunk holding a NaN can match a
+/// predicate its bounds rule out. The bounds are only used when the footer counts zero NaNs.
+/// The legacy `min`/`max` fields have no defined floating-point order (PARQUET-1222).
+fn float_bounds_are_usable(stats: &Statistics) -> bool {
+    !stats.is_min_max_deprecated() && nan_count(stats) == Some(0)
+}
+
+#[cfg(feature = "arrow-60")]
+fn nan_count(stats: &Statistics) -> Option<u64> {
+    stats.nan_count_opt()
+}
+
+/// `parquet` 59 does not read the NaN count, so no chunk can prove it holds no NaN.
+#[cfg(not(feature = "arrow-60"))]
+fn nan_count(_stats: &Statistics) -> Option<u64> {
+    None
 }
 
 /// Bound of a BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY column chunk as raw bytes.
