@@ -32,7 +32,6 @@ use crate::engine::sync::SyncEngine;
 use crate::engine::{CountingEngine, DelegatingEngine};
 use crate::last_checkpoint_hint::LastCheckpointV2;
 use crate::log_replay::HasSelectionVector;
-use crate::metrics::{CheckpointHintOutcome, MetricEvent};
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
@@ -40,9 +39,7 @@ use crate::schema::{DataType as KernelDataType, StructField, schema_ref};
 use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
-use crate::unit_test_utils::{
-    Action, CapturingReporter, install_thread_local_metrics_reporter, string_array_to_engine_data,
-};
+use crate::unit_test_utils::{Action, string_array_to_engine_data};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::{
     adaptive_metadata_table_configuration, test_schema_flat_with_column_mapping,
@@ -944,29 +941,18 @@ async fn last_checkpoint_hint_omits_oversized_lists_independently(
     }
 
     // WHEN: A fresh snapshot selects the same classic root.
-    let reporter = Arc::new(CapturingReporter::default());
-    let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let reloaded_snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
     let segment = reloaded_snapshot.log_segment();
 
-    // THEN: The totals remain available, but replay must read the current root.
-    let last_checkpoint_hint = segment.checkpoint_hint().unwrap();
-    assert_eq!(last_checkpoint_hint.size, hint_json["size"]);
+    // THEN: Discovery retains the hint, but replay cannot use its embedded actions.
+    let last_checkpoint_hint = segment.last_checkpoint_metadata.as_ref().unwrap();
+    let v2_checkpoint = last_checkpoint_hint.v2_checkpoint.as_ref().unwrap();
+    assert_eq!(v2_checkpoint.sidecar_files.is_some(), num_sidecars <= 30);
     assert_eq!(
-        last_checkpoint_hint.num_of_add_files,
-        Some(num_sidecars as i64)
+        v2_checkpoint.non_file_actions.is_some(),
+        num_non_file_actions <= 30
     );
-    assert_eq!(
-        last_checkpoint_hint.size_in_bytes,
-        hint_json["sizeInBytes"].as_i64()
-    );
-    assert!(segment.checkpoint_hint_sidecars().is_none());
-    assert!(segment.checkpoint_hint_sidecar_file_schema().is_none());
-    assert!(reporter.events().iter().any(|event| matches!(
-        event,
-        MetricEvent::SnapshotBuildSuccess(build)
-            if build.checkpoint_hint_outcome == CheckpointHintOutcome::UsedHint
-    )));
+    assert!(segment.checkpoint_hint().is_none());
     Ok(())
 }
 

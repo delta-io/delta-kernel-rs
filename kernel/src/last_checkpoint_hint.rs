@@ -21,7 +21,7 @@ use crate::actions::{
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::metrics::events::LAST_CHECKPOINT_READ_SPAN;
 use crate::metrics::{LastCheckpointReadOutcome, SnapshotLoadMetricContext};
-use crate::path::{CheckpointInstance, LogPathFileType, ParsedLogPath};
+use crate::path::{CheckpointInstance, ParsedLogPath};
 use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, ToSchema, schema};
 use crate::{EngineData, FileMeta, KernelError, KernelResult, StorageHandler, Version};
 
@@ -168,16 +168,14 @@ pub(crate) struct AmtCheckpoint {
 ///
 /// Carries the V2 checkpoint file's identity and metadata plus the actions a reader would otherwise
 /// read from the checkpoint itself, including sidecar references and non-file actions.
-/// For a classic root these lists are informational only. Check the file size and timestamp
-/// before using statistics. A snapshot drops both lists because replay must read the current
-/// root even if a replacement has the same size and timestamp.
+/// For a classic filename the lists are informational. Replay reads the current checkpoint
+/// because another writer can replace the file at the same path.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(Default))]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
 pub(crate) struct LastCheckpointV2 {
-    /// Bare filename of the V2 checkpoint. A classic filename can be reused, so matching
-    /// also requires the root's size and modification time.
+    /// Bare filename of the V2 checkpoint described by this hint.
     pub(crate) path: String,
 
     /// Size in bytes of the V2 checkpoint file named by `path`.
@@ -333,56 +331,39 @@ impl LastCheckpointHint {
             .map(|amt| amt.manifest_commit_version)
     }
 
-    /// Drop both action lists before retaining a matching classic hint on a snapshot.
-    /// Another writer can replace the file at the same path, so replay must read the root.
-    pub(crate) fn drop_classic_action_lists(mut self, checkpoint_parts: &[ParsedLogPath]) -> Self {
-        if let [checkpoint_root] = checkpoint_parts
-            && checkpoint_root.file_type == LogPathFileType::ClassicCheckpoint
-            && let Some(v2_checkpoint) = &mut self.v2_checkpoint
-            && v2_checkpoint.path == checkpoint_root.filename
-        {
-            v2_checkpoint.sidecar_files = None;
-            v2_checkpoint.non_file_actions = None;
-        }
-        self
-    }
-
-    /// Does this hint describe the checkpoint selected for the snapshot?
-    /// A UUID identifies a specific file. A classic V2 root also needs a matching size and
-    /// timestamp. Even then, replay must read that root because it can be replaced.
+    /// Whether this hint describes the checkpoint a log segment selected, given that segment's
+    /// `checkpoint_parts`. Multiple checkpoints can share a version, so a matching version alone is
+    /// not enough: the hint's own identity must equal the selected checkpoint's.
+    ///
+    /// On a mismatch, callers read the checkpoint file itself instead of trusting the hint's
+    /// fields.
     pub(crate) fn applies_to(&self, checkpoint_parts: &[ParsedLogPath<FileMeta>]) -> bool {
-        #[cfg(feature = "adaptive-metadata-in-dev")]
-        if self.amt_checkpoint.is_some() {
-            return false;
-        }
         let Some(selected) = checkpoint_parts.first() else {
             return false;
         };
-        if self.version != selected.version {
-            return false;
+        self.version == selected.version
+            && CheckpointInstance::of(selected) == self.implied_instance()
+    }
+
+    /// The checkpoint identity this hint's fields describe, mirroring Delta-Spark's
+    /// `getFormatEnum`: an `amtCheckpoint` object means an AMT checkpoint, else a `v2Checkpoint`
+    /// object means uuid-named, else `parts` means multi-part, else classic-named. `None` for an
+    /// AMT checkpoint (it has no checkpoint file) or if `parts` overflows `u32`, so no checkpoint
+    /// can match it.
+    fn implied_instance(&self) -> Option<CheckpointInstance> {
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if self.amt_checkpoint.is_some() {
+            return None;
         }
-        match (
-            CheckpointInstance::of(selected),
-            &self.v2_checkpoint,
-            self.parts,
-        ) {
-            (Some(CheckpointInstance::Classic), None, None) => true,
-            (Some(CheckpointInstance::MultiPart { num_parts }), None, Some(parts)) => {
-                parts == num_parts as usize
-            }
-            (Some(CheckpointInstance::Uuid { filename }), Some(v2_checkpoint), None) => {
-                checkpoint_parts.len() == 1 && v2_checkpoint.path == filename
-            }
-            (Some(CheckpointInstance::Classic), Some(v2_checkpoint), None) => {
-                checkpoint_parts.len() == 1
-                    && v2_checkpoint.path == selected.filename
-                    && v2_checkpoint.modification_time == Some(selected.location.last_modified)
-                    && v2_checkpoint
-                        .size_in_bytes
-                        .is_some_and(|size| u64::try_from(size) == Ok(selected.location.size))
-            }
-            _ => false,
-        }
+        Some(match (&self.v2_checkpoint, self.parts) {
+            (Some(v2), _) => CheckpointInstance::Uuid {
+                filename: v2.path.clone(),
+            },
+            (None, Some(parts)) => CheckpointInstance::MultiPart {
+                num_parts: parts.try_into().ok()?,
+            },
+            (None, None) => CheckpointInstance::Classic,
+        })
     }
 
     /// Describes why this hint's `checkpointType`, `amtCheckpoint`, and `v2Checkpoint` fields
@@ -1263,79 +1244,6 @@ mod tests {
         assert_eq!(hint, reparsed);
     }
 
-    #[rstest]
-    #[case::classic("00000000000000000001.checkpoint.parquet", true)]
-    #[case::uuid(
-        "00000000000000000001.checkpoint.11111111-1111-1111-1111-111111111111.parquet",
-        false
-    )]
-    #[case::multipart("00000000000000000001.checkpoint.0000000001.0000000001.parquet", false)]
-    fn only_matching_classic_roots_drop_action_lists(
-        #[case] filename: &str,
-        #[case] drop_lists: bool,
-    ) {
-        // GIVEN: A hint with both lists and a checkpoint at the same path.
-        let root = create_log_path(&format!("memory:///_delta_log/{filename}"));
-        let last_checkpoint_hint = LastCheckpointHint {
-            version: 1,
-            v2_checkpoint: Some(LastCheckpointV2 {
-                path: filename.into(),
-                size_in_bytes: Some(0),
-                sidecar_files: Some(vec![]),
-                non_file_actions: Some(vec![]),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let other = create_log_path("memory:///_delta_log/00000000000000000002.checkpoint.parquet");
-        // WHEN: Discovery selects no checkpoint or a different checkpoint, keep the hint.
-        for parts in [vec![], vec![other]] {
-            let retained = last_checkpoint_hint
-                .clone()
-                .drop_classic_action_lists(&parts);
-            assert_eq!(retained, last_checkpoint_hint);
-        }
-        // THEN: Only a matching classic root causes both lists to be dropped.
-        let retained = last_checkpoint_hint.drop_classic_action_lists(&[root]);
-        let v2_checkpoint = retained.v2_checkpoint.unwrap();
-        assert_eq!(v2_checkpoint.path, filename);
-        assert_eq!(v2_checkpoint.size_in_bytes, Some(0));
-        assert_eq!(v2_checkpoint.sidecar_files.is_none(), drop_lists);
-        assert_eq!(v2_checkpoint.non_file_actions.is_none(), drop_lists);
-    }
-
-    #[rstest]
-    #[case::matching(Some(10), Some(20), true)]
-    #[case::missing_size(None, Some(20), false)]
-    #[case::missing_timestamp(Some(10), None, false)]
-    #[case::invalid_size(Some(-1), Some(20), false)]
-    #[case::different_size(Some(11), Some(20), false)]
-    #[case::different_timestamp(Some(10), Some(21), false)]
-    fn classic_v2_hint_requires_matching_file_metadata(
-        #[case] size_in_bytes: Option<i64>,
-        #[case] modification_time: Option<i64>,
-        #[case] matches: bool,
-    ) {
-        let mut root =
-            create_log_path("memory:///_delta_log/00000000000000000001.checkpoint.parquet");
-        root.location.size = 10;
-        root.location.last_modified = 20;
-        let mut last_checkpoint_hint = LastCheckpointHint {
-            version: 1,
-            v2_checkpoint: Some(LastCheckpointV2 {
-                path: root.filename.clone(),
-                size_in_bytes,
-                modification_time,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let parts = [root];
-        assert_eq!(last_checkpoint_hint.applies_to(&parts), matches);
-        last_checkpoint_hint.parts = Some(1);
-        assert!(!last_checkpoint_hint.applies_to(&parts));
-    }
-
     /// `applies_to` accepts the hint only for the checkpoint a segment actually selected: same
     /// version, and the identity the hint's fields imply must equal the selected checkpoint's.
     #[test]
@@ -1347,7 +1255,7 @@ mod tests {
             "00000000000000000001.checkpoint.11111111-1111-1111-1111-111111111111.parquet";
         let other = "00000000000000000001.checkpoint.22222222-2222-2222-2222-222222222222.parquet";
 
-        // UUID-named V2: applies only when the version and the file name both match.
+        // V2 single-part: applies only when the version and the file name both match.
         let v2 = LastCheckpointHint {
             version: 1,
             v2_checkpoint: Some(LastCheckpointV2 {
@@ -1387,11 +1295,6 @@ mod tests {
         let classic = "00000000000000000001.checkpoint.parquet";
         assert!(v1_single.applies_to(&[part(classic)]));
 
-        assert!(!v2.applies_to(&[part(selected), part(other)]));
-        let mut multipart_v2 = v2.clone();
-        multipart_v2.parts = Some(1);
-        assert!(!multipart_v2.applies_to(&[part(selected)]));
-
         // Naming has to match, not just part count: a 1-of-1 multi-part and a uuid-named checkpoint
         // each hold one part too.
         let one_of_one = "00000000000000000001.checkpoint.0000000001.0000000001.parquet";
@@ -1410,9 +1313,6 @@ mod tests {
             ..Default::default()
         };
         assert!(v1_one_part.applies_to(&[part(one_of_one)]));
-        let mut v2_with_part_path = v2;
-        v2_with_part_path.v2_checkpoint.as_mut().unwrap().path = one_of_one.into();
-        assert!(!v2_with_part_path.applies_to(&[part(one_of_one)]));
         assert!(
             !v1_one_part.applies_to(&[part(classic)]),
             "multi-part hint applied to a classic checkpoint"
