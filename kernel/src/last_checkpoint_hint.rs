@@ -224,7 +224,7 @@ impl LastCheckpointHint {
 
     /// Returns the nonnegative Add count, falling back to the tag if the top-level field
     /// is absent or negative. Tags require an embedded `checkpointMetadata` with the same
-    /// version as the hint. See [`Self::num_of_add_files`] for the raw field.
+    /// version as the hint. See [`Self::raw_num_add_files`] for the raw field.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn num_add_files(&self) -> Option<u64> {
@@ -252,8 +252,8 @@ impl LastCheckpointHint {
 
     /// Returns the sidecar count, estimated when the references are unavailable.
     ///
-    /// Spark and Kernel embed complete lists or omit them. If a writer truncates the
-    /// list, the count and oldest timestamp describe only the listed sidecars.
+    /// Spark and Kernel embed complete lists or omit them. If the listed count disagrees
+    /// with the estimate, returns `None`. If only one count is available, returns that count.
     ///
     /// The estimate follows Spark and Kernel. It assumes `size` counts all root rows
     /// (including one per sidecar reference) plus every action in the sidecars. Writers
@@ -261,11 +261,17 @@ impl LastCheckpointHint {
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn num_sidecars(&self) -> Option<usize> {
-        let v2_checkpoint = self.v2_checkpoint.as_ref()?;
-        if let Some(sidecar_files) = &v2_checkpoint.sidecar_files {
-            return Some(sidecar_files.len());
+        let listed = self
+            .v2_checkpoint()?
+            .sidecar_files()
+            .map(|sidecars| sidecars.len());
+        let estimated = self
+            .checkpoint_metadata_tag(SIDECAR_NUM_ACTIONS_TAG)
+            .and_then(|actions| self.estimated_num_sidecars(actions));
+        match (listed, estimated) {
+            (Some(count), Some(estimate)) if count != estimate => None,
+            _ => listed.or(estimated),
         }
-        self.estimated_num_sidecars(self.checkpoint_metadata_tag(SIDECAR_NUM_ACTIONS_TAG)?)
     }
 
     /// Sums the listed sidecar sizes, even for a partial list. A negative size or overflow
@@ -337,7 +343,7 @@ impl LastCheckpointHint {
     /// Returns the raw Add count. See [`Self::num_add_files`] for the tag fallback.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-    pub(crate) fn num_of_add_files(&self) -> Option<i64> {
+    pub(crate) fn raw_num_add_files(&self) -> Option<i64> {
         self.num_of_add_files
     }
 
@@ -1960,14 +1966,14 @@ mod tests {
     }
 
     #[test]
-    fn empty_references_override_positive_action_tags() {
+    fn empty_list_conflicts_with_positive_sidecar_estimate() {
         let mut last_checkpoint_hint = classic_sidecar_hint();
         last_checkpoint_hint
             .v2_checkpoint
             .as_mut()
             .unwrap()
             .sidecar_files = Some(vec![]);
-        assert_eq!(last_checkpoint_hint.num_sidecars(), Some(0));
+        assert_eq!(last_checkpoint_hint.num_sidecars(), None);
         assert_eq!(last_checkpoint_hint.num_remove_files(), None);
         assert_eq!(
             last_checkpoint_hint.average_file_actions_per_sidecar(),
@@ -2080,7 +2086,7 @@ mod tests {
     #[case::valid([1, 2, 3], Some(6))]
     #[case::negative([-1, 0, 0], None)]
     #[case::overflow([i64::MAX; 3], None)]
-    fn explicit_sidecar_statistics_take_precedence_over_tags(
+    fn listed_sidecars_with_and_without_a_conflicting_estimate(
         #[values(false, true)] include_non_file_actions: bool,
         #[case] sizes: [i64; 3],
         #[case] expected_bytes: Option<u64>,
@@ -2108,16 +2114,15 @@ mod tests {
                 .collect(),
         );
 
-        // THEN: The list determines the count, bytes and oldest timestamp. The top-level
-        // Add count survives either way. Deriving Removes requires the tags.
-        assert_eq!(last_checkpoint_hint.num_sidecars(), Some(3));
+        // THEN: The estimate of 31 conflicts with the three listed sidecars. Without the
+        // tags, the list is the only source for the count. The average requires an estimate.
+        let expected_count = (!include_non_file_actions).then_some(3);
+        assert_eq!(last_checkpoint_hint.num_sidecars(), expected_count);
         assert_eq!(last_checkpoint_hint.num_add_files(), Some(5));
         assert_eq!(
             last_checkpoint_hint.num_remove_files(),
             include_non_file_actions.then_some(35)
         );
-        // The three listed references disagree with the estimate of 31. Without tags,
-        // there is no estimate to check against the list.
         assert_eq!(
             last_checkpoint_hint.average_file_actions_per_sidecar(),
             None
@@ -2158,6 +2163,7 @@ mod tests {
         let root = create_log_path("memory:///_delta_log/00000000000000000005.checkpoint.parquet");
         assert!(!retained.applies_to(&[root]));
         assert_eq!(retained.num_sidecars(), Some(31));
+        assert_eq!(retained.raw_num_add_files(), top_level_add_count);
         assert_eq!(retained.num_add_files(), has_add_tag.then_some(5));
         assert_eq!(retained.num_remove_files(), has_add_tag.then_some(35));
         assert_eq!(

@@ -779,7 +779,7 @@ async fn classic_sidecar_checkpoint_keeps_flat_hint_totals() -> Result<()> {
     let reloaded = Snapshot::builder_for("memory:///").build(&engine)?;
     let last_checkpoint_hint = reloaded.log_segment().checkpoint_hint().unwrap();
     assert_eq!(last_checkpoint_hint.size(), 5);
-    assert_eq!(last_checkpoint_hint.num_of_add_files(), Some(1));
+    assert_eq!(last_checkpoint_hint.raw_num_add_files(), Some(1));
     Ok(())
 }
 
