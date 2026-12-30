@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use delta_kernel::engine::plans::PlanBasedEngine;
 use delta_kernel::plans::PlanExecutorCapabilities;
-use delta_kernel::{Engine, PlanExecutor};
+use delta_kernel::{
+    Engine, EvaluationHandler, JsonHandler, ParquetHandler, PlanExecutor, StorageHandler,
+};
 
 use crate::handle::Handle;
 use crate::plans::executor::{CExecuteOpFn, FfiPlanExecutor, SharedPlanExecutor};
@@ -15,6 +17,35 @@ pub mod executor;
 pub mod file_namer;
 pub mod iter;
 pub mod result;
+
+/// Use one relation store throughout commit preparation and publication, while preserving
+/// the shared engine's handlers for operations outside the declarative plan.
+pub(crate) struct PlanExecutorEngine {
+    pub(crate) inner: Arc<dyn Engine>,
+    pub(crate) executor: Arc<dyn PlanExecutor>,
+}
+
+impl Engine for PlanExecutorEngine {
+    fn evaluation_handler(&self) -> Arc<dyn EvaluationHandler> {
+        self.inner.evaluation_handler()
+    }
+
+    fn storage_handler(&self) -> Arc<dyn StorageHandler> {
+        self.inner.storage_handler()
+    }
+
+    fn json_handler(&self) -> Arc<dyn JsonHandler> {
+        self.inner.json_handler()
+    }
+
+    fn parquet_handler(&self) -> Arc<dyn ParquetHandler> {
+        self.inner.parquet_handler()
+    }
+
+    fn plan_executor(&self) -> Option<Arc<dyn PlanExecutor>> {
+        Some(self.executor.clone())
+    }
+}
 
 /// Execution capabilities declared by an engine-provided plan executor.
 ///
@@ -69,6 +100,10 @@ pub unsafe extern "C" fn get_plan_executor(
 }
 
 /// Like [`get_plan_executor`], with a callback for retaining intermediate query results.
+///
+/// For a declarative commit, register a context with its own relation store. Pass this handle
+/// directly to [`declarative_update_table_txn_commit`](crate::transaction::declarative_update_table_txn_commit)
+/// and release it with [`free_plan_executor`] after the call, including on error.
 ///
 /// # Safety
 /// Same as [`get_plan_executor`]. Both callbacks must be thread-safe and remain valid

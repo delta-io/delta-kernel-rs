@@ -91,8 +91,8 @@ unsafe fn apply_domain_metadata<T>(
     configuration: KernelStringSlice,
     apply: impl FnOnce(T, String, String) -> T,
 ) -> KernelResult<T> {
-    let domain = unsafe { TryFromStringSlice::try_from_slice(&domain) }?;
-    let configuration = unsafe { TryFromStringSlice::try_from_slice(&configuration) }?;
+    let domain = unsafe { domain.try_to_string() }?;
+    let configuration = unsafe { configuration.try_to_string() }?;
     Ok(apply(value, domain, configuration))
 }
 
@@ -149,15 +149,15 @@ impl<STATE: 'static, MODE: ExecutionMode> FfiTransaction<STATE, MODE> {
     fn with_operation_metrics(self, metrics: HashMap<String, Option<String>>) -> Self {
         self.map(|txn| txn.with_operation_metrics(metrics))
     }
+
+    fn with_domain_metadata(self, domain: String, configuration: String) -> Self {
+        self.map(|txn| txn.with_domain_metadata(domain, configuration))
+    }
 }
 
 impl<STATE: 'static> FfiTransaction<STATE> {
     fn with_commit_info(self, commit_info: Box<dyn EngineData>, schema: SchemaRef) -> Self {
         self.map(|txn| txn.with_commit_info(commit_info, schema))
-    }
-
-    fn with_domain_metadata(self, domain: String, configuration: String) -> Self {
-        self.map(|txn| txn.with_domain_metadata(domain, configuration))
     }
 
     fn commit(self, engine: &dyn Engine) -> delta_kernel::Result<CommitResult<STATE>> {
@@ -233,20 +233,13 @@ mod tests {
     use super::*;
     use crate::engine_funcs::{free_expression_evaluator, new_expression_evaluator};
     use crate::expressions::free_kernel_expression;
+    #[cfg(feature = "declarative-plans")]
+    use crate::plans::{executor::SharedPlanExecutor, free_plan_executor};
     #[cfg(feature = "geo-type-in-dev")]
     use crate::schema_visitor::visit_field_geometry;
     use crate::schema_visitor::{
         visit_field_boolean, visit_field_integer, visit_field_long, visit_field_map,
         visit_field_string, visit_field_struct,
-    };
-    #[cfg(feature = "declarative-plans")]
-    use crate::{
-        KernelBytesSlice,
-        error::EngineExecResult,
-        plans::{
-            FfiPlanExecutorCapabilities, get_plan_based_engine, get_plan_executor,
-            get_plan_executor_with_retention, result::CPlanResult,
-        },
     };
     use crate::{
         KernelStringSlice, NullableCvoid, OptionalValue, Url, free_engine, free_schema,
@@ -438,15 +431,25 @@ mod tests {
     }
 
     #[cfg(feature = "declarative-plans")]
-    fn plan_engine(
-        store: Arc<DynObjectStore>,
-    ) -> (Handle<SharedExternEngine>, Arc<SyncPlanExecutor>) {
-        let executor = Arc::new(SyncPlanExecutor::new(Some(store)));
-        let handle: Arc<dyn PlanExecutor> = executor.clone();
-        let engine = unsafe {
-            get_plan_based_engine(handle.into(), OptionalValue::None, &TEST_ERROR_ALLOCATORS)
+    fn commit_declarative(
+        txn: Handle<ExclusiveDeclarativeUpdateTableTransaction>,
+        engine: &Handle<SharedExternEngine>,
+        executor: Arc<dyn PlanExecutor>,
+    ) -> ExternResult<Handle<ExclusiveCommittedTransaction>> {
+        let store = Arc::downgrade(&executor);
+        let executor: Handle<SharedPlanExecutor> = executor.into();
+        // SAFETY: both borrowed handles stay live until commit returns, even on error.
+        let result = unsafe {
+            let result = declarative_update_table_txn_commit(
+                txn,
+                engine.shallow_copy(),
+                executor.shallow_copy(),
+            );
+            free_plan_executor(executor);
+            result
         };
-        (engine, executor)
+        assert!(store.upgrade().is_none(), "commit kept the executor alive");
+        result
     }
 
     #[cfg(feature = "declarative-plans")]
@@ -470,38 +473,44 @@ mod tests {
     }
 
     #[cfg(feature = "declarative-plans")]
-    fn add_relation_schema() -> SchemaRef {
-        // The connector supplies the write schema for the fixture's single INTEGER column.
+    fn add_relation_schema(
+        txn: &Handle<ExclusiveDeclarativeUpdateTableTransaction>,
+        engine: &Handle<SharedExternEngine>,
+    ) -> SchemaRef {
+        // SAFETY: the accessor borrows both handles and transfers ownership of the schema.
+        let stats = unsafe {
+            ok_or_panic(declarative_update_table_txn_stats_schema_with_collations(
+                txn,
+                FfiStringArray::empty(),
+                engine.shallow_copy(),
+            ))
+            .into_inner()
+        };
         schema_ref! {
             not_null "path": STRING,
             not_null "partitionValues": { STRING => nullable STRING },
             not_null "size": LONG,
             not_null "modificationTime": LONG,
-            nullable "stats": {
-                nullable "numRecords": LONG,
-                nullable "nullCount": { nullable "id": LONG },
-                nullable "minValues": { nullable "id": INTEGER },
-                nullable "maxValues": { nullable "id": INTEGER },
-                nullable "tightBounds": BOOLEAN,
-            },
+            nullable "stats": (stats),
         }
     }
 
     #[cfg(feature = "declarative-plans")]
     fn stage_adds(
-        txn: Handle<ExclusiveDeclarativeUpdateTableTransaction>,
+        txn: &mut Handle<ExclusiveDeclarativeUpdateTableTransaction>,
         relation_id: KernelStringSlice,
         schema: &StructType,
         engine: &Handle<SharedExternEngine>,
-    ) -> ExternResult<Handle<ExclusiveDeclarativeUpdateTableTransaction>> {
+    ) -> ExternResult<bool> {
         let fields = schema.fields().cloned().collect_vec();
         let schema = EngineSchema {
             schema: std::ptr::from_ref(&fields).cast_mut().cast(),
             visitor: visit_test_schema,
         };
+        // SAFETY: both handles and the schema stay live for the synchronous staging call.
         unsafe {
             declarative_update_table_txn_stage_file_additions_ref(
-                txn,
+                txn.shallow_copy(),
                 relation_id,
                 &schema,
                 engine.shallow_copy(),
@@ -523,9 +532,10 @@ mod tests {
         // GIVEN: two files with seven rows. With row tracking, they receive IDs 0 through 6.
         let feature = high_water_mark.map(|_| "rowTracking");
         let (url, store) = create_domain_metadata_table("relation_append", feature).await?;
-        let (engine, executor) = plan_engine(store.clone());
+        let engine = engine_handle_for_store(store.clone());
+        let executor = Arc::new(SyncPlanExecutor::new(Some(store.clone())));
         let mut txn = declarative_update(url.as_str(), &engine);
-        let schema = add_relation_schema();
+        let schema = add_relation_schema(&txn, &engine);
         let files = [
             ("first.parquet", 123, 1000, Some(3)),
             ("second.parquet", 456, 2000, Some(4)),
@@ -536,12 +546,12 @@ mod tests {
             let batch = test_utils::create_add_files_metadata(&schema, chunk.to_vec())?
                 .try_into_record_batch()?;
             let relation = executor.create_ref("files", schema.clone(), batch)?;
-            txn = ok_or_panic(stage_adds(
-                txn,
+            assert!(ok_or_panic(stage_adds(
+                &mut txn,
                 ffi_str(relation.id()),
                 relation.schema(),
                 &engine,
-            ));
+            )));
         }
         let result = unsafe {
             if let Some(mark) = high_water_mark {
@@ -553,7 +563,7 @@ mod tests {
                     ),
                 );
             }
-            declarative_update_table_txn_commit(txn, engine.shallow_copy())
+            commit_declarative(txn, &engine, executor)
         };
         unsafe { free_engine(engine) };
 
@@ -600,33 +610,42 @@ mod tests {
     }
 
     #[cfg(feature = "declarative-plans")]
+    fn stage_file(
+        url: &Url,
+        engine: &Handle<SharedExternEngine>,
+        executor: &SyncPlanExecutor,
+        path: &str,
+    ) -> KernelResult<Handle<ExclusiveDeclarativeUpdateTableTransaction>> {
+        let mut txn = declarative_update(url.as_str(), engine);
+        let schema = add_relation_schema(&txn, engine);
+        let batch = test_utils::create_add_files_metadata(&schema, vec![(path, 1, 1, Some(1))])?
+            .try_into_record_batch()?;
+        let relation = executor.create_ref(path, schema, batch)?;
+        assert!(ok_or_panic(stage_adds(
+            &mut txn,
+            ffi_str(relation.id()),
+            relation.schema(),
+            engine,
+        )));
+        Ok(txn)
+    }
+
+    #[cfg(feature = "declarative-plans")]
     #[tokio::test]
     async fn declarative_update_commit_conflict_preserves_winning_actions() -> KernelResult<()> {
         // GIVEN: two transactions stage different files against the version 0 snapshot.
-        let (url, store) = create_domain_metadata_table("declarative_conflict", None).await?;
-        let (engine, executor) = plan_engine(store.clone());
-        let stage = |path: &str| -> KernelResult<_> {
-            let schema = add_relation_schema();
-            let batch =
-                test_utils::create_add_files_metadata(&schema, vec![(path, 1, 1, Some(1))])?
-                    .try_into_record_batch()?;
-            let relation = executor.create_ref(path, schema, batch)?;
-            Ok(ok_or_panic(stage_adds(
-                declarative_update(url.as_str(), &engine),
-                ffi_str(relation.id()),
-                relation.schema(),
-                &engine,
-            )))
-        };
-        let winner = stage("winner.parquet")?;
-        let loser = stage("loser.parquet")?;
+        let (url, store, engine) =
+            setup_domain_metadata_table("declarative_conflict", false).await?;
+        let first = Arc::new(SyncPlanExecutor::new(Some(store.clone())));
+        let second = Arc::new(SyncPlanExecutor::new(Some(store.clone())));
+        let winner = stage_file(&url, &engine, &first, "winner.parquet")?;
+        let loser = stage_file(&url, &engine, &second, "loser.parquet")?;
 
         // WHEN: the first transaction publishes version 1 and the second tries the same version.
-        let commit =
-            |txn| unsafe { declarative_update_table_txn_commit(txn, engine.shallow_copy()) };
-        assert_eq!(unsafe { version_and_free(ok_or_panic(commit(winner))) }, 1);
+        let committed = ok_or_panic(commit_declarative(winner, &engine, first));
+        assert_eq!(unsafe { version_and_free(committed) }, 1);
         let published = read_commit_actions(&*store, &url, 1).await;
-        let conflict = commit(loser);
+        let conflict = commit_declarative(loser, &engine, second);
         unsafe { free_engine(engine) };
 
         // THEN: the FFI reports the conflicting version and leaves the winning commit intact.
@@ -656,7 +675,8 @@ mod tests {
         let (url, store) =
             create_domain_metadata_table("optional_adds", clustered.then_some("clustering"))
                 .await?;
-        let (engine, executor) = plan_engine(store.clone());
+        let engine = engine_handle_for_store(store.clone());
+        let executor = Arc::new(SyncPlanExecutor::new(Some(store.clone())));
         let builder = update_transaction_builder(
             url.as_str(),
             &engine,
@@ -664,10 +684,10 @@ mod tests {
             "test",
             KernelUpdateTableOperation::Optimize,
         );
-        let txn = ok_or_panic(unsafe {
+        let mut txn = ok_or_panic(unsafe {
             update_table_txn_builder_build_declarative(builder, engine.shallow_copy())
         });
-        let base = add_relation_schema();
+        let base = add_relation_schema(&txn, &engine);
         let optional = schema_ref! {
             nullable "tags": { STRING => nullable STRING },
             nullable "clusteringProvider": STRING,
@@ -699,13 +719,13 @@ mod tests {
         let relation = executor.create_ref("files", schema, decoder.flush()?.unwrap())?;
 
         // WHEN: the connector supplies the actual schema to the staging export.
-        let txn = ok_or_panic(stage_adds(
-            txn,
+        assert!(ok_or_panic(stage_adds(
+            &mut txn,
             ffi_str(relation.id()),
             relation.schema(),
             &engine,
-        ));
-        let result = unsafe { declarative_update_table_txn_commit(txn, engine.shallow_copy()) };
+        )));
+        let result = commit_declarative(txn, &engine, executor);
         unsafe { free_engine(engine) };
 
         // THEN: commit enforces the writer feature and preserves each file's optional values.
@@ -732,27 +752,14 @@ mod tests {
     }
 
     #[cfg(feature = "declarative-plans")]
-    #[rstest]
-    #[case::supported(false)]
-    #[case::engine_commit_info(true)]
-    #[tokio::test]
-    async fn declarative_update_shared_metadata(
-        #[case] engine_commit_info: bool,
-    ) -> KernelResult<()> {
-        // GIVEN: an in-memory table with domain metadata enabled.
-        let (url, store) =
-            create_domain_metadata_table("shared_metadata", /* extra_feature */ None).await?;
-        let (engine, _) = plan_engine(store.clone());
-        let domain = "testDomain";
-        let metrics = [FfiNullableStringMapEntry {
-            key: ffi_str("files"),
-            value: OptionalValue::Some(ffi_str("0")),
-        }];
-
-        // WHEN: an empty commit combines builder metadata and late-bound metrics.
+    fn metadata_builder(
+        url: &Url,
+        engine: &Handle<SharedExternEngine>,
+        domain: &str,
+    ) -> Handle<ExclusiveUpdateTableTransactionBuilder> {
         let builder = update_transaction_builder(
             url.as_str(),
-            &engine,
+            engine,
             /* data_change */ false,
             "test",
             KernelUpdateTableOperation::Write,
@@ -766,12 +773,37 @@ mod tests {
                     engine.shallow_copy(),
                 ),
             );
-            let builder = ok_or_panic(update_table_txn_builder_with_domain_metadata(
+            ok_or_panic(update_table_txn_builder_with_domain_metadata(
                 builder,
                 ffi_str(domain),
                 ffi_str("{}"),
                 engine.shallow_copy(),
-            ));
+            ))
+        }
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[case::supported(false)]
+    #[case::engine_commit_info(true)]
+    #[tokio::test]
+    async fn declarative_update_shared_metadata(
+        #[case] engine_commit_info: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: an in-memory table with domain metadata enabled.
+        let (url, store) =
+            create_domain_metadata_table("shared_metadata", /* extra_feature */ None).await?;
+        let engine = engine_handle_for_store(store.clone());
+        let executor = Arc::new(SyncPlanExecutor::new(Some(store.clone())));
+        let domain = "testDomain";
+        let metrics = [FfiNullableStringMapEntry {
+            key: ffi_str("files"),
+            value: OptionalValue::Some(ffi_str("0")),
+        }];
+
+        // WHEN: an empty commit combines builder metadata and late-bound metrics.
+        let builder = metadata_builder(&url, &engine, domain);
+        unsafe {
             let builder = if engine_commit_info {
                 let fields = vec![StructField::nullable("connectorField", DataType::STRING)];
                 let schema = EngineSchema {
@@ -796,7 +828,7 @@ mod tests {
                 &FfiNullableStringMap::new_unsafe(&metrics),
                 engine.shallow_copy(),
             ));
-            let result = declarative_update_table_txn_commit(txn, engine.shallow_copy());
+            let result = commit_declarative(txn, &engine, executor);
             free_engine(engine);
 
             // THEN: commit rejects imperative-only input supplied through the shared builder.
@@ -826,85 +858,243 @@ mod tests {
 
     #[cfg(feature = "declarative-plans")]
     #[tokio::test]
-    async fn declarative_build_requires_retention() -> KernelResult<()> {
-        extern "C" fn execute(
-            _: NullableCvoid,
-            _: KernelBytesSlice,
-            _: *mut EngineExecResult<CPlanResult>,
-        ) {
-        }
-        extern "C" fn retain(
-            _: NullableCvoid,
-            _: KernelStringSlice,
-            _: KernelBytesSlice,
-            _: *mut EngineExecResult<CPlanResult>,
-        ) {
-        }
+    async fn declarative_update_sets_metadata_after_staging_and_removes_it() -> KernelResult<()> {
+        // GIVEN: the connector learns the application version and configuration after writing.
+        let (url, store, engine) = setup_domain_metadata_table("late_metadata", false).await?;
+        let executor = Arc::new(SyncPlanExecutor::new(Some(store.clone())));
+        let txn = stage_file(&url, &engine, &executor, "part.parquet")?;
+        let domain = "testDomain";
+        let config = r#"{"files":1}"#;
 
-        // GIVEN: builders sharing a snapshot held by the caller.
-        let (url, _store, engine) =
-            setup_domain_metadata_table("retention", /* row_tracking */ false).await?;
+        // WHEN: set both actions on the built transaction and remove the domain in the next one.
         unsafe {
-            let snapshot = build_snapshot(ffi_str(url.as_str()), engine.shallow_copy());
-            let shared = snapshot.clone_as_arc();
-            let owners = Arc::strong_count(&shared);
-            let build = |target: &Handle<SharedExternEngine>| {
-                let builder = ok_or_panic(new_update_table_txn_builder(
-                    snapshot.shallow_copy(),
-                    KernelUpdateTableOperation::Write,
-                    ffi_str("test"),
-                    /* data_change */ false,
-                    engine.shallow_copy(),
-                ));
-                update_table_txn_builder_build_declarative(builder, target.shallow_copy())
-            };
+            let txn = ok_or_panic(declarative_update_table_txn_with_transaction_id(
+                txn,
+                ffi_str("writer"),
+                42,
+                engine.shallow_copy(),
+            ));
+            let txn = ok_or_panic(declarative_update_table_txn_with_domain_metadata(
+                txn,
+                ffi_str(domain),
+                ffi_str(config),
+                engine.shallow_copy(),
+            ));
+            let committed = ok_or_panic(commit_declarative(txn, &engine, executor));
+            assert_eq!(version_and_free(committed), 1);
 
-            // WHEN: the engine lacks a plan executor or its FFI executor lacks retention.
-            let caps = FfiPlanExecutorCapabilities::Full;
-            let plain = get_plan_based_engine(
-                get_plan_executor(None, execute, caps),
-                OptionalValue::None,
-                &TEST_ERROR_ALLOCATORS,
-            );
-            // THEN: both errors consume the builder and release its snapshot reference.
-            for (target, reason) in [
-                (&engine, "does not provide a PlanExecutor"),
-                (&plain, "does not support retaining relations"),
-            ] {
-                assert_extern_result_error_contains(
-                    build(target),
-                    FFIKernelError::UnsupportedError,
-                    reason,
-                );
-                assert_eq!(Arc::strong_count(&shared), owners);
-            }
-            free_engine(plain);
-
-            // A registered callback is sufficient to build without executing a query.
-            let retaining = get_plan_based_engine(
-                get_plan_executor_with_retention(None, execute, retain, caps),
-                OptionalValue::None,
-                &TEST_ERROR_ALLOCATORS,
-            );
-            free_declarative_update_table_txn(ok_or_panic(build(&retaining)));
-            assert_eq!(Arc::strong_count(&shared), owners);
-            free_engine(retaining);
-            free_snapshot(snapshot);
+            let txn = ok_or_panic(declarative_update_table_txn_with_domain_metadata_removed(
+                declarative_update(url.as_str(), &engine),
+                ffi_str(domain),
+                engine.shallow_copy(),
+            ));
+            let executor = Arc::new(SyncPlanExecutor::new(Some(store.clone())));
+            let committed = ok_or_panic(commit_declarative(txn, &engine, executor));
+            assert_eq!(version_and_free(committed), 2);
             free_engine(engine);
+        }
+
+        // THEN: the staged file survives both setters and the tombstone retains the configuration.
+        let first = read_commit_actions(&*store, &url, 1).await;
+        assert_eq!(commit_action(&first, "add")["path"], "part.parquet");
+        let id = commit_action(&first, "txn");
+        assert_eq!(id["appId"], "writer");
+        assert_eq!(id["version"], 42);
+        let second = read_commit_actions(&*store, &url, 2).await;
+        for (rows, removed) in [(&first, false), (&second, true)] {
+            let action = commit_action(rows, "domainMetadata");
+            assert_eq!(action["domain"], domain);
+            assert_eq!(action["configuration"], config);
+            assert_eq!(action["removed"], removed);
         }
         Ok(())
     }
 
     #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[case::duplicate_app_id(true, "app_id app already exists in transaction")]
+    #[case::set_and_remove_domain(false, "Metadata for domain dup already specified")]
+    #[tokio::test]
+    async fn declarative_update_rejects_duplicate_metadata_across_build(
+        #[case] duplicate_app_id: bool,
+        #[case] expected: &str,
+    ) -> KernelResult<()> {
+        // GIVEN: the builder already has an application ID and a user domain.
+        let (url, store, engine) = setup_domain_metadata_table("duplicate_metadata", false).await?;
+        let builder = metadata_builder(&url, &engine, "dup");
+        let txn = unsafe {
+            let txn = ok_or_panic(update_table_txn_builder_build_declarative(
+                builder,
+                engine.shallow_copy(),
+            ));
+
+            // WHEN: the connector supplies a conflicting action after build.
+            if duplicate_app_id {
+                ok_or_panic(declarative_update_table_txn_with_transaction_id(
+                    txn,
+                    ffi_str("app"),
+                    2,
+                    engine.shallow_copy(),
+                ))
+            } else {
+                ok_or_panic(declarative_update_table_txn_with_domain_metadata_removed(
+                    txn,
+                    ffi_str("dup"),
+                    engine.shallow_copy(),
+                ))
+            }
+        };
+        let result = commit_declarative(txn, &engine, Arc::new(SyncPlanExecutor::new(Some(store))));
+        unsafe { free_engine(engine) };
+
+        // THEN: Kernel checks the combined actions at commit.
+        assert_extern_result_error_contains(result, FFIKernelError::GenericError, expected);
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[tokio::test]
+    async fn concurrent_commits_release_retained_relations_independently() -> KernelResult<()> {
+        use std::sync::mpsc;
+
+        use delta_kernel::plans::{Plan, RelationRef};
+        use delta_kernel::{Operation, PlanResult};
+
+        struct CommitExecutor {
+            inner: SyncPlanExecutor,
+            before_actions: Box<dyn Fn() -> KernelResult<()> + Send + Sync>,
+        }
+
+        impl PlanExecutor for CommitExecutor {
+            fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
+                self.inner.execute_op(op)
+            }
+
+            fn execute_and_retain(&self, name: &str, plan: Plan) -> KernelResult<RelationRef> {
+                if name == "commit_actions" {
+                    (self.before_actions)()?;
+                }
+                self.inner.execute_and_retain(name, plan)
+            }
+        }
+
+        // GIVEN: two commits share the engine but retain their actions in separate stores.
+        let (url, store, engine) = setup_domain_metadata_table("concurrent_commits", false).await?;
+        let (ready, paused) = mpsc::channel();
+        let first = Arc::new(CommitExecutor {
+            inner: SyncPlanExecutor::new(Some(store.clone())),
+            before_actions: Box::new(move || {
+                let (resume, wait) = mpsc::channel();
+                ready.send(resume).unwrap();
+                wait.recv().unwrap();
+                Ok(())
+            }),
+        });
+        let second = Arc::new(CommitExecutor {
+            inner: SyncPlanExecutor::new(Some(store.clone())),
+            before_actions: Box::new(|| Err(KernelError::generic("failed to retain actions"))),
+        });
+        let winner = stage_file(&url, &engine, &first.inner, "winner.parquet")?;
+        let loser = stage_file(&url, &engine, &second.inner, "loser.parquet")?;
+
+        // WHEN: the first commit has retained commitInfo, fail the second and free its executor.
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let result = commit_declarative(winner, &engine, first);
+                unsafe { version_and_free(ok_or_panic(result)) }
+            });
+            let resume = paused.recv().unwrap();
+            let failure = commit_declarative(loser, &engine, second);
+            assert_extern_result_error_contains(
+                failure,
+                FFIKernelError::GenericError,
+                "failed to retain actions",
+            );
+            resume.send(()).unwrap();
+
+            // THEN: the first executor still resolves its own retained relations for publication.
+            assert_eq!(worker.join().unwrap(), 1);
+        });
+        unsafe { free_engine(engine) };
+        let published = read_commit_actions(&*store, &url, 1).await;
+        assert!(published[0].get("commitInfo").is_some());
+        assert_eq!(commit_action(&published, "add")["path"], "winner.parquet");
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[test]
+    fn declarative_write_schemas_include_new_physical_column() {
+        // GIVEN: a mapped table whose original snapshot has only id and name.
+        let (store, _, url) = test_utils::engine_store_setup("mapped_update", None);
+        let (engine, create, context) = cm_table_write_context(&store, &url, Some("name"));
+        unsafe {
+            free_write_context(context);
+            let result = create_table_txn_commit(create, engine.shallow_copy());
+            assert_eq!(version_and_free(ok_or_panic(result)), 0);
+        }
+        let builder = update_transaction_builder(
+            url.as_str(),
+            &engine,
+            true,
+            "test",
+            KernelUpdateTableOperation::Write,
+        );
+        let fields = vec![StructField::nullable("added", DataType::LONG)];
+        let field = EngineSchema {
+            schema: std::ptr::from_ref(&fields).cast_mut().cast(),
+            visitor: visit_test_schema,
+        };
+
+        // WHEN: Kernel generates a physical name at build, use its statistics schema for staging.
+        unsafe {
+            let builder = ok_or_panic(update_table_txn_builder_add_column(
+                builder,
+                &field,
+                engine.shallow_copy(),
+            ));
+            let mut txn = ok_or_panic(update_table_txn_builder_build_declarative(
+                builder,
+                engine.shallow_copy(),
+            ));
+            let state = ok_or_panic(declarative_update_table_txn_write_state(
+                txn.shallow_copy(),
+                engine.shallow_copy(),
+            ));
+            let schema = add_relation_schema(&txn, &engine);
+            assert!(ok_or_panic(stage_adds(
+                &mut txn,
+                ffi_str("files"),
+                &schema,
+                &engine
+            )));
+            free_declarative_update_table_txn(txn);
+
+            // THEN: the independent write state and staged statistics use the same generated name.
+            let builder = write_context::write_context_builder(state.shallow_copy());
+            write_context::free_write_state(state);
+            let context = ok_or_panic(write_context_builder_build(builder, engine.shallow_copy()));
+            let physical = get_physical_write_schema(context.shallow_copy()).into_inner();
+            free_write_context(context);
+            free_engine(engine);
+            let added = physical.field_at_index(2).unwrap().name();
+            assert!(added.starts_with("col-"));
+            let path = [
+                "stats".to_string(),
+                "minValues".to_string(),
+                added.to_string(),
+            ];
+            assert_eq!(schema.field_at_path(&path).data_type(), &DataType::LONG);
+        }
+    }
+
+    #[cfg(feature = "declarative-plans")]
     #[tokio::test]
     async fn declarative_update_rejects_invalid_relations_at_staging() -> KernelResult<()> {
-        // GIVEN: each failed staging call consumes its own transaction.
-        let (url, store) =
-            create_domain_metadata_table("invalid_relation", /* extra_feature */ None).await?;
-        let (engine, _) = plan_engine(store);
-        let build = || declarative_update(url.as_str(), &engine);
-        let txn = build();
-        let base = add_relation_schema();
+        // GIVEN: a single transaction for all staging attempts.
+        let (url, _, engine) = setup_domain_metadata_table("invalid_relation", false).await?;
+        let mut txn = declarative_update(url.as_str(), &engine);
+        let base = add_relation_schema(&txn, &engine);
 
         // WHEN: the connector supplies an invalid ID, a missing schema or malformed tags.
         // THEN: each staging call rejects the input before commit.
@@ -913,19 +1103,14 @@ mod tests {
             len: 0,
         };
         assert_extern_result_error_contains(
-            stage_adds(txn, empty_id, &base, &engine),
+            stage_adds(&mut txn, empty_id, &base, &engine),
             FFIKernelError::MissingDataError,
             "file additions relation ID",
         );
         assert_extern_result_error_contains(
-            stage_adds(build(), ffi_str("__kernel_files"), &base, &engine),
-            FFIKernelError::GenericError,
-            "reserved for Kernel",
-        );
-        assert_extern_result_error_contains(
             unsafe {
                 declarative_update_table_txn_stage_file_additions_ref(
-                    build(),
+                    txn.shallow_copy(),
                     ffi_str("files"),
                     std::ptr::null(),
                     engine.shallow_copy(),
@@ -936,23 +1121,59 @@ mod tests {
         );
         let invalid = schema_ref! { ..(base.fields().cloned()), nullable "tags": STRING };
         assert_extern_result_error_contains(
-            stage_adds(build(), ffi_str("files"), &invalid, &engine),
+            stage_adds(&mut txn, ffi_str("files"), &invalid, &engine),
             FFIKernelError::SchemaError,
             "Unexpected staged schema",
         );
 
-        // Numeric connector IDs are valid. Staged schemas must still match across additions.
+        unsafe {
+            free_declarative_update_table_txn(txn);
+            free_engine(engine);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[tokio::test]
+    async fn declarative_update_retries_staging_after_schema_error() -> KernelResult<()> {
+        // GIVEN: the first file is staged without tags.
+        let (url, store, engine) = setup_domain_metadata_table("retry_staging", false).await?;
+        let executor = Arc::new(SyncPlanExecutor::new(Some(store.clone())));
+        let mut txn = stage_file(&url, &engine, &executor, "first.parquet")?;
+        let base = add_relation_schema(&txn, &engine);
+        let batch =
+            test_utils::create_add_files_metadata(&base, vec![("second.parquet", 1, 1, Some(1))])?
+                .try_into_record_batch()?;
+        let second = executor.create_ref("__kernel_files", base.clone(), batch)?;
         let tagged = schema_ref! {
             ..(base.fields().cloned()),
             nullable "tags": { STRING => nullable STRING },
         };
-        let txn = ok_or_panic(stage_adds(build(), ffi_str("1"), &tagged, &engine));
+
+        // WHEN: the second schema incorrectly includes tags, correct it and retry in place.
         assert_extern_result_error_contains(
-            stage_adds(txn, ffi_str("second"), &base, &engine),
+            stage_adds(&mut txn, ffi_str(second.id()), &tagged, &engine),
             FFIKernelError::SchemaError,
             "all staged adds must have the same",
         );
+        assert!(ok_or_panic(stage_adds(
+            &mut txn,
+            ffi_str(second.id()),
+            second.schema(),
+            &engine,
+        )));
+        let committed = ok_or_panic(commit_declarative(txn, &engine, executor));
         unsafe { free_engine(engine) };
+
+        // THEN: the same transaction publishes each file exactly once.
+        assert_eq!(unsafe { version_and_free(committed) }, 1);
+        let rows = read_commit_actions(&*store, &url, 1).await;
+        let paths = rows
+            .iter()
+            .filter_map(|row| row["add"]["path"].as_str())
+            .sorted()
+            .collect_vec();
+        assert_eq!(paths, ["first.parquet", "second.parquet"]);
         Ok(())
     }
 
@@ -962,7 +1183,7 @@ mod tests {
         // GIVEN: one transaction per failing setter.
         let (url, store) =
             create_domain_metadata_table("invalid_setters", Some("rowTracking")).await?;
-        let (engine, _) = plan_engine(store);
+        let engine = engine_handle_for_store(store);
         let build = || declarative_update(url.as_str(), &engine);
 
         // WHEN: metrics are missing or a second mark would replace an explicit value.
@@ -2759,6 +2980,15 @@ mod tests {
                 txn,
                 update_table_txn_stats_schema_with_collations,
                 free_update_table_txn,
+                &engine,
+                collations,
+                invalid,
+            );
+            #[cfg(feature = "declarative-plans")]
+            assert_collation_statistics_schema_ownership(
+                declarative_update(&path, &engine),
+                declarative_update_table_txn_stats_schema_with_collations,
+                free_declarative_update_table_txn,
                 &engine,
                 collations,
                 invalid,
