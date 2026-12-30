@@ -24,7 +24,7 @@ use crate::arrow::array::{
 use crate::arrow::datatypes::{DataType, Field, Schema};
 use crate::checkpoint::{
     CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointSpec, CheckpointWriter, LastCheckpointHintStats,
-    V2CheckpointConfig, create_last_checkpoint_data,
+    SelectedCheckpointType, V2CheckpointConfig, V2CheckpointOptions, create_last_checkpoint_data,
 };
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
@@ -1345,6 +1345,69 @@ async fn inline_checkpoint_hint_keeps_only_published_totals(
             .reader()
             .get_last_checkpoint_hint(&engine)?,
         Some(last_checkpoint_hint)
+    );
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::no_feature(true, Some("v2"), false, SelectedCheckpointType::V1)]
+#[case::unset(true, None, true, SelectedCheckpointType::V1)]
+#[case::classic(true, Some("classic"), true, SelectedCheckpointType::V1)]
+#[case::v2_inline(false, Some("v2"), true, SelectedCheckpointType::V2)]
+#[case::v2_sidecars(true, Some("v2"), true, SelectedCheckpointType::V2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_policy_selects_the_stored_format(
+    #[case] request_sidecars: bool,
+    #[case] policy: Option<&str>,
+    #[case] supports_v2: bool,
+    #[case] expected: SelectedCheckpointType,
+) -> Result<()> {
+    // GIVEN: Protocol support and the configured policy can differ.
+    let (store, _) = new_in_memory_store();
+    let engine = SyncEngine::new_with_store(store.clone());
+    let protocol = if supports_v2 {
+        create_v2_checkpoint_protocol_action()
+    } else {
+        Action::Protocol(Protocol::try_new_legacy(
+            1, /* min_reader_version */
+            2, /* min_writer_version */
+        )?)
+    };
+    let mut configuration = HashMap::new();
+    if let Some(policy) = policy {
+        configuration.insert("delta.checkpointPolicy".into(), policy.into());
+    }
+    write_commit_to_store(
+        &store,
+        vec![
+            protocol,
+            create_metadata_action_with_config(configuration),
+            create_add_action("a.parquet"),
+        ],
+        0, /* version */
+    )
+    .await?;
+    let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
+
+    // WHEN: The caller delegates format selection to the table.
+    let spec = if request_sidecars {
+        CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(None))
+    } else {
+        CheckpointSpec::default()
+    };
+    let (_, checkpointed) = snapshot.checkpoint(&engine, &spec)?;
+
+    // THEN: The returned type and stored action count agree on the layout. Every root has
+    // protocol and metadata. V2 adds checkpointMetadata and sidecar output adds a reference.
+    assert_eq!(checkpointed.known_checkpoint_type(), Some(expected));
+    let expected_actions = match expected {
+        SelectedCheckpointType::V1 => 3,
+        SelectedCheckpointType::V2 if request_sidecars => 5,
+        SelectedCheckpointType::V2 => 4,
+    };
+    assert_eq!(
+        read_last_checkpoint_file(&store).await?["size"],
+        expected_actions
     );
     Ok(())
 }
