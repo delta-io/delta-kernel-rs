@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use delta_kernel::Snapshot;
-use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointOptions};
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::metrics::{ChecksumWriteResolutionMode, MetricEvent};
 use delta_kernel::object_store::local::LocalFileSystem;
@@ -34,7 +34,7 @@ async fn test_checkpoint_and_checksum_return_updated_snapshots(
     let schema = schema_ref! { nullable "id": INTEGER };
     let mut builder = create_table(&table_path, schema, "test_engine", true);
     if v2_checkpoint {
-        builder = builder.with_table_properties([("delta.feature.v2Checkpoint", "supported")]);
+        builder = builder.with_table_properties([("delta.checkpointPolicy", "v2")]);
     }
     let txn = helper.build_txn(builder, engine.as_ref())?;
     let committed = helper
@@ -49,7 +49,7 @@ async fn test_checkpoint_and_checksum_return_updated_snapshots(
     assert!(seg.listed.latest_crc_file.is_none());
 
     // ===== WHEN: we checkpoint =====
-    let (_, snapshot_w_ckpt) = snapshot.checkpoint(engine.as_ref(), None)?;
+    let (_, snapshot_w_ckpt) = snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
     let seg = snapshot_w_ckpt.log_segment();
 
     // ===== THEN =====
@@ -95,7 +95,7 @@ async fn test_checkpoint_already_exists(
     let schema = schema_ref! { nullable "id": INTEGER };
     let mut builder = create_table(&table_path, schema, "test_engine", true);
     if v2_checkpoint {
-        builder = builder.with_table_properties([("delta.feature.v2Checkpoint", "supported")]);
+        builder = builder.with_table_properties([("delta.checkpointPolicy", "v2")]);
     }
     let txn = helper.build_txn(builder, engine.as_ref())?;
     let committed = helper
@@ -104,11 +104,13 @@ async fn test_checkpoint_already_exists(
     let snapshot = committed.post_commit_snapshot().unwrap();
 
     // First checkpoint writes successfully
-    let (result, snapshot_w_ckpt) = snapshot.checkpoint(engine.as_ref(), None)?;
+    let (result, snapshot_w_ckpt) =
+        snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
     assert_eq!(result, CheckpointWriteResult::Written);
 
     // Calling checkpoint again on the returned snapshot detects the existing checkpoint
-    let (result, unchanged) = snapshot_w_ckpt.checkpoint(engine.as_ref(), None)?;
+    let (result, unchanged) =
+        snapshot_w_ckpt.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
     assert_eq!(result, CheckpointWriteResult::AlreadyExists);
     assert_eq!(unchanged.version(), snapshot_w_ckpt.version());
 
@@ -118,28 +120,26 @@ async fn test_checkpoint_already_exists(
         fresh.log_segment().checkpoint_version,
         Some(snapshot.version())
     );
-    let (result, _) = fresh.checkpoint(engine.as_ref(), None)?;
+    let (result, _) = fresh.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
     assert_eq!(result, CheckpointWriteResult::AlreadyExists);
 
     Ok(())
 }
 
 #[rstest]
-#[case::unknown_writer_only_no_spec(&[], &["futureFeature"], None)]
+#[case::unknown_writer_only_default(&[], &["futureFeature"], None)]
 #[case::unknown_writer_only_v1(&[], &["futureFeature"], Some(CheckpointSpec::V1))]
 #[case::unknown_writer_only_v2(
     &["v2Checkpoint"],
     &["v2Checkpoint", "futureFeature"],
-    Some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar))
+    Some(CheckpointSpec::default())
 )]
 #[case::unknown_writer_only_v2_sidecar(
     &["v2Checkpoint"],
     &["v2Checkpoint", "futureFeature"],
-    Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: None,
-    }))
+    Some(CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(None)))
 )]
-#[case::mixed_writer_only_no_spec(
+#[case::mixed_writer_only_default(
     &["deletionVectors"],
     &["deletionVectors", "futureFeature"],
     None
@@ -152,14 +152,12 @@ async fn test_checkpoint_already_exists(
 #[case::mixed_writer_only_v2(
     &["deletionVectors", "v2Checkpoint"],
     &["deletionVectors", "v2Checkpoint", "futureFeature"],
-    Some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar))
+    Some(CheckpointSpec::default())
 )]
 #[case::mixed_writer_only_v2_sidecar(
     &["deletionVectors", "v2Checkpoint"],
     &["deletionVectors", "v2Checkpoint", "futureFeature"],
-    Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: None,
-    }))
+    Some(CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(None)))
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_crc_writes_reject_unsupported_table_features(
@@ -180,6 +178,11 @@ async fn checkpoint_crc_writes_reject_unsupported_table_features(
         }],
     })
     .to_string();
+    let configuration = if reader_features.contains(&"v2Checkpoint") {
+        json!({"delta.checkpointPolicy": "v2"})
+    } else {
+        json!({})
+    };
     let commit = [
         json!({
             "protocol": {
@@ -195,7 +198,7 @@ async fn checkpoint_crc_writes_reject_unsupported_table_features(
                 "format": { "provider": "parquet", "options": {} },
                 "schemaString": schema_string,
                 "partitionColumns": [],
-                "configuration": {},
+                "configuration": configuration,
                 "createdTime": 1_700_000_000_000i64,
             }
         }),
@@ -208,7 +211,7 @@ async fn checkpoint_crc_writes_reject_unsupported_table_features(
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     let checkpoint_result = snapshot
-        .checkpoint(engine.as_ref(), checkpoint_spec.as_ref())
+        .checkpoint(engine.as_ref(), &checkpoint_spec.unwrap_or_default())
         .map(|_| ());
     assert_result_error_with_message(checkpoint_result, "futureFeature");
 

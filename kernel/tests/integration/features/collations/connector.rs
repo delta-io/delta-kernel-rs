@@ -16,7 +16,7 @@ use delta_kernel::arrow::array::{
 };
 use delta_kernel::arrow::compute::cast;
 use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
-use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointOptions};
 use delta_kernel::engine::arrow_expression::evaluate_expression::evaluate_expression;
 use delta_kernel::engine::arrow_expression::opaque::{
     ArrowOpaquePredicate as _, ArrowOpaquePredicateOp,
@@ -461,12 +461,12 @@ async fn create_checkpointed_fixture(
         ("delta.checkpoint.writeStatsAsStruct", as_struct),
         ("delta.checkpoint.writeStatsAsJson", as_json),
     ];
-    if matches!(checkpoint, Some(CheckpointSpec::V2(_))) {
-        properties.push(("delta.feature.v2Checkpoint", "supported"));
+    if matches!(checkpoint, Some(CheckpointSpec::UseCheckpointPolicy(_))) {
+        properties.push(("delta.checkpointPolicy", "v2"));
     }
     let snapshot = create_fixture(helper, path, engine, fixture, &properties).await?;
     if let Some(checkpoint) = checkpoint {
-        snapshot.checkpoint(engine, Some(checkpoint))?;
+        snapshot.checkpoint(engine, checkpoint)?;
     }
     Ok(Snapshot::builder_for(path).build(engine)?)
 }
@@ -478,9 +478,11 @@ async fn create_checkpointed_fixture(
 #[case::name_mapped_v1_checkpoint("name", Some(CheckpointSpec::V1), true, SYNTHETIC_ID)]
 #[case::id_mapped_v2_sidecars(
     "id",
-    Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: Some(1),
-    })),
+    Some(
+        CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(
+            std::num::NonZeroUsize::new(1)
+        ))
+    ),
     true,
     SYNTHETIC_ID
 )]
@@ -691,16 +693,20 @@ fn declarative_metadata_column(
 #[case::name_mapped_v1_checkpoint("name", Some(CheckpointSpec::V1), true)]
 #[case::id_mapped_v2_sidecars(
     "id",
-    Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: Some(1),
-    })),
+    Some(
+        CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(
+            std::num::NonZeroUsize::new(1)
+        ))
+    ),
     true
 )]
 #[case::json_stats_v2_sidecars(
     "id",
-    Some(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: Some(1),
-    })),
+    Some(
+        CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(
+            std::num::NonZeroUsize::new(1)
+        ))
+    ),
     false
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -888,12 +894,12 @@ async fn opaque_predicates_prune_checkpoint_sidecar_files(
     // GIVEN: a V2 checkpoint with one sidecar per data file.
     let (_temp, path, engine) = test_table_setup_mt()?;
     let fixture = synthetic_fixture(Some(SYNTHETIC_ID), Operation::Equal);
-    let properties = [("delta.feature.v2Checkpoint", "supported")];
+    let properties = [("delta.checkpointPolicy", "v2")];
     let snapshot = create_fixture(&helper, &path, engine.as_ref(), &fixture, &properties).await?;
-    let sidecars = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: Some(1),
-    });
-    snapshot.checkpoint(engine.as_ref(), Some(&sidecars))?;
+    let sidecars = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(
+        std::num::NonZeroUsize::new(1),
+    ));
+    snapshot.checkpoint(engine.as_ref(), &sidecars)?;
 
     // WHEN: a scan requests collation bounds and filters for a case-insensitive match.
     let stats =
