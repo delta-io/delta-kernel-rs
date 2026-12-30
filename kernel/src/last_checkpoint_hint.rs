@@ -250,24 +250,22 @@ impl LastCheckpointHint {
             .checked_sub(tagged_num_add_files)
     }
 
-    /// Returns the sidecar count, estimated when the references are unavailable.
+    /// Returns the listed sidecar count or estimates it when the list is missing.
+    /// Returns `None` if the two counts disagree or neither is available.
     ///
-    /// Spark and Kernel embed complete lists or omit them. If the listed count disagrees
-    /// with the estimate, returns `None`. If only one count is available, returns that count.
-    ///
-    /// The estimate follows Spark and Kernel. It assumes `size` counts all root rows
-    /// (including one per sidecar reference) plus every action in the sidecars. Writers
-    /// that count only root rows or embed a partial non-file list can skew the estimate.
+    /// The estimate subtracts the file action count and the number of embedded non-file
+    /// actions from `size`. It assumes `size` includes all root rows and sidecar actions,
+    /// and that the embedded non-file action list is complete.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-    pub(crate) fn num_sidecars(&self) -> Option<usize> {
+    pub(crate) fn estimated_num_sidecars(&self) -> Option<usize> {
         let listed = self
             .v2_checkpoint()?
             .sidecar_files()
             .map(|sidecars| sidecars.len());
         let estimated = self
             .checkpoint_metadata_tag(SIDECAR_NUM_ACTIONS_TAG)
-            .and_then(|actions| self.estimated_num_sidecars(actions));
+            .and_then(|actions| self.estimate_sidecars_from_action_count(actions));
         match (listed, estimated) {
             (Some(count), Some(estimate)) if count != estimate => None,
             _ => listed.or(estimated),
@@ -302,15 +300,15 @@ impl LastCheckpointHint {
             .min()
     }
 
-    /// Divides the file action count by the sidecar estimate in [`Self::num_sidecars`],
-    /// even when references are listed. It needs a usable `size`, embedded `nonFileActions`
-    /// and a positive `sidecarNumActions` tag for this version. It assumes the embedded list
-    /// is complete. An unavailable estimate or a conflicting listed count yields `None`.
+    /// Returns the average number of file actions per sidecar. This requires a positive
+    /// sidecar estimate from the action counts, even when the hint lists sidecars.
+    /// Returns `None` if the estimate is unavailable or conflicts with the listed count.
+    /// See [`Self::estimated_num_sidecars`] for the assumptions behind the estimate.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn average_file_actions_per_sidecar(&self) -> Option<f64> {
         let num_actions = self.checkpoint_metadata_tag(SIDECAR_NUM_ACTIONS_TAG)?;
-        let num_sidecars = self.estimated_num_sidecars(num_actions)?;
+        let num_sidecars = self.estimate_sidecars_from_action_count(num_actions)?;
         if let Some(listed) = &self.v2_checkpoint.as_ref()?.sidecar_files
             && listed.len() != num_sidecars
         {
@@ -597,7 +595,7 @@ impl LastCheckpointHint {
         }
     }
 
-    fn estimated_num_sidecars(&self, num_file_actions: u64) -> Option<usize> {
+    fn estimate_sidecars_from_action_count(&self, num_file_actions: u64) -> Option<usize> {
         let non_file_actions = self.v2_checkpoint.as_ref()?.non_file_actions.as_ref()?;
         let num_root_rows = u64::try_from(self.size)
             .ok()?
@@ -954,7 +952,7 @@ mod tests {
             ..hint
         };
         assert_eq!(hint.num_add_files(), Some(adds as u64));
-        assert_eq!(hint.num_sidecars(), None);
+        assert_eq!(hint.estimated_num_sidecars(), None);
         assert_eq!(hint.sidecar_size_in_bytes(), None);
         assert_eq!(hint.oldest_sidecar_modification_time(), None);
         assert_eq!(hint.num_remove_files(), None);
@@ -1896,7 +1894,7 @@ mod tests {
         let v2_checkpoint = last_checkpoint_hint.v2_checkpoint.as_ref().unwrap();
         let sidecar = &v2_checkpoint.sidecar_files.as_ref().unwrap()[0];
         assert_eq!(last_checkpoint_hint.version(), 5);
-        assert_eq!(last_checkpoint_hint.num_sidecars(), Some(1));
+        assert_eq!(last_checkpoint_hint.estimated_num_sidecars(), Some(1));
         assert_eq!(last_checkpoint_hint.num_add_files(), Some(5));
         assert_eq!(last_checkpoint_hint.num_remove_files(), Some(0));
         assert_eq!(
@@ -1960,7 +1958,7 @@ mod tests {
     fn estimated_sidecar_count_bounds(#[case] size: i64, #[case] expected: Option<usize>) {
         let mut last_checkpoint_hint = classic_sidecar_hint();
         last_checkpoint_hint.size = size;
-        assert_eq!(last_checkpoint_hint.num_sidecars(), expected);
+        assert_eq!(last_checkpoint_hint.estimated_num_sidecars(), expected);
         // The tags still describe 40 actions and five Adds even if the size is unknown.
         assert_eq!(last_checkpoint_hint.num_remove_files(), Some(35));
     }
@@ -1973,7 +1971,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .sidecar_files = Some(vec![]);
-        assert_eq!(last_checkpoint_hint.num_sidecars(), None);
+        assert_eq!(last_checkpoint_hint.estimated_num_sidecars(), None);
         assert_eq!(last_checkpoint_hint.num_remove_files(), None);
         assert_eq!(
             last_checkpoint_hint.average_file_actions_per_sidecar(),
@@ -2013,7 +2011,7 @@ mod tests {
         v2_checkpoint.sidecar_files = count.map(|n| vec![sidecar; n]);
 
         // THEN: Listed sizes take precedence over the tag. Inline Removes stay unknown.
-        assert_eq!(last_checkpoint_hint.num_sidecars(), count);
+        assert_eq!(last_checkpoint_hint.estimated_num_sidecars(), count);
         assert_eq!(last_checkpoint_hint.sidecar_size_in_bytes(), Some(bytes));
         assert_eq!(
             last_checkpoint_hint.oldest_sidecar_modification_time(),
@@ -2068,7 +2066,7 @@ mod tests {
         }
         // THEN: No getter invents a default count or size.
         assert_eq!(last_checkpoint_hint.num_add_files(), None);
-        assert_eq!(last_checkpoint_hint.num_sidecars(), None);
+        assert_eq!(last_checkpoint_hint.estimated_num_sidecars(), None);
         assert_eq!(last_checkpoint_hint.sidecar_size_in_bytes(), None);
     }
 
@@ -2078,7 +2076,7 @@ mod tests {
         last_checkpoint_hint.num_of_add_files = None;
         metadata_mut(&mut last_checkpoint_hint).version -= 1;
         assert_eq!(last_checkpoint_hint.num_add_files(), None);
-        assert_eq!(last_checkpoint_hint.num_sidecars(), None);
+        assert_eq!(last_checkpoint_hint.estimated_num_sidecars(), None);
         assert_eq!(last_checkpoint_hint.sidecar_size_in_bytes(), None);
     }
 
@@ -2117,7 +2115,10 @@ mod tests {
         // THEN: The estimate of 31 conflicts with the three listed sidecars. Without the
         // tags, the list is the only source for the count. The average requires an estimate.
         let expected_count = (!include_non_file_actions).then_some(3);
-        assert_eq!(last_checkpoint_hint.num_sidecars(), expected_count);
+        assert_eq!(
+            last_checkpoint_hint.estimated_num_sidecars(),
+            expected_count
+        );
         assert_eq!(last_checkpoint_hint.num_add_files(), Some(5));
         assert_eq!(
             last_checkpoint_hint.num_remove_files(),
@@ -2162,7 +2163,7 @@ mod tests {
         // THEN: Statistics survive the round trip. Replay still reads the classic root.
         let root = create_log_path("memory:///_delta_log/00000000000000000005.checkpoint.parquet");
         assert!(!retained.applies_to(&[root]));
-        assert_eq!(retained.num_sidecars(), Some(31));
+        assert_eq!(retained.estimated_num_sidecars(), Some(31));
         assert_eq!(retained.raw_num_add_files(), top_level_add_count);
         assert_eq!(retained.num_add_files(), has_add_tag.then_some(5));
         assert_eq!(retained.num_remove_files(), has_add_tag.then_some(35));
