@@ -436,19 +436,21 @@ impl LastCheckpointHint {
         let [root] = checkpoint_parts else {
             return false;
         };
-        if self.parts.is_some()
-            || self.version != root.version
-            || v2_checkpoint.path != root.filename
-        {
+        if self.parts.is_some() {
             return false;
         }
         let size_matches = |size| u64::try_from(size) == Ok(root.location.size);
         match root.file_type {
             LogPathFileType::ClassicCheckpoint => {
-                v2_checkpoint.size_in_bytes.is_some_and(size_matches)
+                self.version == root.version
+                    && v2_checkpoint.path == root.filename
+                    && v2_checkpoint.size_in_bytes.is_some_and(size_matches)
                     && v2_checkpoint.modification_time == Some(root.location.last_modified)
             }
-            LogPathFileType::UuidCheckpoint => v2_checkpoint.size_in_bytes.is_none_or(size_matches),
+            LogPathFileType::UuidCheckpoint => {
+                self.applies_to(checkpoint_parts)
+                    && v2_checkpoint.size_in_bytes.is_none_or(size_matches)
+            }
             _ => false,
         }
     }

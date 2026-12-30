@@ -1109,12 +1109,11 @@ fn last_checkpoint_hint_preserves_null_map_handling() -> KernelResult<()> {
 }
 
 #[rstest::rstest]
-#[case::embedded_sidecar_list(1, false)]
-#[case::omitted_sidecar_list(31, true)]
+#[case::one_sidecar(1)]
+#[case::many_sidecars(31)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
     #[case] num_add_commits: u64,
-    #[case] sidecar_list_omitted: bool,
 ) -> crate::Result<()> {
     // GIVEN: Each commit after version zero adds one file. Each file gets its own sidecar.
     let (store, _) = new_in_memory_store();
@@ -1160,26 +1159,24 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
         .unwrap();
     assert_eq!(counting_engine.storage.op_count(), 1);
     assert_eq!(last_checkpoint_hint.version(), num_add_commits);
-    assert_eq!(
-        last_checkpoint_hint.num_sidecars(),
-        Some(num_add_commits as usize)
-    );
     assert_eq!(last_checkpoint_hint.num_add_files(), Some(num_add_commits));
-    assert_eq!(last_checkpoint_hint.num_remove_files(), Some(0));
+    assert_eq!(last_checkpoint_hint.num_sidecars(), None);
+    assert_eq!(last_checkpoint_hint.num_remove_files(), None);
     assert_eq!(
-        last_checkpoint_hint
-            .oldest_sidecar_modification_time()
-            .is_none(),
-        sidecar_list_omitted
+        last_checkpoint_hint.oldest_sidecar_modification_time(),
+        None
     );
-    assert!(last_checkpoint_hint.sidecar_size_in_bytes().unwrap() > 0);
+    assert_eq!(last_checkpoint_hint.sidecar_size_in_bytes(), None);
+    let hint_json = read_last_checkpoint_file(&store).await?;
+    assert!(hint_json.get("v2Checkpoint").is_none());
+    assert_eq!(hint_json["size"], 3 + 2 * num_add_commits);
+    assert_eq!(hint_json["numOfAddFiles"], num_add_commits);
+    let root = &checkpointed_snapshot.log_segment().listed.checkpoint_parts[0];
     assert_eq!(
-        last_checkpoint_hint.size_in_bytes().unwrap() as u64,
-        checkpointed_snapshot.log_segment().listed.checkpoint_parts[0]
-            .location
-            .size
-            + last_checkpoint_hint.sidecar_size_in_bytes().unwrap()
+        root.file_type,
+        crate::path::LogPathFileType::ClassicCheckpoint
     );
+    assert!(hint_json["sizeInBytes"].as_u64().unwrap() > root.location.size);
 
     let reloaded_snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
     assert_eq!(
@@ -1190,6 +1187,20 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
         Some(&last_checkpoint_hint)
     );
     assert_eq!(counting_engine.storage.op_count(), 2);
+    assert_eq!(
+        reloaded_snapshot.log_segment().checkpoint_hint(),
+        Some(&last_checkpoint_hint)
+    );
+    #[cfg(feature = "declarative-plans")]
+    {
+        let info = reloaded_snapshot
+            .reader()
+            .get_checkpoint_info(&engine)?
+            .unwrap();
+        assert_eq!(info.last_checkpoint().size(), last_checkpoint_hint.size());
+        assert_eq!(info.leaf_file_count(), num_add_commits as usize);
+        assert_eq!(hint_json["sizeInBytes"], info.size_in_bytes());
+    }
     assert!(
         reloaded_snapshot
             .log_segment()
