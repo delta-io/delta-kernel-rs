@@ -1125,7 +1125,7 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
             create_v2_checkpoint_protocol_action(),
             create_metadata_action(),
         ],
-        0,
+        0, /* version */
     )
     .await?;
     for version in 1..=num_add_commits {
@@ -1306,7 +1306,7 @@ async fn inline_checkpoint_hint_keeps_only_published_totals(
     write_commit_to_store(
         &store,
         vec![protocol, create_metadata_action(), create_add_action("A")],
-        0,
+        0, /* version */
     )
     .await?;
     let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;

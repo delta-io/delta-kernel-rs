@@ -425,8 +425,10 @@ impl LastCheckpointHint {
             .map(|amt| amt.manifest_commit_version)
     }
 
-    /// Scheduling can use estimates from a classic V2 hint. Replay must still read the
-    /// current root because a replacement can have the same size and modification time.
+    /// Hints without `v2Checkpoint` use `applies_to`. V2 hints must match the selected root's
+    /// version and filename. For UUID roots, a recorded size must also match. Classic roots
+    /// require both size and modification time to match. Replay still reads the classic root
+    /// because a replacement can have the same size and modification time.
     pub(crate) fn matches_for_scheduling(&self, checkpoint_parts: &[ParsedLogPath]) -> bool {
         let Some(v2_checkpoint) = &self.v2_checkpoint else {
             return self.applies_to(checkpoint_parts);

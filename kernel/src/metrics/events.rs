@@ -2003,7 +2003,8 @@ pub enum LastCheckpointReadOutcome {
     Unknown,
 }
 
-/// A `_last_checkpoint` read attempt completed, including attempts returning no hint or an error.
+/// Snapshot discovery finished reading `_last_checkpoint`, including attempts that returned
+/// no hint or an error.
 ///
 /// Reporters can count attempts and record latency using [`Self::outcome`] as a label. Missing
 /// and invalid hints normally allow the caller to fall back to listing the log.

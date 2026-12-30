@@ -2022,7 +2022,7 @@ impl Snapshot {
     /// Otherwise, writes the checkpoint and returns [`CheckpointWriteResult::Written`] with
     /// an updated [`SnapshotRef`]. The returned snapshot drops commits and compaction files
     /// covered by the checkpoint. Kernel publishes `_last_checkpoint` unless the snapshot
-    /// already observed a newer hint. Readers can request the matching hint from storage.
+    /// already observed a newer hint. In that case the returned snapshot keeps the newer hint.
     ///
     /// # Parameters
     /// - `engine`: Engine for data processing and I/O
