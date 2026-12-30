@@ -124,9 +124,9 @@ pub struct CheckpointPlanningMetrics {
     /// Input-checkpoint discovery, including partial state on failure. Its time is within
     /// planning.
     pub input_checkpoint: Option<CheckpointMetrics>,
-    /// Selected JSON input bytes.
+    /// Selected JSON input bytes summed across all planned replays.
     pub total_json_bytes: u64,
-    /// Selected Parquet input bytes.
+    /// Selected Parquet input bytes summed across all planned replays.
     pub total_parquet_bytes: u64,
     /// First selected commit version, absent when no commits are selected.
     pub commit_start_version: Option<Version>,
@@ -137,11 +137,11 @@ pub struct CheckpointPlanningMetrics {
 /// Validated output of a declarative checkpoint write, retained through hint errors or skips.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckpointWriteMetrics {
-    /// Validated action rows, including protocol and metadata.
+    /// Action rows in the root (including sidecar references) and all sidecars.
     pub num_actions: u64,
     /// Validated active Add actions.
     pub num_add_files: u64,
-    /// Validated checkpoint file size in bytes.
+    /// Combined size of the root and all sidecars in bytes.
     pub size_in_bytes: u64,
 }
 
@@ -179,6 +179,21 @@ impl DeclarativeCheckpointWriteReport {
         let mut decoder = CheckpointWriteAttrs::new(MetricId::from_attrs(attrs));
         attrs.record(&mut decoder);
         decoder.finish()
+    }
+}
+
+#[cfg(feature = "declarative-plans")]
+impl CheckpointPlanningMetrics {
+    pub(crate) fn record_replay(&mut self, replay: super::MetadataPlanningReport) {
+        // File and non-file replays share a commit range but each reads its own inputs.
+        self.total_json_bytes = self
+            .total_json_bytes
+            .saturating_add(replay.total_json_bytes);
+        self.total_parquet_bytes = self
+            .total_parquet_bytes
+            .saturating_add(replay.total_parquet_bytes);
+        self.commit_start_version = replay.commit_start_version.or(self.commit_start_version);
+        self.commit_end_version = replay.commit_end_version.or(self.commit_end_version);
     }
 }
 

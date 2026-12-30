@@ -5,7 +5,8 @@
 
 use uuid::Uuid;
 
-use crate::{KernelResult, Version};
+use crate::uri_reference::scheme_len;
+use crate::{KernelError, KernelResult, Version};
 
 /// Generates fresh relative file paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,15 +26,22 @@ impl FileNamer {
         }
     }
 
-    /// Generates a fresh relative file path.
+    /// Generates a fresh relative file path without a scheme, query, or fragment.
     pub fn next_path(&self) -> KernelResult<String> {
-        match self {
-            Self::UuidParquet { prefix } => Ok(format!(
+        let path = match self {
+            Self::UuidParquet { prefix } => format!(
                 "{}{}.parquet",
                 prefix.as_deref().unwrap_or_default(),
                 Uuid::new_v4()
-            )),
+            ),
+        };
+        if path.starts_with('/') || scheme_len(&path).is_some() || path.contains(['?', '#']) {
+            return Err(KernelError::unsupported_file_uri(format!(
+                "{path:?}: a nonempty relative file path must not start with '/' or contain a \
+                 scheme, query, or fragment"
+            )));
         }
+        Ok(path)
     }
 }
 

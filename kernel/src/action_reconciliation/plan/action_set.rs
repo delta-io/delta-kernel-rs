@@ -65,6 +65,15 @@ impl ActionSet {
         }
     }
 
+    /// Requests all non-content metadata actions.
+    pub(crate) fn non_content_metadata() -> Self {
+        Self {
+            live_adds: false,
+            include_tombstones: false,
+            ..Self::ALL
+        }
+    }
+
     pub(crate) fn contains_content_actions(self) -> bool {
         self.live_adds
     }
