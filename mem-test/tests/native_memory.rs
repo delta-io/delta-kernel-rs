@@ -95,10 +95,9 @@ fn native_memory() -> Result<(), Box<dyn std::error::Error>> {
         ("no crc", 1, single, Crc::None, 4_872, 87_208),
         ("metadata crc", 1, single, Crc::Metadata, 6_096, 87_208),
         ("all files crc", 1, single, Crc::AllFiles, 7_351, 74_755),
-        // These snapshots retain the sidecar and non-file actions embedded in _last_checkpoint.
-        ("v2 no crc", 1, V2, Crc::None, 11_050, 156_316),
-        ("v2 metadata crc", 1, V2, Crc::Metadata, 12_702, 156_316),
-        ("v2 all files crc", 1, V2, Crc::AllFiles, 13_957, 68_977),
+        ("v2 no crc", 1, V2, Crc::None, 5_377, 156_316),
+        ("v2 metadata crc", 1, V2, Crc::Metadata, 7_029, 156_316),
+        ("v2 all files crc", 1, V2, Crc::AllFiles, 8_284, 68_977),
     ] {
         // GIVEN: a fixed log and no background I/O during measurement.
         let engine = SyncEngine::in_memory();

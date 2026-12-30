@@ -62,8 +62,7 @@ pub(crate) struct LastCheckpointHint {
     pub(crate) checksum: Option<String>,
     /// Additional metadata about the last checkpoint.
     pub(crate) tags: Option<HashMap<String, String>>,
-    /// Writers may include V2 details for classic or UUID filenames. Replay accepts
-    /// a hint with this field only for a matching UUID filename. V1 omits it.
+    /// Identifies a UUID-named V2 root. Kernel omits this field for classic filenames.
     pub(crate) v2_checkpoint: Option<LastCheckpointV2>,
 
     /// The checkpoint format the writer recorded in `_last_checkpoint`.

@@ -751,6 +751,57 @@ async fn test_v2_checkpoint_supported_table() -> Result<()> {
 }
 
 #[tokio::test]
+async fn classic_sidecar_checkpoint_keeps_flat_hint_totals() -> Result<()> {
+    // GIVEN: A V2 table with one Add.
+    let (store, _) = new_in_memory_store();
+    let engine = SyncEngine::new_with_store(store.clone());
+    let protocol = create_v2_checkpoint_protocol_action();
+    write_commit_to_store(
+        &store,
+        vec![
+            protocol,
+            create_metadata_action(),
+            create_add_action("a.parquet"),
+        ],
+        0, /* version */
+    )
+    .await?;
+    // WHEN: The public writer creates a classic root and one sidecar.
+    let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
+    let spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+        file_actions_per_sidecar_hint: None,
+    });
+    snapshot.checkpoint(&engine, Some(&spec))?;
+
+    // THEN: The flat hint matches the root and retains all five actions after reload.
+    let hint_json = read_last_checkpoint_file(&store).await?;
+    assert!(hint_json.get("v2Checkpoint").is_none());
+    let reloaded = Snapshot::builder_for("memory:///").build(&engine)?;
+    let last_checkpoint_hint = reloaded.log_segment().checkpoint_hint().unwrap();
+    assert_eq!(last_checkpoint_hint.size(), 5);
+    assert_eq!(last_checkpoint_hint.num_of_add_files(), Some(1));
+    Ok(())
+}
+
+fn write_uuid_sidecar_checkpoint(
+    writer: CheckpointWriter,
+    engine: &dyn Engine,
+) -> KernelResult<FileMeta> {
+    let root = crate::path::ParsedLogPath::new_uuid_parquet_checkpoint(
+        writer.snapshot.table_root(),
+        writer.snapshot.version(),
+    )?;
+    let info = writer.write_sidecar_checkpoint_at(
+        engine,
+        1, /* file_actions_per_sidecar_hint */
+        Default::default(),
+        root,
+    )?;
+    writer.write_last_checkpoint(engine, &info.last_checkpoint_stats, info.v2_checkpoint)?;
+    Ok(info.file_meta)
+}
+
+#[tokio::test]
 async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> {
     // GIVEN: Two commits with transactions and domains in reverse key order during replay.
     let (store, log_root) = new_in_memory_store();
@@ -797,16 +848,7 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
 
     // WHEN: The writer splits the two commits into separate sidecars and publishes its hint.
     let counting_engine = CountingEngine::new(engine.clone());
-    let checkpoint_info = writer.write_v2_checkpoint_with_sidecars(
-        &counting_engine,
-        1, /* file_actions_per_sidecar_hint */
-        Default::default(),
-    )?;
-    writer.write_last_checkpoint(
-        &counting_engine,
-        &checkpoint_info.last_checkpoint_stats,
-        checkpoint_info.v2_checkpoint,
-    )?;
+    let root_file = write_uuid_sidecar_checkpoint(writer, &counting_engine)?;
 
     // THEN: The only storage calls are the three verification heads and the hint put.
     assert_eq!(counting_engine.storage.op_count(), 4);
@@ -826,14 +868,13 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
     }
 
     let v2_checkpoint = &hint_json["v2Checkpoint"];
-    assert_eq!(
-        v2_checkpoint["path"],
-        "00000000000000000001.checkpoint.parquet"
-    );
-    assert_eq!(v2_checkpoint["sizeInBytes"], checkpoint_info.file_meta.size);
+    let root = crate::path::ParsedLogPath::new(root_file).unwrap();
+    assert_eq!(root.file_type, crate::path::LogPathFileType::UuidCheckpoint);
+    assert_eq!(v2_checkpoint["path"], root.filename);
+    assert_eq!(v2_checkpoint["sizeInBytes"], root.location.size);
     assert_eq!(
         v2_checkpoint["modificationTime"],
-        checkpoint_info.file_meta.last_modified
+        root.location.last_modified
     );
     let sidecar_files = v2_checkpoint["sidecarFiles"].as_array().unwrap();
     assert_eq!(sidecar_files.len(), 2);
@@ -852,10 +893,7 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
         assert_eq!(sidecar_file.get("tags"), Some(&Value::Null));
         sidecar_bytes += sidecar_metadata.size;
     }
-    assert_eq!(
-        hint_json["sizeInBytes"],
-        checkpoint_info.file_meta.size + sidecar_bytes
-    );
+    assert_eq!(hint_json["sizeInBytes"], root.location.size + sidecar_bytes);
 
     // THEN: The hint groups actions by type and sorts transactions and domains by key.
     let non_file_actions = v2_checkpoint["nonFileActions"].as_array().unwrap();
@@ -925,10 +963,7 @@ async fn last_checkpoint_hint_omits_oversized_lists_independently(
 
     // WHEN: Each add batch produces one sidecar.
     let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
-    let checkpoint_spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: Some(1),
-    });
-    snapshot.checkpoint(&engine, Some(&checkpoint_spec))?;
+    write_uuid_sidecar_checkpoint(snapshot.create_checkpoint_writer(&engine)?, &engine)?;
 
     // THEN: Oversized fields disappear entirely while the totals still include every action.
     let hint_json = read_last_checkpoint_file(&store).await?;
@@ -947,19 +982,22 @@ async fn last_checkpoint_hint_omits_oversized_lists_independently(
         );
     }
 
-    // WHEN: A fresh snapshot selects the same classic root.
+    // WHEN: A fresh snapshot selects the same UUID root.
     let reloaded_snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
     let segment = reloaded_snapshot.log_segment();
 
-    // THEN: Discovery retains the hint, but replay cannot use its embedded actions.
-    let last_checkpoint_hint = segment.last_checkpoint_metadata.as_ref().unwrap();
+    // THEN: Replay accepts this UUID hint, including each list that fits.
+    let last_checkpoint_hint = segment.checkpoint_hint().unwrap();
     let v2_checkpoint = last_checkpoint_hint.v2_checkpoint.as_ref().unwrap();
     assert_eq!(v2_checkpoint.sidecar_files.is_some(), num_sidecars <= 30);
     assert_eq!(
         v2_checkpoint.non_file_actions.is_some(),
         num_non_file_actions <= 30
     );
-    assert!(segment.checkpoint_hint().is_none());
+    assert_eq!(
+        segment.checkpoint_hint_sidecars().is_some(),
+        num_sidecars <= 30
+    );
     Ok(())
 }
 
