@@ -832,7 +832,7 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
             None, /* last_updated */
         )));
     }
-    write_commit_to_store(&store, initial_actions, 0).await?;
+    write_commit_to_store(&store, initial_actions, 0 /* version */).await?;
     let latest_txn = SetTransaction::new("app".into(), 2, Some(123));
     let settings_domain = DomainMetadata::new("settings".into(), r#"{"key":"value"}"#.into());
     write_commit_to_store(
@@ -843,7 +843,7 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
             Action::Txn(latest_txn.clone()),
             create_remove_action("two.parquet"),
         ],
-        1,
+        1, /* version */
     )
     .await?;
     let snapshot = Snapshot::builder_for("memory:///").build(engine.as_ref())?;
@@ -919,7 +919,7 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
             .collect::<Vec<_>>(),
         ["alerts", "audit", "billing", "metrics", "settings"]
     );
-    // Only the latest transaction and settings survive. The retired domain is absent.
+    // The newer app transaction and settings domain replace their earlier versions.
     assert_eq!(transactions[1], json!({"txn": latest_txn}));
     assert_eq!(domains[4], json!({"domainMetadata": settings_domain}));
     let checkpoint_metadata = &non_file_actions[12]["checkpointMetadata"];
