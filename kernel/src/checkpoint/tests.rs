@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use serde_json::{Value, from_slice, json};
 use tempfile::tempdir;
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use test_utils::assert_result_error_with_message;
-use test_utils::{TestAction, actions_to_string, add_commit, delta_path_for_version};
+use test_utils::{
+    TestAction, actions_to_string, add_commit, assert_result_error_with_message,
+    delta_path_for_version,
+};
 use url::Url;
 
 use crate::action_reconciliation::{
@@ -29,7 +30,7 @@ use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::SyncEngine;
 use crate::engine::{CountingEngine, DelegatingEngine};
-use crate::last_checkpoint_hint::{LastCheckpointHint, LastCheckpointV2};
+use crate::last_checkpoint_hint::LastCheckpointV2;
 use crate::log_replay::HasSelectionVector;
 use crate::metrics::{CheckpointHintOutcome, MetricEvent};
 use crate::object_store::ObjectStoreExt as _;
@@ -800,7 +801,7 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
         1, /* file_actions_per_sidecar_hint */
         Default::default(),
     )?;
-    let last_checkpoint_hint = writer.write_last_checkpoint(
+    writer.write_last_checkpoint(
         &counting_engine,
         &checkpoint_info.last_checkpoint_stats,
         checkpoint_info.v2_checkpoint,
@@ -814,8 +815,6 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
         "only the three writes"
     );
     let hint_json = read_last_checkpoint_file(&store).await?;
-    let stored_hint: LastCheckpointHint = serde_json::from_value(hint_json.clone()).unwrap();
-    assert_eq!(Some(stored_hint), last_checkpoint_hint);
     assert_eq!(hint_json["version"], 1);
     assert_eq!(hint_json["size"], 9); // Five non-file actions, two file actions and two references.
     assert_eq!(hint_json["numOfAddFiles"], 1);
@@ -891,7 +890,7 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
 #[case::omit_sidecars(31, 30)]
 #[case::omit_actions(30, 31)]
 #[case::omit_both(31, 31)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn last_checkpoint_hint_omits_oversized_lists_independently(
     #[case] num_sidecars: usize,
     #[case] num_non_file_actions: usize,
@@ -944,11 +943,13 @@ async fn last_checkpoint_hint_omits_oversized_lists_independently(
         );
     }
 
-    // Reloading uses the totals but replay must still read the classic checkpoint root.
+    // WHEN: A fresh snapshot selects the same classic root.
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let reloaded_snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
     let segment = reloaded_snapshot.log_segment();
+
+    // THEN: The totals remain available, but replay must read the current root.
     let last_checkpoint_hint = segment.checkpoint_hint().unwrap();
     assert_eq!(last_checkpoint_hint.size, hint_json["size"]);
     assert_eq!(
@@ -976,20 +977,20 @@ fn last_checkpoint_hint_rejects_missing_root_actions() -> KernelResult<()> {
         string_array_to_engine_data(StringArray::from(vec!["{}"])),
         CHECKPOINT_ACTIONS_SCHEMA_V2.clone(),
     )?;
-    let error = LastCheckpointV2::collect_sidecars(Some(empty_row.as_ref())).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("missing sidecar path in checkpoint root")
-    );
+    let sidecars = LastCheckpointV2::collect_sidecars(Some(empty_row.as_ref()));
+    assert!(matches!(
+        sidecars.as_ref().unwrap_err().without_backtrace(),
+        KernelError::InternalError(_)
+    ));
+    assert_result_error_with_message(sidecars, "missing sidecar path in checkpoint root");
     let checkpoint_metadata = CheckpointMetadata::new(0, None /* tags */);
-    let error =
-        LastCheckpointV2::collect_non_file_actions(&[empty_row], &checkpoint_metadata).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("unrecognized non-file checkpoint action")
-    );
+    let non_file_actions =
+        LastCheckpointV2::collect_non_file_actions(&[empty_row], &checkpoint_metadata);
+    assert!(matches!(
+        non_file_actions.as_ref().unwrap_err().without_backtrace(),
+        KernelError::InternalError(_)
+    ));
+    assert_result_error_with_message(non_file_actions, "unrecognized non-file checkpoint action");
     Ok(())
 }
 
@@ -1463,19 +1464,6 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     let hint_path = Path::from("_delta_log/_last_checkpoint");
     let previous_hint = store.get(&hint_path).await.unwrap().bytes().await.unwrap();
     write_v1_checkpoint(&snapshot_v1, &engine, declarative)?;
-
-    // A skipped publication returns no hint for the older snapshot.
-    let writer = snapshot_v1.clone().create_checkpoint_writer(&engine)?;
-    let stats = LastCheckpointHintStats {
-        num_actions: 3,
-        size_in_bytes: 10,
-        num_of_add_files: 1,
-    };
-    assert!(
-        writer
-            .write_last_checkpoint(&engine, &stats, None /* v2_checkpoint */)?
-            .is_none()
-    );
 
     // THEN: the checkpoint exists and every byte of the newer hint is unchanged.
     assert_eq!(

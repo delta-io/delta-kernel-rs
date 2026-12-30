@@ -1274,6 +1274,7 @@ mod tests {
         #[case] filename: &str,
         #[case] drop_lists: bool,
     ) {
+        // GIVEN: A hint with both lists and a checkpoint at the same path.
         let root = create_log_path(&format!("memory:///_delta_log/{filename}"));
         let last_checkpoint_hint = LastCheckpointHint {
             version: 1,
@@ -1287,12 +1288,14 @@ mod tests {
             ..Default::default()
         };
         let other = create_log_path("memory:///_delta_log/00000000000000000002.checkpoint.parquet");
+        // WHEN: Discovery selects no checkpoint or a different checkpoint, keep the hint.
         for parts in [vec![], vec![other]] {
             let retained = last_checkpoint_hint
                 .clone()
                 .drop_classic_action_lists(&parts);
             assert_eq!(retained, last_checkpoint_hint);
         }
+        // THEN: Only a matching classic root causes both lists to be dropped.
         let retained = last_checkpoint_hint.drop_classic_action_lists(&[root]);
         let v2_checkpoint = retained.v2_checkpoint.unwrap();
         assert_eq!(v2_checkpoint.path, filename);

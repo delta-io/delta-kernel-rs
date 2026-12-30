@@ -508,17 +508,16 @@ impl CheckpointWriter {
         engine: &dyn Engine,
         last_checkpoint_stats: &LastCheckpointHintStats,
     ) -> KernelResult<()> {
-        self.write_last_checkpoint(engine, last_checkpoint_stats, None /* v2_checkpoint */)?;
-        Ok(())
+        self.write_last_checkpoint(engine, last_checkpoint_stats, None /* v2_checkpoint */)
     }
 
-    /// Returns the published hint, or `None` if a newer checkpoint was already observed.
+    /// Publishes the hint unless the snapshot already observed a newer checkpoint.
     pub(crate) fn write_last_checkpoint(
         self,
         engine: &dyn Engine,
         last_checkpoint_stats: &LastCheckpointHintStats,
         v2_checkpoint: Option<LastCheckpointV2>,
-    ) -> KernelResult<Option<LastCheckpointHint>> {
+    ) -> KernelResult<()> {
         // Skip writing `_last_checkpoint` if the existing hint already points to a newer
         // checkpoint, to avoid regressing the hint.
         let checkpoint_version = self.snapshot.version();
@@ -530,24 +529,24 @@ impl CheckpointWriter {
                 checkpoint_version,
                 "Skipping _last_checkpoint write: existing hint is newer than checkpoint"
             );
-            return Ok(None);
+            return Ok(());
         }
 
         let last_checkpoint_path = LastCheckpointHint::path(&self.snapshot.log_segment().log_root)?;
-        let last_checkpoint_hint = LastCheckpointHint::from_parts(
-            checkpoint_version,
-            last_checkpoint_stats.num_actions,
-            None, /* parts */
-            Some(last_checkpoint_stats.size_in_bytes),
-            Some(last_checkpoint_stats.num_of_add_files),
-            None, /* checkpoint_schema */
-            None, /* checksum */
-            None, /* tags */
-            v2_checkpoint,
-        )?;
-        // LAST_CHECKPOINT_SCHEMA has no `v2Checkpoint` field, so serialize the hint directly
-        // when it includes sidecar metadata. V1 and inline V2 keep the existing field set.
-        if last_checkpoint_hint.v2_checkpoint.is_some() {
+        // LAST_CHECKPOINT_SCHEMA has no `v2Checkpoint` field. Keep the existing JSON
+        // field set for V1 and inline V2 checkpoints.
+        if let Some(v2_checkpoint) = v2_checkpoint {
+            let last_checkpoint_hint = LastCheckpointHint::from_parts(
+                checkpoint_version,
+                last_checkpoint_stats.num_actions,
+                None, /* parts */
+                Some(last_checkpoint_stats.size_in_bytes),
+                Some(last_checkpoint_stats.num_of_add_files),
+                None, /* checkpoint_schema */
+                None, /* checksum */
+                None, /* tags */
+                Some(v2_checkpoint),
+            )?;
             let serialized_hint = serde_json::to_vec(&last_checkpoint_hint).map_err(|error| {
                 KernelError::checkpoint_write(format!(
                     "Failed to serialize _last_checkpoint: {error}"
@@ -574,7 +573,7 @@ impl CheckpointWriter {
                 true, /* overwrite */
             )?;
         }
-        Ok(Some(last_checkpoint_hint))
+        Ok(())
     }
 
     pub(crate) fn write_v2_checkpoint_with_sidecars(
@@ -812,8 +811,8 @@ impl CheckpointWriter {
             sidecar_sizes_sum,
             sidecar_schema_tag(&sidecar_file_schema)?,
         )?;
-        // Oversized lists are optional. A malformed row in the root we are about to write
-        // is a checkpoint error, so propagate failures while decoding these batches.
+        // Omit oversized lists. If a reconciled row cannot be decoded, propagate the
+        // error before writing the checkpoint root.
         let non_file_actions = LastCheckpointV2::collect_non_file_actions(
             &non_file_action_batches,
             &checkpoint_metadata,

@@ -467,9 +467,9 @@ impl LogSegment {
         self.last_checkpoint_metadata.as_ref().map(|m| m.version)
     }
 
-    /// Returns the retained hint when its version and filename match the selected checkpoint.
-    /// For classic V2 hints, the root size and modification time must also match. The segment
-    /// drops both action lists via `LastCheckpointHint::drop_classic_action_lists`.
+    /// Returns the retained hint when it describes the selected checkpoint.
+    /// V2 hints must match the filename. For classic V2 hints, the root size and
+    /// modification time must also match. Replay reads the current classic root.
     #[internal_api]
     pub(crate) fn checkpoint_hint(&self) -> Option<&LastCheckpointHint> {
         self.checkpoint_version?;
