@@ -335,7 +335,6 @@ fn try_finalize_checkpoint(
         metadata.size,
         0, /* num_sidecars */
     )?;
-    assert!(last_checkpoint_stats.hint.is_none());
     writer.finalize(engine, &last_checkpoint_stats)
 }
 
@@ -794,14 +793,18 @@ async fn sidecar_hint_matches_written_checkpoint() -> Result<()> {
         1, /* file_actions_per_sidecar_hint */
         Default::default(),
     )?;
-    writer.finalize(&counted, &info.last_checkpoint_stats)?;
+    let hint = writer.finalize_with_v2_checkpoint(
+        &counted,
+        &info.last_checkpoint_stats,
+        info.v2_checkpoint,
+    )?;
 
     // THEN: The only storage calls are the three verification heads and the hint put.
     assert_eq!(counted.storage.op_count(), 4);
     assert_eq!(counted.parquet.op_count(), 3, "only the three writes");
     let json = read_last_checkpoint_file(&store).await?;
     let published: LastCheckpointHint = serde_json::from_value(json.clone()).unwrap();
-    assert_eq!(Some(published), info.last_checkpoint_stats.hint);
+    assert_eq!(Some(published), hint);
     assert_eq!(json["version"], 1);
     assert_eq!(json["size"], 9); // Five non-file actions, two file actions and two references.
     assert_eq!(json["numOfAddFiles"], 1);
@@ -891,7 +894,7 @@ async fn sidecar_hint_omits_oversized_lists_independently(
         1, /* file_actions_per_sidecar_hint */
         Default::default(),
     )?;
-    writer.finalize(&engine, &info.last_checkpoint_stats)?;
+    writer.finalize_with_v2_checkpoint(&engine, &info.last_checkpoint_stats, info.v2_checkpoint)?;
 
     // THEN: Oversized fields disappear entirely while the totals still include every action.
     let json = read_last_checkpoint_file(&store).await?;

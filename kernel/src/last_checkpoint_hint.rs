@@ -18,7 +18,6 @@ use crate::actions::{
     CheckpointMetadata, DOMAIN_METADATA_FIELD, DomainMetadata, METADATA_FIELD, Metadata,
     PROTOCOL_FIELD, Protocol, SET_TRANSACTION_FIELD, SetTransaction, Sidecar,
 };
-use crate::checkpoint::WrittenCheckpointInfo;
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::metrics::events::LAST_CHECKPOINT_READ_SPAN;
 use crate::metrics::{LastCheckpointReadOutcome, SnapshotLoadMetricContext};
@@ -278,33 +277,6 @@ impl LastCheckpointHint {
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn v2_checkpoint(&self) -> Option<&LastCheckpointV2> {
         self.v2_checkpoint.as_ref()
-    }
-
-    pub(crate) fn from_v2_checkpoint(
-        info: &WrittenCheckpointInfo,
-        root: ParsedLogPath<Url>,
-        sidecar_files: Option<Vec<Sidecar>>,
-        non_file_actions: Option<Vec<HintAction>>,
-    ) -> KernelResult<Self> {
-        let stats = &info.last_checkpoint_stats;
-        let v2 = LastCheckpointV2::from_parts(
-            root.filename,
-            Some(info.file_meta.size_as_i64()?),
-            Some(info.file_meta.last_modified),
-            sidecar_files,
-            non_file_actions,
-        );
-        Self::from_parts(
-            root.version,
-            stats.num_actions,
-            None, /* parts */
-            Some(stats.size_in_bytes),
-            Some(stats.num_of_add_files),
-            None, /* checkpoint_schema */
-            None, /* checksum */
-            None, /* tags */
-            Some(v2),
-        )
     }
 
     pub(crate) fn collect_sidecars(
