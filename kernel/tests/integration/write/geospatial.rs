@@ -3,6 +3,7 @@
 //! The default engine cannot write geospatial Parquet data, so add-file metadata is staged
 //! directly.
 
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::schema::{
     DataType, EdgeInterpolationAlgorithm, GeographyType, GeometryType, schema_ref,
@@ -51,7 +52,7 @@ async fn test_write_and_checkpoint_on_geospatial_table(
     let snapshot = helper
         .commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?
         .unwrap_post_commit_snapshot();
-    snapshot.checkpoint(engine.as_ref(), None)?;
+    snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
 
     let table_url = snapshot.table_root().clone();
     let reloaded = Snapshot::builder_for(table_url).build(engine.as_ref())?;

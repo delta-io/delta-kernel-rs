@@ -172,7 +172,7 @@ snapshot:
 // whether a checkpoint was written or one already existed, and the second is
 // the snapshot with the updated log segment.
 let (_checkpoint_result, _post_checkpoint_snapshot) =
-    published_snapshot.checkpoint(&engine)?;
+    published_snapshot.checkpoint(&engine, &delta_kernel::checkpoint::CheckpointSpec::default())?;
 ```
 
 > [!NOTE]

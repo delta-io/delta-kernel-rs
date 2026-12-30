@@ -1,8 +1,8 @@
 # Checkpointing
 
-To compact a Delta table's transaction log into a single Parquet file, you write a
-**checkpoint**. A checkpoint allows readers to skip old JSON commit files and start from
-the checkpoint instead, which speeds up table discovery for tables with many commits.
+A **checkpoint** records the state of a Delta table at a specific version. Readers can
+start there and skip earlier JSON commits. V1 stores the state in a single Parquet file.
+V2 can move file actions into separate Parquet files called **sidecars**.
 
 ## When to checkpoint
 
@@ -22,13 +22,14 @@ The easiest way to write a checkpoint is the convenience method on `Snapshot`:
 # use std::sync::Arc;
 # use delta_kernel_default_engine::DefaultEngine;
 # use delta_kernel_default_engine::storage::store_from_url;
+use delta_kernel::checkpoint::CheckpointSpec;
 # use delta_kernel::snapshot::CheckpointWriteResult;
 # use delta_kernel::Snapshot;
 # fn main() -> delta_kernel::Result<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let engine = DefaultEngine::builder(store_from_url(&url)?).build();
 let snapshot = Snapshot::builder_for(url).build(&engine)?;
-let (result, new_snapshot) = snapshot.checkpoint(&engine, None)?;
+let (result, new_snapshot) = snapshot.checkpoint(&engine, &CheckpointSpec::default())?;
 match result {
     CheckpointWriteResult::Written => println!("Checkpoint written"),
     CheckpointWriteResult::AlreadyExists => println!("Checkpoint already exists"),
@@ -41,8 +42,36 @@ match result {
 `delta_kernel::Result<(CheckpointWriteResult, SnapshotRef)>`. The returned `SnapshotRef` reflects
 the new checkpoint when `Written`, or the original snapshot when `AlreadyExists`.
 
-This method handles everything in one call: reads the log, reconciles actions, writes the
-checkpoint Parquet file, and updates the `_last_checkpoint` hint file.
+Kernel reads the log, reconciles actions, writes the checkpoint, and updates the
+`_last_checkpoint` hint unless the snapshot already observed a newer hint.
+
+### Choosing the format
+
+`CheckpointSpec::default()` follows the table policy and stores file actions inline.
+Kernel writes V2 when the table supports the `v2Checkpoint` feature and sets
+`delta.checkpointPolicy` to `v2`. A classic or unset policy selects V1 even when the
+table supports V2.
+
+Pass `&CheckpointSpec::V1` to write V1 on a V2 table. This leaves the policy unchanged
+for future writes. When migrating a caller that previously passed `None`, check the
+policy on V2-capable tables. The old default selected V2 on feature support alone.
+
+To split file actions into sidecars when the policy selects V2, pass
+`V2CheckpointOptions::with_sidecars(None)`. The default target is 50,000 actions
+per sidecar. A batch can take the file over that target. V1 ignores the sidecar options.
+
+```rust,no_run
+# extern crate delta_kernel;
+# use delta_kernel::{Engine, Result};
+# use delta_kernel::snapshot::SnapshotRef;
+use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointOptions};
+# fn write(snapshot: &SnapshotRef, engine: &dyn Engine) -> Result<()> {
+let options = V2CheckpointOptions::with_sidecars(None);
+let spec = CheckpointSpec::UseCheckpointPolicy(options);
+let (result, updated_snapshot) = snapshot.checkpoint(engine, &spec)?;
+# Ok(())
+# }
+```
 
 > [!NOTE]
 > `checkpoint()` calls `ParquetHandler::write_parquet_file` to write the checkpoint and
@@ -61,7 +90,7 @@ let committed = match txn.commit(&engine, &FileSystemCommitter)? {
 };
 
 if let Some(snapshot) = committed.post_commit_snapshot() {
-    let (_result, _new_snapshot) = snapshot.clone().checkpoint(&engine, None)?;
+    snapshot.checkpoint(&engine, &CheckpointSpec::default())?;
 }
 ```
 
@@ -115,17 +144,11 @@ an error if the iterator has not been exhausted. Because `finalize()` reads the 
 counts from the stats struct rather than from the iterator, you build the stats first and
 then pass them to `finalize()`.
 
-## Checkpoint format
+### Format selection for custom writers
 
-Kernel automatically selects the checkpoint format based on table features:
-
-| Table feature | Checkpoint format |
-|---------------|-------------------|
-| No `v2Checkpoints` | Classic V1 single-file checkpoint |
-| `v2Checkpoints` enabled | Classic-named V2 checkpoint (with `CheckpointMetadata` action) |
-
-You do not need to manage this yourself. `CheckpointWriter` handles format selection and
-includes the appropriate actions.
+`create_checkpoint_writer` chooses V2 whenever the table supports `v2Checkpoint`.
+Otherwise it writes V1. Use `Snapshot::checkpoint` to follow `delta.checkpointPolicy`
+or request sidecars.
 
 ## Deciding when to checkpoint
 
@@ -162,7 +185,7 @@ let interval = committed
 
 if stats.commits_since_checkpoint >= interval {
     if let Some(snapshot) = committed.post_commit_snapshot() {
-        let (_result, _new_snapshot) = snapshot.clone().checkpoint(&engine, None)?;
+        snapshot.checkpoint(&engine, &CheckpointSpec::default())?;
     }
 }
 ```

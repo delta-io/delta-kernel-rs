@@ -766,7 +766,7 @@ async fn write_file_skipping_table<M: TransactionTestHelper>(
     let mut snapshot =
         write_batch_to_table(helper, &snapshot, engine.as_ref(), batch, HashMap::new()).await?;
     if let Some(spec) = checkpoint {
-        snapshot.checkpoint(engine.as_ref(), Some(&spec))?;
+        snapshot.checkpoint(engine.as_ref(), &spec)?;
         snapshot = Snapshot::builder_for(snapshot.table_root().clone()).build(engine.as_ref())?;
     }
     Ok((tmp_dir, engine, snapshot))

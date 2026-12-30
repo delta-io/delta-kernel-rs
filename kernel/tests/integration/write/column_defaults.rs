@@ -8,6 +8,7 @@ use std::sync::Arc;
 use delta_kernel::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use delta_kernel::arrow::array::{ArrayRef, Int32Array, Int64Array, StringArray};
 use delta_kernel::arrow::record_batch::RecordBatch;
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::{TryFromArrow as _, TryIntoArrow as _};
 use delta_kernel::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
@@ -993,7 +994,7 @@ async fn test_column_default_round_trips_with_column_mapping_and_checkpoint(
     );
 
     let checkpoint_version = post_commit_snapshot.version();
-    post_commit_snapshot.checkpoint(engine.as_ref(), None)?;
+    post_commit_snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
     let checkpoint_path =
         load_existing_single_file_checkpoint_path(&table_path, checkpoint_version);
     let checkpoint_reader =

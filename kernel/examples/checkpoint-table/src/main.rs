@@ -4,6 +4,7 @@ use std::sync::Arc;
 use clap::Parser;
 use common::{LocationArgs, ParseWithExamples};
 use delta_kernel::arrow::array::RecordBatch;
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::engine::arrow_data::EngineDataArrowExt;
 use delta_kernel::parquet::arrow::AsyncArrowWriter;
 use delta_kernel::parquet::arrow::async_writer::AsyncFileWriter;
@@ -75,7 +76,7 @@ async fn try_main() -> delta_kernel::Result<()> {
     let snapshot = Snapshot::builder_for(url).build(&engine)?;
 
     if cli.unsafe_i_know_what_im_doing {
-        snapshot.checkpoint(&engine, None)?;
+        snapshot.checkpoint(&engine, &CheckpointSpec::default())?;
         println!("Table checkpointed");
     } else {
         // first we create a checkpoint writer

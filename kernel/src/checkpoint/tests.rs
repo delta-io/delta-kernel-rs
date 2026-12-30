@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ use crate::arrow::array::{
 use crate::arrow::datatypes::{DataType, Field, Schema};
 use crate::checkpoint::{
     CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointSpec, CheckpointWriter, LastCheckpointHintStats,
-    V2CheckpointConfig, create_last_checkpoint_data,
+    SelectedCheckpointType, V2CheckpointNaming, V2CheckpointOptions, create_last_checkpoint_data,
 };
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
@@ -90,7 +91,7 @@ fn write_v1_checkpoint(
     }
     #[cfg(not(feature = "declarative-plans"))]
     let _ = declarative;
-    snapshot.checkpoint(engine, None)?;
+    snapshot.checkpoint(engine, &CheckpointSpec::default())?;
     Ok(())
 }
 
@@ -318,6 +319,13 @@ fn create_metadata_action_with_config(configuration: HashMap<String, String>) ->
 /// Create a Metadata action with no configuration.
 pub(super) fn create_metadata_action() -> Action {
     create_metadata_action_with_config(HashMap::new())
+}
+
+fn create_v2_checkpoint_metadata_action() -> Action {
+    create_metadata_action_with_config(HashMap::from([(
+        "delta.checkpointPolicy".into(),
+        "v2".into(),
+    )]))
 }
 
 fn try_finalize_checkpoint(
@@ -760,7 +768,7 @@ async fn classic_sidecar_checkpoint_keeps_flat_hint_totals() -> Result<()> {
         &store,
         vec![
             protocol,
-            create_metadata_action(),
+            create_v2_checkpoint_metadata_action(),
             create_add_action("a.parquet"),
         ],
         0, /* version */
@@ -768,10 +776,8 @@ async fn classic_sidecar_checkpoint_keeps_flat_hint_totals() -> Result<()> {
     .await?;
     // WHEN: The public writer creates a classic root and one sidecar.
     let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
-    let spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: None,
-    });
-    snapshot.checkpoint(&engine, Some(&spec))?;
+    let spec = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(None));
+    snapshot.checkpoint(&engine, &spec)?;
 
     // THEN: The flat hint matches the root and retains all five actions after reload.
     let hint_json = read_last_checkpoint_file(&store).await?;
@@ -783,34 +789,20 @@ async fn classic_sidecar_checkpoint_keeps_flat_hint_totals() -> Result<()> {
     Ok(())
 }
 
-fn write_uuid_sidecar_checkpoint(
-    writer: CheckpointWriter,
-    engine: &dyn Engine,
-) -> KernelResult<FileMeta> {
-    let root = crate::path::ParsedLogPath::new_uuid_parquet_checkpoint(
-        writer.snapshot.table_root(),
-        writer.snapshot.version(),
-    )?;
-    let info = writer.write_sidecar_checkpoint_at(
-        engine,
-        1, /* file_actions_per_sidecar_hint */
-        Default::default(),
-        root,
-    )?;
-    writer.write_last_checkpoint(engine, &info.last_checkpoint_stats, info.v2_checkpoint)?;
-    Ok(info.file_meta)
+fn uuid_sidecar_spec() -> CheckpointSpec {
+    CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions {
+        naming: V2CheckpointNaming::UuidParquet,
+        ..V2CheckpointOptions::with_sidecars(NonZeroUsize::new(1))
+    })
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> {
     // GIVEN: Unsorted transactions and domains, followed by updates and a removal.
     let (store, log_root) = new_in_memory_store();
     let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
     let protocol = Protocol::try_new_modern(["v2Checkpoint"], ["v2Checkpoint", "domainMetadata"])?;
-    let metadata = create_metadata_action_with_config(HashMap::from([(
-        "delta.checkpointPolicy".into(),
-        "v2".into(),
-    )]));
+    let metadata = create_v2_checkpoint_metadata_action();
     let expected_metadata = json!(metadata);
     let mut initial_actions = vec![
         Action::Protocol(protocol.clone()),
@@ -847,11 +839,10 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
     )
     .await?;
     let snapshot = Snapshot::builder_for("memory:///").build(engine.as_ref())?;
-    let writer = snapshot.create_checkpoint_writer(engine.as_ref())?;
 
     // WHEN: The writer splits the two commits into separate sidecars and publishes its hint.
     let counting_engine = CountingEngine::new(engine.clone());
-    let root_file = write_uuid_sidecar_checkpoint(writer, &counting_engine)?;
+    let (_, checkpointed_snapshot) = snapshot.checkpoint(&counting_engine, &uuid_sidecar_spec())?;
 
     // THEN: The only storage calls are the three verification heads and the hint put.
     assert_eq!(counting_engine.storage.op_count(), 4);
@@ -871,7 +862,7 @@ async fn last_checkpoint_hint_matches_written_root_and_sidecars() -> Result<()> 
     }
 
     let v2_checkpoint = &hint_json["v2Checkpoint"];
-    let root = crate::path::ParsedLogPath::new(root_file).unwrap();
+    let root = &checkpointed_snapshot.log_segment().listed.checkpoint_parts[0];
     assert_eq!(root.file_type, crate::path::LogPathFileType::UuidCheckpoint);
     assert_eq!(v2_checkpoint["path"], root.filename);
     assert_eq!(v2_checkpoint["sizeInBytes"], root.location.size);
@@ -957,7 +948,7 @@ async fn last_checkpoint_hint_omits_oversized_lists_independently(
     let engine = SyncEngine::new_with_store(store.clone());
     let mut initial_actions = vec![
         create_v2_checkpoint_protocol_action(),
-        create_metadata_action(),
+        create_v2_checkpoint_metadata_action(),
     ];
     for app_id in 0..num_non_file_actions - 3 {
         initial_actions.push(Action::Txn(SetTransaction::new(
@@ -978,7 +969,7 @@ async fn last_checkpoint_hint_omits_oversized_lists_independently(
 
     // WHEN: Each add batch produces one sidecar.
     let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
-    write_uuid_sidecar_checkpoint(snapshot.create_checkpoint_writer(&engine)?, &engine)?;
+    snapshot.checkpoint(&engine, &uuid_sidecar_spec())?;
 
     // THEN: Oversized fields disappear entirely while the totals still include every action.
     let hint_json = read_last_checkpoint_file(&store).await?;
@@ -1122,7 +1113,7 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
         &store,
         vec![
             create_v2_checkpoint_protocol_action(),
-            create_metadata_action(),
+            create_v2_checkpoint_metadata_action(),
         ],
         0, /* version */
     )
@@ -1145,12 +1136,12 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
             .is_none()
     );
     assert_eq!(counting_engine.storage.op_count(), 0);
-    let checkpoint_spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: Some(1),
-    });
+    let checkpoint_spec = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(
+        NonZeroUsize::new(1),
+    ));
 
     // WHEN: The writer publishes the checkpoint and returns a snapshot.
-    let (_, checkpointed_snapshot) = snapshot.checkpoint(&engine, Some(&checkpoint_spec))?;
+    let (_, checkpointed_snapshot) = snapshot.checkpoint(&engine, &checkpoint_spec)?;
 
     // THEN: Reading the published hint takes one storage operation and no Parquet reads.
     let last_checkpoint_hint = checkpointed_snapshot
@@ -1234,7 +1225,7 @@ async fn last_checkpoint_hint_tracks_the_selected_sidecar_checkpoint(
 
     // THEN: The same hint remains available until the next checkpoint replaces it.
     let (_, next_checkpointed_snapshot) =
-        snapshot_after_commit.checkpoint(&engine, Some(&checkpoint_spec))?;
+        snapshot_after_commit.checkpoint(&engine, &checkpoint_spec)?;
     let next_checkpoint_hint = next_checkpointed_snapshot
         .reader()
         .get_last_checkpoint_hint(&engine)?
@@ -1280,7 +1271,7 @@ async fn missing_or_invalid_hint_after_snapshot_load() -> Result<()> {
     )
     .await?;
     let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
-    snapshot.checkpoint(&engine, Some(&CheckpointSpec::V1))?;
+    snapshot.checkpoint(&engine, &CheckpointSpec::V1)?;
     let loaded = Snapshot::builder_for("memory:///").build(&engine)?;
     let reader = loaded.reader();
     assert!(reader.get_last_checkpoint_hint(&engine)?.is_some());
@@ -1314,21 +1305,22 @@ async fn inline_checkpoint_hint_keeps_only_published_totals(
             2, /* min_writer_version */
         )?)
     };
+    let metadata = if use_v2 {
+        create_v2_checkpoint_metadata_action()
+    } else {
+        create_metadata_action()
+    };
     write_commit_to_store(
         &store,
-        vec![protocol, create_metadata_action(), create_add_action("A")],
+        vec![protocol, metadata, create_add_action("A")],
         0, /* version */
     )
     .await?;
     let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
-    let checkpoint_spec = if use_v2 {
-        CheckpointSpec::V2(V2CheckpointConfig::NoSidecar)
-    } else {
-        CheckpointSpec::V1
-    };
+    let checkpoint_spec = CheckpointSpec::default();
 
     // WHEN: The writer publishes the checkpoint and returns a snapshot.
-    let (_, checkpointed_snapshot) = snapshot.checkpoint(&engine, Some(&checkpoint_spec))?;
+    let (_, checkpointed_snapshot) = snapshot.checkpoint(&engine, &checkpoint_spec)?;
 
     // THEN: The inline hint has totals but no sidecar or Remove statistics.
     let last_checkpoint_hint = checkpointed_snapshot
@@ -1345,6 +1337,70 @@ async fn inline_checkpoint_hint_keeps_only_published_totals(
             .reader()
             .get_last_checkpoint_hint(&engine)?,
         Some(last_checkpoint_hint)
+    );
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::no_feature(true, Some("v2"), false, SelectedCheckpointType::V1)]
+#[case::unset(true, None, true, SelectedCheckpointType::V1)]
+#[case::classic(true, Some("classic"), true, SelectedCheckpointType::V1)]
+#[case::v2_inline(false, Some("v2"), true, SelectedCheckpointType::V2)]
+#[case::v2_sidecars(true, Some("v2"), true, SelectedCheckpointType::V2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_policy_selects_the_stored_format(
+    #[case] request_sidecars: bool,
+    #[case] policy: Option<&str>,
+    #[case] supports_v2: bool,
+    #[case] expected: SelectedCheckpointType,
+) -> Result<()> {
+    // GIVEN: Protocol support and the configured policy can differ.
+    let (store, _) = new_in_memory_store();
+    let engine = SyncEngine::new_with_store(store.clone());
+    let protocol = if supports_v2 {
+        create_v2_checkpoint_protocol_action()
+    } else {
+        Action::Protocol(Protocol::try_new_legacy(
+            1, /* min_reader_version */
+            2, /* min_writer_version */
+        )?)
+    };
+    let mut configuration = HashMap::new();
+    if let Some(policy) = policy {
+        configuration.insert("delta.checkpointPolicy".into(), policy.into());
+    }
+    write_commit_to_store(
+        &store,
+        vec![
+            protocol,
+            create_metadata_action_with_config(configuration),
+            create_add_action("a.parquet"),
+        ],
+        0, /* version */
+    )
+    .await?;
+    let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
+
+    // WHEN: The caller requests UUID naming and delegates format selection to the table.
+    let spec = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions {
+        naming: V2CheckpointNaming::UuidParquet,
+        sidecars: request_sidecars.then(Default::default),
+    });
+    let (_, checkpointed) = snapshot.checkpoint(&engine, &spec)?;
+
+    // THEN: The returned type and stored action count agree on the layout. Every root has
+    // protocol and metadata. V2 adds checkpointMetadata and sidecar output adds a reference.
+    assert_eq!(checkpointed.known_checkpoint_type(), Some(expected));
+    let expected_actions = match expected {
+        SelectedCheckpointType::V1 => 3,
+        SelectedCheckpointType::V2 if request_sidecars => 5,
+        SelectedCheckpointType::V2 => 4,
+    };
+    let hint_json = read_last_checkpoint_file(&store).await?;
+    assert_eq!(hint_json["size"], expected_actions);
+    assert_eq!(
+        hint_json.get("v2Checkpoint").is_some(),
+        request_sidecars && expected == SelectedCheckpointType::V2
     );
     Ok(())
 }
@@ -1406,11 +1462,11 @@ async fn test_no_checkpoint_on_unpublished_snapshot() -> Result<()> {
 #[tokio::test]
 async fn test_no_standalone_checkpoint_on_adaptive_metadata_table(
     #[values(
-        None,
-        Some(CheckpointSpec::V1),
-        Some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar))
+        CheckpointSpec::V1,
+        CheckpointSpec::default(),
+        CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(None))
     )]
-    spec: Option<CheckpointSpec>,
+    spec: CheckpointSpec,
 ) -> Result<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
@@ -1429,7 +1485,7 @@ async fn test_no_standalone_checkpoint_on_adaptive_metadata_table(
     let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
     let message =
         "Standalone checkpoints are not yet supported for tables with adaptiveMetadata enabled";
-    assert_result_error_with_message(snapshot.checkpoint(&engine, spec.as_ref()), message);
+    assert_result_error_with_message(snapshot.checkpoint(&engine, &spec), message);
     assert_result_error_with_message(snapshot.create_checkpoint_writer(&engine), message);
     Ok(())
 }
@@ -1616,7 +1672,7 @@ async fn test_checkpoint_preserves_domain_metadata() -> Result<()> {
     assert_eq!(domain_value, Some("bar2".to_string()));
 
     // Trigger checkpoint
-    snapshot.checkpoint(&engine, None)?;
+    snapshot.checkpoint(&engine, &CheckpointSpec::default())?;
 
     // ===== Case 2: Verify domain metadata is preserved *after* checkpoint =====
     let snapshot = Snapshot::builder_for(table_url)
@@ -1701,7 +1757,7 @@ async fn test_checkpoint_excludes_tombstoned_domain_metadata() -> Result<()> {
     assert_eq!(snapshot.reader().get_domain_metadata("foo", &engine)?, None);
 
     // ===== Write checkpoint =====
-    snapshot.checkpoint(&engine, None)?;
+    snapshot.checkpoint(&engine, &CheckpointSpec::default())?;
 
     // ===== Verify tombstoned domain is NOT present after loading from checkpoint =====
     let snapshot = Snapshot::builder_for(table_url)
@@ -1782,7 +1838,8 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     if declarative {
         write_v1_checkpoint(&snapshot_v1, &engine, declarative)?;
     } else {
-        let (_, historical_snapshot) = snapshot_v1.checkpoint(&engine, None /* spec */)?;
+        let (_, historical_snapshot) =
+            snapshot_v1.checkpoint(&engine, &CheckpointSpec::default())?;
         assert_eq!(
             historical_snapshot.log_segment().last_checkpoint_version(),
             Some(2)
@@ -1941,7 +1998,7 @@ async fn test_stats_config_round_trip(
 
     // Write checkpoint 1 to parquet with (json1, struct1) settings
     let snapshot1 = Snapshot::builder_for(table_root.clone()).build(&engine)?;
-    snapshot1.checkpoint(&engine, None)?;
+    snapshot1.checkpoint(&engine, &CheckpointSpec::default())?;
 
     // Commit 2: update metadata with new settings
     write_commit_to_store(
@@ -2012,7 +2069,7 @@ async fn test_stats_config_round_trip_partitioned(
 
     // Write checkpoint 1 with (json1, struct1) settings
     let snapshot1 = Snapshot::builder_for(table_root.clone()).build(&engine)?;
-    snapshot1.checkpoint(&engine, None)?;
+    snapshot1.checkpoint(&engine, &CheckpointSpec::default())?;
 
     // Commit 2: update metadata with new settings
     write_commit_to_store(
@@ -2118,7 +2175,7 @@ async fn test_checkpoint_with_varchar_metadata_on_field() -> Result<()> {
     let table_root = Url::parse("memory:///").map_err(KernelError::from)?;
     Snapshot::builder_for(table_root.clone())
         .build(&engine)?
-        .checkpoint(&engine, None)?;
+        .checkpoint(&engine, &CheckpointSpec::default())?;
 
     // Version 1: new metadata WITH __CHAR_VARCHAR_TYPE_STRING on the "name" field
     let schema_v1 = schema_ref! {
@@ -2142,7 +2199,7 @@ async fn test_checkpoint_with_varchar_metadata_on_field() -> Result<()> {
     // doesn't see a mismatch
     Snapshot::builder_for(table_root)
         .build(&engine)?
-        .checkpoint(&engine, None)?;
+        .checkpoint(&engine, &CheckpointSpec::default())?;
 
     Ok(())
 }

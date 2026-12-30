@@ -226,7 +226,7 @@ mod tests {
     use crate::action_reconciliation::log_replay::ActionReconciliationProcessor;
     use crate::actions::{Metadata, Protocol};
     use crate::arrow::array::StringArray;
-    use crate::checkpoint::{CHECKPOINT_ACTIONS_SCHEMA_V1, CheckpointWriter};
+    use crate::checkpoint::{CHECKPOINT_ACTIONS_SCHEMA_V1, CheckpointWriter, V2CheckpointNaming};
     use crate::engine::arrow_utils::to_json_bytes;
     use crate::engine::sync::SyncEngine;
     use crate::engine_data::FilteredEngineData;
@@ -408,7 +408,12 @@ mod tests {
             let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
             let writer = checkpoint_writer(snapshot, &engine)?;
             let written = if sidecars {
-                writer.write_v2_checkpoint_with_sidecars(&engine, 1, Default::default())?
+                writer.write_v2_checkpoint_with_sidecars(
+                    &engine,
+                    1,
+                    V2CheckpointNaming::Classic,
+                    Default::default(),
+                )?
             } else {
                 writer.write_checkpoint_without_sidecars(&engine, Default::default())?
             };
@@ -873,7 +878,10 @@ mod tests {
         snapshot: SnapshotRef,
         engine: &dyn Engine,
     ) -> KernelResult<CheckpointWriter> {
-        let schema_context = CheckpointWriter::checkpoint_schema_context(&snapshot, engine)?;
+        let is_v2 = snapshot
+            .table_configuration()
+            .is_feature_supported(&crate::table_features::TableFeature::V2Checkpoint);
+        let schema_context = CheckpointWriter::checkpoint_schema_context(&snapshot, engine, is_v2)?;
         let read_schema = build_checkpoint_read_schema(
             &schema_context.checkpoint_base_schema,
             &schema_context.stats_schema,

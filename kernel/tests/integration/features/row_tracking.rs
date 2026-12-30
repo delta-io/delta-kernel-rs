@@ -7,6 +7,7 @@ use delta_kernel::arrow::datatypes::{
     DataType as ArrowDataType, Field, Int32Type, Int64Type, Schema as ArrowSchema,
 };
 use delta_kernel::arrow::record_batch::RecordBatch;
+use delta_kernel::checkpoint::CheckpointSpec;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
@@ -1579,7 +1580,7 @@ async fn test_read_row_tracking_values_after_checkpoint(
     // deadlock that occurs with TokioBackgroundExecutor during checkpoint's lazy I/O.
     let mt_engine = create_default_engine_mt_executor(&table_url)?;
     let snapshot = Snapshot::builder_for(table_url.clone()).build(mt_engine.as_ref())?;
-    snapshot.checkpoint(mt_engine.as_ref(), None)?;
+    snapshot.checkpoint(mt_engine.as_ref(), &CheckpointSpec::default())?;
 
     // Fresh snapshot loaded from the checkpoint must return the same row IDs.
     let fresh_snapshot = Snapshot::builder_for(table_url.clone()).build(mt_engine.as_ref())?;

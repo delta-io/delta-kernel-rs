@@ -10,7 +10,9 @@ use delta_kernel::arrow::array::{
 use delta_kernel::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
 };
-use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+#[cfg(feature = "internal-api")]
+use delta_kernel::checkpoint::LegacyCheckpointSpec;
+use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointNaming, V2CheckpointOptions};
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryFromKernel;
 use delta_kernel::expressions::Scalar;
@@ -272,7 +274,7 @@ async fn test_v2_checkpoint_parquet_write(
     let schema = schema_ref! { nullable "value": INTEGER };
     let txn = helper.build_txn(
         create_table(&table_path, schema.clone(), "Test/1.0", true)
-            .with_table_properties([("delta.feature.v2Checkpoint", "supported")]),
+            .with_table_properties([("delta.checkpointPolicy", "v2")]),
         engine.as_ref(),
     )?;
     let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
@@ -297,7 +299,7 @@ async fn test_v2_checkpoint_parquet_write(
 
     // This writes to parquet — will fail if the checkpointMetadata batch has a different
     // schema than the action batches.
-    snapshot.checkpoint(engine.as_ref(), None)?;
+    snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
 
     let ckpt_file = load_existing_single_file_checkpoint_path(&table_path, snapshot.version());
     let ckpt_batch = read_parquet_file(&ckpt_file);
@@ -367,10 +369,10 @@ async fn test_v2_checkpoint_with_sidecars(
     let version = snapshot.version() as i64;
 
     // === Step 2: Write V2 checkpoint with sidecars (hint=2 splits actions across sidecars) ===
-    let checkpoint_spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: Some(2),
-    });
-    snapshot.checkpoint(engine.as_ref(), Some(&checkpoint_spec))?;
+    let checkpoint_spec = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(
+        std::num::NonZeroUsize::new(2),
+    ));
+    snapshot.checkpoint(engine.as_ref(), &checkpoint_spec)?;
 
     // === Step 3: Add post-checkpoint commits (insert + domain metadata update) ===
     let info_field = Arc::new(ArrowField::new("name", ArrowDataType::Utf8, true));
@@ -633,10 +635,10 @@ async fn test_v2_checkpoint_partition_values_parsed_and_stats(
         create_partitioned_stats_table(&helper, &table_path, &table_url, &engine).await?;
 
     // Write V2 checkpoint with sidecars at version 2
-    let checkpoint_spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: Some(1),
-    });
-    snapshot2.checkpoint(engine.as_ref(), Some(&checkpoint_spec))?;
+    let checkpoint_spec = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(
+        std::num::NonZeroUsize::new(1),
+    ));
+    snapshot2.checkpoint(engine.as_ref(), &checkpoint_spec)?;
 
     // === Validate sidecar structure ===
     let sidecars_dir = std::path::Path::new(&table_path).join("_delta_log/_sidecars");
@@ -811,26 +813,26 @@ async fn test_v2_checkpoint_partition_values_parsed_and_stats(
     Ok(())
 }
 
-/// Parameterized negative tests for writing v2 checkpoint with sidecars.
+#[cfg(feature = "internal-api")]
 #[apply(test_all_txn_modes)]
 #[case::v2_spec_requires_v2checkpoint_feature(
     false,
-    CheckpointSpec::V2(V2CheckpointConfig::NoSidecar),
+    LegacyCheckpointSpec::V2NoSidecar,
     "v2Checkpoint"
 )]
-#[case::v1_rejected_on_v2_table(true, CheckpointSpec::V1, "V1")]
+#[case::v1_rejected_on_v2_table(true, LegacyCheckpointSpec::V1, "V1")]
 #[case::sidecar_hint_zero_rejected(
     true,
-    CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+    LegacyCheckpointSpec::V2WithSidecar {
         file_actions_per_sidecar_hint: Some(0),
-    }),
+    },
     "greater than 0"
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_checkpoint_spec_rejected(
+async fn legacy_checkpoint_spec_rejected(
     helper: impl TransactionTestHelper,
     #[case] enable_v2checkpoint: bool,
-    #[case] spec: CheckpointSpec,
+    #[case] spec: LegacyCheckpointSpec,
     #[case] err_substring: &str,
 ) -> delta_kernel::Result<()> {
     let state = helper.new_state(None);
@@ -848,7 +850,7 @@ async fn test_checkpoint_spec_rejected(
 
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
-    let result = snapshot.checkpoint(engine.as_ref(), Some(&spec));
+    let result = snapshot.checkpoint_for_ffi(engine.as_ref(), Some(&spec));
     let err_msg = result.expect_err("spec should be rejected").to_string();
     assert!(
         err_msg.contains(err_substring),
@@ -875,7 +877,7 @@ async fn test_v2_sidecar_checkpoint_with_no_file_actions(
     // v2 table, no data commits -> only protocol + metadata at version 0.
     let txn = helper.build_txn(
         create_table(&table_path, schema, "Test/1.0", true)
-            .with_table_properties([("delta.feature.v2Checkpoint", "supported")]),
+            .with_table_properties([("delta.checkpointPolicy", "v2")]),
         engine.as_ref(),
     )?;
     let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
@@ -883,10 +885,10 @@ async fn test_v2_sidecar_checkpoint_with_no_file_actions(
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     let version = snapshot.version();
 
-    let spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: Some(2),
-    });
-    snapshot.checkpoint(engine.as_ref(), Some(&spec))?;
+    let spec = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(
+        std::num::NonZeroUsize::new(2),
+    ));
+    snapshot.checkpoint(engine.as_ref(), &spec)?;
 
     // No sidecar files on disk: when there are no file actions, our writer should not even
     // create the `_sidecars` directory.
@@ -989,7 +991,7 @@ async fn v2_table_with_domain_metadata_and_txn<E: TaskExecutor>(
 
     let txn = helper.build_txn(
         create_table(table_path, schema.clone(), "Test/1.0", true).with_table_properties([
-            ("delta.feature.v2Checkpoint", "supported"),
+            ("delta.checkpointPolicy", "v2"),
             ("delta.feature.domainMetadata", "supported"),
         ]),
         engine.as_ref(),
@@ -1263,7 +1265,7 @@ async fn create_partitioned_stats_table<E: TaskExecutor>(
     let txn = helper.build_txn(
         create_table(table_path, schema.clone(), "Test/1.0", true)
             .with_table_properties([
-                ("delta.feature.v2Checkpoint", "supported"),
+                ("delta.checkpointPolicy", "v2"),
                 ("delta.checkpoint.writeStatsAsStruct", "true"),
             ])
             .with_data_layout(DataLayout::partitioned(["part_key"])),
@@ -1320,17 +1322,16 @@ async fn create_partitioned_stats_table<E: TaskExecutor>(
     Ok(snapshot2)
 }
 
-/// On a V2 table (table with `v2Checkpoint` feature), passing either `None` or
-/// `Some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar))` to `snapshot.checkpoint()` produces
-/// a V2 classic checkpoint with no sidecars.
 #[apply(test_all_txn_modes)]
-#[case::none(None)]
-#[case::v2_no_sidecar(Some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar)))]
+#[case::follow_v2_policy(CheckpointSpec::default(), true)]
+#[case::override_with_v1(CheckpointSpec::V1, false)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_snapshot_checkpoint_default_on_v2_table(
+async fn inline_checkpoint_on_v2_table(
     helper: impl TransactionTestHelper,
-    #[case] spec: Option<CheckpointSpec>,
+    #[case] spec: CheckpointSpec,
+    #[case] expect_v2: bool,
 ) -> delta_kernel::Result<()> {
+    // GIVEN: A table configured to write V2 checkpoints with a data file.
     let schema = get_simple_schema();
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let mut snapshot = create_table_and_load_snapshot(
@@ -1338,7 +1339,7 @@ async fn test_snapshot_checkpoint_default_on_v2_table(
         &table_path,
         schema.clone(),
         engine.as_ref(),
-        &[("delta.feature.v2Checkpoint", "supported")],
+        &[("delta.checkpointPolicy", "v2")],
     )?;
 
     snapshot = write_batch_to_table(
@@ -1351,16 +1352,18 @@ async fn test_snapshot_checkpoint_default_on_v2_table(
     .await?;
 
     let version = snapshot.version();
-    snapshot.checkpoint(engine.as_ref(), spec.as_ref())?;
+    // WHEN: The caller follows the policy or overrides this write with V1.
+    snapshot.checkpoint(engine.as_ref(), &spec)?;
+
+    // THEN: Both layouts are inline. Only V2 includes checkpointMetadata.
 
     let sidecars_dir = std::path::Path::new(&table_path).join("_delta_log/_sidecars");
     assert!(
         !sidecars_dir.exists(),
-        "_sidecars directory should not exist for a no-sidecar V2 checkpoint, found: {}",
+        "_sidecars directory should not exist for a checkpoint without sidecars, found: {}",
         sidecars_dir.display()
     );
 
-    // V2 checkpoint must contain a `checkpointMetadata` column.
     let ckpt_path = load_existing_single_file_checkpoint_path(&table_path, version);
     let file = std::fs::File::open(&ckpt_path).map_err(KernelError::from)?;
     let reader = ParquetRecordBatchReaderBuilder::try_new(file)
@@ -1368,9 +1371,16 @@ async fn test_snapshot_checkpoint_default_on_v2_table(
         .build()
         .map_err(KernelError::from)?;
     let schema = reader.schema();
-    assert!(
+    assert_eq!(
         schema.field_with_name("checkpointMetadata").is_ok(),
-        "V2 checkpoint must contain `checkpointMetadata` column, found schema: {schema:?}"
+        expect_v2
+    );
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(reloaded.version(), version);
+    assert_eq!(reloaded.log_segment().checkpoint_version, Some(version));
+    assert_eq!(
+        reloaded.table_properties().checkpoint_policy,
+        Some(delta_kernel::table_properties::CheckpointPolicy::V2)
     );
 
     Ok(())
@@ -1399,10 +1409,10 @@ async fn test_v2_sidecar_checkpoint_cross_feature(
     let version = snapshot.version();
 
     // 3 add files with hint=2 -> 2 sidecars: one with 2 adds, one with 1 add.
-    let spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: Some(2),
-    });
-    snapshot.checkpoint(engine.as_ref(), Some(&spec))?;
+    let spec = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(
+        std::num::NonZeroUsize::new(2),
+    ));
+    snapshot.checkpoint(engine.as_ref(), &spec)?;
 
     let sidecars_dir = std::path::Path::new(&table_path).join("_delta_log/_sidecars");
     let per_sidecar = assert_sidecars_contain_only_file_actions(&sidecars_dir);
@@ -1465,12 +1475,12 @@ async fn test_v2_sidecar_consecutive_checkpoints(
         &table_path,
         schema.clone(),
         engine.as_ref(),
-        &[("delta.feature.v2Checkpoint", "supported")],
+        &[("delta.checkpointPolicy", "v2")],
     )?;
 
-    let spec = CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-        file_actions_per_sidecar_hint: Some(1),
-    });
+    let spec = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(
+        std::num::NonZeroUsize::new(1),
+    ));
 
     // === Phase 1: write [1, 2] and [3, 4], then checkpoint. ===
     let snapshot = write_batch_to_table(
@@ -1490,7 +1500,7 @@ async fn test_v2_sidecar_consecutive_checkpoints(
     )
     .await?;
     let v_first = snapshot.version();
-    snapshot.checkpoint(engine.as_ref(), Some(&spec))?;
+    snapshot.checkpoint(engine.as_ref(), &spec)?;
     assert_eq!(
         read_last_checkpoint(&table_path)["version"].as_u64(),
         Some(v_first),
@@ -1516,7 +1526,7 @@ async fn test_v2_sidecar_consecutive_checkpoints(
     )
     .await?;
     let v_second = snapshot.version();
-    snapshot.checkpoint(engine.as_ref(), Some(&spec))?;
+    snapshot.checkpoint(engine.as_ref(), &spec)?;
 
     // === Validate _last_checkpoint advanced and reflects all 4 add files. ===
     let last = read_last_checkpoint(&table_path);
@@ -1571,7 +1581,7 @@ async fn test_v2_sidecar_preserves_dv_and_row_tracking_on_add(
     // === Step 1: Create v2 + DV + row-tracking table. ===
     let txn = helper.build_txn(
         create_table(&table_path, schema.clone(), "Test/1.0", true).with_table_properties([
-            ("delta.feature.v2Checkpoint", "supported"),
+            ("delta.checkpointPolicy", "v2"),
             ("delta.feature.deletionVectors", "supported"),
             ("delta.enableDeletionVectors", "true"),
             ("delta.enableRowTracking", "true"),
@@ -1626,9 +1636,7 @@ async fn test_v2_sidecar_preserves_dv_and_row_tracking_on_add(
     // === Step 4: Write a V2 sidecar checkpoint. ===
     snapshot.checkpoint(
         engine.as_ref(),
-        Some(&CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-            file_actions_per_sidecar_hint: None,
-        })),
+        &CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(None)),
     )?;
 
     // === Step 5: Read the sidecar parquet directly and assert protocol fields on the
@@ -1681,7 +1689,7 @@ async fn test_v2_sidecar_default_hint_splits_at_50k(
     // === Step 1: Create v2Checkpoint table. ===
     let txn = helper.build_txn(
         create_table(&table_path, get_simple_schema(), "Test/1.0", true)
-            .with_table_properties([("delta.feature.v2Checkpoint", "supported")]),
+            .with_table_properties([("delta.checkpointPolicy", "v2")]),
         engine.as_ref(),
     )?;
     let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
@@ -1716,9 +1724,7 @@ async fn test_v2_sidecar_default_hint_splits_at_50k(
     // === Step 3: Sidecar checkpoint with default hint (None -> 50_000). ===
     snapshot.checkpoint(
         engine.as_ref(),
-        Some(&CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
-            file_actions_per_sidecar_hint: None,
-        })),
+        &CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions::with_sidecars(None)),
     )?;
 
     // === Step 4: 50 commits' worth (50k adds) fills the first sidecar at the 50k hint;
@@ -1770,7 +1776,7 @@ async fn build_v2_table_with_feature<E: TaskExecutor>(
     let state = helper.new_state(None);
     let schema = cross_feature_schema();
 
-    let mut props: Vec<(&str, &str)> = vec![("delta.feature.v2Checkpoint", "supported")];
+    let mut props: Vec<(&str, &str)> = vec![("delta.checkpointPolicy", "v2")];
     let mut layout: Option<DataLayout> = None;
     for feature in features {
         match feature {
@@ -1846,13 +1852,12 @@ async fn build_v2_table_with_feature<E: TaskExecutor>(
     Ok(snapshot)
 }
 
-/// A version holding two complete checkpoints must load from the uuid-named one, since it outranks
-/// the classic-named one.
 #[apply(test_all_txn_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn snapshot_selects_uuid_checkpoint_over_classic_at_one_version(
+async fn uuid_checkpoint_round_trip_and_competing_roots(
     helper: impl TransactionTestHelper,
 ) -> delta_kernel::Result<()> {
+    // GIVEN: Writers start from the same V2 snapshot with one data file.
     let state = helper.new_state(None);
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
@@ -1860,7 +1865,7 @@ async fn snapshot_selects_uuid_checkpoint_over_classic_at_one_version(
     let schema = schema_ref! { nullable "value": INTEGER };
     let txn = helper.build_txn(
         create_table(&table_path, schema, "Test/1.0", true)
-            .with_table_properties([("delta.feature.v2Checkpoint", "supported")]),
+            .with_table_properties([("delta.checkpointPolicy", "v2")]),
         engine.as_ref(),
     )?;
     let _ = helper.commit(txn, engine.as_ref(), &FileSystemCommitter, &state)?;
@@ -1875,64 +1880,87 @@ async fn snapshot_selects_uuid_checkpoint_over_classic_at_one_version(
     .await?;
     let version = snapshot.version();
 
-    // Writes `<version>.checkpoint.parquet` plus a `_last_checkpoint` describing it.
-    snapshot.checkpoint(
-        engine.as_ref(),
-        Some(&CheckpointSpec::V2(V2CheckpointConfig::NoSidecar)),
-    )?;
+    // WHEN: The first writer opts into a UUID Parquet root with sidecars.
+    let spec = CheckpointSpec::UseCheckpointPolicy(V2CheckpointOptions {
+        naming: V2CheckpointNaming::UuidParquet,
+        ..V2CheckpointOptions::with_sidecars(None)
+    });
+    let (_, checkpointed) = snapshot.checkpoint(engine.as_ref(), &spec)?;
+    let reloaded = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
 
-    // As of v0.27.0 kernel writes only classic names, which this test depends on.
-    let classic_path = load_existing_single_file_checkpoint_path(&table_path, version);
+    // THEN: Both snapshots select the published root and read the same rows.
+    let hint = read_last_checkpoint(&table_path);
+    let root_name = hint["v2Checkpoint"]["path"].as_str().unwrap();
+    let uuid = root_name
+        .strip_prefix(&format!("{version:020}.checkpoint."))
+        .and_then(|name| name.strip_suffix(".parquet"))
+        .unwrap();
+    assert!(uuid::Uuid::parse_str(uuid).is_ok());
+    for current in [checkpointed, reloaded] {
+        let segment = current.log_segment();
+        assert_eq!(segment.checkpoint_version, Some(version));
+        assert_eq!(segment.listed.checkpoint_parts.len(), 1);
+        assert_eq!(segment.listed.checkpoint_parts[0].filename, root_name);
+        assert!(segment.listed.ascending_commit_files.is_empty());
+        let last_checkpoint_hint = current
+            .reader()
+            .get_last_checkpoint_hint(engine.as_ref())?
+            .unwrap();
+        assert_eq!(
+            last_checkpoint_hint.v2_checkpoint().unwrap().path(),
+            root_name
+        );
+        assert_eq!(last_checkpoint_hint.num_add_files(), Some(1));
+        assert_eq!(last_checkpoint_hint.estimated_num_sidecars(), Some(1));
+        assert_eq!(last_checkpoint_hint.size(), 5);
+        let scan = current.scan_builder().build()?;
+        let batches = read_scan(&scan, engine.clone() as Arc<dyn Engine>)?;
+        assert_batches_sorted_eq!(
+            vec![
+                "+-------+",
+                "| value |",
+                "+-------+",
+                "| 1     |",
+                "| 2     |",
+                "| 3     |",
+                "+-------+"
+            ],
+            &batches
+        );
+    }
+
+    // WHEN: Two more writers publish a distinct UUID root and then a classic root.
+    let (_, other) = snapshot.checkpoint(engine.as_ref(), &spec)?;
+    let other_name = &other.log_segment().listed.checkpoint_parts[0].filename;
+    assert_ne!(other_name, root_name);
+    let (_, classic) = snapshot.checkpoint(engine.as_ref(), &CheckpointSpec::default())?;
     assert_eq!(
-        classic_path.file_name().unwrap().to_str().unwrap(),
-        format!("{version:020}.checkpoint.parquet"),
+        classic.log_segment().listed.checkpoint_parts[0].filename,
+        format!("{version:020}.checkpoint.parquet")
     );
+    let classic_hint = read_last_checkpoint(&table_path);
+    assert_eq!(classic_hint["version"], version);
+    assert!(classic_hint.get("parts").is_none());
+    assert!(classic_hint.get("v2Checkpoint").is_none());
 
-    // Add a second complete checkpoint at this version, uuid-named so it outranks the classic one.
-    // Kernel's write path cannot produce one, so copy the V2 (classic-named) checkpoint it wrote to
-    // a V2 (uuid-named) path: same contents, and both namings are spec-valid under
-    // `v2Checkpoint`.
-    let uuid_name = format!("{version:020}.checkpoint.{}.parquet", uuid::Uuid::new_v4());
-    let uuid_path = std::path::Path::new(&table_path)
-        .join("_delta_log")
-        .join(&uuid_name);
-    std::fs::copy(&classic_path, &uuid_path).expect("copy classic checkpoint to a uuid name");
-
-    // No path and no `parts` implies the classic checkpoint. Kernel doesn't write the
-    // `v2Checkpoint` field yet (TODO #1052), so a hint can never name a uuid checkpoint.
-    let last_checkpoint = read_last_checkpoint(&table_path);
-    assert_eq!(last_checkpoint["version"].as_u64(), Some(version));
-    assert!(last_checkpoint.get("parts").is_none());
-    assert!(last_checkpoint.get("v2Checkpoint").is_none());
-
-    let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
-    assert_eq!(snapshot.version(), version);
-
-    let log_segment = snapshot.log_segment();
-    let selected: Vec<&str> = log_segment
-        .listed
-        .checkpoint_parts
-        .iter()
-        .map(|p| p.filename.as_str())
-        .collect();
+    // THEN: The greatest UUID filename wins. The classic hint belongs to a different root.
+    let selected = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    let segment = selected.log_segment();
+    assert_eq!(segment.checkpoint_version, Some(version));
+    assert_eq!(segment.listed.checkpoint_parts.len(), 1);
     assert_eq!(
-        selected,
-        vec![uuid_name.as_str()],
-        "expected the uuid-named checkpoint to outrank the classic one"
+        segment.listed.checkpoint_parts[0].filename,
+        root_name.max(other_name.as_str())
     );
-    assert_eq!(log_segment.checkpoint_version, Some(version));
-
-    // The hint implies the classic checkpoint, not the selected uuid one, so its fields get
-    // dropped.
-    assert!(log_segment.checkpoint_hint().is_none());
-
-    // Replay returns the rows written above, so the hand-placed copy is a readable checkpoint.
-    let scan = snapshot.scan_builder().build()?;
-    let rows: usize = read_scan(&scan, engine.clone() as Arc<dyn Engine>)?
-        .iter()
-        .map(|b| b.num_rows())
-        .sum();
-    assert_eq!(rows, 3);
-
+    assert!(segment.checkpoint_hint().is_none());
+    assert!(
+        selected
+            .reader()
+            .get_last_checkpoint_hint(engine.as_ref())?
+            .is_none()
+    );
+    let scan = selected.scan_builder().build()?;
+    let batches = read_scan(&scan, engine.clone() as Arc<dyn Engine>)?;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
     Ok(())
 }
